@@ -1061,13 +1061,22 @@ where
     K: KernelSet<D, DOF, Mem, f64> + ?Sized,
 {
     for k in 0..stores.len() {
-        cx.on_tile(k, &mut || prof("c2p", || kernels[k].c2p(stores[k])));
-        let store = stores[k].host_only("the post-step recovery check");
-        let code = crate::hydro_ops::scan_c2p_errors(store);
-        if !code.is_ok() {
-            let first = crate::hydro_ops::first_c2p_error(store)
-                .map(|(coord, code)| format!("cell {coord:?} code {code}"))
-                .unwrap_or_else(|| "unavailable".to_string());
+        // the recovery and its status on the tile's own device: the kernel set's status reduction
+        // follows the recovery on that device's queue, as the stage's acceptance does
+        let mut code = 0u8;
+        cx.on_tile(k, &mut || {
+            prof("c2p", || kernels[k].c2p(stores[k]));
+            code = kernels[k].recovery_status(stores[k]);
+        });
+        if code != 0 {
+            // the failing cell, read on the tile's device after its queue drains; storage without
+            // host access reports the status code alone
+            let mut first = format!("code {code}, cell unavailable without host access");
+            cx.on_tile(k, &mut || {
+                if let Some((coord, cell_code)) = stores[k].host().and_then(crate::hydro_ops::first_c2p_error) {
+                    first = format!("cell {coord:?} code {cell_code}");
+                }
+            });
             return Err(PostStepError { phase: phase.name, detail: format!("tile {k}, {first}") });
         }
         cx.on_tile(k, &mut || prof("ghost_fill", || kernels[k].ghost_fill(stores[k])));

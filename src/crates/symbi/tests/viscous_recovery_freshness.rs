@@ -11,7 +11,8 @@
 // array equal one tile bit for bit over several steps, and a run of eight
 // steps equals four steps, a restart's recovery, and four more; a table
 // without the halo refresh breaks the two-tile equality, and a table without
-// the recovery breaks the restart equality.
+// the recovery breaks the restart equality. a cell the post-step recovery cannot land ends the
+// fold with the tile and the cell that failed.
 //
 // run: cargo test -p symbi --test viscous_recovery_freshness
 // =============================================================================
@@ -305,4 +306,29 @@ fn the_declared_recipe_holds_across_a_cut_on_each_axis() {
         assert_eq!(one, run_with(&y_cut, &table, STEPS, outer), "a cut on the second axis departs from one tile");
         assert_eq!(one, run_with(&quad, &table, STEPS, outer), "the two-axis cut departs from one tile");
     }
+}
+
+/// a conserved state the recovery cannot land, planted in the second of two tiles after the
+/// stages: the post-step fold ends at the viscous phase, naming that tile and that cell, and
+/// leaves the conserved state the viscous pass wrote
+#[test]
+fn a_cell_the_post_step_recovery_cannot_land_ends_the_fold_with_its_tile_and_cell() {
+    let partition = two_tiles();
+    let built: Vec<(Sim, Kern)> = (0..partition.n_tiles()).map(|f| tile(&partition, f, Outer::Periodic)).collect();
+    let schedule = Schedule::derive(partition.counts(), built[0].0.geom.ng, &Outer::Periodic.topology());
+    let stores: Vec<&Store> = built.iter().map(|(s, _)| &**s).collect();
+    let kernels: Vec<&Kern> = built.iter().map(|(_, k)| k).collect();
+    prime(&stores, &kernels, &schedule);
+    let interior = &stores[1].geom.interior;
+    let cell = [interior.spaces[0].lo + 3, interior.spaces[1].lo + 4];
+    // a total energy far below the cell's kinetic energy: no recovery lands it
+    stores[1].fields.cons.nrg_field().expect("nrg").view_mut().set(cell, -1.0e3);
+    let dt = stores.iter().zip(&kernels).map(|(s, k)| k.cfl(s)).fold(f64::INFINITY, f64::min);
+    let table = viscous_table(Recover::Primitives, Refresh::Halos);
+    let mut cx = TilesStep { schedule: &schedule, kernels: &kernels };
+    let failure = fold_post_step_with(&table, &stores, &kernels, dt, &mut cx, |_| true).expect_err("the planted cell recovered");
+    assert_eq!(failure.phase, "viscous", "{failure:?}");
+    let named = format!("tile 1, cell {cell:?} code ");
+    assert!(failure.detail.starts_with(&named), "the failure names {:?}, not {named:?}", failure.detail);
+    assert!(*stores[1].fields.cons.nrg_field().expect("nrg").view().at(cell) < 0.0, "the planted energy left the conserved state");
 }
