@@ -9,6 +9,10 @@
 # SIGINT raise KeyboardInterrupt in the running test, so a batch ended at its
 # bound unwinds through the same reaping.
 #
+# a session that collected any simulation test refuses, before its first test, a backend build
+# from uncommitted compiled sources or from a commit whose compiled sources (src/crates and the
+# cargo manifests) differ from the checkout's; python-only changes leave a build current.
+#
 # with SIMBI_PARITY_RESULTS set (a parity batch), the session records one json
 # line per test: its outcome, the category of a failure (parity_harness), the
 # session's backend, placement and source identity, the runner version
@@ -16,8 +20,7 @@
 # most distinct hosts one launch spanned, the device count of every in-process
 # run it made (its single-device and same-partition host-tile references), and
 # its duration. the
-# batch refuses a stale or dirty backend build before any test, and stops at
-# an infrastructure failure: wrong device placement, storage below
+# batch stops at an infrastructure failure: wrong device placement, storage below
 # SIMBI_PARITY_MIN_FREE_GB (default 20) on the test directory's filesystem, or
 # processes a test left behind.
 # =============================================================================
@@ -79,12 +82,16 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(skip)
 
 
-def pytest_sessionstart(session):
-    if not RESULTS:
+def pytest_collection_finish(session):
+    # a session running any simulation test runs it on a build of the checkout's compiled sources:
+    # the identity check runs whether or not results are recorded
+    simulates = any(item.get_closest_marker("simulation") for item in session.items)
+    if not (simulates or RESULTS):
         return
     _identity.update(ph.source_identity())
     stale = ph.stale_binary(_identity)
-    _write({"session": time.time(), **_identity, "stale": stale})
+    if RESULTS:
+        _write({"session": time.time(), **_identity, "stale": stale})
     if stale:
         pytest.exit(f"infrastructure failure: {stale}", returncode=3)
 

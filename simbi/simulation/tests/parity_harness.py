@@ -410,26 +410,41 @@ def disagreement(check, *args, **kwargs) -> None:
 # ------------------------------------------------------------------------------------------------
 # session identity
 # ------------------------------------------------------------------------------------------------
+# the repository the tests run from, and the sources a backend build compiles: an edit outside
+# them (python, configs, scripts) leaves a build current
+REPO_ROOT = Path(__file__).resolve().parents[3]
+BUILD_SOURCES = ("src/crates", "src/Cargo.toml", "src/Cargo.lock")
+
+
+def _git(*args: str, root: Path = REPO_ROOT) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+
+
 def source_identity() -> dict[str, str]:
-    """the backend extension's build identity and the repository head"""
+    """the backend extension's build identity, the file it loads from and the repository head"""
     from simbi.simulation.runner import _load_backend
 
-    built = str(getattr(_load_backend(BACKEND), "BUILD_SOURCE_ID", "unknown"))
-    head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    module = _load_backend(BACKEND)
+    built = str(getattr(module, "BUILD_SOURCE_ID", "unknown"))
+    head = _git("rev-parse", "HEAD").stdout.strip()
     return {"backend": BACKEND, "placement": PLACEMENT, "nodes": str(NODES), "srun": str(SRUN), "built": built, "head": head,
-            "experimental": str(EXPERIMENTAL)}
+            "extension": str(Path(module.__file__).resolve()), "experimental": str(EXPERIMENTAL)}
 
 
-def stale_binary(identity: dict[str, str]) -> str | None:
-    """why the backend extension is no build of the head's source tree, or None"""
+def stale_binary(identity: dict[str, str], root: Path = REPO_ROOT) -> str | None:
+    """why the backend extension is no build of the checkout's compiled sources as they stand, or
+    None: a build from uncommitted sources, from a commit this repository lacks, or from a commit
+    whose compiled sources differ from the working tree's (committed or not)"""
     built = identity["built"]
     if built.endswith("-dirty"):
-        return f"the {BACKEND} extension was built from a dirty tree ({built})"
+        return f"the {BACKEND} extension was built from uncommitted sources ({built})"
     sha = built.split("-")[0]
-    if subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True).returncode != 0:
+    if _git("cat-file", "-e", f"{sha}^{{commit}}", root=root).returncode != 0:
         return f"the {BACKEND} extension's commit {sha} is not in this repository"
-    if subprocess.run(["git", "diff", "--quiet", sha, "HEAD", "--", "src"], capture_output=True).returncode != 0:
-        return f"the {BACKEND} extension is built from {sha}, whose src/ differs from HEAD {identity['head']}"
+    changed = _git("diff", "--name-only", sha, "--", *BUILD_SOURCES, root=root).stdout.split()
+    if changed:
+        listed = ", ".join(changed[:5]) + (f" and {len(changed) - 5} more" if len(changed) > 5 else "")
+        return f"the {BACKEND} extension is built from {sha}; the checkout's compiled sources differ since: {listed}"
     return None
 
 
