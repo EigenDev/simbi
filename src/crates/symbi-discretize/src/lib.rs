@@ -108,6 +108,15 @@ pub use gv_viscous::{
 pub use lattice::LatticeMap;
 pub use symbi_ir::{Gv, GvKernel};
 
+/// the balanced restriction's chain kernels. a band's chain runs whole in one kernel on an uncut
+/// band and resumes from an anchor in a shorter kernel past a cut, the same steps on the same
+/// operands. a compiler free to fuse chooses which product of `rho_a * da + rho_b * db` keeps its
+/// rounding from the surrounding code, which differs between the two kernels, so these kernels
+/// round each operation as written: the chain is one value on every partition
+pub fn kernel_keeps_chain_rounding(kernel_name: &str) -> bool {
+    kernel_name.starts_with("wb_band_encode") || kernel_name.starts_with("wb_band_decode")
+}
+
 /// the conservation receipts' integrand kernels, one channel per kernel or several per batch. a
 /// channel's integrand is one trace in either, and a compiler free to fuse picks which products
 /// keep their rounding from the surrounding code, which differs between a channel's own kernel and
@@ -117,11 +126,11 @@ pub fn kernel_keeps_receipt_rounding(kernel_name: &str) -> bool {
     kernel_name.starts_with("ledger_")
 }
 
-/// the device compile directive of a kernel whose rounding follows its source term by term. a
-/// pragma scopes the choice to the kernel's own compile unit; every other kernel keeps the
-/// compiler's default contraction
+/// the device compile directive of a kernel whose rounding follows its source term by term: the
+/// band chains and the receipt kernels. a pragma scopes the choice to the kernel's own compile
+/// unit; every other kernel keeps the compiler's default contraction
 pub fn kernel_device_preamble(kernel_name: &str) -> Vec<String> {
-    if kernel_keeps_receipt_rounding(kernel_name) {
+    if kernel_keeps_chain_rounding(kernel_name) || kernel_keeps_receipt_rounding(kernel_name) {
         vec!["#pragma clang fp contract(off)".to_string()]
     } else {
         Vec::new()
