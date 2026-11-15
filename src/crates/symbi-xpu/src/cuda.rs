@@ -324,18 +324,17 @@ fn ensure_init() -> error::Result<()> {
     ensure_init_device(current_device()).map(|_| ())
 }
 
-/// run `f` with device `ord`'s context current on this thread, restoring the previous
-/// device afterward. this binds a tile's kernels to its gpu: the launch /
-/// alloc / sync code targets "the current context", so the right one is made current rather
-/// than threading a device id through every signature.
+/// run `f` with device `ord`'s context current on this thread, restoring the previous device
+/// when `f` returns or unwinds. this binds a tile's kernels to its gpu: the launch / alloc / sync
+/// code targets "the current context", so the right one is made current rather than threading a
+/// device id through every signature.
 pub fn with_device<R>(ord: i32, f: impl FnOnce() -> R) -> R {
-    let prev = current_device();
-    ensure_init_device(ord).expect("with_device: ensure_init_device");
-    CURRENT_DEVICE.with(|c| c.set(ord));
-    let r = f();
-    ensure_init_device(prev).expect("with_device: restore device");
-    CURRENT_DEVICE.with(|c| c.set(prev));
-    r
+    crate::device_scope::scoped(&CURRENT_DEVICE, select_device, ord, f)
+}
+
+/// make logical device `ord`'s context current on this thread
+fn select_device(ord: i32) -> Result<(), String> {
+    ensure_init_device(ord).map(|_| ()).map_err(|e| format!("cuCtxSetCurrent: {e:?}"))
 }
 
 // =============================================================================

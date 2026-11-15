@@ -20,6 +20,7 @@
 
 mod args;
 mod config;
+mod device_scope;
 pub mod error;
 mod executor;
 mod handle;

@@ -206,17 +206,16 @@ fn ensure_init() -> error::Result<()> {
     ensure_init_device(current_device())
 }
 
-/// run `f` with device `ord` bound on this thread, restoring the previous device after. binds a
-/// tile's kernels to its gpu: launch / alloc / sync target "the current
+/// run `f` with device `ord` bound on this thread, restoring the previous device when `f` returns
+/// or unwinds. binds a tile's kernels to its gpu: launch / alloc / sync target "the current
 /// device", so the target device is made current on this thread for the closure.
 pub fn with_device<R>(ord: i32, f: impl FnOnce() -> R) -> R {
-    let prev = current_device();
-    ensure_init_device(ord).expect("with_device: hipSetDevice");
-    CURRENT_DEVICE.with(|c| c.set(ord));
-    let r = f();
-    ensure_init_device(prev).expect("with_device: restore device");
-    CURRENT_DEVICE.with(|c| c.set(prev));
-    r
+    crate::device_scope::scoped(&CURRENT_DEVICE, select_device, ord, f)
+}
+
+/// make logical device `ord` current in the hip runtime
+fn select_device(ord: i32) -> Result<(), String> {
+    ensure_init_device(ord).map_err(|e| format!("hipSetDevice: {e:?}"))
 }
 
 /// block until all outstanding work on the current device finishes. panics on driver error,
