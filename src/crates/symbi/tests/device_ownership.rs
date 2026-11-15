@@ -6,6 +6,8 @@
 //   device 0 current on the calling thread, and moves the strip exactly
 // - reductions alternating between devices 0 and 1 return each field's exact minimum and sum, and
 //   each reduces into scratch allocated in its own device's context
+// - a panic caught outside a device-1 scope leaves device 0 selected in the runtime: the next
+//   reduction on a device-0 field reduces into device 0's scratch and returns its exact minimum
 // the device-binding checks need a second device: on one visible gpu the test fails by name.
 //
 // run (gpu build): cargo test -p symbi --features hip --test device_ownership
@@ -78,4 +80,29 @@ fn reductions_alternating_between_devices_reduce_into_their_own_devices_scratch(
         assert_eq!(sum, expected_sum, "round {round}, device {dev}: exact sum");
         assert_eq!(last_reduction_scratch_device(), dev, "round {round}: the exact sum reduced into another device's scratch");
     }
+}
+
+#[test]
+fn a_panic_caught_outside_a_device_scope_leaves_the_callers_device_selected() {
+    require_two_devices();
+    let whole = plane([0, 0], [16, 16]);
+    let field = Field::<f64, 2, DeviceMemory>::zeros(&whole).expect("field");
+    for ii in 0..16 {
+        for jj in 0..16 {
+            field.set([ii, jj], (ii * 16 + jj) as f64 - 3.0);
+        }
+    }
+    assert_eq!(symbi_xpu::current_device(), 0, "the caller's device");
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with_device(1, || -> () {
+            let _ = field_reduce(&field, &whole, ReductionOp::Min);
+            assert_eq!(symbi_xpu::current_device(), 1);
+            panic!("an injected failure inside the device-1 scope")
+        })
+    }));
+    assert!(caught.is_err(), "the injected failure propagated");
+    assert_eq!(symbi_xpu::current_device(), 0, "the caught failure left device 1 recorded");
+    // a reduction after the failure runs where the caller stands
+    assert_eq!(field_reduce(&field, &whole, ReductionOp::Min), -3.0);
+    assert_eq!(last_reduction_scratch_device(), 0, "the reduction after a caught failure ran in device 1's context");
 }
