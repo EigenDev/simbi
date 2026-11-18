@@ -73,14 +73,15 @@ fn source_identity() -> (String, bool) {
                 &[
                     "status",
                     "--porcelain=v1",
-                    "--untracked-files=no",
+                    "--untracked-files=normal",
                     "--",
                     "src/crates",
                     "src/Cargo.toml",
                     "src/Cargo.lock",
                 ],
             )
-            .is_some_and(|status| !status.is_empty())
+            // a status git cannot report marks the build dirty
+            .is_none_or(|status| !status.is_empty())
         });
     (sha, dirty)
 }

@@ -434,14 +434,20 @@ def source_identity() -> dict[str, str]:
 def stale_binary(identity: dict[str, str], root: Path = REPO_ROOT) -> str | None:
     """why the backend extension is no build of the checkout's compiled sources as they stand, or
     None: a build from uncommitted sources, from a commit this repository lacks, or from a commit
-    whose compiled sources differ from the working tree's (committed or not)"""
+    whose compiled sources differ from the working tree's (committed, uncommitted or untracked).
+    a git command that fails makes the build stale, naming the command"""
     built = identity["built"]
     if built.endswith("-dirty"):
         return f"the {BACKEND} extension was built from uncommitted sources ({built})"
     sha = built.split("-")[0]
     if _git("cat-file", "-e", f"{sha}^{{commit}}", root=root).returncode != 0:
         return f"the {BACKEND} extension's commit {sha} is not in this repository"
-    changed = _git("diff", "--name-only", sha, "--", *BUILD_SOURCES, root=root).stdout.split()
+    changed = []
+    for args in (("diff", "--name-only", sha), ("ls-files", "--others", "--exclude-standard")):
+        listing = _git(*args, "--", *BUILD_SOURCES, root=root)
+        if listing.returncode != 0:
+            return f"the {BACKEND} extension's sources are unverified: git {args[0]} exited {listing.returncode}: {listing.stderr.strip()}"
+        changed += listing.stdout.split()
     if changed:
         listed = ", ".join(changed[:5]) + (f" and {len(changed) - 5} more" if len(changed) > 5 else "")
         return f"the {BACKEND} extension is built from {sha}; the checkout's compiled sources differ since: {listed}"

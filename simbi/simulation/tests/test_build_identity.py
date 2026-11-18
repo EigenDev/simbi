@@ -7,7 +7,10 @@
 #   a python-only edit, committed or not
 # - an edit to the compiled sources (a crate source or a cargo manifest), committed or not,
 #   makes it stale and names the changed file
+# - an untracked file under the compiled sources makes it stale and names the file; an ignored
+#   one leaves it current
 # - a build from uncommitted compiled sources, or from a commit the repository lacks, is stale
+# - a git command that fails while the sources are compared makes it stale, naming the command
 #
 # run: pytest simbi/simulation/tests/test_build_identity.py
 # =============================================================================
@@ -27,7 +30,8 @@ def scratch_repository(root: Path) -> str:
     git(root, "config", "user.email", "test@example.invalid")
     git(root, "config", "user.name", "test")
     for path, text in (("src/crates/kernel/src/lib.rs", "pub fn a() {}\n"), ("src/Cargo.toml", "[workspace]\n"),
-                       ("src/Cargo.lock", "# lock\n"), ("simbi/module.py", "A = 1\n")):
+                       ("src/Cargo.lock", "# lock\n"), ("simbi/module.py", "A = 1\n"),
+                       (".gitignore", "*.orig\n")):
         (root / path).parent.mkdir(parents=True, exist_ok=True)
         (root / path).write_text(text)
     git(root, "add", "-A")
@@ -67,3 +71,27 @@ def test_a_dirty_build_or_an_unknown_commit_is_stale(tmp_path: Path) -> None:
     assert dirty is not None and "uncommitted sources" in dirty, dirty
     unknown = verdict("0" * 40, tmp_path)
     assert unknown is not None and "not in this repository" in unknown, unknown
+
+
+def test_an_untracked_compiled_source_makes_the_build_stale(tmp_path: Path) -> None:
+    base = scratch_repository(tmp_path)
+    (tmp_path / "src/crates/kernel/src/scratch.rs.orig").write_text("pub fn b() {}\n")
+    assert verdict(base, tmp_path) is None, "an ignored file made the build stale"
+    (tmp_path / "src/crates/kernel/src/module.rs").write_text("pub fn b() {}\n")
+    untracked = verdict(base, tmp_path)
+    assert untracked is not None and "src/crates/kernel/src/module.rs" in untracked, untracked
+
+
+def test_a_failed_comparison_makes_the_build_stale(tmp_path: Path, monkeypatch) -> None:
+    base = scratch_repository(tmp_path)
+    assert verdict(base, tmp_path) is None, "the comparison's premise: a current build"
+    git_command = ph._git
+    for failing in ("diff", "ls-files"):
+        def failed(*args: str, root: Path = ph.REPO_ROOT, failing: str = failing) -> subprocess.CompletedProcess:
+            if args[0] == failing:
+                return subprocess.CompletedProcess(["git", *args], 128, stdout="", stderr="fatal: injected")
+            return git_command(*args, root=root)
+
+        monkeypatch.setattr(ph, "_git", failed)
+        stale = verdict(base, tmp_path)
+        assert stale is not None and f"git {failing} exited 128" in stale and "injected" in stale, stale
