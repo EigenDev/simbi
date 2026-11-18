@@ -14,8 +14,16 @@
 // the recovery breaks the restart equality. a cell the post-step recovery cannot land ends the
 // fold with the tile and the cell that failed.
 //
+// the acceptance order on a device, held by a kernel set whose recovery queues its status writes
+// the way a device queue does, landing them when the status reduction drains the tile's queue:
+// each tile's recovery, status and ghost fill run inside that tile's device scope, the status
+// follows the recovery, the failing cell is read in a later scope of the same tile, and a
+// failure the queue still holds at the recovery's return ends the fold. a host scan right after
+// the recovery reads the status before the writes land and accepts the step.
+//
 // run: cargo test -p symbi --test viscous_recovery_freshness
 // =============================================================================
+use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
 use symbi::regimes::substrate_newton::AdiabaticSubstrateKernelSet;
 use symbi::sim::decomp::{LocalCopy, Partition, Schedule, Topology, exchange_grid, unflatten};
@@ -331,4 +339,120 @@ fn a_cell_the_post_step_recovery_cannot_land_ends_the_fold_with_its_tile_and_cel
     let named = format!("tile 1, cell {cell:?} code ");
     assert!(failure.detail.starts_with(&named), "the failure names {:?}, not {named:?}", failure.detail);
     assert!(*stores[1].fields.cons.nrg_field().expect("nrg").view().at(cell) < 0.0, "the planted energy left the conserved state");
+}
+
+/// a kernel set on tile `device` whose recovery queues its status writes, as a device queue
+/// holds a kernel's writes until a synchronization drains it: `recovery_status` lands them,
+/// then scans. every call checks it runs inside its own tile's scope and logs itself
+struct QueuedRecovery<'a> {
+    device: usize,
+    current: &'a Cell<Option<usize>>,
+    log: &'a RefCell<Vec<String>>,
+    unrecoverable: Option<[isize; 2]>,
+    queue: RefCell<Vec<([isize; 2], f64)>>,
+}
+
+impl QueuedRecovery<'_> {
+    fn enter(&self, op: &str) {
+        assert_eq!(self.current.get(), Some(self.device), "{op} of tile {} ran outside its device scope", self.device);
+        self.log.borrow_mut().push(format!("{op} {}", self.device));
+    }
+}
+
+impl KernelSet<2, 2, HostMemory, f64> for QueuedRecovery<'_> {
+    fn flux(&self, _s: &Store, _dir: usize) {}
+    fn c2p(&self, _s: &Store) {
+        self.enter("c2p");
+        if let Some(cell) = self.unrecoverable {
+            self.queue.borrow_mut().push((cell, 2.0));
+        }
+    }
+    fn recovery_status(&self, s: &Store) -> u8 {
+        self.enter("status");
+        for (cell, code) in self.queue.borrow_mut().drain(..) {
+            s.fields.c2p_error.view_mut().set(cell, code);
+        }
+        symbi_sim::hydro_ops::scan_c2p_errors(s).0
+    }
+    fn godunov_stage(&self, _s: &Store, _dt: f64, _a0: f64, _ac: f64) {}
+    fn cfl(&self, _s: &Store) -> f64 {
+        1e-3
+    }
+    fn ghost_fill(&self, _s: &Store) {
+        self.enter("ghost_fill");
+        assert!(self.queue.borrow().is_empty(), "the ghost fill of tile {} ran before the recovery's writes landed", self.device);
+    }
+    fn snapshot(&self, _s: &Store) {}
+    fn viscous(&self, _s: &Store, _dt: f64) {
+        self.enter("viscous");
+    }
+    fn is_viscous(&self) -> bool {
+        true
+    }
+}
+
+/// a context that binds tile `k`'s device for the scope of each call and logs the scope
+struct DeviceScopes<'a> {
+    current: &'a Cell<Option<usize>>,
+    log: &'a RefCell<Vec<String>>,
+}
+
+impl StepContext<2, 2, HostMemory> for DeviceScopes<'_> {
+    fn on_tile(&self, k: usize, f: &mut dyn FnMut()) {
+        self.log.borrow_mut().push(format!("on {k}"));
+        self.current.set(Some(k));
+        f();
+        self.current.set(None);
+    }
+    fn combine_max(&mut self, local: usize) -> usize {
+        local
+    }
+    fn refresh_halos(&mut self, _stores: &[&Store], _at: RefreshAt) {
+        self.log.borrow_mut().push("refresh".to_string());
+    }
+}
+
+/// the post-step fold over two tiles whose recoveries queue their status writes, the second
+/// tile's recovery failing at `unrecoverable` when given: the fold's outcome and its log
+fn queued_fold(unrecoverable: Option<[isize; 2]>) -> (Result<(), PostStepError>, Vec<String>) {
+    let partition = two_tiles();
+    let built: Vec<(Sim, Kern)> = (0..partition.n_tiles()).map(|f| tile(&partition, f, Outer::Periodic)).collect();
+    let stores: Vec<&Store> = built.iter().map(|(s, _)| &**s).collect();
+    let (current, log) = (Cell::new(None), RefCell::new(Vec::new()));
+    let fakes: Vec<QueuedRecovery> = (0..2)
+        .map(|device| QueuedRecovery { device, current: &current, log: &log, unrecoverable: unrecoverable.filter(|_| device == 1), queue: RefCell::new(Vec::new()) })
+        .collect();
+    let kernels: Vec<&QueuedRecovery> = fakes.iter().collect();
+    let table = viscous_table(Recover::Primitives, Refresh::Halos);
+    let mut cx = DeviceScopes { current: &current, log: &log };
+    let outcome = fold_post_step_with(&table, &stores, &kernels, 1e-3, &mut cx, |_| true);
+    assert!(fakes.iter().all(|f| f.queue.borrow().is_empty()), "a recovery's queued writes never landed");
+    (outcome, log.into_inner())
+}
+
+/// every tile's recovery, status and ghost fill run in that tile's device scope, the status
+/// after the recovery and the fill after the status
+#[test]
+fn the_post_step_recovery_is_accepted_through_its_status_on_the_tiles_device() {
+    let (outcome, log) = queued_fold(None);
+    outcome.expect("two recoverable tiles");
+    let expected = [
+        "on 0", "viscous 0", "on 1", "viscous 1", "on 0", "c2p 0", "status 0", "on 0", "ghost_fill 0", "on 1", "c2p 1", "status 1", "on 1", "ghost_fill 1",
+        "refresh",
+    ];
+    assert_eq!(log, expected);
+}
+
+/// a failure the second tile's queue holds when its recovery returns ends the fold with that
+/// tile and cell; the cell is read in a later scope of the same tile, and no ghost fill follows
+#[test]
+fn a_recovery_failure_still_queued_at_its_return_ends_the_fold_with_its_tile_and_cell() {
+    let probe = tile(&two_tiles(), 1, Outer::Periodic).0;
+    let cell = [probe.geom.interior.spaces[0].lo + 3, probe.geom.interior.spaces[1].lo + 4];
+    let (outcome, log) = queued_fold(Some(cell));
+    let failure = outcome.expect_err("a failure landed by the status reduction was accepted");
+    assert_eq!(failure.phase, "viscous", "{failure:?}");
+    assert_eq!(failure.detail, format!("tile 1, cell {cell:?} code {}", symbi_hydro::c2p_result::ErrorCode(2)));
+    let expected = ["on 0", "viscous 0", "on 1", "viscous 1", "on 0", "c2p 0", "status 0", "on 0", "ghost_fill 0", "on 1", "c2p 1", "status 1", "on 1"];
+    assert_eq!(log, expected);
 }
