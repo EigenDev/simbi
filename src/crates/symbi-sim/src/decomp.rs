@@ -3555,6 +3555,9 @@ where
         }
     }
 
+    // the priming exchange is the run's startup traffic; the profile counts the steps apart from it
+    crate::driver::mark_halo_startup();
+
     // the guard ledger's run scope: the flat-decomposed driver books every tile's
     // substages on this host thread, so its scope opens here and stays open for
     // the whole march. the accepted totals are read back through it at every exit.

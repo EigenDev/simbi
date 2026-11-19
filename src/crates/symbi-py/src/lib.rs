@@ -3708,7 +3708,12 @@ fn dump_profile_if_enabled(steps: u64, n_zones: u64, window_s: f64) {
     );
     let traffic = symbi::sim::evolve::report_halo_traffic();
     if !traffic.is_empty() {
-        eprintln!("--- halo traffic over {steps} steps: strips and bytes per step from each logical device to each other ---");
+        let (startup_strips, startup_payloads) = symbi::sim::evolve::report_halo_startup();
+        let total = |rows: &[((i32, i32), (u64, u64))]| rows.iter().fold((0, 0), |sum, (_, (count, size))| (sum.0 + count, sum.1 + size));
+        let (strips, cells) = total(&startup_strips);
+        let payloads = if startup_payloads.is_empty() { (strips, 8 * cells) } else { total(&startup_payloads) };
+        eprintln!("--- halo startup, the priming exchange: {strips} strips, {} payload transfers, {} payload bytes ---", payloads.0, payloads.1);
+        eprintln!("--- halo traffic over {steps} steps, startup apart: strips and bytes per step from each logical device to each other ---");
         for ((src, dst), (strips, cells)) in traffic {
             let per_step = |count: u64| count as f64 / steps.max(1) as f64;
             eprintln!("  device {src} -> {dst}: {:.2} strips/step, {:.0} bytes/step", per_step(strips), per_step(cells * 8));

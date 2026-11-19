@@ -171,6 +171,8 @@ static HALO_TRAFFIC: std::sync::Mutex<std::collections::BTreeMap<(i32, i32), (u6
 // and the most scratch bytes its queues held at one time
 static HALO_TRANSFERS: std::sync::Mutex<std::collections::BTreeMap<(i32, i32), (u64, u64)>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+// the strips and payloads moved before the first step: the priming exchange
+static HALO_STARTUP: std::sync::Mutex<(Vec<((i32, i32), (u64, u64))>, Vec<((i32, i32), (u64, u64))>)> = std::sync::Mutex::new((Vec::new(), Vec::new()));
 static HALO_SCRATCH_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static HALO_SCRATCH_ALLOCATED_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 fn profiling() -> bool {
@@ -231,6 +233,7 @@ pub fn reset_profile() {
     PHASE_CALLS.lock().unwrap().clear();
     HALO_TRAFFIC.lock().unwrap().clear();
     HALO_TRANSFERS.lock().unwrap().clear();
+    *HALO_STARTUP.lock().unwrap() = (Vec::new(), Vec::new());
     HALO_SCRATCH_PEAK.store(0, std::sync::atomic::Ordering::Relaxed);
     HALO_SCRATCH_ALLOCATED_PEAK.store(0, std::sync::atomic::Ordering::Relaxed);
     *COVERED_MS.lock().unwrap() = 0.0;
@@ -270,6 +273,24 @@ pub fn tally_halo_strip(src: i32, dst: i32, cells: usize) {
 /// the halo traffic of the run as ((source device, destination device), (strips, cells)) rows
 pub fn report_halo_traffic() -> Vec<((i32, i32), (u64, u64))> {
     HALO_TRAFFIC.lock().unwrap().iter().map(|(k, v)| (*k, *v)).collect()
+}
+
+/// set the halo traffic booked so far aside as the run's startup, the priming exchange, so the
+/// traffic and transfer rows that follow count the steps alone
+pub fn mark_halo_startup() {
+    if !profiling() {
+        return;
+    }
+    let strips = std::mem::take(&mut *HALO_TRAFFIC.lock().unwrap()).into_iter().collect();
+    let payloads = std::mem::take(&mut *HALO_TRANSFERS.lock().unwrap()).into_iter().collect();
+    *HALO_STARTUP.lock().unwrap() = (strips, payloads);
+}
+
+/// the startup halo traffic as (strips rows, payload rows), each ((source, destination), (count,
+/// cells or bytes))
+#[allow(clippy::type_complexity)]
+pub fn report_halo_startup() -> (Vec<((i32, i32), (u64, u64))>, Vec<((i32, i32), (u64, u64))>) {
+    HALO_STARTUP.lock().unwrap().clone()
 }
 
 /// book one payload of `bytes` bytes a batching transport moved from logical device `src` to

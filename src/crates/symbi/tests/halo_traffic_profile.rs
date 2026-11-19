@@ -10,11 +10,12 @@
 //   one and the one the first axis's strips filled, which is how a corner value reaches its
 //   diagonal neighbor
 // - tiles sharing a corner alone exchange nothing directly
-// - the production march of four RK2 steps books exactly nine exchanges on every pair, the
-//   priming exchange and one per stage, each with one exchange's strips and cells, and enters
-//   the exchange phase nine times; every strip is its own payload
-// - the same march on the batched transport books the same strips and cells, one payload per
-//   directed neighbor per axis per exchange carrying all four fields' bytes, two completions
+// - the production march of four RK2 steps books the priming exchange as its startup, one
+//   exchange's strips and cells on every pair, and eight exchanges on every pair for its steps,
+//   one per stage; it enters the exchange phase nine times; every strip is its own payload
+// - the same march on the batched transport books the same strips and cells, at startup and
+//   over the steps, one payload per directed neighbor per axis per exchange carrying all four
+//   fields' bytes, two completions
 //   per exchange, a peak of payload and offset bytes in use equal to the larger axis's payloads
 //   held twice with their offsets, and an allocation that covers both axes' lanes
 //
@@ -34,7 +35,7 @@ use symbi_hydro::eos::IdealGas;
 use symbi_hydro::newtonian::Newtonian;
 use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::state::Prim;
-use symbi_sim::driver::{report_halo_scratch_allocated_peak, report_halo_scratch_peak, report_halo_traffic, report_halo_transfers, report_phase_calls, reset_profile};
+use symbi_sim::driver::{report_halo_scratch_allocated_peak, report_halo_scratch_peak, report_halo_startup, report_halo_traffic, report_halo_transfers, report_phase_calls, reset_profile};
 use symbi_sim::halo_batch::BatchedCopy;
 use symbi_xpu::{CpuSpace, HostMemory};
 
@@ -115,15 +116,17 @@ fn the_profile_books_each_strip_on_its_device_pair() {
     assert_eq!(one, expected, "one primitive exchange over the uneven 2 x 2 cut");
     assert!(!one.contains_key(&(0, 3)) && !one.contains_key(&(1, 2)), "tiles sharing a corner alone exchanged directly");
 
-    // the priming exchange and two stages of each of four steps
-    const EXCHANGES: u64 = 9;
+    // two stages of each of four steps, after the priming exchange
+    const EXCHANGES: u64 = 8;
+    let one_exchange: Vec<((i32, i32), (u64, u64))> = expected.iter().map(|(&pair, &counts)| (pair, counts)).collect();
     let whole_exchanges: BTreeMap<(i32, i32), (u64, u64)> = expected.iter().map(|(&pair, &(strips, cells))| (pair, (EXCHANGES * strips, EXCHANGES * cells))).collect();
     let entries = |phase: &str| report_phase_calls().into_iter().find(|(name, _)| *name == phase).map_or(0, |(_, count)| count);
 
     reset_profile();
     march(&partition, &schedule, &devices, &LocalCopy);
-    assert_eq!(traffic(), whole_exchanges, "the march on the strip transport");
-    assert_eq!(entries("exchange"), EXCHANGES, "the march entered the exchange phase another number of times");
+    assert_eq!(traffic(), whole_exchanges, "the steps of the march on the strip transport");
+    assert_eq!(report_halo_startup(), (one_exchange.clone(), Vec::new()), "the startup of the march on the strip transport");
+    assert_eq!(entries("exchange"), EXCHANGES + 1, "the march entered the exchange phase another number of times");
     assert!(report_halo_transfers().is_empty(), "the strip transport booked batched payloads");
 
     reset_profile();
@@ -131,8 +134,10 @@ fn the_profile_books_each_strip_on_its_device_pair() {
     assert_eq!(traffic(), whole_exchanges, "the march on the batched transport moved other strips");
     let payloads: BTreeMap<(i32, i32), (u64, u64)> = report_halo_transfers().into_iter().collect();
     let one_payload_per_exchange: BTreeMap<(i32, i32), (u64, u64)> = expected.iter().map(|(&pair, &(_, cells))| (pair, (EXCHANGES, EXCHANGES * 8 * cells))).collect();
-    assert_eq!(payloads, one_payload_per_exchange, "the batched transport's payloads and bytes per directed pair");
-    assert_eq!(entries("halo_complete"), 2 * EXCHANGES, "the batched transport completed other than once per axis per exchange");
+    assert_eq!(payloads, one_payload_per_exchange, "the batched transport's payloads and bytes per directed pair over the steps");
+    let startup_payloads: Vec<((i32, i32), (u64, u64))> = expected.iter().map(|(&pair, &(_, cells))| (pair, (1, 8 * cells))).collect();
+    assert_eq!(report_halo_startup(), (one_exchange, startup_payloads), "the startup of the march on the batched transport");
+    assert_eq!(entries("halo_complete"), 2 * (EXCHANGES + 1), "the batched transport completed other than once per axis per exchange");
     // an axis's four lanes each hold their payload packed and received, with a 4-byte offset per
     // cell: 20 bytes per cell; the first axis's pairs are (b, 2 + b), the second's (2a, 2a + 1)
     let axis_cells = |first: bool| expected.iter().filter(|(pair, _)| ((pair.0 - pair.1).abs() == 2) == first).map(|(_, counts)| counts.1).sum::<u64>();
