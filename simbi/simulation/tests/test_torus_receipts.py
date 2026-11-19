@@ -501,16 +501,17 @@ def test_launched_workers_book_the_single_grids_receipts(tmp_path: Path, run: st
     _assert_closes(launched, f"four launched workers, run {run}")
 
 
-def test_the_receipts_continue_across_changes_of_worker_count(tmp_path: Path) -> None:
+@pytest.mark.parametrize("merge", [None, "gather"])
+def test_the_receipts_continue_across_changes_of_worker_count(tmp_path: Path, merge: str | None) -> None:
     from spb_torus_analysis import read
 
     whole = _run(tmp_path / "whole", "A")
     names = [p.name for p in _numbered(whole)]
     assert len(names) >= 5
     # one grid to the first checkpoint, two workers to the next, three uneven workers to the end
-    two = _launch(tmp_path / "two", "A", workers=2, cuts=[[25], []], checkpoint=whole / names[1])
+    two = _launch(tmp_path / "two", "A", workers=2, cuts=[[25], []], checkpoint=whole / names[1], merge=merge)
     _assert_same_receipts_and_state(two / names[2], whole / names[2], "resumed on two workers")
-    three = _launch(tmp_path / "three", "A", workers=3, cuts=[[11, 30], []], checkpoint=two / names[2])
+    three = _launch(tmp_path / "three", "A", workers=3, cuts=[[11, 30], []], checkpoint=two / names[2], merge=merge)
     _assert_same_receipts_and_state(three / names[-1], whole / names[-1], "resumed on three workers after two")
     meta = read(three / names[-1])[2]
     assert torus_receipts.coverage(meta) == torus_receipts.Coverage(0, "recorded"), f"the receipts of the run cover {torus_receipts.coverage(meta)}"
@@ -563,6 +564,31 @@ def test_the_reduction_books_the_gathered_references_receipts(tmp_path: Path) ->
     for worker in (1, 2, 3):
         mine, theirs = reduced_traffic[worker], gathered_traffic[worker]
         assert mine["words_received"] == mine["rounds"], f"worker {worker} under the reduction: {mine}"
-        assert mine["peak_words"] < mine["largest_payload"] and mine["largest_payload"] < 200, f"worker {worker} under the reduction: {mine}"
-        assert theirs["peak_words"] >= 4 * 2148 and theirs["words_received"] > 20 * mine["words_received"], f"worker {worker}: {theirs} against {mine}"
-    assert reduced_traffic[0]["peak_words"] <= sum(t["largest_payload"] for t in reduced_traffic.values())
+        assert mine["peak_payload_words"] < mine["largest_payload"] and mine["largest_payload"] < 200, f"worker {worker} under the reduction: {mine}"
+        assert mine["peak_decoded_words"] == 0, f"worker {worker} under the reduction decoded parts: {mine}"
+        assert theirs["peak_payload_words"] >= 4 * 2148 and theirs["words_received"] > 20 * mine["words_received"], f"worker {worker}: {theirs} against {mine}"
+    # the coordinator holds the workers' compact parts and one stage's sums decoded: five sums of
+    # 71 words for each of the plane's four walls, the head and minima, and the sum being read
+    coordinator = reduced_traffic[0]
+    assert coordinator["peak_payload_words"] <= sum(t["largest_payload"] for t in reduced_traffic.values())
+    assert 0 < coordinator["peak_decoded_words"] <= 12 + (4 * 5 + 1) * 71, f"the coordinator under the reduction: {coordinator}"
+
+
+def test_a_correction_books_the_same_receipts_under_both_merges(tmp_path: Path) -> None:
+    from spb_torus_analysis import read
+
+    # a cell beside both cuts raised troubled at the first stage of step 30
+    inject = "trouble:30:0:24:9"
+    reduced = _launch(tmp_path / "reduced", "N", workers=4, cuts=[[25], [9]], inject=inject)
+    gathered = _launch(tmp_path / "gathered", "N", workers=4, cuts=[[25], [9]], inject=inject, merge="gather")
+    clean = _launch(tmp_path / "clean", "N", workers=4, cuts=[[25], [9]])
+    names = [p.name for p in _numbered(reduced)]
+    last = read(reduced / names[-1])[2]
+    assert torus_receipts.ledger(last).corrected_cell_stages > 0 and (24, 9) in torus_receipts.corrections(last), f"the correction never fired: {torus_receipts.corrections(last)}"
+    assert str(last["conservation_ledger"]) != str(read(clean / names[-1])[2]["conservation_ledger"]), "the correction left the clean run's receipts"
+    for name in names:
+        got, want = read(reduced / name)[2], read(gathered / name)[2]
+        for key in ("conservation_ledger", "conservation_attempted", "conservation_corrections", "conservation_window"):
+            assert str(got[key]) == str(want[key]), f"{name}: {key} under the reduction differs from the gathered reference's"
+    _assert_same_receipts_and_state(reduced / names[-1], gathered / names[-1], "a correction under the reduction against the gathered reference")
+    _assert_closes(reduced, "four launched workers with a corrected cell")
