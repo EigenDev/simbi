@@ -3932,8 +3932,52 @@ impl HaloTransport for StagedCopy {
 #[cfg(feature = "gpu")]
 struct PeerBufs {
     idx: MemoryBlock<DeviceMemory>,
-    buf: MemoryBlock<DeviceMemory>,
+    buf: PeerStrip,
     cap: usize,
+}
+
+/// the contiguous strip buffer a peer move transfers. managed memory migrates between the host
+/// and the devices that touch it; device-local memory stays resident on the device that
+/// allocated it, so a peer move into it and the scatter that follows touch pages already there
+#[cfg(feature = "gpu")]
+enum PeerStrip {
+    Managed(MemoryBlock<DeviceMemory>),
+    #[cfg(all(feature = "hip", not(feature = "cuda")))]
+    DeviceLocal(MemoryBlock<symbi_xpu::HipDeviceLocal>),
+}
+
+#[cfg(feature = "gpu")]
+impl PeerStrip {
+    /// a buffer of `n` f64 on the current device: device-local under
+    /// `SYMBI_HALO_STAGING=device-local` on a hip build, managed otherwise
+    fn for_elements(n: usize) -> Self {
+        #[cfg(all(feature = "hip", not(feature = "cuda")))]
+        if device_local_staging() {
+            return PeerStrip::DeviceLocal(MemoryBlock::for_elements::<f64>(n).expect("peer buf alloc"));
+        }
+        PeerStrip::Managed(MemoryBlock::for_elements::<f64>(n).expect("peer buf alloc"))
+    }
+
+    fn address(&mut self) -> u64 {
+        match self {
+            PeerStrip::Managed(block) => block.as_mut_ptr::<f64>() as u64,
+            #[cfg(all(feature = "hip", not(feature = "cuda")))]
+            PeerStrip::DeviceLocal(block) => block.as_mut_ptr::<f64>() as u64,
+        }
+    }
+}
+
+/// whether the peer strip buffers are device-local, read once per process
+#[cfg(all(feature = "hip", not(feature = "cuda")))]
+fn device_local_staging() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SYMBI_HALO_STAGING").is_ok_and(|v| v == "device-local"))
+}
+
+#[cfg(feature = "gpu")]
+thread_local! {
+    static PEER_BUFS: std::cell::RefCell<[Option<PeerBufs>; MAX_GPUS]> =
+        const { std::cell::RefCell::new([const { None }; MAX_GPUS]) };
 }
 
 // ensure device `dev` has staging buffers of at least `n` elements, allocated in its context.
@@ -3944,7 +3988,7 @@ fn ensure_peer_bufs(pool: &mut [Option<PeerBufs>; MAX_GPUS], dev: i32, n: usize)
         let (idx, buf) = with_device(dev, || {
             (
                 MemoryBlock::<DeviceMemory>::for_elements::<u32>(n).expect("peer idx alloc"),
-                MemoryBlock::<DeviceMemory>::for_elements::<f64>(n).expect("peer buf alloc"),
+                PeerStrip::for_elements(n),
             )
         });
         *slot = Some(PeerBufs { idx, buf, cap: n });
@@ -4004,6 +4048,8 @@ pub fn placement_record(devices: &[i32]) -> Vec<String> {
             lines.push(format!("placement: tiles {a}-{b} (devices {da}-{db}) transport {way}"));
         }
     }
+    #[cfg(all(feature = "hip", not(feature = "cuda")))]
+    lines.push(format!("placement: peer strip buffers {}", if device_local_staging() { "device-local" } else { "managed" }));
     lines
 }
 
@@ -4094,10 +4140,10 @@ impl HaloTransport for PeerCopy {
 
                 let s = pool[src_dev as usize].as_mut().unwrap();
                 let src_idx_ptr = s.idx.as_ptr::<u32>() as u64;
-                let src_buf_ptr = s.buf.as_mut_ptr::<f64>() as u64;
+                let src_buf_ptr = s.buf.address();
                 let d = pool[dst_dev as usize].as_mut().unwrap();
                 let dst_idx_ptr = d.idx.as_ptr::<u32>() as u64;
-                let dst_buf_ptr = d.buf.as_mut_ptr::<f64>() as u64;
+                let dst_buf_ptr = d.buf.address();
                 (src_idx_ptr, src_buf_ptr, dst_idx_ptr, dst_buf_ptr)
             };
 
