@@ -6890,6 +6890,7 @@ where
         || fault.perturb_face_after.is_some()
         || fault.injection.cap_dt_at.is_some()
         || fault.injection.trouble_at.is_some()
+        || fault.injection.hold_before_exchange.is_some()
         || fault.nested_contribution.is_some()
     {
         return Err("SIMBI_FABRIC_INJECT: an in-process tiled run takes reject_level alone".into());
@@ -11766,7 +11767,9 @@ struct WorkerLaunch {
 /// `reject:WORKER:STEP:STAGE` reports a stage rejection, `bad_cfl:WORKER:STEP` reports an
 /// invalid timestep candidate, `exit:WORKER:STEP` ends the process after that step as a lost
 /// node would, `face:WORKER:STEP` moves one of that worker's shared-face copies by a unit in
-/// the last place after that step so the next audit names it. `trouble:STEP:STAGE:I:J[:K]` names a global cell and no worker: whichever worker
+/// the last place after that step so the next audit names it, `hold:WORKER:STEP:STAGE:MILLIS`
+/// holds that worker ahead of that stage's halo exchange, so its strips and grants reach its
+/// peers that late. `trouble:STEP:STAGE:I:J[:K]` names a global cell and no worker: whichever worker
 /// holds the cell raises its troubled flag at that stage, so the same value drives a run on
 /// any partition. `reject_level:WORKER:STEP:LEVEL:SUBSTEP:STAGE` rejects a stage of a refined
 /// level on that worker's tiles holding the level, the substeps counted across the root step; an
@@ -11843,7 +11846,7 @@ impl LaunchFault {
         fault.injection.rejection_armed = parts[0] == "reject";
         if number(1)? as usize != me {
             match parts[0] {
-                "reject" | "reject_level" | "bad_cfl" | "exit" | "face" | "nested_contribution" => return Ok(fault),
+                "reject" | "reject_level" | "bad_cfl" | "exit" | "face" | "hold" | "nested_contribution" => return Ok(fault),
                 other => return Err(format!("SIMBI_FABRIC_INJECT: unknown fault '{other}'")),
             }
         }
@@ -11863,6 +11866,10 @@ impl LaunchFault {
             "bad_cfl" => fault.injection.invalid_cfl_at = Some(number(2)?),
             "exit" => fault.exit_after = Some(number(2)?),
             "face" => fault.perturb_face_after = Some(number(2)?),
+            "hold" => {
+                fault.injection.hold_before_exchange =
+                    Some((number(2)?, number(3)? as usize, std::time::Duration::from_millis(number(4)?)))
+            }
             other => return Err(format!("SIMBI_FABRIC_INJECT: unknown fault '{other}'")),
         }
         Ok(fault)
@@ -13225,6 +13232,9 @@ where
     }
     let RefinedLayout { n, partition, owner, placement, me, mine, patch } = layout;
     let (n, patch, me) = (*n, *patch, *me);
+    if fault.injection.hold_before_exchange.is_some() {
+        return Err("SIMBI_FABRIC_INJECT: a hold acts on the halo exchange of a flat launch".into());
+    }
     if let Some((step, level, substep, stage)) = fault.level_rejection {
         for h in tiles.iter_mut().filter(|h| h.levels.len() > level) {
             h.reject_level_once_at(step, level, substep, stage);
@@ -14902,6 +14912,16 @@ where
             std::thread::available_parallelism().map_or(0, |n| n.get()),
         );
         let _ = std::io::stderr().write_all(line.as_bytes());
+        // the tiles this worker holds under the session's placement
+        let held: Vec<String> = mine.iter().map(|flat| flat.to_string()).collect();
+        let line = format!(
+            "SIMBI launch placement: worker={}/{} tiles={} placement={:016x}\n",
+            launch.worker,
+            launch.workers,
+            held.join(","),
+            placement.digest().0
+        );
+        let _ = std::io::stderr().write_all(line.as_bytes());
     }
     let sends_per_peer_axis = exchange.sends_per_peer_axis();
     let mut fabric = {
@@ -15343,6 +15363,10 @@ where
                 audit.elapsed.as_secs_f64(),
             );
             let _ = std::io::stderr().write_all(line.as_bytes());
+            if report.exchange_holds > 0 {
+                let line = format!("SIMBI launch faults: worker={}/{} exchange_holds={}\n", launch.worker, launch.workers, report.exchange_holds);
+                let _ = std::io::stderr().write_all(line.as_bytes());
+            }
             // what moving the conservation receipts between the workers cost this one, in
             // 8-byte words; a run that books none moves none
             let r = report.receipts;
@@ -15994,7 +16018,7 @@ mod launch_fault_tests {
             let f = LaunchFault::from_spec(None, me).expect("an absent variable parses");
             let i = &f.injection;
             assert!(i.reject_at.is_empty() && i.cap_dt_at.is_none() && i.invalid_cfl_at.is_none() && i.trouble_at.is_none());
-            assert!(i.hold_before_guard.is_none() && !i.vanish_before_guard);
+            assert!(i.hold_before_guard.is_none() && !i.vanish_before_guard && i.hold_before_exchange.is_none());
             assert!(f.exit_after.is_none() && f.perturb_face_after.is_none());
             assert!(f.level_rejection.is_none() && f.nested_contribution.is_none());
         }
@@ -16007,5 +16031,17 @@ mod launch_fault_tests {
         assert!(f.level_rejection.is_none());
         let g = LaunchFault::from_spec(Some("reject_level:1:2:2:1:1"), 1).expect("parses");
         assert_eq!(g.level_rejection, Some((2, 2, 1, 1)));
+    }
+
+    /// a hold names its worker, the step and stage whose halo exchange it precedes, and its
+    /// length in milliseconds
+    #[test]
+    fn a_hold_reaches_its_worker_alone() {
+        let held = LaunchFault::from_spec(Some("hold:2:40:1:750"), 2).expect("parses");
+        assert_eq!(held.injection.hold_before_exchange, Some((40, 1, std::time::Duration::from_millis(750))));
+        assert!(!held.injection.rejection_armed && held.injection.reject_at.is_empty());
+        let other = LaunchFault::from_spec(Some("hold:2:40:1:750"), 0).expect("parses");
+        assert!(other.injection.hold_before_exchange.is_none());
+        assert!(LaunchFault::from_spec(Some("hold:2:40:1"), 2).is_err(), "a hold without its length parsed");
     }
 }

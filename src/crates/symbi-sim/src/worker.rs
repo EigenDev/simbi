@@ -68,6 +68,9 @@ pub struct Injection {
     /// end this worker's process at its retry-guard decision without a word to its peers: a
     /// peer lost while the guard's collective waits for it
     pub vanish_before_guard: bool,
+    /// hold this worker ahead of the halo exchange of (step, stage) on the step's first attempt:
+    /// its strips and its grants reach its peers late, and the peers' stage waits on them
+    pub hold_before_exchange: Option<(u64, usize, Duration)>,
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +128,8 @@ pub struct WorkerReport {
     pub halt_from_step: bool,
     /// what moving the conservation receipts between the workers cost this worker
     pub receipts: ReceiptTraffic,
+    /// the halo exchanges a test fault held this worker ahead of
+    pub exchange_holds: u64,
 }
 
 /// how the workers bring a stage's conservation receipts together
@@ -1383,6 +1388,8 @@ where
     discrete: bool,
     continuous: bool,
     audit: bool,
+    /// a test fault holds this worker ahead of this stage's halo exchange
+    hold: Option<Duration>,
     excise_passes: usize,
     deadline: Duration,
     iter: u64,
@@ -1432,6 +1439,10 @@ where
     fn refresh_halos(&mut self) -> Result<(), WorkerError> {
         let sh: Vec<&FieldStore<D, DOF, M, f64>> = self.stores.iter().map(|s| &**s).collect();
         let (tiles, devices, kernels) = (self.tiles, self.devices, self.kernels);
+        if let Some(hold) = self.hold {
+            std::thread::sleep(hold);
+            self.report.exchange_holds += 1;
+        }
         exchange_point(
             self.exchange,
             tiles,
@@ -1848,6 +1859,7 @@ where
                 discrete: has_tracers,
                 continuous: has_continuous,
                 audit: cfg.audit_every_point,
+                hold: cfg.injection.hold_before_exchange.and_then(|(at, held, hold)| (attempt == 0 && at == iter && held == stage.index).then_some(hold)),
                 excise_passes,
                 deadline,
                 iter,
