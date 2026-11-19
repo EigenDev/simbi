@@ -705,7 +705,7 @@ mod tests {
         assert!(
             disagreement(&mine, &previous, WorkerId(1))
                 .unwrap()
-                .contains("protocol 7 against 8")
+                .contains("protocol 7 against 9")
         );
         let mut table = mine.clone();
         table.identity.phase_table_digest = Digest(11);

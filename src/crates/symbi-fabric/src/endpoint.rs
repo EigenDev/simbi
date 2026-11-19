@@ -225,6 +225,11 @@ pub enum OpKind {
     /// each supplied value at its index and `ABSENT` elsewhere. no value is combined with
     /// another, so the result is independent of which worker supplied what
     Assemble = 5,
+    /// words left with the coordinator beside a word of flags: each worker supplies its flags and
+    /// any number of words, the coordinator keeps every worker's words in arrival order of the
+    /// operations until its caller takes them, and the result is the bitwise or of the flags
+    /// alone, one word whatever the number of workers
+    Deposit = 6,
 }
 
 /// the bits an assembled vector holds at an index no worker supplied
@@ -238,6 +243,7 @@ impl OpKind {
             3 => OpKind::CheckpointOpen,
             4 => OpKind::CheckpointClose,
             5 => OpKind::Assemble,
+            6 => OpKind::Deposit,
             _ => return None,
         })
     }
@@ -286,6 +292,7 @@ fn decode_op(payload: &[u8]) -> Option<(OpKind, Vec<u64>)> {
         .collect();
     let well_formed = match kind {
         OpKind::Assemble => !words.is_empty() && words.len() % 2 == 1,
+        OpKind::Deposit => !words.is_empty(),
         _ => words.len() == 1,
     };
     well_formed.then_some((kind, words))
@@ -327,6 +334,8 @@ struct Collective {
     pending: Option<(u32, OpKind)>,
     result: Option<Vec<u64>>,
     gathers: [Gather; 2],
+    /// the words each worker has deposited with the coordinator since its caller last took them
+    deposits: Vec<Vec<u64>>,
     /// results the coordinator holds back for a peer: the race-gate hook
     delay: Option<(WorkerId, Duration)>,
     held: Vec<(WorkerId, Header, Vec<u8>, Instant)>,
@@ -563,6 +572,7 @@ impl<L: Link> Fabric<L> {
                 pending: None,
                 result: None,
                 gathers: [Gather::fresh(0, workers), Gather::fresh(1, workers)],
+                deposits: vec![Vec::new(); workers],
                 delay: None,
                 held: Vec::new(),
             },
@@ -1246,7 +1256,13 @@ impl<L: Link> Fabric<L> {
                     }
                     dense
                 }
+                OpKind::Deposit => vec![scalars().fold(0, |flags, word| flags | word)],
             };
+            if kind == OpKind::Deposit {
+                for (held, words) in self.collective.deposits.iter_mut().zip(&contributions) {
+                    held.extend_from_slice(&words[1..]);
+                }
+            }
             if let Some(trace) = self.trace.as_mut() {
                 trace.event("result", u64::from(op), 0, 0);
             }
@@ -1310,6 +1326,9 @@ impl<L: Link> Fabric<L> {
     pub fn begin_collective(&mut self, kind: OpKind, value: u64) -> Result<u32, FabricError> {
         if kind == OpKind::Assemble {
             return Err(self.local("an assembled collective begins through begin_assemble"));
+        }
+        if kind == OpKind::Deposit {
+            return Err(self.local("a deposit begins through begin_deposit"));
         }
         if kind == OpKind::Min {
             let v = f64::from_bits(value);
@@ -1384,6 +1403,65 @@ impl<L: Link> Fabric<L> {
             return Ok(Some(result));
         }
         Ok(None)
+    }
+
+    /// issue a deposit: `flags` enters the bitwise or every worker receives, and `words` stay with
+    /// the coordinator. the result arrives through `collective_progress`
+    pub fn begin_deposit(&mut self, flags: u64, words: &[u64]) -> Result<u32, FabricError> {
+        let mut contribution = Vec::with_capacity(1 + words.len());
+        contribution.push(flags);
+        contribution.extend_from_slice(words);
+        self.begin_words(OpKind::Deposit, contribution)
+    }
+
+    /// the top flag of a deposit, set by a worker with words still to send
+    const DEPOSIT_CONTINUES: u64 = 1 << 63;
+
+    /// a complete deposit of `words` in frames of the session's agreed bound: one operation
+    /// carrying `flags` and as many words as a frame holds, then further operations while any
+    /// worker has words left, every worker issuing the same number. returns the bitwise or of
+    /// every worker's flags and the count of operations issued. `flags` leaves the top bit clear
+    pub fn deposit(&mut self, flags: u64, words: &[u64], deadline: Duration) -> Result<(u64, u32), FabricError> {
+        if flags & Self::DEPOSIT_CONTINUES != 0 {
+            return Err(self.local("a deposit's flags hold the bit that marks further words"));
+        }
+        let limit = self.agreed_max_payload(deadline)?;
+        // a contribution frame holds the kind byte, the flag word and the words
+        let per_frame = limit.saturating_sub(9) / 8;
+        if per_frame == 0 && !words.is_empty() {
+            return Err(self.local(format!("the frame bound {limit} carries no deposited word")));
+        }
+        let (mut sent, mut rounds, mut agreed, mut flags) = (0, 0, 0, flags);
+        loop {
+            let chunk = &words[sent..(sent + per_frame).min(words.len())];
+            sent += chunk.len();
+            let more = if sent < words.len() { Self::DEPOSIT_CONTINUES } else { 0 };
+            let op = self.begin_deposit(flags | more, chunk)?;
+            let start = Instant::now();
+            let result = loop {
+                let mark = self.advance_mark();
+                if let Some(result) = self.collective_progress()? {
+                    break result;
+                }
+                if start.elapsed() > deadline {
+                    return Err(FabricError::Deadline { phase: Deadline::Transfer, peer: None, epoch: None, pending: 1 + usize::from(op == 0) });
+                }
+                self.pause_if_idle(mark);
+            };
+            rounds += 1;
+            agreed |= result & !Self::DEPOSIT_CONTINUES;
+            flags = 0;
+            if result & Self::DEPOSIT_CONTINUES == 0 {
+                return Ok((agreed, rounds));
+            }
+        }
+    }
+
+    /// the words every worker has deposited since the last call, by worker: the coordinator's
+    /// alone holds any
+    pub fn take_deposits(&mut self) -> Vec<Vec<u64>> {
+        let workers = self.workers;
+        std::mem::replace(&mut self.collective.deposits, vec![Vec::new(); workers])
     }
 
     /// the frame bound every worker of the session honors: the smallest link bound over the

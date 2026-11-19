@@ -220,6 +220,34 @@ impl ExactSum {
         })
     }
 
+    /// append the sum's compact wire form to `out`: a head word holding the flags, the index of
+    /// the first digit sent, the count of digits sent and the sign, then those carried digits as
+    /// 32-bit words. the digits below the first one sent are zero and those above the last one
+    /// sent repeat the sign, so a sum of terms of like magnitude travels in a few words
+    pub fn to_compact_words(&self, out: &mut Vec<u64>) {
+        let words = self.to_words();
+        let negative = words[DIGITS - 1] & 0x8000_0000 != 0;
+        let fill = if negative { 0xffff_ffff } else { 0 };
+        let end = (0..DIGITS).rev().find(|&k| words[k] != fill).map_or(0, |k| k + 1);
+        let start = (0..end).find(|&k| words[k] != 0).unwrap_or(end);
+        out.push(words[DIGITS] | (start as u64) << 8 | ((end - start) as u64) << 16 | u64::from(negative) << 24);
+        out.extend_from_slice(&words[start..end]);
+    }
+
+    /// the sum at the front of `words` in the compact form and the count of words it took
+    pub fn from_compact_words(words: &[u64]) -> Result<(Self, usize), String> {
+        let head = *words.first().ok_or("an exact sum's compact form is empty")?;
+        let (flags, start, len, sign) = (head & 0xff, (head >> 8 & 0xff) as usize, (head >> 16 & 0xff) as usize, head >> 24);
+        if sign > 1 || start + len > DIGITS || words.len() < 1 + len {
+            return Err(format!("an exact sum's compact head {head:#x} over {} words names no sum", words.len()));
+        }
+        let mut full = [if sign == 1 { 0xffff_ffff } else { 0 }; Self::WORDS];
+        full[..start].fill(0);
+        full[start..start + len].copy_from_slice(&words[1..1 + len]);
+        full[DIGITS] = flags;
+        Ok((Self::from_words(&full)?, 1 + len))
+    }
+
     /// propagate carries: every digit below the top in [0, 2^32), the top digit carrying the sign
     fn carry(&mut self) {
         for k in 0..DIGITS - 1 {
@@ -370,6 +398,46 @@ mod tests {
                 sign * mantissa * 2f64.powi(exponent)
             })
             .collect()
+    }
+
+    // the compact form reads back the sum bit for bit, sign fill and flags included, and a
+    // sum of like terms travels in a handful of words
+    #[test]
+    fn the_compact_form_reads_back_every_sum() {
+        let sum = |terms: &[f64]| {
+            let mut s = ExactSum::new();
+            terms.iter().for_each(|t| s.add(*t));
+            s
+        };
+        let cases = [
+            sum(&[]),
+            sum(&[0.0]),
+            sum(&[-0.0]),
+            sum(&[1.5, 2.25e-3, -7.0]),
+            sum(&[-1.5, -2.25e-3]),
+            sum(&[1e300, -1e300, 5e-324]),
+            sum(&[-5e-324]),
+            sum(&[f64::MAX, f64::MAX]),
+            sum(&[f64::NAN, 1.0]),
+            sum(&[f64::INFINITY, -3.0]),
+            sum(&[f64::NEG_INFINITY]),
+        ];
+        let mut stream = Vec::new();
+        cases.iter().for_each(|c| c.to_compact_words(&mut stream));
+        let mut at = 0;
+        for case in &cases {
+            let (back, used) = ExactSum::from_compact_words(&stream[at..]).expect("a compact sum");
+            assert_eq!(back.to_words(), case.to_words());
+            assert_eq!(back.value().to_bits(), case.value().to_bits());
+            at += used;
+        }
+        assert_eq!(at, stream.len());
+        let mut like = Vec::new();
+        sum(&[0.125, 0.3, -0.7, 1e-3]).to_compact_words(&mut like);
+        assert!(like.len() <= 6, "a sum of like terms took {} words", like.len());
+        assert!(ExactSum::from_compact_words(&[]).is_err());
+        assert!(ExactSum::from_compact_words(&[3 << 16, 1]).is_err(), "a head naming more digits than follow");
+        assert!(ExactSum::from_compact_words(&[69 << 8 | 2 << 16, 1, 1]).is_err(), "digits past the top");
     }
 
     #[test]

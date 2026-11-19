@@ -40,8 +40,10 @@ pub const MAGIC: [u8; 4] = *b"SFAB";
 /// numbered stage k's halos 1 + k. version 7 adds the iterative pass (`round`) and the
 /// exchange within it (`op`) to the epoch, so a solve's repeated exchanges each have their own
 /// phase. version 8 widens the phase index to 32 bits, its low byte at offset 26 and its three
-/// high bytes at offsets 33..36, so a nested refined table holds more than 255 phases.
-pub const VERSION: u16 = 8;
+/// high bytes at offsets 33..36, so a nested refined table holds more than 255 phases. version 9
+/// adds the deposit collective, whose contribution carries words the coordinator keeps and whose
+/// result is one word of flags.
+pub const VERSION: u16 = 9;
 pub const HEADER_LEN: usize = 44;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,15 +219,15 @@ mod tests {
         m[0] = b'X';
         assert!(matches!(Header::decode(&m), Err(FrameError::Magic(_))));
         let mut v = bytes;
-        v[4] = 9;
+        v[4] = 10;
         assert!(matches!(Header::decode(&v), Err(FrameError::Version(_))));
         // the previous protocol versions, whose exchange-point bytes mean different points
-        for previous in [1u16, 2, 3, 4, 5, 6, 7] {
+        for previous in [1u16, 2, 3, 4, 5, 6, 7, 8] {
             let mut old = bytes;
             old[4..6].copy_from_slice(&previous.to_le_bytes());
             assert!(matches!(Header::decode(&old), Err(FrameError::Version(v)) if v == previous));
         }
-        assert_eq!(VERSION, 8, "a change of wire meaning takes a new version and a new pin");
+        assert_eq!(VERSION, 9, "a change of wire meaning takes a new version and a new pin");
         let mut k = bytes;
         k[6] = 200;
         assert!(matches!(Header::decode(&k), Err(FrameError::Kind(200))));

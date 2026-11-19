@@ -1000,6 +1000,37 @@ fn an_index_beyond_the_declared_length_is_refused_locally() {
     assert!(a.begin_assemble(3, &[(3, 0)]).unwrap_err().is_protocol());
 }
 
+// a deposit leaves each worker's words with the coordinator and returns the or of the flags
+// to both: the coordinator holds every deposit by worker until it takes them, the other worker
+// holds none, and a second deposit before the take appends
+#[test]
+fn a_deposit_stays_with_the_coordinator_and_returns_the_flags() {
+    let link = Loopback::new();
+    let (mut a, mut b) = pair2(&link);
+    let deposit = |a: &mut Fabric<Loopback>, b: &mut Fabric<Loopback>, fa: u64, wa: &[u64], fb: u64, wb: &[u64]| {
+        a.begin_deposit(fa, wa).unwrap();
+        b.begin_deposit(fb, wb).unwrap();
+        let (mut ra, mut rb) = (None, None);
+        for _ in 0..8 {
+            if ra.is_none() {
+                ra = a.collective_progress().unwrap();
+            }
+            if rb.is_none() {
+                rb = b.collective_progress().unwrap();
+            }
+        }
+        (ra.expect("the coordinator's result"), rb.expect("the worker's result"))
+    };
+    let odd = [0x7ff0_0000_0000_0001, u64::MAX, (-0.0f64).to_bits()];
+    assert_eq!(deposit(&mut a, &mut b, 0b01, &[7, 8], 0b100, &odd), (0b101, 0b101));
+    assert_eq!(deposit(&mut a, &mut b, 0, &[], 0, &[9]), (0, 0));
+    assert_eq!(a.take_deposits(), vec![vec![7, 8], vec![odd[0], odd[1], odd[2], 9]]);
+    assert_eq!(b.take_deposits(), vec![Vec::<u64>::new(), Vec::new()]);
+    assert_eq!(deposit(&mut a, &mut b, 0, &[], 0, &[]), (0, 0));
+    assert_eq!(a.take_deposits(), vec![Vec::<u64>::new(), Vec::new()], "the take emptied the table");
+    assert!(a.begin_collective(OpKind::Deposit, 1).unwrap_err().is_protocol());
+}
+
 /// the frame that carries `words` assembled words exactly: 9 bytes of kind and length and 16
 /// per (index, word) pair in a contribution, which bounds the dense result as well
 fn frame_of(words: u64) -> usize {
