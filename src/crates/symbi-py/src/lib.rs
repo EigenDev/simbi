@@ -3680,12 +3680,15 @@ fn dump_profile_if_enabled(steps: u64, n_zones: u64, window_s: f64) {
     rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     let total: f64 = rows.iter().map(|(_, ms)| ms).sum();
     let zc = (steps as f64) * (n_zones as f64);
+    let calls: std::collections::BTreeMap<&str, u64> = symbi::sim::evolve::report_phase_calls().into_iter().collect();
     eprintln!("\n--- per-phase wall time over {steps} steps (SYMBI_PROFILE) ---");
     for (name, ms) in &rows {
         let ns_zc = if zc > 0.0 { ms * 1e6 / zc } else { 0.0 };
+        let entries = calls.get(name).copied().unwrap_or(0);
         eprintln!(
-            "  {name:<18} {ms:>8.1} ms  ({:>4.1}%)   {ns_zc:.0} ns/zone-cycle",
-            100.0 * ms / total
+            "  {name:<18} {ms:>8.1} ms  ({:>4.1}%)   {ns_zc:.0} ns/zone-cycle   {:.2} calls/step",
+            100.0 * ms / total,
+            entries as f64 / steps.max(1) as f64
         );
     }
     eprintln!(
@@ -3703,6 +3706,14 @@ fn dump_profile_if_enabled(steps: u64, n_zones: u64, window_s: f64) {
         "UNATTRIBUTED",
         window - covered
     );
+    let traffic = symbi::sim::evolve::report_halo_traffic();
+    if !traffic.is_empty() {
+        eprintln!("--- halo traffic over {steps} steps: strips and bytes per step from each logical device to each other ---");
+        for ((src, dst), (strips, cells)) in traffic {
+            let per_step = |count: u64| count as f64 / steps.max(1) as f64;
+            eprintln!("  device {src} -> {dst}: {:.2} strips/step, {:.0} bytes/step", per_step(strips), per_step(cells * 8));
+        }
+    }
 }
 
 /// set the live monitor's benchmark row + progress bar without rendering — the

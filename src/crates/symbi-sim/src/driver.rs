@@ -159,6 +159,14 @@ static PHASE_MS: std::sync::Mutex<std::collections::BTreeMap<&'static str, f64>>
 // the wall time some phase was open on a timing thread: the outermost intervals alone, so a phase
 // nested inside another counts once here however the per-phase rows overlap
 static COVERED_MS: std::sync::Mutex<f64> = std::sync::Mutex::new(0.0);
+// how often each phase was entered: a phase that wraps one device submission or one device wait
+// counts the submissions and waits of the run
+static PHASE_CALLS: std::sync::Mutex<std::collections::BTreeMap<&'static str, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+// the halo strips moved from one logical device to another, as (strips, cells) per (source,
+// destination) pair
+static HALO_TRAFFIC: std::sync::Mutex<std::collections::BTreeMap<(i32, i32), (u64, u64)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 fn profiling() -> bool {
     *PROFILE_ON.get_or_init(|| std::env::var("SYMBI_PROFILE").is_ok())
 }
@@ -205,6 +213,7 @@ fn timed_once<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
     let ms = t0.elapsed().as_secs_f64() * 1e3;
     drop(open);
     *PHASE_MS.lock().unwrap().entry(name).or_insert(0.0) += ms;
+    *PHASE_CALLS.lock().unwrap().entry(name).or_insert(0) += 1;
     if outermost {
         *COVERED_MS.lock().unwrap() += ms;
     }
@@ -213,6 +222,8 @@ fn timed_once<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
 /// clear the per-phase profile accumulator (call after warmup).
 pub fn reset_profile() {
     PHASE_MS.lock().unwrap().clear();
+    PHASE_CALLS.lock().unwrap().clear();
+    HALO_TRAFFIC.lock().unwrap().clear();
     *COVERED_MS.lock().unwrap() = 0.0;
 }
 /// the wall time, in milliseconds, inside at least one open phase: the window less this is the
@@ -228,6 +239,28 @@ pub fn report_profile() -> Vec<(&'static str, f64)> {
         .iter()
         .map(|(k, v)| (*k, *v))
         .collect()
+}
+
+/// the entries of each profiled phase as (phase, count) pairs
+pub fn report_phase_calls() -> Vec<(&'static str, u64)> {
+    PHASE_CALLS.lock().unwrap().iter().map(|(k, v)| (*k, *v)).collect()
+}
+
+/// book one halo strip of `cells` cells moved from logical device `src` to `dst`; a no-op with
+/// the profile off
+pub fn tally_halo_strip(src: i32, dst: i32, cells: usize) {
+    if !profiling() {
+        return;
+    }
+    let mut traffic = HALO_TRAFFIC.lock().unwrap();
+    let pair = traffic.entry((src, dst)).or_insert((0, 0));
+    pair.0 += 1;
+    pair.1 += cells as u64;
+}
+
+/// the halo traffic of the run as ((source device, destination device), (strips, cells)) rows
+pub fn report_halo_traffic() -> Vec<((i32, i32), (u64, u64))> {
+    HALO_TRAFFIC.lock().unwrap().iter().map(|(k, v)| (*k, *v)).collect()
 }
 
 /// `c_{k+1} = ac*(c_k + 1)` — euler -> [1]; rk2 -> [1, 1]; rk3 -> [1, 1/2, 1].

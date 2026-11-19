@@ -146,6 +146,26 @@ impl MessageTransport for MessageQueue {
     }
 }
 
+/// a transport that books every strip it moves into the run's halo traffic profile, then hands
+/// the strip to `self.0`. the drivers wrap their transport in it, so the strips and cells per
+/// device pair are counted the same way whichever transport moves them
+pub struct Tallied<'a, T>(pub &'a T);
+
+impl<T: HaloTransport> HaloTransport for Tallied<'_, T> {
+    fn copy_region<const D: usize, M: MemorySpace>(
+        &self,
+        src: &Field<f64, D, M>,
+        src_region: &Domain<D>,
+        dst: &Field<f64, D, M>,
+        dst_region: &Domain<D>,
+        src_dev: i32,
+        dst_dev: i32,
+    ) {
+        crate::driver::tally_halo_strip(src_dev, dst_dev, src_region.volume());
+        self.0.copy_region(src, src_region, dst, dst_region, src_dev, dst_dev)
+    }
+}
+
 /// the proven in-process transport: a direct view-to-view copy.
 pub struct LocalCopy;
 
@@ -3401,6 +3421,8 @@ where
     symbi_geometry::Cartesian: symbi_geometry::Metric<f64, D>,
 {
     crate::retry_guard::assert_one_retry_exclusion(stores.iter().map(|s| &s.retry_exclusion));
+    // every strip of the march is booked in the halo traffic profile
+    let transport = &Tallied(transport);
     let counts = schedule.counts();
     assert_cut_axes_declare_cuts(stores.iter().map(|s| &s.boundaries), counts);
     let stages = ts.stages();
@@ -3912,12 +3934,6 @@ struct PeerBufs {
     idx: MemoryBlock<DeviceMemory>,
     buf: MemoryBlock<DeviceMemory>,
     cap: usize,
-}
-
-#[cfg(feature = "gpu")]
-thread_local! {
-    static PEER_BUFS: std::cell::RefCell<[Option<PeerBufs>; MAX_GPUS]> =
-        const { std::cell::RefCell::new([const { None }; MAX_GPUS]) };
 }
 
 // ensure device `dev` has staging buffers of at least `n` elements, allocated in its context.
