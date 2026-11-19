@@ -17,6 +17,9 @@
 // - with a cell made unrecoverable on a worker other than the coordinator, which writes the
 //   checkpoints, the attempted totals count the rejected stages, the accepted totals leave them
 //   out, and they equal the references' under the same rejection
+// - the rejection is read from the step transaction: one rejected attempt on every worker and a
+//   halved second timestep. the attempted totals hold the wall parts of the tiles that finished
+//   the rejected stage: none on one grid, the other tiles' on tiles and workers
 // - with a cell raised troubled on one worker, the corrected cells reach the coordinator's
 //   counts, and that worker alone sends cell words; a clean run sends none
 // - with the azimuthal shear acting through continued radial walls, the coordinator holds the
@@ -163,6 +166,10 @@ struct Receipts {
     traffic: [u64; 8],
     /// a worker's time in collectives, in nanoseconds
     collectives: u64,
+    /// the timestep of every accepted step, in order
+    timesteps: Vec<f64>,
+    /// the attempts the step transaction rejected, where the driver reports them
+    rejections: Option<u64>,
 }
 
 fn ledger_hex(ledger: &ConservationLedger) -> String {
@@ -277,20 +284,28 @@ macro_rules! plane_suite {
                     sim.immersed = None;
                     let mut hier = Hierarchy::single(sim, kernels).with_bodies(point_mass());
                     hier.prime();
-                    hier.evolve_with_callback(10.0, 1, |h| if h.levels[0].state.iteration >= STEPS { ControlFlow::Break(()) } else { ControlFlow::Continue(()) })
-                        .expect("the single hierarchy");
+                    let mut timesteps = Vec::new();
+                    hier.evolve_with_callback(10.0, 1, |h| {
+                        timesteps.push(h.levels[0].state.dt);
+                        if h.levels[0].state.iteration >= STEPS { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+                    })
+                    .expect("the single hierarchy");
                     assert!(hier.crash.is_none(), "{arm:?}: the single hierarchy stopped: {:?}", hier.crash);
                     let (attempted, accepted) = ledger_report();
                     let mut state = vec![0u64; 5 * NI * NJ];
                     state_into(&whole, &[0], &[&*hier.levels[0].state], &mut state);
-                    Receipts { accepted, attempted, corrections: corrections_report(), state, totals: None, traffic: [0; 8], collectives: 0 }
+                    Receipts { accepted, attempted, corrections: corrections_report(), state, totals: None, traffic: [0; 8], collectives: 0, timesteps, rejections: None }
                 })
             }
 
             /// `STEPS` steps of the production tiled march of one process over the uneven cuts
             pub fn tiled(arm: Arm, totals: fn(&Store) -> [f64; 2]) -> Receipts {
+                tiled_over(uneven(), arm, totals)
+            }
+
+            /// `STEPS` steps of the production tiled march of one process over `partition`
+            pub fn tiled_over(partition: Partition<2>, arm: Arm, totals: fn(&Store) -> [f64; 2]) -> Receipts {
                 on_a_run_thread(move || {
-                    let partition = uneven();
                     let n = partition.n_tiles();
                     let (mut sims, kernel_sets): (Vec<_>, Vec<_>) = (0..n).map(|flat| tile!(&partition, flat, arm)).unzip();
                     let schedule = Schedule::open(partition.counts(), sims[0].geom.ng);
@@ -299,9 +314,13 @@ macro_rules! plane_suite {
                     let start = sum(&sims);
                     let kernels: Vec<_> = kernel_sets.iter().collect();
                     let mut steps = 0;
+                    let mut timesteps = Vec::new();
                     {
                         let mut stores: Vec<&mut Store> = sims.iter_mut().map(|s| &mut **s).collect();
-                        evolve_scheduled(&mut stores, &kernels, &schedule, &devices, Timestepping::Rk2, 0.0, 10.0, 1, &LocalCopy, |iteration, _, _| {
+                        evolve_scheduled(&mut stores, &kernels, &schedule, &devices, Timestepping::Rk2, 0.0, 10.0, 1, &LocalCopy, |iteration, _, stores| {
+                            if iteration > steps {
+                                timesteps.push(stores[0].dt);
+                            }
                             steps = iteration;
                             if iteration >= STEPS { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
                         });
@@ -312,7 +331,7 @@ macro_rules! plane_suite {
                     let flats: Vec<usize> = (0..n).collect();
                     let stores: Vec<&Store> = sims.iter().map(|s| &**s).collect();
                     state_into(&partition, &flats, &stores, &mut state);
-                    Receipts { accepted, attempted, corrections: corrections_report(), state, totals: Some((start, sum(&sims))), traffic: [0; 8], collectives: 0 }
+                    Receipts { accepted, attempted, corrections: corrections_report(), state, totals: Some((start, sum(&sims))), traffic: [0; 8], collectives: 0, timesteps, rejections: None }
                 })
             }
 
@@ -379,7 +398,7 @@ macro_rules! plane_suite {
                     let mut bytes = Vec::new();
                     bytes.extend_from_slice(&u64::MAX.to_le_bytes());
                     std::fs::write(&out, bytes).unwrap();
-                    println!("RECEIPTS steps={STEPS} rejections=0 accepted={} attempted={} corrections= traffic=0,0,0,0,0,0,0,0 collectives=0", ledger_hex(&ledger_report().1), ledger_hex(&ledger_report().0));
+                    println!("RECEIPTS steps={STEPS} rejections=0 accepted={} attempted={} corrections= traffic=0,0,0,0,0,0,0,0 collectives=0 dts=", ledger_hex(&ledger_report().1), ledger_hex(&ledger_report().0));
                     return Ok(());
                 }
                 let report = {
@@ -406,7 +425,7 @@ macro_rules! plane_suite {
                 let cells: Vec<String> = corrections_report().iter().map(|(c, count)| format!("{}:{}:{}:{count}", c[0], c[1], c[2])).collect();
                 let t = report.receipts;
                 println!(
-                    "RECEIPTS steps={} rejections={} accepted={} attempted={} corrections={} traffic={},{},{},{},{},{},{},{} collectives={}",
+                    "RECEIPTS steps={} rejections={} accepted={} attempted={} corrections={} traffic={},{},{},{},{},{},{},{} collectives={} dts={}",
                     report.steps,
                     report.rejections,
                     ledger_hex(&accepted),
@@ -420,7 +439,8 @@ macro_rules! plane_suite {
                     t.largest_payload,
                     t.cell_words_sent,
                     t.peak_decoded_words,
-                    report.timing.collectives.as_nanos()
+                    report.timing.collectives.as_nanos(),
+                    report.dt_sequence.iter().map(|dt| format!("{:016x}", dt.to_bits())).collect::<Vec<_>>().join(",")
                 );
                 match report.halt {
                     Some(cause) => Err(WorkerError::Numerics(format!("halted: {cause}"))),
@@ -573,6 +593,8 @@ fn launch(test: &str, plane: &str, arm: Arm, layout: &Layout, merge: Merge, fram
             totals: None,
             traffic: counts.try_into().expect("eight counts"),
             collectives: field("collectives").parse().unwrap(),
+            timesteps: field("dts").split(',').filter(|w| !w.is_empty()).map(|w| f64::from_bits(u64::from_str_radix(w, 16).unwrap())).collect(),
+            rejections: Some(field("rejections").parse().unwrap()),
         });
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -692,13 +714,105 @@ fn a_rejection_away_from_the_coordinator_leaves_the_accepted_receipts() {
             "sphere" => (sphere::hierarchy(Arm::Rejected), sphere::tiled(Arm::Rejected, no_totals)),
             _ => (cylinder::hierarchy(Arm::Rejected), cylinder::tiled(Arm::Rejected, no_totals)),
         };
-        // the coordinator, worker 0, holds none of the rejected cell's tile
+        // the coordinator, worker 0, holds none of the rejected cell's tile. the step transaction
+        // rejected one attempt on every worker, and the retried second step took half the clean
+        // run's timestep
         let held = assert_workers_book_the_references(test, plane, Arm::Rejected, &production, &tiles);
-        let coordinator = &held[0];
-        assert!(coordinator.attempted.stages > coordinator.accepted.stages, "{plane}: no attempt was rejected: {} attempted and {} accepted stages", coordinator.attempted.stages, coordinator.accepted.stages);
-        let (attempted, accepted) = (coordinator.attempted.total_outflow(), coordinator.accepted.total_outflow());
-        assert_ne!(attempted.mass.to_bits(), accepted.mass.to_bits(), "{plane}: the rejected attempt booked no wall mass of its own");
+        let clean = match plane {
+            "sphere" => sphere::hierarchy(Arm::Clean),
+            _ => cylinder::hierarchy(Arm::Clean),
+        };
+        assert!(held.iter().all(|worker| worker.rejections == Some(1)), "{plane}: the workers report the rejections {:?}", held.iter().map(|w| w.rejections).collect::<Vec<_>>());
+        for run in [&production, &tiles, &held[0]] {
+            assert_eq!(run.timesteps[0].to_bits(), clean.timesteps[0].to_bits(), "{plane}: the first step");
+            assert_eq!(run.timesteps[1].to_bits(), (0.5 * clean.timesteps[1]).to_bits(), "{plane}: the second step took {:e} against the clean run's {:e}", run.timesteps[1], clean.timesteps[1]);
+        }
     }
+}
+
+/// the outward wall mass the rejected attempts booked, by wall: the attempted totals less the
+/// accepted ones
+fn rejected_wall_mass(run: &Receipts) -> [[f64; 2]; 2] {
+    std::array::from_fn(|axis| std::array::from_fn(|side| run.attempted.outflow[axis][side].mass - run.accepted.outflow[axis][side].mass))
+}
+
+// one physical rejection, the cell `BESIDE_THE_CUTS` made unrecoverable in the first attempt of
+// the second step, on one grid, on tiles and on launched workers. the step transaction rejects
+// exactly one attempt in each, and the accepted totals agree bit for bit. the attempted totals
+// hold what the tiles that finished the rejected stage booked: a tile that asks for the retry
+// stops ahead of its wall transport, so one grid books nothing of the stage and counts no stage
+// for it, and tiles book the walls of the tiles away from the cell and count one stage. the
+// rejecting tile's minima, booked ahead of its recovery, enter the attempted totals everywhere.
+// the attempted stage count therefore says how many stages booked some wall part, and the count
+// of retries is the transaction's
+#[test]
+fn a_rejected_stage_books_the_walls_of_the_tiles_that_finished_it() {
+    if in_worker_role() {
+        worker_main();
+    }
+    let test = "a_rejected_stage_books_the_walls_of_the_tiles_that_finished_it";
+    let one = sphere::hierarchy(Arm::Rejected);
+    let clean = sphere::hierarchy(Arm::Clean);
+    let retried = |run: &Receipts| run.timesteps[1].to_bits() == (0.5 * clean.timesteps[1]).to_bits() && run.timesteps[0].to_bits() == clean.timesteps[0].to_bits();
+    assert!(retried(&one), "one grid took the timesteps {:?} against the clean run's {:?}; no attempt was rejected", one.timesteps, clean.timesteps);
+    // the attempted and the accepted wall totals of the same stages agree to the roundoff of
+    // their different orders of accumulation, stage by stage against step by step
+    let within_roundoff = |run: &Receipts, axis: usize, side: usize| {
+        let (attempted, accepted) = (run.attempted.outflow[axis][side].mass, run.accepted.outflow[axis][side].mass);
+        (attempted - accepted).abs() <= 8.0 * STEPS as f64 * U * accepted.abs()
+    };
+    // one grid: the rejecting grid is the whole stage. it stops ahead of its wall transport, so
+    // the attempted totals count no stage for it and hold the accepted wall transport; its
+    // minima, booked ahead of the recovery, record the unrecoverable state
+    assert_eq!(one.attempted.stages, 2 * STEPS, "one grid counted the stage it rejected");
+    assert!(within_roundoff(&one, 0, 0) && within_roundoff(&one, 0, 1), "one grid booked wall transport of the stage it rejected: {:?}", rejected_wall_mass(&one));
+    assert!(one.accepted.lowest_specific_internal.value > 0.0);
+    assert!(one.attempted.lowest_specific_internal.value < 0.0 && one.attempted.lowest_specific_internal.cell[..2] == BESIDE_THE_CUTS, "the attempted minima {:?}", one.attempted.lowest_specific_internal);
+
+    // the uneven 2 x 2 tiles: the cell's tile owns the low radial wall above the polar cut. the
+    // three tiles that finished book the high radial wall whole and the low one below the cut
+    let tiles = sphere::tiled(Arm::Rejected, no_totals);
+    assert!(retried(&tiles));
+    assert_eq!(bits(&tiles.accepted), bits(&one.accepted), "the tiles' accepted receipts under the rejection");
+    assert_eq!(tiles.attempted.stages, 2 * STEPS + 1, "the rejected stage counts once: {} attempted stages", tiles.attempted.stages);
+    let on_tiles = rejected_wall_mass(&tiles);
+    assert!(!within_roundoff(&tiles, 0, 0) && !within_roundoff(&tiles, 0, 1), "the tiles that finished booked no radial wall mass in the rejected stage: {on_tiles:?}");
+    assert_eq!(tiles.attempted.lowest_specific_internal, one.attempted.lowest_specific_internal, "the rejecting tile's minima");
+
+    // two tiles cut radially, the cell's tile owning the whole low radial wall: the rejected
+    // stage books the high radial wall and nothing of the low one, and still counts one stage
+    let radial = Partition::explicit([NI, NJ], [vec![10], Vec::new()]).unwrap();
+    let split = sphere::tiled_over(radial, Arm::Rejected, no_totals);
+    assert!(retried(&split));
+    assert_eq!(bits(&split.accepted), bits(&one.accepted), "the radial tiles' accepted receipts under the rejection");
+    assert_eq!(split.attempted.stages, 2 * STEPS + 1);
+    let on_split = rejected_wall_mass(&split);
+    assert!(within_roundoff(&split, 0, 0), "the rejecting tile booked its wall: {on_split:?}");
+    assert_eq!(split.attempted.outflow[0][1].mass.to_bits(), tiles.attempted.outflow[0][1].mass.to_bits(), "the high radial wall of the rejected stage, booked whole in both layouts");
+    assert_ne!(split.attempted.outflow[0][0].mass.to_bits(), tiles.attempted.outflow[0][0].mass.to_bits(), "the low radial wall, booked in part by the 2 x 2 tiles alone");
+
+    // launched workers, the cell's tile away from the coordinator: one rejection on every worker,
+    // the tiles' accepted and attempted totals on the coordinator under both merges
+    for layout in placements() {
+        for merge in [Merge::Reduce, Merge::Gather] {
+            let held = launch(test, "sphere", Arm::Rejected, &layout, merge, WIDE);
+            assert!(held.iter().all(|worker| worker.rejections == Some(1)), "{merge:?}: the workers report the rejections {:?}", held.iter().map(|w| w.rejections).collect::<Vec<_>>());
+            assert!(retried(&held[0]));
+            assert_eq!(bits(&held[0].accepted), bits(&one.accepted), "{merge:?}, placement {:?}: the coordinator's accepted receipts", layout.owner);
+            assert_eq!(bits(&held[0].attempted), bits(&tiles.attempted), "{merge:?}, placement {:?}: the coordinator's attempted receipts", layout.owner);
+        }
+    }
+    eprintln!(
+        "REJECTED STAGE sphere: retry votes one grid 1 (timestep halved), tiles 1, workers 1; attempted stages one grid {}, 2 x 2 tiles {}, radial tiles {} of {} accepted; rejected-stage wall mass (r low, r high): one grid [0, 0], 2 x 2 tiles [{:e}, {:e}], radial tiles [{:e}, {:e}]",
+        one.attempted.stages,
+        tiles.attempted.stages,
+        split.attempted.stages,
+        one.accepted.stages,
+        on_tiles[0][0],
+        on_tiles[0][1],
+        on_split[0][0],
+        on_split[0][1],
+    );
 }
 
 #[test]

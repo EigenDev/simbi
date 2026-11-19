@@ -11,7 +11,7 @@
 //   is as large as through the wall, and the state equals one tile's
 // - with a cell beside both cuts raised troubled, the correction fires and the receipts book
 //   the corrected fluxes: the totals differ from the clean run's and equal the references'
-// - with one attempt of a step made unrecoverable, the attempted totals count stages the
+// - with one attempt of a step made unrecoverable, the attempted totals count the stage the
 //   accepted totals leave out, and the accepted totals equal the references' under the same
 //   rejection
 // - with the azimuthal shear acting through continued radial walls, the viscous torque, work,
@@ -282,7 +282,9 @@ fn the_correction_beside_the_cuts_books_the_corrected_fluxes() {
 #[test]
 fn a_rejected_attempt_books_nothing_into_the_accepted_totals() {
     let rejected = assert_partition_independent(Arm::Rejected);
-    assert!(rejected.attempted.stages > rejected.accepted.stages, "no attempt was rejected: {} attempted and {} accepted stages", rejected.attempted.stages, rejected.accepted.stages);
+    // the three tiles away from the unrecoverable cell finished the rejected stage and booked
+    // their wall parts into the attempted totals, which count the stage once
+    assert_eq!(rejected.attempted.stages, rejected.accepted.stages + 1, "the tiles that finished the rejected stage booked {} attempted against {} accepted stages", rejected.attempted.stages, rejected.accepted.stages);
     let (attempted, accepted) = (rejected.attempted.total_outflow(), rejected.accepted.total_outflow());
     assert_ne!(attempted.mass.to_bits(), accepted.mass.to_bits(), "the rejected attempt booked no wall mass of its own");
 }

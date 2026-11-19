@@ -10431,6 +10431,9 @@ fn with_conservation_ledger(meta: Metadata) -> Metadata {
     // the final checkpoint follows the march, after the scope has closed on this run thread; a
     // checkpoint written before the scope opens carries the totals the run starts from
     let accepted = symbi_sim::conservation_ledger::carried().expect("a run that books receipts carries totals");
+    // the attempted totals are a partial diagnostic: beside the accepted stages they hold the wall
+    // parts the tiles that finished a rejected stage booked, so their stage count follows the
+    // partition and counts no retries
     let (attempted, _) = symbi_sim::conservation_ledger::ledger_report();
     let hex = |l| symbi_sim::conservation_ledger::to_values(l).iter().map(|v: &f64| format!("{:016x}", v.to_bits())).collect::<Vec<_>>().join(" ");
     let words = hex(&accepted);

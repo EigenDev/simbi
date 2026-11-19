@@ -66,7 +66,10 @@ class Ledger:
 
 def ledger(meta: dict, key: str = "conservation_ledger") -> Ledger | None:
     """the checkpoint's production ledger, None where the run booked none. the key
-    "conservation_attempted" gives this process's attempted totals, rejected attempts included"""
+    "conservation_attempted" gives this process's attempted totals: the accepted stages and the
+    wall parts the tiles that finished a rejected stage booked. a tile that asks for the retry
+    books its minima and none of its walls, so these totals are a partial diagnostic and their stage count
+    follows the partition; the launch summary's `rejections` counts the retries"""
     text = meta.get(key)
     if text is None:
         return None

@@ -158,15 +158,18 @@ pub struct ReceiptTraffic {
     pub rounds: u64,
     /// those among them issued for the receipts alone; the rest carried a vote the stage takes anyway
     pub added_rounds: u64,
-    /// words this worker put on the link in those operations
+    /// the words of collective payload and flags this worker contributed to those operations:
+    /// the stage votes with their parts and the viscous receipt's sums. the transport's frame
+    /// headers come on top
     pub words_sent: u64,
-    /// words this worker received in them
+    /// the words of collective results this worker received in them, frame headers apart
     pub words_received: u64,
     /// the most words of receipt payload this worker held at once in the form that travels: its
     /// own part and, on a worker that merges, every part it received
     pub peak_payload_words: u64,
     /// the most words of sums, minima and cells this worker held decoded at once while merging
-    /// parts: the stage or receipt being merged and the one sum being read into it
+    /// parts: the stage or receipt being merged and the one sum being read into it. calculated
+    /// from the lengths of those contents, apart from spare capacity and allocator overhead
     pub peak_decoded_words: u64,
     /// the most words this worker sent in the operations of one stage or one viscous receipt
     pub largest_payload: u64,

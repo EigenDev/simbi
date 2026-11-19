@@ -31,6 +31,15 @@
 // a partition of the grid books what the grid books, bit for bit. a kernel set whose wall sums
 // round as they accumulate books rounded rates, which stand for one part alone.
 //
+// beside the accepted totals the book keeps attempted totals: every stage part any tile booked,
+// those of rejected attempts included. they are a partial diagnostic of the attempts. a tile that
+// asks for a retry has booked its minima and stops ahead of its wall transport and its corrected
+// cells, so a rejected stage holds the walls of the tiles that finished it: none on one grid,
+// the other tiles' on a partition. the attempted totals add each stage as it closes and the
+// accepted ones each step as it commits, so the two agree on the same stages to roundoff. the attempted stage
+// count rises once for a stage in which some tile booked a wall part, so it follows the
+// partition; the count of rejected attempts is the step transaction's, which the drivers report.
+//
 // ownership follows the projection ledger: the book is thread-local, a run opens a scope on its
 // execution thread, and the folds book only while a scope is open. the single grid and the flat
 // tiles of one process open one; a run shape that books nothing declares its receipts absent.
@@ -814,9 +823,11 @@ impl StageMerge {
         Ok(())
     }
 
-    /// the words the merge holds decoded: its head and minima, five sums in their full digits
-    /// for each wall some part touched, and the corrected cells. the count of parts leaves it
-    /// unchanged; one further sum is decoded at a time while a part folds
+    /// the words the merge holds decoded, calculated from the lengths of its contents: its head
+    /// and minima, five sums in their full digits for each wall some part touched, and the
+    /// corrected cells. spare vector capacity and the allocator's overhead lie outside the count.
+    /// the count of parts leaves it unchanged; one further sum is decoded at a time while a part
+    /// folds
     pub fn decoded_words(&self) -> usize {
         12 + self.stage.sums.len() * 5 * ExactSum::WORDS + 3 * self.stage.corrected.as_ref().map_or(0, Vec::len)
     }
@@ -974,7 +985,9 @@ pub fn step_discard() {
     CORRECTIONS.with(|c| c.borrow_mut().pending.clear());
 }
 
-/// this thread's (attempted, accepted) totals, queryable during a run and after its scope closes
+/// this thread's (attempted, accepted) totals, queryable during a run and after its scope closes.
+/// the accepted totals describe the solution. the attempted totals add the parts the tiles that
+/// finished a rejected stage booked, a partial diagnostic whose stage count follows the partition
 pub fn ledger_report() -> (ConservationLedger, ConservationLedger) {
     BOOK.with(|cell| {
         let b = cell.get();
