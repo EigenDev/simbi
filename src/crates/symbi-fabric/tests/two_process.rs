@@ -115,6 +115,9 @@ struct Scenario {
     /// two workers run many axis phases of several small transfers each way and report the
     /// mean phase cost with the waiting-loop counters
     exchange: bool,
+    /// every worker leaves this many words with the coordinator in each of many deposits, after
+    /// as many plain votes, and reports the mean cost of each
+    deposit_words: usize,
 }
 
 impl Scenario {
@@ -133,6 +136,7 @@ impl Scenario {
             expect_partial_writes: env_u64("W_EXPECT_PARTIAL_WRITES", 0) == 1,
             expect_partial_reads: env_u64("W_EXPECT_PARTIAL_READS", 0) == 1,
             expect_early_grant: env_u64("W_EXPECT_EARLY_GRANT", 0) == 1,
+            deposit_words: env_u64("W_DEPOSIT_WORDS", 0) as usize,
             race: env_u64("W_RACE", 0) == 1,
             latency: env_u64("W_LATENCY", 0) == 1,
             blocks: env_u64("W_BLOCKS", 0) == 1,
@@ -328,6 +332,64 @@ fn run_latency(
     fabric.finish(TRANSFER_DEADLINE)
 }
 
+const DEPOSIT_ROUNDS: u32 = 400;
+
+/// the word worker `from` deposits at `index` in `round`
+fn deposit_word(from: u32, round: u32, index: usize) -> u64 {
+    (u64::from(from) << 48) | (u64::from(round) << 24) | index as u64
+}
+
+/// the deposit scenario: `DEPOSIT_ROUNDS` plain votes, then as many deposits in which every
+/// worker leaves the same number of words with the coordinator. the coordinator checks every
+/// word of every worker in every round and records the most payload words it held at once; each
+/// worker prints the mean cost of a vote and of a deposit
+fn run_deposits(s: &Scenario, fabric: &mut Fabric<symbi_fabric::TcpLink>) -> Result<(), FabricError> {
+    let n = s.workers as usize;
+    let start = Instant::now();
+    for _ in 0..DEPOSIT_ROUNDS {
+        fabric.collective(OpKind::Any, 0, TRANSFER_DEADLINE)?;
+    }
+    let vote = start.elapsed().as_secs_f64() / f64::from(DEPOSIT_ROUNDS);
+    let mut payload = vec![0u64; s.deposit_words];
+    let (mut peak, mut total) = (0usize, 0usize);
+    let start = Instant::now();
+    for round in 0..DEPOSIT_ROUNDS {
+        for (index, word) in payload.iter_mut().enumerate() {
+            *word = deposit_word(s.me.0, round, index);
+        }
+        let (flags, operations) = fabric.deposit(u64::from(s.me.0 == 1), &payload, TRANSFER_DEADLINE)?;
+        if flags != 1 || operations != 1 {
+            eprintln!("round {round}: the deposit returned the flags {flags} in {operations} operations");
+            std::process::exit(4);
+        }
+        if fabric.is_coordinator() {
+            let held = fabric.take_deposits();
+            let words: usize = held.iter().map(Vec::len).sum();
+            peak = peak.max(words);
+            total += words;
+            for (from, part) in held.iter().enumerate() {
+                if part.len() != s.deposit_words || part.iter().enumerate().any(|(index, word)| *word != deposit_word(from as u32, round, index)) {
+                    eprintln!("round {round}: worker {from}'s deposit arrived as {} words or with other contents", part.len());
+                    std::process::exit(4);
+                }
+            }
+        } else if fabric.take_deposits().iter().any(|part| !part.is_empty()) {
+            eprintln!("round {round}: a worker other than the coordinator holds deposits");
+            std::process::exit(4);
+        }
+    }
+    let deposit = start.elapsed().as_secs_f64() / f64::from(DEPOSIT_ROUNDS);
+    println!(
+        "DEPOSIT worker={} workers={n} words={} vote_us={:.1} deposit_us={:.1} coordinator_words_per_operation={} coordinator_peak_words={peak}",
+        s.me.0,
+        s.deposit_words,
+        vote * 1e6,
+        deposit * 1e6,
+        total / DEPOSIT_ROUNDS as usize,
+    );
+    fabric.finish(TRANSFER_DEADLINE)
+}
+
 const EXCHANGE_EACH_WAY: u32 = 8;
 const EXCHANGE_VALUES: usize = 32;
 const EXCHANGE_ROUNDS: u32 = 2000;
@@ -480,6 +542,9 @@ fn run_phases(
     }
     if s.latency {
         return run_latency(s, fabric);
+    }
+    if s.deposit_words > 0 {
+        return run_deposits(s, fabric);
     }
     if s.blocks {
         return run_blocks(s, fabric);
@@ -1114,6 +1179,40 @@ fn small_transfer_phase_cost_on_the_loopback() {
 }
 
 /// the loopback floor of a collective: recorded, not judged.
+// every worker leaves a part of fixed size with the coordinator, on 2 to 32 workers: every word
+// of every part arrives in every round, the coordinator holds exactly one part per worker and
+// the other workers hold none, and each deposit is one operation. the lines printed give the
+// mean cost of a plain vote and of a deposit on this host's loopback at each worker count
+#[test]
+fn deposits_of_a_fixed_part_reach_the_coordinator_whole_as_the_workers_grow() {
+    if in_worker_role() {
+        worker_main();
+    }
+    let test = "deposits_of_a_fixed_part_reach_the_coordinator_whole_as_the_workers_grow";
+    const WORDS: usize = 71;
+    for workers in [2u32, 4, 8, 16, 32] {
+        let coord = rendezvous_file();
+        let flags = [("W_DEPOSIT_WORDS", WORDS.to_string())];
+        let outcomes = collect((0..workers).map(|me| spawn(test, me, workers, &coord, &flags)).collect());
+        assert_all_ok(&outcomes);
+        let field = |line: &str, name: &str| -> f64 {
+            line.split_whitespace().find_map(|kv| kv.strip_prefix(&format!("{name}="))).unwrap_or_else(|| panic!("no {name} in {line}")).parse().unwrap()
+        };
+        let lines: Vec<&str> = outcomes.iter().map(|o| o.stdout.lines().find(|l| l.contains("DEPOSIT ")).expect("a worker's report")).collect();
+        let coordinator = lines.iter().find(|line| field(line, "worker") == 0.0).expect("the coordinator's report");
+        assert_eq!(field(coordinator, "coordinator_words_per_operation") as usize, workers as usize * WORDS);
+        assert_eq!(field(coordinator, "coordinator_peak_words") as usize, workers as usize * WORDS);
+        let mean = |name: &str| lines.iter().map(|line| field(line, name)).sum::<f64>() / lines.len() as f64;
+        println!(
+            "DEPOSIT SCALING workers={workers} part_words={WORDS} coordinator_payload_bytes_per_operation={} coordinator_peak_payload_bytes={} vote_us={:.1} deposit_us={:.1}",
+            8 * workers as usize * WORDS,
+            8 * field(coordinator, "coordinator_peak_words") as usize,
+            mean("vote_us"),
+            mean("deposit_us"),
+        );
+    }
+}
+
 #[test]
 fn collective_latency_on_the_loopback() {
     if in_worker_role() {
