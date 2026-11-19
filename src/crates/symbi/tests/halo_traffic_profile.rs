@@ -15,8 +15,8 @@
 //   the exchange phase nine times; every strip is its own payload
 // - the same march on the batched transport books the same strips and cells, one payload per
 //   directed neighbor per axis per exchange carrying all four fields' bytes, two completions
-//   per exchange, and a scratch peak of the larger axis's payloads held twice with their
-//   offsets
+//   per exchange, a peak of payload and offset bytes in use equal to the larger axis's payloads
+//   held twice with their offsets, and an allocation that covers both axes' lanes
 //
 // the profiler latches SYMBI_PROFILE once per process, so this binary holds these checks alone
 // and its one test sets the variable before the first profiled call.
@@ -34,7 +34,7 @@ use symbi_hydro::eos::IdealGas;
 use symbi_hydro::newtonian::Newtonian;
 use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::state::Prim;
-use symbi_sim::driver::{report_halo_scratch_peak, report_halo_traffic, report_halo_transfers, report_phase_calls, reset_profile};
+use symbi_sim::driver::{report_halo_scratch_allocated_peak, report_halo_scratch_peak, report_halo_traffic, report_halo_transfers, report_phase_calls, reset_profile};
 use symbi_sim::halo_batch::BatchedCopy;
 use symbi_xpu::{CpuSpace, HostMemory};
 
@@ -136,7 +136,16 @@ fn the_profile_books_each_strip_on_its_device_pair() {
     // an axis's four lanes each hold their payload packed and received, with a 4-byte offset per
     // cell: 20 bytes per cell; the first axis's pairs are (b, 2 + b), the second's (2a, 2a + 1)
     let axis_cells = |first: bool| expected.iter().filter(|(pair, _)| ((pair.0 - pair.1).abs() == 2) == first).map(|(_, counts)| counts.1).sum::<u64>();
-    assert_eq!(report_halo_scratch_peak() as u64, 20 * axis_cells(true).max(axis_cells(false)), "the batched transport's peak scratch");
+    let in_use = 20 * axis_cells(true).max(axis_cells(false));
+    assert_eq!(report_halo_scratch_peak() as u64, in_use, "the batched transport's peak payload and offset bytes in use");
+    // every lane's buffers stay allocated across scatters, so the allocation covers both axes'
+    // payloads at once, with the landing records
+    assert!(
+        report_halo_scratch_allocated_peak() as u64 >= 20 * (axis_cells(true) + axis_cells(false)),
+        "the batched transport's allocated scratch {} is below the two axes' payloads, {} bytes",
+        report_halo_scratch_allocated_peak(),
+        20 * (axis_cells(true) + axis_cells(false))
+    );
 }
 
 /// four RK2 steps of the production march over the uneven 2 x 2 cut with `transport`

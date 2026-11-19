@@ -15,6 +15,8 @@
 //   diagonal to it, on both transports: with every tile's interior holding its own mark, the
 //   ghost beside each cut and the ghost at the shared corner hold the marks of the three
 //   neighbors
+// - a strip whose destination field's last handle is dropped before the completion keeps that
+//   field's allocation alive until it has landed, and releases it then
 //
 // run: cargo test -p symbi --test decomp_batched_transport
 // =============================================================================
@@ -33,7 +35,7 @@ use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::state::Prim;
 use symbi_sim::halo_batch::BatchedCopy;
 use symbi_sim::substrate_seam::WithViscosity;
-use symbi_xpu::{CpuSpace, HostMemory, MemorySpace};
+use symbi_xpu::{CpuSpace, HostMemory, MemorySpace, MemoryStorage};
 
 type Sim = SimState<Newtonian, 2, Cartesian, IdealGas<f64>, CpuSpace, HostMemory>;
 type Kern = AdiabaticSubstrateKernelSet<HostMemory, f64, 2>;
@@ -306,4 +308,57 @@ fn the_cell_field_exchange_delivers_the_diagonal_tiles_corner() {
 fn the_ito_coefficient_exchange_delivers_the_diagonal_tiles_corner() {
     ito_corners("strip transport", &LocalCopy);
     ito_corners("batched transport", &BatchedCopy::default());
+}
+
+/// host memory that counts its live allocations
+struct CountedHost;
+
+static LIVE_ALLOCATIONS: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+impl MemoryStorage for CountedHost {
+    type HostAccess = CountedHost;
+    const IS_HOST_ACCESSIBLE: bool = HostMemory::IS_HOST_ACCESSIBLE;
+    const IS_HOST_RESIDENT: bool = HostMemory::IS_HOST_RESIDENT;
+    const IS_DEVICE_ACCESSIBLE: bool = HostMemory::IS_DEVICE_ACCESSIBLE;
+    const IS_UNIFIED: bool = HostMemory::IS_UNIFIED;
+    const PREFERRED_ALIGNMENT: usize = HostMemory::PREFERRED_ALIGNMENT;
+
+    fn allocate(bytes: usize) -> symbi_xpu::Result<*mut u8> {
+        LIVE_ALLOCATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        HostMemory::allocate(bytes)
+    }
+
+    fn deallocate(ptr: *mut u8, bytes: usize) {
+        LIVE_ALLOCATIONS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        HostMemory::deallocate(ptr, bytes)
+    }
+
+    unsafe fn copy_to_host(dst: *mut u8, src: *const u8, bytes: usize) -> symbi_xpu::Result<()> {
+        unsafe { HostMemory::copy_to_host(dst, src, bytes) }
+    }
+
+    unsafe fn copy_from_host(dst: *mut u8, src: *const u8, bytes: usize) -> symbi_xpu::Result<()> {
+        unsafe { HostMemory::copy_from_host(dst, src, bytes) }
+    }
+}
+
+impl MemorySpace for CountedHost {}
+
+/// the destination field's last handle is dropped between the strip's packing and the
+/// completion: the queue keeps the allocation until the strip has landed, then releases it.
+/// this binary's other tests allocate host memory, so the count moves with these fields alone
+#[test]
+fn a_queued_strip_owns_its_destination_until_it_lands() {
+    let live = || LIVE_ALLOCATIONS.load(std::sync::atomic::Ordering::SeqCst);
+    let domain = four_tiles().0[0].geom.allocated.clone();
+    let src: Field<f64, 2, CountedHost> = Field::zeros(&domain).expect("source");
+    let dst: Field<f64, 2, CountedHost> = Field::zeros(&domain).expect("destination");
+    assert_eq!(live(), 2, "the source and the destination");
+    let transport = BatchedCopy::default();
+    transport.copy_region(&src, &domain, &dst, &domain, 0, 1);
+    drop(dst);
+    assert_eq!(live(), 2, "the destination's allocation was freed while its strip was queued; the completion would write into freed memory");
+    transport.complete();
+    assert!(transport.awaiting_scatter().is_empty(), "the completion left a payload queued");
+    assert_eq!(live(), 1, "the queue kept the destination's allocation after its strip landed");
 }

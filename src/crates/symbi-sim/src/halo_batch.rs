@@ -5,7 +5,9 @@
 // points of an exchange, where the strip transports move one payload per strip.
 // - `copy_region` packs the strip: its source cells are read at once, in the region's
 //   iteration order, onto the end of the payload of its (source device, destination device)
-//   lane, and the flat offsets of its destination cells are recorded beside them
+//   lane, and the flat offsets of its destination cells are recorded beside them. the lane
+//   takes a handle of the destination field, so the allocation the strip lands in lives until
+//   the scatter whatever the caller drops in between
 // - `move_payloads` moves each lane's payload, whole, into the lane's receive buffer
 // - `scatter` writes one destination's received payloads into their fields, strip after strip
 //   in the order they were packed
@@ -29,8 +31,10 @@ use symbi_algebra::Domain;
 use symbi_grid::Field;
 use symbi_xpu::MemorySpace;
 
-/// one packed strip's destination: the field's storage and where its offsets sit in the lane
+/// one packed strip's destination: a handle of the field, which keeps the allocation `base`
+/// points into alive until the strip has landed, and where the strip's offsets sit in the lane
 struct Landing {
+    _owner: Box<dyn std::any::Any>,
     base: *mut f64,
     first: usize,
     cells: usize,
@@ -50,8 +54,15 @@ struct Lane {
 }
 
 impl Lane {
-    fn scratch_bytes(&self) -> usize {
+    /// the bytes of payload and offsets the lane holds: each cell packed, received and addressed
+    fn live_bytes(&self) -> usize {
         8 * (self.packed.len() + self.received.len()) + 4 * self.offsets.len()
+    }
+
+    /// the bytes the lane's buffers have allocated, which they keep across scatters, with the
+    /// landing records
+    fn allocated_bytes(&self) -> usize {
+        8 * (self.packed.capacity() + self.received.capacity()) + 4 * self.offsets.capacity() + std::mem::size_of::<Landing>() * self.landings.capacity()
     }
 }
 
@@ -72,7 +83,7 @@ impl BatchedCopy {
             lane.moved = true;
             crate::driver::tally_halo_transfer(src, dst, 8 * lane.received.len());
         }
-        crate::driver::note_halo_scratch(lanes.values().map(Lane::scratch_bytes).sum());
+        crate::driver::note_halo_scratch(lanes.values().map(Lane::live_bytes).sum(), lanes.values().map(Lane::allocated_bytes).sum());
     }
 
     /// the destination devices holding a moved payload, ascending
@@ -97,7 +108,8 @@ impl BatchedCopy {
             for landing in &lane.landings {
                 for ii in landing.first..landing.first + landing.cells {
                     // every offset indexes its destination field's own allocation, recorded from
-                    // that field's domain when the strip was packed
+                    // that field's domain when the strip was packed; the landing's handle keeps
+                    // the allocation alive
                     unsafe { *landing.base.add(lane.offsets[ii] as usize) = lane.received[ii] };
                 }
             }
@@ -130,8 +142,8 @@ impl HaloTransport for BatchedCopy {
         let first = lane.packed.len();
         lane.packed.extend(src_region.iter().map(|c| *view.at(c)));
         let domain = dst.domain();
-        lane.offsets.extend(dst_region.iter().map(|c| domain.flat_index(c) as u32));
-        lane.landings.push(Landing { base: dst.as_mut_ptr(), first, cells: lane.packed.len() - first });
+        lane.offsets.extend(dst_region.iter().map(|c| u32::try_from(domain.flat_index(c)).expect("a destination cell's flat offset exceeds the 32-bit offsets a payload carries")));
+        lane.landings.push(Landing { _owner: Box::new(dst.clone()), base: dst.as_mut_ptr(), first, cells: lane.packed.len() - first });
     }
 
     fn complete(&self) {

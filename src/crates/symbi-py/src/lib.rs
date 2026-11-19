@@ -3721,7 +3721,11 @@ fn dump_profile_if_enabled(steps: u64, n_zones: u64, window_s: f64) {
                 let per_step = |count: u64| count as f64 / steps.max(1) as f64;
                 eprintln!("  device {src} -> {dst}: {:.2} payload transfers/step, {:.0} payload bytes/step", per_step(count), per_step(bytes));
             }
-            eprintln!("  peak transport scratch: {} bytes", symbi::sim::evolve::report_halo_scratch_peak());
+            eprintln!(
+                "  peak transport scratch: {} bytes of payload and offsets in use, {} bytes allocated",
+                symbi::sim::evolve::report_halo_scratch_peak(),
+                symbi::sim::evolve::report_halo_scratch_allocated_peak()
+            );
         }
     }
 }

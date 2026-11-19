@@ -172,6 +172,7 @@ static HALO_TRAFFIC: std::sync::Mutex<std::collections::BTreeMap<(i32, i32), (u6
 static HALO_TRANSFERS: std::sync::Mutex<std::collections::BTreeMap<(i32, i32), (u64, u64)>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 static HALO_SCRATCH_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static HALO_SCRATCH_ALLOCATED_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 fn profiling() -> bool {
     *PROFILE_ON.get_or_init(|| std::env::var("SYMBI_PROFILE").is_ok())
 }
@@ -231,6 +232,7 @@ pub fn reset_profile() {
     HALO_TRAFFIC.lock().unwrap().clear();
     HALO_TRANSFERS.lock().unwrap().clear();
     HALO_SCRATCH_PEAK.store(0, std::sync::atomic::Ordering::Relaxed);
+    HALO_SCRATCH_ALLOCATED_PEAK.store(0, std::sync::atomic::Ordering::Relaxed);
     *COVERED_MS.lock().unwrap() = 0.0;
 }
 /// the wall time, in milliseconds, inside at least one open phase: the window less this is the
@@ -288,16 +290,23 @@ pub fn report_halo_transfers() -> Vec<((i32, i32), (u64, u64))> {
     HALO_TRANSFERS.lock().unwrap().iter().map(|(k, v)| (*k, *v)).collect()
 }
 
-/// note the scratch bytes a batching transport's queues hold; the profile keeps the largest
-pub fn note_halo_scratch(bytes: usize) {
+/// note the scratch a batching transport's queues hold: the `live` bytes of payload and offsets in
+/// use, and the bytes its buffers have `allocated`; the profile keeps the largest of each
+pub fn note_halo_scratch(live: usize, allocated: usize) {
     if profiling() {
-        HALO_SCRATCH_PEAK.fetch_max(bytes, std::sync::atomic::Ordering::Relaxed);
+        HALO_SCRATCH_PEAK.fetch_max(live, std::sync::atomic::Ordering::Relaxed);
+        HALO_SCRATCH_ALLOCATED_PEAK.fetch_max(allocated, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
-/// the most scratch bytes a batching transport's queues held at one time
+/// the most payload and offset bytes a batching transport's queues held in use at one time
 pub fn report_halo_scratch_peak() -> usize {
     HALO_SCRATCH_PEAK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// the most bytes a batching transport's queue buffers had allocated at one time
+pub fn report_halo_scratch_allocated_peak() -> usize {
+    HALO_SCRATCH_ALLOCATED_PEAK.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// `c_{k+1} = ac*(c_k + 1)` — euler -> [1]; rk2 -> [1, 1]; rk3 -> [1, 1/2, 1].
