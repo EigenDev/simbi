@@ -7899,6 +7899,9 @@ where
     // continues the totals its checkpoint carried
     let conservation_scope = (n == 1 && decomp.is_none() && tiles[0].levels.len() == 1)
         .then(|| symbi_sim::conservation_ledger::open_scope_from(symbi_sim::conservation_ledger::take_restart_seed().unwrap_or_default()));
+    if conservation_scope.is_none() {
+        symbi_sim::conservation_ledger::declare_absent("a refined or decomposed hierarchy; these receipts are booked on one unrefined grid and on its flat tiles");
+    }
     // the run-owned diagnostics: the accepted totals read from this run's own
     // scopes. the projection scope opens only on the single grid; the guard scope
     // opens always. reading through the scopes binds the evidence to this run, so

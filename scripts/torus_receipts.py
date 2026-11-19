@@ -82,6 +82,17 @@ def ledger(meta: dict, key: str = "conservation_ledger") -> Ledger | None:
                   int(rest[13]), int(rest[14]), *counts)
 
 
+def coverage(meta: dict) -> tuple[int, str | None]:
+    """what a checkpoint's receipts cover: the root iteration its totals start from (zero where
+    they cover the run from its start) and, where the run booked none, the reason it gives"""
+    def text(key: str) -> str | None:
+        value = meta.get(key)
+        return value.decode() if isinstance(value, bytes) else None if value is None else str(value)
+
+    absent = text("conservation_receipts")
+    return int(text("conservation_receipts_from") or 0), absent
+
+
 def corrections(meta: dict) -> dict[tuple[int, int], int]:
     """the accepted first-order correction count per cell (i radial, j polar), from the checkpoint"""
     text = meta.get("conservation_corrections", "")
@@ -136,6 +147,11 @@ def closure_series(run: Path) -> tuple[Grid, list[Row]]:
     rows = []
     for t, path in found:
         _, fields, meta = read(path)
+        # the closure differences the totals since the initial state, so the receipts cover the run
+        # from its start or the series says which checkpoint's do otherwise
+        start, absent = coverage(meta)
+        assert absent is None, f"{path.name}: the run booked no receipts ({absent})"
+        assert start == 0, f"{path.name}: the receipts start at root iteration {start}; they close against the state at that iteration"
         rows.append(Row(t, totals(fields, grid), ledger(meta), regions(fields, grid), float(fields["den"].max())))
     assert rows[0].time == 0.0, f"{run}: the first checkpoint is at t = {rows[0].time}; closure needs the initial state"
     return grid, rows

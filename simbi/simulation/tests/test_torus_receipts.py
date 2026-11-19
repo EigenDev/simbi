@@ -17,10 +17,19 @@
 # - the host reference (SIMBI_LEDGER_REFERENCE=host) books receipts on the same evolved state as
 #   the kernel path, each closing at roundoff
 # - the frontend refuses the wall outside the planes it is baked for
+# - four uneven host tiles book the single grid's receipts bit for bit at every checkpoint, on a
+#   bit-identical state, with and without the shear and with the outward-only wall, and the
+#   tiles' own totals close against them
+# - a run that changes partition at each restart (one grid, four tiles, one grid) ends with the
+#   uninterrupted run's receipts, which cover it from its start
+# - tiles whose receipts take the host sums book none and every checkpoint they write says so; a
+#   run resumed from such a checkpoint says at which root iteration its receipts start, and the
+#   closure series refuses both
 #
 # run: pytest -m simulation simbi/simulation/tests/test_torus_receipts.py
 # =============================================================================
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -40,7 +49,11 @@ ORBIT = 2.0 * math.pi
 GRID = "run={run!r}, zones_per_decade=16, polar_zones=24, orbits={orbits}, snapshot_orbits=0.002"
 
 
-def _run(out: Path, run: str, orbits: float = 0.008, extra: str = "", checkpoint: Path | None = None, env: dict | None = None) -> Path:
+# four host tiles cut unevenly on both axes of the 38 x 24 grid
+TILES = ", gpus=4, decompose=[[25], [9]]"
+
+
+def _run(out: Path, run: str, orbits: float = 0.008, extra: str = "", checkpoint: Path | None = None, env: dict | None = None, devices: int = 1) -> Path:
     restart = f", checkpoint_file={str(checkpoint)!r}" if checkpoint else ""
     snippet = (
         "import sys\n"
@@ -49,8 +62,25 @@ def _run(out: Path, run: str, orbits: float = 0.008, extra: str = "", checkpoint
         "from simbi.simulation import runner\n"
         f"runner.run(SpbTorus(data_directory=sys.argv[1], {GRID.format(run=run, orbits=orbits)}{extra}{restart}), compute_mode={ph.BACKEND!r})\n"
     )
-    ph.python(ph.snippet_args(snippet, str(out)), f"spb {run} {extra}", env=env)
+    ph.python(ph.snippet_args(snippet, str(out)), f"spb {run} {extra}", env=env, devices=devices)
     return out
+
+
+def _numbered(run: Path) -> list[Path]:
+    return sorted(p for p in run.glob("*.chkpt.*.h5") if ".final." not in p.name)
+
+
+def _assert_same_receipts_and_state(got: Path, want: Path, label: str) -> None:
+    from spb_torus_analysis import read
+
+    (tg, fg, mg), (tw, fw, mw) = read(got), read(want)
+    assert tg == tw, f"{label}: times {tg} and {tw}"
+    assert "conservation_ledger" in mg, f"{label}: {got.name} carries no receipts"
+    assert str(mg["conservation_ledger"]) == str(mw["conservation_ledger"]), f"{label}: the receipts of {got.name} differ"
+    assert str(mg.get("conservation_corrections", "")) == str(mw.get("conservation_corrections", "")), f"{label}: the correction counts of {got.name} differ"
+    assert fg.keys() == fw.keys()
+    for name in fg:
+        assert np.array_equal(fg[name], fw[name]), f"{label}: field {name} of {got.name} differs"
 
 
 def test_the_outward_only_outer_wall_passes_no_mass_inward(tmp_path: Path) -> None:
@@ -196,3 +226,65 @@ def test_the_wall_outside_its_baked_planes_is_refused_by_name(tmp_path: Path, ch
     assert done.returncode != 0, f"{change}: the run succeeded"
     assert message in flat, f"{change}: {flat[-1500:]}"
     assert not list(out.glob("*.h5")), f"{change}: output was written before the refusal"
+
+
+@pytest.mark.parametrize("run,extra", [("A", ""), ("N", ""), ("N", ", outward_outer=True")])
+def test_uneven_tiles_book_the_single_grids_receipts(tmp_path: Path, run: str, extra: str) -> None:
+    one = _run(tmp_path / "one", run, extra=extra)
+    tiles = _run(tmp_path / "tiles", run, extra=extra + TILES, devices=4)
+    names = [p.name for p in _numbered(one)]
+    assert len(names) >= 4 and names == [p.name for p in _numbered(tiles)]
+    for name in names[1:]:
+        _assert_same_receipts_and_state(tiles / name, one / name, f"four uneven tiles against one grid, run {run}{extra}")
+    # the tiles' own totals close against the receipts they booked
+    _, rows = torus_receipts.closure_series(tiles)
+    first, last = rows[0], rows[-1]
+    assert last.ledger.stages > 0 and last.ledger.mass[0] != 0.0, "the tiles booked no wall transport"
+    if run == "A":
+        assert last.ledger.viscous_steps > 0 and last.ledger.viscous_heating > 0.0, "the tiles booked no viscous receipt"
+    for total, residual in zip(first.totals, torus_receipts.residuals(first, last)):
+        assert abs(residual) <= 1e-12 * abs(total), f"run {run}{extra}: residual {residual} against the total {total}"
+
+
+def test_the_receipts_continue_across_changes_of_partition(tmp_path: Path) -> None:
+    from spb_torus_analysis import read
+
+    whole = _run(tmp_path / "whole", "A")
+    names = [p.name for p in _numbered(whole)]
+    assert len(names) >= 4
+    # one grid to the first checkpoint, four tiles to the next, one grid to the end
+    on_tiles = _run(tmp_path / "tiles", "A", extra=TILES, checkpoint=whole / names[1], devices=4)
+    assert (on_tiles / names[2]).exists(), f"the tiled segment wrote no {names[2]}"
+    _assert_same_receipts_and_state(on_tiles / names[2], whole / names[2], "resumed on four tiles")
+    back = _run(tmp_path / "back", "A", checkpoint=on_tiles / names[2])
+    _assert_same_receipts_and_state(back / names[-1], whole / names[-1], "resumed on one grid after the tiles")
+    meta = read(back / names[-1])[2]
+    assert torus_receipts.coverage(meta) == (0, None), f"the receipts of the repartitioned run cover {torus_receipts.coverage(meta)}"
+    assert torus_receipts.ledger(meta).stages > torus_receipts.ledger(read(on_tiles / names[2])[2]).stages, "the last segment booked nothing"
+
+
+def test_absent_and_partial_receipts_are_marked(tmp_path: Path) -> None:
+    from spb_torus_analysis import read
+
+    # the host sums round as they accumulate, so tiles under that reference book none
+    host = {**os.environ, "SIMBI_LEDGER_REFERENCE": "host"}
+    tiles = _run(tmp_path / "tiles", "N", extra=TILES, env=host, devices=4)
+    names = [p.name for p in _numbered(tiles)]
+    meta = read(tiles / names[2])[2]
+    start, absent = torus_receipts.coverage(meta)
+    assert absent is not None and absent.startswith("absent: 4 tiles"), f"the tiles' checkpoint says {absent!r}"
+    assert "conservation_ledger" not in meta, "tiles that book none wrote a ledger"
+    with pytest.raises(AssertionError, match="booked no receipts"):
+        torus_receipts.closure_series(tiles)
+    # one grid resumes that checkpoint: its receipts start at the checkpoint's root iteration
+    resumed = _run(tmp_path / "resumed", "N", checkpoint=tiles / names[2])
+    final = read(resumed / names[-1])[2]
+    start, absent = torus_receipts.coverage(final)
+    import h5py
+
+    with h5py.File(tiles / names[2], "r") as f:
+        iteration = int(f["level_0"].attrs["iteration"])
+    assert iteration > 0 and absent is None and start == iteration, f"the resumed run's receipts cover ({start}, {absent}); the checkpoint was written at root iteration {iteration}"
+    assert torus_receipts.ledger(final).stages > 0
+    with pytest.raises(AssertionError, match="receipts start at root iteration"):
+        torus_receipts.closure_series(resumed)
