@@ -743,9 +743,9 @@ impl<L: Link> Fabric<L> {
     /// open a phase: post its receives, grant every peer that feeds them, and register the
     /// packed sends. a send that was never packed, a transfer already in flight, a peer that
     /// has finished, or a phase already open is refused. the grants are queued here and leave on
-    /// this worker's next pass over its link (`wait`, `progress`, `service`), and a peer sends a
-    /// transfer once it holds the grant: a caller follows `open` with `wait` at once, so its
-    /// peers' sends start with its own.
+    /// this worker's next pass over its link (`wait`, `progress`, `service`). a peer's transfer
+    /// becomes eligible when the grant arrives and starts on that peer's own next pass. a caller
+    /// that follows `open` with `wait` at once sends the grants ahead of any other work.
     pub fn open(&mut self, spec: PhaseSpec<'_>) -> Result<(), FabricError> {
         if self.phase.open {
             return Err(self.local(format!(
