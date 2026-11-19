@@ -645,6 +645,7 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
                 (false, false) => {}
             }
         }
+        transport.complete();
         Ok((sends, receives))
     }
 

@@ -54,6 +54,13 @@ pub trait HaloTransport {
         src_dev: i32,
         dst_dev: i32,
     );
+
+    /// every strip handed to `copy_region` since the previous call has landed in its destination,
+    /// ready for a reader on the destination's device. an exchange calls it after the strips of
+    /// one axis, whose sources and destinations are disjoint, and before the next axis reads the
+    /// ghosts this one wrote; a transport that queues its strips lands them here. the transports
+    /// that finish each strip inside `copy_region` have nothing left to do
+    fn complete(&self) {}
 }
 
 /// the two halves of a transfer, for a holder of one side. a rank owning the source packs
@@ -163,6 +170,10 @@ impl<T: HaloTransport> HaloTransport for Tallied<'_, T> {
     ) {
         crate::driver::tally_halo_strip(src_dev, dst_dev, src_region.volume());
         self.0.copy_region(src, src_region, dst, dst_region, src_dev, dst_dev)
+    }
+
+    fn complete(&self) {
+        self.0.complete()
     }
 }
 
@@ -723,7 +734,8 @@ pub fn exchange_faces<const D: usize, const DOF: usize, M: MemorySpace, T: HaloT
         hi_dev,
         transport,
         ExchangeSet::Prim,
-    )
+    );
+    transport.complete();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1655,6 +1667,8 @@ pub fn exchange_trouble<const D: usize, const DOF: usize, M: MemorySpace, T: Hal
                 received[leg.lo].push(r.lo_ghost);
                 received[leg.hi].push(r.hi_ghost);
             }
+            // the next axis carries the flags this one delivered into the corner cells
+            transport.complete();
         }
         received
     })
@@ -1829,6 +1843,9 @@ pub fn exchange_grid_phase<
             );
         }
     }
+    if phase == Phase::Post {
+        transport.complete();
+    }
 }
 
 fn exchange_grid_set<const D: usize, const DOF: usize, M: MemorySpace, T: HaloTransport>(
@@ -1871,10 +1888,8 @@ fn exchange_grid_set_timed<const D: usize, const DOF: usize, M: MemorySpace, T: 
                 set,
             );
         }
-        if set != ExchangeSet::Prim {
-            continue;
-        }
-        if let Some(seam) = schedule.seam().filter(|s| s.mirror == axis) {
+        let polar = schedule.seam().filter(|s| s.mirror == axis && set == ExchangeSet::Prim);
+        if let Some(seam) = polar {
             for leg in schedule.polar_legs() {
                 polar_transfers(
                     tiles[leg.dst],
@@ -1896,6 +1911,8 @@ fn exchange_grid_set_timed<const D: usize, const DOF: usize, M: MemorySpace, T: 
                 );
             }
         }
+        // this axis's strips land before the next axis gathers the ghosts they wrote
+        transport.complete();
     }
 }
 
@@ -1930,6 +1947,7 @@ pub fn copy_shared_faces<const D: usize, const DOF: usize, M: MemorySpace, T: Ha
         );
         transport.copy_region(src, &src_region, dst, &dst_region, devices[leg.hi], devices[leg.lo]);
     }
+    transport.complete();
 }
 
 /// the cuts of a level split into host tiles: the shared faces and the halos cross between the
@@ -1988,6 +2006,7 @@ pub fn exchange_cell_field<const D: usize, const DOF: usize, M: MemorySpace, T: 
         transport.copy_region(fr, &hi_src, fl, &lo_ghost, devices[leg.hi], devices[leg.lo]);
         transport.copy_region(fl, &lo_src, fr, &hi_ghost, devices[leg.lo], devices[leg.hi]);
     }
+    transport.complete();
 }
 
 /// carry every tile's materialized ito coefficients into its neighbors' cut ghosts, so a tracer
@@ -2045,6 +2064,7 @@ pub fn exchange_ito_coefficients<const D: usize, const DOF: usize, M: MemorySpac
             }
         }
     }
+    transport.complete();
 }
 
 // drain every unique tile device's context so async writes are visible to a consumer running

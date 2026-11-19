@@ -6993,6 +6993,7 @@ where
             );
             crossed += covered * dst.len();
         }
+        transport.complete();
     }
     drain_devices::<Mem>(devices);
     for tile in tiles {
@@ -7115,6 +7116,7 @@ fn exchange_flux_contributions<R, const NDIM: usize, const DOF: usize, M, E, S, 
             }
         }
     }
+    transport.complete();
     drain_devices::<Mem>(devices);
     for (k, &i) in order.iter().enumerate() {
         if let Some(reg) = tiles[i].flux_registers.get(level) {
