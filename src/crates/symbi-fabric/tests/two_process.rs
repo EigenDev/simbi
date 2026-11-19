@@ -12,6 +12,13 @@
 // exceeds any socket buffer, which makes partial writes and partial reads the
 // ordinary path rather than an edge.
 //
+// a phase's grant is queued by `open` and leaves on the opener's next pass over
+// its link, and a sender writes a transfer once it holds that grant. the
+// backpressure scenario therefore orders its two workers through a file: the
+// receiver makes one pass, which puts its grant on the wire, and then leaves its
+// socket unread until the sender has created the file, which the sender does
+// after a pass that left its frame partly written.
+//
 // run: cargo test -p symbi-fabric --test two_process
 // =============================================================================
 
@@ -84,8 +91,9 @@ struct Scenario {
     wait_before_open_ms: u64,
     /// service the link this long between axis 0 and axis 1
     delay_axis1_ms: u64,
-    /// sleep without servicing this long before the first progress (a slow receiver)
-    slow_receiver_ms: u64,
+    /// the file through which the sender of transfer 0 reports that a pass left its frame
+    /// partly written, and until which the receiver leaves its socket unread
+    backpressure_signal: Option<std::path::PathBuf>,
     /// worker 1 writes garbage to worker 0 before opening
     garbage: bool,
     /// print READY after the handshake and then stall forever (the kill target)
@@ -117,7 +125,7 @@ impl Scenario {
             len0: env_u64("W_LEN0", 1000) as usize,
             wait_before_open_ms: env_u64("W_WAIT_OPEN_MS", 0),
             delay_axis1_ms: env_u64("W_DELAY_AXIS1_MS", 0),
-            slow_receiver_ms: env_u64("W_SLOW_RECV_MS", 0),
+            backpressure_signal: std::env::var_os("W_BACKPRESSURE_SIGNAL").map(std::path::PathBuf::from),
             garbage: env_u64("W_GARBAGE", 0) == 1,
             stall_after_ready: env_u64("W_STALL", 0) == 1,
             expect_grant_waits: env_u64("W_EXPECT_GRANT_WAITS", 0) == 1,
@@ -227,11 +235,14 @@ fn run_worker(s: &Scenario) -> Result<(), FabricError> {
     } else if s.me == b {
         sends[0] = vec![1, 1];
     }
-    let peer_bytes_before = link.peer_buffer_bytes();
+    // every attached peer holds one inbox and one outbox of the same fixed size
+    let attached = link.attached();
+    let per_peer_bytes = link.peer_buffer_bytes() / attached;
+    assert_eq!(per_peer_bytes * attached, link.peer_buffer_bytes(), "the peers hold buffers of different sizes");
     let mut fabric =
         Fabric::new(link, s.me, session, n, 2, &lens, sends).with_block_credit(BLOCK_CREDIT);
     // a local failure tells every peer before this worker leaves
-    let result = run_phases(s, &mut fabric, peer_bytes_before);
+    let result = run_phases(s, &mut fabric, per_peer_bytes);
     if let Err(e) = &result {
         fabric.abort(&e.to_string());
     }
@@ -462,7 +473,7 @@ fn run_race(s: &Scenario, fabric: &mut Fabric<symbi_fabric::TcpLink>) -> Result<
 fn run_phases(
     s: &Scenario,
     fabric: &mut Fabric<symbi_fabric::TcpLink>,
-    peer_bytes_before: usize,
+    per_peer_bytes: usize,
 ) -> Result<(), FabricError> {
     if s.race {
         return run_race(s, fabric);
@@ -532,8 +543,48 @@ fn run_phases(
             sends: &[send],
             receives: &[recv],
         })?;
-        if axis == 0 && s.slow_receiver_ms > 0 {
-            std::thread::sleep(Duration::from_millis(s.slow_receiver_ms));
+        if let Some(signal) = s.backpressure_signal.as_deref().filter(|_| axis == 0) {
+            let frame_bytes = 8 * s.len0 as u64;
+            let start = Instant::now();
+            if s.me == b {
+                // the receiver: one pass puts the grant on the wire; the socket then stays unread
+                // while the sender fills it
+                fabric.service()?;
+                while !signal.exists() {
+                    if start.elapsed() > TRANSFER_DEADLINE {
+                        eprintln!("the sender reported no partly written frame within the deadline");
+                        std::process::exit(4);
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if fabric.link().stats().bytes_moved >= frame_bytes {
+                    eprintln!("the receiver held the whole frame before it began to drain");
+                    std::process::exit(4);
+                }
+            } else {
+                // the sender: passes over the link until one leaves the frame partly written,
+                // which the unread socket forces once its buffers are full
+                loop {
+                    let done = fabric.progress()? == symbi_fabric::Progress::Done;
+                    let link = fabric.link().stats();
+                    if link.partial_writes > 0 {
+                        if link.bytes_moved >= frame_bytes {
+                            eprintln!("the socket took the whole frame while the receiver left it unread");
+                            std::process::exit(4);
+                        }
+                        if let Err(e) = std::fs::File::create(signal) {
+                            eprintln!("the backpressure signal {}: {e}", signal.display());
+                            std::process::exit(4);
+                        }
+                        break;
+                    }
+                    if done || start.elapsed() > TRANSFER_DEADLINE {
+                        eprintln!("no pass left the frame partly written (phase done: {done}); the payload never filled the socket");
+                        std::process::exit(4);
+                    }
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            }
         }
         fabric.wait(TRANSFER_DEADLINE)?;
         let got = fabric.payload(recv.0)?;
@@ -556,10 +607,18 @@ fn run_phases(
     let high_after = HIGH.load(Ordering::Relaxed);
     let stats = fabric.stats();
     let link_stats = fabric.link().stats();
+    // the fabric's own buffers and those of every peer still attached hold their first size. a
+    // peer that finished and closed its stream while this worker still drove the link, as a
+    // bystander does, is detached and its buffers released, whenever its close was seen
+    let attached = fabric.link().attached();
     if fabric.buffer_bytes() != bytes_before
-        || fabric.link().peer_buffer_bytes() != peer_bytes_before
+        || fabric.link().peer_buffer_bytes() != attached * per_peer_bytes
     {
-        eprintln!("buffer bytes changed during the session");
+        eprintln!(
+            "buffer bytes changed during the session: the fabric holds {} of {bytes_before}, {attached} attached peers hold {} at {per_peer_bytes} each",
+            fabric.buffer_bytes(),
+            fabric.link().peer_buffer_bytes()
+        );
         std::process::exit(4);
     }
     if s.expect_no_alloc && (allocs != 0 || high_after != high_before) {
@@ -775,29 +834,32 @@ fn a_payload_larger_than_the_socket_buffer_completes() {
     ));
 }
 
-/// the receiver sleeps without servicing while the sender's frame fills the socket: the
-/// sender writes the frame in parts, the receiver reads it in parts, and neither side
-/// allocates or raises its high-water mark while under that backpressure.
+/// the receiver puts its grant on the wire and leaves its socket unread until the sender reports
+/// a pass that left its 16 MB frame partly written: the sender has then filled the socket's
+/// buffers with a part of the frame, the receiver drains and reads the frame in parts, every
+/// value arrives, and neither side allocates or raises its high-water mark under that
+/// backpressure.
 #[test]
 fn a_slow_receiver_leaves_buffers_bounded() {
     if in_worker_role() {
         worker_main();
     }
-    let len = ("W_LEN0", (2usize << 20).to_string());
-    assert_all_ok(&run_pair(
+    let signal = rendezvous_file().with_extension("backpressure");
+    let _ = std::fs::remove_file(&signal);
+    let shared = [
+        ("W_LEN0", (2usize << 20).to_string()),
+        ("W_BACKPRESSURE_SIGNAL", signal.to_string_lossy().into_owned()),
+        ("W_EXPECT_NO_ALLOC", "1".to_string()),
+    ];
+    let outcomes = run_pair(
         "a_slow_receiver_leaves_buffers_bounded",
-        &[
-            len.clone(),
-            ("W_EXPECT_PARTIAL_WRITES", "1".into()),
-            ("W_EXPECT_NO_ALLOC", "1".into()),
-        ],
-        &[
-            len,
-            ("W_SLOW_RECV_MS", "400".into()),
-            ("W_EXPECT_PARTIAL_READS", "1".into()),
-            ("W_EXPECT_NO_ALLOC", "1".into()),
-        ],
-    ));
+        &[shared.as_slice(), &[("W_EXPECT_PARTIAL_WRITES", "1".into())]].concat(),
+        &[shared.as_slice(), &[("W_EXPECT_PARTIAL_READS", "1".into())]].concat(),
+    );
+    let signaled = signal.exists();
+    let _ = std::fs::remove_file(&signal);
+    assert_all_ok(&outcomes);
+    assert!(signaled, "the sender never reported a partly written frame");
 }
 
 /// worker 1 services the link for a while before opening axis 0, as it will while waiting
