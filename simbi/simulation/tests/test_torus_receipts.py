@@ -41,6 +41,10 @@
 #   a worker other than the coordinator leaves the accepted totals closing at roundoff and equal
 #   to those of one worker under the same rejection. the torus plane lies outside the launch's
 #   gated grids, so these launches run under the experimental opt-in
+# - the launched workers' production merge, the reduction to the coordinator, writes the totals,
+#   attempted totals, correction counts and window minima the gathered reference
+#   (SYMBI_RECEIPT_MERGE=gather) writes at every checkpoint, with a stage rejected away from
+#   the coordinator and the viscous receipt; its workers receive one word per operation
 #
 # run: pytest -m simulation simbi/simulation/tests/test_torus_receipts.py
 # =============================================================================
@@ -446,13 +450,26 @@ def test_an_unverified_record_is_checked_against_the_files_steps(tmp_path: Path)
 TORUS = REPO / "simbi_configs/examples/newtonian/spb_torus.py"
 
 
-def _launch(out: Path, run: str, workers: int, cuts: list[list[int]], orbits: float = 0.008, checkpoint: Path | None = None, inject: str | None = None) -> Path:
-    """the torus of `_run` through `simbi launch` on `workers` local worker processes"""
+def _launch(out: Path, run: str, workers: int, cuts: list[list[int]], orbits: float = 0.008, checkpoint: Path | None = None, inject: str | None = None,
+            merge: str | None = None, traffic: dict | None = None) -> Path:
+    """the torus of `_run` through `simbi launch` on `workers` local worker processes, the
+    workers' receipts merged as `merge` names (the reduction by default). `traffic` receives each
+    worker's receipt traffic, by worker"""
     args = ["--run", run, "--zones-per-decade", "16", "--polar-zones", "24", "--orbits", str(orbits), "--snapshot-orbits", "0.002"]
     if checkpoint is not None:
         args += ["--checkpoint", str(checkpoint)]
-    done = ph.launch(TORUS, out, workers, cuts=cuts, args=args, env=ph.environment(inject=inject, opt_in=True), timeout=600)
+    env = ph.environment(inject=inject, opt_in=True)
+    env.pop("SYMBI_RECEIPT_MERGE", None)
+    if merge is not None:
+        env["SYMBI_RECEIPT_MERGE"] = merge
+    done = ph.launch(TORUS, out, workers, cuts=cuts, args=args, env=env, timeout=600)
     assert sorted(done.exits) == list(range(workers)) and all(code == 0 for code in done.exits.values()), f"worker exit codes {done.exits}"
+    if traffic is not None:
+        import re
+
+        for line in re.findall(r"SIMBI launch receipts: worker=(\d+)/\d+ (.*)", done.stderr):
+            traffic[int(line[0])] = {key: int(value) for key, value in (pair.split("=") for pair in line[1].split())}
+        assert sorted(traffic) == list(range(workers)), f"the workers reported receipt traffic for {sorted(traffic)}"
     return out
 
 
@@ -520,3 +537,32 @@ def test_a_stage_rejected_away_from_the_coordinator_stays_out_of_the_accepted_re
     for name in names[1:]:
         _assert_same_receipts_and_state(four / name, one / name, "a rejection on worker 1 of four against the same rejection on one worker")
     _assert_closes(four, "four launched workers with a rejected stage")
+
+
+def test_the_reduction_books_the_gathered_references_receipts(tmp_path: Path) -> None:
+    from spb_torus_analysis import read
+
+    # the viscous torus with a stage rejected on worker 1: the wall parts, the viscous sums and
+    # a discarded attempt travel under both merges
+    reduced_traffic, gathered_traffic = {}, {}
+    reduced = _launch(tmp_path / "reduced", "A", workers=4, cuts=[[25], [9]], inject="reject:1:40:0", traffic=reduced_traffic)
+    gathered = _launch(tmp_path / "gathered", "A", workers=4, cuts=[[25], [9]], inject="reject:1:40:0", merge="gather", traffic=gathered_traffic)
+    names = [p.name for p in _numbered(reduced)]
+    assert len(names) >= 4 and names == [p.name for p in _numbered(gathered)]
+    for name in names:
+        got, want = read(reduced / name)[2], read(gathered / name)[2]
+        for key in ("conservation_ledger", "conservation_attempted", "conservation_corrections", "conservation_window", "conservation_receipts_from"):
+            assert str(got[key]) == str(want[key]), f"{name}: {key} under the reduction differs from the gathered reference's"
+    _assert_same_receipts_and_state(reduced / names[-1], gathered / names[-1], "the reduction against the gathered reference")
+    last = read(reduced / names[-1])[2]
+    accepted, attempted = torus_receipts.ledger(last), torus_receipts.ledger(last, "conservation_attempted")
+    assert attempted.stages > accepted.stages and accepted.viscous_steps > 0, "the run rejected no stage or booked no viscous receipt"
+    _assert_closes(reduced, "four launched workers under the reduction")
+    # the reduction's workers other than the coordinator receive one word per operation and hold
+    # their own part alone; the gathered reference delivers every worker's part to each
+    for worker in (1, 2, 3):
+        mine, theirs = reduced_traffic[worker], gathered_traffic[worker]
+        assert mine["words_received"] == mine["rounds"], f"worker {worker} under the reduction: {mine}"
+        assert mine["peak_words"] < mine["largest_payload"] and mine["largest_payload"] < 200, f"worker {worker} under the reduction: {mine}"
+        assert theirs["peak_words"] >= 4 * 2148 and theirs["words_received"] > 20 * mine["words_received"], f"worker {worker}: {theirs} against {mine}"
+    assert reduced_traffic[0]["peak_words"] <= sum(t["largest_payload"] for t in reduced_traffic.values())
