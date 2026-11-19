@@ -9,7 +9,8 @@
 # - mass, angular momentum and E + rho Phi close against the ledger at every checkpoint: the wall
 #   transport, the viscous torque and the stress work through the walls
 # - the shear moves angular momentum and heats the gas; without it the viscous terms are zero
-# - a restart continues the receipts bit for bit
+# - a restart continues the receipts bit for bit; the attempted totals start anew with each run
+#   and hold the stages the resumed run took itself
 # rejected attempts stay out of the accepted totals: the step transaction's own tests in
 # symbi-sim/src/step_transaction.rs book receipts through a scripted retried step
 # - the batched kernels book the per-channel kernels' receipts bit for bit
@@ -173,6 +174,12 @@ def test_a_restart_continues_the_receipts_bit_for_bit(tmp_path: Path) -> None:
     assert ta == tb, (ta, tb)
     assert torus_receipts.ledger(meta_b).stages > seeded.stages, "the resumed run booked nothing"
     assert str(meta_a["conservation_ledger"]) == str(meta_b["conservation_ledger"]), "the resumed receipts differ from the uninterrupted run's"
+    # the accepted totals continue from the checkpoint's; the attempted totals belong to the run
+    # scope and start anew with it, so the resumed run's hold the stages it took itself. this run
+    # rejects no attempt, so the uninterrupted run's attempted stages are its accepted ones
+    accepted, attempted = torus_receipts.ledger(meta_b), torus_receipts.ledger(meta_b, "conservation_attempted")
+    assert attempted.stages == accepted.stages - seeded.stages, f"the resumed run attempted {attempted.stages} stages; {accepted.stages} are accepted, {seeded.stages} of them before the restart"
+    assert torus_receipts.ledger(meta_a, "conservation_attempted").stages == torus_receipts.ledger(meta_a).stages
     # the body diagnostics history of a resumed run holds the steps the resumed run took
     ph.same_checkpoint(b_final, a_final, "the resumed state against the uninterrupted run", exclude=("body_diagnostics",), expect=("level_0",))
     # the final checkpoint carries the same receipts, so a restart from it continues them too
