@@ -28,7 +28,8 @@
 // - on 2, 4 and 9 workers of one tile each, the reduction's largest payload per worker stays
 //   within the two-worker one, every worker receives one word per operation, the stage takes no
 //   operation beyond its retry vote, and a worker whose tile touches no wall sends its head and
-//   minima alone; the gathered reference delivers 2148 words per worker to every worker. frames
+//   minima alone; the coordinator's decoded storage stays one stage's sums whatever the number
+//   of parts; the gathered reference delivers 2148 words per worker to every worker. frames
 //   of 64 bytes spread a part over several operations and leave the ledgers unchanged
 //
 // run: cargo test -p symbi --test worker_receipts
@@ -157,8 +158,9 @@ struct Receipts {
     /// the volume totals (mass, angular momentum) before and after, where the run measured them
     totals: Option<([f64; 2], [f64; 2])>,
     /// a worker's receipt traffic: operations, those issued for the receipts alone, words sent,
-    /// words received, the most words held at once, the largest payload and the cell words sent
-    traffic: [u64; 7],
+    /// words received, the most payload words held at once, the largest payload, the cell words
+    /// sent and the most decoded words held at once
+    traffic: [u64; 8],
     /// a worker's time in collectives, in nanoseconds
     collectives: u64,
 }
@@ -281,7 +283,7 @@ macro_rules! plane_suite {
                     let (attempted, accepted) = ledger_report();
                     let mut state = vec![0u64; 5 * NI * NJ];
                     state_into(&whole, &[0], &[&*hier.levels[0].state], &mut state);
-                    Receipts { accepted, attempted, corrections: corrections_report(), state, totals: None, traffic: [0; 7], collectives: 0 }
+                    Receipts { accepted, attempted, corrections: corrections_report(), state, totals: None, traffic: [0; 8], collectives: 0 }
                 })
             }
 
@@ -310,7 +312,7 @@ macro_rules! plane_suite {
                     let flats: Vec<usize> = (0..n).collect();
                     let stores: Vec<&Store> = sims.iter().map(|s| &**s).collect();
                     state_into(&partition, &flats, &stores, &mut state);
-                    Receipts { accepted, attempted, corrections: corrections_report(), state, totals: Some((start, sum(&sims))), traffic: [0; 7], collectives: 0 }
+                    Receipts { accepted, attempted, corrections: corrections_report(), state, totals: Some((start, sum(&sims))), traffic: [0; 8], collectives: 0 }
                 })
             }
 
@@ -377,7 +379,7 @@ macro_rules! plane_suite {
                     let mut bytes = Vec::new();
                     bytes.extend_from_slice(&u64::MAX.to_le_bytes());
                     std::fs::write(&out, bytes).unwrap();
-                    println!("RECEIPTS steps={STEPS} rejections=0 accepted={} attempted={} corrections= traffic=0,0,0,0,0,0,0 collectives=0", ledger_hex(&ledger_report().1), ledger_hex(&ledger_report().0));
+                    println!("RECEIPTS steps={STEPS} rejections=0 accepted={} attempted={} corrections= traffic=0,0,0,0,0,0,0,0 collectives=0", ledger_hex(&ledger_report().1), ledger_hex(&ledger_report().0));
                     return Ok(());
                 }
                 let report = {
@@ -404,7 +406,7 @@ macro_rules! plane_suite {
                 let cells: Vec<String> = corrections_report().iter().map(|(c, count)| format!("{}:{}:{}:{count}", c[0], c[1], c[2])).collect();
                 let t = report.receipts;
                 println!(
-                    "RECEIPTS steps={} rejections={} accepted={} attempted={} corrections={} traffic={},{},{},{},{},{},{} collectives={}",
+                    "RECEIPTS steps={} rejections={} accepted={} attempted={} corrections={} traffic={},{},{},{},{},{},{},{} collectives={}",
                     report.steps,
                     report.rejections,
                     ledger_hex(&accepted),
@@ -414,9 +416,10 @@ macro_rules! plane_suite {
                     t.added_rounds,
                     t.words_sent,
                     t.words_received,
-                    t.peak_words,
+                    t.peak_payload_words,
                     t.largest_payload,
                     t.cell_words_sent,
+                    t.peak_decoded_words,
                     report.timing.collectives.as_nanos()
                 );
                 match report.halt {
@@ -568,7 +571,7 @@ fn launch(test: &str, plane: &str, arm: Arm, layout: &Layout, merge: Merge, fram
             corrections,
             state: Vec::new(),
             totals: None,
-            traffic: counts.try_into().expect("seven counts"),
+            traffic: counts.try_into().expect("eight counts"),
             collectives: field("collectives").parse().unwrap(),
         });
     }
@@ -762,20 +765,26 @@ fn the_reductions_payload_per_worker_holds_as_the_workers_grow() {
         assert_eq!(bits(&reduced[0].attempted), bits(&gathered[0].attempted));
         assert_eq!(reduced[0].state, production.state, "{workers} workers: the state");
         for (me, worker) in reduced.iter().enumerate() {
-            let [rounds, added, sent, received, peak, payload, cells] = worker.traffic;
+            let [rounds, added, sent, received, peak, payload, cells, decoded] = worker.traffic;
             assert_eq!((rounds, added, cells), (stages, 0, 0), "{workers} workers: worker {me} took operations beyond the retry votes or sent cells");
             assert!(sent <= stages * payload && peak <= reduced.iter().map(|w| w.traffic[5]).sum::<u64>());
             if me > 0 {
                 assert_eq!(received, stages, "{workers} workers: worker {me} received more than the vote's word per stage");
                 assert_eq!(peak, payload - 1, "{workers} workers: worker {me} held more than its own part");
+                assert_eq!(decoded, 0, "{workers} workers: worker {me} decoded parts it leaves with the coordinator");
+            } else {
+                // the coordinator's merge holds the stage's head and minima, five full sums for
+                // each of the four walls and the one sum being read, whatever the number of parts
+                assert!(decoded > 0 && decoded <= 12 + (4 * 5 + 1) * 71, "{workers} workers: the coordinator held {decoded} decoded words");
             }
         }
-        // the coordinator holds every part of a stage at once, and no more
+        // the coordinator holds every compact part of a stage at once, and no more
         assert!(reduced[0].traffic[4] <= reduced.iter().map(|w| w.traffic[5]).sum::<u64>());
         for (me, worker) in gathered.iter().enumerate() {
-            let [_, _, _, received, peak, _, _] = worker.traffic;
+            let [_, _, _, received, peak, _, _, decoded] = worker.traffic;
             assert_eq!(received, stages * workers * 2148, "{workers} workers: worker {me} under the gathered reference");
-            assert_eq!(peak, workers * 2148);
+            assert_eq!(peak, (workers + 1) * 2148, "{workers} workers: worker {me} holds every part and its own");
+            assert!(decoded <= 12 + (4 * 5 + 1) * 71);
         }
         if workers == 9 {
             // the middle tile touches no wall: its part is the head and the minima, behind the vote
@@ -784,9 +793,10 @@ fn the_reductions_payload_per_worker_holds_as_the_workers_grow() {
         }
         let per_step = |held: &[Receipts]| held.iter().map(|w| w.collectives).max().unwrap() as f64 / 1e6 / STEPS as f64;
         eprintln!(
-            "RECEIPT TRAFFIC cylinder clean, {workers} workers: reduction largest payload {} words, coordinator peak {} words, words sent per worker per stage {:?}, collectives {:.3} ms per step; gathered received {} words per worker per stage, collectives {:.3} ms per step",
+            "RECEIPT TRAFFIC cylinder clean, {workers} workers: reduction largest payload {} words, coordinator peak payload {} words and decoded {} words, words sent per worker per stage {:?}, collectives {:.3} ms per step; gathered received {} words per worker per stage, collectives {:.3} ms per step",
             reduced.iter().map(|w| w.traffic[5]).max().unwrap(),
             reduced[0].traffic[4],
+            reduced[0].traffic[7],
             reduced.iter().map(|w| w.traffic[2] / stages).collect::<Vec<_>>(),
             per_step(&reduced),
             workers * 2148,
