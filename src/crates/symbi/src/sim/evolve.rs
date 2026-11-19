@@ -339,6 +339,12 @@ where
             |_| true,
         )
         .unwrap_or_else(|e| panic!("{e}"));
+        // the post-step operators act on the accepted step, after its transaction committed: the
+        // receipts they book become durable here, ahead of the step's callback, of the driver's
+        // return and of the next attempt, whose rejection discards what is pending
+        if symbi_sim::conservation_ledger::scope_is_open() {
+            symbi_sim::conservation_ledger::step_commit();
+        }
 
         // the GR horizon shell-flux accretion, once per step: the mass_flux / nrg_flux fields still
         // hold the last stage's flux, so a GPU Add-reduction of the boundary flux through the
