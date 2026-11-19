@@ -31,6 +31,13 @@
 #   run's are established from its start by their stage count and a restart records that basis;
 #   partial totals have unknown coverage, which every later restart hands on with the totals and
 #   which the closure series refuses
+# - launched workers book the single grid's receipts bit for bit at every checkpoint on a
+#   bit-identical state, the coordinator writing totals every worker holds, and the launched
+#   run's own totals close against them; a run that goes from one grid to two workers to three
+#   ends with the uninterrupted run's receipts, covering it from its start; a stage rejected on
+#   a worker other than the coordinator leaves the accepted totals closing at roundoff and equal
+#   to those of one worker under the same rejection. the torus plane lies outside the launch's
+#   gated grids, so these launches run under the experimental opt-in
 #
 # run: pytest -m simulation simbi/simulation/tests/test_torus_receipts.py
 # =============================================================================
@@ -371,3 +378,82 @@ def test_totals_without_a_coverage_record_are_counted_against_the_files_steps(tm
     once_more = _run(tmp_path / "once_more", "N", checkpoint=again / names[3])
     _assert_same_receipts_and_state(once_more / names[-1], resumed / names[-1], "resumed twice from partial totals")
     assert _recorded(once_more / names[-1]) == "unknown"
+
+
+TORUS = REPO / "simbi_configs/examples/newtonian/spb_torus.py"
+
+
+def _launch(out: Path, run: str, workers: int, cuts: list[list[int]], orbits: float = 0.008, checkpoint: Path | None = None, inject: str | None = None) -> Path:
+    """the torus of `_run` through `simbi launch` on `workers` local worker processes"""
+    args = ["--run", run, "--zones-per-decade", "16", "--polar-zones", "24", "--orbits", str(orbits), "--snapshot-orbits", "0.002"]
+    if checkpoint is not None:
+        args += ["--checkpoint", str(checkpoint)]
+    done = ph.launch(TORUS, out, workers, cuts=cuts, args=args, env=ph.environment(inject=inject, opt_in=True), timeout=600)
+    assert sorted(done.exits) == list(range(workers)) and all(code == 0 for code in done.exits.values()), f"worker exit codes {done.exits}"
+    return out
+
+
+def _assert_closes(run: Path, label: str) -> None:
+    _, rows = torus_receipts.closure_series(run)
+    first, last = rows[0], rows[-1]
+    assert last.ledger.stages > 0 and last.ledger.mass[0] != 0.0, f"{label}: no wall transport was booked"
+    for row in rows[1:]:
+        for total, residual in zip(first.totals, torus_receipts.residuals(first, row)):
+            assert abs(residual) <= 1e-12 * abs(total), f"{label}, t = {row.time}: residual {residual} against the total {total}"
+
+
+@pytest.mark.parametrize("run", ["A", "N"])
+def test_launched_workers_book_the_single_grids_receipts(tmp_path: Path, run: str) -> None:
+    from spb_torus_analysis import read
+
+    one = _run(tmp_path / "one", run)
+    launched = _launch(tmp_path / "four", run, workers=4, cuts=[[25], [9]])
+    names = [p.name for p in _numbered(one)]
+    assert len(names) >= 4 and names == [p.name for p in _numbered(launched)]
+    opening = read(launched / names[0])[2]
+    assert torus_receipts.coverage(opening) == torus_receipts.Coverage(0, "recorded") and torus_receipts.ledger(opening).stages == 0
+    for name in names[1:]:
+        _assert_same_receipts_and_state(launched / name, one / name, f"four launched workers against one grid, run {run}")
+        assert torus_receipts.coverage(read(launched / name)[2]) == torus_receipts.Coverage(0, "recorded")
+    last = torus_receipts.ledger(read(launched / names[-1])[2])
+    if run == "A":
+        assert last.viscous_steps > 0 and last.viscous_heating > 0.0, "the launched run booked no viscous receipt"
+    _assert_closes(launched, f"four launched workers, run {run}")
+
+
+def test_the_receipts_continue_across_changes_of_worker_count(tmp_path: Path) -> None:
+    from spb_torus_analysis import read
+
+    whole = _run(tmp_path / "whole", "A")
+    names = [p.name for p in _numbered(whole)]
+    assert len(names) >= 5
+    # one grid to the first checkpoint, two workers to the next, three uneven workers to the end
+    two = _launch(tmp_path / "two", "A", workers=2, cuts=[[25], []], checkpoint=whole / names[1])
+    _assert_same_receipts_and_state(two / names[2], whole / names[2], "resumed on two workers")
+    three = _launch(tmp_path / "three", "A", workers=3, cuts=[[11, 30], []], checkpoint=two / names[2])
+    _assert_same_receipts_and_state(three / names[-1], whole / names[-1], "resumed on three workers after two")
+    meta = read(three / names[-1])[2]
+    assert torus_receipts.coverage(meta) == torus_receipts.Coverage(0, "recorded"), f"the receipts of the run cover {torus_receipts.coverage(meta)}"
+    assert torus_receipts.ledger(meta).stages > torus_receipts.ledger(read(two / names[2])[2]).stages, "the last segment booked nothing"
+    # and one grid continues what the workers wrote
+    back = _run(tmp_path / "back", "A", checkpoint=two / names[2])
+    _assert_same_receipts_and_state(back / names[-1], whole / names[-1], "resumed on one grid after two workers")
+
+
+def test_a_stage_rejected_away_from_the_coordinator_stays_out_of_the_accepted_receipts(tmp_path: Path) -> None:
+    from spb_torus_analysis import read
+
+    # worker 1 rejects the first stage of step 40; worker 0, the coordinator, writes the files
+    four = _launch(tmp_path / "four", "N", workers=4, cuts=[[25], [9]], inject="reject:1:40:0")
+    one = _launch(tmp_path / "one", "N", workers=1, cuts=[[], []], inject="reject:0:40:0")
+    clean = _launch(tmp_path / "clean", "N", workers=4, cuts=[[25], [9]])
+    names = [p.name for p in _numbered(four)]
+    assert len(names) >= 4
+    meta = read(four / names[-1])[2]
+    accepted, attempted = torus_receipts.ledger(meta), torus_receipts.ledger(meta, "conservation_attempted")
+    assert attempted.stages > accepted.stages, f"no stage was rejected: {attempted.stages} attempted and {accepted.stages} accepted"
+    assert attempted.mass[0] != accepted.mass[0], "the rejected stage booked no wall mass of its own"
+    assert str(meta["conservation_ledger"]) != str(read(clean / names[-1])[2]["conservation_ledger"]), "the rejection left the receipts of the clean run"
+    for name in names[1:]:
+        _assert_same_receipts_and_state(four / name, one / name, "a rejection on worker 1 of four against the same rejection on one worker")
+    _assert_closes(four, "four launched workers with a rejected stage")
