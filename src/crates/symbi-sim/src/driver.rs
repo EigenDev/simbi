@@ -167,6 +167,11 @@ static PHASE_CALLS: std::sync::Mutex<std::collections::BTreeMap<&'static str, u6
 // destination) pair
 static HALO_TRAFFIC: std::sync::Mutex<std::collections::BTreeMap<(i32, i32), (u64, u64)>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+// the payloads a batching transport moved, as (transfers, bytes) per (source, destination) pair,
+// and the most scratch bytes its queues held at one time
+static HALO_TRANSFERS: std::sync::Mutex<std::collections::BTreeMap<(i32, i32), (u64, u64)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static HALO_SCRATCH_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 fn profiling() -> bool {
     *PROFILE_ON.get_or_init(|| std::env::var("SYMBI_PROFILE").is_ok())
 }
@@ -224,6 +229,8 @@ pub fn reset_profile() {
     PHASE_MS.lock().unwrap().clear();
     PHASE_CALLS.lock().unwrap().clear();
     HALO_TRAFFIC.lock().unwrap().clear();
+    HALO_TRANSFERS.lock().unwrap().clear();
+    HALO_SCRATCH_PEAK.store(0, std::sync::atomic::Ordering::Relaxed);
     *COVERED_MS.lock().unwrap() = 0.0;
 }
 /// the wall time, in milliseconds, inside at least one open phase: the window less this is the
@@ -261,6 +268,36 @@ pub fn tally_halo_strip(src: i32, dst: i32, cells: usize) {
 /// the halo traffic of the run as ((source device, destination device), (strips, cells)) rows
 pub fn report_halo_traffic() -> Vec<((i32, i32), (u64, u64))> {
     HALO_TRAFFIC.lock().unwrap().iter().map(|(k, v)| (*k, *v)).collect()
+}
+
+/// book one payload of `bytes` bytes a batching transport moved from logical device `src` to
+/// `dst`; a no-op with the profile off
+pub fn tally_halo_transfer(src: i32, dst: i32, bytes: usize) {
+    if !profiling() {
+        return;
+    }
+    let mut transfers = HALO_TRANSFERS.lock().unwrap();
+    let pair = transfers.entry((src, dst)).or_insert((0, 0));
+    pair.0 += 1;
+    pair.1 += bytes as u64;
+}
+
+/// the payloads batching transports moved as ((source device, destination device), (transfers,
+/// bytes)) rows; empty when every strip moved as its own payload
+pub fn report_halo_transfers() -> Vec<((i32, i32), (u64, u64))> {
+    HALO_TRANSFERS.lock().unwrap().iter().map(|(k, v)| (*k, *v)).collect()
+}
+
+/// note the scratch bytes a batching transport's queues hold; the profile keeps the largest
+pub fn note_halo_scratch(bytes: usize) {
+    if profiling() {
+        HALO_SCRATCH_PEAK.fetch_max(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// the most scratch bytes a batching transport's queues held at one time
+pub fn report_halo_scratch_peak() -> usize {
+    HALO_SCRATCH_PEAK.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// `c_{k+1} = ac*(c_k + 1)` — euler -> [1]; rk2 -> [1, 1]; rk3 -> [1, 1/2, 1].

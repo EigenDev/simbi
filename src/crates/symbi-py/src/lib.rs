@@ -3713,6 +3713,16 @@ fn dump_profile_if_enabled(steps: u64, n_zones: u64, window_s: f64) {
             let per_step = |count: u64| count as f64 / steps.max(1) as f64;
             eprintln!("  device {src} -> {dst}: {:.2} strips/step, {:.0} bytes/step", per_step(strips), per_step(cells * 8));
         }
+        let transfers = symbi::sim::evolve::report_halo_transfers();
+        if transfers.is_empty() {
+            eprintln!("  payload transfers: one per strip");
+        } else {
+            for ((src, dst), (count, bytes)) in transfers {
+                let per_step = |count: u64| count as f64 / steps.max(1) as f64;
+                eprintln!("  device {src} -> {dst}: {:.2} payload transfers/step, {:.0} payload bytes/step", per_step(count), per_step(bytes));
+            }
+            eprintln!("  peak transport scratch: {} bytes", symbi::sim::evolve::report_halo_scratch_peak());
+        }
     }
 }
 
@@ -6569,8 +6579,11 @@ where
     // but never reach this fn (gpus>1 needs a gpu feature; validate_gpu_request enforces it).
     #[cfg(feature = "gpu")]
     let transport = symbi::sim::decomp::PeerCopy;
+    // host tiles move one payload per strip, or one per directed neighbor per axis when asked
     #[cfg(not(feature = "gpu"))]
-    let transport = symbi::sim::decomp::LocalCopy;
+    let transport = symbi_sim::halo_batch::HostHalo::from_env()?;
+    #[cfg(not(feature = "gpu"))]
+    eprintln!("halo transport: {}", transport.name());
 
     // the checkpoint schedule the single grid walks
     let mut cadence = CheckpointCadence::of(cfg);

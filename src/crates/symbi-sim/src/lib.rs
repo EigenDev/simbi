@@ -26,6 +26,7 @@ pub mod projection_ledger;
 pub mod conservation_ledger;
 pub mod dual_energy_ledger;
 pub mod guard_ledger;
+pub mod halo_batch;
 pub mod run_diagnostics;
 pub mod census;
 pub mod collective_stage;
