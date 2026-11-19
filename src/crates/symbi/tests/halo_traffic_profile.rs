@@ -10,8 +10,9 @@
 //   one and the one the first axis's strips filled, which is how a corner value reaches its
 //   diagonal neighbor
 // - tiles sharing a corner alone exchange nothing directly
-// - the production march books whole strips on the same pairs, the two directions of a pair
-//   equal in strips and cells
+// - the production march of four RK2 steps books exactly nine exchanges on every pair, the
+//   priming exchange and one per stage, each with one exchange's strips and cells, and enters
+//   the exchange phase nine times
 //
 // the profiler latches SYMBI_PROFILE once per process, so this binary holds these checks alone
 // and its one test sets the variable before the first profiled call.
@@ -29,7 +30,7 @@ use symbi_hydro::eos::IdealGas;
 use symbi_hydro::newtonian::Newtonian;
 use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::state::Prim;
-use symbi_sim::driver::{report_halo_traffic, reset_profile};
+use symbi_sim::driver::{report_halo_traffic, report_phase_calls, reset_profile};
 use symbi_xpu::{CpuSpace, HostMemory};
 
 type Sim = SimState<Newtonian, 2, Cartesian, IdealGas<f64>, CpuSpace, HostMemory>;
@@ -78,7 +79,7 @@ fn the_profile_books_each_strip_on_its_device_pair() {
     // sound here because this binary runs only this test
     unsafe { std::env::set_var("SYMBI_PROFILE", "1") };
     let partition = Partition::explicit(CELLS, [vec![CUTS[0]], vec![CUTS[1]]]).unwrap();
-    let (mut sims, kernel_sets): (Vec<Sim>, Vec<Kern>) = (0..partition.n_tiles()).map(|f| tile(&partition, f)).unzip();
+    let (sims, _): (Vec<Sim>, Vec<Kern>) = (0..partition.n_tiles()).map(|f| tile(&partition, f)).unzip();
     let ng = sims[0].geom.ng as u64;
     let schedule = Schedule::open(partition.counts(), ng as usize);
     let devices: Vec<i32> = (0..4).collect();
@@ -109,23 +110,26 @@ fn the_profile_books_each_strip_on_its_device_pair() {
     assert_eq!(one, expected, "one primitive exchange over the uneven 2 x 2 cut");
     assert!(!one.contains_key(&(0, 3)) && !one.contains_key(&(1, 2)), "tiles sharing a corner alone exchanged directly");
 
+    // the priming exchange and two stages of each of four steps
+    const EXCHANGES: u64 = 9;
+    let whole_exchanges: BTreeMap<(i32, i32), (u64, u64)> = expected.iter().map(|(&pair, &(strips, cells))| (pair, (EXCHANGES * strips, EXCHANGES * cells))).collect();
+    let entries = |phase: &str| report_phase_calls().into_iter().find(|(name, _)| *name == phase).map_or(0, |(_, count)| count);
+
     reset_profile();
+    march(&partition, &schedule, &devices, &LocalCopy);
+    assert_eq!(traffic(), whole_exchanges, "the march on the strip transport");
+    assert_eq!(entries("exchange"), EXCHANGES, "the march entered the exchange phase another number of times");
+}
+
+/// four RK2 steps of the production march over the uneven 2 x 2 cut with `transport`
+fn march<T: symbi::sim::decomp::HaloTransport>(partition: &Partition<2>, schedule: &Schedule<2>, devices: &[i32], transport: &T) {
+    let (mut sims, kernel_sets): (Vec<Sim>, Vec<Kern>) = (0..partition.n_tiles()).map(|f| tile(partition, f)).unzip();
+    let mut stores: Vec<&mut Store> = sims.iter_mut().map(|s| &mut **s).collect();
+    let kernels: Vec<&Kern> = kernel_sets.iter().collect();
     let mut steps = 0u64;
-    {
-        let mut stores: Vec<&mut Store> = sims.iter_mut().map(|s| &mut **s).collect();
-        let kernels: Vec<&Kern> = kernel_sets.iter().collect();
-        // four steps of a march whose end time lies far beyond them; the traffic includes the
-        // priming exchange before the first step
-        evolve_scheduled(&mut stores, &kernels, &schedule, &devices, Timestepping::Rk2, 0.0, 1.0, 1, &LocalCopy, |iteration, _, _| {
-            steps = iteration;
-            if iteration >= 4 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
-        });
-    }
+    evolve_scheduled(&mut stores, &kernels, schedule, devices, Timestepping::Rk2, 0.0, 1.0, 1, transport, |iteration, _, _| {
+        steps = iteration;
+        if iteration >= 4 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    });
     assert_eq!(steps, 4, "the march stopped after {steps} steps where four were asked");
-    let march = traffic();
-    assert_eq!(march.keys().collect::<Vec<_>>(), expected.keys().collect::<Vec<_>>(), "the march moved strips between other pairs than one exchange does");
-    for (&(src, dst), &(strips, cells)) in &march {
-        assert_eq!(march[&(dst, src)], (strips, cells), "the two directions of pair {src}-{dst} differ");
-        println!("pair {src}->{dst}: {strips} strips, {cells} cells over the priming exchange and {steps} steps");
-    }
 }
