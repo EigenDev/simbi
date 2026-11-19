@@ -246,6 +246,14 @@ def test_a_fresh_launch_matches_the_single_grid_run(tmp_path: Path) -> None:
     assert launched.backend == backend, f"launched {launched.backend} against reference {backend}"
     assert launched.exits == {0: 0, 1: 0}
     _same_state(launched.final, reference, "two workers")
+    # a launched run books no conservation receipts, and its checkpoint says so where the single
+    # grid's carries them
+    with h5py.File(launched.final, "r") as f, h5py.File(reference, "r") as g:
+        said = f["metadata"].attrs.get("conservation_receipts")
+        said = said.decode() if isinstance(said, bytes) else said
+        assert said is not None and str(said).startswith("absent: a launched run"), f"the launched checkpoint says {said!r} of its receipts"
+        assert "conservation_ledger" not in f["metadata"].attrs, "a launched run wrote a ledger"
+        assert "conservation_ledger" in g["metadata"].attrs, "the single grid wrote no ledger; the contrast tests nothing"
 
 
 def test_a_launch_resumed_onto_three_uneven_workers_matches(tmp_path: Path) -> None:

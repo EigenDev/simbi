@@ -13950,6 +13950,8 @@ fn run_worker_process(
 ) -> Result<(), String> {
     use symbi::sim::decomp::unflatten;
     use symbi_fabric::WorkerId;
+    // a worker holds a part of the grid and no channel merges the parts' receipts across workers
+    symbi_sim::conservation_ledger::declare_absent("a launched run; these receipts are booked on one unrefined grid and on its flat tiles in one process");
     use symbi_sim::atlas::{Placement, TileId};
 
     validate_run(cfg)?;
