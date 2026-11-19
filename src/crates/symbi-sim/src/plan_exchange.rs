@@ -422,7 +422,8 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     }
 
     /// open the audit phase of `epoch.axis`: compare the interfaces whose two tiles this
-    /// worker holds, pack the lower copies bound for another worker, post the receives.
+    /// worker holds, pack the lower copies bound for another worker, post the receives. the
+    /// phase's grants leave on the fabric's next pass, so the caller waits on it at once.
     pub fn audit_open_axis<M: MemorySpace, L: Link>(
         &self,
         fields: &[Vec<&Field<f64, D, M>>],
