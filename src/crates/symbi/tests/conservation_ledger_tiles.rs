@@ -11,9 +11,11 @@
 //   is as large as through the wall, and the state equals one tile's
 // - with a cell beside both cuts raised troubled, the correction fires and the receipts book
 //   the corrected fluxes: the totals differ from the clean run's and equal the references'
-// - with one attempt of a step made unrecoverable, the attempted totals count the stage the
-//   accepted totals leave out, and the accepted totals equal the references' under the same
-//   rejection
+// - with one attempt of a step made unrecoverable, the retried step takes half the clean run's
+//   timestep; the attempted radial wall mass holds what the tiles that finished the rejected
+//   stage booked, far beyond the roundoff that separates it from the accepted mass in a clean
+//   run; the attempted totals count that stage once; and the accepted totals equal the
+//   references' under the same rejection
 // - with the azimuthal shear acting through continued radial walls, the viscous torque, work,
 //   heating and changes equal the references', booked once per step
 // - independently of the references, mass, angular momentum and E + rho Phi close: the change
@@ -149,6 +151,8 @@ struct Outcome {
     /// the summed magnitude of the mass flux through the first tile's high radial face and through
     /// its low one, the domain wall
     radial_flux: [f64; 2],
+    /// the timestep of every accepted step, in order
+    timesteps: Vec<f64>,
 }
 
 impl Outcome {
@@ -181,9 +185,13 @@ fn tiled_here(partition: &Partition<2>, arm: Arm) -> Outcome {
     let start = sum3(sims.iter().map(|s| totals(s)));
     let kernels: Vec<_> = kernel_sets.iter().collect();
     let mut steps = 0;
+    let mut timesteps = Vec::new();
     {
         let mut stores: Vec<&mut Store> = sims.iter_mut().map(|s| &mut **s).collect();
-        evolve_scheduled(&mut stores, &kernels, &schedule, &devices, Timestepping::Rk2, 0.0, 10.0, 1, &LocalCopy, |iteration, _, _| {
+        evolve_scheduled(&mut stores, &kernels, &schedule, &devices, Timestepping::Rk2, 0.0, 10.0, 1, &LocalCopy, |iteration, _, stores| {
+            if iteration > steps {
+                timesteps.push(stores[0].dt);
+            }
             steps = iteration;
             if iteration >= STEPS { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
         });
@@ -208,7 +216,7 @@ fn tiled_here(partition: &Partition<2>, arm: Arm) -> Outcome {
     let mass_flux = first.fields.flux[0].den.view();
     let radial_flux = [first.geom.interior.spaces[0].hi, first.geom.interior.spaces[0].lo]
         .map(|i| (first.geom.interior.spaces[1].lo..first.geom.interior.spaces[1].hi).map(|j| mass_flux.at([i, j]).abs()).sum::<f64>());
-    Outcome { accepted, attempted, corrections: corrections_report(), state, start, end: sum3(sims.iter().map(|s| totals(s))), radial_flux }
+    Outcome { accepted, attempted, corrections: corrections_report(), state, start, end: sum3(sims.iter().map(|s| totals(s))), radial_flux, timesteps }
 }
 
 /// `STEPS` steps of the production single-hierarchy driver: its accepted receipts and corrections
@@ -279,14 +287,36 @@ fn the_correction_beside_the_cuts_books_the_corrected_fluxes() {
     assert_ne!(corrected.state, clean.state, "the correction left the state unchanged; it never acted");
 }
 
+/// whether the attempted and the accepted mass through the radial wall on `side` agree to the
+/// roundoff of their orders of accumulation, the attempted totals adding each stage as it closes
+/// and the accepted ones each step as it commits
+fn radial_wall_within_roundoff(run: &Outcome, side: usize) -> bool {
+    let (attempted, accepted) = (run.attempted.outflow[0][side].mass, run.accepted.outflow[0][side].mass);
+    (attempted - accepted).abs() <= 8.0 * STEPS as f64 * U * accepted.abs()
+}
+
 #[test]
 fn a_rejected_attempt_books_nothing_into_the_accepted_totals() {
     let rejected = assert_partition_independent(Arm::Rejected);
+    // the step transaction rejected an attempt of the second step: over the same cuts the clean
+    // run takes the same first timestep, and the retried second step takes half the clean one's
+    let clean = tiled(&uneven(), Arm::Clean);
+    assert_eq!(rejected.timesteps[0].to_bits(), clean.timesteps[0].to_bits(), "the first timestep");
+    assert_eq!(rejected.timesteps[1].to_bits(), (0.5 * clean.timesteps[1]).to_bits(), "the second step took {:e} against the clean run's {:e}; no attempt was rejected", rejected.timesteps[1], clean.timesteps[1]);
     // the three tiles away from the unrecoverable cell finished the rejected stage and booked
-    // their wall parts into the attempted totals, which count the stage once
+    // their wall parts into the attempted totals: the high radial wall whole and the low one
+    // below the polar cut, each far beyond the roundoff that separates the two totals of a clean run
+    assert!(radial_wall_within_roundoff(&clean, 0) && radial_wall_within_roundoff(&clean, 1), "the clean run's attempted and accepted radial wall mass differ beyond roundoff");
+    for side in 0..2 {
+        assert!(
+            !radial_wall_within_roundoff(&rejected, side),
+            "the rejected stage booked no mass through the radial wall {side}: {:e} attempted, {:e} accepted",
+            rejected.attempted.outflow[0][side].mass,
+            rejected.accepted.outflow[0][side].mass
+        );
+    }
+    // and the attempted totals count that stage once
     assert_eq!(rejected.attempted.stages, rejected.accepted.stages + 1, "the tiles that finished the rejected stage booked {} attempted against {} accepted stages", rejected.attempted.stages, rejected.accepted.stages);
-    let (attempted, accepted) = (rejected.attempted.total_outflow(), rejected.accepted.total_outflow());
-    assert_ne!(attempted.mass.to_bits(), accepted.mass.to_bits(), "the rejected attempt booked no wall mass of its own");
 }
 
 #[test]
