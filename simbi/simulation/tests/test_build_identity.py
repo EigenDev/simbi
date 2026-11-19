@@ -12,10 +12,19 @@
 # - a build from uncommitted compiled sources, or from a commit the repository lacks, is stale
 # - a git command that fails while the sources are compared makes it stale, naming the command
 #
+# the extension's build script (src/crates/symbi-py/build.rs) stamps the `-dirty` suffix that
+# verdict reads. compiled alone and run in the scratch repository, it marks a build clean on
+# committed compiled sources and through a python-only edit, and dirty when an untracked file
+# sits under the compiled sources or git status fails
+#
 # run: pytest simbi/simulation/tests/test_build_identity.py
 # =============================================================================
+import os
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
 
 from simbi.simulation.tests import parity_harness as ph
 
@@ -95,3 +104,39 @@ def test_a_failed_comparison_makes_the_build_stale(tmp_path: Path, monkeypatch) 
         monkeypatch.setattr(ph, "_git", failed)
         stale = verdict(base, tmp_path)
         assert stale is not None and f"git {failing} exited 128" in stale and "injected" in stale, stale
+
+
+def stamped_dirty(probe: Path, root: Path, path: str | None = None) -> str:
+    """the dirty flag the build script stamps for the repository at `root`, with the build's
+    identity overrides unset and `path` searched for git when given"""
+    env = {k: v for k, v in os.environ.items() if k not in ("SIMBI_BUILD_GIT_SHA", "SIMBI_BUILD_GIT_DIRTY")}
+    env["CARGO_MANIFEST_DIR"] = str(root / "src/crates/kernel")
+    if path is not None:
+        env["PATH"] = path
+    out = subprocess.run([str(probe)], capture_output=True, text=True, check=True, env=env).stdout
+    flags = [line.split("=")[-1] for line in out.splitlines() if line.startswith("cargo:rustc-env=SIMBI_BUILD_GIT_DIRTY=")]
+    assert len(flags) == 1, out
+    return flags[0]
+
+
+def test_the_build_script_stamps_untracked_sources_and_a_failed_status_dirty(tmp_path: Path) -> None:
+    rustc, real_git = shutil.which("rustc"), shutil.which("git")
+    if rustc is None:
+        pytest.skip("the build script is compiled alone; this environment has no rustc")
+    probe = tmp_path / "probe"
+    subprocess.run([rustc, "--edition", "2021", "-o", str(probe), str(ph.REPO_ROOT / "src/crates/symbi-py/build.rs")],
+                   capture_output=True, text=True, check=True)
+    root = tmp_path / "repo"
+    root.mkdir()
+    scratch_repository(root)
+    assert stamped_dirty(probe, root) == "0", "committed compiled sources were stamped dirty"
+    (root / "simbi/module.py").write_text("A = 2\n")
+    assert stamped_dirty(probe, root) == "0", "a python-only edit was stamped dirty"
+    # a git whose status exits 128 and whose other commands are the real git's
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    (shim / "git").write_text(f'#!/bin/sh\ncase " $* " in *" status "*) exit 128;; esac\nexec {real_git} "$@"\n')
+    (shim / "git").chmod(0o755)
+    assert stamped_dirty(probe, root, path=f"{shim}{os.pathsep}{os.environ['PATH']}") == "1", "a failed git status was stamped clean"
+    (root / "src/crates/kernel/src/module.rs").write_text("pub fn b() {}\n")
+    assert stamped_dirty(probe, root) == "1", "an untracked compiled source was stamped clean"
