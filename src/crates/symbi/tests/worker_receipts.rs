@@ -8,17 +8,28 @@
 // processes; each worker books its tiles' parts of every stage, the workers merge the parts
 // exactly, and every worker reports the totals it holds. the references are the production
 // single-hierarchy driver and the tiled march of one process over the same cuts.
-// - every worker holds the reference's accepted totals (the 41 ledger values, bit for bit) and
-//   per-cell correction counts, on two workers and on three, and the workers' state equals the
-//   tiles'
+// - the coordinator holds the reference's accepted and attempted totals (the 41 ledger values,
+//   bit for bit) and per-cell correction counts, on two workers and on three, and the workers'
+//   state equals the tiles'. under the reduction, the production merge, every worker leaves its
+//   part with the coordinator on the stage's retry vote and the other workers hold no totals;
+//   under the gathered reference (SYMBI_RECEIPT_MERGE=gather) every worker holds them. both
+//   merges give the same ledgers
 // - with a cell made unrecoverable on a worker other than the coordinator, which writes the
-//   checkpoints, every worker's attempted totals count the rejected stages, its accepted totals
-//   leave them out, and they equal the references' under the same rejection
-// - with a cell raised troubled on one worker, the corrected cells reach every worker's counts
-// - with the azimuthal shear acting through continued radial walls, every worker holds the
+//   checkpoints, the attempted totals count the rejected stages, the accepted totals leave them
+//   out, and they equal the references' under the same rejection
+// - with a cell raised troubled on one worker, the corrected cells reach the coordinator's
+//   counts, and that worker alone sends cell words; a clean run sends none
+// - with the azimuthal shear acting through continued radial walls, the coordinator holds the
 //   reference's viscous torque, work, heating and changes
+// - with a stage's minima held at the same value by three workers at cells of their own, the
+//   totals name the cells one grid's reduction names, under both merges
 // - on the cylindrical plane, independently of the references, mass and angular momentum close:
 //   the change of each volume total over every worker's tiles plus its wall outflow
+// - on 2, 4 and 9 workers of one tile each, the reduction's largest payload per worker stays
+//   within the two-worker one, every worker receives one word per operation, the stage takes no
+//   operation beyond its retry vote, and a worker whose tile touches no wall sends its head and
+//   minima alone; the gathered reference delivers 2148 words per worker to every worker. frames
+//   of 64 bytes spread a part over several operations and leave the ledgers unchanged
 //
 // run: cargo test -p symbi --test worker_receipts
 // =============================================================================
@@ -56,7 +67,6 @@ type Store = FieldStore<2, 3, HostMemory, f64>;
 const ROLE: &str = "SYMBI_RECEIPTS_TEST_ROLE";
 const NI: usize = 16;
 const NJ: usize = 8;
-const CUTS: [usize; 2] = [10, 3];
 const STEPS: u64 = 4;
 const U: f64 = 1.1102230246251565e-16;
 /// the last cell below the first-axis cut in the first row above the second-axis cut, by
@@ -74,11 +84,14 @@ enum Arm {
     Rejected,
     /// the azimuthal shear through continued first-axis walls
     Viscous,
+    /// no march: every worker books one stage part whose minima equal the other workers' at
+    /// other cells, the workers merge the parts, and the stage closes
+    Tied,
 }
 
 impl Arm {
     fn parse(name: &str) -> Self {
-        [Arm::Clean, Arm::Corrected, Arm::Rejected, Arm::Viscous].into_iter().find(|arm| format!("{arm:?}") == name).expect("an arm")
+        [Arm::Clean, Arm::Corrected, Arm::Rejected, Arm::Viscous, Arm::Tied].into_iter().find(|arm| format!("{arm:?}") == name).expect("an arm")
     }
 }
 
@@ -86,8 +99,41 @@ fn point_mass() -> BodyCollection<f64, 2> {
     BodyCollection::new().add(Body::gravitational(0, Tensor::zeros(), Tensor::zeros(), 1.0, 0.0, 0.1).with_softening_kind(SofteningKind::Compact))
 }
 
+/// the cuts of the grid and the worker owning each tile, by flat index
+#[derive(Clone, Debug)]
+struct Layout {
+    cuts: [Vec<usize>; 2],
+    owner: Vec<u32>,
+}
+
+impl Layout {
+    fn partition(&self) -> Partition<2> {
+        Partition::explicit([NI, NJ], self.cuts.clone()).unwrap()
+    }
+
+    fn workers(&self) -> u32 {
+        self.owner.iter().max().unwrap() + 1
+    }
+
+    /// one tile per worker over `cuts`
+    fn one_each(cuts: [Vec<usize>; 2]) -> Self {
+        let tiles = (cuts[0].len() + 1) * (cuts[1].len() + 1);
+        Self { cuts, owner: (0..tiles as u32).collect() }
+    }
+
+    fn text(&self) -> String {
+        let list = |v: &[usize]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
+        format!("{}/{}/{}", list(&self.cuts[0]), list(&self.cuts[1]), self.owner.iter().map(|w| w.to_string()).collect::<Vec<_>>().join(","))
+    }
+
+    fn parse(text: &str) -> Self {
+        let parts: Vec<Vec<usize>> = text.split('/').map(|part| part.split(',').filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect()).collect();
+        Self { cuts: [parts[0].clone(), parts[1].clone()], owner: parts[2].iter().map(|w| *w as u32).collect() }
+    }
+}
+
 fn uneven() -> Partition<2> {
-    Partition::explicit([NI, NJ], [vec![CUTS[0]], vec![CUTS[1]]]).unwrap()
+    Partition::explicit([NI, NJ], [vec![10], vec![3]]).unwrap()
 }
 
 /// the flat index of the tile of `uneven` owning `BESIDE_THE_CUTS`
@@ -110,6 +156,29 @@ struct Receipts {
     state: Vec<u64>,
     /// the volume totals (mass, angular momentum) before and after, where the run measured them
     totals: Option<([f64; 2], [f64; 2])>,
+    /// a worker's receipt traffic: operations, those issued for the receipts alone, words sent,
+    /// words received, the most words held at once, the largest payload and the cell words sent
+    traffic: [u64; 7],
+    /// a worker's time in collectives, in nanoseconds
+    collectives: u64,
+}
+
+fn ledger_hex(ledger: &ConservationLedger) -> String {
+    bits(ledger).iter().map(|w| format!("{w:016x}")).collect::<Vec<_>>().join(",")
+}
+
+/// the cells at which the three participants of the tied stage hold the stage's lowest density
+/// and its lowest specific internal energy: one grid's reduction names the cell lowest along the
+/// last axis, then the one before it, which the last participant holds for the density and the
+/// middle one for the energy
+const TIED_DENSITY: [[isize; 3]; 3] = [[12, 1, 0], [3, 2, 0], [9, 1, 0]];
+const TIED_ENERGY: [[isize; 3]; 3] = [[5, 4, 0], [2, 1, 0], [7, 1, 0]];
+
+/// book participant `part`'s share of the tied stage on this thread's open scope
+fn book_tied_part(part: usize) {
+    use symbi_sim::conservation_ledger::{Extreme, StageWalls, book_stage_extremes, book_stage_walls};
+    book_stage_walls(StageWalls::Sums(Vec::new()), 0.125);
+    book_stage_extremes(Extreme { value: 0.5, cell: TIED_DENSITY[part] }, Extreme { value: 0.25, cell: TIED_ENERGY[part] });
 }
 
 fn bits(ledger: &ConservationLedger) -> Vec<u64> {
@@ -181,7 +250,7 @@ macro_rules! plane_suite {
                         match $arm {
                             Arm::Corrected => *sim.workspace.troubled_once.lock().unwrap() = Some((1, 0, local, false)),
                             Arm::Rejected => *sim.workspace.unrecoverable_once.lock().unwrap() = vec![(1, 0, local, false)],
-                            Arm::Clean | Arm::Viscous => {}
+                            Arm::Clean | Arm::Viscous | Arm::Tied => {}
                         }
                     }
                     let kernels = sim.substrate();
@@ -212,7 +281,7 @@ macro_rules! plane_suite {
                     let (attempted, accepted) = ledger_report();
                     let mut state = vec![0u64; 5 * NI * NJ];
                     state_into(&whole, &[0], &[&*hier.levels[0].state], &mut state);
-                    Receipts { accepted, attempted, corrections: corrections_report(), state, totals: None }
+                    Receipts { accepted, attempted, corrections: corrections_report(), state, totals: None, traffic: [0; 7], collectives: 0 }
                 })
             }
 
@@ -241,17 +310,17 @@ macro_rules! plane_suite {
                     let flats: Vec<usize> = (0..n).collect();
                     let stores: Vec<&Store> = sims.iter().map(|s| &**s).collect();
                     state_into(&partition, &flats, &stores, &mut state);
-                    Receipts { accepted, attempted, corrections: corrections_report(), state, totals: Some((start, sum(&sims))) }
+                    Receipts { accepted, attempted, corrections: corrections_report(), state, totals: Some((start, sum(&sims))), traffic: [0; 7], collectives: 0 }
                 })
             }
 
-            /// one worker process of the uneven tiles under `owner`: the march, then the totals
-            /// this worker holds on stdout and its tiles' state in `out`
-            pub fn worker(arm: Arm, owner: &[u32], me: WorkerId, out: PathBuf) -> Result<(), WorkerError> {
-                let partition = uneven();
+            /// one worker process of `layout`: the march over frames of at least `frame` bytes,
+            /// then the totals this worker holds on stdout and its tiles' state in `out`
+            pub fn worker(arm: Arm, layout: &Layout, frame: usize, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> {
+                let partition = layout.partition();
                 let n = partition.n_tiles();
-                let workers = owner.iter().max().unwrap() + 1;
-                let placement = Placement::new(workers, owner.iter().map(|&w| WorkerId(w)).collect()).expect("placement");
+                let workers = layout.workers();
+                let placement = Placement::new(workers, layout.owner.iter().map(|&w| WorkerId(w)).collect()).expect("placement");
                 let mine: Vec<usize> = (0..n).filter(|&f| placement.owner_of(TileId(f as u32)) == me).collect();
                 let mut built: Vec<_> = mine.iter().map(|&flat| tile!(&partition, flat, arm)).collect();
                 let tiles: Vec<TileId> = mine.iter().map(|&f| TileId(f as u32)).collect();
@@ -280,7 +349,7 @@ macro_rules! plane_suite {
                     startup: DEADLINE,
                 };
                 let max_payload = exchange.lens().iter().max().copied().unwrap_or(0) * 8;
-                let (link, session) = connect(&r, max_payload.max(64))?;
+                let (link, session) = connect(&r, max_payload.max(frame))?;
                 let mut fabric = exchange.fabric(link, session);
                 let cfg = WorkerConfig {
                     regime: RegimeKind::of::<f64, 2, Newtonian>(),
@@ -292,6 +361,25 @@ macro_rules! plane_suite {
                     injection: Injection::default(),
                     audit_every_point: false,
                 };
+                if arm == Arm::Tied {
+                    // the workers' own merge of one synthetic stage, in place of the march
+                    let scope = symbi_sim::conservation_ledger::open_scope();
+                    book_tied_part(me.0 as usize);
+                    if std::env::var("SYMBI_RECEIPT_MERGE").as_deref() == Ok("gather") {
+                        symbi_sim::worker::combine_stage_receipts(&mut fabric, workers as usize, DEADLINE)?;
+                    } else {
+                        symbi_sim::worker::reduce_stage_receipts(&mut fabric, false, DEADLINE)?;
+                    }
+                    symbi_sim::conservation_ledger::close_stage();
+                    symbi_sim::conservation_ledger::step_commit();
+                    drop(scope);
+                    fabric.finish(DEADLINE)?;
+                    let mut bytes = Vec::new();
+                    bytes.extend_from_slice(&u64::MAX.to_le_bytes());
+                    std::fs::write(&out, bytes).unwrap();
+                    println!("RECEIPTS steps={STEPS} rejections=0 accepted={} attempted={} corrections= traffic=0,0,0,0,0,0,0 collectives=0", ledger_hex(&ledger_report().1), ledger_hex(&ledger_report().0));
+                    return Ok(());
+                }
                 let report = {
                     let mut stores: Vec<&mut Store> = Vec::new();
                     let mut kernels = Vec::new();
@@ -313,15 +401,23 @@ macro_rules! plane_suite {
                 state.iter().for_each(|w| bytes.extend_from_slice(&w.to_le_bytes()));
                 std::fs::write(&out, bytes).unwrap();
                 let (attempted, accepted) = ledger_report();
-                let hex = |l: &ConservationLedger| bits(l).iter().map(|w| format!("{w:016x}")).collect::<Vec<_>>().join(",");
                 let cells: Vec<String> = corrections_report().iter().map(|(c, count)| format!("{}:{}:{}:{count}", c[0], c[1], c[2])).collect();
+                let t = report.receipts;
                 println!(
-                    "RECEIPTS steps={} rejections={} accepted={} attempted={} corrections={}",
+                    "RECEIPTS steps={} rejections={} accepted={} attempted={} corrections={} traffic={},{},{},{},{},{},{} collectives={}",
                     report.steps,
                     report.rejections,
-                    hex(&accepted),
-                    hex(&attempted),
-                    cells.join(";")
+                    ledger_hex(&accepted),
+                    ledger_hex(&attempted),
+                    cells.join(";"),
+                    t.rounds,
+                    t.added_rounds,
+                    t.words_sent,
+                    t.words_received,
+                    t.peak_words,
+                    t.largest_payload,
+                    t.cell_words_sent,
+                    report.timing.collectives.as_nanos()
                 );
                 match report.halt {
                     Some(cause) => Err(WorkerError::Numerics(format!("halted: {cause}"))),
@@ -364,12 +460,13 @@ fn in_worker_role() -> bool {
 
 fn worker_main() -> ! {
     let arm = Arm::parse(&std::env::var("W_ARM").unwrap());
-    let owner: Vec<u32> = std::env::var("W_OWNER").unwrap().split(',').map(|w| w.parse().unwrap()).collect();
+    let layout = Layout::parse(&std::env::var("W_LAYOUT").unwrap());
+    let frame: usize = std::env::var("W_FRAME").unwrap().parse().unwrap();
     let me = WorkerId(std::env::var("W_ME").unwrap().parse().unwrap());
     let out = PathBuf::from(std::env::var("W_OUT").unwrap());
     let run = match std::env::var("W_PLANE").unwrap().as_str() {
-        "sphere" => sphere::worker(arm, &owner, me, out),
-        "cylinder" => cylinder::worker(arm, &owner, me, out),
+        "sphere" => sphere::worker(arm, &layout, frame, me, out),
+        "cylinder" => cylinder::worker(arm, &layout, frame, me, out),
         other => panic!("plane {other}"),
     };
     match run {
@@ -381,11 +478,22 @@ fn worker_main() -> ! {
     }
 }
 
-/// every worker of `owner` as a process of this test binary, under the watchdog: the totals each
+/// the merge of the workers' receipts, as `SYMBI_RECEIPT_MERGE` names it
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Merge {
+    Reduce,
+    Gather,
+}
+
+/// frames wide enough for any part of these runs, and frames of six deposited words
+const WIDE: usize = 1 << 16;
+const NARROW: usize = 64;
+
+/// every worker of `layout` as a process of this test binary, under the watchdog: the totals each
 /// holds, with the state of all of them on one grid
-fn launch(test: &str, plane: &str, arm: Arm, owner: &[u32]) -> Vec<Receipts> {
-    let workers = owner.iter().max().unwrap() + 1;
-    let dir = std::env::temp_dir().join(format!("symbi_receipts_{}_{test}_{plane}_{arm:?}_{workers}", std::process::id()));
+fn launch(test: &str, plane: &str, arm: Arm, layout: &Layout, merge: Merge, frame: usize) -> Vec<Receipts> {
+    let workers = layout.workers();
+    let dir = std::env::temp_dir().join(format!("symbi_receipts_{}_{test}_{plane}_{arm:?}_{workers}_{merge:?}_{frame}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut children: Vec<_> = (0..workers)
@@ -399,7 +507,9 @@ fn launch(test: &str, plane: &str, arm: Arm, owner: &[u32]) -> Vec<Receipts> {
                 .env("W_OUT", &out)
                 .env("W_PLANE", plane)
                 .env("W_ARM", format!("{arm:?}"))
-                .env("W_OWNER", owner.iter().map(|w| w.to_string()).collect::<Vec<_>>().join(","))
+                .env("W_LAYOUT", layout.text())
+                .env("W_FRAME", frame.to_string())
+                .env("SYMBI_RECEIPT_MERGE", if merge == Merge::Gather { "gather" } else { "reduce" })
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -417,6 +527,7 @@ fn launch(test: &str, plane: &str, arm: Arm, owner: &[u32]) -> Vec<Receipts> {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    let partition = layout.partition();
     let mut state = vec![0u64; 5 * NI * NJ];
     let mut held = Vec::new();
     for (me, (child, out)) in children.iter_mut().enumerate() {
@@ -424,7 +535,7 @@ fn launch(test: &str, plane: &str, arm: Arm, owner: &[u32]) -> Vec<Receipts> {
         let (mut stdout, mut stderr) = (String::new(), String::new());
         child.stdout.take().unwrap().read_to_string(&mut stdout).unwrap();
         child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
-        assert_eq!(status.code(), Some(0), "{plane} {arm:?}: worker {me} failed:\n{stderr}");
+        assert_eq!(status.code(), Some(0), "{plane} {arm:?} {merge:?}: worker {me} failed:\n{stderr}");
         let line = stdout.lines().find_map(|l| l.find("RECEIPTS ").map(|at| &l[at..])).unwrap_or_else(|| panic!("worker {me} reported no receipts:\n{stdout}"));
         let field = |name: &str| line.split_whitespace().find_map(|kv| kv.strip_prefix(&format!("{name}="))).unwrap_or_else(|| panic!("no {name} in {line}"));
         assert_eq!(field("steps"), STEPS.to_string(), "{plane} {arm:?}: worker {me}'s steps");
@@ -437,11 +548,11 @@ fn launch(test: &str, plane: &str, arm: Arm, owner: &[u32]) -> Vec<Receipts> {
                 ([v[0] as isize, v[1] as isize, v[2] as isize], v[3] as u64)
             })
             .collect();
+        let counts: Vec<u64> = field("traffic").split(',').map(|x| x.parse().unwrap()).collect();
         // the worker's tiles, then its state on the whole grid's cells: its own cells are set
         let bytes = std::fs::read(&*out).unwrap();
         let words: Vec<u64> = bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
         let end = words.iter().position(|w| *w == u64::MAX).expect("the tile list ends");
-        let partition = uneven();
         for flat in &words[..end] {
             let ext = partition.tile_extents(unflatten(*flat as usize, partition.counts()));
             for i in ext[0].0..ext[0].0 + ext[0].1 {
@@ -451,24 +562,35 @@ fn launch(test: &str, plane: &str, arm: Arm, owner: &[u32]) -> Vec<Receipts> {
                 }
             }
         }
-        held.push(Receipts { accepted: ledger("accepted"), attempted: ledger("attempted"), corrections, state: Vec::new(), totals: None });
+        held.push(Receipts {
+            accepted: ledger("accepted"),
+            attempted: ledger("attempted"),
+            corrections,
+            state: Vec::new(),
+            totals: None,
+            traffic: counts.try_into().expect("seven counts"),
+            collectives: field("collectives").parse().unwrap(),
+        });
     }
     let _ = std::fs::remove_dir_all(&dir);
     held.iter_mut().for_each(|receipts| receipts.state = state.clone());
     held
 }
 
-/// two workers with the tile beside the cuts away from the coordinator, and three workers
-fn placements() -> [Vec<u32>; 2] {
+/// the uneven 2 x 2 tiles on two workers with the tile beside the cuts away from the
+/// coordinator, and on three workers
+fn placements() -> [Layout; 2] {
     let beside = tile_beside_the_cuts();
     let two: Vec<u32> = (0..4).map(|flat| u32::from(flat == beside || flat == (beside + 2) % 4)).collect();
     let three: Vec<u32> = (0..4).map(|flat| if flat == beside { 2 } else { (flat % 2) as u32 }).collect();
     assert!(two[beside] == 1 && three[beside] == 2 && two.contains(&0) && three.contains(&0) && three.contains(&1));
-    [two, three]
+    [two, three].map(|owner| Layout { cuts: [vec![10], vec![3]], owner })
 }
 
-/// every worker of every placement holds the references' accepted totals and correction counts,
-/// the workers' state equals the tiles', and the walls passed every quantity
+/// the coordinator of every placement holds the references' accepted and attempted totals and
+/// correction counts under both merges, every worker holds them under the gathered reference,
+/// the other workers hold none under the reduction, the workers' state equals the tiles', and
+/// the walls passed every quantity. the reduction's outcomes on the last placement
 fn assert_workers_book_the_references(test: &str, plane: &str, arm: Arm, production: &Receipts, tiles: &Receipts) -> Vec<Receipts> {
     assert_eq!(bits(&tiles.accepted), bits(&production.accepted), "{plane} {arm:?}: the tiles of one process book other receipts than the single hierarchy");
     assert_eq!(tiles.state, production.state, "{plane} {arm:?}: the tiles' state differs from the single hierarchy's");
@@ -476,21 +598,39 @@ fn assert_workers_book_the_references(test: &str, plane: &str, arm: Arm, product
     assert!(out.mass != 0.0 && out.angular_momentum != 0.0 && out.energy != 0.0, "{plane} {arm:?}: a quantity crossed no wall: {out:?}");
     assert_eq!(production.accepted.stages, 2 * STEPS);
     let mut last = Vec::new();
-    for owner in placements() {
-        let held = launch(test, plane, arm, &owner);
-        for (me, worker) in held.iter().enumerate() {
-            assert_eq!(
-                bits(&worker.accepted),
-                bits(&production.accepted),
-                "{plane} {arm:?}, placement {owner:?}: worker {me} holds other accepted receipts than the single hierarchy\n worker {:?}\n single {:?}",
-                worker.accepted,
-                production.accepted
-            );
-            assert_eq!(bits(&worker.attempted), bits(&tiles.attempted), "{plane} {arm:?}, placement {owner:?}: worker {me}'s attempted receipts differ from the tiles'");
-            assert_eq!(worker.corrections, production.corrections, "{plane} {arm:?}, placement {owner:?}: worker {me}'s per-cell correction counts");
-            assert_eq!(worker.state, tiles.state, "{plane} {arm:?}, placement {owner:?}: the workers' state differs from the tiles'");
+    for layout in placements() {
+        for (merge, frame) in [(Merge::Gather, WIDE), (Merge::Reduce, WIDE), (Merge::Reduce, NARROW)] {
+            let held = launch(test, plane, arm, &layout, merge, frame);
+            let label = format!("{plane} {arm:?}, placement {:?}, {merge:?}, frames of {frame} bytes", layout.owner);
+            for (me, worker) in held.iter().enumerate() {
+                assert_eq!(worker.state, tiles.state, "{label}: the workers' state differs from the tiles'");
+                if merge == Merge::Reduce && me > 0 {
+                    assert!(worker.accepted.stages == 0 && worker.attempted.stages == 0 && worker.corrections.is_empty(), "{label}: worker {me} holds totals the coordinator books: {:?}", worker.accepted);
+                    assert_eq!(bits(&worker.accepted), bits(&ConservationLedger::default()));
+                    continue;
+                }
+                assert_eq!(
+                    bits(&worker.accepted),
+                    bits(&production.accepted),
+                    "{label}: worker {me} holds other accepted receipts than the single hierarchy\n worker {:?}\n single {:?}",
+                    worker.accepted,
+                    production.accepted
+                );
+                assert_eq!(bits(&worker.attempted), bits(&tiles.attempted), "{label}: worker {me}'s attempted receipts differ from the tiles'");
+                assert_eq!(worker.corrections, production.corrections, "{label}: worker {me}'s per-cell correction counts");
+            }
+            if merge == Merge::Reduce {
+                // narrow frames spread a part over several operations; wide ones add none to the vote
+                let added: u64 = held.iter().map(|w| w.traffic[1]).max().unwrap();
+                let viscous_rounds = if arm == Arm::Viscous { 2 * STEPS } else { 0 };
+                if frame == WIDE {
+                    assert_eq!(added, viscous_rounds, "{label}: operations issued for the receipts alone");
+                    last = held;
+                } else {
+                    assert!(added > viscous_rounds + 2 * STEPS, "{label}: {added} added operations; the frames never split a part");
+                }
+            }
         }
-        last = held;
     }
     last
 }
@@ -501,48 +641,80 @@ fn launched_workers_book_the_single_grids_receipts_on_the_spherical_plane() {
         worker_main();
     }
     let test = "launched_workers_book_the_single_grids_receipts_on_the_spherical_plane";
-    let clean = assert_workers_book_the_references(test, "sphere", Arm::Clean, &sphere::hierarchy(Arm::Clean), &sphere::tiled(Arm::Clean, no_totals));
-    assert!(clean.iter().all(|w| w.accepted.corrected_cell_stages == 0 && w.attempted.stages == w.accepted.stages));
+    let production = sphere::hierarchy(Arm::Clean);
+    let clean = assert_workers_book_the_references(test, "sphere", Arm::Clean, &production, &sphere::tiled(Arm::Clean, no_totals));
+    assert!(clean[0].accepted.corrected_cell_stages == 0 && clean[0].attempted.stages == clean[0].accepted.stages);
+    assert!(clean.iter().all(|w| w.traffic[6] == 0), "a run without corrections sent cell words: {:?}", clean.iter().map(|w| w.traffic).collect::<Vec<_>>());
     let viscous = assert_workers_book_the_references(test, "sphere", Arm::Viscous, &sphere::hierarchy(Arm::Viscous), &sphere::tiled(Arm::Viscous, no_totals));
-    for worker in &viscous {
-        assert_eq!(worker.accepted.viscous_steps, STEPS, "the viscous operator's receipts per step");
-        assert!(worker.accepted.viscous_torque_in != 0.0 && worker.accepted.viscous_work_in != 0.0 && worker.accepted.viscous_heating != 0.0, "{:?}", worker.accepted);
-    }
+    assert_eq!(viscous[0].accepted.viscous_steps, STEPS, "the viscous operator's receipts per step");
+    assert!(viscous[0].accepted.viscous_torque_in != 0.0 && viscous[0].accepted.viscous_work_in != 0.0 && viscous[0].accepted.viscous_heating != 0.0, "{:?}", viscous[0].accepted);
 }
 
+// three workers each hold the stage's lowest density and lowest specific internal energy at a
+// cell of their own, bit for bit the same values: whichever way the parts travel, the totals
+// name the cells one participant holding all three parts names
 #[test]
-fn a_rejection_away_from_the_coordinator_leaves_every_workers_accepted_receipts() {
+fn minima_shared_across_workers_name_the_cells_one_grid_names() {
     if in_worker_role() {
         worker_main();
     }
-    let test = "a_rejection_away_from_the_coordinator_leaves_every_workers_accepted_receipts";
-    for plane in ["sphere", "cylinder"] {
-        let (production, tiles) = match plane {
-            "sphere" => (sphere::hierarchy(Arm::Rejected), sphere::tiled(Arm::Rejected, no_totals)),
-            _ => (cylinder::hierarchy(Arm::Rejected), cylinder::tiled(Arm::Rejected, no_totals)),
-        };
-        let held = assert_workers_book_the_references(test, plane, Arm::Rejected, &production, &tiles);
-        // the coordinator, worker 0, holds none of the rejected cell's tile and the same totals
-        for (me, worker) in held.iter().enumerate() {
-            assert!(worker.attempted.stages > worker.accepted.stages, "{plane}: worker {me} saw no rejected attempt: {} attempted and {} accepted stages", worker.attempted.stages, worker.accepted.stages);
-            let (attempted, accepted) = (worker.attempted.total_outflow(), worker.accepted.total_outflow());
-            assert_ne!(attempted.mass.to_bits(), accepted.mass.to_bits(), "{plane}: worker {me}'s rejected attempt booked no wall mass of its own");
+    let test = "minima_shared_across_workers_name_the_cells_one_grid_names";
+    let together = on_a_run_thread(|| {
+        let _scope = symbi_sim::conservation_ledger::open_scope();
+        [1, 2, 0].into_iter().for_each(book_tied_part);
+        symbi_sim::conservation_ledger::close_stage();
+        symbi_sim::conservation_ledger::step_commit();
+        ledger_report().1
+    });
+    assert_eq!((together.lowest_density.cell, together.lowest_specific_internal.cell), (TIED_DENSITY[2], TIED_ENERGY[1]));
+    assert_eq!((together.lowest_density.value, together.lowest_specific_internal.value, together.stages), (0.5, 0.25, 1));
+    let layout = Layout::one_each([vec![5, 11], vec![]]);
+    for (merge, frame) in [(Merge::Gather, WIDE), (Merge::Reduce, WIDE), (Merge::Reduce, NARROW)] {
+        let held = launch(test, "sphere", Arm::Tied, &layout, merge, frame);
+        assert_eq!(bits(&held[0].accepted), bits(&together), "{merge:?}, frames of {frame} bytes: the coordinator names {:?} and {:?}", held[0].accepted.lowest_density, held[0].accepted.lowest_specific_internal);
+        if merge == Merge::Gather {
+            assert!(held.iter().all(|worker| bits(&worker.accepted) == bits(&together)), "a worker of the gathered reference names another cell");
         }
     }
 }
 
 #[test]
-fn a_correction_on_one_worker_reaches_every_workers_counts() {
+fn a_rejection_away_from_the_coordinator_leaves_the_accepted_receipts() {
     if in_worker_role() {
         worker_main();
     }
-    let test = "a_correction_on_one_worker_reaches_every_workers_counts";
+    let test = "a_rejection_away_from_the_coordinator_leaves_the_accepted_receipts";
+    for plane in ["sphere", "cylinder"] {
+        let (production, tiles) = match plane {
+            "sphere" => (sphere::hierarchy(Arm::Rejected), sphere::tiled(Arm::Rejected, no_totals)),
+            _ => (cylinder::hierarchy(Arm::Rejected), cylinder::tiled(Arm::Rejected, no_totals)),
+        };
+        // the coordinator, worker 0, holds none of the rejected cell's tile
+        let held = assert_workers_book_the_references(test, plane, Arm::Rejected, &production, &tiles);
+        let coordinator = &held[0];
+        assert!(coordinator.attempted.stages > coordinator.accepted.stages, "{plane}: no attempt was rejected: {} attempted and {} accepted stages", coordinator.attempted.stages, coordinator.accepted.stages);
+        let (attempted, accepted) = (coordinator.attempted.total_outflow(), coordinator.accepted.total_outflow());
+        assert_ne!(attempted.mass.to_bits(), accepted.mass.to_bits(), "{plane}: the rejected attempt booked no wall mass of its own");
+    }
+}
+
+#[test]
+fn a_correction_on_one_worker_reaches_the_coordinators_counts() {
+    if in_worker_role() {
+        worker_main();
+    }
+    let test = "a_correction_on_one_worker_reaches_the_coordinators_counts";
     let production = sphere::hierarchy(Arm::Corrected);
     assert!(production.accepted.corrected_cell_stages > 0, "the correction never fired");
     assert!(production.corrections.iter().any(|(c, _)| c[..2] == BESIDE_THE_CUTS), "the raised cell is missing from the correction map {:?}", production.corrections);
     let clean = sphere::hierarchy(Arm::Clean);
     assert_ne!(production.state, clean.state, "the correction left the state unchanged; it never acted");
-    assert_workers_book_the_references(test, "sphere", Arm::Corrected, &production, &sphere::tiled(Arm::Corrected, no_totals));
+    let held = assert_workers_book_the_references(test, "sphere", Arm::Corrected, &production, &sphere::tiled(Arm::Corrected, no_totals));
+    // the corrected cells travel from the workers whose tiles corrected them, three words each
+    // per stage, and from no other: the last placement holds the raised cell's tile on worker 2
+    let cells: Vec<u64> = held.iter().map(|w| w.traffic[6]).collect();
+    assert!(cells[2] > 0 && cells[2] % 3 == 0, "the worker holding the raised cell sent {cells:?} cell words");
+    assert_eq!(cells.iter().sum::<u64>(), 3 * production.accepted.corrected_cell_stages, "every corrected cell of every stage travels once: {cells:?}");
 }
 
 #[test]
@@ -567,4 +739,60 @@ fn launched_workers_book_the_single_grids_receipts_on_the_cylindrical_plane() {
         let bound = 4.0 * n * U * start[k].abs();
         assert!(residual.abs() <= bound, "{name} residual {residual:e} beyond {bound:e}");
     }
+}
+
+// the reduction's payload per worker follows the walls of the worker's own tile, whatever the
+// number of workers; the gathered reference's grows with it
+#[test]
+fn the_reductions_payload_per_worker_holds_as_the_workers_grow() {
+    if in_worker_role() {
+        worker_main();
+    }
+    let test = "the_reductions_payload_per_worker_holds_as_the_workers_grow";
+    let production = cylinder::hierarchy(Arm::Clean);
+    let stages = 2 * STEPS;
+    let mut largest = Vec::new();
+    for cuts in [[vec![8], vec![]], [vec![10], vec![3]], [vec![5, 11], vec![3, 6]]] {
+        let layout = Layout::one_each(cuts);
+        let workers = layout.workers() as u64;
+        let reduced = launch(test, "cylinder", Arm::Clean, &layout, Merge::Reduce, WIDE);
+        let gathered = launch(test, "cylinder", Arm::Clean, &layout, Merge::Gather, WIDE);
+        assert_eq!(bits(&reduced[0].accepted), bits(&production.accepted), "{workers} workers: the coordinator's receipts under the reduction");
+        assert_eq!(bits(&gathered[0].accepted), bits(&production.accepted), "{workers} workers: the coordinator's receipts under the gathered reference");
+        assert_eq!(bits(&reduced[0].attempted), bits(&gathered[0].attempted));
+        assert_eq!(reduced[0].state, production.state, "{workers} workers: the state");
+        for (me, worker) in reduced.iter().enumerate() {
+            let [rounds, added, sent, received, peak, payload, cells] = worker.traffic;
+            assert_eq!((rounds, added, cells), (stages, 0, 0), "{workers} workers: worker {me} took operations beyond the retry votes or sent cells");
+            assert!(sent <= stages * payload && peak <= reduced.iter().map(|w| w.traffic[5]).sum::<u64>());
+            if me > 0 {
+                assert_eq!(received, stages, "{workers} workers: worker {me} received more than the vote's word per stage");
+                assert_eq!(peak, payload - 1, "{workers} workers: worker {me} held more than its own part");
+            }
+        }
+        // the coordinator holds every part of a stage at once, and no more
+        assert!(reduced[0].traffic[4] <= reduced.iter().map(|w| w.traffic[5]).sum::<u64>());
+        for (me, worker) in gathered.iter().enumerate() {
+            let [_, _, _, received, peak, _, _] = worker.traffic;
+            assert_eq!(received, stages * workers * 2148, "{workers} workers: worker {me} under the gathered reference");
+            assert_eq!(peak, workers * 2148);
+        }
+        if workers == 9 {
+            // the middle tile touches no wall: its part is the head and the minima, behind the vote
+            assert_eq!(reduced[4].traffic[5], 14, "the worker without a wall sent {} words in a stage", reduced[4].traffic[5]);
+            assert!(reduced.iter().enumerate().all(|(me, w)| me == 4 || w.traffic[5] > 14), "a worker with a wall sent a part without sums");
+        }
+        let per_step = |held: &[Receipts]| held.iter().map(|w| w.collectives).max().unwrap() as f64 / 1e6 / STEPS as f64;
+        eprintln!(
+            "RECEIPT TRAFFIC cylinder clean, {workers} workers: reduction largest payload {} words, coordinator peak {} words, words sent per worker per stage {:?}, collectives {:.3} ms per step; gathered received {} words per worker per stage, collectives {:.3} ms per step",
+            reduced.iter().map(|w| w.traffic[5]).max().unwrap(),
+            reduced[0].traffic[4],
+            reduced.iter().map(|w| w.traffic[2] / stages).collect::<Vec<_>>(),
+            per_step(&reduced),
+            workers * 2148,
+            per_step(&gathered),
+        );
+        largest.push(reduced.iter().map(|w| w.traffic[5]).max().unwrap());
+    }
+    assert!(largest[1] <= largest[0] && largest[2] <= largest[0], "the largest payload per worker grew with the workers: {largest:?} words on 2, 4 and 9");
 }

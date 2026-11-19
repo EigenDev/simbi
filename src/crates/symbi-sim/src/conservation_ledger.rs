@@ -603,6 +603,70 @@ pub fn take_stage_part() -> StagePart {
     StagePart { fixed, cells }
 }
 
+impl StagePart {
+    /// the part in the words a participant leaves with the one that books the stage: the marks,
+    /// the weight, the count of wall parts and of corrected cells, the minima where the part
+    /// holds them, a mask of the walls the part touches with each one's five sums in their
+    /// compact form, then the corrected cells. a part touching no wall travels in its head alone
+    pub fn compact(&self) -> Vec<u64> {
+        let fixed = &self.fixed;
+        let wall_at = |wall: usize| 12 + wall * (1 + 5 * ExactSum::WORDS);
+        let walls = (0..6).filter(|&wall| fixed[wall_at(wall)] == 1).fold(0u64, |mask, wall| mask | 1 << wall);
+        let mut out = vec![fixed[0], fixed[1], fixed[2], fixed[3], walls];
+        if fixed[0] & PART_HAS_EXTREMES != 0 {
+            out.extend_from_slice(&fixed[4..12]);
+        }
+        for wall in (0..6).filter(|wall| walls & 1 << wall != 0) {
+            for ii in 0..5 {
+                let words = wall_at(wall) + 1 + ii * ExactSum::WORDS;
+                ExactSum::from_words(&fixed[words..words + ExactSum::WORDS]).expect("a part's own sum").to_compact_words(&mut out);
+            }
+        }
+        out.extend_from_slice(&self.cells);
+        out
+    }
+
+    /// the part `compact` wrote
+    pub fn from_compact(words: &[u64]) -> Result<Self, String> {
+        let short = || format!("a stage part of {} compact words ends inside its contents", words.len());
+        let head = words.get(..5).ok_or_else(short)?;
+        let mut fixed = vec![0u64; STAGE_PART_WORDS];
+        fixed[..4].copy_from_slice(&head[..4]);
+        let (walls, mut at) = (head[4], 5);
+        if walls >= 1 << 6 {
+            return Err(format!("a stage part's wall mask {walls:#x} names no set of walls"));
+        }
+        if head[0] & PART_HAS_EXTREMES != 0 {
+            fixed[4..12].copy_from_slice(words.get(at..at + 8).ok_or_else(short)?);
+            at += 8;
+        }
+        for wall in (0..6).filter(|wall| walls & 1 << wall != 0) {
+            let base = 12 + wall * (1 + 5 * ExactSum::WORDS);
+            fixed[base] = 1;
+            for ii in 0..5 {
+                let (sum, used) = ExactSum::from_compact_words(words.get(at..).ok_or_else(short)?)?;
+                let to = base + 1 + ii * ExactSum::WORDS;
+                fixed[to..to + ExactSum::WORDS].copy_from_slice(&sum.to_words());
+                at += used;
+            }
+        }
+        let cells = words[at..].to_vec();
+        if cells.len() as u64 != 3 * head[3] {
+            return Err(format!("a stage part states {} corrected cells and carries {} words of cells", head[3], cells.len()));
+        }
+        Ok(Self { fixed, cells })
+    }
+}
+
+/// make this thread's stage the merge of the parts every participant left in their compact
+/// form, in the participants' order
+pub fn put_merged_compact_stage(parts: &[Vec<u64>]) -> Result<(), String> {
+    let parts: Vec<StagePart> = parts.iter().map(|words| StagePart::from_compact(words)).collect::<Result<_, _>>()?;
+    let fixed: Vec<&[u64]> = parts.iter().map(|part| part.fixed.as_slice()).collect();
+    let cells: Vec<u64> = parts.iter().flat_map(|part| part.cells.iter().copied()).collect();
+    put_merged_stage(&fixed, &cells)
+}
+
 /// the count of corrected cells a part's fixed words state
 pub fn stage_part_corrected(fixed: &[u64]) -> usize {
     fixed[3] as usize
@@ -972,6 +1036,31 @@ mod tests {
         })
         .join()
         .unwrap();
+        // the compact form each participant leaves with the one that books merges to the same stage
+        let (compact, compact_cells, lengths) = std::thread::spawn(move || {
+            let _scope = open_scope();
+            book(0);
+            let first = take_stage_part().compact();
+            book(1);
+            let second = take_stage_part().compact();
+            // a participant whose tiles touch no wall and corrected nothing leaves its head and minima
+            book_stage_walls(StageWalls::Sums(vec![]), 0.125);
+            book_stage_extremes(Extreme { value: 0.9, cell: [5, 5, 0] }, Extreme { value: 0.8, cell: [5, 5, 0] });
+            book_stage_correction(&[]);
+            let inner = take_stage_part().compact();
+            let lengths = (first.len(), second.len(), inner.len());
+            put_merged_compact_stage(&[first, second, inner]).unwrap();
+            close_stage();
+            step_commit();
+            (to_values(&ledger_report().1), corrections_report(), lengths)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(compact.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), together.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        assert_eq!(compact_cells, together_cells);
+        assert_eq!(lengths.2, 13, "a part without walls or corrected cells is its head and its minima");
+        assert!(lengths.0 < 120 && lengths.1 < 120, "two walls of five sums and the cells took {lengths:?} words against {STAGE_PART_WORDS}");
+        assert!(StagePart::from_compact(&[0, 0, 0, 0]).is_err() && StagePart::from_compact(&[0, 0, 0, 2, 0, 1, 2, 3]).is_err());
         assert!(together[0] != 0.0 && together[4] != 0.0, "the walls booked nothing");
         assert_eq!(merged.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), together.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
         assert_eq!(merged_cells, together_cells);

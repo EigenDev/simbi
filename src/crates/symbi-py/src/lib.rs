@@ -15340,6 +15340,17 @@ where
                 audit.elapsed.as_secs_f64(),
             );
             let _ = std::io::stderr().write_all(line.as_bytes());
+            // what moving the conservation receipts between the workers cost this one, in
+            // 8-byte words; a run that books none moves none
+            let r = report.receipts;
+            if r.rounds > 0 {
+                let line = format!(
+                    "SIMBI launch receipts: worker={}/{} rounds={} added_rounds={} words_sent={} words_received={} \
+                     peak_words={} largest_payload={} cell_words_sent={}\n",
+                    launch.worker, launch.workers, r.rounds, r.added_rounds, r.words_sent, r.words_received, r.peak_words, r.largest_payload, r.cell_words_sent,
+                );
+                let _ = std::io::stderr().write_all(line.as_bytes());
+            }
             // the tracers that crossed tiles, every move and those through a corner
             if cfg.n_tracers > 0 {
                 let line = format!(

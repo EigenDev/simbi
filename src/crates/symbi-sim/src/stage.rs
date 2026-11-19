@@ -913,9 +913,11 @@ pub trait StepContext<const D: usize, const DOF: usize, Mem: MemoryStorage> {
     /// every tile's cut halo made current from its neighbors' interiors, for the refresh `at`
     fn refresh_halos(&mut self, stores: &[&FieldStore<D, DOF, Mem, f64>], at: RefreshAt);
     /// the exact sums over every tile the step spans from the sums over this context's tiles,
-    /// one for one. the tiles of one process are the whole step
-    fn combine_sums(&mut self, local: Vec<symbi_algebra::ExactSum>) -> Vec<symbi_algebra::ExactSum> {
-        local
+    /// one for one, where this context holds them: the tiles of one process are the whole step,
+    /// and a participant of a distributed step that leaves its sums with the one that books the
+    /// receipts holds none
+    fn combine_sums(&mut self, local: Vec<symbi_algebra::ExactSum>) -> Option<Vec<symbi_algebra::ExactSum>> {
+        Some(local)
     }
 }
 
@@ -1010,29 +1012,55 @@ where
                 // the operator's receipt: the wall torque and stress work it books, and its change of
                 // total energy, kinetic energy and angular momentum over the domain
                 let booking = crate::conservation_ledger::scope_is_open();
-                let before = booking.then(|| prof("receipts", || {
-                    let before = energy_partition_of(stores, kernels, cx);
-                    // the wall totals accumulated before this application belong to no receipt
-                    for k in 0..n {
-                        kernels[k].take_viscous_wall_totals();
-                        kernels[k].take_viscous_wall_rate_sums();
-                    }
-                    before
-                }));
+                // the integrals ahead of the operator: `Some` where the receipt is booked at all,
+                // holding the whole grid's values on the participant that books them
+                let before = if booking {
+                    prof("receipts", || {
+                        let before = match local_partition_sums(stores, kernels, cx) {
+                            Some(sums) => Some(cx.combine_sums(vec![sums.energy, sums.kinetic, sums.angular_momentum]).map(|whole| partition_of(&whole))),
+                            None if n == 1 => kernels[0].energy_partition(stores[0]).map(Some),
+                            None => None,
+                        };
+                        // the wall totals accumulated before this application belong to no receipt
+                        for k in 0..n {
+                            kernels[k].take_viscous_wall_totals();
+                            kernels[k].take_viscous_wall_rate_sums();
+                        }
+                        before
+                    })
+                } else {
+                    None
+                };
                 for k in 0..n {
                     cx.on_tile(k, &mut || prof("viscous", || kernels[k].viscous(stores[k], dt)));
                 }
-                if let Some(Some(before)) = before {
-                    let (after, walls) = prof("receipts", || {
-                        let after = energy_partition_of(stores, kernels, cx).expect("an energy partition before the operator and none after");
-                        (after, viscous_wall_totals_of(kernels, dt, cx))
-                    });
-                    crate::conservation_ledger::record_viscous(&crate::conservation_ledger::ViscousReceipt {
-                        torque_in: walls.0,
-                        work_in: walls.1,
-                        energy_change: after.energy - before.energy,
-                        kinetic_change: after.kinetic - before.kinetic,
-                        angular_momentum_change: after.angular_momentum - before.angular_momentum,
+                if let Some(before) = before {
+                    prof("receipts", || {
+                        let rounded: Vec<(f64, f64)> = kernels.iter().map(|k| k.take_viscous_wall_totals()).collect();
+                        let rates = local_wall_rate_sums(kernels);
+                        // the total an empty accumulation takes on from one application's rate
+                        let total = |torque: &symbi_algebra::ExactSum, work: &symbi_algebra::ExactSum| (0.0 + torque.value() * dt, 0.0 + work.value() * dt);
+                        // the integrals after the operator and the wall rates combine in one pass
+                        let receipt = match local_partition_sums(stores, kernels, cx) {
+                            Some(sums) => {
+                                let mut local = vec![sums.energy, sums.kinetic, sums.angular_momentum];
+                                local.extend(rates.into_iter().flat_map(|(torque, work)| [torque, work]));
+                                cx.combine_sums(local).map(|whole| (partition_of(&whole), if whole.len() == 5 { total(&whole[3], &whole[4]) } else { rounded[0] }))
+                            }
+                            None => {
+                                let after = kernels[0].energy_partition(stores[0]).expect("an energy partition before the operator and none after");
+                                Some((after, rates.map_or(rounded[0], |(torque, work)| total(&torque, &work))))
+                            }
+                        };
+                        if let (Some(before), Some((after, walls))) = (before, receipt) {
+                            crate::conservation_ledger::record_viscous(&crate::conservation_ledger::ViscousReceipt {
+                                torque_in: walls.0,
+                                work_in: walls.1,
+                                energy_change: after.energy - before.energy,
+                                kinetic_change: after.kinetic - before.kinetic,
+                                angular_momentum_change: after.angular_momentum - before.angular_momentum,
+                            });
+                        }
                     });
                 }
                 if phase.recover == Recover::Primitives {
@@ -1070,50 +1098,44 @@ where
     Ok(())
 }
 
-/// the volume integrals of total energy, kinetic energy and angular momentum over every tile: the
-/// tiles' exact sums merged and rounded once where every kernel set keeps them, otherwise one
-/// grid's own integrals; None where the tiles of a partition round their sums separately
-fn energy_partition_of<const D: usize, const DOF: usize, Mem, K>(
+/// the exact volume sums of total energy, kinetic energy and angular momentum over this context's
+/// tiles, merged, where every kernel set keeps them
+fn local_partition_sums<const D: usize, const DOF: usize, Mem, K>(
     stores: &[&FieldStore<D, DOF, Mem, f64>],
     kernels: &[&K],
     cx: &mut impl StepContext<D, DOF, Mem>,
-) -> Option<crate::substrate_seam::EnergyPartition>
+) -> Option<crate::substrate_seam::EnergyPartitionSums>
 where
     Mem: MemoryStorage,
     K: KernelSet<D, DOF, Mem, f64> + ?Sized,
 {
     let mut merged: Option<crate::substrate_seam::EnergyPartitionSums> = None;
-    let mut every_tile = true;
     for k in 0..stores.len() {
         let mut sums = None;
         cx.on_tile(k, &mut || sums = kernels[k].energy_partition_sums(stores[k]));
-        match (sums, &mut merged) {
-            (Some(part), Some(held)) => held.merge(&part),
-            (Some(part), None) => merged = Some(part),
-            (None, _) => every_tile = false,
+        match (sums?, &mut merged) {
+            (part, Some(held)) => held.merge(&part),
+            (part, None) => merged = Some(part),
         }
     }
-    match (every_tile, merged) {
-        (true, Some(sums)) => {
-            let whole = cx.combine_sums(vec![sums.energy, sums.kinetic, sums.angular_momentum]);
-            let [energy, kinetic, angular_momentum]: [symbi_algebra::ExactSum; 3] = whole.try_into().expect("three sums combine into three");
-            Some(crate::substrate_seam::EnergyPartitionSums { energy, kinetic, angular_momentum }.value())
-        }
-        _ if stores.len() == 1 => kernels[0].energy_partition(stores[0]),
-        _ => None,
-    }
+    merged
 }
 
-/// the torque and the stress work the viscous operator's application at `dt` passed through the
-/// continued domain faces: the tiles' exact rate sums merged and rounded once, times `dt`, where
-/// the kernel sets keep them, otherwise one grid's own totals. every kernel set that keeps the
-/// sums holds them after each application, so every context of a step combines them alike
-fn viscous_wall_totals_of<const D: usize, const DOF: usize, Mem, K>(kernels: &[&K], dt: f64, cx: &mut impl StepContext<D, DOF, Mem>) -> (f64, f64)
+/// the integrals three whole-grid sums round to, each once: total energy, kinetic energy and
+/// angular momentum lead `whole`
+fn partition_of(whole: &[symbi_algebra::ExactSum]) -> crate::substrate_seam::EnergyPartition {
+    crate::substrate_seam::EnergyPartition { energy: whole[0].value(), kinetic: whole[1].value(), angular_momentum: whole[2].value() }
+}
+
+/// the exact torque and stress-work rate sums the viscous operator's last application passed
+/// through the continued domain faces of this context's tiles, merged, where the kernel sets keep
+/// them. every kernel set that keeps them holds them after each application, so every
+/// participant of a step holds them or none does
+fn local_wall_rate_sums<const D: usize, const DOF: usize, Mem, K>(kernels: &[&K]) -> Option<(symbi_algebra::ExactSum, symbi_algebra::ExactSum)>
 where
     Mem: MemoryStorage,
     K: KernelSet<D, DOF, Mem, f64> + ?Sized,
 {
-    let rounded: Vec<(f64, f64)> = kernels.iter().map(|k| k.take_viscous_wall_totals()).collect();
     let mut merged: Option<(symbi_algebra::ExactSum, symbi_algebra::ExactSum)> = None;
     for kernel in kernels {
         if let Some((torque, work)) = kernel.take_viscous_wall_rate_sums() {
@@ -1126,14 +1148,7 @@ where
             }
         }
     }
-    match merged {
-        // the total an empty accumulation takes on from one application's rate
-        Some((torque, work)) => {
-            let whole = cx.combine_sums(vec![torque, work]);
-            (0.0 + whole[0].value() * dt, 0.0 + whole[1].value() * dt)
-        }
-        None => rounded[0],
-    }
+    merged
 }
 
 /// every tile's interior primitives recovered from its conserved state and its physical

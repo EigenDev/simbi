@@ -70,8 +70,14 @@ pub trait StageCollective {
     fn forced_rejection(&mut self) -> bool {
         false
     }
+    /// whether any participant asks for a retry, the stage's last agreement. a participant may
+    /// hand its part of the stage's conservation receipts over with this vote
+    fn agree_retry(&mut self, local: bool) -> Result<bool, Self::Error> {
+        self.any(local)
+    }
     /// make this participant's open stage of conservation receipts the merge of every
-    /// participant's part. the tiles of one process hold the whole stage as they booked it
+    /// participant's part, where the retry vote left the parts apart. the tiles of one process
+    /// hold the whole stage as they booked it
     fn merge_receipts(&mut self) -> Result<(), Self::Error> {
         Ok(())
     }
@@ -136,7 +142,7 @@ pub fn collective_stage<C: StageCollective>(cx: &mut C) -> Result<StageAgreement
     retry |= cx.forced_rejection();
     // the rejection is decided before this stage's halos move, so no halo is computed from a
     // rejected state
-    let retry = cx.any(retry)?;
+    let retry = cx.agree_retry(retry)?;
     // every local tile has booked its part of the stage's conservation receipts: the participants
     // merge their parts and each closes the stage as one, so every participant holds the whole
     // grid's receipts. a rejected stage's receipts stay pending, and the step's discard drops them

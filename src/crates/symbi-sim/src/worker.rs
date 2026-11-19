@@ -123,6 +123,77 @@ pub struct WorkerReport {
     /// whether the halt ended a root step through the step transaction, its entry restored; false
     /// for a timestep no worker could take, whose state is accepted but cannot advance
     pub halt_from_step: bool,
+    /// what moving the conservation receipts between the workers cost this worker
+    pub receipts: ReceiptTraffic,
+}
+
+/// how the workers bring a stage's conservation receipts together
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReceiptMerge {
+    /// every worker leaves its part with the coordinator on the stage's retry vote, in a payload
+    /// whose size follows the walls and corrected cells of its own tiles; the coordinator alone
+    /// merges, rounds and books, and holds the run's totals
+    #[default]
+    Reduce,
+    /// every worker receives every part and books the merged stage: the comparison reference,
+    /// whose payload per worker grows with the number of workers
+    Gather,
+}
+
+impl ReceiptMerge {
+    /// the merge `SYMBI_RECEIPT_MERGE` names (`reduce` or `gather`); the reduction when unset
+    pub fn from_env() -> Result<Self, String> {
+        match std::env::var("SYMBI_RECEIPT_MERGE").as_deref() {
+            Err(_) | Ok("reduce") => Ok(Self::Reduce),
+            Ok("gather") => Ok(Self::Gather),
+            Ok(other) => Err(format!("SYMBI_RECEIPT_MERGE='{other}' names neither reduce nor gather")),
+        }
+    }
+}
+
+/// the traffic of the conservation receipts on one worker over a march, in 8-byte words
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReceiptTraffic {
+    /// collective operations that carried receipts
+    pub rounds: u64,
+    /// those among them issued for the receipts alone; the rest carried a vote the stage takes anyway
+    pub added_rounds: u64,
+    /// words this worker put on the link in those operations
+    pub words_sent: u64,
+    /// words this worker received in them
+    pub words_received: u64,
+    /// the most words of other workers' receipts and of its own wire form this worker held at once
+    pub peak_words: u64,
+    /// the most words this worker sent in the operations of one stage or one viscous receipt
+    pub largest_payload: u64,
+    /// the corrected-cell words among the words sent
+    pub cell_words_sent: u64,
+}
+
+thread_local! {
+    // the merge and the traffic tally of the march running on this thread
+    static RECEIPTS: std::cell::Cell<(ReceiptMerge, ReceiptTraffic)> = const { std::cell::Cell::new((ReceiptMerge::Reduce, ReceiptTraffic { rounds: 0, added_rounds: 0, words_sent: 0, words_received: 0, peak_words: 0, largest_payload: 0, cell_words_sent: 0 })) };
+}
+
+fn receipt_merge() -> ReceiptMerge {
+    RECEIPTS.with(|r| r.get().0)
+}
+
+/// add one exchange of receipts to this thread's tally: `rounds` operations of which `added`
+/// exist for the receipts alone, the words sent and received, the words held at once and the
+/// corrected-cell words among those sent
+fn tally_receipts(rounds: u64, added: u64, sent: u64, received: u64, held: u64, cells: u64) {
+    RECEIPTS.with(|r| {
+        let (merge, mut t) = r.get();
+        t.rounds += rounds;
+        t.added_rounds += added;
+        t.words_sent += sent;
+        t.words_received += received;
+        t.peak_words = t.peak_words.max(held);
+        t.largest_payload = t.largest_payload.max(sent);
+        t.cell_words_sent += cells;
+        r.set((merge, t));
+    });
 }
 
 /// where a worker's wall time went. `collectives` and `exchange` include the time spent
@@ -261,8 +332,18 @@ pub fn combine_exact_sum<L: Link>(
     Ok(total)
 }
 
-/// the whole run's exact sums from every worker's, one for one: each worker supplies its sums'
-/// words at its own window, every worker receives every share and merges them exactly
+/// the operations an assembly of `len` words takes and the words `entries` of them put on the
+/// link: one operation per window of the session's frame bound, each carrying the window's
+/// length and an (index, word) pair per entry
+fn assembly_cost<L: Link>(fabric: &mut Fabric<L>, len: u64, entries: u64, deadline: Duration) -> Result<(u64, u64), WorkerError> {
+    let limit = fabric.agreed_max_payload(deadline)?;
+    let windows = symbi_fabric::assemble_windows(len, limit).map_err(WorkerError::Numerics)?.len() as u64;
+    Ok((windows, windows + 2 * entries))
+}
+
+/// the whole run's exact sums from every worker's, one for one, on every worker: each worker
+/// supplies its sums' words at its own window, every worker receives every share and merges them
+/// exactly. the comparison reference of `reduce_exact_sums`
 pub fn combine_exact_sums<L: Link>(
     fabric: &mut Fabric<L>,
     workers: usize,
@@ -273,7 +354,10 @@ pub fn combine_exact_sums<L: Link>(
     let words = local.len() * ExactSum::WORDS;
     let base = fabric.me().0 as u64 * words as u64;
     let entries: Vec<(u64, u64)> = local.iter().flat_map(ExactSum::to_words).enumerate().map(|(i, w)| (base + i as u64, w)).collect();
-    let assembled = fabric.assemble_windowed((workers * words) as u64, &entries, deadline)?;
+    let len = (workers * words) as u64;
+    let (rounds, sent) = assembly_cost(fabric, len, entries.len() as u64, deadline)?;
+    let assembled = fabric.assemble_windowed(len, &entries, deadline)?;
+    tally_receipts(rounds, rounds, sent, len, len, 0);
     let mut total = vec![ExactSum::new(); local.len()];
     for w in 0..workers {
         for (ii, sum) in total.iter_mut().enumerate() {
@@ -286,29 +370,98 @@ pub fn combine_exact_sums<L: Link>(
     Ok(total)
 }
 
-/// the stage's conservation receipts across the workers: each worker supplies the part its tiles
-/// booked at its own window, every worker receives every part, and each makes the exact merge
-/// its open stage, so every worker closes the stage on the whole grid's receipts. the corrected
-/// cells follow in a second assembly when any part holds some, each worker's at the offset the
-/// parts before it state
+/// the whole run's exact sums from every worker's, one for one, on the coordinator alone: each
+/// worker leaves its sums with the coordinator in their compact form, a payload that follows its
+/// own sums whatever the number of workers, and receives one word; the coordinator merges them
+/// exactly. `None` on every other worker
+pub fn reduce_exact_sums<L: Link>(
+    fabric: &mut Fabric<L>,
+    local: &[symbi_algebra::ExactSum],
+    deadline: Duration,
+) -> Result<Option<Vec<symbi_algebra::ExactSum>>, WorkerError> {
+    use symbi_algebra::ExactSum;
+    let mut payload = Vec::new();
+    local.iter().for_each(|sum| sum.to_compact_words(&mut payload));
+    let (_, rounds) = fabric.deposit(0, &payload, deadline)?;
+    let rounds = u64::from(rounds);
+    let sent = rounds + payload.len() as u64;
+    if !fabric.is_coordinator() {
+        tally_receipts(rounds, rounds, sent, rounds, payload.len() as u64, 0);
+        return Ok(None);
+    }
+    let shares = fabric.take_deposits();
+    let held: u64 = shares.iter().map(|share| share.len() as u64).sum();
+    tally_receipts(rounds, rounds, sent, rounds + held - payload.len() as u64, held, 0);
+    let mut total = vec![ExactSum::new(); local.len()];
+    for (w, share) in shares.iter().enumerate() {
+        let mut at = 0;
+        for (ii, sum) in total.iter_mut().enumerate() {
+            let (part, used) = ExactSum::from_compact_words(&share[at..])
+                .map_err(|e| WorkerError::Numerics(format!("worker {w}'s receipt sum {ii} is missing or malformed: {e}")))?;
+            sum.merge(&part);
+            at += used;
+        }
+        if at != share.len() {
+            return Err(WorkerError::Numerics(format!("worker {w} left {} words beyond its {} receipt sums", share.len() - at, local.len())));
+        }
+    }
+    Ok(Some(total))
+}
+
+/// the stage's conservation receipts across the workers, on every worker: each worker supplies
+/// the part its tiles booked at its own window, every worker receives every part, and each makes
+/// the exact merge its open stage, so every worker closes the stage on the whole grid's receipts.
+/// the corrected cells follow in a second assembly when any part holds some, each worker's at the
+/// offset the parts before it state. the comparison reference of `reduce_stage_receipts`
 pub fn combine_stage_receipts<L: Link>(fabric: &mut Fabric<L>, workers: usize, deadline: Duration) -> Result<(), WorkerError> {
     use crate::conservation_ledger::{STAGE_PART_WORDS, put_merged_stage, stage_part_corrected, take_stage_part};
     let part = take_stage_part();
     let me = fabric.me().0 as usize;
     let base = (me * STAGE_PART_WORDS) as u64;
     let entries: Vec<(u64, u64)> = part.fixed.iter().enumerate().map(|(i, w)| (base + i as u64, *w)).collect();
-    let assembled = fabric.assemble_windowed((workers * STAGE_PART_WORDS) as u64, &entries, deadline)?;
+    let len = (workers * STAGE_PART_WORDS) as u64;
+    let (mut rounds, mut sent) = assembly_cost(fabric, len, entries.len() as u64, deadline)?;
+    let assembled = fabric.assemble_windowed(len, &entries, deadline)?;
     let parts: Vec<&[u64]> = assembled.chunks_exact(STAGE_PART_WORDS).collect();
     let counts: Vec<usize> = parts.iter().map(|fixed| stage_part_corrected(fixed)).collect();
     let total: usize = counts.iter().sum();
     let cells = if total > 0 {
         let base = 3 * counts[..me].iter().sum::<usize>() as u64;
         let entries: Vec<(u64, u64)> = part.cells.iter().enumerate().map(|(i, w)| (base + i as u64, *w)).collect();
+        let cost = assembly_cost(fabric, 3 * total as u64, entries.len() as u64, deadline)?;
+        rounds += cost.0;
+        sent += cost.1;
         fabric.assemble_windowed(3 * total as u64, &entries, deadline)?
     } else {
         Vec::new()
     };
+    let received = len + cells.len() as u64;
+    tally_receipts(rounds, rounds, sent, received, received, part.cells.len() as u64);
     put_merged_stage(&parts, &cells).map_err(WorkerError::Numerics)
+}
+
+/// the stage's retry vote with this worker's part of the stage's conservation receipts left
+/// with the coordinator: the part travels in its compact form, the walls its tiles touch and
+/// the cells they corrected in this stage, and the result is the one word of the vote. the
+/// coordinator makes the exact merge of every part its open stage; every other worker's stage
+/// is left empty and closes as nothing. a part longer than a frame takes further operations,
+/// issued by every worker alike
+pub fn reduce_stage_receipts<L: Link>(fabric: &mut Fabric<L>, retry: bool, deadline: Duration) -> Result<bool, WorkerError> {
+    use crate::conservation_ledger::{put_merged_compact_stage, take_stage_part};
+    let part = take_stage_part();
+    let payload = part.compact();
+    let (flags, rounds) = fabric.deposit(u64::from(retry), &payload, deadline)?;
+    let rounds = u64::from(rounds);
+    let (sent, cells) = (rounds + payload.len() as u64, part.cells.len() as u64);
+    if fabric.is_coordinator() {
+        let parts = fabric.take_deposits();
+        let held: u64 = parts.iter().map(|part| part.len() as u64).sum();
+        tally_receipts(rounds, rounds - 1, sent, rounds + held - payload.len() as u64, held, cells);
+        put_merged_compact_stage(&parts).map_err(WorkerError::Numerics)?;
+    } else {
+        tally_receipts(rounds, rounds - 1, sent, rounds, payload.len() as u64, cells);
+    }
+    Ok(flags & 1 != 0)
 }
 
 /// one exchange `op` of pass `round` at the iterative `point`: every axis phase of the plans,
@@ -883,17 +1036,22 @@ where
             with_device(self.devices[self.tiles[k].0 as usize], || self.kernels[k].ghost_fill(store));
         }
     }
-    /// every worker's sums merged exactly, so each books the whole grid's receipt
-    fn combine_sums(&mut self, local: Vec<symbi_algebra::ExactSum>) -> Vec<symbi_algebra::ExactSum> {
+    /// every worker's sums merged exactly where this worker books the receipt: on the
+    /// coordinator under the reduction, on every worker under the gathered reference
+    fn combine_sums(&mut self, local: Vec<symbi_algebra::ExactSum>) -> Option<Vec<symbi_algebra::ExactSum>> {
         if self.failure.is_some() {
-            return local;
+            return None;
         }
         let workers = self.exchange.placement().workers as usize;
-        match combine_exact_sums(self.fabric, workers, &local, self.deadline) {
+        let whole = match receipt_merge() {
+            ReceiptMerge::Reduce => reduce_exact_sums(self.fabric, &local, self.deadline),
+            ReceiptMerge::Gather => combine_exact_sums(self.fabric, workers, &local, self.deadline).map(Some),
+        };
+        match whole {
             Ok(whole) => whole,
             Err(e) => {
                 self.failure = Some(e);
-                local
+                None
             }
         }
     }
@@ -1151,7 +1309,22 @@ where
         self.forced
     }
 
+    // under the reduction the retry vote carries this worker's part of the stage's receipts to
+    // the coordinator; the gathered reference votes alone and merges afterwards
+    fn agree_retry(&mut self, local: bool) -> Result<bool, WorkerError> {
+        if receipt_merge() != ReceiptMerge::Reduce || !crate::conservation_ledger::scope_is_open() {
+            return self.any(local);
+        }
+        let clock = Instant::now();
+        let agreed = reduce_stage_receipts(self.fabric, local, self.deadline);
+        self.timing.collectives += clock.elapsed();
+        agreed.map_err(|e| fail(self.fabric, e))
+    }
+
     fn merge_receipts(&mut self) -> Result<(), WorkerError> {
+        if receipt_merge() != ReceiptMerge::Gather {
+            return Ok(());
+        }
         let clock = Instant::now();
         let workers = self.exchange.placement().workers as usize;
         let merged = combine_stage_receipts(self.fabric, workers, self.deadline);
@@ -2330,10 +2503,13 @@ where
     }
     // the conservation receipts' run scope, continuing the totals a restart checkpoint carried and
     // opened ahead of the primed-state hook, whose checkpoint says what the run books. every
-    // worker's tiles book their part of each stage, the workers merge the parts exactly and each
-    // closes the stage on the whole grid's receipts, so every worker holds the run's totals. one
-    // vote decides for all: tiles anywhere whose wall sums round separately leave the run booking
-    // none, which it declares. a caller's open scope takes the receipts as they are
+    // worker's tiles book their part of each stage and the worker leaves it with the coordinator
+    // on the stage's retry vote; the coordinator merges the parts exactly, closes the stage on
+    // the whole grid's receipts and holds the run's totals, which it writes. one vote decides for
+    // all: tiles anywhere whose wall sums round separately leave the run booking none, which it
+    // declares. a caller's open scope takes the receipts as they are
+    let merge = ReceiptMerge::from_env().map_err(|e| fail(fabric, WorkerError::Refused(e)))?;
+    RECEIPTS.with(|r| r.set((merge, ReceiptTraffic::default())));
     let conservation_scope = {
         let separate = {
             let sh = shared!();
@@ -2346,7 +2522,11 @@ where
             crate::conservation_ledger::declare_absent("a launched run whose tiles round their wall sums separately; these receipts are booked where every tile keeps exact wall sums");
             None
         } else {
-            Some(crate::conservation_ledger::open_scope_from(crate::conservation_ledger::take_restart_seed().unwrap_or_default()))
+            // the totals a restart continues live where the stages are booked: on every worker
+            // under the gathered reference, on the coordinator under the reduction
+            let seed = crate::conservation_ledger::take_restart_seed().unwrap_or_default();
+            let books = merge == ReceiptMerge::Gather || fabric.is_coordinator();
+            Some(crate::conservation_ledger::open_scope_from(if books { seed } else { Default::default() }))
         }
     };
     {
@@ -2654,6 +2834,7 @@ where
     timing.callback = in_callback;
     timing.compute = timing.march.saturating_sub(timing.collectives + timing.exchange + in_callback);
     report.timing = timing;
+    report.receipts = RECEIPTS.with(|r| r.get().1);
     report.grant_high_water = (0..exchange.placement().workers)
         .map(|p| fabric.grants().high_water(WorkerId(p)))
         .collect();
