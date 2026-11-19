@@ -261,6 +261,56 @@ pub fn combine_exact_sum<L: Link>(
     Ok(total)
 }
 
+/// the whole run's exact sums from every worker's, one for one: each worker supplies its sums'
+/// words at its own window, every worker receives every share and merges them exactly
+pub fn combine_exact_sums<L: Link>(
+    fabric: &mut Fabric<L>,
+    workers: usize,
+    local: &[symbi_algebra::ExactSum],
+    deadline: Duration,
+) -> Result<Vec<symbi_algebra::ExactSum>, WorkerError> {
+    use symbi_algebra::ExactSum;
+    let words = local.len() * ExactSum::WORDS;
+    let base = fabric.me().0 as u64 * words as u64;
+    let entries: Vec<(u64, u64)> = local.iter().flat_map(ExactSum::to_words).enumerate().map(|(i, w)| (base + i as u64, w)).collect();
+    let assembled = fabric.assemble_windowed((workers * words) as u64, &entries, deadline)?;
+    let mut total = vec![ExactSum::new(); local.len()];
+    for w in 0..workers {
+        for (ii, sum) in total.iter_mut().enumerate() {
+            let at = w * words + ii * ExactSum::WORDS;
+            let share = ExactSum::from_words(&assembled[at..at + ExactSum::WORDS])
+                .map_err(|e| WorkerError::Numerics(format!("worker {w}'s receipt sum {ii} is missing or malformed: {e}")))?;
+            sum.merge(&share);
+        }
+    }
+    Ok(total)
+}
+
+/// the stage's conservation receipts across the workers: each worker supplies the part its tiles
+/// booked at its own window, every worker receives every part, and each makes the exact merge
+/// its open stage, so every worker closes the stage on the whole grid's receipts. the corrected
+/// cells follow in a second assembly when any part holds some, each worker's at the offset the
+/// parts before it state
+pub fn combine_stage_receipts<L: Link>(fabric: &mut Fabric<L>, workers: usize, deadline: Duration) -> Result<(), WorkerError> {
+    use crate::conservation_ledger::{STAGE_PART_WORDS, put_merged_stage, stage_part_corrected, take_stage_part};
+    let part = take_stage_part();
+    let me = fabric.me().0 as usize;
+    let base = (me * STAGE_PART_WORDS) as u64;
+    let entries: Vec<(u64, u64)> = part.fixed.iter().enumerate().map(|(i, w)| (base + i as u64, *w)).collect();
+    let assembled = fabric.assemble_windowed((workers * STAGE_PART_WORDS) as u64, &entries, deadline)?;
+    let parts: Vec<&[u64]> = assembled.chunks_exact(STAGE_PART_WORDS).collect();
+    let counts: Vec<usize> = parts.iter().map(|fixed| stage_part_corrected(fixed)).collect();
+    let total: usize = counts.iter().sum();
+    let cells = if total > 0 {
+        let base = 3 * counts[..me].iter().sum::<usize>() as u64;
+        let entries: Vec<(u64, u64)> = part.cells.iter().enumerate().map(|(i, w)| (base + i as u64, *w)).collect();
+        fabric.assemble_windowed(3 * total as u64, &entries, deadline)?
+    } else {
+        Vec::new()
+    };
+    put_merged_stage(&parts, &cells).map_err(WorkerError::Numerics)
+}
+
 /// one exchange `op` of pass `round` at the iterative `point`: every axis phase of the plans,
 /// each waited to completion; the exchange's kind is `op`'s low bits
 #[allow(clippy::too_many_arguments)]
@@ -774,7 +824,7 @@ struct WorkerStep<'a, 'p, const D: usize, K, T, L: Link> {
     attempt: u16,
     deadline: Duration,
     spent: &'a mut Duration,
-    failure: Option<FabricError>,
+    failure: Option<WorkerError>,
     /// the stage whose excision this context refreshes, the stage count for the post-step
     excise_at: u8,
     /// the excision sweep count every worker agreed at the session's start
@@ -825,12 +875,26 @@ where
             self.spent,
         );
         if let Err(e) = moved {
-            self.failure = Some(e);
+            self.failure = Some(e.into());
             return;
         }
         flip_polar_bands(self.exchange, self.tiles, stores, self.kernels, self.devices);
         for (k, store) in stores.iter().enumerate() {
             with_device(self.devices[self.tiles[k].0 as usize], || self.kernels[k].ghost_fill(store));
+        }
+    }
+    /// every worker's sums merged exactly, so each books the whole grid's receipt
+    fn combine_sums(&mut self, local: Vec<symbi_algebra::ExactSum>) -> Vec<symbi_algebra::ExactSum> {
+        if self.failure.is_some() {
+            return local;
+        }
+        let workers = self.exchange.placement().workers as usize;
+        match combine_exact_sums(self.fabric, workers, &local, self.deadline) {
+            Ok(whole) => whole,
+            Err(e) => {
+                self.failure = Some(e);
+                local
+            }
         }
     }
 }
@@ -920,6 +984,9 @@ pub fn fail<L: Link>(fabric: &mut Fabric<L>, err: WorkerError) -> WorkerError {
     // resolved and the error reaches the caller instead of the ledger's unresolved-step halt.
     if crate::guard_ledger::scope_is_open() {
         crate::guard_ledger::step_discard();
+    }
+    if crate::conservation_ledger::scope_is_open() {
+        crate::conservation_ledger::step_discard();
     }
     match &err {
         WorkerError::Fabric(FabricError::PeerAborted { .. } | FabricError::Disconnected { .. }) => {
@@ -1082,6 +1149,14 @@ where
 
     fn forced_rejection(&mut self) -> bool {
         self.forced
+    }
+
+    fn merge_receipts(&mut self) -> Result<(), WorkerError> {
+        let clock = Instant::now();
+        let workers = self.exchange.placement().workers as usize;
+        let merged = combine_stage_receipts(self.fabric, workers, self.deadline);
+        self.timing.collectives += clock.elapsed();
+        merged.map_err(|e| fail(self.fabric, e))
     }
 }
 
@@ -2253,6 +2328,27 @@ where
             }
         }
     }
+    // the conservation receipts' run scope, continuing the totals a restart checkpoint carried and
+    // opened ahead of the primed-state hook, whose checkpoint says what the run books. every
+    // worker's tiles book their part of each stage, the workers merge the parts exactly and each
+    // closes the stage on the whole grid's receipts, so every worker holds the run's totals. one
+    // vote decides for all: tiles anywhere whose wall sums round separately leave the run booking
+    // none, which it declares. a caller's open scope takes the receipts as they are
+    let conservation_scope = {
+        let separate = {
+            let sh = shared!();
+            !sh.iter().zip(kernels).all(|(store, kernel)| kernel.merges_receipts(store))
+        };
+        let any_separate = fabric.collective(OpKind::Any, u64::from(separate), cfg.deadline).map_err(|e| fail(fabric, e.into()))? != 0;
+        if crate::conservation_ledger::scope_is_open() {
+            None
+        } else if any_separate {
+            crate::conservation_ledger::declare_absent("a launched run whose tiles round their wall sums separately; these receipts are booked where every tile keeps exact wall sums");
+            None
+        } else {
+            Some(crate::conservation_ledger::open_scope_from(crate::conservation_ledger::take_restart_seed().unwrap_or_default()))
+        }
+    };
     {
         let sh = shared!();
         let clock = Instant::now();
@@ -2461,11 +2557,17 @@ where
             let folded = if slip.is_some() { Ok(()) } else { crate::stage::fold_post_step(&sh, kernels, dt, &mut step, |_| true) };
             let failure = step.failure.take();
             if let Some(e) = failure {
-                return Err(fail(fabric, e.into()));
+                return Err(fail(fabric, e));
             }
             if let Err(e) = folded {
                 return Err(fail(fabric, WorkerError::Numerics(e.to_string())));
             }
+        }
+        // the post-step operators act on the accepted step, after its transaction committed: their
+        // receipts become durable here on every worker, ahead of any checkpoint and of the next
+        // attempt, whose rejection discards what is pending
+        if conservation_scope.is_some() {
+            crate::conservation_ledger::step_commit();
         }
         // the root's horizon ledger, once per accepted step: every worker merges its tiles' exact
         // shell partials, the workers' partials merge into the whole grid's, and every tile books

@@ -18,7 +18,8 @@
 //   before any halo of the stage moves.
 // a participant holding no tile at the level issues every agreement with
 // neutral inputs, so every participant issues the same collective sequence.
-// - the stage's conservation receipts, booked in parts by the tiles, close as one stage.
+// - the participants merge their tiles' parts of the stage's conservation receipts, and the
+//   stage's receipts close as one stage on every participant.
 // what follows an agreed stage (excision, halos, tracers, audits) stays with
 // the driver.
 //
@@ -68,6 +69,11 @@ pub trait StageCollective {
     /// whether a test fault forces this stage's rejection
     fn forced_rejection(&mut self) -> bool {
         false
+    }
+    /// make this participant's open stage of conservation receipts the merge of every
+    /// participant's part. the tiles of one process hold the whole stage as they booked it
+    fn merge_receipts(&mut self) -> Result<(), Self::Error> {
+        Ok(())
     }
 }
 
@@ -131,9 +137,11 @@ pub fn collective_stage<C: StageCollective>(cx: &mut C) -> Result<StageAgreement
     // the rejection is decided before this stage's halos move, so no halo is computed from a
     // rejected state
     let retry = cx.any(retry)?;
-    // every local tile has booked its part of the stage's conservation receipts: close the stage
-    // as one. a rejected stage's receipts stay pending, and the step's discard drops them
+    // every local tile has booked its part of the stage's conservation receipts: the participants
+    // merge their parts and each closes the stage as one, so every participant holds the whole
+    // grid's receipts. a rejected stage's receipts stay pending, and the step's discard drops them
     if crate::conservation_ledger::scope_is_open() {
+        cx.merge_receipts()?;
         crate::conservation_ledger::close_stage();
     }
     Ok(StageAgreement {

@@ -538,6 +538,130 @@ pub fn close_stage() {
     }
 }
 
+/// the words of one stage part ahead of its corrected cells: the marks, the weight, the count of
+/// wall parts, the count of corrected cells, the two minima with their cells, and for each of the
+/// six walls a presence word and its five sums
+pub const STAGE_PART_WORDS: usize = 12 + 6 * (1 + 5 * ExactSum::WORDS);
+
+const PART_HAS_WEIGHT: u64 = 1;
+const PART_HAS_ROUNDED: u64 = 2;
+const PART_HAS_EXTREMES: u64 = 4;
+const PART_HAS_CORRECTED: u64 = 8;
+
+/// one participant's part of the stage being folded, in the words the participants of a
+/// distributed march hand one another before the stage closes
+pub struct StagePart {
+    /// `STAGE_PART_WORDS` words
+    pub fixed: Vec<u64>,
+    /// the corrected cells, three words each
+    pub cells: Vec<u64>,
+}
+
+/// take this thread's part of the stage being folded, leaving the stage empty
+pub fn take_stage_part() -> StagePart {
+    let stage = STAGE.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    let mut fixed = vec![0u64; STAGE_PART_WORDS];
+    fixed[0] = if stage.weight.is_some() { PART_HAS_WEIGHT } else { 0 }
+        | if stage.rounded.is_some() { PART_HAS_ROUNDED } else { 0 }
+        | if stage.extremes.is_some() { PART_HAS_EXTREMES } else { 0 }
+        | if stage.corrected.is_some() { PART_HAS_CORRECTED } else { 0 };
+    fixed[1] = stage.weight.unwrap_or(0.0).to_bits();
+    fixed[2] = stage.wall_parts as u64;
+    let corrected = stage.corrected.unwrap_or_default();
+    fixed[3] = corrected.len() as u64;
+    let (density, specific) = stage.extremes.unwrap_or_default();
+    for (at, extreme) in [(4, density), (8, specific)] {
+        fixed[at] = extreme.value.to_bits();
+        for ax in 0..3 {
+            fixed[at + 1 + ax] = extreme.cell[ax] as i64 as u64;
+        }
+    }
+    for (axis, side, sums) in &stage.sums {
+        let at = 12 + (2 * axis + side) * (1 + 5 * ExactSum::WORDS);
+        fixed[at] = 1;
+        for (ii, sum) in [&sums.mass, &sums.mass_in, &sums.energy, &sums.angular_momentum, &sums.potential].into_iter().enumerate() {
+            let words = at + 1 + ii * ExactSum::WORDS;
+            fixed[words..words + ExactSum::WORDS].copy_from_slice(&sum.to_words());
+        }
+    }
+    let cells = corrected.iter().flat_map(|cell| cell.map(|x| x as i64 as u64)).collect();
+    StagePart { fixed, cells }
+}
+
+/// the count of corrected cells a part's fixed words state
+pub fn stage_part_corrected(fixed: &[u64]) -> usize {
+    fixed[3] as usize
+}
+
+/// make this thread's stage the merge of every participant's part: `parts` holds each part's
+/// fixed words in the participants' order and `cells` their corrected cells in the same order.
+/// the wall sums merge exactly, the minima take the lower by the tie rule of one grid's
+/// reduction, and the weight is the one every part booked, so the stage closes as the whole
+/// grid's whatever the partition
+pub fn put_merged_stage(parts: &[&[u64]], cells: &[u64]) -> Result<(), String> {
+    let mut stage = OpenStage::default();
+    for (ii, part) in parts.iter().enumerate() {
+        if part.len() != STAGE_PART_WORDS {
+            return Err(format!("part {ii} of the stage's receipts holds {} words of {STAGE_PART_WORDS}", part.len()));
+        }
+        let marks = part[0];
+        if marks & !(PART_HAS_WEIGHT | PART_HAS_ROUNDED | PART_HAS_EXTREMES | PART_HAS_CORRECTED) != 0 {
+            return Err(format!("part {ii} of the stage's receipts is missing or malformed"));
+        }
+        if marks & PART_HAS_ROUNDED != 0 {
+            return Err(format!("part {ii} of the stage's receipts holds rounded wall rates, which stand for one whole grid"));
+        }
+        if marks & PART_HAS_WEIGHT != 0 {
+            let weight = f64::from_bits(part[1]);
+            match stage.weight {
+                None => stage.weight = Some(weight),
+                Some(held) if held.to_bits() == weight.to_bits() => {}
+                Some(held) => return Err(format!("part {ii} of the stage's receipts books the weight {weight:e} against {held:e}")),
+            }
+        }
+        stage.wall_parts += part[2] as usize;
+        if marks & PART_HAS_EXTREMES != 0 {
+            let extreme = |at: usize| Extreme { value: f64::from_bits(part[at]), cell: std::array::from_fn(|ax| part[at + 1 + ax] as i64 as isize) };
+            let (density, specific) = (extreme(4), extreme(8));
+            match &mut stage.extremes {
+                None => stage.extremes = Some((density, specific)),
+                Some((held_density, held_specific)) => {
+                    held_density.lower_of_parts(&density);
+                    held_specific.lower_of_parts(&specific);
+                }
+            }
+        }
+        if marks & PART_HAS_CORRECTED != 0 {
+            stage.corrected.get_or_insert_with(Vec::new);
+        }
+        for wall in 0..6 {
+            let at = 12 + wall * (1 + 5 * ExactSum::WORDS);
+            if part[at] != 1 {
+                continue;
+            }
+            let sum = |ii: usize| {
+                let words = at + 1 + ii * ExactSum::WORDS;
+                ExactSum::from_words(&part[words..words + ExactSum::WORDS])
+            };
+            let sums = WallSums { mass: sum(0)?, mass_in: sum(1)?, energy: sum(2)?, angular_momentum: sum(3)?, potential: sum(4)? };
+            let (axis, side) = (wall / 2, wall % 2);
+            match stage.sums.iter_mut().find(|(a, s, _)| (*a, *s) == (axis, side)) {
+                Some((_, _, held)) => held.merge(&sums),
+                None => stage.sums.push((axis, side, sums)),
+            }
+        }
+    }
+    let stated: usize = parts.iter().map(|part| stage_part_corrected(part)).sum();
+    if cells.len() != 3 * stated {
+        return Err(format!("the stage's parts state {stated} corrected cells and {} words of cells arrived", cells.len()));
+    }
+    if stated > 0 {
+        stage.corrected.get_or_insert_with(Vec::new).extend(cells.chunks_exact(3).map(|c| [c[0] as i64 as isize, c[1] as i64 as isize, c[2] as i64 as isize]));
+    }
+    STAGE.with(|s| *s.borrow_mut() = stage);
+    Ok(())
+}
+
 /// whether a stage holds parts booked and not yet closed
 fn stage_is_open() -> bool {
     STAGE.with(|s| {
@@ -774,6 +898,92 @@ mod tests {
         assert_eq!(resumed.accepted().outflow[0][1].mass, 0.25);
         assert_eq!(resumed.accepted().stages, 2);
         drop(resumed);
+    }
+
+    // two participants' parts, handed over as words and merged, close as the stage one participant
+    // holding both parts closes: the same totals, minima and corrected cells, bit for bit
+    #[test]
+    fn two_participants_parts_merge_into_the_stage_one_participant_books() {
+        fn wall(seed: f64) -> WallSums {
+            let sum = |values: &[f64]| {
+                let mut s = ExactSum::new();
+                values.iter().for_each(|v| s.add(*v));
+                s
+            };
+            WallSums {
+                mass: sum(&[seed, 1e-17 * seed, -0.3]),
+                mass_in: sum(&[0.25 * seed]),
+                energy: sum(&[1e16, seed, -1e16]),
+                angular_momentum: sum(&[seed / 3.0]),
+                potential: sum(&[-seed / 7.0]),
+            }
+        }
+        // the first part owns the low radial wall and a share of the high polar one; the second
+        // the high radial wall and the rest of the polar one
+        let book = |part: usize| {
+            if part == 0 {
+                book_stage_walls(StageWalls::Sums(vec![(0, 0, wall(1.1)), (1, 1, wall(0.4))]), 0.125);
+                book_stage_extremes(Extreme { value: 0.5, cell: [3, 2, 0] }, Extreme { value: 0.25, cell: [1, 1, 0] });
+                book_stage_correction(&[[4, 2, 0]]);
+            } else {
+                book_stage_walls(StageWalls::Sums(vec![(0, 1, wall(2.3)), (1, 1, wall(0.9))]), 0.125);
+                book_stage_extremes(Extreme { value: 0.5, cell: [9, 1, 0] }, Extreme { value: 0.75, cell: [8, 5, 0] });
+                book_stage_correction(&[[11, 6, 0], [-1, 6, 0]]);
+            }
+        };
+        let (together, together_cells) = std::thread::spawn(move || {
+            let _scope = open_scope();
+            book(0);
+            book(1);
+            close_stage();
+            step_commit();
+            (to_values(&ledger_report().1), corrections_report())
+        })
+        .join()
+        .unwrap();
+        let (merged, merged_cells) = std::thread::spawn(move || {
+            let _scope = open_scope();
+            book(0);
+            let first = take_stage_part();
+            assert!(!stage_is_open(), "the part was taken");
+            book(1);
+            let second = take_stage_part();
+            assert_eq!((stage_part_corrected(&first.fixed), stage_part_corrected(&second.fixed)), (1, 2));
+            let cells: Vec<u64> = first.cells.iter().chain(&second.cells).copied().collect();
+            put_merged_stage(&[&first.fixed, &second.fixed], &cells).unwrap();
+            close_stage();
+            step_commit();
+            (to_values(&ledger_report().1), corrections_report())
+        })
+        .join()
+        .unwrap();
+        assert!(together[0] != 0.0 && together[4] != 0.0, "the walls booked nothing");
+        assert_eq!(merged.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), together.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        assert_eq!(merged_cells, together_cells);
+        assert_eq!(merged_cells.len(), 3);
+        // the equal minima kept the cell lowest along the last axis
+        assert_eq!(ledger_values_density_cell(&merged), [9.0, 1.0]);
+        // a part of rounded rates, a part cut short and parts of different weights are refused
+        std::thread::spawn(|| {
+            let _scope = open_scope();
+            book_stage_walls(StageWalls::Rounded([[Transport::default(); 2]; 3]), 0.125);
+            let rounded = take_stage_part();
+            assert!(put_merged_stage(&[&rounded.fixed], &[]).unwrap_err().contains("rounded"));
+            assert!(put_merged_stage(&[&rounded.fixed[..40]], &[]).is_err());
+            book_stage_walls(StageWalls::Sums(vec![]), 0.125);
+            let one = take_stage_part();
+            book_stage_walls(StageWalls::Sums(vec![]), 0.25);
+            let other = take_stage_part();
+            assert!(put_merged_stage(&[&one.fixed, &other.fixed], &[]).unwrap_err().contains("weight"));
+            assert!(put_merged_stage(&[&vec![u64::MAX; STAGE_PART_WORDS]], &[]).unwrap_err().contains("missing"));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// the cell of the lowest density in a ledger's flat form, its first two indices
+    fn ledger_values_density_cell(values: &[f64]) -> [f64; 2] {
+        [values[24 + 6], values[24 + 7]]
     }
 
     // a restart hands on the coverage its file records; totals without a record cover the run

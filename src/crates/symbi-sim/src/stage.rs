@@ -912,6 +912,11 @@ pub trait StepContext<const D: usize, const DOF: usize, Mem: MemoryStorage> {
     fn combine_max(&mut self, local: usize) -> usize;
     /// every tile's cut halo made current from its neighbors' interiors, for the refresh `at`
     fn refresh_halos(&mut self, stores: &[&FieldStore<D, DOF, Mem, f64>], at: RefreshAt);
+    /// the exact sums over every tile the step spans from the sums over this context's tiles,
+    /// one for one. the tiles of one process are the whole step
+    fn combine_sums(&mut self, local: Vec<symbi_algebra::ExactSum>) -> Vec<symbi_algebra::ExactSum> {
+        local
+    }
 }
 
 /// the context of a step over one grid: the work runs in place, a count is its own maximum,
@@ -1020,7 +1025,7 @@ where
                 if let Some(Some(before)) = before {
                     let (after, walls) = prof("receipts", || {
                         let after = energy_partition_of(stores, kernels, cx).expect("an energy partition before the operator and none after");
-                        (after, viscous_wall_totals_of(kernels, dt))
+                        (after, viscous_wall_totals_of(kernels, dt, cx))
                     });
                     crate::conservation_ledger::record_viscous(&crate::conservation_ledger::ViscousReceipt {
                         torque_in: walls.0,
@@ -1089,7 +1094,11 @@ where
         }
     }
     match (every_tile, merged) {
-        (true, Some(sums)) => Some(sums.value()),
+        (true, Some(sums)) => {
+            let whole = cx.combine_sums(vec![sums.energy, sums.kinetic, sums.angular_momentum]);
+            let [energy, kinetic, angular_momentum]: [symbi_algebra::ExactSum; 3] = whole.try_into().expect("three sums combine into three");
+            Some(crate::substrate_seam::EnergyPartitionSums { energy, kinetic, angular_momentum }.value())
+        }
         _ if stores.len() == 1 => kernels[0].energy_partition(stores[0]),
         _ => None,
     }
@@ -1097,8 +1106,9 @@ where
 
 /// the torque and the stress work the viscous operator's application at `dt` passed through the
 /// continued domain faces: the tiles' exact rate sums merged and rounded once, times `dt`, where
-/// the kernel sets keep them, otherwise one grid's own totals
-fn viscous_wall_totals_of<const D: usize, const DOF: usize, Mem, K>(kernels: &[&K], dt: f64) -> (f64, f64)
+/// the kernel sets keep them, otherwise one grid's own totals. every kernel set that keeps the
+/// sums holds them after each application, so every context of a step combines them alike
+fn viscous_wall_totals_of<const D: usize, const DOF: usize, Mem, K>(kernels: &[&K], dt: f64, cx: &mut impl StepContext<D, DOF, Mem>) -> (f64, f64)
 where
     Mem: MemoryStorage,
     K: KernelSet<D, DOF, Mem, f64> + ?Sized,
@@ -1118,7 +1128,10 @@ where
     }
     match merged {
         // the total an empty accumulation takes on from one application's rate
-        Some((torque, work)) => (0.0 + torque.value() * dt, 0.0 + work.value() * dt),
+        Some((torque, work)) => {
+            let whole = cx.combine_sums(vec![torque, work]);
+            (0.0 + whole[0].value() * dt, 0.0 + whole[1].value() * dt)
+        }
         None => rounded[0],
     }
 }

@@ -13977,8 +13977,9 @@ fn run_worker_process(
 ) -> Result<(), String> {
     use symbi::sim::decomp::unflatten;
     use symbi_fabric::WorkerId;
-    // a worker holds a part of the grid and no channel merges the parts' receipts across workers
-    symbi_sim::conservation_ledger::declare_absent("a launched run; these receipts are booked on one unrefined grid and on its flat tiles in one process");
+    // a launched run books no receipts until its march decides otherwise: the flat march opens
+    // the scope where every worker's tiles keep exact wall sums, and the workers merge them
+    symbi_sim::conservation_ledger::declare_absent("a launched run outside the flat tiles that keep exact wall sums; these receipts are booked on one unrefined grid and on its flat tiles");
     use symbi_sim::atlas::{Placement, TileId};
 
     validate_run(cfg)?;
@@ -15669,7 +15670,13 @@ fn launch_worker(
             initial_excision_scales(&prims).map_err(PyValueError::new_err)?;
     }
     let drained = drain_clock.elapsed();
-    py.detach(|| on_run_stack(|| run_worker_process(&cfg, &prims, &bufs, &params, drained)))
+    py.detach(|| {
+        on_run_stack(|| {
+            // every worker continues the totals and the coverage the restart checkpoint carried
+            seed_conservation_ledger(&cfg);
+            run_worker_process(&cfg, &prims, &bufs, &params, drained)
+        })
+    })
         .map_err(PyRuntimeError::new_err)
 }
 
