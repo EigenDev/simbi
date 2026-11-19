@@ -250,6 +250,8 @@ thread_local! {
     static STAGE: RefCell<OpenStage> = RefCell::new(OpenStage::default());
     // the root iteration the accepted totals start from: zero for a run booked from its start
     static COVERAGE_START: Cell<u64> = const { Cell::new(0) };
+    // whether a restart set the accepted per-cell correction counts for the scope about to open
+    static CORRECTIONS_SEEDED: Cell<bool> = const { Cell::new(false) };
     // why this thread's run books no receipts, where its driver declared so
     static ABSENT: RefCell<Option<String>> = const { RefCell::new(None) };
 }
@@ -347,8 +349,16 @@ pub fn open_scope_from(accepted: ConservationLedger) -> LedgerScope {
         assert!(!b.open, "conservation ledger scope already open on this thread");
         *b = Book { open: true, opened: true, accepted, ..Book::default() };
     });
-    // the accepted per-cell counts are the restart seed's, set before the scope opens
-    CORRECTIONS.with(|c| c.borrow_mut().pending.clear());
+    // the accepted per-cell counts are the restart seed's where a restart set them for this scope;
+    // otherwise the run starts from none, whatever an earlier run on this thread left
+    let seeded = CORRECTIONS_SEEDED.with(|flag| flag.replace(false));
+    CORRECTIONS.with(|c| {
+        let mut c = c.borrow_mut();
+        c.pending.clear();
+        if !seeded {
+            c.accepted.clear();
+        }
+    });
     STAGE.with(|s| *s.borrow_mut() = OpenStage::default());
     ABSENT.with(|a| *a.borrow_mut() = None);
     LedgerScope { _single_thread: PhantomData }
@@ -510,6 +520,7 @@ pub fn set_corrections_seed(counts: Vec<([isize; 3], u64)>) {
         c.pending.clear();
         c.accepted = counts.into_iter().collect();
     });
+    CORRECTIONS_SEEDED.with(|flag| flag.set(true));
 }
 
 /// book the lowest density and specific internal energy one stage's output holds
@@ -689,6 +700,23 @@ mod tests {
         assert_eq!(resumed.accepted().outflow[0][1].mass, 0.25);
         assert_eq!(resumed.accepted().stages, 2);
         drop(resumed);
+    }
+
+    #[test]
+    fn a_second_run_on_a_thread_starts_from_no_corrections_and_a_restart_from_its_seed() {
+        {
+            let _scope = open_scope_from(ConservationLedger::default());
+            record_correction(&[[3, 4, 0]]);
+            step_commit();
+        }
+        assert_eq!(corrections_report(), vec![([3, 4, 0], 1)]);
+        {
+            let _scope = open_scope_from(ConservationLedger::default());
+            assert!(corrections_report().is_empty(), "a fresh run began with the earlier run's corrections: {:?}", corrections_report());
+        }
+        set_corrections_seed(vec![([7, 8, 0], 2)]);
+        let _scope = open_scope_from(ConservationLedger::default());
+        assert_eq!(corrections_report(), vec![([7, 8, 0], 2)], "a restart's seeded counts");
     }
 
     #[test]
