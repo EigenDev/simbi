@@ -1994,19 +1994,23 @@ pub fn exchange_cell_field<const D: usize, const DOF: usize, M: MemorySpace, T: 
     devices: &[i32],
     transport: &T,
 ) {
-    for leg in schedule.legs() {
-        let (lo, hi) = (tiles[leg.lo], tiles[leg.hi]);
-        let LegRegions { lo_ghost, hi_src, hi_ghost, lo_src } = leg_regions(
-            &FieldLayout::cell_of_geometry(&lo.geom),
-            &FieldLayout::cell_of_geometry(&hi.geom),
-            leg,
-            schedule.reach(),
-        );
-        let (fl, fr) = (fields[leg.lo], fields[leg.hi]);
-        transport.copy_region(fr, &hi_src, fl, &lo_ghost, devices[leg.hi], devices[leg.lo]);
-        transport.copy_region(fl, &lo_src, fr, &hi_ghost, devices[leg.lo], devices[leg.hi]);
+    // axis by axis: a later axis's strips span the earlier axes' ghosts, which is how a corner
+    // value reaches the diagonal tile, so each axis lands before the next is gathered
+    for axis in 0..D {
+        for leg in schedule.legs().iter().filter(|l| l.axis == axis) {
+            let (lo, hi) = (tiles[leg.lo], tiles[leg.hi]);
+            let LegRegions { lo_ghost, hi_src, hi_ghost, lo_src } = leg_regions(
+                &FieldLayout::cell_of_geometry(&lo.geom),
+                &FieldLayout::cell_of_geometry(&hi.geom),
+                leg,
+                schedule.reach(),
+            );
+            let (fl, fr) = (fields[leg.lo], fields[leg.hi]);
+            transport.copy_region(fr, &hi_src, fl, &lo_ghost, devices[leg.hi], devices[leg.lo]);
+            transport.copy_region(fl, &lo_src, fr, &hi_ghost, devices[leg.lo], devices[leg.hi]);
+        }
+        transport.complete();
     }
-    transport.complete();
 }
 
 /// carry every tile's materialized ito coefficients into its neighbors' cut ghosts, so a tracer
@@ -2017,54 +2021,58 @@ pub fn exchange_ito_coefficients<const D: usize, const DOF: usize, M: MemorySpac
     devices: &[i32],
     transport: &T,
 ) {
-    for leg in schedule.legs() {
-        let lo = tiles[leg.lo];
-        let hi = tiles[leg.hi];
-        let lo_fields = lo
-            .ito_coefficients
-            .as_ref()
-            .expect("continuous-tracer tile carries ito coefficients");
-        let hi_fields = hi
-            .ito_coefficients
-            .as_ref()
-            .expect("continuous-tracer tile carries ito coefficients");
-        let LegRegions {
-            lo_ghost,
-            hi_src,
-            hi_ghost,
-            lo_src,
-        } = leg_regions(
-            &FieldLayout::cell_of_geometry(&lo.geom),
-            &FieldLayout::cell_of_geometry(&hi.geom),
-            leg,
-            schedule.reach(),
-        );
-        for dd in 0..D {
-            for (fl, fr) in [
-                (&lo_fields.drift[dd], &hi_fields.drift[dd]),
-                (&lo_fields.variance[dd], &hi_fields.variance[dd]),
-                (&lo_fields.third[dd], &hi_fields.third[dd]),
-            ] {
-                transport.copy_region(
-                    fr,
-                    &hi_src,
-                    fl,
-                    &lo_ghost,
-                    devices[leg.hi],
-                    devices[leg.lo],
-                );
-                transport.copy_region(
-                    fl,
-                    &lo_src,
-                    fr,
-                    &hi_ghost,
-                    devices[leg.lo],
-                    devices[leg.hi],
-                );
+    // axis by axis: a later axis's strips span the earlier axes' ghosts, which is how a corner
+    // value reaches the diagonal tile, so each axis lands before the next is gathered
+    for axis in 0..D {
+        for leg in schedule.legs().iter().filter(|l| l.axis == axis) {
+            let lo = tiles[leg.lo];
+            let hi = tiles[leg.hi];
+            let lo_fields = lo
+                .ito_coefficients
+                .as_ref()
+                .expect("continuous-tracer tile carries ito coefficients");
+            let hi_fields = hi
+                .ito_coefficients
+                .as_ref()
+                .expect("continuous-tracer tile carries ito coefficients");
+            let LegRegions {
+                lo_ghost,
+                hi_src,
+                hi_ghost,
+                lo_src,
+            } = leg_regions(
+                &FieldLayout::cell_of_geometry(&lo.geom),
+                &FieldLayout::cell_of_geometry(&hi.geom),
+                leg,
+                schedule.reach(),
+            );
+            for dd in 0..D {
+                for (fl, fr) in [
+                    (&lo_fields.drift[dd], &hi_fields.drift[dd]),
+                    (&lo_fields.variance[dd], &hi_fields.variance[dd]),
+                    (&lo_fields.third[dd], &hi_fields.third[dd]),
+                ] {
+                    transport.copy_region(
+                        fr,
+                        &hi_src,
+                        fl,
+                        &lo_ghost,
+                        devices[leg.hi],
+                        devices[leg.lo],
+                    );
+                    transport.copy_region(
+                        fl,
+                        &lo_src,
+                        fr,
+                        &hi_ghost,
+                        devices[leg.lo],
+                        devices[leg.hi],
+                    );
+                }
             }
         }
+        transport.complete();
     }
-    transport.complete();
 }
 
 // drain every unique tile device's context so async writes are visible to a consumer running

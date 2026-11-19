@@ -11,6 +11,10 @@
 //   the strip transport's bits: the next axis read that tile's corners after its scatter
 // - a scatter that lands one completion late, after the next axis gathered, changes the
 //   result, so the completion the second check holds is the one the corners depend on
+// - the cell-field and ito-coefficient exchanges deliver each tile's corner ghost from the tile
+//   diagonal to it, on both transports: with every tile's interior holding its own mark, the
+//   ghost beside each cut and the ghost at the shared corner hold the marks of the three
+//   neighbors
 //
 // run: cargo test -p symbi --test decomp_batched_transport
 // =============================================================================
@@ -18,7 +22,7 @@ use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
 use std::ops::ControlFlow;
 use symbi::regimes::substrate_newton::AdiabaticSubstrateKernelSet;
-use symbi::sim::decomp::{HaloTransport, LocalCopy, Partition, Schedule, evolve_scheduled, unflatten};
+use symbi::sim::decomp::{HaloTransport, LocalCopy, Partition, Schedule, evolve_scheduled, exchange_cell_field, exchange_ito_coefficients, unflatten};
 use symbi::sim::state::*;
 use symbi_algebra::{Domain, Tensor};
 use symbi_geometry::Cartesian;
@@ -213,4 +217,93 @@ fn a_scatter_one_completion_late_changes_the_result() {
     let strips = march(&uneven(), &LocalCopy);
     let late = march(&uneven(), &LateScatter { inner: BatchedCopy::default(), late: RefCell::new(false) });
     assert_ne!(late.interior, strips.interior, "a scatter landing after the next axis gathered left the interiors unchanged; the held-scatter check tests no dependency");
+}
+
+/// the mark tile `k`'s interior holds
+fn mark(k: usize) -> f64 {
+    10.0 + k as f64
+}
+
+/// a field over `sim`'s allocation, zero in the ghosts and `value` over the interior
+fn marked(sim: &Sim, value: f64) -> Field<f64, 2, HostMemory> {
+    let field = Field::zeros(&sim.geom.allocated).expect("field");
+    let mut view = field.view_mut();
+    for cell in sim.geom.interior.iter() {
+        *view.at_mut(cell) = value;
+    }
+    field
+}
+
+/// with tile t = 2 i + j holding `mark(t)`, the first ghost cells of every tile beside its two
+/// cuts and at the corner they share hold the marks of the tile across each cut and of the
+/// diagonal tile
+fn assert_neighbor_marks(what: &str, sims: &[Sim], fields: &[&Field<f64, 2, HostMemory>]) {
+    for (t, (sim, field)) in sims.iter().zip(fields).enumerate() {
+        let (i, j) = (t / 2, t % 2);
+        let interior = &sim.geom.interior;
+        // the first ghost index past the cut and the interior index beside it, per axis
+        let past = |axis: usize, low_tile: bool| if low_tile { interior.spaces[axis].hi } else { interior.spaces[axis].lo - 1 };
+        let beside = |axis: usize, low_tile: bool| if low_tile { interior.spaces[axis].hi - 1 } else { interior.spaces[axis].lo };
+        let view = field.view();
+        let across_first = 2 * (1 - i) + j;
+        let across_second = 2 * i + (1 - j);
+        let diagonal = 2 * (1 - i) + (1 - j);
+        assert_eq!(*view.at([past(0, i == 0), beside(1, j == 0)]), mark(across_first), "{what}: tile {t}'s ghost across the first axis's cut");
+        assert_eq!(*view.at([beside(0, i == 0), past(1, j == 0)]), mark(across_second), "{what}: tile {t}'s ghost across the second axis's cut");
+        assert_eq!(*view.at([past(0, i == 0), past(1, j == 0)]), mark(diagonal), "{what}: tile {t}'s corner ghost, which the diagonal tile {diagonal} owns");
+    }
+}
+
+fn four_tiles() -> (Vec<Sim>, Schedule<2>, Vec<i32>) {
+    let partition = uneven();
+    let sims: Vec<Sim> = (0..4).map(|f| tile(&partition, f).0).collect();
+    let schedule = Schedule::open(partition.counts(), sims[0].geom.ng);
+    (sims, schedule, (0..4).collect())
+}
+
+fn cell_field_corners<T: HaloTransport>(what: &str, transport: &T) {
+    let (sims, schedule, devices) = four_tiles();
+    let fields: Vec<Field<f64, 2, HostMemory>> = sims.iter().enumerate().map(|(k, sim)| marked(sim, mark(k))).collect();
+    let stores: Vec<&Store> = sims.iter().map(|s| &**s).collect();
+    let borrowed: Vec<&Field<f64, 2, HostMemory>> = fields.iter().collect();
+    exchange_cell_field(&stores, &borrowed, &schedule, &devices, transport);
+    assert_neighbor_marks(what, &sims, &borrowed);
+}
+
+fn ito_corners<T: HaloTransport>(what: &str, transport: &T) {
+    let (mut sims, schedule, devices) = four_tiles();
+    for k in 0..4 {
+        let coefficients = symbi_sim::tracers::ItoCoefficientFields {
+            drift: std::array::from_fn(|_| marked(&sims[k], mark(k))),
+            variance: std::array::from_fn(|_| marked(&sims[k], mark(k))),
+            third: std::array::from_fn(|_| marked(&sims[k], mark(k))),
+        };
+        sims[k].ito_coefficients = Some(coefficients);
+    }
+    let stores: Vec<&Store> = sims.iter().map(|s| &**s).collect();
+    exchange_ito_coefficients(&stores, &schedule, &devices, transport);
+    for axis in 0..2 {
+        for (name, pick) in [("drift", 0), ("variance", 1), ("third", 2)] {
+            let fields: Vec<&Field<f64, 2, HostMemory>> = sims
+                .iter()
+                .map(|sim| {
+                    let c = sim.ito_coefficients.as_ref().expect("coefficients");
+                    [&c.drift[axis], &c.variance[axis], &c.third[axis]][pick]
+                })
+                .collect();
+            assert_neighbor_marks(&format!("{what}, {name} along axis {axis}"), &sims, &fields);
+        }
+    }
+}
+
+#[test]
+fn the_cell_field_exchange_delivers_the_diagonal_tiles_corner() {
+    cell_field_corners("strip transport", &LocalCopy);
+    cell_field_corners("batched transport", &BatchedCopy::default());
+}
+
+#[test]
+fn the_ito_coefficient_exchange_delivers_the_diagonal_tiles_corner() {
+    ito_corners("strip transport", &LocalCopy);
+    ito_corners("batched transport", &BatchedCopy::default());
 }
