@@ -1834,12 +1834,13 @@ where
 
 /// the torque and the stress work rate entering this tile through its continued domain faces,
 /// read from the same stresses the update applies. run ahead of the update, whose primitives
-/// they share. each sum is the exact reduction of the tile's cells
+/// they share. each sum is the exact reduction of the tile's cells, which merges with the other
+/// tiles' before it rounds
 pub fn azimuthal_boundary_rates<const D: usize, const DOF: usize, Mem, Sc>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
     model: &symbi_hydro::viscous::AzimuthalShear,
     scratch: &Field<Sc, D, Mem>,
-) -> (f64, f64)
+) -> (symbi_algebra::ExactSum, symbi_algebra::ExactSum)
 where
     Mem: MemoryStorage,
     Sc: Scalar + OrderedNumeric,
@@ -1850,7 +1851,7 @@ where
         let (ints, scalars) = azimuthal_params(sim, &name, model, 0.0);
         dispatch_named(sim, &sim.fields.cons.den, Some(scratch), 0, &name, &sim.geom.interior, &ints, &scalars);
         symbi_exec::engine::device_sync::<Mem>();
-        symbi_exec::engine::field_sum_exact(scratch, &sim.geom.interior).value()
+        symbi_exec::engine::field_sum_exact(scratch, &sim.geom.interior)
     };
     (channel("boundary_torque"), channel("boundary_work"))
 }
@@ -1885,6 +1886,7 @@ pub fn apply_azimuthal_shear<const D: usize, const DOF: usize, Mem, Sc>(
     model: &symbi_hydro::viscous::AzimuthalShear,
     scratch: &Field<Sc, D, Mem>,
     ledger: &std::sync::Mutex<(f64, f64)>,
+    rate_sums: Option<&std::sync::Mutex<Option<(symbi_algebra::ExactSum, symbi_algebra::ExactSum)>>>,
     dt: f64,
 ) where
     Mem: MemoryStorage,
@@ -1894,8 +1896,13 @@ pub fn apply_azimuthal_shear<const D: usize, const DOF: usize, Mem, Sc>(
     if model.faces.iter().flatten().any(|f| *f == ViscousFace::ContinuedShear) {
         let (torque, work) = azimuthal_boundary_rates(sim, model, scratch);
         let mut held = ledger.lock().expect("viscous ledger");
-        held.0 += torque * dt;
-        held.1 += work * dt;
+        held.0 += torque.value() * dt;
+        held.1 += work.value() * dt;
+        // this application's exact rates, for a receipt merged across the tiles of a grid, where
+        // the kernel set keeps them
+        if let Some(rate_sums) = rate_sums {
+            *rate_sums.lock().expect("viscous rate sums") = Some((torque, work));
+        }
     }
     dispatch_viscous_azimuthal(sim, model, dt);
 }

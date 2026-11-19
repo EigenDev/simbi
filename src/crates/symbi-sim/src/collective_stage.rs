@@ -18,6 +18,7 @@
 //   before any halo of the stage moves.
 // a participant holding no tile at the level issues every agreement with
 // neutral inputs, so every participant issues the same collective sequence.
+// - the stage's conservation receipts, booked in parts by the tiles, close as one stage.
 // what follows an agreed stage (excision, halos, tracers, audits) stays with
 // the driver.
 //
@@ -130,6 +131,11 @@ pub fn collective_stage<C: StageCollective>(cx: &mut C) -> Result<StageAgreement
     // the rejection is decided before this stage's halos move, so no halo is computed from a
     // rejected state
     let retry = cx.any(retry)?;
+    // every local tile has booked its part of the stage's conservation receipts: close the stage
+    // as one. a rejected stage's receipts stay pending, and the step's discard drops them
+    if crate::conservation_ledger::scope_is_open() {
+        crate::conservation_ledger::close_stage();
+    }
     Ok(StageAgreement {
         retry,
         exchanged,

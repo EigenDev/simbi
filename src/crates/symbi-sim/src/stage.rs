@@ -357,7 +357,12 @@ where
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    fold_span(sim, kernels, args, StageSpan::Whole, hook).0
+    let outcome = fold_span(sim, kernels, args, StageSpan::Whole, hook).0;
+    // one store folded whole is the stage's only part
+    if crate::conservation_ledger::scope_is_open() {
+        crate::conservation_ledger::close_stage();
+    }
+    outcome
 }
 
 /// the first span of a stage folded in two: every phase up to the conserved-to-primitive
@@ -486,9 +491,13 @@ where
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
     if crate::conservation_ledger::scope_is_open() {
+        use crate::conservation_ledger::StageWalls;
         prof("receipts", || {
-            if let Some(rates) = kernels.wall_transport(sim) {
-                crate::conservation_ledger::record_stage(&rates, args.dt * args.ac * args.injection_weight);
+            // the exact sums where the kernel set keeps them, which merge across the tiles of a
+            // grid; otherwise its rounded rates, which stand for one grid
+            let walls = kernels.wall_sums(sim).map(StageWalls::Sums).or_else(|| kernels.wall_transport(sim).map(StageWalls::Rounded));
+            if let Some(walls) = walls {
+                crate::conservation_ledger::book_stage_walls(walls, args.dt * args.ac * args.injection_weight);
             }
         });
     }
@@ -704,7 +713,7 @@ where
                 if crate::conservation_ledger::scope_is_open() {
                     prof("receipts", || {
                         if let Some((density, specific)) = kernels.stage_extremes(sim) {
-                            crate::conservation_ledger::record_extremes(density, specific);
+                            crate::conservation_ledger::book_stage_extremes(density, specific);
                         }
                     });
                 }
@@ -745,7 +754,7 @@ where
                 if report.troubled() > 0 && crate::conservation_ledger::scope_is_open() {
                     prof("receipts", || {
                         if let Some(cells) = crate::hydro_ops::flagged_cells(sim) {
-                            crate::conservation_ledger::record_correction(&cells);
+                            crate::conservation_ledger::book_stage_correction(&cells);
                         }
                     });
                 }
@@ -995,15 +1004,23 @@ where
                 }
                 // the operator's receipt: the wall torque and stress work it books, and its change of
                 // total energy, kinetic energy and angular momentum over the domain
-                let receipt = (crate::conservation_ledger::scope_is_open() && n == 1)
-                    .then(|| prof("receipts", || (kernels[0].energy_partition(stores[0]), kernels[0].take_viscous_wall_totals())));
+                let booking = crate::conservation_ledger::scope_is_open();
+                let before = booking.then(|| prof("receipts", || {
+                    let before = energy_partition_of(stores, kernels, cx);
+                    // the wall totals accumulated before this application belong to no receipt
+                    for k in 0..n {
+                        kernels[k].take_viscous_wall_totals();
+                        kernels[k].take_viscous_wall_rate_sums();
+                    }
+                    before
+                }));
                 for k in 0..n {
                     cx.on_tile(k, &mut || prof("viscous", || kernels[k].viscous(stores[k], dt)));
                 }
-                if let Some((Some(before), _)) = receipt {
+                if let Some(Some(before)) = before {
                     let (after, walls) = prof("receipts", || {
-                        let after = kernels[0].energy_partition(stores[0]).expect("an energy partition before the operator and none after");
-                        (after, kernels[0].take_viscous_wall_totals())
+                        let after = energy_partition_of(stores, kernels, cx).expect("an energy partition before the operator and none after");
+                        (after, viscous_wall_totals_of(kernels, dt))
                     });
                     crate::conservation_ledger::record_viscous(&crate::conservation_ledger::ViscousReceipt {
                         torque_in: walls.0,
@@ -1046,6 +1063,64 @@ where
         }
     }
     Ok(())
+}
+
+/// the volume integrals of total energy, kinetic energy and angular momentum over every tile: the
+/// tiles' exact sums merged and rounded once where every kernel set keeps them, otherwise one
+/// grid's own integrals; None where the tiles of a partition round their sums separately
+fn energy_partition_of<const D: usize, const DOF: usize, Mem, K>(
+    stores: &[&FieldStore<D, DOF, Mem, f64>],
+    kernels: &[&K],
+    cx: &mut impl StepContext<D, DOF, Mem>,
+) -> Option<crate::substrate_seam::EnergyPartition>
+where
+    Mem: MemoryStorage,
+    K: KernelSet<D, DOF, Mem, f64> + ?Sized,
+{
+    let mut merged: Option<crate::substrate_seam::EnergyPartitionSums> = None;
+    let mut every_tile = true;
+    for k in 0..stores.len() {
+        let mut sums = None;
+        cx.on_tile(k, &mut || sums = kernels[k].energy_partition_sums(stores[k]));
+        match (sums, &mut merged) {
+            (Some(part), Some(held)) => held.merge(&part),
+            (Some(part), None) => merged = Some(part),
+            (None, _) => every_tile = false,
+        }
+    }
+    match (every_tile, merged) {
+        (true, Some(sums)) => Some(sums.value()),
+        _ if stores.len() == 1 => kernels[0].energy_partition(stores[0]),
+        _ => None,
+    }
+}
+
+/// the torque and the stress work the viscous operator's application at `dt` passed through the
+/// continued domain faces: the tiles' exact rate sums merged and rounded once, times `dt`, where
+/// the kernel sets keep them, otherwise one grid's own totals
+fn viscous_wall_totals_of<const D: usize, const DOF: usize, Mem, K>(kernels: &[&K], dt: f64) -> (f64, f64)
+where
+    Mem: MemoryStorage,
+    K: KernelSet<D, DOF, Mem, f64> + ?Sized,
+{
+    let rounded: Vec<(f64, f64)> = kernels.iter().map(|k| k.take_viscous_wall_totals()).collect();
+    let mut merged: Option<(symbi_algebra::ExactSum, symbi_algebra::ExactSum)> = None;
+    for kernel in kernels {
+        if let Some((torque, work)) = kernel.take_viscous_wall_rate_sums() {
+            match &mut merged {
+                Some((held_torque, held_work)) => {
+                    held_torque.merge(&torque);
+                    held_work.merge(&work);
+                }
+                None => merged = Some((torque, work)),
+            }
+        }
+    }
+    match merged {
+        // the total an empty accumulation takes on from one application's rate
+        Some((torque, work)) => (0.0 + torque.value() * dt, 0.0 + work.value() * dt),
+        None => rounded[0],
+    }
 }
 
 /// every tile's interior primitives recovered from its conserved state and its physical

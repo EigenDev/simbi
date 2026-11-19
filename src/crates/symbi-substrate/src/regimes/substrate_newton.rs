@@ -106,6 +106,9 @@ pub struct AdiabaticSubstrateKernelSet<
     /// the torque and the stress work entered through the continued domain faces since the last
     /// `take_viscous_wall_totals`, or since construction where nothing takes them
     pub viscous_boundary_ledger: std::sync::Mutex<(f64, f64)>,
+    /// the exact torque and stress work rate sums of the viscous operator's last application
+    /// through this store's continued domain faces, until `take_viscous_wall_rate_sums`
+    pub viscous_boundary_rate_sums: std::sync::Mutex<Option<(symbi_algebra::ExactSum, symbi_algebra::ExactSum)>>,
     /// the theta-MC reconstruction compression (regime-generic; 1 == plain minmod).
     pub theta: f64,
     pub cfl_scratch: Field<Sc, D, Mem>,
@@ -201,6 +204,7 @@ impl<Mem: MemoryStorage, Sc: Scalar + OrderedNumeric, const D: usize>
             cell_momentum_gravity_work: false,
             azimuthal_shear: None,
             viscous_boundary_ledger: std::sync::Mutex::new((0.0, 0.0)),
+            viscous_boundary_rate_sums: std::sync::Mutex::new(None),
         }
     }
 
@@ -632,6 +636,25 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
         std::mem::take(&mut *self.viscous_boundary_ledger.lock().expect("viscous ledger"))
     }
 
+    fn take_viscous_wall_rate_sums(&self) -> Option<(symbi_algebra::ExactSum, symbi_algebra::ExactSum)> {
+        self.viscous_boundary_rate_sums.lock().expect("viscous rate sums").take()
+    }
+
+    fn merges_receipts(&self, sim: &FieldStore<D, DOF, Mem, Sc>) -> bool {
+        crate::regimes::wall_ledger::sums_merge(sim)
+    }
+
+    fn wall_sums(&self, sim: &FieldStore<D, DOF, Mem, Sc>) -> Option<Vec<(usize, usize, symbi_sim::conservation_ledger::WallSums)>> {
+        if !crate::regimes::wall_ledger::sums_merge(sim) {
+            return None;
+        }
+        symbi_sim::driver::prof("receipts_wall", || crate::regimes::wall_ledger::wall_sums_batched(sim))
+    }
+
+    fn energy_partition_sums(&self, sim: &FieldStore<D, DOF, Mem, Sc>) -> Option<symbi_sim::substrate_seam::EnergyPartitionSums> {
+        crate::regimes::wall_ledger::sums_merge(sim).then(|| crate::regimes::wall_ledger::energy_partition_sums_batched(sim))
+    }
+
     fn stage_extremes(
         &self,
         sim: &FieldStore<D, DOF, Mem, Sc>,
@@ -647,7 +670,7 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
 
     fn viscous(&self, sim: &FieldStore<D, DOF, Mem, Sc>, dt: f64) {
         if let Some(model) = &self.azimuthal_shear {
-            crate::regimes::substrate_kernels::apply_azimuthal_shear(sim, model, &self.cfl_scratch, &self.viscous_boundary_ledger, dt);
+            crate::regimes::substrate_kernels::apply_azimuthal_shear(sim, model, &self.cfl_scratch, &self.viscous_boundary_ledger, Some(&self.viscous_boundary_rate_sums), dt);
             return;
         }
         // alpha (local-cs shakura-sunyaev) takes precedence over the constant nu.

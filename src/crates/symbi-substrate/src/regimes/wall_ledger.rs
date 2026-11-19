@@ -27,9 +27,9 @@ use std::f64::consts::PI;
 use symbi_algebra::OrderedNumeric;
 use symbi_carrier::Scalar;
 use symbi_geometry::Geometry;
-use symbi_sim::conservation_ledger::{Extreme, Transport};
+use symbi_sim::conservation_ledger::{Extreme, Transport, WallSums};
 use symbi_sim::state::FieldStore;
-use symbi_sim::substrate_seam::EnergyPartition;
+use symbi_sim::substrate_seam::{EnergyPartition, EnergyPartitionSums};
 use symbi_xpu::{MemorySpace, MemoryStorage};
 
 /// the plane's cells and walls, on the whole-grid index frame
@@ -296,6 +296,12 @@ pub fn kernels_baked<const D: usize, const DOF: usize, Mem: MemoryStorage, Sc: S
     ledger_path() != LedgerPath::Host && D == 2 && DOF == 3 && matches!(store.geom.coords, Geometry::Spherical | Geometry::Cylindrical)
 }
 
+/// whether the store's receipts are exact sums that merge across the tiles of a grid: the planes
+/// whose ledger kernels are baked, on the batched path, the production one
+pub fn sums_merge<const D: usize, const DOF: usize, Mem: MemoryStorage, Sc: Scalar + OrderedNumeric>(store: &FieldStore<D, DOF, Mem, Sc>) -> bool {
+    kernels_baked(store) && ledger_path() == LedgerPath::Batched
+}
+
 /// the outward wall rates from the stage's stored fluxes, each integrand reduced by the kernels
 pub fn wall_transport_kernels<const D: usize, const DOF: usize, Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric>(
     store: &FieldStore<D, DOF, Mem, Sc>,
@@ -396,10 +402,27 @@ fn ledger_slots<const D: usize, const DOF: usize, Mem: MemoryStorage + Sync, Sc:
 }
 
 /// the outward wall rates from the stage's stored fluxes: every wall's channels in one launch per
-/// wall, all walls' sums in one reduction
+/// wall, all walls' sums in one reduction, each sum rounded once
 pub fn wall_transport_batched<const D: usize, const DOF: usize, Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric>(
     store: &FieldStore<D, DOF, Mem, Sc>,
 ) -> Option<[[Transport; 2]; 3]> {
+    wall_sums_batched(store).map(|walls| rates_of(&walls))
+}
+
+/// the outward rates of walls given by their exact sums, each sum rounded once
+pub fn rates_of(walls: &[(usize, usize, WallSums)]) -> [[Transport; 2]; 3] {
+    let mut out = [[Transport::default(); 2]; 3];
+    for (axis, side, sums) in walls {
+        out[*axis][*side] = sums.outward(symbi_sim::conservation_ledger::outward_sign(*side));
+    }
+    out
+}
+
+/// the exact channel sums of every domain wall the store's interior touches, from the stage's
+/// stored fluxes: every wall's channels in one launch per wall, all walls' sums in one reduction
+pub fn wall_sums_batched<const D: usize, const DOF: usize, Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric>(
+    store: &FieldStore<D, DOF, Mem, Sc>,
+) -> Option<Vec<(usize, usize, WallSums)>> {
     let body = match store.immersed.as_ref() {
         None => false,
         Some(im) if crate::regimes::substrate_newton::admits_face_gravity_work(store.geom.coords, DOF, im.bodies.bodies()) => true,
@@ -431,25 +454,38 @@ pub fn wall_transport_batched<const D: usize, const DOF: usize, Mem: MemoryStora
         .iter()
         .flat_map(|(ax, _, plane, _)| (0..width).map(move |k| (&slots[ax * LedgerBatch::MAX_SLOTS + k], plane)))
         .collect();
-    let sums: Vec<f64> = symbi_exec::engine::field_sums_exact(&items).iter().map(|s| s.value()).collect();
-    let mut out = [[Transport::default(); 2]; 3];
-    for (ww, (ax, side, _, sign)) in walls.iter().enumerate() {
-        // the slots in `LedgerBatch::Wall` channel order: mass, inflow, energy, angular, potential
-        let s = &sums[ww * width..(ww + 1) * width];
-        let potential = if body { s[4] } else { 0.0 };
-        out[*ax][*side] = Transport { mass: sign * s[0], angular_momentum: sign * s[3], energy: sign * (s[2] + potential), mass_in: s[1] };
-    }
+    let sums = symbi_exec::engine::field_sums_exact(&items);
+    let out = walls
+        .iter()
+        .enumerate()
+        .map(|(ww, (ax, side, _, _))| {
+            // the slots in `LedgerBatch::Wall` channel order: mass, inflow, energy, angular, potential;
+            // without a body the potential sum is empty, zero
+            let s = &sums[ww * width..(ww + 1) * width];
+            let potential = if body { s[4].clone() } else { symbi_algebra::ExactSum::new() };
+            (*ax, *side, WallSums { mass: s[0].clone(), mass_in: s[1].clone(), energy: s[2].clone(), angular_momentum: s[3].clone(), potential })
+        })
+        .collect();
     Some(out)
 }
 
 /// the volume integrals of total energy, kinetic energy and angular momentum: one launch, one
 /// reduction
 pub fn energy_partition_batched<const D: usize, const DOF: usize, Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric>(store: &FieldStore<D, DOF, Mem, Sc>) -> EnergyPartition {
+    energy_partition_sums_batched(store).value()
+}
+
+/// the exact sums of the three volume integrals over the store's interior: one launch, one
+/// reduction
+pub fn energy_partition_sums_batched<const D: usize, const DOF: usize, Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric>(
+    store: &FieldStore<D, DOF, Mem, Sc>,
+) -> EnergyPartitionSums {
     let slots = ledger_slots(store);
     let interior = &store.geom.interior;
     ledger_batch_dispatch(store, slots, LedgerBatch::Partition, interior, [0.0, 0.0], 0.0);
-    let sums = symbi_exec::engine::field_sums_exact(&[(&slots[0], interior), (&slots[1], interior), (&slots[2], interior)]);
-    EnergyPartition { energy: sums[0].value(), kinetic: sums[1].value(), angular_momentum: sums[2].value() }
+    let mut sums = symbi_exec::engine::field_sums_exact(&[(&slots[0], interior), (&slots[1], interior), (&slots[2], interior)]).into_iter();
+    let mut next = || sums.next().expect("three partition sums");
+    EnergyPartitionSums { energy: next(), kinetic: next(), angular_momentum: next() }
 }
 
 /// the lowest density and specific internal energy and their cells, as [`stage_extremes_kernels`]

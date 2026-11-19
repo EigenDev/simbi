@@ -3426,6 +3426,20 @@ where
 pub type TileStageHook<'h, const D: usize, const DOF: usize, M> =
     dyn FnMut(usize, &FieldStore<D, DOF, M, f64>, crate::stage::HookPoint, crate::stage::StageArgs) + 'h;
 
+/// whether the tiles of a flat march book conservation receipts: one tile always does, and
+/// several do where every kernel set's receipts are exact sums that merge; otherwise the reason
+/// they book none
+pub fn receipts_status<const D: usize, const DOF: usize, M, K>(stores: &[&FieldStore<D, DOF, M, f64>], kernels: &[&K]) -> Result<(), String>
+where
+    M: MemorySpace,
+    K: KernelSet<D, DOF, M, f64>,
+{
+    if stores.len() == 1 || stores.iter().zip(kernels).all(|(store, kernel)| kernel.merges_receipts(store)) {
+        return Ok(());
+    }
+    Err(format!("{} tiles whose wall sums round separately; these receipts are booked on one grid", stores.len()))
+}
+
 /// `evolve_scheduled` with a per-tile stage hook: the hook a stationary target's residual rides
 #[allow(clippy::too_many_arguments)]
 pub fn evolve_scheduled_hooked<const D: usize, const DOF: usize, M, K, T, F>(
@@ -3564,6 +3578,21 @@ where
     // a crash unwinds through the scope, whose drop clears the pending bucket, so
     // an aborted step's acts never survive.
     let guard_scope = crate::guard_ledger::open_scope();
+    // the conservation receipts' run scope, continuing the totals a restart checkpoint carried:
+    // every tile books its part of each stage and the stage's agreement closes it as one. a
+    // caller's open scope takes the receipts as they are; tiles whose sums round separately book
+    // none, and the run declares so
+    let conservation_scope = {
+        let sh = shared!();
+        match receipts_status(&sh, kernels) {
+            _ if crate::conservation_ledger::scope_is_open() => None,
+            Ok(()) => Some(crate::conservation_ledger::open_scope_from(crate::conservation_ledger::take_restart_seed().unwrap_or_default())),
+            Err(reason) => {
+                crate::conservation_ledger::declare_absent(&reason);
+                None
+            }
+        }
+    };
     let run_diagnostics = || crate::run_diagnostics::RunDiagnostics {
         projection: crate::projection_ledger::ProjectionLedger::default(),
         guards: guard_scope.accepted(),
@@ -3669,6 +3698,12 @@ where
                 let mut step = ScheduledStep { schedule: &schedule, devices, transport, kernels };
                 crate::driver::prof("post_step", || crate::stage::fold_post_step(&sh, kernels, dt, &mut step, |_| true))
                     .unwrap_or_else(|e| panic!("{e}"));
+            }
+            // the post-step operators act on the accepted step, after its transaction committed:
+            // their receipts become durable here, ahead of any checkpoint and of the next attempt,
+            // whose rejection discards what is pending
+            if conservation_scope.is_some() {
+                crate::conservation_ledger::step_commit();
             }
             let horizon = sh.first().and_then(|store| horizon_request(*store));
             if let Some((index, diagnostic_radius)) = horizon {

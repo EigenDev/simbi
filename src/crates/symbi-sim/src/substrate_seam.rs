@@ -329,6 +329,27 @@ pub struct EnergyPartition {
     pub angular_momentum: f64,
 }
 
+/// the volume integrals of one part of the grid, exact until the parts merge
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EnergyPartitionSums {
+    pub energy: symbi_algebra::ExactSum,
+    pub kinetic: symbi_algebra::ExactSum,
+    pub angular_momentum: symbi_algebra::ExactSum,
+}
+
+impl EnergyPartitionSums {
+    pub fn merge(&mut self, o: &EnergyPartitionSums) {
+        self.energy.merge(&o.energy);
+        self.kinetic.merge(&o.kinetic);
+        self.angular_momentum.merge(&o.angular_momentum);
+    }
+
+    /// the integrals, each sum rounded once
+    pub fn value(&self) -> EnergyPartition {
+        EnergyPartition { energy: self.energy.value(), kinetic: self.kinetic.value(), angular_momentum: self.angular_momentum.value() }
+    }
+}
+
 pub trait KernelSet<const NDIM: usize, const DOF: usize, Mem, Sc>
 where
     Mem: MemoryStorage,
@@ -676,6 +697,34 @@ where
     /// store's interior touches, from the stage's stored fluxes; None where the kernel set does not
     /// account its walls. a conservation ledger books them per stage
     fn wall_transport(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>) -> Option<[[crate::conservation_ledger::Transport; 2]; 3]> {
+        None
+    }
+
+    /// the exact sums of each wall channel over the domain walls the store's interior touches, as
+    /// (axis, side, sums), from the stage's stored fluxes; None where the kernel set's wall sums
+    /// round as they accumulate. the sums of the tiles partitioning a grid merge into the grid's
+    fn wall_sums(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>) -> Option<Vec<(usize, usize, crate::conservation_ledger::WallSums)>> {
+        None
+    }
+
+    /// whether this kernel set's receipts on `store` are exact sums that merge across the tiles
+    /// of a grid, so a partition of the grid books what the grid books
+    fn merges_receipts(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>) -> bool {
+        false
+    }
+
+    /// the exact sums behind [`energy_partition`] over the store's interior; None where they
+    /// round as they accumulate
+    ///
+    /// [`energy_partition`]: KernelSet::energy_partition
+    fn energy_partition_sums(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>) -> Option<EnergyPartitionSums> {
+        None
+    }
+
+    /// the exact sums of the torque and the stress work rate the viscous operator's last
+    /// application passed through the store's continued domain faces, taken once; None where the
+    /// operator booked none
+    fn take_viscous_wall_rate_sums(&self) -> Option<(symbi_algebra::ExactSum, symbi_algebra::ExactSum)> {
         None
     }
 

@@ -21,18 +21,29 @@
 // the fold books it times dt times the stage's weight ac times its downstream shu-osher weight,
 // the factor by which the stage's flux reaches the accepted step (rk2: 1/2 and 1/2 overall).
 //
+// a stage's receipts are booked in parts and closed once. every tile holding a piece of the grid
+// books its part while it folds the stage: the exact sums of each wall channel over the wall faces
+// it owns (a wall face belongs to the one tile whose interior touches the domain wall there; a cut
+// between tiles is no wall and books nothing), its lowest density and specific internal energy,
+// and the cells it corrected. the stage's agreement across the tiles closes the stage: the parts'
+// sums merge exactly and round once, the minima merge with the lowest cell winning a tie, the
+// corrected cells count together, and the result is booked as one stage. one grid is one part, so
+// a partition of the grid books what the grid books, bit for bit. a kernel set whose wall sums
+// round as they accumulate books rounded rates, which stand for one part alone.
+//
 // ownership follows the projection ledger: the book is thread-local, a run opens a scope on its
-// execution thread, and the folds book only while a scope is open. a single grid is the shape the
-// step transaction models; other run shapes open no scope and book nothing.
+// execution thread, and the folds book only while a scope is open. the single grid and the flat
+// tiles of one process open one; a run shape that books nothing declares its receipts absent.
 //
 // usage:
 //   let scope = conservation_ledger::open_scope();
-//   ... run ...
+//   ... per stage: book_stage_walls / book_stage_extremes / book_stage_correction, close_stage ...
 //   let (attempted, accepted) = conservation_ledger::ledger_report();
 // =============================================================================
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
+use symbi_algebra::ExactSum;
 
 /// one quantity set crossing a surface: the net outward mass, angular momentum about the symmetry
 /// axis, and total energy with the potential energy the mass carries, and the gross mass entering
@@ -54,6 +65,51 @@ impl Transport {
     }
 }
 
+/// one wall's channel sums over the wall faces one part of the grid owns, exact until the stage
+/// closes: the mass flux, the inflowing mass flux, the energy flux, the angular momentum flux and
+/// the potential energy the mass flux carries, each times its face area
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WallSums {
+    pub mass: ExactSum,
+    pub mass_in: ExactSum,
+    pub energy: ExactSum,
+    pub angular_momentum: ExactSum,
+    pub potential: ExactSum,
+}
+
+impl WallSums {
+    fn merge(&mut self, o: &WallSums) {
+        self.mass.merge(&o.mass);
+        self.mass_in.merge(&o.mass_in);
+        self.energy.merge(&o.energy);
+        self.angular_momentum.merge(&o.angular_momentum);
+        self.potential.merge(&o.potential);
+    }
+
+    /// the wall's transport along `sign`, the outward direction of its side: each sum rounded once
+    pub fn outward(&self, sign: f64) -> Transport {
+        Transport {
+            mass: sign * self.mass.value(),
+            angular_momentum: sign * self.angular_momentum.value(),
+            energy: sign * (self.energy.value() + self.potential.value()),
+            mass_in: self.mass_in.value(),
+        }
+    }
+}
+
+/// a part's wall receipt for one stage
+pub enum StageWalls {
+    /// the exact sums of each wall the part touches, as (axis, side, sums)
+    Sums(Vec<(usize, usize, WallSums)>),
+    /// rates already rounded, which stand for the whole grid
+    Rounded([[Transport; 2]; 3]),
+}
+
+/// the outward sign of a wall's side: low faces point down the axis
+pub fn outward_sign(side: usize) -> f64 {
+    if side == 0 { -1.0 } else { 1.0 }
+}
+
 /// an extreme value and the interior cell holding it
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Extreme {
@@ -68,6 +124,22 @@ impl Default for Extreme {
 }
 
 impl Extreme {
+    /// the lower of two parts' minima of one stage. a NaN is lower than everything; equal values
+    /// keep the cell lowest along the last axis, then the one before it, which is the cell one
+    /// grid's reduction reports
+    fn lower_of_parts(&mut self, o: &Extreme) {
+        let key = |e: &Extreme| (e.cell[2], e.cell[1], e.cell[0]);
+        let takes = match (o.value.is_nan(), self.value.is_nan()) {
+            (true, false) => true,
+            (false, true) => false,
+            (true, true) => key(o) < key(self),
+            (false, false) => o.value < self.value || (o.value == self.value && key(o) < key(self)),
+        };
+        if takes {
+            *self = *o;
+        }
+    }
+
     fn lower(&mut self, o: &Extreme) {
         // a NaN is lower than everything: it reports the cell that holds it
         if o.value.is_nan() || o.value < self.value {
@@ -160,10 +232,61 @@ struct CorrectionMap {
     accepted: std::collections::HashMap<[isize; 3], u64>,
 }
 
+/// the parts booked for the stage being folded, until its close
+#[derive(Default)]
+struct OpenStage {
+    weight: Option<f64>,
+    sums: Vec<(usize, usize, WallSums)>,
+    rounded: Option<[[Transport; 2]; 3]>,
+    wall_parts: usize,
+    extremes: Option<(Extreme, Extreme)>,
+    corrected: Option<Vec<[isize; 3]>>,
+}
+
 thread_local! {
     static CORRECTIONS: std::cell::RefCell<CorrectionMap> = std::cell::RefCell::new(CorrectionMap::default());
     static BOOK: Cell<Book> = Cell::new(Book::default());
     static RESTART_SEED: Cell<Option<ConservationLedger>> = const { Cell::new(None) };
+    static STAGE: RefCell<OpenStage> = RefCell::new(OpenStage::default());
+    // the root iteration the accepted totals start from: zero for a run booked from its start
+    static COVERAGE_START: Cell<u64> = const { Cell::new(0) };
+    // why this thread's run books no receipts, where its driver declared so
+    static ABSENT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// the root iteration the receipts of this thread's run start from. a run resumed from a
+/// checkpoint without receipts continues from that checkpoint's iteration, and its totals cover
+/// the steps since
+pub fn set_coverage_start(iteration: u64) {
+    COVERAGE_START.with(|c| c.set(iteration));
+}
+
+pub fn coverage_start() -> u64 {
+    COVERAGE_START.with(Cell::get)
+}
+
+/// declare that this thread's run books no receipts, with the reason a reader of its
+/// checkpoints sees
+pub fn declare_absent(reason: &str) {
+    ABSENT.with(|a| *a.borrow_mut() = Some(reason.to_string()));
+}
+
+/// the reason this thread's run books no receipts, where its driver declared one
+pub fn absent() -> Option<String> {
+    ABSENT.with(|a| a.borrow().clone())
+}
+
+/// the accepted totals a checkpoint written on this thread carries: the open or closed scope's,
+/// or before the scope opens the restart seed the run continues from
+pub fn carried() -> Option<ConservationLedger> {
+    if scope_was_opened() {
+        return Some(ledger_report().1);
+    }
+    RESTART_SEED.with(|cell| {
+        let seed = cell.take();
+        cell.set(seed);
+        seed
+    })
 }
 
 /// the accepted totals a restarted run continues, set on the run's thread before its driver
@@ -226,6 +349,8 @@ pub fn open_scope_from(accepted: ConservationLedger) -> LedgerScope {
     });
     // the accepted per-cell counts are the restart seed's, set before the scope opens
     CORRECTIONS.with(|c| c.borrow_mut().pending.clear());
+    STAGE.with(|s| *s.borrow_mut() = OpenStage::default());
+    ABSENT.with(|a| *a.borrow_mut() = None);
     LedgerScope { _single_thread: PhantomData }
 }
 
@@ -248,6 +373,93 @@ impl Drop for LedgerScope {
             assert!(!unresolved, "conservation ledger scope closed with a step neither committed nor discarded");
         }
     }
+}
+
+/// book one part's wall receipt for the stage being folded, at `weight` = dt x ac x the stage's
+/// downstream weight, the same for every part of the stage
+pub fn book_stage_walls(walls: StageWalls, weight: f64) {
+    with_book(|b| require_open(b, "book_stage_walls"));
+    STAGE.with(|s| {
+        let mut stage = s.borrow_mut();
+        match stage.weight {
+            None => stage.weight = Some(weight),
+            Some(held) => assert_eq!(held.to_bits(), weight.to_bits(), "conservation ledger: the parts of one stage book different weights"),
+        }
+        stage.wall_parts += 1;
+        match walls {
+            StageWalls::Rounded(rates) => stage.rounded = Some(rates),
+            StageWalls::Sums(parts) => {
+                for (axis, side, sums) in parts {
+                    match stage.sums.iter_mut().find(|(a, s, _)| (*a, *s) == (axis, side)) {
+                        Some((_, _, held)) => held.merge(&sums),
+                        None => stage.sums.push((axis, side, sums)),
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// book one part's lowest density and specific internal energy of the stage being folded
+pub fn book_stage_extremes(density: Extreme, specific_internal: Extreme) {
+    with_book(|b| require_open(b, "book_stage_extremes"));
+    STAGE.with(|s| {
+        let mut stage = s.borrow_mut();
+        match &mut stage.extremes {
+            None => stage.extremes = Some((density, specific_internal)),
+            Some((held_density, held_specific)) => {
+                held_density.lower_of_parts(&density);
+                held_specific.lower_of_parts(&specific_internal);
+            }
+        }
+    });
+}
+
+/// book the cells one part's first-order flux correction corrected in the stage being folded,
+/// each by its whole-grid index
+pub fn book_stage_correction(cells: &[[isize; 3]]) {
+    with_book(|b| require_open(b, "book_stage_correction"));
+    STAGE.with(|s| s.borrow_mut().corrected.get_or_insert_with(Vec::new).extend_from_slice(cells));
+}
+
+/// close the stage being folded: its parts' wall sums merged and rounded once, its minima and its
+/// corrected cells, booked as one stage. a stage no part booked closes as nothing
+pub fn close_stage() {
+    let stage = STAGE.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    if stage.wall_parts > 0 {
+        let rates = match stage.rounded {
+            Some(rates) => {
+                assert!(
+                    stage.wall_parts == 1 && stage.sums.is_empty(),
+                    "conservation ledger: {} parts booked one stage's walls with rounded rates among them; rounded rates stand for the whole grid",
+                    stage.wall_parts
+                );
+                rates
+            }
+            None => {
+                let mut rates = [[Transport::default(); 2]; 3];
+                for (axis, side, sums) in &stage.sums {
+                    rates[*axis][*side] = sums.outward(outward_sign(*side));
+                }
+                rates
+            }
+        };
+        record_stage(&rates, stage.weight.expect("a stage with wall parts holds their weight"));
+    }
+    if let Some((density, specific_internal)) = stage.extremes {
+        record_extremes(density, specific_internal);
+    }
+    if let Some(cells) = stage.corrected {
+        record_correction(&cells);
+    }
+}
+
+/// whether a stage holds parts booked and not yet closed
+fn stage_is_open() -> bool {
+    STAGE.with(|s| {
+        let stage = s.borrow();
+        stage.wall_parts > 0 || stage.extremes.is_some() || stage.corrected.is_some()
+    })
 }
 
 /// book one stage's wall transport rates, at `weight` = dt x ac x the stage's downstream weight
@@ -328,6 +540,7 @@ pub fn record_viscous(receipt: &ViscousReceipt) {
 
 /// the accepted step: its pending receipts join the accepted totals
 pub fn step_commit() {
+    assert!(!stage_is_open(), "conservation ledger: a step commits with a stage's parts booked and never closed");
     with_book(|b| {
         require_open(b, "commit");
         let pending = b.pending;
@@ -351,6 +564,7 @@ pub fn step_discard() {
         require_open(b, "discard");
         b.pending = ConservationLedger::default();
     });
+    STAGE.with(|s| *s.borrow_mut() = OpenStage::default());
     CORRECTIONS.with(|c| c.borrow_mut().pending.clear());
 }
 
