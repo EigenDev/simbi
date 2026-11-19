@@ -451,10 +451,11 @@ TORUS = REPO / "simbi_configs/examples/newtonian/spb_torus.py"
 
 
 def _launch(out: Path, run: str, workers: int, cuts: list[list[int]], orbits: float = 0.008, checkpoint: Path | None = None, inject: str | None = None,
-            merge: str | None = None, traffic: dict | None = None) -> Path:
+            merge: str | None = None, traffic: dict | None = None, rejections: dict | None = None) -> Path:
     """the torus of `_run` through `simbi launch` on `workers` local worker processes, the
     workers' receipts merged as `merge` names (the reduction by default). `traffic` receives each
-    worker's receipt traffic, by worker"""
+    worker's receipt traffic, by worker, and `rejections` the attempts the step transaction
+    rejected, as each worker's launch summary states them"""
     args = ["--run", run, "--zones-per-decade", "16", "--polar-zones", "24", "--orbits", str(orbits), "--snapshot-orbits", "0.002"]
     if checkpoint is not None:
         args += ["--checkpoint", str(checkpoint)]
@@ -464,8 +465,12 @@ def _launch(out: Path, run: str, workers: int, cuts: list[list[int]], orbits: fl
         env["SYMBI_RECEIPT_MERGE"] = merge
     done = ph.launch(TORUS, out, workers, cuts=cuts, args=args, env=env, timeout=600)
     assert sorted(done.exits) == list(range(workers)) and all(code == 0 for code in done.exits.values()), f"worker exit codes {done.exits}"
+    import re
+
+    if rejections is not None:
+        rejections.update({int(worker): int(count) for worker, count in re.findall(r"SIMBI launch: worker=(\d+)/\d+ steps=\d+ rejections=(\d+)", done.stderr)})
+        assert sorted(rejections) == list(range(workers)), f"the workers reported rejections for {sorted(rejections)}"
     if traffic is not None:
-        import re
 
         for line in re.findall(r"SIMBI launch receipts: worker=(\d+)/\d+ (.*)", done.stderr):
             traffic[int(line[0])] = {key: int(value) for key, value in (pair.split("=") for pair in line[1].split())}
@@ -525,14 +530,18 @@ def test_a_stage_rejected_away_from_the_coordinator_stays_out_of_the_accepted_re
     from spb_torus_analysis import read
 
     # worker 1 rejects the first stage of step 40; worker 0, the coordinator, writes the files
-    four = _launch(tmp_path / "four", "N", workers=4, cuts=[[25], [9]], inject="reject:1:40:0")
+    rejected = {}
+    four = _launch(tmp_path / "four", "N", workers=4, cuts=[[25], [9]], inject="reject:1:40:0", rejections=rejected)
+    assert rejected == {0: 1, 1: 1, 2: 1, 3: 1}, f"the step transaction rejected {rejected} attempts by worker"
     one = _launch(tmp_path / "one", "N", workers=1, cuts=[[], []], inject="reject:0:40:0")
     clean = _launch(tmp_path / "clean", "N", workers=4, cuts=[[25], [9]])
     names = [p.name for p in _numbered(four)]
     assert len(names) >= 4
     meta = read(four / names[-1])[2]
     accepted, attempted = torus_receipts.ledger(meta), torus_receipts.ledger(meta, "conservation_attempted")
-    assert attempted.stages > accepted.stages, f"no stage was rejected: {attempted.stages} attempted and {accepted.stages} accepted"
+    # the injected rejection flips the vote after every tile finished the stage, so the attempted
+    # totals hold the whole rejected stage here
+    assert attempted.stages == accepted.stages + 1, f"{attempted.stages} attempted and {accepted.stages} accepted stages"
     assert attempted.mass[0] != accepted.mass[0], "the rejected stage booked no wall mass of its own"
     assert str(meta["conservation_ledger"]) != str(read(clean / names[-1])[2]["conservation_ledger"]), "the rejection left the receipts of the clean run"
     for name in names[1:]:
@@ -546,7 +555,9 @@ def test_the_reduction_books_the_gathered_references_receipts(tmp_path: Path) ->
     # the viscous torus with a stage rejected on worker 1: the wall parts, the viscous sums and
     # a discarded attempt travel under both merges
     reduced_traffic, gathered_traffic = {}, {}
-    reduced = _launch(tmp_path / "reduced", "A", workers=4, cuts=[[25], [9]], inject="reject:1:40:0", traffic=reduced_traffic)
+    rejected = {}
+    reduced = _launch(tmp_path / "reduced", "A", workers=4, cuts=[[25], [9]], inject="reject:1:40:0", traffic=reduced_traffic, rejections=rejected)
+    assert rejected == {0: 1, 1: 1, 2: 1, 3: 1}, f"the step transaction rejected {rejected} attempts by worker"
     gathered = _launch(tmp_path / "gathered", "A", workers=4, cuts=[[25], [9]], inject="reject:1:40:0", merge="gather", traffic=gathered_traffic)
     names = [p.name for p in _numbered(reduced)]
     assert len(names) >= 4 and names == [p.name for p in _numbered(gathered)]
@@ -557,7 +568,7 @@ def test_the_reduction_books_the_gathered_references_receipts(tmp_path: Path) ->
     _assert_same_receipts_and_state(reduced / names[-1], gathered / names[-1], "the reduction against the gathered reference")
     last = read(reduced / names[-1])[2]
     accepted, attempted = torus_receipts.ledger(last), torus_receipts.ledger(last, "conservation_attempted")
-    assert attempted.stages > accepted.stages and accepted.viscous_steps > 0, "the run rejected no stage or booked no viscous receipt"
+    assert attempted.stages == accepted.stages + 1 and accepted.viscous_steps > 0, "the rejected stage is missing from the attempted totals or the run booked no viscous receipt"
     _assert_closes(reduced, "four launched workers under the reduction")
     # the reduction's workers other than the coordinator receive one word per operation and hold
     # their own part alone; the gathered reference delivers every worker's part to each
