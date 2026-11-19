@@ -7858,6 +7858,16 @@ where
     }
 }
 
+/// whether the hierarchy march books the conservation receipts of `tiles` hierarchies of `levels`
+/// levels each: one unrefined grid books them, and any other shape gives the reason its
+/// checkpoints carry
+pub fn receipts_status(tiles: usize, decomposed: bool, levels: usize) -> Result<(), String> {
+    if tiles == 1 && !decomposed && levels == 1 {
+        return Ok(());
+    }
+    Err("a refined or decomposed hierarchy; these receipts are booked on one unrefined grid and on its flat tiles".to_string())
+}
+
 /// the one hierarchy march: N tiles advance in lockstep behind an agreed timestep, with
 /// the per-tile watchdog, the step-panic catch, the crash report, and the observer
 /// cadence shared by every shape. a single tile with no decomposition context steps
@@ -7897,11 +7907,13 @@ where
     let guard_scope = symbi_sim::guard_ledger::open_scope();
     // the conservation receipts book over the step transaction this single grid models; a restart
     // continues the totals its checkpoint carried
-    let conservation_scope = (n == 1 && decomp.is_none() && tiles[0].levels.len() == 1)
-        .then(|| symbi_sim::conservation_ledger::open_scope_from(symbi_sim::conservation_ledger::take_restart_seed().unwrap_or_default()));
-    if conservation_scope.is_none() {
-        symbi_sim::conservation_ledger::declare_absent("a refined or decomposed hierarchy; these receipts are booked on one unrefined grid and on its flat tiles");
-    }
+    let conservation_scope = match receipts_status(n, decomp.is_some(), tiles[0].levels.len()) {
+        Ok(()) => Some(symbi_sim::conservation_ledger::open_scope_from(symbi_sim::conservation_ledger::take_restart_seed().unwrap_or_default())),
+        Err(reason) => {
+            symbi_sim::conservation_ledger::declare_absent(&reason);
+            None
+        }
+    };
     // the run-owned diagnostics: the accepted totals read from this run's own
     // scopes. the projection scope opens only on the single grid; the guard scope
     // opens always. reading through the scopes binds the evidence to this run, so

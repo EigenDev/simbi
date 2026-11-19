@@ -82,15 +82,48 @@ def ledger(meta: dict, key: str = "conservation_ledger") -> Ledger | None:
                   int(rest[13]), int(rest[14]), *counts)
 
 
-def coverage(meta: dict) -> tuple[int, str | None]:
-    """what a checkpoint's receipts cover: the root iteration its totals start from (zero where
-    they cover the run from its start) and, where the run booked none, the reason it gives"""
+STAGES_PER_STEP = {"euler": 1, "rk1": 1, "rk2": 2, "rk3": 3}
+
+
+@dataclass(frozen=True)
+class Coverage:
+    """what a checkpoint establishes about its receipts. `start` is the root iteration the totals
+    start from, zero where they cover the run from its start and None where the file establishes
+    none. `basis` says how: "recorded" by the runs that booked them, "stage count" for totals
+    without a record whose stage count is that of every step the file took, "no totals" for a
+    file that carries none and so starts the coverage where it stands, "unknown" for totals
+    without a record whose stage count differs from the file's steps. `absent` is the reason of
+    a run that declared it books none"""
+    start: int | None
+    basis: str
+    absent: str | None = None
+
+
+def coverage(meta: dict) -> Coverage:
     def text(key: str) -> str | None:
         value = meta.get(key)
         return value.decode() if isinstance(value, bytes) else None if value is None else str(value)
 
+    iteration = int(meta["iteration"])
     absent = text("conservation_receipts")
-    return int(text("conservation_receipts_from") or 0), absent
+    if absent is not None:
+        return Coverage(iteration, "no totals", absent)
+    totals = ledger(meta)
+    if totals is None:
+        return Coverage(iteration, "no totals")
+    recorded = text("conservation_receipts_from")
+    if recorded is not None:
+        words = recorded.split()
+        if words == ["unknown"]:
+            return Coverage(None, "unknown")
+        if len(words) == 1:
+            return Coverage(int(words[0]), "recorded")
+        assert words[:3] == ["0", "counted", "at"] and len(words) == 4, f"the receipts' coverage reads {recorded!r}"
+        return Coverage(0, "stage count")
+    per_step = STAGES_PER_STEP.get(text("timestepping") or "")
+    if per_step is not None and totals.stages == iteration * per_step:
+        return Coverage(0, "stage count")
+    return Coverage(None, "unknown")
 
 
 def corrections(meta: dict) -> dict[tuple[int, int], int]:
@@ -149,9 +182,10 @@ def closure_series(run: Path) -> tuple[Grid, list[Row]]:
         _, fields, meta = read(path)
         # the closure differences the totals since the initial state, so the receipts cover the run
         # from its start or the series says which checkpoint's do otherwise
-        start, absent = coverage(meta)
-        assert absent is None, f"{path.name}: the run booked no receipts ({absent})"
-        assert start == 0, f"{path.name}: the receipts start at root iteration {start}; they close against the state at that iteration"
+        covered = coverage(meta)
+        assert covered.absent is None, f"{path.name}: the run booked no receipts ({covered.absent})"
+        assert covered.start is not None, f"{path.name}: the receipts cover unknown steps; the file records no coverage and its {ledger(meta).stages} stages differ from those of its {int(meta['iteration'])} steps"
+        assert covered.start == 0, f"{path.name}: the receipts start at root iteration {covered.start}; they close against the state at that iteration"
         rows.append(Row(t, totals(fields, grid), ledger(meta), regions(fields, grid), float(fields["den"].max())))
     assert rows[0].time == 0.0, f"{run}: the first checkpoint is at t = {rows[0].time}; closure needs the initial state"
     return grid, rows

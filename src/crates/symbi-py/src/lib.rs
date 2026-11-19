@@ -2938,6 +2938,8 @@ where
     <R as Regime<f64, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<f64, DOF>,
 {
     let data_dir = &cfg.data_dir;
+    // the run decides its conservation receipts before its first checkpoint, as its march will
+    symbi_sim::conservation_ledger::declare(symbi::sim::refinement::hierarchy::receipts_status(1, false, hier.levels.len()));
     let guard = retry_guard_of(cfg);
     let exclusion = retry_exclusion_of(cfg);
     for level in hier.levels.iter_mut() {
@@ -6633,6 +6635,12 @@ where
             cfg.n_tracers
         ));
     }
+    // the run decides its conservation receipts before its first checkpoint, as its march will
+    {
+        let stores: Vec<_> = tiles.iter().map(|(s, _)| &**s).collect();
+        let kernels: Vec<_> = tiles.iter().map(|(_, k)| k).collect();
+        symbi_sim::conservation_ledger::declare(symbi::sim::decomp::receipts_status(&stores, &kernels));
+    }
     // t=start initial condition. every device finishes its seeding before the staging reads.
     if cfg.checkpoint_index == 0 || cfg.start_time == 0.0 {
         // the initial checkpoint publishes the primitives the march starts from: recovered from the
@@ -7115,6 +7123,8 @@ where
         written
     };
 
+    // the run decides its conservation receipts before its first checkpoint, as its march will
+    symbi_sim::conservation_ledger::declare(symbi::sim::refinement::hierarchy::receipts_status(tiles.len(), true, tiles[0].levels.len()));
     // t=start initial condition. every device finishes its seeding before the staging reads.
     if cfg.checkpoint_index == 0 || cfg.start_time == 0.0 {
         symbi::sim::decomp::drain_devices::<Mem>(&devices);
@@ -10348,34 +10358,51 @@ fn checkpoint_metadata(cfg: &Config, checkpoint_index: u64) -> Metadata {
         .with("outward_only_walls", outward_walls_text(cfg)))
 }
 
-/// the conservation receipts a restart continues: the accepted totals its checkpoint carried, set
-/// on the run's thread for the driver's scope to open from
+/// the conservation receipts a restart continues: the accepted totals its checkpoint carried and
+/// the steps they cover, set on the run's thread for the driver's scope to open from
 fn seed_conservation_ledger(cfg: &Config) {
+    use symbi_sim::conservation_ledger::{self as ledger, Coverage};
     let Some(path) = cfg.restart_path.as_deref() else {
         return;
     };
     let Ok(attrs) = symbi_io::read_attrs(std::path::Path::new(path), "metadata") else {
         return;
     };
-    if let Some((_, symbi_io::Attr::Str(text))) = attrs.iter().find(|(k, _)| k == "conservation_ledger") {
-        let values: Vec<f64> = text.split_whitespace().map(|w| f64::from_bits(u64::from_str_radix(w, 16).expect("a ledger word"))).collect();
-        symbi_sim::conservation_ledger::set_restart_seed(symbi_sim::conservation_ledger::from_values(&values));
-        // the totals cover the run from the iteration the checkpoint says they start at
-        let start = match attrs.iter().find(|(k, _)| k == "conservation_receipts_from") {
-            Some((_, symbi_io::Attr::Str(text))) => text.trim().parse().expect("the receipts' starting iteration"),
-            _ => 0,
-        };
-        symbi_sim::conservation_ledger::set_coverage_start(start);
-    } else {
-        // a checkpoint without receipts: the totals this run books start at its root iteration
-        let iteration = symbi_io::read_attrs(std::path::Path::new(path), "level_0").ok().and_then(|level| {
+    let text = |key: &str| match attrs.iter().find(|(k, _)| k == key) {
+        Some((_, symbi_io::Attr::Str(text))) => Some(text.as_str()),
+        _ => None,
+    };
+    let totals = text("conservation_ledger").map(|words| {
+        let values: Vec<f64> = words.split_whitespace().map(|w| f64::from_bits(u64::from_str_radix(w, 16).expect("a ledger word"))).collect();
+        ledger::from_values(&values)
+    });
+    let iteration = symbi_io::read_attrs(std::path::Path::new(path), "level_0")
+        .ok()
+        .and_then(|level| {
             level.into_iter().find(|(k, _)| k == "iteration").map(|(_, value)| match value {
                 symbi_io::Attr::U64(n) => n,
                 symbi_io::Attr::I64(n) => n as u64,
                 other => panic!("the checkpoint's root iteration is a {}", other.type_name()),
             })
-        });
-        symbi_sim::conservation_ledger::set_coverage_start(iteration.expect("a restart checkpoint holds its root iteration"));
+        })
+        .expect("a restart checkpoint holds its root iteration");
+    let recorded = text("conservation_receipts_from").map(|text| Coverage::parse(text).unwrap_or_else(|detail| panic!("restart from '{path}': {detail}")));
+    // the stages per step of the integrator the file was written under; totals of a file that
+    // names none are counted against no step
+    let stages_per_step = text("timestepping").and_then(|name| timestepping_from_str(name).ok()).map(|ts| ts.stages().len() as u64);
+    let coverage = match (stages_per_step, recorded, &totals) {
+        (None, None, Some(_)) => Coverage::Unknown,
+        _ => Coverage::of_restart(totals.as_ref().map(|l| l.stages), recorded, iteration, stages_per_step.unwrap_or(0)),
+    };
+    if coverage == Coverage::Unknown {
+        eprintln!(
+            "warning: the conservation receipts in '{path}' record no coverage and their stage count differs from the stages of its {iteration} steps; \
+             the totals continue, marked as covering unknown steps"
+        );
+    }
+    ledger::set_coverage(coverage);
+    if let Some(totals) = totals {
+        ledger::set_restart_seed(totals);
     }
     // the per-cell correction counts as `i,j,k,n` entries separated by spaces
     let counts = match attrs.iter().find(|(k, _)| k == "conservation_corrections") {
@@ -10394,15 +10421,14 @@ fn seed_conservation_ledger(cfg: &Config) {
 /// the conservation receipts beside a checkpoint: the accepted totals, bit-exact, for a restart
 /// to continue, and the window minima since the previous checkpoint, readable
 fn with_conservation_ledger(meta: Metadata) -> Metadata {
-    // a run that books none says so in every checkpoint it writes after its driver decided
+    // every checkpoint says what its run decided: a run that books none gives its reason
+    assert!(symbi_sim::conservation_ledger::decided(), "a checkpoint is written after its run decided whether it books conservation receipts");
     if let Some(reason) = symbi_sim::conservation_ledger::absent() {
         return meta.with("conservation_receipts", format!("absent: {reason}"));
     }
     // the final checkpoint follows the march, after the scope has closed on this run thread; a
-    // checkpoint written before the scope opens carries the totals the run resumed from
-    let Some(accepted) = symbi_sim::conservation_ledger::carried() else {
-        return meta;
-    };
+    // checkpoint written before the scope opens carries the totals the run starts from
+    let accepted = symbi_sim::conservation_ledger::carried().expect("a run that books receipts carries totals");
     let (attempted, _) = symbi_sim::conservation_ledger::ledger_report();
     let hex = |l| symbi_sim::conservation_ledger::to_values(l).iter().map(|v: &f64| format!("{:016x}", v.to_bits())).collect::<Vec<_>>().join(" ");
     let words = hex(&accepted);
@@ -10417,8 +10443,9 @@ fn with_conservation_ledger(meta: Metadata) -> Metadata {
         .with("conservation_attempted", attempted_words)
         .with("conservation_window", window.join(" "))
         .with("conservation_corrections", corrections.join(" "))
-        // the root iteration the totals start from: zero where they cover the run from its start
-        .with("conservation_receipts_from", symbi_sim::conservation_ledger::coverage_start().to_string())
+        // the steps the totals cover: the root iteration they start from, zero where they cover
+        // the run from its start, or that the file they continue establishes none
+        .with("conservation_receipts_from", symbi_sim::conservation_ledger::coverage().text())
 }
 
 /// the metadata of a checkpoint, with a crash file's mark: `Some(true)` where a halted step

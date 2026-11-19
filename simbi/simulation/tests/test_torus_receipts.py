@@ -25,6 +25,12 @@
 # - tiles whose receipts take the host sums book none and every checkpoint they write says so; a
 #   run resumed from such a checkpoint says at which root iteration its receipts start, and the
 #   closure series refuses both
+# - every run decides its receipts before its opening checkpoint: a run that books them writes
+#   totals of zero covering the run from its start, a run that books none writes its reason
+# - totals in a file without a coverage record are counted against the file's steps: a complete
+#   run's are established from its start by their stage count and a restart records that basis;
+#   partial totals have unknown coverage, which every later restart hands on with the totals and
+#   which the closure series refuses
 #
 # run: pytest -m simulation simbi/simulation/tests/test_torus_receipts.py
 # =============================================================================
@@ -259,7 +265,7 @@ def test_the_receipts_continue_across_changes_of_partition(tmp_path: Path) -> No
     back = _run(tmp_path / "back", "A", checkpoint=on_tiles / names[2])
     _assert_same_receipts_and_state(back / names[-1], whole / names[-1], "resumed on one grid after the tiles")
     meta = read(back / names[-1])[2]
-    assert torus_receipts.coverage(meta) == (0, None), f"the receipts of the repartitioned run cover {torus_receipts.coverage(meta)}"
+    assert torus_receipts.coverage(meta) == torus_receipts.Coverage(0, "recorded"), f"the receipts of the repartitioned run cover {torus_receipts.coverage(meta)}"
     assert torus_receipts.ledger(meta).stages > torus_receipts.ledger(read(on_tiles / names[2])[2]).stages, "the last segment booked nothing"
 
 
@@ -271,20 +277,97 @@ def test_absent_and_partial_receipts_are_marked(tmp_path: Path) -> None:
     tiles = _run(tmp_path / "tiles", "N", extra=TILES, env=host, devices=4)
     names = [p.name for p in _numbered(tiles)]
     meta = read(tiles / names[2])[2]
-    start, absent = torus_receipts.coverage(meta)
+    absent = torus_receipts.coverage(meta).absent
     assert absent is not None and absent.startswith("absent: 4 tiles"), f"the tiles' checkpoint says {absent!r}"
+    # the run decided before its first checkpoint, which says the same
+    opening = read(tiles / names[0])[2]
+    assert int(opening["iteration"]) == 0 and torus_receipts.coverage(opening).absent == absent, f"the opening checkpoint says {torus_receipts.coverage(opening)}"
     assert "conservation_ledger" not in meta, "tiles that book none wrote a ledger"
     with pytest.raises(AssertionError, match="booked no receipts"):
         torus_receipts.closure_series(tiles)
     # one grid resumes that checkpoint: its receipts start at the checkpoint's root iteration
     resumed = _run(tmp_path / "resumed", "N", checkpoint=tiles / names[2])
     final = read(resumed / names[-1])[2]
-    start, absent = torus_receipts.coverage(final)
+    covered = torus_receipts.coverage(final)
     import h5py
 
     with h5py.File(tiles / names[2], "r") as f:
         iteration = int(f["level_0"].attrs["iteration"])
-    assert iteration > 0 and absent is None and start == iteration, f"the resumed run's receipts cover ({start}, {absent}); the checkpoint was written at root iteration {iteration}"
+    assert iteration > 0 and covered == torus_receipts.Coverage(iteration, "recorded"), f"the resumed run's receipts cover {covered}; the checkpoint was written at root iteration {iteration}"
     assert torus_receipts.ledger(final).stages > 0
     with pytest.raises(AssertionError, match="receipts start at root iteration"):
         torus_receipts.closure_series(resumed)
+
+
+def _without_coverage_record(source: Path, target: Path) -> Path:
+    """a copy of a checkpoint as a build that recorded no coverage wrote it: the totals and no
+    `conservation_receipts_from`"""
+    import shutil
+
+    import h5py
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(source, target)
+    with h5py.File(target, "r+") as f:
+        del f["metadata"].attrs["conservation_receipts_from"]
+    return target
+
+
+def _recorded(path: Path) -> str:
+    from spb_torus_analysis import read
+
+    value = read(path)[2]["conservation_receipts_from"]
+    return value.decode() if isinstance(value, bytes) else str(value)
+
+
+def test_a_fresh_run_records_its_coverage_from_the_opening_checkpoint(tmp_path: Path) -> None:
+    from spb_torus_analysis import read
+
+    run = _run(tmp_path / "one", "N", orbits=0.004)
+    names = [p.name for p in _numbered(run)]
+    opening = read(run / names[0])[2]
+    assert int(opening["iteration"]) == 0
+    assert torus_receipts.coverage(opening) == torus_receipts.Coverage(0, "recorded"), f"the opening checkpoint says {torus_receipts.coverage(opening)}"
+    assert torus_receipts.ledger(opening).stages == 0 and not torus_receipts.ledger(opening).mass.any(), "the opening checkpoint carries booked totals"
+    # a restart from the opening checkpoint ends with the uninterrupted run's receipts
+    again = _run(tmp_path / "again", "N", orbits=0.004, checkpoint=run / names[0])
+    _assert_same_receipts_and_state(again / names[-1], run / names[-1], "resumed from the opening checkpoint")
+    assert torus_receipts.coverage(read(again / names[-1])[2]) == torus_receipts.Coverage(0, "recorded")
+
+
+def test_totals_without_a_coverage_record_are_counted_against_the_files_steps(tmp_path: Path) -> None:
+    from spb_torus_analysis import read
+
+    whole = _run(tmp_path / "whole", "N")
+    names = [p.name for p in _numbered(whole)]
+    assert len(names) >= 5
+    # a complete run's file without the record: its stage count is that of every step it took
+    complete = _without_coverage_record(whole / names[2], tmp_path / "complete" / names[2])
+    meta = read(complete)[2]
+    iteration = int(meta["iteration"])
+    assert iteration > 0 and torus_receipts.ledger(meta).stages == 2 * iteration
+    assert torus_receipts.coverage(meta) == torus_receipts.Coverage(0, "stage count")
+    counted = _run(tmp_path / "counted", "N", checkpoint=complete)
+    _assert_same_receipts_and_state(counted / names[-1], whole / names[-1], "resumed from complete totals without a record")
+    assert _recorded(counted / names[-1]) == f"0 counted at {iteration}", f"the resumed run records {_recorded(counted / names[-1])!r}"
+    assert torus_receipts.coverage(read(counted / names[-1])[2]) == torus_receipts.Coverage(0, "stage count")
+
+    # partial totals without the record: tiles that book none, then one grid from their checkpoint
+    host = {**os.environ, "SIMBI_LEDGER_REFERENCE": "host"}
+    tiles = _run(tmp_path / "tiles", "N", extra=TILES, env=host, devices=4)
+    resumed = _run(tmp_path / "resumed", "N", checkpoint=tiles / names[1])
+    partial = _without_coverage_record(resumed / names[2], tmp_path / "partial" / names[2])
+    meta = read(partial)[2]
+    booked, iteration = torus_receipts.ledger(meta).stages, int(meta["iteration"])
+    assert 0 < booked < 2 * iteration, f"the totals hold {booked} stages at iteration {iteration}; the fixture is not partial"
+    assert torus_receipts.coverage(meta) == torus_receipts.Coverage(None, "unknown")
+    # a restart continues the totals as they are and says their coverage is unknown
+    again = _run(tmp_path / "again", "N", checkpoint=partial)
+    _assert_same_receipts_and_state(again / names[-1], resumed / names[-1], "resumed from partial totals without a record")
+    assert _recorded(again / names[-1]) == "unknown"
+    with pytest.raises(AssertionError, match="cover unknown steps"):
+        torus_receipts.closure_series(again)
+    # and a second restart hands the unknown coverage on
+    once_more = _run(tmp_path / "once_more", "N", checkpoint=again / names[3])
+    _assert_same_receipts_and_state(once_more / names[-1], resumed / names[-1], "resumed twice from partial totals")
+    assert _recorded(once_more / names[-1]) == "unknown"

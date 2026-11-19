@@ -248,29 +248,102 @@ thread_local! {
     static BOOK: Cell<Book> = Cell::new(Book::default());
     static RESTART_SEED: Cell<Option<ConservationLedger>> = const { Cell::new(None) };
     static STAGE: RefCell<OpenStage> = RefCell::new(OpenStage::default());
-    // the root iteration the accepted totals start from: zero for a run booked from its start
-    static COVERAGE_START: Cell<u64> = const { Cell::new(0) };
+    // the accepted steps the accepted totals cover: a fresh run's cover it from its start
+    static COVERAGE: Cell<Coverage> = const { Cell::new(Coverage::From(0)) };
+    // whether this thread's run decided that it books receipts, ahead of its scope
+    static BOOKED: Cell<bool> = const { Cell::new(false) };
     // whether a restart set the accepted per-cell correction counts for the scope about to open
     static CORRECTIONS_SEEDED: Cell<bool> = const { Cell::new(false) };
     // why this thread's run books no receipts, where its driver declared so
     static ABSENT: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-/// the root iteration the receipts of this thread's run start from. a run resumed from a
-/// checkpoint without receipts continues from that checkpoint's iteration, and its totals cover
-/// the steps since
-pub fn set_coverage_start(iteration: u64) {
-    COVERAGE_START.with(|c| c.set(iteration));
+/// the accepted steps a run's accepted totals cover
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Coverage {
+    /// every accepted step since this root iteration, as the runs that booked them recorded
+    From(u64),
+    /// every accepted step since the run's start, established at this root iteration by totals
+    /// whose stage count equaled the stages of that many steps; their file recorded no coverage
+    Counted(u64),
+    /// totals whose steps neither a record nor a stage count establishes; they stay readable and
+    /// close against no state
+    Unknown,
 }
 
-pub fn coverage_start() -> u64 {
-    COVERAGE_START.with(Cell::get)
+impl Coverage {
+    /// the text a checkpoint carries
+    pub fn text(self) -> String {
+        match self {
+            Self::From(start) => start.to_string(),
+            Self::Counted(at) => format!("0 counted at {at}"),
+            Self::Unknown => "unknown".to_string(),
+        }
+    }
+
+    /// the coverage a checkpoint's text records
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let number = |word: &str| word.parse::<u64>().map_err(|_| format!("the receipts' coverage reads {text:?}"));
+        match words[..] {
+            ["unknown"] => Ok(Self::Unknown),
+            [start] => Ok(Self::From(number(start)?)),
+            ["0", "counted", "at", at] => Ok(Self::Counted(number(at)?)),
+            _ => Err(format!("the receipts' coverage reads {text:?}")),
+        }
+    }
+
+    /// what a restart continues from a checkpoint at root `iteration`: `stages` is the stage
+    /// count of the totals the file carries, `recorded` the coverage it records, and
+    /// `stages_per_step` the stages its integrator takes per step.
+    /// - a file without totals starts the coverage at its iteration;
+    /// - a file recording its coverage hands it on;
+    /// - totals without a record cover the run from its start exactly when their stage count is
+    ///   that of every step the file has taken, each accepted stage being counted once.
+    pub fn of_restart(stages: Option<u64>, recorded: Option<Self>, iteration: u64, stages_per_step: u64) -> Self {
+        match (stages, recorded) {
+            (None, _) => Self::From(iteration),
+            (Some(_), Some(recorded)) => recorded,
+            (Some(stages), None) if stages == iteration * stages_per_step => Self::Counted(iteration),
+            (Some(_), None) => Self::Unknown,
+        }
+    }
+}
+
+/// what the receipts of this thread's run cover, set by a restart before its driver opens the scope
+pub fn set_coverage(coverage: Coverage) {
+    COVERAGE.with(|c| c.set(coverage));
+}
+
+pub fn coverage() -> Coverage {
+    COVERAGE.with(Cell::get)
 }
 
 /// declare that this thread's run books no receipts, with the reason a reader of its
 /// checkpoints sees
 pub fn declare_absent(reason: &str) {
+    BOOKED.with(|b| b.set(false));
     ABSENT.with(|a| *a.borrow_mut() = Some(reason.to_string()));
+}
+
+/// declare that this thread's run books receipts, ahead of the scope its driver opens: a
+/// checkpoint written before the first step then carries the totals the run starts from
+pub fn declare_booked() {
+    BOOKED.with(|b| b.set(true));
+    ABSENT.with(|a| *a.borrow_mut() = None);
+}
+
+/// declare what a driver's receipt status decides
+pub fn declare(status: Result<(), String>) {
+    match status {
+        Ok(()) => declare_booked(),
+        Err(reason) => declare_absent(&reason),
+    }
+}
+
+/// whether this thread's run declared that it books receipts or that it books none
+pub fn decided() -> bool {
+    BOOKED.with(Cell::get) || absent().is_some()
 }
 
 /// the reason this thread's run books no receipts, where its driver declared one
@@ -279,16 +352,17 @@ pub fn absent() -> Option<String> {
 }
 
 /// the accepted totals a checkpoint written on this thread carries: the open or closed scope's,
-/// or before the scope opens the restart seed the run continues from
+/// or before the scope opens the totals the run starts from, a restart's seed or none booked
 pub fn carried() -> Option<ConservationLedger> {
     if scope_was_opened() {
         return Some(ledger_report().1);
     }
-    RESTART_SEED.with(|cell| {
+    let seed = RESTART_SEED.with(|cell| {
         let seed = cell.take();
         cell.set(seed);
         seed
-    })
+    });
+    seed.or_else(|| BOOKED.with(Cell::get).then(ConservationLedger::default))
 }
 
 /// the accepted totals a restarted run continues, set on the run's thread before its driver
@@ -360,7 +434,7 @@ pub fn open_scope_from(accepted: ConservationLedger) -> LedgerScope {
         }
     });
     STAGE.with(|s| *s.borrow_mut() = OpenStage::default());
-    ABSENT.with(|a| *a.borrow_mut() = None);
+    declare_booked();
     LedgerScope { _single_thread: PhantomData }
 }
 
@@ -700,6 +774,45 @@ mod tests {
         assert_eq!(resumed.accepted().outflow[0][1].mass, 0.25);
         assert_eq!(resumed.accepted().stages, 2);
         drop(resumed);
+    }
+
+    // a restart hands on the coverage its file records; totals without a record cover the run
+    // exactly when every stage of every step the file took was counted, and a file without totals
+    // starts the coverage where it stands
+    #[test]
+    fn a_restart_continues_recorded_coverage_and_counts_unrecorded_totals() {
+        for coverage in [Coverage::From(0), Coverage::From(137), Coverage::Counted(300), Coverage::Unknown] {
+            assert_eq!(Coverage::parse(&coverage.text()), Ok(coverage));
+            assert_eq!(Coverage::of_restart(Some(8), Some(coverage), 500, 2), coverage, "a recorded coverage is handed on");
+        }
+        assert!(Coverage::parse("from the start").is_err() && Coverage::parse("").is_err());
+        assert_eq!(Coverage::of_restart(Some(600), None, 300, 2), Coverage::Counted(300));
+        assert_eq!(Coverage::of_restart(Some(200), None, 300, 2), Coverage::Unknown, "100 of 300 steps were booked");
+        assert_eq!(Coverage::of_restart(Some(602), None, 300, 2), Coverage::Unknown);
+        assert_eq!(Coverage::of_restart(None, None, 200, 2), Coverage::From(200));
+        assert_eq!(Coverage::of_restart(None, None, 0, 2), Coverage::From(0));
+    }
+
+    // a run that declared its receipts booked carries totals before its scope opens: none booked
+    // on a fresh run, the seed on a restart; a run that declared none carries its reason
+    #[test]
+    fn a_declared_run_carries_its_decision_before_the_scope_opens() {
+        std::thread::spawn(|| {
+            assert!(!decided() && carried().is_none());
+            declare(Ok(()));
+            assert!(decided() && absent().is_none());
+            assert_eq!(to_values(&carried().expect("a booked run carries totals")), to_values(&ConservationLedger::default()));
+            let mut seed = ConservationLedger::default();
+            seed.stages = 14;
+            set_restart_seed(seed);
+            assert_eq!(carried().expect("the seed").stages, 14);
+            declare(Err("two parts".into()));
+            assert_eq!(absent().as_deref(), Some("two parts"));
+            let _scope = open_scope_from(take_restart_seed().expect("the seed"));
+            assert!(absent().is_none() && decided(), "an opened scope is the booked decision");
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
