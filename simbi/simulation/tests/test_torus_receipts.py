@@ -31,6 +31,9 @@
 #   run's are established from its start by their stage count and a restart records that basis;
 #   partial totals have unknown coverage, which every later restart hands on with the totals and
 #   which the closure series refuses
+# - a coverage record without the mark that it was verified is checked against the stage count:
+#   partial totals under an explicit 0 have unknown coverage, handed on through restarts with the
+#   totals unchanged, while a record whose count is that of its steps stands as written
 # - launched workers book the single grid's receipts bit for bit at every checkpoint on a
 #   bit-identical state, the coordinator writing totals every worker holds, and the launched
 #   run's own totals close against them; a run that goes from one grid to two workers to three
@@ -317,6 +320,22 @@ def _without_coverage_record(source: Path, target: Path) -> Path:
     shutil.copy(source, target)
     with h5py.File(target, "r+") as f:
         del f["metadata"].attrs["conservation_receipts_from"]
+        del f["metadata"].attrs["conservation_receipts_verified"]
+    return target
+
+
+def _with_unverified_record(source: Path, target: Path, record: str) -> Path:
+    """a copy of a checkpoint as a build wrote it that recorded coverage ahead of the stage-count
+    rule: the totals, `record` as their coverage, and no mark that the record was verified"""
+    import shutil
+
+    import h5py
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(source, target)
+    with h5py.File(target, "r+") as f:
+        f["metadata"].attrs["conservation_receipts_from"] = record
+        del f["metadata"].attrs["conservation_receipts_verified"]
     return target
 
 
@@ -378,6 +397,50 @@ def test_totals_without_a_coverage_record_are_counted_against_the_files_steps(tm
     once_more = _run(tmp_path / "once_more", "N", checkpoint=again / names[3])
     _assert_same_receipts_and_state(once_more / names[-1], resumed / names[-1], "resumed twice from partial totals")
     assert _recorded(once_more / names[-1]) == "unknown"
+
+
+def test_an_unverified_record_is_checked_against_the_files_steps(tmp_path: Path) -> None:
+    from spb_torus_analysis import read
+
+    # partial totals: tiles that book none, then one grid from their checkpoint
+    host = {**os.environ, "SIMBI_LEDGER_REFERENCE": "host"}
+    tiles = _run(tmp_path / "tiles", "N", extra=TILES, env=host, devices=4)
+    names = [p.name for p in _numbered(tiles)]
+    assert len(names) >= 5
+    resumed = _run(tmp_path / "resumed", "N", checkpoint=tiles / names[1])
+    meta = read(resumed / names[2])[2]
+    start, iteration, booked = int(read(tiles / names[1])[2]["iteration"]), int(meta["iteration"]), torus_receipts.ledger(meta).stages
+    assert 0 < start < iteration and booked == 2 * (iteration - start), f"{booked} stages between iterations {start} and {iteration}"
+    assert _recorded(resumed / names[2]) == str(start)
+
+    # the same totals under an explicit 0, as a writer recorded them that took totals without a
+    # record as covering the run: the stage count is that of the steps since `start` alone
+    wrong = _with_unverified_record(resumed / names[2], tmp_path / "wrong" / names[2], "0")
+    assert torus_receipts.coverage(read(wrong)[2]) == torus_receipts.Coverage(None, "unknown")
+    assert str(read(wrong)[2]["conservation_ledger"]) == str(meta["conservation_ledger"]), "the totals stay readable"
+    again = _run(tmp_path / "again", "N", checkpoint=wrong)
+    _assert_same_receipts_and_state(again / names[-1], resumed / names[-1], "resumed from partial totals under an explicit 0")
+    assert _recorded(again / names[3]) == "unknown" and _recorded(again / names[-1]) == "unknown"
+    with pytest.raises(AssertionError, match="cover unknown steps"):
+        torus_receipts.closure_series(again)
+    once_more = _run(tmp_path / "once_more", "N", checkpoint=again / names[3])
+    _assert_same_receipts_and_state(once_more / names[-1], resumed / names[-1], "resumed twice from partial totals under an explicit 0")
+    assert _recorded(once_more / names[-1]) == "unknown"
+
+    # the valid explicit record of the same kind of writer stands: the count is that of its steps
+    right = _with_unverified_record(resumed / names[2], tmp_path / "right" / names[2], str(start))
+    assert torus_receipts.coverage(read(right)[2]) == torus_receipts.Coverage(start, "recorded")
+    kept = _run(tmp_path / "kept", "N", checkpoint=right)
+    _assert_same_receipts_and_state(kept / names[-1], resumed / names[-1], "resumed from a valid unverified record")
+    assert _recorded(kept / names[-1]) == str(start)
+    assert torus_receipts.coverage(read(kept / names[-1])[2]) == torus_receipts.Coverage(start, "recorded")
+    # and a complete run's explicit 0 from such a writer stands
+    whole = _run(tmp_path / "whole", "N", orbits=0.004)
+    complete = _with_unverified_record(whole / names[1], tmp_path / "complete" / names[1], "0")
+    assert torus_receipts.coverage(read(complete)[2]) == torus_receipts.Coverage(0, "recorded")
+    counted = _run(tmp_path / "counted", "N", orbits=0.004, checkpoint=complete)
+    _assert_same_receipts_and_state(counted / names[2], whole / names[2], "resumed from a complete unverified record")
+    assert _recorded(counted / names[2]) == "0"
 
 
 TORUS = REPO / "simbi_configs/examples/newtonian/spb_torus.py"

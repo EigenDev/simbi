@@ -294,21 +294,36 @@ impl Coverage {
     }
 
     /// what a restart continues from a checkpoint at root `iteration`: `stages` is the stage
-    /// count of the totals the file carries, `recorded` the coverage it records, and
-    /// `stages_per_step` the stages its integrator takes per step.
+    /// count of the totals the file carries, `recorded` the coverage it records, `verified`
+    /// whether its writer marked the record as following this rule, and `stages_per_step` the
+    /// stages the file's integrator takes per step, where the file names one.
     /// - a file without totals starts the coverage at its iteration;
-    /// - a file recording its coverage hands it on;
-    /// - totals without a record cover the run from its start exactly when their stage count is
-    ///   that of every step the file has taken, each accepted stage being counted once.
-    pub fn of_restart(stages: Option<u64>, recorded: Option<Self>, iteration: u64, stages_per_step: u64) -> Self {
-        match (stages, recorded) {
-            (None, _) => Self::From(iteration),
-            (Some(_), Some(recorded)) => recorded,
-            (Some(stages), None) if stages == iteration * stages_per_step => Self::Counted(iteration),
-            (Some(_), None) => Self::Unknown,
+    /// - a verified record is handed on, and so is unknown coverage;
+    /// - a record without the mark comes from a writer that took totals without a record as
+    ///   covering the run from its start. it stands exactly when the totals' stage count is that
+    ///   of every step since the iteration it names, each accepted stage being counted once;
+    /// - totals without a record cover the run from its start under the same count.
+    /// a count that differs leaves the coverage unknown: the file's iteration and integrator
+    /// establish no set of steps the totals cover
+    pub fn of_restart(stages: Option<u64>, recorded: Option<Self>, verified: bool, iteration: u64, stages_per_step: Option<u64>) -> Self {
+        let Some(stages) = stages else {
+            return Self::From(iteration);
+        };
+        let counted_from = |start: u64| start <= iteration && stages_per_step.is_some_and(|per_step| stages == (iteration - start) * per_step);
+        match recorded {
+            Some(Self::Unknown) => Self::Unknown,
+            Some(recorded) if verified => recorded,
+            Some(Self::From(start)) if counted_from(start) => Self::From(start),
+            Some(Self::Counted(at)) if counted_from(0) => Self::Counted(at),
+            None if counted_from(0) => Self::Counted(iteration),
+            _ => Self::Unknown,
         }
     }
 }
+
+/// the mark a checkpoint carries beside its coverage record when the record follows the
+/// stage-count rule of [`Coverage::of_restart`]
+pub const COVERAGE_VERIFIED: &str = "stage count";
 
 /// what the receipts of this thread's run cover, set by a restart before its driver opens the scope
 pub fn set_coverage(coverage: Coverage) {
@@ -993,14 +1008,32 @@ mod tests {
     fn a_restart_continues_recorded_coverage_and_counts_unrecorded_totals() {
         for coverage in [Coverage::From(0), Coverage::From(137), Coverage::Counted(300), Coverage::Unknown] {
             assert_eq!(Coverage::parse(&coverage.text()), Ok(coverage));
-            assert_eq!(Coverage::of_restart(Some(8), Some(coverage), 500, 2), coverage, "a recorded coverage is handed on");
+            assert_eq!(Coverage::of_restart(Some(8), Some(coverage), true, 500, Some(2)), coverage, "a verified record is handed on");
         }
         assert!(Coverage::parse("from the start").is_err() && Coverage::parse("").is_err());
-        assert_eq!(Coverage::of_restart(Some(600), None, 300, 2), Coverage::Counted(300));
-        assert_eq!(Coverage::of_restart(Some(200), None, 300, 2), Coverage::Unknown, "100 of 300 steps were booked");
-        assert_eq!(Coverage::of_restart(Some(602), None, 300, 2), Coverage::Unknown);
-        assert_eq!(Coverage::of_restart(None, None, 200, 2), Coverage::From(200));
-        assert_eq!(Coverage::of_restart(None, None, 0, 2), Coverage::From(0));
+        assert_eq!(Coverage::of_restart(Some(600), None, false, 300, Some(2)), Coverage::Counted(300));
+        assert_eq!(Coverage::of_restart(Some(200), None, false, 300, Some(2)), Coverage::Unknown, "100 of 300 steps were booked");
+        assert_eq!(Coverage::of_restart(Some(602), None, false, 300, Some(2)), Coverage::Unknown);
+        assert_eq!(Coverage::of_restart(Some(600), None, false, 300, None), Coverage::Unknown, "a file naming no integrator counts against no step");
+        assert_eq!(Coverage::of_restart(None, None, false, 200, Some(2)), Coverage::From(200));
+        assert_eq!(Coverage::of_restart(None, None, false, 0, Some(2)), Coverage::From(0));
+    }
+
+    // a record without the mark stands exactly when the stage count is that of the steps since
+    // the iteration it names: 200 stages at iteration 300 under an explicit 0 cover unknown steps
+    #[test]
+    fn an_unverified_record_stands_only_with_the_stage_count_of_its_steps() {
+        let of = |stages, recorded| Coverage::of_restart(Some(stages), Some(recorded), false, 300, Some(2));
+        assert_eq!(of(200, Coverage::From(0)), Coverage::Unknown);
+        assert_eq!(of(600, Coverage::From(0)), Coverage::From(0));
+        assert_eq!(of(200, Coverage::From(200)), Coverage::From(200), "a run resumed at 200 that booked every step since");
+        assert_eq!(of(200, Coverage::From(250)), Coverage::Unknown);
+        assert_eq!(of(0, Coverage::From(301)), Coverage::Unknown, "a record naming an iteration the file has not reached");
+        assert_eq!(of(600, Coverage::Counted(100)), Coverage::Counted(100));
+        assert_eq!(of(598, Coverage::Counted(100)), Coverage::Unknown);
+        assert_eq!(of(200, Coverage::Unknown), Coverage::Unknown);
+        assert_eq!(Coverage::of_restart(Some(200), Some(Coverage::From(0)), true, 300, Some(2)), Coverage::From(0), "the mark vouches for the record");
+        assert_eq!(Coverage::of_restart(Some(200), Some(Coverage::From(200)), false, 300, None), Coverage::Unknown);
     }
 
     // a run that declared its receipts booked carries totals before its scope opens: none booked

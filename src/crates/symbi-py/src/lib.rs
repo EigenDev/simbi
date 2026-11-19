@@ -10387,17 +10387,19 @@ fn seed_conservation_ledger(cfg: &Config) {
         })
         .expect("a restart checkpoint holds its root iteration");
     let recorded = text("conservation_receipts_from").map(|text| Coverage::parse(text).unwrap_or_else(|detail| panic!("restart from '{path}': {detail}")));
-    // the stages per step of the integrator the file was written under; totals of a file that
-    // names none are counted against no step
+    // the stages per step of the integrator the file was written under, where it names one
     let stages_per_step = text("timestepping").and_then(|name| timestepping_from_str(name).ok()).map(|ts| ts.stages().len() as u64);
-    let coverage = match (stages_per_step, recorded, &totals) {
-        (None, None, Some(_)) => Coverage::Unknown,
-        _ => Coverage::of_restart(totals.as_ref().map(|l| l.stages), recorded, iteration, stages_per_step.unwrap_or(0)),
-    };
-    if coverage == Coverage::Unknown {
+    let verified = text("conservation_receipts_verified") == Some(ledger::COVERAGE_VERIFIED);
+    let coverage = Coverage::of_restart(totals.as_ref().map(|l| l.stages), recorded, verified, iteration, stages_per_step);
+    if coverage == Coverage::Unknown && recorded != Some(Coverage::Unknown) {
         eprintln!(
-            "warning: the conservation receipts in '{path}' record no coverage and their stage count differs from the stages of its {iteration} steps; \
-             the totals continue, marked as covering unknown steps"
+            "warning: the conservation receipts in '{path}' hold {} stages at root iteration {iteration}, which {} establishes as the stages of no set of its steps; \
+             the totals continue, marked as covering unknown steps",
+            totals.as_ref().map_or(0, |l| l.stages),
+            match recorded {
+                Some(recorded) => format!("the unverified record {:?}", recorded.text()),
+                None => "the absence of a record".to_string(),
+            },
         );
     }
     ledger::set_coverage(coverage);
@@ -10446,6 +10448,8 @@ fn with_conservation_ledger(meta: Metadata) -> Metadata {
         // the steps the totals cover: the root iteration they start from, zero where they cover
         // the run from its start, or that the file they continue establishes none
         .with("conservation_receipts_from", symbi_sim::conservation_ledger::coverage().text())
+        // the record above follows the stage-count rule: a later restart hands it on as written
+        .with("conservation_receipts_verified", symbi_sim::conservation_ledger::COVERAGE_VERIFIED)
 }
 
 /// the metadata of a checkpoint, with a crash file's mark: `Some(true)` where a halted step
