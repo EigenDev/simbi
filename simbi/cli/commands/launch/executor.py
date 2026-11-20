@@ -97,6 +97,10 @@ def launch_config(args: Namespace, argv: Optional[Sequence[str]] = None) -> None
     if args.layout is None:
         raise ConfigError("a layout is required.  usage: simbi launch <config> --layout <layout.toml>")
     layout = Layout.from_file(args.layout, problem.resolution)
+    try:
+        layout.require_admitted_assignment(gpu=args.compute_mode == "gpu", refined=bool(getattr(problem, "refinement_enabled", False)))
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from None
     if layout.mode == "scheduler":
         # the worker role as a scheduler started it: identity from the scheduler, the session
         # credential from the coordinator's restricted rendezvous file

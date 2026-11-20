@@ -2,8 +2,10 @@
 # simbi/simulation/launcher.py
 #
 # the launcher for `simbi launch`. the layout file names the worker count,
-# the partition, the checkpoint directory, and the execution mode. in local
-# mode the launcher derives one tile per worker and the per-axis cuts, writes
+# the partition, the checkpoint directory, and the execution mode. the
+# partition's tiles go one to a worker in tile order, or to the worker
+# `[partition] owner` names for each tile on a flat cpu launch. in local
+# mode the launcher derives the per-axis cuts, writes
 # a fresh session credential, and spawns the workers as processes running the
 # same command line with the worker-role flags; it waits for every worker,
 # the first failure ends the others after a grace period, and every started
@@ -151,13 +153,47 @@ class Layout:
             advertise=execution.get("advertise"),
             keep_rendezvous=bool(checkpoint.get("keep_rendezvous", False)),
         )
-        if layout.tiles != workers:
+        if "owner" in partition:
+            layout.owner = owner_map(partition["owner"], layout.tiles, workers)
+        elif layout.tiles != workers:
             raise ValueError(
                 f"the partition has {layout.tiles} tiles and the layout {workers} workers; "
-                "the first release places one tile per worker"
+                "name the worker of each tile in [partition] owner, or cut one tile per worker"
             )
-        layout.owner = list(range(layout.tiles))
+        else:
+            layout.owner = list(range(layout.tiles))
         return layout
+
+    @property
+    def assigned(self) -> bool:
+        """whether the layout places its tiles other than tile `k` on worker `k`."""
+        return self.owner != list(range(self.tiles))
+
+    def require_admitted_assignment(self, gpu: bool, refined: bool) -> None:
+        """an assignment other than tile `k` on worker `k` is admitted for flat cpu launches."""
+        if not self.assigned:
+            return
+        if gpu:
+            raise ValueError("[partition] owner assigns tiles for a cpu launch; a gpu launch places tile k on worker k")
+        if refined:
+            raise ValueError("[partition] owner assigns the tiles of an unrefined grid; a refined launch places tile k on worker k")
+
+
+def owner_map(owner: object, tiles: int, workers: int) -> list[int]:
+    """the layout's `[partition] owner`: the worker of each tile, in the order of the tiles (the
+    first axis outermost). one integer per tile, each a worker of the layout, every worker named
+    at least once."""
+    if not isinstance(owner, list) or any(isinstance(o, bool) or not isinstance(o, int) for o in owner):
+        raise ValueError(f"[partition] owner = {owner!r}; give one integer worker per tile")
+    if len(owner) != tiles:
+        raise ValueError(f"[partition] owner names {len(owner)} tiles; the partition has {tiles}")
+    outside = [o for o in owner if not 0 <= o < workers]
+    if outside:
+        raise ValueError(f"[partition] owner names worker {outside[0]}; the layout has workers 0 to {workers - 1}")
+    idle = [w for w in range(workers) if w not in owner]
+    if idle:
+        raise ValueError(f"[partition] owner gives worker {idle[0]} no tile; every worker holds at least one")
+    return list(owner)
 
 
 def worker_flags(layout: Layout, worker: int, rendezvous: Path, credential: int, output: Path) -> list[str]:
