@@ -61,6 +61,12 @@ pub trait Link {
         true
     }
 
+    /// whether a payload-bearing frame of `payload_len` bytes to `to` can be accepted now: a
+    /// link with room for it behind the frames it holds says so
+    fn ready_for(&self, to: WorkerId, _payload_len: usize) -> bool {
+        self.ready(to)
+    }
+
     /// push pending writes and pull pending reads.
     fn drive(&self, _me: WorkerId) -> Result<(), FabricError> {
         Ok(())
@@ -1715,12 +1721,14 @@ impl<L: Link> Fabric<L> {
                     }
                 }
             }
-            // a link carries one payload frame per peer at a time: the frame before this one is
-            // written out first, so every send of the phase leaves in the pass its stream accepts it
-            if !self.link.ready(to) && refused != Some(p) {
+            // a link holds the payload frames its buffer has room for: when this one has none,
+            // the frames ahead of it are written out first, so every send of the phase leaves in
+            // the pass its stream accepts it
+            let bytes = self.slots[id.0 as usize].buf.len() * 8;
+            if !self.link.ready_for(to, bytes) && refused != Some(p) {
                 self.tolerating_done(|link| link.flush_writes())?;
             }
-            if !self.link.ready(to) {
+            if !self.link.ready_for(to, bytes) {
                 refused = Some(p);
                 self.stats.link_waits += 1;
                 all_sent = false;

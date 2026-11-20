@@ -40,7 +40,8 @@ pub const CONTROL_QUEUE: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Slot {
-    Large,
+    /// a payload frame at these bytes of the large buffer
+    Large(usize, usize),
     Control(usize),
     Raw,
 }
@@ -85,7 +86,14 @@ impl Outbox {
 
     /// whether a payload-bearing frame is queued or in flight.
     pub fn has_large(&self) -> bool {
-        self.queue.iter().any(|q| q.slot == Slot::Large)
+        self.queue.iter().any(|q| matches!(q.slot, Slot::Large(..)))
+    }
+
+    /// whether a payload frame of `payload_len` bytes can be queued now: the large buffer is
+    /// free, or holds queued payload frames with room for this one behind them
+    pub fn fits(&self, payload_len: usize) -> bool {
+        let held = if self.has_large() { self.large.len() } else { 0 };
+        held + HEADER_LEN + payload_len <= self.large.capacity()
     }
 
     pub fn pending(&self) -> bool {
@@ -120,16 +128,20 @@ impl Outbox {
             buf.extend_from_slice(payload);
             Slot::Control(i)
         } else {
-            if self.has_large() {
-                return Err(PushError::LargeInFlight);
-            }
             if HEADER_LEN + payload.len() > self.large.capacity() {
                 return Err(PushError::PayloadTooLarge);
             }
-            self.large.clear();
+            if !self.fits(payload.len()) {
+                return Err(PushError::LargeInFlight);
+            }
+            // payload frames queue end to end in the large buffer while any of them is unwritten
+            if !self.has_large() {
+                self.large.clear();
+            }
+            let start = self.large.len();
             self.large.extend_from_slice(&head);
             self.large.extend_from_slice(payload);
-            Slot::Large
+            Slot::Large(start, self.large.len())
         };
         self.queue.push_back(Queued { slot, sent: 0 });
         Ok(())
@@ -146,9 +158,42 @@ impl Outbox {
 
     fn bytes_of(&self, slot: Slot) -> &[u8] {
         match slot {
-            Slot::Large => &self.large,
+            Slot::Large(start, end) => &self.large[start..end],
             Slot::Control(i) => &self.control[i],
             Slot::Raw => &self.raw,
+        }
+    }
+
+    /// the payload frames queued one after another at the front, as one run of the large
+    /// buffer: the bytes still to write, and the end of the run
+    fn front_run(&self) -> Option<(usize, usize)> {
+        let Slot::Large(start, mut end) = self.queue.front()?.slot else {
+            return None;
+        };
+        let from = start + self.queue.front()?.sent;
+        for q in self.queue.iter().skip(1) {
+            match q.slot {
+                Slot::Large(next, stop) if next == end => end = stop,
+                _ => break,
+            }
+        }
+        Some((from, end))
+    }
+
+    /// take `n` written bytes off the payload frames at the front
+    fn advance_run(&mut self, mut n: usize) {
+        while n > 0 {
+            let front = self.queue.front_mut().expect("written bytes belong to a queued frame");
+            let Slot::Large(start, end) = front.slot else {
+                unreachable!("a run holds payload frames");
+            };
+            let left = end - start - front.sent;
+            if n < left {
+                front.sent += n;
+                return;
+            }
+            n -= left;
+            self.queue.pop_front();
         }
     }
 
@@ -156,6 +201,24 @@ impl Outbox {
     /// `Ok(true)` when the queue is empty afterwards.
     pub fn write_to(&mut self, stream: &mut impl Write) -> io::Result<bool> {
         while let Some(front) = self.queue.front().copied() {
+            // payload frames queued one after another leave in one write, in their order
+            if let Some((from, end)) = self.front_run() {
+                if from < end {
+                    match stream.write(&self.large[from..end]) {
+                        Ok(0) => return Err(io::Error::from(ErrorKind::WriteZero)),
+                        Ok(n) => {
+                            self.written += n as u64;
+                            self.advance_run(n);
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
+                        Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    self.queue.pop_front();
+                }
+                continue;
+            }
             let mut sent = front.sent;
             loop {
                 let bytes = self.bytes_of(front.slot);
@@ -511,6 +574,12 @@ impl Link for TcpLink {
             .is_some_and(|p| !p.outbox.has_large())
     }
 
+    fn ready_for(&self, to: WorkerId, payload_len: usize) -> bool {
+        self.peers.borrow()[to.0 as usize]
+            .as_ref()
+            .is_some_and(|p| p.outbox.fits(payload_len))
+    }
+
     fn drive(&self, _me: WorkerId) -> Result<(), FabricError> {
         let mut peers = self.peers.borrow_mut();
         let mut stats = self.stats.borrow_mut();
@@ -675,6 +744,81 @@ mod tests {
             );
             while !outbox.write_to(&mut w).unwrap() {}
         }
+        assert_eq!(w.out, want);
+        assert!(!outbox.pending());
+    }
+
+    /// counts the writes it accepts whole
+    struct CountingWriter {
+        out: Vec<u8>,
+        writes: usize,
+    }
+
+    impl Write for CountingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            self.out.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// payload frames that fit the buffer together queue behind one another and leave in one
+    /// write, in order; a control frame queued between two of them keeps its place; a frame the
+    /// buffer has no room for is refused until the queued ones are written
+    #[test]
+    fn payload_frames_sharing_the_buffer_leave_in_one_write_in_order() {
+        let mut outbox = Outbox::new(3 * (HEADER_LEN + 100));
+        let frame = |k: u32| (header(Kind::Halo, k, 100), vec![k as u8; 100]);
+        let mut want = Vec::new();
+        for k in 1..=3 {
+            let (h, payload) = frame(k);
+            assert!(outbox.fits(100), "frame {k} of three has room");
+            outbox.push(h, &payload).unwrap();
+            want.extend(encoded(h, &payload));
+        }
+        // three frames and their headers fill all but one header of the buffer
+        assert!(!outbox.fits(100));
+        let (h, payload) = frame(4);
+        assert_eq!(outbox.push(h, &payload), Err(PushError::LargeInFlight));
+        let mut w = CountingWriter { out: Vec::new(), writes: 0 };
+        assert!(outbox.write_to(&mut w).unwrap());
+        assert_eq!((w.writes, &w.out), (1, &want), "three queued payload frames took {} writes", w.writes);
+        assert!(!outbox.has_large() && outbox.fits(100));
+        // a control frame between two payload frames is written between them
+        let (h1, p1) = frame(5);
+        let (h2, p2) = frame(6);
+        let credit = header(Kind::Credit, 9, 0);
+        outbox.push(h1, &p1).unwrap();
+        outbox.push(credit, &[]).unwrap();
+        outbox.push(h2, &p2).unwrap();
+        let mut w = CountingWriter { out: Vec::new(), writes: 0 };
+        assert!(outbox.write_to(&mut w).unwrap());
+        let ordered: Vec<u8> = [encoded(h1, &p1), encoded(credit, &[]), encoded(h2, &p2)].concat();
+        assert_eq!((w.writes, w.out), (3, ordered));
+    }
+
+    /// a stream that takes a run of payload frames a few bytes at a time, stalling between,
+    /// delivers every byte once and in order
+    #[test]
+    fn a_run_of_payload_frames_survives_short_writes() {
+        let mut outbox = Outbox::new(4 * (HEADER_LEN + 70));
+        let mut want = Vec::new();
+        for k in 1..=4u32 {
+            let payload: Vec<u8> = (0..70).map(|ii| (k as u8).wrapping_mul(31).wrapping_add(ii)).collect();
+            let h = header(Kind::Halo, k, 70);
+            outbox.push(h, &payload).unwrap();
+            want.extend(encoded(h, &payload));
+        }
+        let mut w = ShortWriter { out: Vec::new(), limit: 37, block_next: false };
+        let mut stalls = 0;
+        while !outbox.write_to(&mut w).unwrap() {
+            stalls += 1;
+            assert!(outbox.has_large() && stalls < 1000);
+        }
+        assert!(stalls > 0, "the stream never stalled; the run was never resumed");
         assert_eq!(w.out, want);
         assert!(!outbox.pending());
     }
@@ -861,6 +1005,12 @@ mod tests {
         let payload = vec![3u8; big];
         link.send(WorkerId(0), WorkerId(1), header(Kind::Halo, 1, big as u32), &payload).unwrap();
         link.send(WorkerId(0), WorkerId(1), header(Kind::Abort, 0, 4), b"done").unwrap();
+        assert!(
+            matches!(link.drive(WorkerId(0)), Err(FabricError::Protocol { .. })),
+            "the malformed inbound stream fails the drive"
+        );
+        assert!(link.outbound_pending(), "one pass leaves the queued frames partly written; the gate is vacuous");
+        // the far end reads from here on: the first drive met a socket nobody was draining
         let reader = std::thread::spawn(move || {
             let mut got = Vec::new();
             far.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
@@ -874,11 +1024,6 @@ mod tests {
             }
             got
         });
-        assert!(
-            matches!(link.drive(WorkerId(0)), Err(FabricError::Protocol { .. })),
-            "the malformed inbound stream fails the drive"
-        );
-        assert!(link.outbound_pending(), "one pass leaves the queued frames partly written; the gate is vacuous");
         let start = std::time::Instant::now();
         while link.outbound_pending() {
             link.flush_writes().unwrap();
