@@ -43,9 +43,10 @@
 #   to those of one worker under the same rejection. the torus plane lies outside the launch's
 #   gated grids, so these launches run under the experimental opt-in
 # - the state and the receipts follow the grid and its cuts under any assignment of the tiles to
-#   workers: the launcher's map, a permuted one whose first tile sits away from the coordinator
-#   with one worker held ahead of a halo exchange, and three workers resumed from that run with
-#   the coordinator holding two tiles, each bit for bit the single grid's
+#   workers, named in the layout file: the launcher's map, a permuted one whose first tile sits
+#   away from the coordinator with one worker held ahead of a halo exchange its peers complete
+#   only once it has entered, and three workers resumed from that run with the coordinator
+#   holding two tiles, each bit for bit the single grid's
 # - the launched workers' production merge, the reduction to the coordinator, writes the totals,
 #   attempted totals, correction counts and window minima the gathered reference
 #   (SYMBI_RECEIPT_MERGE=gather) writes at every checkpoint, with a stage rejected away from
@@ -617,52 +618,32 @@ def test_a_correction_books_the_same_receipts_under_both_merges(tmp_path: Path) 
 
 
 def _place(out: Path, run: str, owner: list[int], cuts: list[list[int]], orbits: float = 0.008, checkpoint: Path | None = None,
-           inject: str | None = None) -> tuple[Path, dict[int, list[int]], dict[int, float], dict[int, int], set[str]]:
-    """the torus of `_run` on worker processes started in the worker role the launcher gives its
-    children, tile `k` held by worker `owner[k]`. returns the output directory, the tiles each
-    worker reported holding, each worker's time in the halo exchange, the exchanges a fault held
-    each worker ahead of, and the placement digests the workers reported"""
+           inject: str | None = None) -> tuple[Path, dict[int, list[int]], dict[int, tuple[int, int, int]], set[str]]:
+    """the torus of `_run` through `simbi launch --layout`, the layout file naming the worker of
+    each tile: tile `k` on worker `owner[k]`. returns the output directory, the tiles each worker
+    reported holding, each worker's report of a held exchange (its holds, then when it entered
+    and completed that exchange in microseconds of the host's clock), and the placement digests
+    the workers reported"""
     import re
-    import secrets
-    import subprocess
-
-    from simbi.simulation import launcher
 
     workers = max(owner) + 1
-    out.mkdir(parents=True, exist_ok=True)
-    layout = launcher.Layout(workers=workers, cuts=cuts, owner=list(owner), staging_mb=1)
-    rendezvous = out / ".rendezvous-placed"
-    credential = secrets.randbits(63)
     args = ["--run", run, "--zones-per-decade", "16", "--polar-zones", "24", "--orbits", str(orbits), "--snapshot-orbits", "0.002"]
     if checkpoint is not None:
         args += ["--checkpoint", str(checkpoint)]
     env = ph.environment(inject=inject, opt_in=True)
     env.pop("SYMBI_RECEIPT_MERGE", None)
-    env[launcher.LAUNCHED_MARK] = "1"
-    procs = [
-        subprocess.Popen(
-            [sys.executable, "-m", "simbi.cli", "launch", str(TORUS), *args, *launcher.worker_flags(layout, worker, rendezvous, credential, out)],
-            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-        )
-        for worker in range(workers)
-    ]
-    errors = []
-    try:
-        for proc in procs:
-            errors.append(proc.communicate(timeout=600)[1])
-    finally:
-        for proc in procs:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-    stderr = "".join(errors)
-    assert all(proc.returncode == 0 for proc in procs), f"worker exit codes {[proc.returncode for proc in procs]}:\n{stderr[-3000:]}"
-    placed = re.findall(r"SIMBI launch placement: worker=(\d+)/\d+ tiles=(\S+) placement=([0-9a-f]{16})", stderr)
+    done = ph.launch(TORUS, out, workers, cuts=cuts, owner=owner, args=args, env=env, timeout=600)
+    assert sorted(done.exits) == list(range(workers)) and all(code == 0 for code in done.exits.values()), f"worker exit codes {done.exits}"
+    placed = re.findall(r"SIMBI launch placement: worker=(\d+)/\d+ tiles=(\S+) placement=([0-9a-f]{16})", done.stderr)
     held = {int(worker): [int(tile) for tile in tiles.split(",")] for worker, tiles, _ in placed}
-    exchange = {int(worker): float(seconds) for worker, seconds in re.findall(r"SIMBI launch: worker=(\d+)/\d+ .* exchange=([0-9.]+)s", stderr)}
-    holds = {int(worker): int(count) for worker, count in re.findall(r"SIMBI launch faults: worker=(\d+)/\d+ exchange_holds=(\d+)", stderr)}
-    assert sorted(held) == sorted(exchange) == list(range(workers)), f"the workers reported tiles for {sorted(held)} and exchange time for {sorted(exchange)}"
-    return out, held, exchange, holds, {digest for _, _, digest in placed}
+    assert sorted(held) == list(range(workers)), f"the workers reported tiles for {sorted(held)}"
+    timed = {
+        int(worker): (int(holds), int(entered), int(completed))
+        for worker, holds, entered, completed in re.findall(
+            r"SIMBI launch faults: worker=(\d+)/\d+ exchange_holds=(\d+) entered_us=(\d+) completed_us=(\d+)", done.stderr
+        )
+    }
+    return out, held, timed, {digest for _, _, digest in placed}
 
 
 @ph.cpu_only
@@ -675,20 +656,27 @@ def test_the_state_and_receipts_follow_the_grid_under_any_assignment_of_tiles_to
     names = [p.name for p in _numbered(one)]
     assert len(names) >= 5
     # the launcher's own map, tile k on worker k, for two checkpoints
-    _, held, _, _, identity = _place(tmp_path / "identity", "A", [0, 1, 2, 3], cuts, orbits=0.004)
+    _, held, timed, identity = _place(tmp_path / "identity", "A", [0, 1, 2, 3], cuts, orbits=0.004)
+    assert not timed, f"a clean launch reported a held exchange: {timed}"
     assert held == {0: [0], 1: [1], 2: [2], 3: [3]}
     # the tiles dealt to other workers, the first tile away from the coordinator, and worker 2
     # held three seconds ahead of the halo exchange of the first stage of step 40
     hold = 3.0
-    permuted, held, exchange, holds, dealt = _place(tmp_path / "permuted", "A", [3, 1, 0, 2], cuts, inject=f"hold:2:40:0:{int(hold * 1000)}")
+    permuted, held, timed, dealt = _place(tmp_path / "permuted", "A", [3, 1, 0, 2], cuts, inject=f"hold:2:40:0:{int(hold * 1000)}")
     assert held == {0: [2], 1: [1], 2: [3], 3: [0]}, f"the workers hold {held}"
     assert len(identity) == 1 and len(dealt) == 1 and identity != dealt, f"placements {identity} and {dealt}"
-    assert holds == {2: 1}, f"the held exchanges by worker: {holds}"
-    # every other worker waits out the hold inside its exchange: the held worker's neighbors on
-    # its strips, the fourth worker on a neighbor that is waiting; the held worker's own exchange
-    # clock starts after the hold
-    waited = min(seconds for worker, seconds in exchange.items() if worker != 2)
-    assert waited - exchange[2] >= hold - 1.0, f"exchange seconds by worker {exchange}: the peers of worker 2 did not wait on it"
+    assert sorted(timed) == [0, 1, 2, 3] and {worker: holds for worker, (holds, _, _) in timed.items()} == {0: 0, 1: 0, 2: 1, 3: 0}, f"the held exchange by worker: {timed}"
+    # that one exchange, on the clock the four processes of this host share: every other worker
+    # was inside it before worker 2 entered, and completed it only after worker 2 had entered. the
+    # held worker's neighbors wait on its strips and grants, the fourth worker on a neighbor that
+    # is waiting
+    _, joined, finished = timed[2]
+    assert finished >= joined
+    for worker in (0, 1, 3):
+        _, entered, completed = timed[worker]
+        assert entered < joined, f"worker {worker} entered the exchange at {entered}, after the held worker at {joined}: {timed}"
+        assert completed > joined, f"worker {worker} completed the exchange at {completed}, ahead of the held worker's entry at {joined}: {timed}"
+        assert joined - entered >= 0.5e6 * hold, f"worker {worker} waited {joined - entered} us of a {hold} s hold: {timed}"
     for name in names[1:]:
         _assert_same_receipts_and_state(permuted / name, one / name, "four workers under a permuted assignment, one held, against one grid")
         assert torus_receipts.coverage(read(permuted / name)[2]) == torus_receipts.Coverage(0, "recorded")
@@ -701,8 +689,8 @@ def test_the_state_and_receipts_follow_the_grid_under_any_assignment_of_tiles_to
     _assert_closes(permuted, "four workers under a permuted assignment")
     # the same tiles on three workers, the coordinator holding two, resumed from the permuted
     # run's second checkpoint
-    grouped, held, _, holds, gathered = _place(tmp_path / "grouped", "A", [2, 0, 0, 1], cuts, checkpoint=permuted / names[1])
-    assert held == {0: [1, 2], 1: [3], 2: [0]} and not holds, f"the workers hold {held}, held exchanges {holds}"
+    grouped, held, timed, gathered = _place(tmp_path / "grouped", "A", [2, 0, 0, 1], cuts, checkpoint=permuted / names[1])
+    assert held == {0: [1, 2], 1: [3], 2: [0]} and not timed, f"the workers hold {held}, held exchanges {timed}"
     assert len(gathered) == 1 and gathered != dealt and gathered != identity
     for name in names[2:]:
         _assert_same_receipts_and_state(grouped / name, one / name, "three workers resumed from four under another assignment, against one grid")

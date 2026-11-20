@@ -222,9 +222,10 @@ def snippet_args(code: str, *argv: str) -> list[str]:
 # ------------------------------------------------------------------------------------------------
 # layouts and launches
 # ------------------------------------------------------------------------------------------------
-def write_layout(path: Path, workers: int, cuts=None, shape=None, staging_mb: int = 1, directory: Path | None = None) -> Path:
+def write_layout(path: Path, workers: int, cuts=None, shape=None, staging_mb: int = 1, directory: Path | None = None,
+                 owner: list[int] | None = None) -> Path:
     """the session placement's layout file: a local launch, or scheduler-started workers whose
-    coordinator writes the checkpoints into `directory`"""
+    coordinator writes the checkpoints into `directory`; `owner` names the worker of each tile"""
     lines = ["[execution]", f"workers = {workers}"]
     if PLACEMENT == "scheduler":
         lines += ['mode = "scheduler"', 'bind = "0.0.0.0"' if SRUN else 'bind = "127.0.0.1"']
@@ -233,6 +234,8 @@ def write_layout(path: Path, workers: int, cuts=None, shape=None, staging_mb: in
         lines.append("cuts = [" + ", ".join("[" + ", ".join(str(c) for c in axis) + "]" for axis in cuts) + "]")
     else:
         lines.append("shape = [" + ", ".join(str(s) for s in shape) + "]")
+    if owner is not None:
+        lines.append("owner = [" + ", ".join(str(o) for o in owner) + "]")
     lines += ["", "[checkpoint]", f"staging_mb = {staging_mb}"]
     if directory is not None:
         lines.append(f'directory = "{directory}"')
@@ -281,13 +284,13 @@ class Launch:
 
 def launch(script: str | Path, out: Path, workers: int, cuts=None, shape=None, args: list[str] | None = None,
            env: dict[str, str] | None = None, timeout: float = 900, staging_mb: int = 1, expect_ok: bool = True,
-           label: str = "launch") -> Launch:
+           label: str = "launch", owner: list[int] | None = None) -> Launch:
     """`simbi launch` of `script` on the session's backend and placement, its checkpoints in `out`.
     the layout is written beside `out`. with `expect_ok` a failed launch raises its category, and
     on the gpu every worker must hold a gpu of its own (a shared one is an infrastructure failure)"""
     out = Path(out)
     layout = write_layout(out.parent / f"{out.name}.harness-layout.toml", workers, cuts=cuts, shape=shape, staging_mb=staging_mb,
-                          directory=out if PLACEMENT == "scheduler" else None)
+                          directory=out if PLACEMENT == "scheduler" else None, owner=owner)
     cmd = ["-m", "simbi.cli", "launch", str(script), "--layout", str(layout), "--data-directory", str(out), *(args or [])]
     if BACKEND == "gpu":
         cmd.append("--gpu")

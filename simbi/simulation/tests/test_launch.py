@@ -341,6 +341,66 @@ def test_a_failed_spawn_terminates_the_workers_already_started(tmp_path: Path, m
     assert not list((tmp_path / "out").glob(".rendezvous-*"))
 
 
+def _layout_text(partition: str, workers: int = 3) -> str:
+    return f"[execution]\nworkers = {workers}\n\n[partition]\n{partition}\n"
+
+
+def test_a_layout_names_the_worker_of_each_tile(tmp_path: Path) -> None:
+    """`[partition] owner` assigns each tile, in tile order, to a worker; without it tile `k`
+    goes to worker `k` and the tile count equals the worker count."""
+    path = tmp_path / "layout.toml"
+    path.write_text(_layout_text("cuts = [[16], [16]]\nowner = [2, 0, 0, 1]"))
+    layout = launcher.Layout.from_file(str(path), RESOLUTION)
+    assert (layout.workers, layout.tiles, layout.owner, layout.assigned) == (3, 4, [2, 0, 0, 1], True)
+    flags = launcher.worker_flags(layout, 1, tmp_path / "r", 7, tmp_path)
+    assert flags[flags.index("--owner") + 1] == "2,0,0,1" and flags[flags.index("--workers") + 1] == "3"
+    # the assignment is a flat cpu launch's
+    layout.require_admitted_assignment(gpu=False, refined=False)
+    with pytest.raises(ValueError, match="a gpu launch places tile k on worker k"):
+        layout.require_admitted_assignment(gpu=True, refined=False)
+    with pytest.raises(ValueError, match="a refined launch places tile k on worker k"):
+        layout.require_admitted_assignment(gpu=False, refined=True)
+    # without the key: tile k on worker k, on every backend
+    path.write_text(_layout_text("cuts = [[10, 20], []]"))
+    default = launcher.Layout.from_file(str(path), RESOLUTION)
+    assert (default.owner, default.assigned) == ([0, 1, 2], False)
+    default.require_admitted_assignment(gpu=True, refined=True)
+    # and the map of tile k on worker k written out is that same placement
+    path.write_text(_layout_text("cuts = [[10, 20], []]\nowner = [0, 1, 2]"))
+    written = launcher.Layout.from_file(str(path), RESOLUTION)
+    assert written.owner == default.owner and not written.assigned
+    written.require_admitted_assignment(gpu=True, refined=True)
+
+
+@pytest.mark.parametrize(
+    ("partition", "message"),
+    [
+        ("cuts = [[16], [16]]", "4 tiles and the layout 3 workers"),
+        ("cuts = [[16], [16]]\nowner = [0, 1, 2]", "owner names 3 tiles; the partition has 4"),
+        ("cuts = [[16], [16]]\nowner = [0, 1, 2, 3]", "owner names worker 3; the layout has workers 0 to 2"),
+        ("cuts = [[16], [16]]\nowner = [0, 1, -1, 2]", "owner names worker -1"),
+        ("cuts = [[16], [16]]\nowner = [0, 1, 1, 0]", "owner gives worker 2 no tile"),
+        ("cuts = [[16], [16]]\nowner = [0, 1.0, 2, 0]", "give one integer worker per tile"),
+        ("cuts = [[16], [16]]\nowner = [0, true, 2, 0]", "give one integer worker per tile"),
+        ("cuts = [[16], [16]]\nowner = [[0, 1], [2, 0]]", "give one integer worker per tile"),
+        ("cuts = [[16], [16]]\nowner = \"0,1,2,0\"", "give one integer worker per tile"),
+    ],
+)
+def test_a_malformed_owner_map_is_refused_before_any_worker_starts(tmp_path: Path, monkeypatch, partition: str, message: str) -> None:
+    path = tmp_path / "layout.toml"
+    path.write_text(_layout_text(partition))
+    with pytest.raises(ValueError, match=message):
+        launcher.Layout.from_file(str(path), RESOLUTION)
+    # through the command: the refusal by name, a nonzero exit, and no worker process
+    done = subprocess.run(
+        [sys.executable, "-m", "simbi.cli", "launch", SCRIPT, "--layout", str(path), "--data-directory", str(tmp_path / "out"),
+         "--resolution", ",".join(str(r) for r in RESOLUTION), "--max-steps", "1"],
+        capture_output=True, text=True, timeout=120,
+    )
+    assert done.returncode != 0 and message in done.stdout + done.stderr, (done.stdout + done.stderr)[-2000:]
+    assert "launch: worker" not in done.stdout and not list((tmp_path / "out").glob("*")), "a worker started under a refused layout"
+
+
 @ph.local_only
 def test_a_terminated_launcher_ends_its_workers(tmp_path: Path) -> None:
     """SIGTERM to a running launcher terminates every worker and removes the rendezvous file."""
