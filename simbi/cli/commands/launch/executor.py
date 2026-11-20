@@ -96,8 +96,8 @@ def launch_config(args: Namespace, argv: Optional[Sequence[str]] = None) -> None
         return
     if args.layout is None:
         raise ConfigError("a layout is required.  usage: simbi launch <config> --layout <layout.toml>")
-    layout = Layout.from_file(args.layout, problem.resolution)
     try:
+        layout = Layout.from_file(args.layout, problem.resolution)
         layout.require_admitted_assignment(gpu=args.compute_mode == "gpu", refined=bool(getattr(problem, "refinement_enabled", False)))
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
