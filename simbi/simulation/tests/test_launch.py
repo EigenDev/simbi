@@ -397,7 +397,8 @@ def test_a_malformed_owner_map_is_refused_before_any_worker_starts(tmp_path: Pat
          "--resolution", ",".join(str(r) for r in RESOLUTION), "--max-steps", "1"],
         capture_output=True, text=True, timeout=120,
     )
-    assert done.returncode != 0 and message in done.stdout + done.stderr, (done.stdout + done.stderr)[-2000:]
+    said = " ".join((done.stdout + done.stderr).split())
+    assert done.returncode != 0 and message in said, said[-2000:]
     assert "launch: worker" not in done.stdout and not list((tmp_path / "out").glob("*")), "a worker started under a refused layout"
 
 
