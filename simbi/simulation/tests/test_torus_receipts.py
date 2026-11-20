@@ -47,6 +47,8 @@
 #   away from the coordinator with one worker held ahead of a halo exchange its peers complete
 #   only once it has entered, and three workers resumed from that run with the coordinator
 #   holding two tiles, each bit for bit the single grid's
+# - scheduler-started workers, one process per rank reading the layout file, take its assignment
+#   and a resume on three ranks under another reaches the single grid's end time and final state
 # - the launched workers' production merge, the reduction to the coordinator, writes the totals,
 #   attempted totals, correction counts and window minima the gathered reference
 #   (SYMBI_RECEIPT_MERGE=gather) writes at every checkpoint, with a stage rejected away from
@@ -697,3 +699,42 @@ def test_the_state_and_receipts_follow_the_grid_under_any_assignment_of_tiles_to
         assert torus_receipts.coverage(read(grouped / name)[2]) == torus_receipts.Coverage(0, "recorded")
     last = torus_receipts.ledger(read(grouped / names[-1])[2])
     assert last.stages > torus_receipts.ledger(read(permuted / names[1])[2]).stages and last.viscous_steps > 0, "the resumed segment booked nothing"
+
+
+@ph.cpu_only
+@ph.local_only
+def test_scheduler_started_workers_take_the_layouts_assignment_and_resume_under_another(tmp_path: Path, monkeypatch) -> None:
+    from spb_torus_analysis import read
+
+    cuts = [[25], [9]]
+    one = _run(tmp_path / "one", "A")
+    names = [p.name for p in _numbered(one)]
+    assert len(names) >= 5
+    finals = sorted(one.glob("*final*.h5"))
+    assert len(finals) == 1
+    target = read(finals[0])[0]
+    assert target == pytest.approx(0.008 * ORBIT, rel=1e-12), f"the single grid ended at {target}"
+    # every launch below is one process per rank under the scheduler's rank and size variables,
+    # each reading the layout file itself
+    monkeypatch.setattr(ph, "PLACEMENT", "scheduler")
+    monkeypatch.setattr(ph, "SRUN", False)
+    # four ranks, the first tile on rank 3 and the coordinator holding tile 2
+    four, held, _, dealt = _place(tmp_path / "four", "A", [3, 1, 0, 2], cuts)
+    assert 'mode = "scheduler"' in (tmp_path / "four.harness-layout.toml").read_text() and "owner = [3, 1, 0, 2]" in (tmp_path / "four.harness-layout.toml").read_text()
+    assert held == {0: [2], 1: [1], 2: [3], 3: [0]}, f"the ranks hold {held}"
+    for name in names[1:]:
+        _assert_same_receipts_and_state(four / name, one / name, "four scheduler-started workers under an assigned map against one grid")
+    # three ranks from the second checkpoint, the coordinator holding two tiles
+    three, held, _, grouped = _place(tmp_path / "three", "A", [2, 0, 0, 1], cuts, checkpoint=four / names[1])
+    assert held == {0: [1, 2], 1: [3], 2: [0]}, f"the ranks hold {held}"
+    assert len(dealt) == 1 and len(grouped) == 1 and dealt != grouped, f"placements {dealt} and {grouped}"
+    # the resumed run reaches the single grid's end time and writes its final state
+    ended = sorted(three.glob("*final*.h5"))
+    assert len(ended) == 1, f"the resumed run published {ended}"
+    assert read(ended[0])[0] == target, f"the resumed run ended at {read(ended[0])[0]}, the single grid at {target}"
+    _assert_same_receipts_and_state(ended[0], finals[0], "the final state of three scheduler-started workers resumed from four")
+    for name in names[2:]:
+        _assert_same_receipts_and_state(three / name, one / name, "three scheduler-started workers resumed from four, against one grid")
+        assert torus_receipts.coverage(read(three / name)[2]) == torus_receipts.Coverage(0, "recorded")
+    last = torus_receipts.ledger(read(three / names[-1])[2])
+    assert last.stages > torus_receipts.ledger(read(four / names[1])[2]).stages and last.viscous_steps > 0, "the resumed segment booked nothing"
