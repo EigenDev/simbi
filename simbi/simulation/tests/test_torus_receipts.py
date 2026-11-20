@@ -620,7 +620,8 @@ def test_a_correction_books_the_same_receipts_under_both_merges(tmp_path: Path) 
 
 
 def _place(out: Path, run: str, owner: list[int], cuts: list[list[int]], orbits: float = 0.008, checkpoint: Path | None = None,
-           inject: str | None = None) -> tuple[Path, dict[int, list[int]], dict[int, tuple[int, int, int]], set[str]]:
+           inject: str | None = None, switches: dict[str, str] | None = None, stderr: list[str] | None = None,
+           ) -> tuple[Path, dict[int, list[int]], dict[int, tuple[int, int, int]], set[str]]:
     """the torus of `_run` through `simbi launch --layout`, the layout file naming the worker of
     each tile: tile `k` on worker `owner[k]`. returns the output directory, the tiles each worker
     reported holding, each worker's report of a held exchange (its holds, then when it entered
@@ -634,8 +635,12 @@ def _place(out: Path, run: str, owner: list[int], cuts: list[list[int]], orbits:
         args += ["--checkpoint", str(checkpoint)]
     env = ph.environment(inject=inject, opt_in=True)
     env.pop("SYMBI_RECEIPT_MERGE", None)
+    env.pop("SYMBI_CONCURRENT_FLUX", None)
+    env.update(switches or {})
     done = ph.launch(TORUS, out, workers, cuts=cuts, owner=owner, args=args, env=env, timeout=600)
     assert sorted(done.exits) == list(range(workers)) and all(code == 0 for code in done.exits.values()), f"worker exit codes {done.exits}"
+    if stderr is not None:
+        stderr.append(done.stderr)
     placed = re.findall(r"SIMBI launch placement: worker=(\d+)/\d+ tiles=(\S+) placement=([0-9a-f]{16})", done.stderr)
     held = {int(worker): [int(tile) for tile in tiles.split(",")] for worker, tiles, _ in placed}
     assert sorted(held) == list(range(workers)), f"the workers reported tiles for {sorted(held)}"
@@ -699,6 +704,59 @@ def test_the_state_and_receipts_follow_the_grid_under_any_assignment_of_tiles_to
         assert torus_receipts.coverage(read(grouped / name)[2]) == torus_receipts.Coverage(0, "recorded")
     last = torus_receipts.ledger(read(grouped / names[-1])[2])
     assert last.stages > torus_receipts.ledger(read(permuted / names[1])[2]).stages and last.viscous_steps > 0, "the resumed segment booked nothing"
+
+
+@ph.cpu_only
+@ph.local_only
+@pytest.mark.parametrize(
+    ("case", "inject"),
+    [
+        # a cell beside both cuts raised troubled at the first stage of step 30
+        ("corrected", "trouble:30:0:24:9"),
+        # worker 1 rejects the first stage of step 40
+        ("rejected", "reject:1:40:0"),
+    ],
+)
+def test_fluxes_computed_one_tile_to_a_thread_leave_the_state_and_receipts_of_tile_order(tmp_path: Path, case: str, inject: str) -> None:
+    """a worker holding three uneven tiles computes each stage's face fluxes one tile to a pool
+    thread; every checkpoint's fields, receipts, attempted totals and correction counts are the
+    ones the same launch leaves with the fluxes computed in tile order, through a corrected and
+    through a rejected step"""
+    import re
+
+    from spb_torus_analysis import read
+
+    cuts, owner = [[25], [9]], [0, 0, 0, 1]
+    in_order_log, together_log = [], []
+    in_order, held, _, _ = _place(tmp_path / "in-order", "N", owner, cuts, inject=inject, stderr=in_order_log)
+    assert held == {0: [0, 1, 2], 1: [3]}, f"the workers hold {held}"
+    together, held, _, _ = _place(tmp_path / "together", "N", owner, cuts, inject=inject, switches={"SYMBI_CONCURRENT_FLUX": "1"}, stderr=together_log)
+    assert held == {0: [0, 1, 2], 1: [3]}, f"the workers hold {held}"
+    line = r"SIMBI launch concurrent flux: worker=(\d+)/\d+ stages=(\d+)"
+    assert not re.findall(line, in_order_log[0]), "the launch in tile order reported fluxes computed together"
+    stages = {int(worker): int(count) for worker, count in re.findall(line, together_log[0])}
+    # the worker holding three tiles computed every stage's fluxes together, over several pool
+    # threads; the worker holding one tile has nothing to compute beside it
+    assert sorted(stages) == [0, 1] and stages[1] == 0, f"stages with fluxes computed together, by worker: {stages}"
+    pools = {int(worker): int(threads) for worker, threads in re.findall(r"SIMBI launch startup: worker=(\d+)/\d+ .* pool_threads=(\d+) run_thread=pool", together_log[0])}
+    assert pools.get(0, 0) > 1, f"worker 0 marched in a pool of {pools}"
+    names = [p.name for p in _numbered(together)]
+    assert len(names) >= 4 and names == [p.name for p in _numbered(in_order)]
+    last = read(together / names[-1])[2]
+    accepted, attempted = torus_receipts.ledger(last), torus_receipts.ledger(last, "conservation_attempted")
+    assert stages[0] >= attempted.stages > 0, f"worker 0 computed {stages[0]} stages' fluxes together of {attempted.stages} attempted"
+    if case == "corrected":
+        assert accepted.corrected_cell_stages > 0 and (24, 9) in torus_receipts.corrections(last), f"the correction never fired: {torus_receipts.corrections(last)}"
+    else:
+        rejections = {int(worker): int(count) for worker, count in re.findall(r"SIMBI launch: worker=(\d+)/\d+ steps=\d+ rejections=(\d+)", together_log[0])}
+        assert rejections == {0: 1, 1: 1}, f"the step transaction rejected {rejections} attempts by worker"
+        assert attempted.stages == accepted.stages + 1, f"{attempted.stages} attempted and {accepted.stages} accepted stages"
+    for name in names:
+        got, want = read(together / name)[2], read(in_order / name)[2]
+        for key in ("conservation_ledger", "conservation_attempted", "conservation_corrections", "conservation_window"):
+            assert str(got[key]) == str(want[key]), f"{name}: {key} with the fluxes computed together differs from tile order's"
+        _assert_same_receipts_and_state(together / name, in_order / name, f"a {case} step with the fluxes computed together against tile order")
+    _assert_closes(together, f"fluxes computed together through a {case} step")
 
 
 @ph.cpu_only
