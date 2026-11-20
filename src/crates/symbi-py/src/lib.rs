@@ -15369,6 +15369,22 @@ where
                 audit.elapsed.as_secs_f64(),
             );
             let _ = std::io::stderr().write_all(line.as_bytes());
+            if let Some(profile) = report.exchange_profile.as_ref() {
+                let mut lines = String::new();
+                for (part, axes) in symbi_sim::plan_exchange::PROFILE_PARTS.iter().zip(&profile.parts) {
+                    for (axis, c) in axes.iter().enumerate() {
+                        lines.push_str(&format!(
+                            "SIMBI launch exchange profile: worker={}/{} part={part} axis={axis} phases={} \
+                             pack_strips={} pack_bytes={} pack_ns={} unpack_strips={} unpack_bytes={} unpack_ns={} \
+                             copy_strips={} copy_bytes={} copy_ns={} stage_ns={} wait_ns={} finish_ns={}\n",
+                            launch.worker, launch.workers, c.phases,
+                            c.pack.strips, c.pack.bytes, c.pack.nanos, c.unpack.strips, c.unpack.bytes, c.unpack.nanos,
+                            c.copy.strips, c.copy.bytes, c.copy.nanos, c.stage_nanos, c.wait_nanos, c.finish_nanos,
+                        ));
+                    }
+                }
+                let _ = std::io::stderr().write_all(lines.as_bytes());
+            }
             if let Some((entered, completed)) = report.timed_exchange {
                 let line = format!(
                     "SIMBI launch faults: worker={}/{} exchange_holds={} entered_us={entered} completed_us={completed}\n",

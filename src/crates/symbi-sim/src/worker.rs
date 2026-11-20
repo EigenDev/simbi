@@ -132,6 +132,9 @@ pub struct WorkerReport {
     pub halt_from_step: bool,
     /// what moving the conservation receipts between the workers cost this worker
     pub receipts: ReceiptTraffic,
+    /// this worker's halo-exchange costs by part of the march and axis, under
+    /// `SIMBI_EXCHANGE_PROFILE=1`
+    pub exchange_profile: Option<crate::plan_exchange::ExchangeProfile>,
     /// the halo exchanges a test fault held this worker ahead of
     pub exchange_holds: u64,
     /// when this worker entered and completed the halo exchange a test fault times, in
@@ -987,9 +990,13 @@ where
             // them; a scatter is complete before the next kernel launches
             crate::decomp::drain_devices::<M>(devices);
             let epoch = exchange.epoch(point, step, attempt, axis);
+            let staged = Instant::now();
             exchange.open_axis(&fields, devices, transport, fabric, epoch)?;
+            let opened = Instant::now();
             fabric.wait(deadline)?;
+            let landed = Instant::now();
             exchange.finish_axis_at(&fields, fabric, axis, point)?;
+            crate::plan_exchange::profile_phase(point, step, axis, opened - staged, landed - opened, landed.elapsed());
         }
         Ok(())
     };
@@ -2501,6 +2508,9 @@ where
     let mut injection_ledgers: Vec<std::collections::BTreeMap<crate::mass_transport::ContainerId, f64>>;
 
     let mut report = WorkerReport::default();
+    if std::env::var("SIMBI_EXCHANGE_PROFILE").is_ok_and(|v| v == "1") {
+        crate::plan_exchange::profile_start(D);
+    }
 
     // prime: primitives and physical ghosts, the cut halos, the physical ghosts again at the
     // cut corners, the audit of every shared interface face as the workers seeded it, then
@@ -2887,6 +2897,7 @@ where
     timing.compute = timing.march.saturating_sub(timing.collectives + timing.exchange + in_callback);
     report.timing = timing;
     report.receipts = RECEIPTS.with(|r| r.get().1);
+    report.exchange_profile = crate::plan_exchange::profile_take();
     report.grant_high_water = (0..exchange.placement().workers)
         .map(|p| fabric.grants().high_water(WorkerId(p)))
         .collect();

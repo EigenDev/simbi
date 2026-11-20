@@ -96,6 +96,104 @@ use symbi_fabric::{Epoch, Fabric, FabricError, Link, PhaseSpec, TransferId, Work
 use symbi_grid::Field;
 use symbi_xpu::MemorySpace;
 
+/// what one kind of strip cost a worker: the strips moved, their payload, and the time in them
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StripCost {
+    pub strips: u64,
+    pub bytes: u64,
+    pub nanos: u64,
+}
+
+impl StripCost {
+    fn add(&mut self, cells: usize, spent: std::time::Duration) {
+        self.strips += 1;
+        self.bytes += 8 * cells as u64;
+        self.nanos += spent.as_nanos() as u64;
+    }
+}
+
+/// what the halo exchange of one axis cost a worker over a part of its march
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AxisExchangeCost {
+    /// the phases opened on the axis
+    pub phases: u64,
+    /// strips gathered into send buffers for another worker
+    pub pack: StripCost,
+    /// strips scattered from another worker's payloads
+    pub unpack: StripCost,
+    /// strips copied between two tiles of this worker
+    pub copy: StripCost,
+    /// staging and opening the phase, the packs and copies included
+    pub stage_nanos: u64,
+    /// the wait for the phase's transfers
+    pub wait_nanos: u64,
+    /// scattering the receives and closing the phase
+    pub finish_nanos: u64,
+}
+
+/// the parts of a march an exchange profile keeps apart: the prime exchange, the first step, and
+/// every later step
+pub const PROFILE_PARTS: [&str; 3] = ["prime", "first", "steady"];
+
+/// a worker's halo-exchange costs by part of the march and axis
+#[derive(Debug, Clone, Default)]
+pub struct ExchangeProfile {
+    pub parts: [Vec<AxisExchangeCost>; 3],
+}
+
+thread_local! {
+    static PROFILE: std::cell::RefCell<Option<ExchangeProfile>> = const { std::cell::RefCell::new(None) };
+    static PROFILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// start this thread's exchange profile over `axes` axes
+pub fn profile_start(axes: usize) {
+    PROFILE.with(|p| *p.borrow_mut() = Some(ExchangeProfile { parts: std::array::from_fn(|_| vec![AxisExchangeCost::default(); axes]) }));
+    PROFILED.with(|on| on.set(true));
+}
+
+/// end this thread's exchange profile and hand it over
+pub fn profile_take() -> Option<ExchangeProfile> {
+    PROFILED.with(|on| on.set(false));
+    PROFILE.with(|p| p.borrow_mut().take())
+}
+
+/// a clock when this thread profiles its exchanges
+fn profile_clock() -> Option<std::time::Instant> {
+    PROFILED.with(|on| on.get()).then(std::time::Instant::now)
+}
+
+fn profile_part(point: ExchangePoint, step: u64) -> usize {
+    match (point, step) {
+        (ExchangePoint::Prime, _) => 0,
+        (_, 0) => 1,
+        _ => 2,
+    }
+}
+
+fn profile_add(point: ExchangePoint, step: u64, axis: usize, add: impl FnOnce(&mut AxisExchangeCost)) {
+    PROFILE.with(|p| {
+        if let Some(cost) = p.borrow_mut().as_mut().and_then(|profile| profile.parts[profile_part(point, step)].get_mut(axis)) {
+            add(cost);
+        }
+    });
+}
+
+/// book one phase of `axis` at `point` of `step` into this thread's exchange profile: the time
+/// staging and opening it, waiting on it, and finishing it
+pub fn profile_phase(point: ExchangePoint, step: u64, axis: usize, stage: std::time::Duration, wait: std::time::Duration, finish: std::time::Duration) {
+    profile_add(point, step, axis, |cost| {
+        cost.phases += 1;
+        cost.stage_nanos += stage.as_nanos() as u64;
+        cost.wait_nanos += wait.as_nanos() as u64;
+        cost.finish_nanos += finish.as_nanos() as u64;
+    });
+}
+
+fn cells_of<const D: usize>(region: &[Span; D]) -> usize {
+    region.iter().map(Span::size).product()
+}
+
 pub struct PlanExchange<'p, const D: usize> {
     plan: &'p ExchangePlan<D>,
     placement: &'p Placement,
@@ -622,21 +720,30 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
         for t in phase.transfers.iter().filter(|t| self.moves_in(t, point, kind)) {
             let (src, dst) = (t.src.0 as usize, t.dst.0 as usize);
             let f = t.field as usize;
+            let clock = profile_clock();
             match (self.owns(t.src), self.owns(t.dst)) {
-                (true, true) => transport.copy_region(
-                    fields[src][f],
-                    &domain_of(&t.src_region),
-                    dst_fields[dst][f],
-                    &domain_of(&t.dst_region),
-                    devices[src],
-                    devices[dst],
-                ),
+                (true, true) => {
+                    transport.copy_region(
+                        fields[src][f],
+                        &domain_of(&t.src_region),
+                        dst_fields[dst][f],
+                        &domain_of(&t.dst_region),
+                        devices[src],
+                        devices[dst],
+                    );
+                    if let Some(clock) = clock {
+                        profile_add(point, epoch.step, epoch.axis as usize, |cost| cost.copy.add(cells_of(&t.src_region), clock.elapsed()));
+                    }
+                }
                 (true, false) => {
                     if fault == Some(StagingFault::Drop) {
                         continue;
                     }
                     let field = fields[src][f];
                     fabric.pack(self.fabric_id(t), |buf| gather(field, &t.src_region, buf))?;
+                    if let Some(clock) = clock {
+                        profile_add(point, epoch.step, epoch.axis as usize, |cost| cost.pack.add(cells_of(&t.src_region), clock.elapsed()));
+                    }
                     sends.push((self.fabric_id(t), self.placement.owner_of(t.dst)));
                     if fault == Some(StagingFault::Duplicate) {
                         sends.push((self.fabric_id(t), self.placement.owner_of(t.dst)));
@@ -704,6 +811,7 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
         point: ExchangePoint,
     ) -> Result<(), FabricError> {
         let kind = Self::kind_of(point, fabric.phase_epoch().map_or(0, |e| e.op));
+        let step = fabric.phase_epoch().map_or(0, |e| e.step);
         let moved = self.plan.axes[axis]
             .transfers
             .iter()
@@ -724,8 +832,12 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
                     t.dst_region,
                     dom.spaces
                 );
+                let clock = profile_clock();
                 scatter(field, &t.dst_region, fabric.payload(self.fabric_id(t))?);
                 fabric.mark_unpacked(self.fabric_id(t))?;
+                if let Some(clock) = clock {
+                    profile_add(point, step, axis, |cost| cost.unpack.add(cells_of(&t.dst_region), clock.elapsed()));
+                }
             }
         }
         Ok(())
