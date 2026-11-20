@@ -33,6 +33,11 @@ pub trait StageCollective {
     type Error;
     /// the participant's tiles at this level
     fn tiles(&self) -> usize;
+    /// work of the stage's first span a participant does on its tiles together, ahead of the
+    /// per-tile folds, which take it as done
+    fn ahead_of_marks(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
     /// fold tile `k` through the troubled-cell mark; the troubled interior cells it marked
     fn mark(&mut self, k: usize) -> Result<u64, Self::Error>;
     /// whether the tiles share an axis ring, whose edges are reconciled between the stage's edge
@@ -107,6 +112,7 @@ pub fn collective_stage<C: StageCollective>(cx: &mut C) -> Result<StageAgreement
             own[k] = cx.mark_from_curl(k)?;
         }
     } else {
+        cx.ahead_of_marks()?;
         for k in 0..n {
             own[k] = cx.mark(k)?;
         }

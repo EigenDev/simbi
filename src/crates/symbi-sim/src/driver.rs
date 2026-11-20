@@ -175,6 +175,12 @@ static HALO_TRANSFERS: std::sync::Mutex<std::collections::BTreeMap<(i32, i32), (
 static HALO_STARTUP: std::sync::Mutex<(Vec<((i32, i32), (u64, u64))>, Vec<((i32, i32), (u64, u64))>)> = std::sync::Mutex::new((Vec::new(), Vec::new()));
 static HALO_SCRATCH_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static HALO_SCRATCH_ALLOCATED_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// whether a worker holding several host tiles computes a stage's face fluxes one tile to a pool
+/// thread (`SYMBI_CONCURRENT_FLUX=1`), where the default computes them in tile order
+pub fn concurrent_flux() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SYMBI_CONCURRENT_FLUX").is_ok_and(|v| v == "1"))
+}
 fn profiling() -> bool {
     *PROFILE_ON.get_or_init(|| std::env::var("SYMBI_PROFILE").is_ok())
 }

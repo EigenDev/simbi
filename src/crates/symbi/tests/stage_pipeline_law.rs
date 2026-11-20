@@ -85,6 +85,10 @@ impl KernelSet<2, 2, HostMemory, f64> for Recorder {
     fn flux(&self, _s: &Store, dir: usize) {
         self.push(&format!("flux{dir}"));
     }
+    fn flux_apart(&self) -> Option<symbi::sim::substrate_seam::FluxApart<2, 2, HostMemory, f64>> {
+        let log = self.log.clone();
+        Some(Box::new(move |_s, dir| log.lock().unwrap().push(format!("flux{dir}"))))
+    }
     fn c2p(&self, _s: &Store) {
         self.push("c2p");
     }
@@ -552,4 +556,53 @@ fn with_exchange_refills(log: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// the stage folded in two spans per store, with the face fluxes of every store computed ahead
+/// of the spans: each store's kernel set sees the calls of the plain fold, the two flux sweeps
+/// moved to the front and made once; the stage hook fires at the same points; the mark each
+/// store carried into its span is cleared
+#[test]
+fn fluxes_computed_ahead_leave_each_stores_stage_sequence_with_the_flux_first() {
+    use symbi_sim::stage::{HookPoint, StageArgs, fold_fluxes_ahead, fold_stage_from_correction, fold_stage_through_mark};
+    let label = |point: HookPoint| {
+        [(HookPoint::AfterFlux, "AfterFlux"), (HookPoint::BeforeC2p, "BeforeC2p"), (HookPoint::BeforeGhostFill, "BeforeGhostFill"), (HookPoint::AfterGhostFill, "AfterGhostFill")]
+            .into_iter()
+            .find_map(|(known, name)| (known == point).then_some(name))
+            .expect("a known hook point")
+    };
+    for fofc in [false, true] {
+        for stage in 0..2 {
+            let args = StageArgs { dt: 1.0e-3, a0: if stage == 0 { 0.0 } else { 0.5 }, ac: if stage == 0 { 1.0 } else { 0.5 }, stage, n_stages: 2, injection_weight: 1.0, allow_elision: true, exit_fraction: 1.0 };
+            let fold = |ahead: bool| {
+                let sims = [tiny_sim(false), tiny_sim(false), tiny_sim(false)];
+                let sets: Vec<Recorder> = sims.iter().map(|_| Recorder::new(false, fofc)).collect();
+                let stores: Vec<&Store> = sims.iter().map(|sim| &**sim).collect();
+                if ahead {
+                    let fluxes: Vec<_> = sets.iter().map(|set| set.flux_apart().expect("the recorder hands its flux over")).collect();
+                    fold_fluxes_ahead(&stores, &fluxes);
+                    assert!(stores.iter().all(|store| store.workspace.flux_ahead.load(std::sync::atomic::Ordering::Relaxed)), "every store is marked");
+                }
+                let mut hooks = Vec::new();
+                for (kk, (store, set)) in stores.iter().zip(&sets).enumerate() {
+                    fold_stage_through_mark(*store, set, args, &mut |point: HookPoint| hooks.push((kk, label(point))));
+                }
+                for (kk, (store, set)) in stores.iter().zip(&sets).enumerate() {
+                    let _ = fold_stage_from_correction(*store, set, args, false, &mut |point: HookPoint| hooks.push((kk, label(point))));
+                }
+                assert!(stores.iter().all(|store| !store.workspace.flux_ahead.load(std::sync::atomic::Ordering::Relaxed)), "a store kept its mark past its span");
+                (sets.iter().map(Recorder::take).collect::<Vec<_>>(), hooks)
+            };
+            let (plain, plain_hooks) = fold(false);
+            let (ahead, ahead_hooks) = fold(true);
+            assert_eq!(ahead_hooks, plain_hooks, "fofc={fofc} stage={stage}: the stage hook fired at other points");
+            assert!(plain_hooks.iter().any(|&(_, point)| point == "AfterFlux"));
+            for (kk, (got, want)) in ahead.iter().zip(&plain).enumerate() {
+                assert_eq!(want.iter().filter(|call| call.starts_with("flux")).count(), 2, "the plain fold sweeps each axis once");
+                let mut moved = vec!["flux0".to_string(), "flux1".to_string()];
+                moved.extend(want.iter().filter(|call| !call.starts_with("flux")).cloned());
+                assert_eq!(got, &moved, "fofc={fofc} stage={stage} store {kk}");
+            }
+        }
+    }
 }

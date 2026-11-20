@@ -1640,6 +1640,7 @@ version = "0.1.0"
 dependencies = [
  "symbi-algebra",
  "symbi-carrier",
+ "symbi-exec",
  "symbi-fabric",
  "symbi-geometry",
  "symbi-grid",

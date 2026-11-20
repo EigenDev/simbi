@@ -89,6 +89,10 @@ impl FieldSet {
     pub fn contains(self, need: Self) -> bool {
         self.0 & need.0 == need.0
     }
+    /// whether the two sets share a field
+    pub fn meets(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -441,6 +445,46 @@ where
     outcome
 }
 
+/// whether the face flux may run ahead of the span that opens a stage: every phase the pipeline
+/// places before it leaves the fields it reads as they are
+fn flux_leads_the_stage() -> bool {
+    let at = STAGE_PIPELINE.iter().position(|ph| ph.kind == PhaseKind::Flux).expect("the pipeline has a flux phase");
+    let reads = STAGE_PIPELINE[at].reads;
+    STAGE_PIPELINE[..at].iter().all(|ph| !ph.writes.meets(reads))
+}
+
+/// the face flux of one stage along every axis on every store, one store to a pool thread,
+/// ahead of the spans that fold the rest of the stage in store order. `fluxes[k]` is store `k`'s
+/// kernel set's flux (`KernelSet::flux_apart`). each store is left marked, and the span that
+/// opens its stage takes the fluxes as they stand: the flux phase's remaining acts (the dye
+/// flux, a scheduled fault, the stage hook) run there, at the flux phase's place. the fluxes
+/// are the bits the span would compute, since the flux reads the primitives alone and the
+/// phases before it write none of them.
+pub fn fold_fluxes_ahead<const D: usize, const DOF: usize, Mem, Sc>(
+    stores: &[&FieldStore<D, DOF, Mem, Sc>],
+    fluxes: &[crate::substrate_seam::FluxApart<D, DOF, Mem, Sc>],
+) where
+    Mem: MemoryStorage,
+    Sc: Scalar + OrderedNumeric,
+    FieldStore<D, DOF, Mem, Sc>: Sync,
+{
+    assert_eq!(stores.len(), fluxes.len());
+    assert!(Mem::IS_HOST_RESIDENT && !Mem::IS_DEVICE_ACCESSIBLE, "the stores are host stores");
+    assert!(flux_leads_the_stage(), "a phase ahead of the flux writes a field the flux reads");
+    prof("flux", || {
+        symbi_exec::policy::tasks_together(stores.len(), |kk| {
+            let sim = stores[kk];
+            // the stage's write audit opens here and the span that folds the rest resumes it
+            #[cfg(debug_assertions)]
+            std::mem::forget(StageWriteAudit::arm(sim));
+            for dd in 0..D {
+                fluxes[kk](sim, dd);
+            }
+            sim.workspace.flux_ahead.store(true, std::sync::atomic::Ordering::Relaxed);
+        })
+    });
+}
+
 /// the store's one-shot troubled cell: at the mark of the stage it names, on the interior, the
 /// cell's troubled flag is raised while its state stays physical, so the correction it drives is
 /// the conservative first-order redo. the slot is marked fired; returns the cells it raised.
@@ -601,8 +645,15 @@ where
 
     // a stage folded in two keeps one ledger: the first span leaves it armed and the second
     // takes it over, so the correction's flux reads are checked against the first span's writes.
+    // the stage's face flux computed ahead of this span opened the stage's write audit
+    let flux_ahead = sim.workspace.flux_ahead.swap(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        !flux_ahead || matches!(span, StageSpan::Whole | StageSpan::ThroughMark),
+        "a face flux computed ahead belongs to the span that opens the stage"
+    );
     #[cfg(debug_assertions)]
     let audit = match span {
+        StageSpan::Whole | StageSpan::ThroughMark | StageSpan::ThroughStageEmf if flux_ahead => StageWriteAudit::resume(sim),
         StageSpan::Whole | StageSpan::ThroughMark | StageSpan::ThroughStageEmf => StageWriteAudit::arm(sim),
         StageSpan::FromCorrection | StageSpan::FromStageCurlThroughMark => StageWriteAudit::resume(sim),
     };
@@ -682,8 +733,10 @@ where
             }),
             PhaseKind::WaveSpeeds => kernels.wave_speeds(sim),
             PhaseKind::Flux => {
-                for dd in 0..D {
-                    prof("flux", || kernels.flux(sim, dd));
+                if !flux_ahead {
+                    for dd in 0..D {
+                        prof("flux", || kernels.flux(sim, dd));
+                    }
                 }
                 // the interface dye flux belongs to this phase, not the dye update: the
                 // coarse-fine registers sample every stored flux at the hook below, so a dye

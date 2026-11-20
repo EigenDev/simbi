@@ -15409,6 +15409,13 @@ where
                 );
                 let _ = std::io::stderr().write_all(line.as_bytes());
             }
+            if symbi_sim::driver::concurrent_flux() {
+                let line = format!(
+                    "SIMBI launch concurrent flux: worker={}/{} stages={}\n",
+                    launch.worker, launch.workers, report.flux_stages_together
+                );
+                let _ = std::io::stderr().write_all(line.as_bytes());
+            }
             // what moving the conservation receipts between the workers cost this one, in
             // 8-byte words; a run that books none moves none
             let r = report.receipts;

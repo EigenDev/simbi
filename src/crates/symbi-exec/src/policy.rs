@@ -594,6 +594,25 @@ pub fn pool_of_caller() -> (usize, bool) {
     (rayon::current_num_threads(), rayon::current_thread_index().is_some())
 }
 
+thread_local! {
+    // set on a pool thread while it runs one task of `tasks_together`
+    static ONE_TASK_PER_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// run `task(k)` for every `k` below `n`, one task to a pool thread at a time, and return when
+/// all have. a host dispatch a task makes over a window the block policy keeps whole runs as one
+/// serial block on the task's own thread, so the tasks are the parallel units; a window the
+/// policy tiles is still split across the pool's idle threads. each output cell is computed once
+/// either way, the same bits as the dispatch made outside a task.
+pub fn tasks_together(n: usize, task: impl Fn(usize) + Sync) {
+    use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
+    (0..n).into_par_iter().with_max_len(1).for_each(|kk| {
+        let outer = ONE_TASK_PER_THREAD.replace(true);
+        task(kk);
+        ONE_TASK_PER_THREAD.set(outer);
+    });
+}
+
 /// the single CPU-parallelism strategy for an interior dispatch, decided at one
 /// scheduling point (`policy_for`) and consumed at one site (`run_policy`).
 /// `Whole` runs the kernel's own internal rayon over the whole exec window (the
@@ -654,6 +673,8 @@ pub fn policy_for<const D: usize>(exec: &Domain<D>, is_device: bool) -> ExecPoli
         }
         Mode::Auto => match auto_block_size(exec.shape(), rayon::current_num_threads()) {
             Some(block) => ExecPolicy::Cover(block),
+            // a window kept whole is one serial block on a thread that runs beside its peers
+            None if ONE_TASK_PER_THREAD.get() => ExecPolicy::Cover(exec.shape()),
             None => ExecPolicy::Whole,
         },
     }
@@ -817,6 +838,47 @@ mod own_pool_tests {
         assert_eq!(inner, (Some(0), 1));
         assert_eq!(after, (2, true));
         assert_eq!((own_pools(), own_pool_threads()), (0, 0));
+    }
+}
+
+#[cfg(test)]
+mod together_tests {
+    use super::{ExecPolicy, policy_for, tasks_together};
+    use symbi_algebra::{Domain, Space};
+
+    fn window(nx: isize, ny: isize) -> Domain<2> {
+        Domain::new([Space { name: "x", lo: 0, hi: nx }, Space { name: "y", lo: 0, hi: ny }])
+    }
+
+    fn kind(policy: ExecPolicy<2>) -> Option<[usize; 2]> {
+        match policy {
+            ExecPolicy::Whole => None,
+            ExecPolicy::Cover(block) => Some(block),
+        }
+    }
+
+    /// inside a task a host window the policy keeps whole is one serial block of the window's
+    /// shape, a window it tiles keeps its tiling and a device window stays whole; outside a
+    /// task, before and after, the small window is whole; every task runs once
+    #[test]
+    fn a_task_runs_a_whole_window_as_one_serial_block() {
+        assert!(std::env::var("SYMBI_BLOCK").is_err(), "the block override is set; the gate would test nothing");
+        let small = window(128, 64);
+        let large = window(512, 512);
+        assert_eq!(kind(policy_for(&small, false)), None);
+        let tiled = kind(policy_for(&large, false));
+        assert!(tiled.is_some_and(|block| block != [512, 512]), "the large window is tiled: {tiled:?}");
+        let ran = std::sync::Mutex::new(Vec::new());
+        tasks_together(16, |kk| {
+            assert_eq!(kind(policy_for(&small, false)), Some([128, 64]));
+            assert_eq!(kind(policy_for(&small, true)), None);
+            assert!(kind(policy_for(&large, false)).is_some_and(|block| block != [512, 512]));
+            ran.lock().unwrap().push(kk);
+        });
+        let mut ran = ran.into_inner().unwrap();
+        ran.sort_unstable();
+        assert_eq!(ran, (0..16).collect::<Vec<_>>());
+        assert_eq!(kind(policy_for(&small, false)), None, "the calling thread is back outside a task");
     }
 }
 

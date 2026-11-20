@@ -350,12 +350,23 @@ impl EnergyPartitionSums {
     }
 }
 
+/// a kernel set's face flux along one axis of a store, callable from any thread
+pub type FluxApart<const NDIM: usize, const DOF: usize, Mem, Sc> =
+    Box<dyn Fn(&FieldStore<NDIM, DOF, Mem, Sc>, usize) + Send + Sync>;
+
 pub trait KernelSet<const NDIM: usize, const DOF: usize, Mem, Sc>
 where
     Mem: MemoryStorage,
     Sc: Scalar + OrderedNumeric,
 {
     fn flux(&self, store: &FieldStore<NDIM, DOF, Mem, Sc>, dir: usize);
+
+    /// `flux` as a value that owns everything it reads besides the store, for a thread other
+    /// than the one holding this set: the same operation, bit for bit. `None` where the flux
+    /// reads state this set alone holds
+    fn flux_apart(&self) -> Option<FluxApart<NDIM, DOF, Mem, Sc>> {
+        None
+    }
 
     /// whether the face reconstruction limits departures from the local hydrostatic
     /// equilibrium rather than the state itself (the kaeppeli-mishra balance). the

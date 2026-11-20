@@ -137,6 +137,8 @@ pub struct WorkerReport {
     pub exchange_profile: Option<crate::plan_exchange::ExchangeProfile>,
     /// the halo exchanges a test fault held this worker ahead of
     pub exchange_holds: u64,
+    /// stages whose face fluxes this worker computed one tile to a pool thread
+    pub flux_stages_together: u64,
     /// when this worker entered and completed the halo exchange a test fault times, in
     /// microseconds of the host's clock since the unix epoch; a held worker enters after its hold
     pub timed_exchange: Option<(u128, u128)>,
@@ -1228,6 +1230,10 @@ where
     injected: Option<[isize; D]>,
     /// a test fault rejects this stage
     forced: bool,
+    /// compute the stage's face fluxes one tile to a pool thread
+    flux_together: bool,
+    /// whether this stage's face fluxes were computed that way
+    fluxed_together: bool,
 }
 
 impl<const D: usize, const DOF: usize, M, K, T, L> WorkerStage<'_, '_, '_, D, DOF, M, K, T, L>
@@ -1253,6 +1259,20 @@ where
 
     fn tiles(&self) -> usize {
         self.stores.len()
+    }
+
+    // the face fluxes of every tile together, where each tile's kernel set hands its flux over:
+    // the marks, the exchanges, the agreements and the receipts stay on this thread in tile order
+    fn ahead_of_marks(&mut self) -> Result<(), WorkerError> {
+        if !self.flux_together {
+            return Ok(());
+        }
+        let fluxes: Option<Vec<_>> = self.kernels.iter().map(|kernel| kernel.flux_apart()).collect();
+        if let Some(fluxes) = fluxes {
+            crate::stage::fold_fluxes_ahead(self.stores, &fluxes);
+            self.fluxed_together = true;
+        }
+        Ok(())
     }
 
     fn mark(&mut self, k: usize) -> Result<u64, WorkerError> {
@@ -1856,8 +1876,11 @@ where
                 attempt,
                 injected,
                 forced: attempt == 0 && cfg.injection.reject_at.contains(&(iter, stage.index)),
+                flux_together: crate::driver::concurrent_flux() && kernels.len() > 1 && M::IS_HOST_RESIDENT && !M::IS_DEVICE_ACCESSIBLE,
+                fluxed_together: false,
             };
             let agreed = crate::collective_stage::collective_stage(&mut level_stage)?;
+            report.flux_stages_together += u64::from(level_stage.fluxed_together);
             report.troubled_exchanges += u64::from(agreed.exchanged);
             report.neighbor_corrections += agreed.neighbor_corrections;
             if agreed.retry {

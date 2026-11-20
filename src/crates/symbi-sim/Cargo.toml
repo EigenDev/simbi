@@ -21,6 +21,7 @@ symbi-ib = { path = "../symbi-ib" }
 symbi-xpu = { path = "../symbi-xpu" }
 symbi-io = { path = "../symbi-io" }
 symbi-fabric = { path = "../symbi-fabric" }
+symbi-exec = { path = "../symbi-exec" }
 
 [lints]
 workspace = true
