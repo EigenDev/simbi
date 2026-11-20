@@ -6890,7 +6890,7 @@ where
         || fault.perturb_face_after.is_some()
         || fault.injection.cap_dt_at.is_some()
         || fault.injection.trouble_at.is_some()
-        || fault.injection.hold_before_exchange.is_some()
+        || fault.injection.time_exchange_at.is_some()
         || fault.nested_contribution.is_some()
     {
         return Err("SIMBI_FABRIC_INJECT: an in-process tiled run takes reject_level alone".into());
@@ -11769,7 +11769,8 @@ struct WorkerLaunch {
 /// node would, `face:WORKER:STEP` moves one of that worker's shared-face copies by a unit in
 /// the last place after that step so the next audit names it, `hold:WORKER:STEP:STAGE:MILLIS`
 /// holds that worker ahead of that stage's halo exchange, so its strips and grants reach its
-/// peers that late. `trouble:STEP:STAGE:I:J[:K]` names a global cell and no worker: whichever worker
+/// peers that late, and every worker reports when it entered and completed that exchange.
+/// `trouble:STEP:STAGE:I:J[:K]` names a global cell and no worker: whichever worker
 /// holds the cell raises its troubled flag at that stage, so the same value drives a run on
 /// any partition. `reject_level:WORKER:STEP:LEVEL:SUBSTEP:STAGE` rejects a stage of a refined
 /// level on that worker's tiles holding the level, the substeps counted across the root step; an
@@ -11844,6 +11845,11 @@ impl LaunchFault {
             return Ok(fault);
         }
         fault.injection.rejection_armed = parts[0] == "reject";
+        if parts[0] == "hold" {
+            // every worker times the exchange one of them is held ahead of
+            fault.injection.time_exchange_at = Some((number(2)?, number(3)? as usize));
+            number(4)?;
+        }
         if number(1)? as usize != me {
             match parts[0] {
                 "reject" | "reject_level" | "bad_cfl" | "exit" | "face" | "hold" | "nested_contribution" => return Ok(fault),
@@ -13232,7 +13238,7 @@ where
     }
     let RefinedLayout { n, partition, owner, placement, me, mine, patch } = layout;
     let (n, patch, me) = (*n, *patch, *me);
-    if fault.injection.hold_before_exchange.is_some() {
+    if fault.injection.time_exchange_at.is_some() {
         return Err("SIMBI_FABRIC_INJECT: a hold acts on the halo exchange of a flat launch".into());
     }
     if let Some((step, level, substep, stage)) = fault.level_rejection {
@@ -15363,8 +15369,11 @@ where
                 audit.elapsed.as_secs_f64(),
             );
             let _ = std::io::stderr().write_all(line.as_bytes());
-            if report.exchange_holds > 0 {
-                let line = format!("SIMBI launch faults: worker={}/{} exchange_holds={}\n", launch.worker, launch.workers, report.exchange_holds);
+            if let Some((entered, completed)) = report.timed_exchange {
+                let line = format!(
+                    "SIMBI launch faults: worker={}/{} exchange_holds={} entered_us={entered} completed_us={completed}\n",
+                    launch.worker, launch.workers, report.exchange_holds
+                );
                 let _ = std::io::stderr().write_all(line.as_bytes());
             }
             // what moving the conservation receipts between the workers cost this one, in
@@ -16018,7 +16027,7 @@ mod launch_fault_tests {
             let f = LaunchFault::from_spec(None, me).expect("an absent variable parses");
             let i = &f.injection;
             assert!(i.reject_at.is_empty() && i.cap_dt_at.is_none() && i.invalid_cfl_at.is_none() && i.trouble_at.is_none());
-            assert!(i.hold_before_guard.is_none() && !i.vanish_before_guard && i.hold_before_exchange.is_none());
+            assert!(i.hold_before_guard.is_none() && !i.vanish_before_guard && i.hold_before_exchange.is_none() && i.time_exchange_at.is_none());
             assert!(f.exit_after.is_none() && f.perturb_face_after.is_none());
             assert!(f.level_rejection.is_none() && f.nested_contribution.is_none());
         }
@@ -16042,6 +16051,9 @@ mod launch_fault_tests {
         assert!(!held.injection.rejection_armed && held.injection.reject_at.is_empty());
         let other = LaunchFault::from_spec(Some("hold:2:40:1:750"), 0).expect("parses");
         assert!(other.injection.hold_before_exchange.is_none());
-        assert!(LaunchFault::from_spec(Some("hold:2:40:1"), 2).is_err(), "a hold without its length parsed");
+        assert_eq!((held.injection.time_exchange_at, other.injection.time_exchange_at), (Some((40, 1)), Some((40, 1))));
+        for me in [0, 2] {
+            assert!(LaunchFault::from_spec(Some("hold:2:40:1"), me).is_err(), "a hold without its length parsed on worker {me}");
+        }
     }
 }

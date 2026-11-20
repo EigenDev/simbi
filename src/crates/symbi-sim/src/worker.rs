@@ -71,6 +71,10 @@ pub struct Injection {
     /// hold this worker ahead of the halo exchange of (step, stage) on the step's first attempt:
     /// its strips and its grants reach its peers late, and the peers' stage waits on them
     pub hold_before_exchange: Option<(u64, usize, Duration)>,
+    /// report when this worker entered and completed the halo exchange of (step, stage) on the
+    /// step's first attempt, on the host's clock: every worker of a session with a held exchange
+    /// reports it, so the order of the held worker's entry and its peers' completion is on record
+    pub time_exchange_at: Option<(u64, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +134,9 @@ pub struct WorkerReport {
     pub receipts: ReceiptTraffic,
     /// the halo exchanges a test fault held this worker ahead of
     pub exchange_holds: u64,
+    /// when this worker entered and completed the halo exchange a test fault times, in
+    /// microseconds of the host's clock since the unix epoch; a held worker enters after its hold
+    pub timed_exchange: Option<(u128, u128)>,
 }
 
 /// how the workers bring a stage's conservation receipts together
@@ -1390,6 +1397,8 @@ where
     audit: bool,
     /// a test fault holds this worker ahead of this stage's halo exchange
     hold: Option<Duration>,
+    /// a test fault times this stage's halo exchange
+    timed: bool,
     excise_passes: usize,
     deadline: Duration,
     iter: u64,
@@ -1443,6 +1452,8 @@ where
             std::thread::sleep(hold);
             self.report.exchange_holds += 1;
         }
+        let host_clock = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros());
+        let entered = host_clock();
         exchange_point(
             self.exchange,
             tiles,
@@ -1458,6 +1469,9 @@ where
             &mut self.timing.exchange,
         )
         .map_err(|e| fail(self.fabric, e.into()))?;
+        if self.timed {
+            self.report.timed_exchange = Some((entered, host_clock()));
+        }
         flip_polar_bands(self.exchange, tiles, &sh, kernels, devices);
         for k in 0..sh.len() {
             with_device(devices[tiles[k].0 as usize], || kernels[k].ghost_fill(sh[k]));
@@ -1860,6 +1874,7 @@ where
                 continuous: has_continuous,
                 audit: cfg.audit_every_point,
                 hold: cfg.injection.hold_before_exchange.and_then(|(at, held, hold)| (attempt == 0 && at == iter && held == stage.index).then_some(hold)),
+                timed: attempt == 0 && cfg.injection.time_exchange_at == Some((iter, stage.index)),
                 excise_passes,
                 deadline,
                 iter,
