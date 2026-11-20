@@ -7,7 +7,8 @@
 # `[partition] owner` names for each tile on a flat cpu launch. in local
 # mode the launcher derives the per-axis cuts, writes
 # a fresh session credential, and spawns the workers as processes running the
-# same command line with the worker-role flags; it waits for every worker,
+# same command line with the worker-role flags, each cpu worker's thread pool
+# sized to an equal share of the launcher's cpus; it waits for every worker,
 # the first failure ends the others after a grace period, and every started
 # worker is terminated and reaped and the rendezvous file removed on any
 # exit, including an exception during spawning and a signal. in scheduler
@@ -281,6 +282,26 @@ def worker_device_env(environ: Mapping[str, str], worker: int, workers: int) -> 
     return {"HIP_VISIBLE_DEVICES": str(worker), "CUDA_VISIBLE_DEVICES": str(worker)}
 
 
+POOL_THREADS = "RAYON_NUM_THREADS"
+
+
+def usable_cpus() -> int:
+    """the cpus this process may run on: its affinity where the platform reports one, the
+    host's count otherwise."""
+    if hasattr(os, "sched_getaffinity"):
+        return max(1, len(os.sched_getaffinity(0)))
+    return max(1, os.cpu_count() or 1)
+
+
+def worker_thread_env(environ: Mapping[str, str], workers: int, cpus: int) -> dict[str, str]:
+    """the thread-pool size of each local cpu worker: an equal share of the launcher's cpus, at
+    least one, so the workers of one host together run one thread per cpu. a size the caller
+    already set stands."""
+    if environ.get(POOL_THREADS):
+        return {}
+    return {POOL_THREADS: str(max(1, cpus // workers))}
+
+
 def spawn_workers(layout: Layout, argv: Sequence[str], data_directory: str, grace: float = 5.0, gpu: bool = False) -> int:
     """spawn one process per worker running `argv` plus the worker flags; the exit code is
     zero when every worker exited zero. the first nonzero exit ends the rest after `grace`
@@ -312,7 +333,8 @@ def spawn_workers(layout: Layout, argv: Sequence[str], data_directory: str, grac
         for worker in range(layout.workers):
             cmd = [sys.executable, "-m", "simbi.cli", *argv, *worker_flags(layout, worker, rendezvous, credential, output)]
             device = worker_device_env(os.environ, worker, layout.workers) if gpu else {}
-            proc = subprocess.Popen(cmd, env=dict(os.environ, **device, **{LAUNCHED_MARK: "1"}))
+            threads = {} if gpu else worker_thread_env(os.environ, layout.workers, usable_cpus())
+            proc = subprocess.Popen(cmd, env=dict(os.environ, **device, **threads, **{LAUNCHED_MARK: "1"}))
             session.procs.append(proc)
             print(f"launch: worker {worker} pid {proc.pid}", flush=True)
         code = 0

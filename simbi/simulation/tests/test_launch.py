@@ -1222,3 +1222,39 @@ def test_a_launch_divides_its_march_into_disjoint_timing_buckets(tmp_path: Path)
     for worker, (compute, collectives, exchange, callback, march) in timing.items():
         assert march > 0 and callback > 0, f"worker {worker}: march {march}, callback {callback}"
         assert abs(compute + collectives + exchange + callback - march) <= 2.5e-6, f"worker {worker}: buckets {timing[worker]}"
+
+
+POOL_LINE = re.compile(r"SIMBI launch startup: worker=(\d+)/\d+ .* pool_threads=(\d+) run_thread=(\w+)")
+
+
+def test_local_cpu_workers_share_the_launchers_cpus() -> None:
+    """each local cpu worker's pool takes an equal share of the cpus, at least one thread, and a
+    size the caller set stands"""
+    assert launcher.worker_thread_env({}, 2, 12) == {"RAYON_NUM_THREADS": "6"}
+    assert launcher.worker_thread_env({}, 5, 12) == {"RAYON_NUM_THREADS": "2"}
+    assert launcher.worker_thread_env({}, 32, 12) == {"RAYON_NUM_THREADS": "1"}
+    assert launcher.worker_thread_env({}, 1, 12) == {"RAYON_NUM_THREADS": "12"}
+    assert launcher.worker_thread_env({"RAYON_NUM_THREADS": "3"}, 2, 12) == {}
+    assert launcher.usable_cpus() >= 1
+
+
+@ph.cpu_only
+@ph.local_only
+def test_the_pool_a_worker_runs_in_leaves_the_state_unchanged(tmp_path: Path, monkeypatch) -> None:
+    """two local workers each run a pool of half the launcher's cpus with the march thread one of
+    its threads; a pool size the caller sets stands; and the state of every arm, the march thread
+    outside its pool included, is the single grid's"""
+    monkeypatch.delenv("RAYON_NUM_THREADS", raising=False)
+    monkeypatch.delenv("SYMBI_RUN_POOL", raising=False)
+    reference, _ = _reference(tmp_path / "single", STEPS)
+    share = max(1, launcher.usable_cpus() // 2)
+    arms = {
+        "shared": ({}, share, "pool"),
+        "three": ({"RAYON_NUM_THREADS": "3"}, 3, "pool"),
+        "outside": ({"SYMBI_RUN_POOL": "off"}, share, "outside"),
+    }
+    for name, (env, threads, where) in arms.items():
+        launched = _kh_launch(tmp_path / name, STEPS, workers=2, shape=(2, 1), env=env)
+        pools = {int(worker): (int(count), place) for worker, count, place in POOL_LINE.findall(launched.stderr)}
+        assert pools == {0: (threads, where), 1: (threads, where)}, f"{name}: the workers report pools {pools}"
+        _same_state(launched.final, reference, f"two workers, pool arm {name}")
