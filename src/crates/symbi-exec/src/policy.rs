@@ -494,6 +494,62 @@ pub fn dispatch_fields_each<Sc: Scalar + OrderedNumeric, Mem: MemoryStorage, con
     }
 }
 
+thread_local! {
+    // the pool this thread works in as worker 0, held until the thread ends
+    static OWN_POOL: std::cell::RefCell<Option<rayon::ThreadPool>> = const { std::cell::RefCell::new(None) };
+}
+// the threads the pools of `work_in_own_pool` have started and not yet ended
+static OWN_POOL_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// make the calling thread worker 0 of a thread pool of its own, for the rest of its life: a
+/// parallel region it opens starts on it at once and the pool's other threads take what it
+/// splits off. a thread outside every pool hands each region to the global pool and sleeps
+/// until the region completes, two thread wake-ups per region whatever its size, which a march
+/// of many small dispatches pays on each. the pool has the default thread count, this thread
+/// included, and its other threads end when this thread does. returns whether this thread works
+/// in its own pool; a thread that already belongs to another pool stays there.
+///
+/// `SYMBI_RUN_POOL=off` leaves the calling thread outside, an A/B switch for measurements.
+pub fn work_in_own_pool() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if std::env::var("SYMBI_RUN_POOL").is_ok_and(|v| v.eq_ignore_ascii_case("off")) {
+        return false;
+    }
+    OWN_POOL.with(|own| {
+        let mut own = own.borrow_mut();
+        if own.is_some() {
+            return true;
+        }
+        let built = rayon::ThreadPoolBuilder::new()
+            .use_current_thread()
+            .start_handler(|_| {
+                OWN_POOL_THREADS.fetch_add(1, Relaxed);
+            })
+            .exit_handler(|_| {
+                OWN_POOL_THREADS.fetch_sub(1, Relaxed);
+            })
+            .build();
+        match built {
+            Ok(pool) => {
+                *own = Some(pool);
+                true
+            }
+            Err(_) => false,
+        }
+    })
+}
+
+/// the threads the pools of `work_in_own_pool` have started and not yet ended, over the process
+pub fn own_pool_threads() -> usize {
+    OWN_POOL_THREADS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// the threads of the pool a parallel region opened on the calling thread runs in, and whether
+/// the calling thread is one of them
+pub fn pool_of_caller() -> (usize, bool) {
+    (rayon::current_num_threads(), rayon::current_thread_index().is_some())
+}
+
 /// the single CPU-parallelism strategy for an interior dispatch, decided at one
 /// scheduling point (`policy_for`) and consumed at one site (`run_policy`).
 /// `Whole` runs the kernel's own internal rayon over the whole exec window (the
@@ -619,6 +675,61 @@ fn auto_block_size<const D: usize>(shape: [usize; D], threads: usize) -> Option<
         }
     }
     Some(block)
+}
+
+#[cfg(test)]
+mod own_pool_tests {
+    use super::{own_pool_threads, pool_of_caller, work_in_own_pool};
+    use rayon::iter::{IntoParallelIterator, ParallelIterator};
+    use std::time::{Duration, Instant};
+
+    /// whether the pools' live thread count reaches `want` within ten seconds
+    fn settled(want: usize) -> bool {
+        let start = Instant::now();
+        while own_pool_threads() != want {
+            if start.elapsed() > Duration::from_secs(10) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// a thread that takes its own pool is that pool's worker 0 and its regions use the pool's
+    /// threads; asking again keeps the one pool; the pool's threads end with the thread, run
+    /// after run; a thread of another pool stays in that pool
+    #[test]
+    fn a_thread_works_in_its_own_pool_until_it_ends() {
+        assert!(std::env::var("SYMBI_RUN_POOL").is_err(), "the switch is set; the gate would test nothing");
+        assert_eq!(own_pool_threads(), 0);
+        assert_eq!(pool_of_caller().1, false, "the test thread starts outside every pool");
+        for _ in 0..8 {
+            let (threads, sum) = std::thread::spawn(|| {
+                assert!(work_in_own_pool());
+                assert_eq!(rayon::current_thread_index(), Some(0), "the caller is worker 0 of its pool");
+                let (threads, inside) = pool_of_caller();
+                assert!(inside);
+                // the pool's other threads have started, and a second request starts none
+                assert!(settled(threads - 1), "{} of the pool's {} other threads started", own_pool_threads(), threads - 1);
+                assert!(work_in_own_pool());
+                assert_eq!(own_pool_threads(), threads - 1);
+                // a region opened here runs in this pool: every index is seen once
+                let sum: u64 = (0..10_000u64).into_par_iter().map(|ii| ii * ii).sum();
+                (threads, sum)
+            })
+            .join()
+            .unwrap();
+            assert!(threads >= 1);
+            assert_eq!(sum, (0..10_000u64).map(|ii| ii * ii).sum::<u64>());
+            assert!(settled(0), "{} threads of an ended thread's pool are still alive", own_pool_threads());
+        }
+        // a thread of the global pool keeps its pool
+        let inside_global = std::thread::spawn(|| rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap().install(work_in_own_pool))
+            .join()
+            .unwrap();
+        assert!(!inside_global, "a worker of another pool took a pool of its own");
+        assert!(settled(0));
+    }
 }
 
 #[cfg(test)]

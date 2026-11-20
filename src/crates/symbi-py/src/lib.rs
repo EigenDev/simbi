@@ -9707,7 +9707,12 @@ fn on_run_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
         let run = std::thread::Builder::new()
             .name("simbi-run".into())
             .stack_size(RUN_STACK_BYTES)
-            .spawn_scoped(scope, || (f(), symbi_sim::projection_ledger::ledger_report()))
+            .spawn_scoped(scope, || {
+                // the run's kernels are dispatched from this thread: as a worker of its own pool
+                // it starts each dispatch itself and the pool's other threads share it
+                symbi::symbi_exec::policy::work_in_own_pool();
+                (f(), symbi_sim::projection_ledger::ledger_report())
+            })
             .expect("the run thread starts");
         match run.join() {
             Ok(done) => done,
@@ -14908,14 +14913,18 @@ where
     // lock), the tile build with its kernel compilation, and the rendezvous
     {
         use std::io::Write;
+        // the pool this worker's kernels run in, and whether the march thread is one of its threads
+        let (pool_threads, run_thread_in_pool) = symbi::symbi_exec::policy::pool_of_caller();
         let line = format!(
-            "SIMBI launch startup: worker={}/{} drain={:.3}s build={:.3}s connect={:.3}s cpus={}\n",
+            "SIMBI launch startup: worker={}/{} drain={:.3}s build={:.3}s connect={:.3}s cpus={} pool_threads={} run_thread={}\n",
             launch.worker,
             launch.workers,
             drained.as_secs_f64(),
             built.as_secs_f64(),
             connect_clock.elapsed().as_secs_f64(),
             std::thread::available_parallelism().map_or(0, |n| n.get()),
+            pool_threads,
+            if run_thread_in_pool { "pool" } else { "outside" },
         );
         let _ = std::io::stderr().write_all(line.as_bytes());
         // the tiles this worker holds under the session's placement
