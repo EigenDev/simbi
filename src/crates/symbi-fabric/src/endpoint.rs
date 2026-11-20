@@ -423,6 +423,8 @@ struct Blocks {
 
 /// the pause after a waiting pass that advanced nothing.
 const POLL_PAUSE: Duration = Duration::from_micros(50);
+/// the most rounds of driving the link and taking its frames one `service` call runs
+const SERVICE_ROUNDS: usize = 64;
 
 /// the send counts of every phase of a table, each distinct `[peer][axis]` row held once:
 /// `class_of[byte]` names the row of phase `byte`. two phases share a row exactly when every
@@ -841,33 +843,44 @@ impl<L: Link> Fabric<L> {
     /// alone while the worker waits between phases, so grants from faster peers are tabled.
     pub fn service(&mut self) -> Result<(), FabricError> {
         self.release_held_results()?;
-        self.tolerating_done(|link| link.drive(self.me))?;
-        if self.blocks.staged.is_some() {
-            return Ok(());
-        }
-        loop {
-            let mut inbox = std::mem::take(&mut self.inbox);
-            let polled = self.link.poll(self.me, &mut inbox);
-            let result = match polled {
-                Ok(Some((from, header))) => self.handle(from, header, &inbox).map(|()| true),
-                Ok(None) => Ok(false),
-                Err(e) => Err(e),
-            };
-            self.inbox = inbox;
-            match result {
-                Ok(true) => {
-                    self.stats.transitions += 1;
-                    if self.blocks.staged.is_some() {
-                        return Ok(());
+        // a stream link assembles one frame per peer per drive: the link is driven again after
+        // every round that took a frame, up to `SERVICE_ROUNDS` rounds, so the frames a peer
+        // sent together are taken in one call and the caller's deadline check stays in reach
+        for _ in 0..SERVICE_ROUNDS {
+            self.tolerating_done(|link| link.drive(self.me))?;
+            if self.blocks.staged.is_some() {
+                return Ok(());
+            }
+            let mut taken = false;
+            loop {
+                let mut inbox = std::mem::take(&mut self.inbox);
+                let polled = self.link.poll(self.me, &mut inbox);
+                let result = match polled {
+                    Ok(Some((from, header))) => self.handle(from, header, &inbox).map(|()| true),
+                    Ok(None) => Ok(false),
+                    Err(e) => Err(e),
+                };
+                self.inbox = inbox;
+                match result {
+                    Ok(true) => {
+                        taken = true;
+                        self.stats.transitions += 1;
+                        if self.blocks.staged.is_some() {
+                            return Ok(());
+                        }
                     }
+                    Ok(false) => break,
+                    Err(FabricError::Disconnected { peer, .. }) if self.done_from[peer.0 as usize] => {
+                        self.link.detach(peer);
+                    }
+                    Err(e) => return Err(e),
                 }
-                Ok(false) => return Ok(()),
-                Err(FabricError::Disconnected { peer, .. }) if self.done_from[peer.0 as usize] => {
-                    self.link.detach(peer);
-                }
-                Err(e) => return Err(e),
+            }
+            if !taken {
+                return Ok(());
             }
         }
+        Ok(())
     }
 
     /// run a link operation; a disconnect from a peer that has already sent Done is the
@@ -1673,6 +1686,8 @@ impl<L: Link> Fabric<L> {
         }
         let epoch = self.phase.epoch;
         let mut all_sent = true;
+        // the peer whose stream last refused bytes in this pass
+        let mut refused: Option<usize> = None;
         for k in 0..self.phase.sends.len() {
             let (id, to) = self.phase.sends[k];
             let p = to.0 as usize;
@@ -1700,7 +1715,13 @@ impl<L: Link> Fabric<L> {
                     }
                 }
             }
+            // a link carries one payload frame per peer at a time: the frame before this one is
+            // written out first, so every send of the phase leaves in the pass its stream accepts it
+            if !self.link.ready(to) && refused != Some(p) {
+                self.tolerating_done(|link| link.flush_writes())?;
+            }
             if !self.link.ready(to) {
+                refused = Some(p);
                 self.stats.link_waits += 1;
                 all_sent = false;
                 continue;

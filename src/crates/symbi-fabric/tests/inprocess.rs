@@ -1205,3 +1205,62 @@ fn a_grant_for_an_exchange_kind_the_point_does_not_carry_is_refused() {
     assert!(err.is_protocol() && format!("{err:?}").contains("exchange kind outside the table"), "{err:?}");
 }
 
+
+/// two endpoints over a real stream: every strip of a phase leaves in the pass that holds the
+/// peer's grant, and the receiver takes every strip that has arrived in one pass. the strips are
+/// payload frames, which the stream link carries one at a time per peer
+#[test]
+fn every_strip_of_a_phase_crosses_a_stream_in_one_pass_each_way() {
+    use std::net::{TcpListener, TcpStream};
+    use symbi_fabric::{HEADER_LEN, TcpLink};
+    const STRIPS: usize = 32;
+    const WORDS: usize = 64;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let theirs = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mine, _) = listener.accept().unwrap();
+    let arriving = theirs.try_clone().unwrap();
+    let (link_a, link_b) = (TcpLink::new(A, 2, WORDS * 8), TcpLink::new(B, 2, WORDS * 8));
+    link_a.attach(B, mine).unwrap();
+    link_b.attach(A, theirs).unwrap();
+    let lens = [WORDS; STRIPS];
+    let mut a = Fabric::new(link_a, A, S, 2, 1, &lens, vec![vec![0], vec![STRIPS as u32]]);
+    let mut b = Fabric::new(link_b, B, S, 2, 1, &lens, vec![vec![0], vec![0]]);
+    let e = epoch(0, 1, 0);
+    let ids: Vec<TransferId> = (0..STRIPS as u32).map(TransferId).collect();
+    for id in &ids {
+        a.pack(*id, |buf| buf.iter_mut().enumerate().for_each(|(ii, v)| *v = (id.0 as usize * WORDS + ii) as f64)).unwrap();
+    }
+    let sends: Vec<(TransferId, WorkerId)> = ids.iter().map(|id| (*id, B)).collect();
+    let receives: Vec<(TransferId, WorkerId)> = ids.iter().map(|id| (*id, A)).collect();
+    b.open(PhaseSpec { epoch: e, sends: &[], receives: &receives }).unwrap();
+    assert_eq!(b.progress().unwrap(), Progress::Pending);
+    a.open(PhaseSpec { epoch: e, sends: &sends, receives: &[] }).unwrap();
+    // the sender's passes until the grant has arrived: the strips leave together in that pass
+    let start = Instant::now();
+    loop {
+        let progress = a.progress().unwrap();
+        let sent = a.stats().halo_frames_sent;
+        assert!(sent == 0 || sent == STRIPS as u64, "{sent} of {STRIPS} strips left in one pass");
+        if sent > 0 {
+            assert_eq!(progress, Progress::Done, "the stream took every strip");
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "the grant never arrived");
+        std::thread::yield_now();
+    }
+    // every strip is in the receiver's socket before its next pass
+    let mut seen = vec![0u8; STRIPS * (HEADER_LEN + WORDS * 8)];
+    while arriving.peek(&mut seen).map_or(0, |n| n) < seen.len() {
+        assert!(start.elapsed() < Duration::from_secs(5), "the strips never arrived");
+        std::thread::yield_now();
+    }
+    assert_eq!(b.stats().halo_frames_received, 0);
+    assert_eq!(b.progress().unwrap(), Progress::Done, "one pass took {} of {STRIPS} strips", b.stats().halo_frames_received);
+    for id in &ids {
+        let want: Vec<f64> = (0..WORDS).map(|ii| (id.0 as usize * WORDS + ii) as f64).collect();
+        assert_eq!(b.payload(*id).unwrap(), &want[..]);
+        b.mark_unpacked(*id).unwrap();
+    }
+    a.close().unwrap();
+    b.close().unwrap();
+}
