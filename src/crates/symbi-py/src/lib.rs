@@ -9699,25 +9699,14 @@ fn validate_passive_scalar(cfg: &Config) -> Result<(), String> {
 /// frames touch
 const RUN_STACK_BYTES: usize = 512 * 1024 * 1024;
 
-/// run `f` on a thread of its own with `RUN_STACK_BYTES` of stack, the caller blocked until it
-/// returns; a panic on that thread resumes on the caller. the projection ledger the run booked on
-/// its thread becomes the caller's, where `projection_ledger_report` reads it
+/// run `f` on a thread with `RUN_STACK_BYTES` of stack, worker 0 of a thread pool that lives for
+/// this run, the caller blocked until it returns; a panic on that thread resumes on the caller.
+/// the run's kernels are dispatched from that thread, which starts each dispatch itself while
+/// the pool's other threads share it. the projection ledger the run booked on its thread becomes
+/// the caller's, where `projection_ledger_report` reads it
 fn on_run_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
-    let (value, (attempted, accepted)) = std::thread::scope(|scope| {
-        let run = std::thread::Builder::new()
-            .name("simbi-run".into())
-            .stack_size(RUN_STACK_BYTES)
-            .spawn_scoped(scope, || {
-                // the run's kernels are dispatched from this thread: as a worker of its own pool
-                // it starts each dispatch itself and the pool's other threads share it
-                symbi::symbi_exec::policy::work_in_own_pool();
-                (f(), symbi_sim::projection_ledger::ledger_report())
-            })
-            .expect("the run thread starts");
-        match run.join() {
-            Ok(done) => done,
-            Err(payload) => std::panic::resume_unwind(payload),
-        }
+    let (value, (attempted, accepted)) = symbi::symbi_exec::policy::march_in_own_pool("simbi-run", RUN_STACK_BYTES, || {
+        (f(), symbi_sim::projection_ledger::ledger_report())
     });
     symbi_sim::projection_ledger::ledger_adopt(attempted, accepted);
     value
@@ -9754,6 +9743,25 @@ mod run_stack_tests {
         let caught = std::panic::catch_unwind(|| on_run_stack(|| panic!("the run failed")));
         let payload = caught.expect_err("the panic reached the caller");
         assert_eq!(payload.downcast_ref::<&str>(), Some(&"the run failed"));
+    }
+
+    /// the run executes on worker 0 of its own pool, and the pool ends with the run: its
+    /// threads have ended and its registry is freed when the run returns and when it panics
+    #[test]
+    fn the_pool_of_a_run_ends_with_the_run() {
+        use symbi::symbi_exec::policy::{own_pool_threads, own_pools};
+        assert!(std::env::var("SYMBI_RUN_POOL").is_err(), "the switch is set; the gate would test nothing");
+        use symbi::symbi_exec::policy::pool_of_caller;
+        let inside = on_run_stack(|| (pool_of_caller().1, std::thread::current().name().map(str::to_owned)));
+        assert_eq!(inside, (true, Some("simbi-run".to_owned())));
+        let _ = std::panic::catch_unwind(|| on_run_stack(|| panic!("the run failed")));
+        // the other tests of this module run concurrently and each ends its own pool: the
+        // counts reach zero once all of them have returned
+        let start = std::time::Instant::now();
+        while (own_pools(), own_pool_threads()) != (0, 0) {
+            assert!(start.elapsed().as_secs() < 30, "{} pools and {} of their threads outlive their runs", own_pools(), own_pool_threads());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }
 
