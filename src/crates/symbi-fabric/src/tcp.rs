@@ -762,9 +762,11 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let link = TcpLink::new(WorkerId(0), 3, 64);
         let mut far = Vec::new();
+        let mut near = Vec::new();
         for peer in [1u32, 2] {
             let theirs = TcpStream::connect(addr).unwrap();
             let (mine, _) = listener.accept().unwrap();
+            near.push(mine.try_clone().unwrap());
             link.attach(WorkerId(peer), mine).unwrap();
             far.push(theirs);
         }
@@ -778,6 +780,15 @@ mod tests {
         let mut order = Vec::new();
         let mut payload = Vec::new();
         let start = std::time::Instant::now();
+        // the first drive finds both peers' bytes in the socket: every busy frame and the quiet
+        // peer's one have arrived before it runs
+        let mut seen = vec![0u8; busy.len()];
+        for (stream, want) in near.iter().zip([busy.len(), HEADER_LEN]) {
+            while stream.peek(&mut seen).map_or(0, |n| n) < want {
+                assert!(start.elapsed() < std::time::Duration::from_secs(5), "a peer's frames never arrived");
+                std::thread::yield_now();
+            }
+        }
         while order.len() < 51 {
             link.drive(WorkerId(0)).unwrap();
             while let Some((from, _)) = link.poll(WorkerId(0), &mut payload).unwrap() {
