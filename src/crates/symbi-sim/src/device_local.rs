@@ -242,6 +242,7 @@ pub fn mirror_store<Src: MemorySpace, Dst: MemoryStorage, const D: usize, const 
         ito_coefficients: None,
         ito_transport: None,
         primitives_recovered: copy_flag(&src.primitives_recovered),
+        primitive_halo_current: copy_flag(&src.primitive_halo_current),
         stage_input_captured: copy_flag(&src.stage_input_captured),
         time: src.time,
         dt: src.dt,
@@ -305,6 +306,7 @@ fn copy_clocks<A: MemoryStorage, B: MemoryStorage, const D: usize, const DOF: us
     to.severe_streak = from.severe_streak;
     to.primitives_loaded = from.primitives_loaded;
     to.primitives_recovered.store(from.primitives_recovered.load(Ordering::Relaxed), Ordering::Relaxed);
+    to.primitive_halo_current.store(from.primitive_halo_current.load(Ordering::Relaxed), Ordering::Relaxed);
     to.state_clock.store(from.state_clock.load(Ordering::Relaxed), Ordering::Relaxed);
 }
 

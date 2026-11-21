@@ -1,0 +1,207 @@
+// =============================================================================
+// stage_readiness.rs
+//
+// whether a stage operator may run on a store at the moment its stage opens,
+// ahead of its place in the stage pipeline, decided from what the operator
+// declares it consumes:
+// - each input names a field, the part of it read (interior or halo), the
+//   version of the value (the one the stage opens with, or the one a named
+//   phase of the stage leaves), and the reach of the read into the halo
+// - an input of the stage-entry version is in place at the stage's opening
+//   when every active phase the pipeline puts ahead of the operator leaves
+//   that part of that field as it is; the first phase that writes it is named
+// - the store's own facts close the decision: its interior primitives are
+//   recovered, and its primitive halo holds the neighbors' values of the
+//   exchange that followed the last recovery
+// an operator that declares nothing is held at its place.
+//
+// usage:
+//  let inputs = kernels.flux_inputs().ok_or(Declined::Undeclared)?;
+//  ready_at_stage_open(STAGE_PIPELINE, gates, PhaseKind::Flux, &inputs, facts)?;
+// =============================================================================
+use crate::stage::{FieldSet, Phase, PhaseKind};
+
+/// the part of a cell field a read or a write touches
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Part {
+    Interior,
+    Halo,
+}
+
+/// which value of a field an operator consumes
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Version {
+    /// the value the stage opens with
+    StageEntry,
+    /// the value the named phase of this stage leaves
+    After(PhaseKind),
+}
+
+/// one input of a stage operator
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StageInput {
+    pub field: FieldSet,
+    pub part: Part,
+    pub version: Version,
+    /// cells of the halo the read reaches, zero for an interior read
+    pub reach: u8,
+}
+
+/// the gates of a store's stage
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Gates {
+    pub additive: bool,
+    pub bodies: bool,
+    pub fofc: bool,
+    pub chi: bool,
+}
+
+/// what a store holds as its stage opens
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StoreFacts {
+    /// the interior primitives are recovered from the conserved fields
+    pub interior_recovered: bool,
+    /// the primitive halo holds the neighbors' values exchanged after the last recovery
+    pub halo_current: bool,
+}
+
+/// why an operator stays at its place in the pipeline
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Declined {
+    /// the operator declares no inputs
+    Undeclared,
+    /// the input is a value a phase of this stage produces
+    ProducedInStage(StageInput),
+    /// the named phase, ahead of the operator, writes the input
+    WrittenAhead(StageInput, &'static str),
+    /// the store's interior primitives are yet to be recovered
+    InteriorUnrecovered,
+    /// the store's primitive halo is behind its neighbors' interiors
+    HaloBehind(StageInput),
+}
+
+impl Declined {
+    /// the refusal in words
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Declined::Undeclared => "a tile's kernel set declares no inputs for its flux",
+            Declined::ProducedInStage(_) => "the flux consumes a value a phase of its own stage produces",
+            Declined::WrittenAhead(..) => "a phase ahead of the flux writes a field the flux reads",
+            Declined::InteriorUnrecovered => "a tile's interior primitives are yet to be recovered",
+            Declined::HaloBehind(_) => "a tile's primitive halo is behind its neighbors: the exchange after the last recovery has yet to complete",
+        }
+    }
+}
+
+/// the part of its written fields a phase touches: the ghost fill writes the halo, every other
+/// phase the interior
+fn written_part(phase: &Phase) -> Part {
+    if phase.kind == PhaseKind::GhostFill { Part::Halo } else { Part::Interior }
+}
+
+/// whether the operator of kind `kind`, consuming `inputs`, may run on a store holding `facts`
+/// as its stage opens, under the stage order `pipeline` and the store's `gates`
+pub fn ready_at_stage_open(pipeline: &[Phase], gates: Gates, kind: PhaseKind, inputs: &[StageInput], facts: StoreFacts) -> Result<(), Declined> {
+    let at = pipeline.iter().position(|phase| phase.kind == kind).expect("the pipeline holds the operator's phase");
+    for input in inputs {
+        assert!(pipeline[at].reads.contains(input.field), "the operator declares an input its phase does not read");
+        if input.version != Version::StageEntry {
+            return Err(Declined::ProducedInStage(*input));
+        }
+        let writer = pipeline[..at]
+            .iter()
+            .filter(|phase| phase.gate.active(gates.additive, gates.bodies, gates.fofc, gates.chi))
+            .find(|phase| phase.writes.meets(input.field) && written_part(phase) == input.part);
+        if let Some(phase) = writer {
+            return Err(Declined::WrittenAhead(*input, phase.name));
+        }
+    }
+    for input in inputs.iter().filter(|input| input.field.meets(FieldSet::PRIM)) {
+        match input.part {
+            Part::Interior if !facts.interior_recovered => return Err(Declined::InteriorUnrecovered),
+            Part::Halo if input.reach > 0 && !facts.halo_current => return Err(Declined::HaloBehind(*input)),
+            Part::Interior | Part::Halo => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stage::{Gate, STAGE_PIPELINE};
+
+    const READY: StoreFacts = StoreFacts { interior_recovered: true, halo_current: true };
+    const INTERIOR: StageInput = StageInput { field: FieldSet::PRIM, part: Part::Interior, version: Version::StageEntry, reach: 0 };
+    const HALO: StageInput = StageInput { field: FieldSet::PRIM, part: Part::Halo, version: Version::StageEntry, reach: 2 };
+    const FLUX: [StageInput; 2] = [INTERIOR, HALO];
+
+    fn every_gate() -> Vec<Gates> {
+        (0..16).map(|bits| Gates { additive: bits & 1 != 0, bodies: bits & 2 != 0, fofc: bits & 4 != 0, chi: bits & 8 != 0 }).collect()
+    }
+
+    /// the stage order with `phase` placed ahead of everything
+    fn with_ahead(phase: Phase) -> Vec<Phase> {
+        let mut pipeline = vec![phase];
+        pipeline.extend(STAGE_PIPELINE.iter().map(|ph| Phase { name: ph.name, kind: ph.kind, reads: ph.reads, writes: ph.writes, gate: ph.gate }));
+        pipeline
+    }
+
+    #[test]
+    fn the_flux_is_ready_at_the_opening_of_the_canonical_stage_under_every_gate() {
+        for gates in every_gate() {
+            assert_eq!(ready_at_stage_open(STAGE_PIPELINE, gates, PhaseKind::Flux, &FLUX, READY), Ok(()), "{gates:?}");
+            // the decision the fold made before the inputs were declared: no phase ahead of the
+            // flux writes a field its phase reads
+            assert!(crate::stage::flux_leads_the_stage());
+        }
+    }
+
+    #[test]
+    fn a_write_to_the_interior_primitives_ahead_of_the_flux_holds_it_at_its_place() {
+        let limiter = |gate| Phase { name: "limit_primitives", kind: PhaseKind::ChiUpdate, reads: FieldSet::PRIM, writes: FieldSet::PRIM, gate };
+        let pipeline = with_ahead(limiter(Gate::Always));
+        for gates in every_gate() {
+            assert_eq!(ready_at_stage_open(&pipeline, gates, PhaseKind::Flux, &FLUX, READY), Err(Declined::WrittenAhead(INTERIOR, "limit_primitives")));
+        }
+        // the write is seen only where its gate is active
+        let gated = with_ahead(limiter(Gate::PassiveScalar));
+        for gates in every_gate() {
+            let expected = if gates.chi { Err(Declined::WrittenAhead(INTERIOR, "limit_primitives")) } else { Ok(()) };
+            assert_eq!(ready_at_stage_open(&gated, gates, PhaseKind::Flux, &FLUX, READY), expected, "{gates:?}");
+        }
+    }
+
+    #[test]
+    fn a_ghost_fill_ahead_of_the_flux_holds_it_on_its_halo_input() {
+        let pipeline = with_ahead(Phase { name: "early_fill", kind: PhaseKind::GhostFill, reads: FieldSet::PRIM, writes: FieldSet::PRIM, gate: Gate::Always });
+        let gates = every_gate()[0];
+        assert_eq!(ready_at_stage_open(&pipeline, gates, PhaseKind::Flux, &FLUX, READY), Err(Declined::WrittenAhead(HALO, "early_fill")));
+        // an operator reading the interior alone is untouched by a halo write
+        assert_eq!(ready_at_stage_open(&pipeline, gates, PhaseKind::Flux, &[INTERIOR], READY), Ok(()));
+    }
+
+    #[test]
+    fn a_write_to_a_field_the_flux_leaves_unread_changes_nothing() {
+        let pipeline = with_ahead(Phase { name: "early_source", kind: PhaseKind::SourceApply, reads: FieldSet::CONS, writes: FieldSet::CONS, gate: Gate::Always });
+        for gates in every_gate() {
+            assert_eq!(ready_at_stage_open(&pipeline, gates, PhaseKind::Flux, &FLUX, READY), Ok(()));
+        }
+    }
+
+    #[test]
+    fn the_interior_and_the_halo_are_separate_prerequisites() {
+        let gates = every_gate()[0];
+        let behind = StoreFacts { halo_current: false, ..READY };
+        assert_eq!(ready_at_stage_open(STAGE_PIPELINE, gates, PhaseKind::Flux, &FLUX, behind), Err(Declined::HaloBehind(HALO)));
+        assert_eq!(ready_at_stage_open(STAGE_PIPELINE, gates, PhaseKind::Flux, &[INTERIOR], behind), Ok(()));
+        let unrecovered = StoreFacts { interior_recovered: false, ..READY };
+        assert_eq!(ready_at_stage_open(STAGE_PIPELINE, gates, PhaseKind::Flux, &FLUX, unrecovered), Err(Declined::InteriorUnrecovered));
+    }
+
+    #[test]
+    fn an_input_produced_within_the_stage_is_never_ready_at_its_opening() {
+        let recovered = StageInput { version: Version::After(PhaseKind::C2p), ..INTERIOR };
+        assert_eq!(ready_at_stage_open(STAGE_PIPELINE, every_gate()[0], PhaseKind::Flux, &[recovered], READY), Err(Declined::ProducedInStage(recovered)));
+    }
+}

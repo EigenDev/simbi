@@ -810,3 +810,29 @@ fn recoveries_finishing_out_of_order_report_each_stores_failure_in_store_order()
         }
     }
 }
+
+/// the adiabatic set declares what its flux consumes, and a store answers whether it may run
+/// as the stage opens: its recovery leaves the halo behind until the exchange that follows,
+/// and a set that declares nothing is held at its place
+#[test]
+fn a_stores_flux_is_ready_once_its_halo_follows_its_recovery() {
+    use symbi::regimes::substrate_newton::AdiabaticSubstrateKernelSet;
+    use symbi_sim::stage::{FieldSet, PhaseKind, STAGE_PIPELINE};
+    use symbi_sim::stage_readiness::{Declined, Gates, Part, StageInput, Version, ready_at_stage_open};
+    let tile = flow_tile(0);
+    let set = AdiabaticSubstrateKernelSet::<HostMemory, f64, 2>::new(GAMMA, 0.4, &tile.geom.allocated);
+    let store: &Store = &tile;
+    let inputs = KernelSet::<2, 2, HostMemory, f64>::flux_inputs(&set).expect("the adiabatic set declares its flux inputs");
+    let halo = StageInput { field: FieldSet::PRIM, part: Part::Halo, version: Version::StageEntry, reach: KernelSet::<2, 2, HostMemory, f64>::reconstruction_reach(&set) };
+    assert_eq!(inputs, vec![StageInput { field: FieldSet::PRIM, part: Part::Interior, version: Version::StageEntry, reach: 0 }, halo]);
+    assert!(halo.reach >= 2);
+    let gates = Gates { additive: KernelSet::<2, 2, HostMemory, f64>::has_additive_source(&set), bodies: store.has_bodies(), fofc: KernelSet::<2, 2, HostMemory, f64>::fofc_active(&set), chi: store.has_passive_scalar() };
+    let ready = || ready_at_stage_open(STAGE_PIPELINE, gates, PhaseKind::Flux, &inputs, store.stage_open_facts());
+    KernelSet::c2p(&set, store);
+    assert_eq!(ready(), Err(Declined::HaloBehind(halo)), "a recovery leaves the halo behind the interior");
+    store.mark_primitive_halo_current();
+    assert_eq!(ready(), Ok(()));
+    KernelSet::c2p(&set, store);
+    assert_eq!(ready(), Err(Declined::HaloBehind(halo)), "the next recovery leaves it behind again");
+    assert!(KernelSet::<2, 2, HostMemory, f64>::flux_inputs(&Recorder::new(false, false)).is_none());
+}

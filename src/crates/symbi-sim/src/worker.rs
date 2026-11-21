@@ -818,7 +818,12 @@ where
     L: Link,
 {
     let fields = field_lists(tiles, stores, n_tiles);
-    exchange_point_fields(exchange, &fields, devices, transport, fabric, point, step, attempt, deadline, spent)
+    exchange_point_fields(exchange, &fields, devices, transport, fabric, point, step, attempt, deadline, spent)?;
+    // every held tile's halo now holds its neighbors' primitives as they stand
+    for store in stores {
+        store.mark_primitive_halo_current();
+    }
+    Ok(())
 }
 
 /// one forward-euler stage of length `dt` over the held tiles, before the prime of a run that
@@ -1285,7 +1290,16 @@ where
         let fluxes: Option<Vec<_>> = if open { self.kernels.iter().map(|kernel| kernel.flux_apart()).collect() } else { None };
         let updates: Option<Vec<_>> = if open { self.kernels.iter().map(|kernel| kernel.godunov_apart()).collect() } else { None };
         let recoveries: Option<Vec<_>> = if open { self.kernels.iter().map(|kernel| kernel.c2p_apart()).collect() } else { None };
-        let chosen = plan(request(), facts, [fluxes.is_some(), updates.is_some(), recoveries.is_some()]);
+        // whether every tile may compute its flux now, from what its kernel set declares the
+        // flux consumes, the stage order under the tile's gates, and what the tile holds
+        let flux_ready = (0..self.stores.len()).try_for_each(|k| {
+            use crate::stage_readiness::{Declined, Gates, ready_at_stage_open};
+            let (store, kernel) = (self.stores[k], self.kernels[k]);
+            let gates = Gates { additive: kernel.has_additive_source(), bodies: store.has_bodies(), fofc: kernel.fofc_active(), chi: store.has_passive_scalar() };
+            let inputs = kernel.flux_inputs().ok_or(Declined::Undeclared)?;
+            ready_at_stage_open(crate::stage::STAGE_PIPELINE, gates, crate::stage::PhaseKind::Flux, &inputs, store.stage_open_facts())
+        });
+        let chosen = plan(request(), facts, [fluxes.is_some(), updates.is_some(), recoveries.is_some()], flux_ready.map_err(|declined| declined.reason()));
         self.plan = Some(chosen);
         if let (true, Some(fluxes)) = (chosen.flux, fluxes) {
             crate::stage::fold_fluxes_ahead(self.stores, &fluxes);

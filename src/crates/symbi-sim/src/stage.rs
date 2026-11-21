@@ -74,7 +74,7 @@ where
 
 /// the regime-independent data-flow sets a phase reads/writes; the fold
 /// asserts (debug) that a phase's reads were produced earlier in the stage.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FieldSet(u8);
 
 impl FieldSet {
@@ -95,7 +95,7 @@ impl FieldSet {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PhaseKind {
     SnapshotStage,
     WaveSpeeds,
@@ -128,7 +128,7 @@ pub enum Gate {
 
 impl Gate {
     #[inline]
-    fn active(self, additive: bool, bodies: bool, fofc: bool, chi: bool) -> bool {
+    pub(crate) fn active(self, additive: bool, bodies: bool, fofc: bool, chi: bool) -> bool {
         match self {
             Gate::Always => true,
             Gate::AdditiveSource => additive,
@@ -452,7 +452,7 @@ where
 
 /// whether the face flux may run ahead of the span that opens a stage: every phase the pipeline
 /// places before it leaves the fields it reads as they are
-fn flux_leads_the_stage() -> bool {
+pub(crate) fn flux_leads_the_stage() -> bool {
     let at = STAGE_PIPELINE.iter().position(|ph| ph.kind == PhaseKind::Flux).expect("the pipeline has a flux phase");
     let reads = STAGE_PIPELINE[at].reads;
     STAGE_PIPELINE[..at].iter().all(|ph| !ph.writes.meets(reads))

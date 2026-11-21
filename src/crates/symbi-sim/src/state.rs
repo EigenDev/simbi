@@ -2452,6 +2452,10 @@ pub struct FieldStore<
     /// seeded store would find zeros and no error, so anything that consumes primitives
     /// outside the evolve loop checks this first.
     pub primitives_recovered: std::sync::atomic::AtomicBool,
+    /// whether the primitive halo holds the neighbors' values of the exchange that followed the
+    /// last recovery. the recovery of this store clears it, every store of a level recovering
+    /// in the same stage, and the exchange of the primitives across the cuts sets it
+    pub primitive_halo_current: std::sync::atomic::AtomicBool,
     /// whether the stage-input snapshot holds a captured state rather than the zeros it was
     /// allocated with. a source evaluated against zeros contributes nothing and says nothing.
     pub stage_input_captured: std::sync::atomic::AtomicBool,
@@ -2600,6 +2604,23 @@ impl<const NDIM: usize, const DOF: usize, Mem: MemoryStorage, Sc: Scalar + Order
     pub fn mark_primitives_recovered(&self) {
         self.primitives_recovered
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.primitive_halo_current.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// record that the primitive halo holds the neighbors' values exchanged after the last
+    /// recovery
+    #[inline]
+    pub fn mark_primitive_halo_current(&self) {
+        self.primitive_halo_current.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// what the store holds for an operator that would run as its stage opens
+    #[inline]
+    pub fn stage_open_facts(&self) -> crate::stage_readiness::StoreFacts {
+        crate::stage_readiness::StoreFacts {
+            interior_recovered: self.has_recovered_primitives(),
+            halo_current: self.primitive_halo_current.load(std::sync::atomic::Ordering::Relaxed),
+        }
     }
 
     /// whether the primitive fields have been recovered from the conserved fields at
@@ -3537,6 +3558,7 @@ where
                 // seeding writes the conserved state; the primitives stay meaningless
                 // until the recovery has run.
                 primitives_recovered: std::sync::atomic::AtomicBool::new(false),
+                primitive_halo_current: std::sync::atomic::AtomicBool::new(false),
                 stage_input_captured: std::sync::atomic::AtomicBool::new(false),
                 censuses: Vec::new(),
                 time: 0.0,

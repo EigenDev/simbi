@@ -102,9 +102,13 @@ pub fn held_in_tile_order(request: Request, facts: &Facts) -> Option<&'static st
 }
 
 /// the plan for `facts`, given which of the flux, the conserved update and the recovery every
-/// tile's kernel set hands over (`hands`, in that order)
-pub fn plan(request: Request, facts: Facts, hands: [bool; 3]) -> TilePlan {
+/// tile's kernel set hands over (`hands`, in that order) and whether every tile may compute its
+/// flux as the stage opens (`flux_ready`, the refusal in words otherwise)
+pub fn plan(request: Request, facts: Facts, hands: [bool; 3], flux_ready: Result<(), &'static str>) -> TilePlan {
     if let Some(reason) = held_in_tile_order(request, &facts) {
+        return TilePlan::tile_order(facts, reason);
+    }
+    if let (true, Err(reason)) = (hands[0], flux_ready) {
         return TilePlan::tile_order(facts, reason);
     }
     let asked = match request {
@@ -132,10 +136,10 @@ mod tests {
 
     #[test]
     fn several_host_tiles_on_several_threads_run_together() {
-        let chosen = plan(Request::Auto, MANY, [true; 3]);
+        let chosen = plan(Request::Auto, MANY, [true; 3], Ok(()));
         assert!(chosen.flux && chosen.update && chosen.recovery);
         assert_eq!((chosen.name(), chosen.phases().as_str()), ("tiles-together", "flux+update+recovery"));
-        assert_eq!(plan(Request::Auto, Facts { tiles: 2, pool_threads: 2, host: true }, [true; 3]).phases(), "flux+update+recovery");
+        assert_eq!(plan(Request::Auto, Facts { tiles: 2, pool_threads: 2, host: true }, [true; 3], Ok(())).phases(), "flux+update+recovery");
     }
 
     #[test]
@@ -147,7 +151,7 @@ mod tests {
             (Request::Auto, Facts { host: false, ..MANY }),
             (Request::TileOrder, MANY),
         ] {
-            let chosen = plan(request, facts, [true; 3]);
+            let chosen = plan(request, facts, [true; 3], Ok(()));
             assert_eq!((chosen.name(), chosen.phases().as_str()), ("tile-order", "none"), "{request:?} {facts:?}");
             assert_eq!(Some(chosen.reason), held_in_tile_order(request, &facts));
         }
@@ -155,19 +159,25 @@ mod tests {
 
     #[test]
     fn an_operator_runs_together_only_when_the_one_before_it_does() {
-        assert_eq!(plan(Request::Auto, MANY, [true, false, true]).phases(), "flux");
-        assert_eq!(plan(Request::Auto, MANY, [true, true, false]).phases(), "flux+update");
-        assert_eq!(plan(Request::Auto, MANY, [false, true, true]).phases(), "none");
-        assert_eq!(plan(Request::Through(1), MANY, [true; 3]).phases(), "flux");
-        assert_eq!(plan(Request::Through(2), MANY, [true; 3]).phases(), "flux+update");
-        assert_eq!(plan(Request::Through(3), MANY, [true; 3]), TilePlan { ..plan(Request::Auto, MANY, [true; 3]) });
+        assert_eq!(plan(Request::Auto, MANY, [true, false, true], Ok(())).phases(), "flux");
+        assert_eq!(plan(Request::Auto, MANY, [true, true, false], Ok(())).phases(), "flux+update");
+        assert_eq!(plan(Request::Auto, MANY, [false, true, true], Ok(())).phases(), "none");
+        assert_eq!(plan(Request::Through(1), MANY, [true; 3], Ok(())).phases(), "flux");
+        assert_eq!(plan(Request::Through(2), MANY, [true; 3], Ok(())).phases(), "flux+update");
+        assert_eq!(plan(Request::Through(3), MANY, [true; 3], Ok(())), TilePlan { ..plan(Request::Auto, MANY, [true; 3], Ok(())) });
+    }
+
+    #[test]
+    fn a_flux_held_at_its_place_keeps_every_operator_in_tile_order() {
+        let held = plan(Request::Auto, MANY, [true; 3], Err("the halo is behind"));
+        assert_eq!((held.name(), held.phases().as_str(), held.reason), ("tile-order", "none", "the halo is behind"));
     }
 
     #[test]
     fn every_plan_states_its_reason() {
         let mut reasons = std::collections::BTreeSet::new();
         for hands in [[true; 3], [true, false, false], [true, true, false], [false; 3]] {
-            reasons.insert(plan(Request::Auto, MANY, hands).reason);
+            reasons.insert(plan(Request::Auto, MANY, hands, Ok(())).reason);
         }
         assert_eq!(reasons.len(), 4);
         assert!(reasons.iter().all(|reason| !reason.is_empty()));

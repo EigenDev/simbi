@@ -377,6 +377,13 @@ where
         None
     }
 
+    /// what `flux` consumes of the store: each field, the part of it, the version of the value
+    /// and the reach into the halo. `None` where the set declares nothing, and its flux is
+    /// then held at its place in the stage
+    fn flux_inputs(&self) -> Option<Vec<crate::stage_readiness::StageInput>> {
+        None
+    }
+
     /// `godunov_stage` as a value that owns everything it reads besides the store, for a thread
     /// other than the one holding this set: the same operation, bit for bit. `None` where the
     /// update reads state this set alone holds

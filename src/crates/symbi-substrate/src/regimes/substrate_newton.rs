@@ -565,6 +565,18 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
         Some(Box::new(move |sim, dir| read.flux(sim, dir)))
     }
 
+    fn flux_inputs(&self) -> Option<Vec<symbi_sim::stage_readiness::StageInput>> {
+        use symbi_sim::stage::FieldSet;
+        use symbi_sim::stage_readiness::{Part, StageInput, Version};
+        // the primitives the stage opens with: each cell's own, and its neighbors' as far as the
+        // face reconstruction reaches, into the halo beside a tile's edge
+        let reach = <Self as KernelSet<D, DOF, Mem, Sc>>::reconstruction_reach(self);
+        Some(vec![
+            StageInput { field: FieldSet::PRIM, part: Part::Interior, version: Version::StageEntry, reach: 0 },
+            StageInput { field: FieldSet::PRIM, part: Part::Halo, version: Version::StageEntry, reach },
+        ])
+    }
+
     fn godunov_apart(&self) -> Option<symbi_sim::substrate_seam::UpdateApart<D, DOF, Mem, Sc>> {
         // the update fused with a runtime source or with the bodies reads a compiled kernel this
         // set holds. without a runtime source the fused body kernel is taken on request alone
