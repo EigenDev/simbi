@@ -15409,10 +15409,20 @@ where
                 );
                 let _ = std::io::stderr().write_all(line.as_bytes());
             }
-            if symbi_sim::driver::concurrent_flux() {
+            // the schedule this worker chose for its tile-local operators and why, on request
+            if let (true, Some(plan)) = (std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1"), report.tile_plan) {
                 let line = format!(
-                    "SIMBI launch concurrent flux: worker={}/{} stages={} updates={} recoveries={}\n",
-                    launch.worker, launch.workers, report.flux_stages_together, report.update_stages_together, report.recovery_stages_together
+                    "SIMBI plan: worker={}/{} tiles={} pool_threads={} schedule={} phases={} stages={} updates={} recoveries={} reason: {}\n",
+                    launch.worker,
+                    launch.workers,
+                    plan.facts.tiles,
+                    plan.facts.pool_threads,
+                    plan.name(),
+                    plan.phases(),
+                    report.flux_stages_together,
+                    report.update_stages_together,
+                    report.recovery_stages_together,
+                    plan.reason
                 );
                 let _ = std::io::stderr().write_all(line.as_bytes());
             }

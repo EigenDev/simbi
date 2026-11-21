@@ -10,6 +10,7 @@
 # usage:
 #   launch_config(args, argv)
 # =============================================================================
+import os
 import sys
 from argparse import Namespace
 from typing import Optional, Sequence
@@ -27,6 +28,9 @@ from simbi.simulation.launcher import (
 from simbi.simulation.problem import ConfigError
 
 from ..run.executor import _discover_problem_classes
+
+# set for every worker of a launch asked to explain its plan
+EXPLAIN_PLAN = "SIMBI_EXPLAIN_PLAN"
 
 
 def _build_problem(args: Namespace, argv: Optional[Sequence[str]]):
@@ -77,6 +81,9 @@ def _run_worker_role(args: Namespace, problem, worker: int, workers: int, owner,
 
 
 def launch_config(args: Namespace, argv: Optional[Sequence[str]] = None) -> None:
+    if args.explain_plan:
+        # read by this process in the worker role and inherited by the workers a launcher spawns
+        os.environ[EXPLAIN_PLAN] = "1"
     if args.worker is not None and args.owner is not None:
         # the worker role as the local launcher spawns it: every parameter on the command
         # line. the launcher forwards its whole command line, the layout flag included, so

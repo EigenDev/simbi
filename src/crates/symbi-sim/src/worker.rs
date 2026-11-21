@@ -137,6 +137,8 @@ pub struct WorkerReport {
     pub exchange_profile: Option<crate::plan_exchange::ExchangeProfile>,
     /// the halo exchanges a test fault held this worker ahead of
     pub exchange_holds: u64,
+    /// how this worker ran the tile-local operators of its stages, and why
+    pub tile_plan: Option<crate::tile_schedule::TilePlan>,
     /// stages whose face fluxes this worker computed one tile to a pool thread
     pub flux_stages_together: u64,
     /// stages whose conserved updates this worker made one tile to a pool thread
@@ -1234,8 +1236,8 @@ where
     injected: Option<[isize; D]>,
     /// a test fault rejects this stage
     forced: bool,
-    /// compute the stage's face fluxes one tile to a pool thread
-    flux_together: bool,
+    /// the schedule this stage's tile-local operators took, once chosen
+    plan: Option<crate::tile_schedule::TilePlan>,
     /// whether this stage's face fluxes were computed that way
     fluxed_together: bool,
     /// whether this stage's conserved updates were made one tile to a pool thread
@@ -1269,41 +1271,46 @@ where
         self.stores.len()
     }
 
-    // the face fluxes of every tile together, where each tile's kernel set hands its flux over:
-    // the marks, the exchanges, the agreements and the receipts stay on this thread in tile order
+    // the schedule of the stage's tile-local operators, chosen from the worker's tiles, its pool
+    // and the operators each tile's kernel set hands over. operators run with the tiles together
+    // leave the marks, the exchanges, the agreements and the receipts on this thread in tile order
     fn ahead_of_marks(&mut self) -> Result<(), WorkerError> {
-        if !self.flux_together {
-            return Ok(());
-        }
-        let fluxes: Option<Vec<_>> = self.kernels.iter().map(|kernel| kernel.flux_apart()).collect();
-        if let Some(fluxes) = fluxes {
+        use crate::tile_schedule::{Facts, held_in_tile_order, plan, request};
+        let facts = Facts {
+            tiles: self.stores.len(),
+            pool_threads: symbi_exec::policy::pool_of_caller().0,
+            host: M::IS_HOST_RESIDENT && !M::IS_DEVICE_ACCESSIBLE,
+        };
+        let open = held_in_tile_order(request(), &facts).is_none();
+        let fluxes: Option<Vec<_>> = if open { self.kernels.iter().map(|kernel| kernel.flux_apart()).collect() } else { None };
+        let updates: Option<Vec<_>> = if open { self.kernels.iter().map(|kernel| kernel.godunov_apart()).collect() } else { None };
+        let recoveries: Option<Vec<_>> = if open { self.kernels.iter().map(|kernel| kernel.c2p_apart()).collect() } else { None };
+        let chosen = plan(request(), facts, [fluxes.is_some(), updates.is_some(), recoveries.is_some()]);
+        self.plan = Some(chosen);
+        if let (true, Some(fluxes)) = (chosen.flux, fluxes) {
             crate::stage::fold_fluxes_ahead(self.stores, &fluxes);
             self.fluxed_together = true;
         }
         // each tile in order through every phase before its update, the updates together, and
         // the marks then fold each tile from the phase after its update
-        let updates: Option<Vec<_>> =
-            if crate::driver::concurrent_update() { self.kernels.iter().map(|kernel| kernel.godunov_apart()).collect() } else { None };
-        if let Some(updates) = updates {
+        if let (true, Some(updates)) = (chosen.update, updates) {
             for k in 0..self.stores.len() {
                 let (store, kernel, args, hook) = (self.stores[k], self.kernels[k], self.args, &mut *self.stage_hook);
                 crate::stage::fold_stage_before_update(store, kernel, args, &mut |hp| hook(k, store, hp, args));
             }
             crate::stage::fold_updates_ahead(self.stores, &updates, self.args);
             self.updated_together = true;
-            // each tile in order from the phase after its update through its sources, its stage
-            // hook and its extrema, the recoveries together, and the marks then read each tile's
-            // recovery status in tile order
-            let recoveries: Option<Vec<_>> =
-                if crate::driver::concurrent_recovery() { self.kernels.iter().map(|kernel| kernel.c2p_apart()).collect() } else { None };
-            if let Some(recoveries) = recoveries {
-                for k in 0..self.stores.len() {
-                    let (store, kernel, args, hook) = (self.stores[k], self.kernels[k], self.args, &mut *self.stage_hook);
-                    crate::stage::fold_stage_before_recovery(store, kernel, args, &mut |hp| hook(k, store, hp, args));
-                }
-                crate::stage::fold_recoveries_ahead(self.stores, &recoveries);
-                self.recovered_together = true;
+        }
+        // each tile in order from the phase after its update through its sources, its stage
+        // hook and its extrema, the recoveries together, and the marks then read each tile's
+        // recovery status in tile order
+        if let (true, Some(recoveries)) = (chosen.recovery, recoveries) {
+            for k in 0..self.stores.len() {
+                let (store, kernel, args, hook) = (self.stores[k], self.kernels[k], self.args, &mut *self.stage_hook);
+                crate::stage::fold_stage_before_recovery(store, kernel, args, &mut |hp| hook(k, store, hp, args));
             }
+            crate::stage::fold_recoveries_ahead(self.stores, &recoveries);
+            self.recovered_together = true;
         }
         Ok(())
     }
@@ -1909,12 +1916,23 @@ where
                 attempt,
                 injected,
                 forced: attempt == 0 && cfg.injection.reject_at.contains(&(iter, stage.index)),
-                flux_together: crate::driver::concurrent_flux() && kernels.len() > 1 && M::IS_HOST_RESIDENT && !M::IS_DEVICE_ACCESSIBLE,
+                plan: None,
                 fluxed_together: false,
                 updated_together: false,
                 recovered_together: false,
             };
             let agreed = crate::collective_stage::collective_stage(&mut level_stage)?;
+            // a stage whose tiles share an axis ring folds in two spans around the ring's
+            // reconciliation and chooses no schedule of its own
+            let ring_plan = || {
+                let facts = crate::tile_schedule::Facts {
+                    tiles: kernels.len(),
+                    pool_threads: symbi_exec::policy::pool_of_caller().0,
+                    host: M::IS_HOST_RESIDENT && !M::IS_DEVICE_ACCESSIBLE,
+                };
+                crate::tile_schedule::TilePlan::tile_order(facts, "the tiles share an axis ring, reconciled between the stage's edge EMF and its curl")
+            };
+            report.tile_plan.get_or_insert(level_stage.plan.unwrap_or_else(ring_plan));
             report.flux_stages_together += u64::from(level_stage.fluxed_together);
             report.update_stages_together += u64::from(level_stage.updated_together);
             report.recovery_stages_together += u64::from(level_stage.recovered_together);

@@ -68,6 +68,13 @@ def setup_parser(subparsers) -> None:
         default=False,
         help="show the problem's configurable flags without running",
     )
+    bounded.add_argument(
+        "--explain-plan",
+        action="store_true",
+        dest="explain_plan",
+        default=False,
+        help="each worker reports the schedule it chose for its tiles, and why, when its run ends",
+    )
     # the worker role: set by the launcher on the processes it spawns
     worker = parser.add_argument_group("worker role (set by the launcher)")
     worker.add_argument("--worker", dest="worker", type=int, default=None, help="this worker's id")

@@ -620,7 +620,7 @@ def test_a_correction_books_the_same_receipts_under_both_merges(tmp_path: Path) 
 
 
 def _place(out: Path, run: str, owner: list[int], cuts: list[list[int]], orbits: float = 0.008, checkpoint: Path | None = None,
-           inject: str | None = None, switches: dict[str, str] | None = None, stderr: list[str] | None = None,
+           inject: str | None = None, switches: dict[str, str] | None = None, flags: list[str] | None = None, stderr: list[str] | None = None,
            ) -> tuple[Path, dict[int, list[int]], dict[int, tuple[int, int, int]], set[str]]:
     """the torus of `_run` through `simbi launch --layout`, the layout file naming the worker of
     each tile: tile `k` on worker `owner[k]`. returns the output directory, the tiles each worker
@@ -635,10 +635,10 @@ def _place(out: Path, run: str, owner: list[int], cuts: list[list[int]], orbits:
         args += ["--checkpoint", str(checkpoint)]
     env = ph.environment(inject=inject, opt_in=True)
     env.pop("SYMBI_RECEIPT_MERGE", None)
-    env.pop("SYMBI_CONCURRENT_FLUX", None)
-    env.pop("SYMBI_CONCURRENT_GODUNOV", None)
-    env.pop("SYMBI_CONCURRENT_C2P", None)
+    env.pop("SYMBI_TILE_SCHEDULE", None)
+    env.pop("SIMBI_EXPLAIN_PLAN", None)
     env.update(switches or {})
+    args += flags or []
     done = ph.launch(TORUS, out, workers, cuts=cuts, owner=owner, args=args, env=env, timeout=600)
     assert sorted(done.exits) == list(range(workers)) and all(code == 0 for code in done.exits.values()), f"worker exit codes {done.exits}"
     if stderr is not None:
@@ -719,31 +719,44 @@ def test_the_state_and_receipts_follow_the_grid_under_any_assignment_of_tiles_to
         ("rejected", "reject:1:40:0"),
     ],
 )
-@pytest.mark.parametrize("phases", [1, 2, 3], ids=["fluxes", "fluxes-and-updates", "fluxes-updates-and-recoveries"])
-def test_fluxes_computed_one_tile_to_a_thread_leave_the_state_and_receipts_of_tile_order(tmp_path: Path, case: str, inject: str, phases: int) -> None:
+@pytest.mark.parametrize("schedule", ["flux", "flux+update", "together", None], ids=["fluxes", "fluxes-and-updates", "fluxes-updates-and-recoveries", "chosen"])
+def test_fluxes_computed_one_tile_to_a_thread_leave_the_state_and_receipts_of_tile_order(tmp_path: Path, case: str, inject: str, schedule: str | None) -> None:
     """a worker holding three uneven tiles computes each stage's face fluxes one tile to a pool
-    thread, and on request makes the stage's conserved updates and its recoveries the same way; every checkpoint's
-    fields, receipts, attempted totals and correction counts are the ones the same launch leaves
-    with every tile folded in order, through a corrected and through a rejected step"""
+    thread, and makes the stage's conserved updates and its recoveries the same way, as far as
+    the schedule named allows and, with none named, as the worker itself chooses; every
+    checkpoint's fields, receipts, attempted totals and correction counts are the ones the same
+    launch leaves with every tile folded in order, through a corrected and through a rejected
+    step"""
     import re
 
     from spb_torus_analysis import read
 
     cuts, owner = [[25], [9]], [0, 0, 0, 1]
     in_order_log, together_log = [], []
-    in_order, held, _, _ = _place(tmp_path / "in-order", "N", owner, cuts, inject=inject, stderr=in_order_log)
+    explain = {"SIMBI_EXPLAIN_PLAN": "1"}
+    in_order, held, _, _ = _place(tmp_path / "in-order", "N", owner, cuts, inject=inject, switches=explain | {"SYMBI_TILE_SCHEDULE": "order"}, stderr=in_order_log)
     assert held == {0: [0, 1, 2], 1: [3]}, f"the workers hold {held}"
-    names_of = ["SYMBI_CONCURRENT_FLUX", "SYMBI_CONCURRENT_GODUNOV", "SYMBI_CONCURRENT_C2P"]
-    switches = {name: "1" for name in names_of[:phases]}
-    together, held, _, _ = _place(tmp_path / "together", "N", owner, cuts, inject=inject, switches=switches, stderr=together_log)
+    # a named schedule is set in the workers' environment; the worker's own choice is asked to
+    # explain itself on the launcher's command line
+    if schedule is None:
+        together, held, _, _ = _place(tmp_path / "together", "N", owner, cuts, inject=inject, flags=["--explain-plan"], stderr=together_log)
+    else:
+        together, held, _, _ = _place(tmp_path / "together", "N", owner, cuts, inject=inject, switches=explain | {"SYMBI_TILE_SCHEDULE": schedule}, stderr=together_log)
     assert held == {0: [0, 1, 2], 1: [3]}, f"the workers hold {held}"
-    line = r"SIMBI launch concurrent flux: worker=(\d+)/\d+ stages=(\d+) updates=(\d+) recoveries=(\d+)"
-    assert not re.findall(line, in_order_log[0]), "the launch in tile order reported fluxes computed together"
-    stages = {int(worker): int(count) for worker, count, _, _ in re.findall(line, together_log[0])}
-    updated = {int(worker): int(count) for worker, _, count, _ in re.findall(line, together_log[0])}
-    recovered = {int(worker): int(count) for worker, _, _, count in re.findall(line, together_log[0])}
+    line = r"SIMBI plan: worker=(\d+)/\d+ tiles=(\d+) pool_threads=\d+ schedule=(\S+) phases=(\S+) stages=(\d+) updates=(\d+) recoveries=(\d+) reason: (.+)"
+    ordered = {int(found[0]): found[1:] for found in re.findall(line, in_order_log[0])}
+    assert {worker: found[:6] for worker, found in ordered.items()} == {0: ("3", "tile-order", "none", "0", "0", "0"), 1: ("1", "tile-order", "none", "0", "0", "0")}, f"the launch in tile order planned {ordered}"
+    assert all("requested" in found[6] for found in ordered.values()), f"the reasons of the launch in tile order: {ordered}"
+    plans = {int(found[0]): found[1:] for found in re.findall(line, together_log[0])}
+    assert sorted(plans) == [0, 1], f"the workers' plans: {plans}"
+    phases = {"flux": 1, "flux+update": 2, "together": 3, None: 3}[schedule]
+    assert plans[0][:3] == ("3", "tiles-together", "+".join(["flux", "update", "recovery"][:phases])), f"worker 0 planned {plans[0]}"
+    assert plans[1][:3] == ("1", "tile-order", "none") and "one tile" in plans[1][6], f"worker 1 planned {plans[1]}"
+    stages = {worker: int(found[3]) for worker, found in plans.items()}
+    updated = {worker: int(found[4]) for worker, found in plans.items()}
+    recovered = {worker: int(found[5]) for worker, found in plans.items()}
     # the updates, and the recoveries, were made together at every stage whose fluxes were, where
-    # the launch asks
+    # the schedule reaches them
     assert updated == ({0: stages.get(0), 1: 0} if phases >= 2 else {0: 0, 1: 0}), f"stages with updates made together, by worker: {updated}"
     assert recovered == ({0: stages.get(0), 1: 0} if phases >= 3 else {0: 0, 1: 0}), f"stages with recoveries made together, by worker: {recovered}"
     # the worker holding three tiles computed every stage's fluxes together, over several pool
