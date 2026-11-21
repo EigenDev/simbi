@@ -423,6 +423,13 @@ pub enum FusionError {
         a: Option<TileSpec>,
         b: Option<TileSpec>,
     },
+    /// the two kernels bind one input name to different fields. the fused graph holds one
+    /// parameter per name, so the pair fuses once the names differ.
+    BindingConflict { key: String, a: String, b: String },
+    /// one kernel updates `field` in place and the other reads a neighboring cell of it. a
+    /// fused launch over shared storage leaves the version that read sees to the schedule, so
+    /// the pair runs as two launches or reads a separate copy.
+    InPlaceNeighborRead { field: String },
     /// the splice pass returned an error. carries the inner reason.
     Splice(String),
 }
@@ -449,6 +456,12 @@ impl std::fmt::Display for FusionError {
             ),
             FusionError::TileSpecMismatch { a, b } => {
                 write!(f, "fuse: tile-spec mismatch — a={a:?}, b={b:?}")
+            }
+            FusionError::BindingConflict { key, a, b } => {
+                write!(f, "fuse: input `{key}` is bound to `{a}` in one kernel and `{b}` in the other")
+            }
+            FusionError::InPlaceNeighborRead { field } => {
+                write!(f, "fuse: one kernel updates `{field}` in place and the other reads a neighboring cell of it")
             }
             FusionError::Splice(e) => write!(f, "fuse: splice failed: {e}"),
         }
@@ -1016,6 +1029,14 @@ pub fn try_fuse(a: KernelProgram, b: KernelProgram) -> Result<KernelProgram, Fus
     // the fused pair is re-sealed into one program at the end.
     let a_fx = a.effects();
     let b_fx = b.effects();
+    // a field one kernel holds in place and the other reads: the reader's measured reach
+    // decides the pair, so both programs are kept for that measurement
+    let shares_in_place = a_fx.dependences_into(&b_fx).iter().any(|dep| match dep {
+        crate::effects::Dependence::Raw { resource } => a_fx.in_place().any(|held| held == resource),
+        crate::effects::Dependence::War { resource } => b_fx.in_place().any(|held| held == resource),
+        crate::effects::Dependence::Waw { .. } => false,
+    });
+    let measured = shares_in_place.then(|| (a.clone(), b.clone()));
     let KernelProgram {
         kernel: a,
         writes: a_writes,
@@ -1053,6 +1074,20 @@ pub fn try_fuse(a: KernelProgram, b: KernelProgram) -> Result<KernelProgram, Fus
         });
     }
 
+    // law: one binding per input name. the fused graph holds one parameter per name, so a name
+    // the two kernels bind to different fields has no single meaning in it.
+    for (key, bind_b) in b.field_inputs.iter() {
+        if let Some((_, bind_a)) = a.field_inputs.iter().find(|(key_a, _)| key_a == key) {
+            if bind_a != bind_b {
+                return Err(FusionError::BindingConflict {
+                    key: key.as_str().to_string(),
+                    a: bind_a.name(),
+                    b: bind_b.name(),
+                });
+            }
+        }
+    }
+
     // the data dependences from a into b, named per shared resource.
     let deps = a_fx.dependences_into(&b_fx);
 
@@ -1080,6 +1115,27 @@ pub fn try_fuse(a: KernelProgram, b: KernelProgram) -> Result<KernelProgram, Fus
     // same `FieldRef` cannot evade dependency detection.
     let a_inplace: HashSet<&crate::effects::Resource> = a_fx.in_place().collect();
     let b_inplace: HashSet<&crate::effects::Resource> = b_fx.in_place().collect();
+    // the shared pre-state holds for a reader at the cell center: the fused cell reads its own
+    // old value ahead of its own write. a reader of a neighboring cell shares storage with that
+    // cell's write, and which version it sees is left to the launch's schedule.
+    let reads_center_alone = |reader: &crate::effects::Effects, resource: &crate::effects::Resource| {
+        use crate::effects::ReadFootprint;
+        use crate::passes::stencil_reach::AxisReach;
+        reader.reads().filter(|(read, _)| *read == resource).all(|(_, footprint)| match footprint {
+            ReadFootprint::Point => true,
+            ReadFootprint::Bounded(reach) => reach.0.iter().all(|axis| *axis == AxisReach::Bounded(0)),
+            ReadFootprint::Unbounded => false,
+        })
+    };
+    // each program's reads with their measured reach; the manifest's own effects, whose reads
+    // are all unbounded, where no in-place field is shared and the reach decides nothing
+    let (a_reach, b_reach) = match measured {
+        Some((a, b)) => (
+            crate::effects::AnalyzedKernelProgram::analyze(a).effects().clone(),
+            crate::effects::AnalyzedKernelProgram::analyze(b).effects().clone(),
+        ),
+        None => (a_fx.clone(), b_fx.clone()),
+    };
     // a writes X, b reads X: a read-after-write hazard unless a holds X in place.
     for dep in &deps {
         if let crate::effects::Dependence::Raw { resource } = dep {
@@ -1088,6 +1144,9 @@ pub fn try_fuse(a: KernelProgram, b: KernelProgram) -> Result<KernelProgram, Fus
                     written: resource.name(),
                     read: resource.name(),
                 });
+            }
+            if !reads_center_alone(&b_reach, resource) {
+                return Err(FusionError::InPlaceNeighborRead { field: resource.name() });
             }
         }
     }
@@ -1099,6 +1158,9 @@ pub fn try_fuse(a: KernelProgram, b: KernelProgram) -> Result<KernelProgram, Fus
                     written: resource.name(),
                     read: resource.name(),
                 });
+            }
+            if !reads_center_alone(&a_reach, resource) {
+                return Err(FusionError::InPlaceNeighborRead { field: resource.name() });
             }
         }
     }
@@ -1976,6 +2038,62 @@ mod fusion_laws {
         });
         let writes = vec![KernelWrite::new(out_key, out_path, root)];
         (kern, writes)
+    }
+
+    // one local input name bound to two fields: each kernel's output reads its own field, so the
+    // pair is refused with both bindings named, where a merge by name would read one field twice
+    #[test]
+    fn fusion_refuses_one_input_name_bound_to_two_fields() {
+        let g = interior_grade();
+        let (ka, wa) = doubler("u", "p.density", "out1", "p.out1", g.clone());
+        let (kb, wb) = doubler("u", "p.pressure", "out2", "p.out2", g.clone());
+        match try_fuse(KernelProgram::new(ka, wa), KernelProgram::new(kb, wb)) {
+            Err(FusionError::BindingConflict { key, a, b }) => {
+                assert_eq!((key.as_str(), a.as_str(), b.as_str()), ("u", "p.density", "p.pressure"));
+            }
+            other => panic!("expected a binding conflict, got {:?}", other.map(|p| p.kernel().field_inputs().to_vec())),
+        }
+        // the same pair under distinct local names keeps both bindings and both roots
+        let (ka, wa) = doubler("u", "p.density", "out1", "p.out1", g.clone());
+        let (kb, wb) = doubler("v", "p.pressure", "out2", "p.out2", g.clone());
+        let fused = try_fuse(KernelProgram::new(ka, wa), KernelProgram::new(kb, wb)).expect("distinct names fuse");
+        let bound: Vec<String> = fused.kernel().field_inputs().iter().map(|(_, b)| b.name()).collect();
+        assert_eq!(bound, vec!["p.density".to_string(), "p.pressure".to_string()]);
+        assert_ne!(fused.writes()[0].value, fused.writes()[1].value);
+        // one name bound to one field in both kernels is one shared input
+        let (ka, wa) = doubler("u", "p.density", "out1", "p.out1", g.clone());
+        let (kb, wb) = doubler("u", "p.density", "out2", "p.out2", g);
+        let fused = try_fuse(KernelProgram::new(ka, wa), KernelProgram::new(kb, wb)).expect("a shared input fuses");
+        assert_eq!(fused.kernel().field_inputs().len(), 1);
+    }
+
+    // a field one kernel updates in place is a shared pre-state for a reader at the cell center
+    // alone. a reader of a neighboring cell of that field is refused in either order: in one
+    // launch over shared storage the neighbor's cell may already hold its updated value
+    #[test]
+    fn fusion_refuses_a_neighbor_read_of_a_field_updated_in_place() {
+        let g = interior_grade();
+        let writer = || {
+            let (k, root) = trace_with(interior_grade(), |cx: TraceCx| (cx.field("x", "p.x") + cx.lit(1.0)).node());
+            KernelProgram::new(k, vec![KernelWrite::new("out_x", "p.x", root)])
+        };
+        let reader = |offset: i32| {
+            let (k, root) = trace_with(g.clone(), |cx: TraceCx| (cx.field_shifted("x", "p.x", 1, 0, offset) * cx.lit(2.0)).node());
+            KernelProgram::new(k, vec![KernelWrite::new("out_y", "p.y", root)])
+        };
+        assert!(writer().effects().in_place().count() == 1, "the writer holds its field in place");
+        assert!(
+            crate::effects::AnalyzedKernelProgram::analyze(reader(1)).effects().reads().any(|(_, footprint)| matches!(footprint, crate::effects::ReadFootprint::Bounded(_))),
+            "the reader reaches a neighboring cell"
+        );
+        for offset in [1, -1] {
+            assert!(matches!(try_fuse(writer(), reader(offset)), Err(FusionError::InPlaceNeighborRead { ref field }) if field == "p.x"));
+            assert!(matches!(try_fuse(reader(offset), writer()), Err(FusionError::InPlaceNeighborRead { ref field }) if field == "p.x"));
+        }
+        // the center read of the same field shares the pre-state and fuses, in either order
+        assert!(crate::effects::AnalyzedKernelProgram::analyze(reader(0)).effects().reads().all(|(_, footprint)| *footprint == crate::effects::ReadFootprint::Point));
+        assert!(try_fuse(writer(), reader(0)).is_ok());
+        assert!(try_fuse(reader(0), writer()).is_ok());
     }
 
     // structural-equality helper: two manifests are "the same" iff their
