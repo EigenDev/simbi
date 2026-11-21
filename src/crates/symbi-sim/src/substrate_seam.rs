@@ -354,6 +354,11 @@ impl EnergyPartitionSums {
 pub type FluxApart<const NDIM: usize, const DOF: usize, Mem, Sc> =
     Box<dyn Fn(&FieldStore<NDIM, DOF, Mem, Sc>, usize) + Send + Sync>;
 
+/// a kernel set's conserved update of a store from its face fluxes, `(store, dt, a0, ac)`,
+/// callable from any thread
+pub type UpdateApart<const NDIM: usize, const DOF: usize, Mem, Sc> =
+    Box<dyn Fn(&FieldStore<NDIM, DOF, Mem, Sc>, f64, f64, f64) + Send + Sync>;
+
 pub trait KernelSet<const NDIM: usize, const DOF: usize, Mem, Sc>
 where
     Mem: MemoryStorage,
@@ -365,6 +370,13 @@ where
     /// than the one holding this set: the same operation, bit for bit. `None` where the flux
     /// reads state this set alone holds
     fn flux_apart(&self) -> Option<FluxApart<NDIM, DOF, Mem, Sc>> {
+        None
+    }
+
+    /// `godunov_stage` as a value that owns everything it reads besides the store, for a thread
+    /// other than the one holding this set: the same operation, bit for bit. `None` where the
+    /// update reads state this set alone holds
+    fn godunov_apart(&self) -> Option<UpdateApart<NDIM, DOF, Mem, Sc>> {
         None
     }
 

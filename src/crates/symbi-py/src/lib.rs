@@ -15411,8 +15411,8 @@ where
             }
             if symbi_sim::driver::concurrent_flux() {
                 let line = format!(
-                    "SIMBI launch concurrent flux: worker={}/{} stages={}\n",
-                    launch.worker, launch.workers, report.flux_stages_together
+                    "SIMBI launch concurrent flux: worker={}/{} stages={} updates={}\n",
+                    launch.worker, launch.workers, report.flux_stages_together, report.update_stages_together
                 );
                 let _ = std::io::stderr().write_all(line.as_bytes());
             }

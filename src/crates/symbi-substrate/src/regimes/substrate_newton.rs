@@ -565,6 +565,15 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
         Some(Box::new(move |sim, dir| read.flux(sim, dir)))
     }
 
+    fn godunov_apart(&self) -> Option<symbi_sim::substrate_seam::UpdateApart<D, DOF, Mem, Sc>> {
+        // the update fused with a runtime source reads the source this set holds
+        if self.fuse_runtime {
+            return None;
+        }
+        let (read, fused) = (self.stage_read(), self.fused_source.clone());
+        Some(Box::new(move |sim, dt, a0, ac| read.godunov(sim, dt, a0, ac, fused.as_ref())))
+    }
+
     fn hydrostatic_balance(&self) -> bool {
         self.balance == symbi_discretize::coords::Balance::Hydrostatic
     }

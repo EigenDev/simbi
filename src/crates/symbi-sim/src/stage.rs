@@ -347,6 +347,8 @@ enum StageSpan {
     ThroughStageEmf,
     /// the curl and every phase after it before the correction, then the troubled-cell mark
     FromStageCurlThroughMark,
+    /// every phase before the conserved update
+    BeforeUpdate,
 }
 
 /// fold one RK stage of the canonical pipeline over a kernel set.
@@ -481,6 +483,50 @@ pub fn fold_fluxes_ahead<const D: usize, const DOF: usize, Mem, Sc>(
                 fluxes[kk](sim, dd);
             }
             sim.workspace.flux_ahead.store(true, std::sync::atomic::Ordering::Relaxed);
+        })
+    });
+}
+
+/// the first span of a stage whose conserved update is made apart: every phase before the
+/// update, the flux phase's hook and scheduled fault included. `fold_updates_ahead` must follow.
+pub fn fold_stage_before_update<const D: usize, const DOF: usize, Mem, Sc, K>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
+    kernels: &K,
+    args: StageArgs,
+    hook: &mut impl FnMut(HookPoint),
+) where
+    Mem: MemoryStorage,
+    Sc: Scalar + OrderedNumeric,
+    K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
+{
+    let _ = fold_span(sim, kernels, args, StageSpan::BeforeUpdate, hook);
+}
+
+/// the conserved update of one stage on every store, one store to a pool thread, after
+/// `fold_stage_before_update` has folded each store up to it. `updates[k]` is store `k`'s
+/// kernel set's update (`KernelSet::godunov_apart`). each store is left marked, and
+/// `fold_stage_through_mark` then folds it from the phase after the update. each store's own
+/// phases keep their order; the update reads and writes its own store alone.
+pub fn fold_updates_ahead<const D: usize, const DOF: usize, Mem, Sc>(
+    stores: &[&FieldStore<D, DOF, Mem, Sc>],
+    updates: &[crate::substrate_seam::UpdateApart<D, DOF, Mem, Sc>],
+    args: StageArgs,
+) where
+    Mem: MemoryStorage,
+    Sc: Scalar + OrderedNumeric,
+    FieldStore<D, DOF, Mem, Sc>: Sync,
+{
+    assert_eq!(stores.len(), updates.len());
+    assert!(Mem::IS_HOST_RESIDENT && !Mem::IS_DEVICE_ACCESSIBLE, "the stores are host stores");
+    prof("godunov_stage", || {
+        symbi_exec::policy::tasks_together(stores.len(), |kk| {
+            let sim = stores[kk];
+            assert!(
+                !sim.workspace.flux_ahead.load(std::sync::atomic::Ordering::Relaxed),
+                "the store was folded up to its update before the update"
+            );
+            updates[kk](sim, args.dt, args.a0, args.ac);
+            sim.workspace.update_ahead.store(true, std::sync::atomic::Ordering::Relaxed);
         })
     });
 }
@@ -639,7 +685,13 @@ where
     // including the fofc retry.
     // the redo's normal-B input, captured before any phase runs. a stage folded in two
     // captures in its first span.
-    if fofc && matches!(span, StageSpan::Whole | StageSpan::ThroughMark | StageSpan::ThroughStageEmf) {
+    // a stage folded up to its update and updated ahead of this span opened there
+    let update_ahead = sim.workspace.update_ahead.swap(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        !update_ahead || span == StageSpan::ThroughMark,
+        "a conserved update made ahead belongs to the span that folds through the mark"
+    );
+    if fofc && !update_ahead && matches!(span, StageSpan::Whole | StageSpan::ThroughMark | StageSpan::ThroughStageEmf | StageSpan::BeforeUpdate) {
         prof("snapshot_stage_faces", || kernels.snapshot_stage_faces(sim));
     }
 
@@ -648,19 +700,22 @@ where
     // the stage's face flux computed ahead of this span opened the stage's write audit
     let flux_ahead = sim.workspace.flux_ahead.swap(false, std::sync::atomic::Ordering::Relaxed);
     assert!(
-        !flux_ahead || matches!(span, StageSpan::Whole | StageSpan::ThroughMark),
+        !flux_ahead || (!update_ahead && matches!(span, StageSpan::Whole | StageSpan::ThroughMark | StageSpan::BeforeUpdate)),
         "a face flux computed ahead belongs to the span that opens the stage"
     );
     #[cfg(debug_assertions)]
     let audit = match span {
-        StageSpan::Whole | StageSpan::ThroughMark | StageSpan::ThroughStageEmf if flux_ahead => StageWriteAudit::resume(sim),
-        StageSpan::Whole | StageSpan::ThroughMark | StageSpan::ThroughStageEmf => StageWriteAudit::arm(sim),
+        StageSpan::Whole | StageSpan::ThroughMark | StageSpan::ThroughStageEmf | StageSpan::BeforeUpdate if flux_ahead || update_ahead => {
+            StageWriteAudit::resume(sim)
+        }
+        StageSpan::Whole | StageSpan::ThroughMark | StageSpan::ThroughStageEmf | StageSpan::BeforeUpdate => StageWriteAudit::arm(sim),
         StageSpan::FromCorrection | StageSpan::FromStageCurlThroughMark => StageWriteAudit::resume(sim),
     };
 
     let tag = stage_tag(args.stage, args.n_stages);
     let mut have = match span {
-        StageSpan::Whole | StageSpan::ThroughMark | StageSpan::ThroughStageEmf => FieldSet::CONS.or(FieldSet::PRIM),
+        StageSpan::ThroughMark if update_ahead => FieldSet::CONS.or(FieldSet::PRIM).or(FieldSet::FLUX).or(FieldSet::USTAGE),
+        StageSpan::Whole | StageSpan::ThroughMark | StageSpan::ThroughStageEmf | StageSpan::BeforeUpdate => FieldSet::CONS.or(FieldSet::PRIM),
         StageSpan::FromCorrection | StageSpan::FromStageCurlThroughMark => FieldSet::CONS
             .or(FieldSet::PRIM)
             .or(FieldSet::FLUX)
@@ -668,7 +723,22 @@ where
     };
     let mut reached_correction = false;
     let mut reached_curl = false;
+    let mut before_update = true;
     for ph in STAGE_PIPELINE {
+        if ph.kind == PhaseKind::Godunov {
+            before_update = false;
+            if span == StageSpan::BeforeUpdate {
+                #[cfg(debug_assertions)]
+                std::mem::forget(audit);
+                return (StageOutcome::Accepted, 0);
+            }
+            if update_ahead {
+                continue;
+            }
+        }
+        if update_ahead && before_update {
+            continue;
+        }
         if ph.kind == PhaseKind::AxisEmf && span == StageSpan::ThroughStageEmf {
             #[cfg(debug_assertions)]
             std::mem::forget(audit);

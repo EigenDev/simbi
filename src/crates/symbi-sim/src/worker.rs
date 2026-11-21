@@ -139,6 +139,8 @@ pub struct WorkerReport {
     pub exchange_holds: u64,
     /// stages whose face fluxes this worker computed one tile to a pool thread
     pub flux_stages_together: u64,
+    /// stages whose conserved updates this worker made one tile to a pool thread
+    pub update_stages_together: u64,
     /// when this worker entered and completed the halo exchange a test fault times, in
     /// microseconds of the host's clock since the unix epoch; a held worker enters after its hold
     pub timed_exchange: Option<(u128, u128)>,
@@ -1234,6 +1236,8 @@ where
     flux_together: bool,
     /// whether this stage's face fluxes were computed that way
     fluxed_together: bool,
+    /// whether this stage's conserved updates were made one tile to a pool thread
+    updated_together: bool,
 }
 
 impl<const D: usize, const DOF: usize, M, K, T, L> WorkerStage<'_, '_, '_, D, DOF, M, K, T, L>
@@ -1271,6 +1275,18 @@ where
         if let Some(fluxes) = fluxes {
             crate::stage::fold_fluxes_ahead(self.stores, &fluxes);
             self.fluxed_together = true;
+        }
+        // each tile in order through every phase before its update, the updates together, and
+        // the marks then fold each tile from the phase after its update
+        let updates: Option<Vec<_>> =
+            if crate::driver::concurrent_update() { self.kernels.iter().map(|kernel| kernel.godunov_apart()).collect() } else { None };
+        if let Some(updates) = updates {
+            for k in 0..self.stores.len() {
+                let (store, kernel, args, hook) = (self.stores[k], self.kernels[k], self.args, &mut *self.stage_hook);
+                crate::stage::fold_stage_before_update(store, kernel, args, &mut |hp| hook(k, store, hp, args));
+            }
+            crate::stage::fold_updates_ahead(self.stores, &updates, self.args);
+            self.updated_together = true;
         }
         Ok(())
     }
@@ -1878,9 +1894,11 @@ where
                 forced: attempt == 0 && cfg.injection.reject_at.contains(&(iter, stage.index)),
                 flux_together: crate::driver::concurrent_flux() && kernels.len() > 1 && M::IS_HOST_RESIDENT && !M::IS_DEVICE_ACCESSIBLE,
                 fluxed_together: false,
+                updated_together: false,
             };
             let agreed = crate::collective_stage::collective_stage(&mut level_stage)?;
             report.flux_stages_together += u64::from(level_stage.fluxed_together);
+            report.update_stages_together += u64::from(level_stage.updated_together);
             report.troubled_exchanges += u64::from(agreed.exchanged);
             report.neighbor_corrections += agreed.neighbor_corrections;
             if agreed.retry {

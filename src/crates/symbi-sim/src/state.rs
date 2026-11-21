@@ -1105,6 +1105,10 @@ pub struct RkWorkspaceGeneric<
     /// folds the rest of the stage: that span's flux phase takes the fluxes as they stand and
     /// clears the mark
     pub flux_ahead: std::sync::atomic::AtomicBool,
+    /// set when this stage was folded up to its conserved update and the update made, ahead of
+    /// the span that folds the rest of the stage: that span starts past the update and clears
+    /// the mark
+    pub update_ahead: std::sync::atomic::AtomicBool,
     /// first-order flux-correction scratch: the high-order per-direction conserved fluxes, saved
     /// before FOFC redoes the substage at first order (which overwrites `fields.flux`). the
     /// face-based splice reads HO here and FO from the live `fields.flux`, choosing per face by the
@@ -3494,6 +3498,7 @@ where
             flux_reads_stage_faces: std::sync::atomic::AtomicBool::new(false),
             fofc_marked: std::sync::atomic::AtomicBool::new(false),
             flux_ahead: std::sync::atomic::AtomicBool::new(false),
+            update_ahead: std::sync::atomic::AtomicBool::new(false),
             flux_ho: array_cons_zeros_with_energy(&allocated, has_energy)?,
             fofc_flag: Field::zeros(&allocated)?,
             freeze_applied: Field::zeros(&allocated)?,

@@ -181,6 +181,12 @@ pub fn concurrent_flux() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SYMBI_CONCURRENT_FLUX").is_ok_and(|v| v == "1"))
 }
+/// whether such a worker also makes a stage's conserved updates one tile to a pool thread
+/// (`SYMBI_CONCURRENT_GODUNOV=1` beside `SYMBI_CONCURRENT_FLUX=1`)
+pub fn concurrent_update() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| concurrent_flux() && std::env::var("SYMBI_CONCURRENT_GODUNOV").is_ok_and(|v| v == "1"))
+}
 fn profiling() -> bool {
     *PROFILE_ON.get_or_init(|| std::env::var("SYMBI_PROFILE").is_ok())
 }
