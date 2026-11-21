@@ -566,8 +566,11 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
     }
 
     fn godunov_apart(&self) -> Option<symbi_sim::substrate_seam::UpdateApart<D, DOF, Mem, Sc>> {
-        // the update fused with a runtime source reads the source this set holds
-        if self.fuse_runtime {
+        // the update fused with a runtime source or with the bodies reads a compiled kernel this
+        // set holds. without a runtime source the fused body kernel is taken on request alone
+        // (`SYMBI_FUSE=1`), and the update is otherwise the plain one
+        let fused_here = self.fuse_runtime && (self.runtime_source.is_some() || crate::regimes::substrate_kernels::fuse_override());
+        if fused_here {
             return None;
         }
         let (read, fused) = (self.stage_read(), self.fused_source.clone());

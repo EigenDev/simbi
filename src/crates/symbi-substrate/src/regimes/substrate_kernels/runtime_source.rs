@@ -679,7 +679,7 @@ where
 /// memory sweep for llvm-quality compute, and measures faster (bondi 25.1 vs
 /// 16.2 MZCS with the source-only pass compiled). SYMBI_FUSE=1 opts back into
 /// the fused kernel (the a/b override); SYMBI_UNFUSE=1 vetoes it.
-fn fuse_override() -> bool {
+pub(crate) fn fuse_override() -> bool {
     static FUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FUSE.get_or_init(|| {
         std::env::var("SYMBI_FUSE")
