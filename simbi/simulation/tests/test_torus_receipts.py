@@ -637,6 +637,7 @@ def _place(out: Path, run: str, owner: list[int], cuts: list[list[int]], orbits:
     env.pop("SYMBI_RECEIPT_MERGE", None)
     env.pop("SYMBI_CONCURRENT_FLUX", None)
     env.pop("SYMBI_CONCURRENT_GODUNOV", None)
+    env.pop("SYMBI_CONCURRENT_C2P", None)
     env.update(switches or {})
     done = ph.launch(TORUS, out, workers, cuts=cuts, owner=owner, args=args, env=env, timeout=600)
     assert sorted(done.exits) == list(range(workers)) and all(code == 0 for code in done.exits.values()), f"worker exit codes {done.exits}"
@@ -718,10 +719,10 @@ def test_the_state_and_receipts_follow_the_grid_under_any_assignment_of_tiles_to
         ("rejected", "reject:1:40:0"),
     ],
 )
-@pytest.mark.parametrize("updates", [False, True], ids=["fluxes", "fluxes-and-updates"])
-def test_fluxes_computed_one_tile_to_a_thread_leave_the_state_and_receipts_of_tile_order(tmp_path: Path, case: str, inject: str, updates: bool) -> None:
+@pytest.mark.parametrize("phases", [1, 2, 3], ids=["fluxes", "fluxes-and-updates", "fluxes-updates-and-recoveries"])
+def test_fluxes_computed_one_tile_to_a_thread_leave_the_state_and_receipts_of_tile_order(tmp_path: Path, case: str, inject: str, phases: int) -> None:
     """a worker holding three uneven tiles computes each stage's face fluxes one tile to a pool
-    thread, and on request makes the stage's conserved updates the same way; every checkpoint's
+    thread, and on request makes the stage's conserved updates and its recoveries the same way; every checkpoint's
     fields, receipts, attempted totals and correction counts are the ones the same launch leaves
     with every tile folded in order, through a corrected and through a rejected step"""
     import re
@@ -732,15 +733,19 @@ def test_fluxes_computed_one_tile_to_a_thread_leave_the_state_and_receipts_of_ti
     in_order_log, together_log = [], []
     in_order, held, _, _ = _place(tmp_path / "in-order", "N", owner, cuts, inject=inject, stderr=in_order_log)
     assert held == {0: [0, 1, 2], 1: [3]}, f"the workers hold {held}"
-    switches = {"SYMBI_CONCURRENT_FLUX": "1"} | ({"SYMBI_CONCURRENT_GODUNOV": "1"} if updates else {})
+    names_of = ["SYMBI_CONCURRENT_FLUX", "SYMBI_CONCURRENT_GODUNOV", "SYMBI_CONCURRENT_C2P"]
+    switches = {name: "1" for name in names_of[:phases]}
     together, held, _, _ = _place(tmp_path / "together", "N", owner, cuts, inject=inject, switches=switches, stderr=together_log)
     assert held == {0: [0, 1, 2], 1: [3]}, f"the workers hold {held}"
-    line = r"SIMBI launch concurrent flux: worker=(\d+)/\d+ stages=(\d+) updates=(\d+)"
+    line = r"SIMBI launch concurrent flux: worker=(\d+)/\d+ stages=(\d+) updates=(\d+) recoveries=(\d+)"
     assert not re.findall(line, in_order_log[0]), "the launch in tile order reported fluxes computed together"
-    stages = {int(worker): int(count) for worker, count, _ in re.findall(line, together_log[0])}
-    updated = {int(worker): int(count) for worker, _, count in re.findall(line, together_log[0])}
-    # the updates were made together at every stage whose fluxes were, where the launch asks
-    assert updated == ({0: stages.get(0), 1: 0} if updates else {0: 0, 1: 0}), f"stages with updates made together, by worker: {updated}"
+    stages = {int(worker): int(count) for worker, count, _, _ in re.findall(line, together_log[0])}
+    updated = {int(worker): int(count) for worker, _, count, _ in re.findall(line, together_log[0])}
+    recovered = {int(worker): int(count) for worker, _, _, count in re.findall(line, together_log[0])}
+    # the updates, and the recoveries, were made together at every stage whose fluxes were, where
+    # the launch asks
+    assert updated == ({0: stages.get(0), 1: 0} if phases >= 2 else {0: 0, 1: 0}), f"stages with updates made together, by worker: {updated}"
+    assert recovered == ({0: stages.get(0), 1: 0} if phases >= 3 else {0: 0, 1: 0}), f"stages with recoveries made together, by worker: {recovered}"
     # the worker holding three tiles computed every stage's fluxes together, over several pool
     # threads; the worker holding one tile has nothing to compute beside it
     assert sorted(stages) == [0, 1] and stages[1] == 0, f"stages with fluxes computed together, by worker: {stages}"
