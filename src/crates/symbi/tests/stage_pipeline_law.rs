@@ -93,6 +93,10 @@ impl KernelSet<2, 2, HostMemory, f64> for Recorder {
         let log = self.log.clone();
         Some(Box::new(move |_s, _dt, _a0, _ac| log.lock().unwrap().push("godunov_stage".to_string())))
     }
+    fn c2p_apart(&self) -> Option<symbi::sim::substrate_seam::RecoveryApart<2, 2, HostMemory, f64>> {
+        let log = self.log.clone();
+        Some(Box::new(move |_s| log.lock().unwrap().push("c2p".to_string())))
+    }
     fn c2p(&self, _s: &Store) {
         self.push("c2p");
     }
@@ -568,7 +572,7 @@ fn with_exchange_refills(log: &[String]) -> Vec<String> {
 /// store carried into its span is cleared
 #[test]
 fn fluxes_and_updates_made_ahead_keep_each_stores_stage_sequence() {
-    use symbi_sim::stage::{HookPoint, StageArgs, fold_fluxes_ahead, fold_stage_before_update, fold_stage_from_correction, fold_stage_through_mark, fold_updates_ahead};
+    use symbi_sim::stage::{HookPoint, StageArgs, fold_fluxes_ahead, fold_recoveries_ahead, fold_stage_before_recovery, fold_stage_before_update, fold_stage_from_correction, fold_stage_through_mark, fold_updates_ahead};
     let label = |point: HookPoint| {
         [(HookPoint::AfterFlux, "AfterFlux"), (HookPoint::BeforeC2p, "BeforeC2p"), (HookPoint::BeforeGhostFill, "BeforeGhostFill"), (HookPoint::AfterGhostFill, "AfterGhostFill")]
             .into_iter()
@@ -578,7 +582,7 @@ fn fluxes_and_updates_made_ahead_keep_each_stores_stage_sequence() {
     for fofc in [false, true] {
         for stage in 0..2 {
             let args = StageArgs { dt: 1.0e-3, a0: if stage == 0 { 0.0 } else { 0.5 }, ac: if stage == 0 { 1.0 } else { 0.5 }, stage, n_stages: 2, injection_weight: 1.0, allow_elision: true, exit_fraction: 1.0 };
-            let fold = |ahead: bool, updates_ahead: bool| {
+            let fold = |ahead: bool, updates_ahead: bool, recoveries_ahead: bool| {
                 let sims = [tiny_sim(false), tiny_sim(false), tiny_sim(false)];
                 let sets: Vec<Recorder> = sims.iter().map(|_| Recorder::new(false, fofc)).collect();
                 let stores: Vec<&Store> = sims.iter().map(|sim| &**sim).collect();
@@ -597,6 +601,16 @@ fn fluxes_and_updates_made_ahead_keep_each_stores_stage_sequence() {
                     fold_updates_ahead(&stores, &updates, args);
                     assert!(stores.iter().all(|store| store.workspace.update_ahead.load(std::sync::atomic::Ordering::Relaxed)), "every store is marked updated");
                 }
+                if recoveries_ahead {
+                    for (kk, (store, set)) in stores.iter().zip(&sets).enumerate() {
+                        fold_stage_before_recovery(*store, set, args, &mut |point: HookPoint| hooks.push((kk, label(point))));
+                    }
+                    assert!(stores.iter().all(|store| !store.workspace.update_ahead.load(std::sync::atomic::Ordering::Relaxed)), "a store kept its update mark past its second span");
+                    assert!(sets.iter().all(|set| !set.log.lock().unwrap().contains(&"c2p".to_string())), "a span up to the recovery made the recovery");
+                    let recoveries: Vec<_> = sets.iter().map(|set| set.c2p_apart().expect("the recorder hands its recovery over")).collect();
+                    fold_recoveries_ahead(&stores, &recoveries);
+                    assert!(stores.iter().all(|store| store.workspace.recovery_ahead.load(std::sync::atomic::Ordering::Relaxed)), "every store is marked recovered");
+                }
                 for (kk, (store, set)) in stores.iter().zip(&sets).enumerate() {
                     fold_stage_through_mark(*store, set, args, &mut |point: HookPoint| hooks.push((kk, label(point))));
                 }
@@ -605,14 +619,25 @@ fn fluxes_and_updates_made_ahead_keep_each_stores_stage_sequence() {
                 }
                 assert!(stores.iter().all(|store| !store.workspace.flux_ahead.load(std::sync::atomic::Ordering::Relaxed)), "a store kept its mark past its span");
                 assert!(stores.iter().all(|store| !store.workspace.update_ahead.load(std::sync::atomic::Ordering::Relaxed)), "a store kept its update mark past its span");
+                assert!(stores.iter().all(|store| !store.workspace.recovery_ahead.load(std::sync::atomic::Ordering::Relaxed)), "a store kept its recovery mark past its span");
                 (sets.iter().map(Recorder::take).collect::<Vec<_>>(), hooks)
             };
-            let (plain, plain_hooks) = fold(false, false);
-            let (ahead, ahead_hooks) = fold(true, false);
+            let (plain, plain_hooks) = fold(false, false, false);
+            let (ahead, ahead_hooks) = fold(true, false, false);
             // with the updates made together as well, each store sees the same calls in the same
             // order and its hook fires at the same points in the same order
-            let (both, both_hooks) = fold(true, true);
+            let (both, both_hooks) = fold(true, true, false);
             assert_eq!(both, ahead, "fofc={fofc} stage={stage}: the updates made together changed a store's sequence");
+            // and with the recoveries made together after them: the same calls and hook points
+            // again, the hook before the recovery ahead of it, one recovery a store
+            let (all, all_hooks) = fold(true, true, true);
+            assert_eq!(all, ahead, "fofc={fofc} stage={stage}: the recoveries made together changed a store's sequence");
+            assert_eq!(all.iter().map(|log| log.iter().filter(|call| *call == "c2p").count()).collect::<Vec<_>>(), plain.iter().map(|log| log.iter().filter(|call| *call == "c2p").count()).collect::<Vec<_>>());
+            assert!(all.iter().all(|log| log.contains(&"c2p".to_string())));
+            for kk in 0..3 {
+                let of = |hooks: &[(usize, &'static str)]| hooks.iter().filter(|(tile, _)| *tile == kk).map(|&(_, point)| point).collect::<Vec<_>>();
+                assert_eq!(of(&all_hooks), of(&plain_hooks), "fofc={fofc} stage={stage} store {kk}: the stage hook fired at other points");
+            }
             for kk in 0..3 {
                 let of = |hooks: &[(usize, &'static str)]| hooks.iter().filter(|(tile, _)| *tile == kk).map(|&(_, point)| point).collect::<Vec<_>>();
                 assert_eq!(of(&both_hooks), of(&plain_hooks), "fofc={fofc} stage={stage} store {kk}: the stage hook fired at other points");
@@ -626,6 +651,162 @@ fn fluxes_and_updates_made_ahead_keep_each_stores_stage_sequence() {
                 moved.extend(want.iter().filter(|call| !call.starts_with("flux")).cloned());
                 assert_eq!(got, &moved, "fofc={fofc} stage={stage} store {kk}");
             }
+        }
+    }
+}
+
+/// a sheared layer with a transverse ripple, its phase set by the tile index
+fn flow_tile(kk: usize) -> Sim {
+    let (nx, ny) = (32usize, 16usize);
+    let phase = 0.37 * kk as f64;
+    Sim::build(Newtonian, IdealGas { gamma: GAMMA }, Cartesian)
+        .cells([nx, ny])
+        .spacing([1.0 / nx as f64, 1.0 / ny as f64])
+        .boundaries(Boundaries::uniform(BoundaryType::Periodic))
+        .allocate()
+        .expect("the tile allocates")
+        .set_initial(move |x| {
+            let layer = ((x[1] - 0.5) / 0.05).tanh();
+            let ripple = (std::f64::consts::TAU * (2.0 * x[0] + phase)).sin();
+            Prim::adiabatic(Density(1.5 + 0.5 * layer + 0.1 * ripple), Tensor::new([0.5 * layer, 0.1 * ripple]), Pressure(2.5))
+        })
+        .build()
+}
+
+/// two of three stores each carry a conserved energy their recovery refuses: written by the
+/// stage hook ahead of the recovery, which the first-order redo corrects, or scheduled in the
+/// store's one-shot slot, which poisons the redo's input as well. with the recoveries made
+/// together and the first store's held until the last store's has returned, every store's
+/// troubled count, flagged cells, stage outcome, rejection evidence and state equal those of
+/// the stage folded in store order
+#[test]
+fn recoveries_finishing_out_of_order_report_each_stores_failure_in_store_order() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use symbi::regimes::substrate_newton::AdiabaticSubstrateKernelSet;
+    use symbi_sim::stage::{HookPoint, StageArgs, fold_fluxes_ahead, fold_recoveries_ahead, fold_stage_before_recovery, fold_stage_before_update, fold_stage_from_correction, fold_stage_through_mark, fold_updates_ahead};
+    type Kernels = AdiabaticSubstrateKernelSet<HostMemory, f64, 2>;
+    // the refused cell of each store
+    const BAD: [Option<[isize; 2]>; 3] = [Some([21, 9]), None, Some([5, 3])];
+    let args = StageArgs { dt: 5.0e-4, a0: 0.0, ac: 1.0, stage: 0, n_stages: 1, injection_weight: 1.0, allow_elision: true, exit_fraction: 1.0 };
+    let run = |together: bool, scheduled: bool| {
+        let tiles: Vec<Sim> = (0..3).map(flow_tile).collect();
+        let sets: Vec<Kernels> = tiles.iter().map(|tile| Kernels::new(GAMMA, 0.4, &tile.geom.allocated)).collect();
+        for (tile, set) in tiles.iter().zip(&sets) {
+            KernelSet::c2p(set, tile);
+            KernelSet::ghost_fill(set, tile);
+            KernelSet::snapshot(set, tile);
+        }
+        let stores: Vec<&Store> = tiles.iter().map(|tile| &**tile).collect();
+        let planted = std::cell::Cell::new(0);
+        if scheduled {
+            for (store, cell) in stores.iter().zip(BAD) {
+                if let Some(cell) = cell {
+                    store.workspace.unrecoverable_once.lock().unwrap().push((store.iteration, args.stage, cell, false));
+                    planted.set(planted.get() + 1);
+                }
+            }
+        }
+        let plant = |kk: usize, point: HookPoint| {
+            if let (false, HookPoint::BeforeC2p, Some(cell)) = (scheduled, point, BAD[kk]) {
+                stores[kk].fields.cons.nrg_field().expect("cons.nrg").set(cell, -1.0e3);
+                planted.set(planted.get() + 1);
+            }
+        };
+        let mut marked = Vec::new();
+        if together {
+            let fluxes: Vec<_> = sets.iter().map(|set| KernelSet::<2, 2, HostMemory, f64>::flux_apart(set).expect("the flux")).collect();
+            fold_fluxes_ahead(&stores, &fluxes);
+            for kk in 0..3 {
+                fold_stage_before_update(stores[kk], &sets[kk], args, &mut |point| plant(kk, point));
+            }
+            let updates: Vec<_> = sets.iter().map(|set| KernelSet::<2, 2, HostMemory, f64>::godunov_apart(set).expect("the update")).collect();
+            fold_updates_ahead(&stores, &updates, args);
+            for kk in 0..3 {
+                fold_stage_before_recovery(stores[kk], &sets[kk], args, &mut |point| plant(kk, point));
+            }
+            assert_eq!(planted.get(), 2, "the hook wrote both refused cells ahead of the recoveries");
+            // store 0's recovery starts once store 2's has returned
+            let last_done = Arc::new(AtomicBool::new(false));
+            let finished = Arc::new(Mutex::new(Vec::new()));
+            let recoveries: Vec<symbi::sim::substrate_seam::RecoveryApart<2, 2, HostMemory, f64>> = sets
+                .iter()
+                .enumerate()
+                .map(|(kk, set)| {
+                    let inner = KernelSet::<2, 2, HostMemory, f64>::c2p_apart(set).expect("the recovery");
+                    let (last_done, finished) = (last_done.clone(), finished.clone());
+                    Box::new(move |store: &Store| {
+                        let waited = std::time::Instant::now();
+                        while kk == 0 && !last_done.load(Ordering::SeqCst) && waited.elapsed() < std::time::Duration::from_secs(20) {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        inner(store);
+                        finished.lock().unwrap().push(kk);
+                        if kk == 2 {
+                            last_done.store(true, Ordering::SeqCst);
+                        }
+                    }) as symbi::sim::substrate_seam::RecoveryApart<2, 2, HostMemory, f64>
+                })
+                .collect();
+            fold_recoveries_ahead(&stores, &recoveries);
+            let finished = finished.lock().unwrap().clone();
+            assert_eq!(finished.len(), 3, "every recovery returned before the statuses are read");
+            assert!(
+                finished.iter().position(|&kk| kk == 2) < finished.iter().position(|&kk| kk == 0),
+                "store 0's recovery returned ahead of store 2's ({finished:?}); the order under test never occurred"
+            );
+        }
+        for kk in 0..3 {
+            marked.push(fold_stage_through_mark(stores[kk], &sets[kk], args, &mut |point| plant(kk, point)));
+        }
+        assert_eq!(planted.get(), 2, "the hook wrote each refused cell once");
+        let status: Vec<Vec<([isize; 2], u64)>> = stores
+            .iter()
+            .map(|store| {
+                let view = store.fields.c2p_error.view();
+                store.geom.interior.iter().filter(|&cc| *view.at(cc) != 0.0).map(|cc| (cc, view.at(cc).to_bits())).collect()
+            })
+            .collect();
+        let outcomes: Vec<_> = (0..3).map(|kk| fold_stage_from_correction(stores[kk], &sets[kk], args, false, &mut |point| plant(kk, point))).collect();
+        let flagged: Vec<_> = stores.iter().map(|store| symbi_sim::hydro_ops::flagged_cells(*store)).collect();
+        let evidence: Vec<String> = stores.iter().enumerate().flat_map(|(kk, store)| symbi_sim::retry_guard::take_evidence(*store, &format!("store {kk}"), 0)).collect();
+        let bits: Vec<Vec<u64>> = stores
+            .iter()
+            .map(|store| {
+                let (cons, prim) = (&store.fields.cons, &store.fields.prim);
+                let fields = [&cons.den, &cons.mom[0], &cons.mom[1], cons.nrg_field().expect("cons.nrg"), &prim.rho, &prim.vel[0], &prim.vel[1], prim.pre_field().expect("prim.pre")];
+                fields.iter().flat_map(|field| { let view = field.view(); store.geom.interior.iter().map(move |cc| view.at(cc).to_bits()).collect::<Vec<_>>() }).collect()
+            })
+            .collect();
+        (marked, status, outcomes, flagged, evidence, bits)
+    };
+    for scheduled in [false, true] {
+        let in_order = run(false, scheduled);
+        let together = run(true, scheduled);
+        // the recovery refused the planted cell of each store and no other
+        for kk in 0..3 {
+            let refused: Vec<[isize; 2]> = in_order.1[kk].iter().map(|&(cc, _)| cc).collect();
+            assert_eq!(refused, BAD[kk].into_iter().collect::<Vec<_>>(), "store {kk}'s refused cells in store order");
+        }
+        assert_eq!(together.0, in_order.0, "the troubled counts of the marks");
+        assert_eq!(together.1, in_order.1, "the recovery status of each store");
+        assert_eq!(together.2, in_order.2, "the stage outcomes");
+        assert_eq!(together.3, in_order.3, "the cells each store's correction flagged");
+        assert_eq!(together.4, in_order.4, "the rejection evidence, store by store");
+        assert!(together.5 == in_order.5, "a conserved or primitive value differs");
+        // the stage exercised what it compares: both marks counted their cell, the correction
+        // flagged it, and the scheduled cells froze, each store's evidence naming its own cell
+        use symbi_sim::stage::StageOutcome::{Accepted, RetryStep};
+        assert_eq!(in_order.0, vec![1, 0, 1], "the marks of the stage folded in store order");
+        let flagged: Vec<Vec<[isize; 3]>> = BAD.iter().map(|cell| cell.iter().map(|cc| [cc[0], cc[1], 0]).collect()).collect();
+        assert_eq!(in_order.3, flagged.into_iter().map(Some).collect::<Vec<_>>());
+        if scheduled {
+            assert_eq!(in_order.2, vec![RetryStep, Accepted, RetryStep]);
+            assert_eq!(in_order.4.len(), 2, "one line of evidence a refused store: {:?}", in_order.4);
+            assert!(in_order.4[0].starts_with("store 0,") && in_order.4[0].contains("frozen cell [21, 9]"), "{}", in_order.4[0]);
+            assert!(in_order.4[1].starts_with("store 2,") && in_order.4[1].contains("frozen cell [5, 3]"), "{}", in_order.4[1]);
+        } else {
+            assert_eq!(in_order.2, vec![Accepted; 3]);
+            assert!(in_order.4.is_empty());
         }
     }
 }

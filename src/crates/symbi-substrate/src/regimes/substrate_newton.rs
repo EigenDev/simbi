@@ -577,6 +577,11 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
         Some(Box::new(move |sim, dt, a0, ac| read.godunov(sim, dt, a0, ac, fused.as_ref())))
     }
 
+    fn c2p_apart(&self) -> Option<symbi_sim::substrate_seam::RecoveryApart<D, DOF, Mem, Sc>> {
+        let read = self.stage_read();
+        Some(Box::new(move |sim| read.c2p(sim)))
+    }
+
     fn hydrostatic_balance(&self) -> bool {
         self.balance == symbi_discretize::coords::Balance::Hydrostatic
     }

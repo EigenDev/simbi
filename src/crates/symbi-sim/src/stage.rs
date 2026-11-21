@@ -349,6 +349,9 @@ enum StageSpan {
     FromStageCurlThroughMark,
     /// every phase before the conserved update
     BeforeUpdate,
+    /// after a conserved update made ahead: every phase from the one after it up to the
+    /// recovery, with the recovery phase's scheduled fault, hook and extrema
+    BeforeRecovery,
 }
 
 /// fold one RK stage of the canonical pipeline over a kernel set.
@@ -531,6 +534,53 @@ pub fn fold_updates_ahead<const D: usize, const DOF: usize, Mem, Sc>(
     });
 }
 
+/// the second span of a stage whose recovery is made apart, after `fold_updates_ahead`: every
+/// phase from the one after the update up to the recovery, then the recovery phase's own acts
+/// ahead of its dispatch (a scheduled fault, the stage hook, the extrema of the stage output).
+/// `fold_recoveries_ahead` must follow.
+pub fn fold_stage_before_recovery<const D: usize, const DOF: usize, Mem, Sc, K>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
+    kernels: &K,
+    args: StageArgs,
+    hook: &mut impl FnMut(HookPoint),
+) where
+    Mem: MemoryStorage,
+    Sc: Scalar + OrderedNumeric,
+    K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
+{
+    let _ = fold_span(sim, kernels, args, StageSpan::BeforeRecovery, hook);
+}
+
+/// the recovery of one stage on every store, one store to a pool thread, after
+/// `fold_stage_before_recovery` has folded each store up to it. `recoveries[k]` is store `k`'s
+/// kernel set's recovery (`KernelSet::c2p_apart`). every recovery has returned when this does,
+/// each store holding its own primitives and recovery status, and each store is left marked:
+/// `fold_stage_through_mark` then folds it from the phase after the recovery, so the status is
+/// read in store order whatever order the recoveries finished in.
+pub fn fold_recoveries_ahead<const D: usize, const DOF: usize, Mem, Sc>(
+    stores: &[&FieldStore<D, DOF, Mem, Sc>],
+    recoveries: &[crate::substrate_seam::RecoveryApart<D, DOF, Mem, Sc>],
+) where
+    Mem: MemoryStorage,
+    Sc: Scalar + OrderedNumeric,
+    FieldStore<D, DOF, Mem, Sc>: Sync,
+{
+    assert_eq!(stores.len(), recoveries.len());
+    assert!(Mem::IS_HOST_RESIDENT && !Mem::IS_DEVICE_ACCESSIBLE, "the stores are host stores");
+    prof("c2p", || {
+        symbi_exec::policy::tasks_together(stores.len(), |kk| {
+            let sim = stores[kk];
+            assert!(
+                !sim.workspace.update_ahead.load(std::sync::atomic::Ordering::Relaxed)
+                    && !sim.workspace.recovery_ahead.load(std::sync::atomic::Ordering::Relaxed),
+                "the store was folded up to its recovery, once, before the recovery"
+            );
+            recoveries[kk](sim);
+            sim.workspace.recovery_ahead.store(true, std::sync::atomic::Ordering::Relaxed);
+        })
+    });
+}
+
 /// the store's one-shot troubled cell: at the mark of the stage it names, on the interior, the
 /// cell's troubled flag is raised while its state stays physical, so the correction it drives is
 /// the conservative first-order redo. the slot is marked fired; returns the cells it raised.
@@ -688,10 +738,17 @@ where
     // a stage folded up to its update and updated ahead of this span opened there
     let update_ahead = sim.workspace.update_ahead.swap(false, std::sync::atomic::Ordering::Relaxed);
     assert!(
-        !update_ahead || span == StageSpan::ThroughMark,
-        "a conserved update made ahead belongs to the span that folds through the mark"
+        !update_ahead || matches!(span, StageSpan::ThroughMark | StageSpan::BeforeRecovery),
+        "a conserved update made ahead belongs to the span that folds on from it"
     );
-    if fofc && !update_ahead && matches!(span, StageSpan::Whole | StageSpan::ThroughMark | StageSpan::ThroughStageEmf | StageSpan::BeforeUpdate) {
+    assert!(update_ahead || span != StageSpan::BeforeRecovery, "the span up to the recovery follows an update made ahead");
+    // a stage folded up to its recovery and recovered ahead of this span opened there
+    let recovery_ahead = sim.workspace.recovery_ahead.swap(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        !recovery_ahead || (!update_ahead && span == StageSpan::ThroughMark),
+        "a recovery made ahead belongs to the span that folds through the mark"
+    );
+    if fofc && !update_ahead && !recovery_ahead && matches!(span, StageSpan::Whole | StageSpan::ThroughMark | StageSpan::ThroughStageEmf | StageSpan::BeforeUpdate) {
         prof("snapshot_stage_faces", || kernels.snapshot_stage_faces(sim));
     }
 
@@ -700,23 +757,23 @@ where
     // the stage's face flux computed ahead of this span opened the stage's write audit
     let flux_ahead = sim.workspace.flux_ahead.swap(false, std::sync::atomic::Ordering::Relaxed);
     assert!(
-        !flux_ahead || (!update_ahead && matches!(span, StageSpan::Whole | StageSpan::ThroughMark | StageSpan::BeforeUpdate)),
+        !flux_ahead || (!update_ahead && !recovery_ahead && matches!(span, StageSpan::Whole | StageSpan::ThroughMark | StageSpan::BeforeUpdate)),
         "a face flux computed ahead belongs to the span that opens the stage"
     );
     #[cfg(debug_assertions)]
     let audit = match span {
-        StageSpan::Whole | StageSpan::ThroughMark | StageSpan::ThroughStageEmf | StageSpan::BeforeUpdate if flux_ahead || update_ahead => {
+        StageSpan::Whole | StageSpan::ThroughMark | StageSpan::ThroughStageEmf | StageSpan::BeforeUpdate if flux_ahead || update_ahead || recovery_ahead => {
             StageWriteAudit::resume(sim)
         }
         StageSpan::Whole | StageSpan::ThroughMark | StageSpan::ThroughStageEmf | StageSpan::BeforeUpdate => StageWriteAudit::arm(sim),
-        StageSpan::FromCorrection | StageSpan::FromStageCurlThroughMark => StageWriteAudit::resume(sim),
+        StageSpan::FromCorrection | StageSpan::FromStageCurlThroughMark | StageSpan::BeforeRecovery => StageWriteAudit::resume(sim),
     };
 
     let tag = stage_tag(args.stage, args.n_stages);
     let mut have = match span {
-        StageSpan::ThroughMark if update_ahead => FieldSet::CONS.or(FieldSet::PRIM).or(FieldSet::FLUX).or(FieldSet::USTAGE),
+        StageSpan::ThroughMark if update_ahead || recovery_ahead => FieldSet::CONS.or(FieldSet::PRIM).or(FieldSet::FLUX).or(FieldSet::USTAGE),
         StageSpan::Whole | StageSpan::ThroughMark | StageSpan::ThroughStageEmf | StageSpan::BeforeUpdate => FieldSet::CONS.or(FieldSet::PRIM),
-        StageSpan::FromCorrection | StageSpan::FromStageCurlThroughMark => FieldSet::CONS
+        StageSpan::FromCorrection | StageSpan::FromStageCurlThroughMark | StageSpan::BeforeRecovery => FieldSet::CONS
             .or(FieldSet::PRIM)
             .or(FieldSet::FLUX)
             .or(FieldSet::USTAGE),
@@ -724,6 +781,7 @@ where
     let mut reached_correction = false;
     let mut reached_curl = false;
     let mut before_update = true;
+    let mut before_recovery = true;
     for ph in STAGE_PIPELINE {
         if ph.kind == PhaseKind::Godunov {
             before_update = false;
@@ -732,11 +790,21 @@ where
                 std::mem::forget(audit);
                 return (StageOutcome::Accepted, 0);
             }
-            if update_ahead {
+            if update_ahead || recovery_ahead {
                 continue;
             }
         }
-        if update_ahead && before_update {
+        if (update_ahead || recovery_ahead) && before_update {
+            continue;
+        }
+        // a recovery made ahead: this span starts at the phase after it
+        if ph.kind == PhaseKind::C2p {
+            before_recovery = false;
+            if recovery_ahead {
+                continue;
+            }
+        }
+        if recovery_ahead && before_recovery {
             continue;
         }
         if ph.kind == PhaseKind::AxisEmf && span == StageSpan::ThroughStageEmf {
@@ -839,6 +907,11 @@ where
                             crate::conservation_ledger::book_stage_extremes(density, specific);
                         }
                     });
+                }
+                if span == StageSpan::BeforeRecovery {
+                    #[cfg(debug_assertions)]
+                    std::mem::forget(audit);
+                    return (StageOutcome::Accepted, 0);
                 }
                 prof("c2p", || kernels.c2p(sim));
             }

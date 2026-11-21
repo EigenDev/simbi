@@ -195,6 +195,7 @@ pub fn mirror_store<Src: MemorySpace, Dst: MemoryStorage, const D: usize, const 
         fofc_marked: copy_flag(&w.fofc_marked),
         flux_ahead: copy_flag(&w.flux_ahead),
         update_ahead: copy_flag(&w.update_ahead),
+        recovery_ahead: copy_flag(&w.recovery_ahead),
         flux_ho: mirror_cons_array(&w.flux_ho)?,
         fofc_flag: mirror_field(&w.fofc_flag)?,
         freeze_applied: mirror_field(&w.freeze_applied)?,

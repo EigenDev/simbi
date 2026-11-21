@@ -187,6 +187,12 @@ pub fn concurrent_update() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| concurrent_flux() && std::env::var("SYMBI_CONCURRENT_GODUNOV").is_ok_and(|v| v == "1"))
 }
+/// whether such a worker also recovers a stage's primitives one tile to a pool thread
+/// (`SYMBI_CONCURRENT_C2P=1` beside the two switches before it)
+pub fn concurrent_recovery() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| concurrent_update() && std::env::var("SYMBI_CONCURRENT_C2P").is_ok_and(|v| v == "1"))
+}
 fn profiling() -> bool {
     *PROFILE_ON.get_or_init(|| std::env::var("SYMBI_PROFILE").is_ok())
 }

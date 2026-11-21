@@ -359,6 +359,10 @@ pub type FluxApart<const NDIM: usize, const DOF: usize, Mem, Sc> =
 pub type UpdateApart<const NDIM: usize, const DOF: usize, Mem, Sc> =
     Box<dyn Fn(&FieldStore<NDIM, DOF, Mem, Sc>, f64, f64, f64) + Send + Sync>;
 
+/// a kernel set's recovery of a store's primitives from its conserved fields, callable from
+/// any thread
+pub type RecoveryApart<const NDIM: usize, const DOF: usize, Mem, Sc> = Box<dyn Fn(&FieldStore<NDIM, DOF, Mem, Sc>) + Send + Sync>;
+
 pub trait KernelSet<const NDIM: usize, const DOF: usize, Mem, Sc>
 where
     Mem: MemoryStorage,
@@ -377,6 +381,13 @@ where
     /// other than the one holding this set: the same operation, bit for bit. `None` where the
     /// update reads state this set alone holds
     fn godunov_apart(&self) -> Option<UpdateApart<NDIM, DOF, Mem, Sc>> {
+        None
+    }
+
+    /// `c2p` as a value that owns everything it reads besides the store, for a thread other
+    /// than the one holding this set: the same operation, bit for bit, its status left in the
+    /// store. `None` where the recovery reads state this set alone holds
+    fn c2p_apart(&self) -> Option<RecoveryApart<NDIM, DOF, Mem, Sc>> {
         None
     }
 
