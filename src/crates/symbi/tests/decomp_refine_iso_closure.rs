@@ -172,7 +172,7 @@ fn write(tiles: &[Hier], partition: &Partition<2>, path: &str) {
         },
     ];
     let identity = PhysicsIdentity::of(&tiles[0].levels[0].state);
-    write_partitioned_checkpoint::<Iso, 2, 2, HostMemory>(&identity, &levels, path, &Metadata::new()).expect("checkpoint write");
+    write_partitioned_checkpoint::<Iso, 2, 2, HostMemory, _>(&identity, &levels, path, &Metadata::new()).expect("checkpoint write");
 }
 
 /// the tiles of `partition` built at sound speed `cs`, seeded, then restored from `path` through the

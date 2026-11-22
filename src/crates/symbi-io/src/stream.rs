@@ -105,9 +105,15 @@ impl Hdf5Stream {
     /// declare an f64 dataset `name` in the group at `group_path` with the global `shape`;
     /// its contents arrive through `write_slab`.
     pub fn declare_f64(&self, group_path: &str, name: &str, shape: &[usize]) -> Result<()> {
+        self.declare::<f64>(group_path, name, shape)
+    }
+
+    /// declare a field dataset `name` of element `T` in the group at `group_path` with the
+    /// global `shape`; its contents arrive through `write_slab`.
+    pub fn declare<T: crate::tree::FieldElement>(&self, group_path: &str, name: &str, shape: &[usize]) -> Result<()> {
         let group = self.group(group_path)?;
         group
-            .new_dataset::<f64>()
+            .new_dataset::<T>()
             .shape(shape)
             .create(name)
             .map(|_| ())
@@ -116,12 +122,12 @@ impl Hdf5Stream {
 
     /// write `data`, laid out in row-major order over `count`, into the block of the dataset at
     /// `dataset_path` that starts at `start`.
-    pub fn write_slab(
+    pub fn write_slab<T: crate::tree::FieldElement>(
         &self,
         dataset_path: &str,
         start: &[usize],
         count: &[usize],
-        data: &[f64],
+        data: &[T],
     ) -> Result<()> {
         let volume: usize = count.iter().product();
         if data.len() != volume {
@@ -219,18 +225,52 @@ pub fn dataset_shape(path: &Path, dataset_path: &str) -> Result<Vec<usize>> {
     Ok(ds.shape())
 }
 
-/// read the block of the f64 dataset at `dataset_path` in `path` that starts at `start` and
-/// spans `count`, in row-major order over `count`.
-pub fn read_slab(path: &Path, dataset_path: &str, start: &[usize], count: &[usize]) -> Result<Vec<f64>> {
-    let volume: usize = count.iter().product();
-    if volume == 0 {
-        return Ok(Vec::new());
-    }
+/// the element type the dataset at `dataset_path` in `path` is stored in, read from the dataset's
+/// header: no field value is read.
+pub fn dataset_dtype(path: &Path, dataset_path: &str) -> Result<crate::tree::DType> {
     let file = hdf5_metno::File::open(path)
         .map_err(|e| IoError::Backend(format!("open file {path:?}: {e}")))?;
     let ds = file
         .dataset(dataset_path)
         .map_err(|e| IoError::Backend(format!("open dataset '{dataset_path}': {e}")))?;
+    stored_dtype(&ds, dataset_path)
+}
+
+fn stored_dtype(ds: &hdf5_metno::Dataset, dataset_path: &str) -> Result<crate::tree::DType> {
+    use crate::tree::DType;
+    use hdf5_metno::types::{FloatSize, IntSize, TypeDescriptor};
+    let descriptor = ds
+        .dtype()
+        .and_then(|dtype| dtype.to_descriptor())
+        .map_err(|e| IoError::Backend(format!("the stored type of '{dataset_path}': {e}")))?;
+    match descriptor {
+        TypeDescriptor::Float(FloatSize::U8) => Ok(DType::F64),
+        TypeDescriptor::Float(FloatSize::U4) => Ok(DType::F32),
+        TypeDescriptor::Integer(IntSize::U8) => Ok(DType::I64),
+        TypeDescriptor::Unsigned(IntSize::U8) => Ok(DType::U64),
+        TypeDescriptor::Unsigned(IntSize::U1) => Ok(DType::U8),
+        other => Err(IoError::Backend(format!("'{dataset_path}' is stored as {other}, outside the checkpoint's element types"))),
+    }
+}
+
+/// read the block of the field dataset at `dataset_path` in `path` that starts at `start` and
+/// spans `count`, in row-major order over `count`. the dataset is stored in the element `T`:
+/// one stored in another type is refused by its path with both types, before any value is
+/// read, so a field is never converted between precisions in passing.
+pub fn read_slab<T: crate::tree::FieldElement>(path: &Path, dataset_path: &str, start: &[usize], count: &[usize]) -> Result<Vec<T>> {
+    let volume: usize = count.iter().product();
+    let file = hdf5_metno::File::open(path)
+        .map_err(|e| IoError::Backend(format!("open file {path:?}: {e}")))?;
+    let ds = file
+        .dataset(dataset_path)
+        .map_err(|e| IoError::Backend(format!("open dataset '{dataset_path}': {e}")))?;
+    let stored = stored_dtype(&ds, dataset_path)?;
+    if stored != T::DTYPE {
+        return Err(IoError::TypeMismatch { path: dataset_path.into(), expected: T::DTYPE.name(), actual: stored.name() });
+    }
+    if volume == 0 {
+        return Ok(Vec::new());
+    }
     let shape = ds.shape();
     for (ax, (&s, &c)) in start.iter().zip(count).enumerate() {
         if s + c > shape[ax] {
@@ -242,7 +282,7 @@ pub fn read_slab(path: &Path, dataset_path: &str, start: &[usize], count: &[usiz
         }
     }
     let arr = ds
-        .read_slice::<f64, _, ndarray::IxDyn>(slab_selection(start, count))
+        .read_slice::<T, _, ndarray::IxDyn>(slab_selection(start, count))
         .map_err(|e| IoError::Backend(format!("read slab of '{dataset_path}' at {start:?} x {count:?}: {e}")))?;
     Ok(arr.into_iter().collect())
 }
@@ -287,7 +327,7 @@ mod tests {
         assert_eq!(&full[..12], &lower[..]);
         assert_eq!(&full[12..], &upper[..]);
         // a partial column read: y = 1..3, x = 2..4 of the upper row.
-        let block = read_slab(&target, "level_0/hydro/rho", &[1, 1, 2], &[1, 2, 2]).unwrap();
+        let block = read_slab::<f64>(&target, "level_0/hydro/rho", &[1, 1, 2], &[1, 2, 2]).unwrap();
         assert_eq!(block, vec![106.0, 107.0, 110.0, 111.0]);
         let attrs = read_attrs(&target, "").unwrap();
         assert_eq!(attrs.len(), 1);
@@ -327,7 +367,36 @@ mod tests {
         stream.declare_f64("g", "f", &[2, 2]).unwrap();
         stream.write_slab("g/f", &[0, 0], &[2, 2], &[1.0, 2.0, 3.0, 4.0]).unwrap();
         stream.publish().unwrap();
-        assert!(read_slab(&target, "g/f", &[1, 0], &[2, 2]).is_err());
-        assert_eq!(read_slab(&target, "g/f", &[1, 0], &[1, 2]).unwrap(), vec![3.0, 4.0]);
+        assert!(read_slab::<f64>(&target, "g/f", &[1, 0], &[2, 2]).is_err());
+        assert_eq!(read_slab::<f64>(&target, "g/f", &[1, 0], &[1, 2]).unwrap(), vec![3.0, 4.0]);
+    }
+
+    #[test]
+    fn a_field_dataset_keeps_its_element_and_refuses_a_read_in_the_other() {
+        let dir = scratch("element");
+        let target = dir.join("out.h5");
+        let stream = Hdf5Stream::create(&target).unwrap();
+        stream.write_tree(&Tree::new("").with_group(Tree::new("g"))).unwrap();
+        stream.declare::<f32>("g", "narrow", &[2, 2]).unwrap();
+        stream.declare::<f64>("g", "wide", &[2, 2]).unwrap();
+        stream.write_slab("g/narrow", &[0, 0], &[2, 2], &[1.5f32, 2.5, 3.5, 4.5]).unwrap();
+        stream.write_slab("g/wide", &[0, 0], &[2, 2], &[1.5f64, 2.5, 3.5, 4.5]).unwrap();
+        stream.publish().unwrap();
+        // the stored element is read from the dataset's header
+        assert_eq!(dataset_dtype(&target, "g/narrow").unwrap(), crate::tree::DType::F32);
+        assert_eq!(dataset_dtype(&target, "g/wide").unwrap(), crate::tree::DType::F64);
+        assert_eq!(read_slab::<f32>(&target, "g/narrow", &[1, 0], &[1, 2]).unwrap(), vec![3.5f32, 4.5]);
+        assert_eq!(read_slab::<f64>(&target, "g/wide", &[1, 0], &[1, 2]).unwrap(), vec![3.5f64, 4.5]);
+        // a read in the other element is refused by the dataset's path with both types, where
+        // the library alone would widen or narrow the values in passing
+        for (refusal, expected, actual) in [
+            (read_slab::<f64>(&target, "g/narrow", &[0, 0], &[2, 2]).map(|_| ()), "f64", "f32"),
+            (read_slab::<f32>(&target, "g/wide", &[0, 0], &[2, 2]).map(|_| ()), "f32", "f64"),
+        ] {
+            match refusal {
+                Err(IoError::TypeMismatch { path, expected: e, actual: a }) => assert!(path.starts_with("g/") && e == expected && a == actual, "{path} {e} {a}"),
+                other => panic!("the read in the other element returned {other:?}"),
+            }
+        }
     }
 }

@@ -95,7 +95,7 @@ fn for_each_cell_axis0<const D: usize>(
 // owns the on-disk layout; the Hdf5Backend (or any other) walks it.
 // =============================================================================
 
-fn regime_name<R: Regime<f64, D>, const D: usize>(r: &R) -> &'static str {
+fn regime_name<R: Regime<Sc, D>, const D: usize, Sc: symbi_carrier::Scalar>(r: &R) -> &'static str {
     // the checkpoint carries the regime in the configuration vocabulary (newtonian, isothermal,
     // rhd, rmhd, nmhd, imhd), so a restart parses it back into the same enum the run was
     // configured from. `has_energy() == false` marks the isothermal (IsoModel) regimes, which
@@ -141,6 +141,15 @@ fn timestepping_name(t: Timestepping) -> &'static str {
     }
 }
 
+/// a scalar a run holds its fields in and a checkpoint stores them as: the run's field
+/// precision. clocks, timesteps, receipts, bodies, tracers and metadata are double precision
+/// under either.
+pub trait FieldScalar: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric + symbi_io::FieldElement {}
+impl<T: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric + symbi_io::FieldElement> FieldScalar for T {}
+
+/// the metadata attribute naming the element type of a checkpoint's field datasets
+pub const FIELD_PRECISION_ATTR: &str = "field_precision";
+
 /// the global `/metadata` group — time/physics/scheme attrs (same across an AMR
 /// hierarchy, so authored from the coarse level) + the coarse mesh datasets for
 /// single-level readers.
@@ -162,15 +171,16 @@ pub struct PhysicsIdentity {
 }
 
 impl PhysicsIdentity {
-    pub fn of<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-        sim: &SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+    pub fn of<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc>(
+        sim: &SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
     ) -> Self
     where
-        R: Regime<f64, D>,
-        M: Metric<f64, D> + Copy,
-        E: Eos<f64>,
+        R: Regime<Sc, D>,
+        M: Metric<Sc, D> + Copy,
+        E: Eos<Sc>,
         S: ExecutionSpace,
         Mem: MemorySpace,
+        Sc: FieldScalar,
     {
         let has_energy = sim.physics.regime.has_energy();
         Self {
@@ -178,12 +188,13 @@ impl PhysicsIdentity {
             is_mhd: sim.physics.regime.is_mhd(),
             is_relativistic: sim.physics.regime.is_relativistic(),
             has_energy,
-            gamma: sim.physics.eos.gamma(),
+            // the closure's parameters enter the double-precision metadata here
+            gamma: sim.physics.eos.gamma().to_f64(),
             sound_speed: (!has_energy).then(|| {
-                sim.physics.eos.sound_speed(
-                    symbi_hydro::quantity::Density(1.0),
-                    symbi_hydro::quantity::Pressure(1.0),
-                )
+                sim.physics
+                    .eos
+                    .sound_speed(symbi_hydro::quantity::Density(Sc::ONE), symbi_hydro::quantity::Pressure(Sc::ONE))
+                    .to_f64()
             }),
             geometry: sim.physics.metric.geometry(),
             cyl_plane: (sim.physics.metric.geometry() == symbi_geometry::Geometry::Cylindrical
@@ -202,15 +213,17 @@ pub struct MeshFacts {
     pub x_lo_phys: Vec<f64>,
 }
 
-fn build_metadata_group<'a, const D: usize, const DOF: usize, Mem: MemorySpace>(
+fn build_metadata_group<'a, const D: usize, const DOF: usize, Mem: MemorySpace, Sc: FieldScalar>(
     identity: &'a PhysicsIdentity,
-    store: &'a FieldStore<D, DOF, Mem, f64>,
+    store: &'a FieldStore<D, DOF, Mem, Sc>,
     facts: &'a MeshFacts,
     extras: &'a Metadata,
 ) -> Tree<'a> {
     // builtins. user extras can override any name here — explicit win.
     let mut builtins: Vec<(&str, Attr)> = vec![
         ("gamma", Attr::F64(identity.gamma)),
+        // the element type of every field dataset this file holds
+        (FIELD_PRECISION_ATTR, Attr::Str(Sc::DTYPE.name().into())),
         ("cfl", Attr::F64(store.cfl)),
         ("time", Attr::F64(store.time)),
         ("dt", Attr::F64(store.dt)),
@@ -879,8 +892,8 @@ const SQRT_MINUS_G: &str = "sqrt_minus_g";
 /// flat spacetime, and GR MHD, whose induction and CT seam are still Valencia — does not. the two
 /// states differ by a per-cell factor `sqrt(-g)(x)`, so reloading one as the other is silently
 /// wrong rather than loud, which is why the file records which it holds.
-fn conserved_densitization<const D: usize, const DOF: usize, Mem: MemorySpace>(
-    store: &FieldStore<D, DOF, Mem, f64>,
+fn conserved_densitization<const D: usize, const DOF: usize, Mem: MemorySpace, Sc: FieldScalar>(
+    store: &FieldStore<D, DOF, Mem, Sc>,
 ) -> Option<&'static str> {
     store.conserved_is_densitized().then_some(SQRT_MINUS_G)
 }
@@ -912,19 +925,20 @@ fn reduction_op_tag(op: symbi_ir::emit::ReductionOp) -> String {
 ///     .with("gm",      gm);
 /// write_checkpoint(&sim, "kepler_0001.h5", &extras)?;
 /// ```
-pub fn write_checkpoint<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+pub fn write_checkpoint<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc>(
+    sim: &SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
     path: &str,
     extras: &Metadata,
 ) -> Result<()>
 where
-    R: Regime<f64, D, Energy = <R as Regime<f64, DOF>>::Energy> + Regime<f64, DOF>,
-    M: Metric<f64, D> + Metric<f64, DOF> + Copy,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy>,
+    R: Regime<Sc, D, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF>,
+    M: Metric<Sc, D> + Metric<Sc, DOF> + Copy,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy>,
     S: ExecutionSpace,
     Mem: MemorySpace,
-    <R as Regime<f64, DOF>>::Cons: symbi_hydro::state::SeedableCons<f64, DOF>,
-    <R as Regime<f64, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<f64, DOF>,
+    Sc: FieldScalar,
+    <R as Regime<Sc, DOF>>::Cons: symbi_hydro::state::SeedableCons<Sc, DOF>,
+    <R as Regime<Sc, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, DOF>,
 {
     write_hierarchy_checkpoint(&[sim], path, extras)
 }
@@ -934,28 +948,29 @@ where
 ///
 /// every level's conserved halo is published as the conserved state of its halo primitives
 /// (`prepare_checkpoint_halo`) and restored once the file is written.
-pub fn write_hierarchy_checkpoint<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    levels: &[&SimStateGeneric<R, D, DOF, M, E, S, Mem>],
+pub fn write_hierarchy_checkpoint<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc>(
+    levels: &[&SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>],
     path: &str,
     extras: &Metadata,
 ) -> Result<()>
 where
-    R: Regime<f64, D, Energy = <R as Regime<f64, DOF>>::Energy> + Regime<f64, DOF>,
-    M: Metric<f64, D> + Metric<f64, DOF> + Copy,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy>,
+    R: Regime<Sc, D, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF>,
+    M: Metric<Sc, D> + Metric<Sc, DOF> + Copy,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy>,
     S: ExecutionSpace,
     Mem: MemorySpace,
-    <R as Regime<f64, DOF>>::Cons: symbi_hydro::state::SeedableCons<f64, DOF>,
-    <R as Regime<f64, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<f64, DOF>,
+    Sc: FieldScalar,
+    <R as Regime<Sc, DOF>>::Cons: symbi_hydro::state::SeedableCons<Sc, DOF>,
+    <R as Regime<Sc, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, DOF>,
 {
-    let saved: Vec<_> = levels.iter().map(|s| s.prepare_checkpoint_halo()).collect();
+    let saved: Vec<_> = levels.iter().map(|s| s.store.prepare_checkpoint_halo_with(&s.physics)).collect();
     // an excluded covered cell without an admissible recovery is published with NaN primitives
     let withheld: Vec<_> = levels.iter().map(|s| s.store.withhold_unrecovered_primitives()).collect();
-    let tiles: Vec<LevelTiles<'_, D, DOF, Mem>> =
+    let tiles: Vec<LevelTiles<'_, D, DOF, Mem, Sc>> =
         levels.iter().map(|s| LevelTiles::whole(&s.store)).collect();
-    let written = write_partitioned_checkpoint::<R, D, DOF, Mem>(&PhysicsIdentity::of(levels[0]), &tiles, path, extras);
+    let written = write_partitioned_checkpoint::<R, D, DOF, Mem, Sc>(&PhysicsIdentity::of(levels[0]), &tiles, path, extras);
     for ((s, halo), primitives) in levels.iter().zip(&saved).zip(&withheld) {
-        s.restore_checkpoint_halo(halo);
+        s.store.restore_checkpoint_halo(halo);
         s.store.restore_withheld_primitives(primitives);
     }
     written
@@ -1066,8 +1081,8 @@ where
 /// the sampling schedule of every registered census, one group each, written whether or not the
 /// census has sampled this segment: `levels` and, for each level that has sampled, the time of its
 /// latest sample as `last_sample_{level}`. a restart reads it to continue the cadence the run had
-fn census_schedule_groups<'a, const D: usize, const DOF: usize, Mem: symbi_xpu::MemorySpace>(
-    sim: &'a FieldStore<D, DOF, Mem, f64>,
+fn census_schedule_groups<'a, const D: usize, const DOF: usize, Mem: symbi_xpu::MemorySpace, Sc: FieldScalar>(
+    sim: &'a FieldStore<D, DOF, Mem, Sc>,
 ) -> Vec<Tree<'a>> {
     sim.censuses
         .iter()
@@ -2056,7 +2071,7 @@ fn restore_field<const D: usize, Mem: MemorySpace>(
     let data = ds.data.as_f64().ok_or_else(|| IoError::TypeMismatch {
         path: name.into(),
         expected: "f64",
-        actual: "non-f64",
+        actual: ds.data.dtype().name(),
     })?;
     let vol = domain.volume();
     if data.len() != vol {
@@ -2103,9 +2118,9 @@ mod tests {
     // it back into the enum the run was configured from.
     #[test]
     fn the_checkpoint_regime_slug_is_the_configuration_name() {
-        assert_eq!(regime_name::<Newtonian, 3>(&Newtonian), "newtonian");
+        assert_eq!(regime_name::<Newtonian, 3, f64>(&Newtonian), "newtonian");
         assert_eq!(
-            regime_name::<symbi_hydro::newtonian_mhd::NewtonianMhd, 3>(
+            regime_name::<symbi_hydro::newtonian_mhd::NewtonianMhd, 3, f64>(
                 &symbi_hydro::newtonian_mhd::NewtonianMhd
             ),
             "nmhd"
@@ -2827,8 +2842,8 @@ mod tests {
 /// build their trees separately, and a census group written by only one of them leaves every run
 /// on the other driver recording nothing — a checkpoint with no census group reads exactly like a
 /// run that registered none, so the omission carries no signal at all.
-fn census_groups<'a, const D: usize, const DOF: usize, Mem: symbi_xpu::MemorySpace>(
-    sim: &'a FieldStore<D, DOF, Mem, f64>,
+fn census_groups<'a, const D: usize, const DOF: usize, Mem: symbi_xpu::MemorySpace, Sc: FieldScalar>(
+    sim: &'a FieldStore<D, DOF, Mem, Sc>,
 ) -> Vec<Tree<'a>> {
     // the registered binned reductions, one group each. like the body series these cover
     // this run segment only and restart empty on checkpoint load, so a restart chain
@@ -2940,7 +2955,7 @@ impl<const D: usize> GlobalGrid<D> {
     }
 
     /// the grid of a store that is its whole level.
-    pub fn of_state<const DOF: usize, Mem: MemorySpace>(sim: &FieldStore<D, DOF, Mem, f64>) -> Self {
+    pub fn of_state<const DOF: usize, Mem: MemorySpace, Sc: FieldScalar>(sim: &FieldStore<D, DOF, Mem, Sc>) -> Self {
         let interior = &sim.geom.interior;
         Self {
             cells: std::array::from_fn(|ax| interior.spaces[ax].size()),
@@ -2955,15 +2970,15 @@ impl<const D: usize> GlobalGrid<D> {
 
 /// one tile of a level for output: a read-only view of its fields and the global index of its
 /// first interior cell per axis.
-pub struct TileView<'a, const D: usize, const DOF: usize, Mem: MemorySpace> {
-    pub state: &'a FieldStore<D, DOF, Mem, f64>,
+pub struct TileView<'a, const D: usize, const DOF: usize, Mem: MemorySpace, Sc: FieldScalar = f64> {
+    pub state: &'a FieldStore<D, DOF, Mem, Sc>,
     pub offset: [isize; D],
 }
 
 /// the level's clock and the store whose field set names its datasets, for a writer that
 /// holds no tile of the level: a fine level carries its parent's field set
-pub struct LevelHeader<'a, const D: usize, const DOF: usize, Mem: MemorySpace> {
-    pub template: &'a FieldStore<D, DOF, Mem, f64>,
+pub struct LevelHeader<'a, const D: usize, const DOF: usize, Mem: MemorySpace, Sc: FieldScalar = f64> {
+    pub template: &'a FieldStore<D, DOF, Mem, Sc>,
     pub time: f64,
     pub dt: f64,
     pub iteration: u64,
@@ -2971,15 +2986,15 @@ pub struct LevelHeader<'a, const D: usize, const DOF: usize, Mem: MemorySpace> {
 
 /// the tiles of one level and the grid they partition. tile 0 supplies the level's clock and
 /// its dataset set, or the header where one is given.
-pub struct LevelTiles<'a, const D: usize, const DOF: usize, Mem: MemorySpace> {
-    pub tiles: Vec<TileView<'a, D, DOF, Mem>>,
+pub struct LevelTiles<'a, const D: usize, const DOF: usize, Mem: MemorySpace, Sc: FieldScalar = f64> {
+    pub tiles: Vec<TileView<'a, D, DOF, Mem, Sc>>,
     pub grid: GlobalGrid<D>,
-    pub header: Option<LevelHeader<'a, D, DOF, Mem>>,
+    pub header: Option<LevelHeader<'a, D, DOF, Mem, Sc>>,
 }
 
-impl<'a, const D: usize, const DOF: usize, Mem: MemorySpace> LevelTiles<'a, D, DOF, Mem> {
+impl<'a, const D: usize, const DOF: usize, Mem: MemorySpace, Sc: FieldScalar> LevelTiles<'a, D, DOF, Mem, Sc> {
     /// a level held whole by one store.
-    pub fn whole(state: &'a FieldStore<D, DOF, Mem, f64>) -> Self {
+    pub fn whole(state: &'a FieldStore<D, DOF, Mem, Sc>) -> Self {
         let grid = GlobalGrid::of_state(state);
         Self {
             tiles: vec![TileView {
@@ -2992,7 +3007,7 @@ impl<'a, const D: usize, const DOF: usize, Mem: MemorySpace> LevelTiles<'a, D, D
     }
 
     /// the store whose field set names the level's datasets
-    pub fn template(&self) -> &'a FieldStore<D, DOF, Mem, f64> {
+    pub fn template(&self) -> &'a FieldStore<D, DOF, Mem, Sc> {
         match &self.header {
             Some(h) => h.template,
             None => self.tiles[0].state,
@@ -3138,14 +3153,15 @@ fn mesh_facts<const D: usize>(geometry: symbi_geometry::Geometry, a: f64, grid: 
 /// the cell-centered datasets a state contributes, in checkpoint order: the conserved bucket,
 /// the primitive bucket, and the isothermal closure, each as (group path under the level, name,
 /// field).
-pub(crate) fn cell_datasets<'a, R, const D: usize, const DOF: usize, Mem>(
-    sim: &'a FieldStore<D, DOF, Mem, f64>,
-) -> Vec<(&'static str, String, &'a symbi_grid::Field<f64, D, Mem>)>
+pub(crate) fn cell_datasets<'a, R, const D: usize, const DOF: usize, Mem, Sc>(
+    sim: &'a FieldStore<D, DOF, Mem, Sc>,
+) -> Vec<(&'static str, String, &'a symbi_grid::Field<Sc, D, Mem>)>
 where
-    R: Regime<f64, D>,
+    R: Regime<Sc, D>,
     Mem: MemorySpace,
+    Sc: FieldScalar,
 {
-    let mut out: Vec<(&'static str, String, &symbi_grid::Field<f64, D, Mem>)> = Vec::new();
+    let mut out: Vec<(&'static str, String, &symbi_grid::Field<Sc, D, Mem>)> = Vec::new();
     for fs in R::SPEC.primitive_fields {
         for idx in 0..symbi_io::component_count(fs, DOF) {
             let field = match fs.name {
@@ -3316,38 +3332,40 @@ mod tracer_snap_tests {
 /// element has exactly one writer. tile 0 of each level supplies the clock, tile 0 of the coarse
 /// level the physics identity, the finest level's tile 0 the body state, and the tiles together
 /// the tracer population. the file takes its name only once every write succeeded.
-pub fn write_partitioned_checkpoint<R, const D: usize, const DOF: usize, Mem>(
+pub fn write_partitioned_checkpoint<R, const D: usize, const DOF: usize, Mem, Sc>(
     identity: &PhysicsIdentity,
-    levels: &[LevelTiles<'_, D, DOF, Mem>],
+    levels: &[LevelTiles<'_, D, DOF, Mem, Sc>],
     path: &str,
     extras: &Metadata,
 ) -> Result<()>
 where
-    R: Regime<f64, D>,
+    R: Regime<Sc, D>,
     Mem: MemorySpace,
+    Sc: FieldScalar,
 {
-    write_partitioned_checkpoint_with_budget::<R, D, DOF, Mem>(identity, levels, path, extras, staging_budget_cells())
+    write_partitioned_checkpoint_with_budget::<R, D, DOF, Mem, Sc>(identity, levels, path, extras, staging_budget_cells())
 }
 
 /// `write_partitioned_checkpoint` at an explicit staging budget in cells per slab.
-pub fn write_partitioned_checkpoint_with_budget<R, const D: usize, const DOF: usize, Mem>(
+pub fn write_partitioned_checkpoint_with_budget<R, const D: usize, const DOF: usize, Mem, Sc>(
     identity: &PhysicsIdentity,
-    levels: &[LevelTiles<'_, D, DOF, Mem>],
+    levels: &[LevelTiles<'_, D, DOF, Mem, Sc>],
     path: &str,
     extras: &Metadata,
     budget: usize,
 ) -> Result<()>
 where
-    R: Regime<f64, D>,
+    R: Regime<Sc, D>,
     Mem: MemorySpace,
+    Sc: FieldScalar,
 {
-    let mut stream = CheckpointStream::open::<R, D, DOF, Mem>(identity, levels, path, extras, budget, None, None)?;
+    let mut stream = CheckpointStream::open::<R, D, DOF, Mem, Sc>(identity, levels, path, extras, budget, None, None)?;
     for (idx, level) in levels.iter().enumerate() {
         for tile in &level.tiles {
-            let mut sink = |dataset_path: &str, start: &[usize], count: &[usize], data: &[f64]| {
+            let mut sink = |dataset_path: &str, start: &[usize], count: &[usize], data: &[Sc]| {
                 stream.block(dataset_path, start, count, data)
             };
-            owned_blocks::<R, D, DOF, Mem>(idx, tile, &level.grid, budget, &mut sink)?;
+            owned_blocks::<R, D, DOF, Mem, Sc>(idx, tile, &level.grid, budget, &mut sink)?;
         }
     }
     stream.publish()
@@ -3367,9 +3385,9 @@ impl CheckpointStream {
     /// tile (its first) for the clock, the physics identity, and the dataset list; the tiles
     /// listed need not cover the level. the authority carries the run's censuses, each tile
     /// holding the whole grid's samples, and writes them.
-    pub fn open<R, const D: usize, const DOF: usize, Mem>(
+    pub fn open<R, const D: usize, const DOF: usize, Mem, Sc>(
         identity: &PhysicsIdentity,
-        levels: &[LevelTiles<'_, D, DOF, Mem>],
+        levels: &[LevelTiles<'_, D, DOF, Mem, Sc>],
         path: &str,
         extras: &Metadata,
         budget: usize,
@@ -3377,8 +3395,9 @@ impl CheckpointStream {
         continuous: Option<&[symbi_sim_tracers::ContinuousTracerSet<D, Mem>]>,
     ) -> Result<Self>
     where
-        R: Regime<f64, D>,
+        R: Regime<Sc, D>,
         Mem: MemorySpace,
+    Sc: FieldScalar,
     {
         if levels.is_empty() || levels.iter().any(|l| l.tiles.is_empty() && l.header.is_none()) {
             return Err(IoError::MissingPath("hierarchy has no levels or a level has no tiles".into()));
@@ -3593,10 +3612,10 @@ impl CheckpointStream {
             let grid = &level.grid;
             let level_path = format!("level_{idx}");
             let cell_shape: Vec<usize> = (0..D).rev().map(|ax| grid.cells[ax] + 2 * grid.ng).collect();
-            let names = cell_datasets::<R, D, DOF, Mem>(level.template());
+            let names = cell_datasets::<R, D, DOF, Mem, Sc>(level.template());
             for (group, name, _) in &names {
                 let group_path = if group.is_empty() { level_path.clone() } else { format!("{level_path}/{group}") };
-                stream.declare_f64(&group_path, name, &cell_shape)?;
+                stream.declare::<Sc>(&group_path, name, &cell_shape)?;
             }
             for d in 0..D {
                 if level.template().fields.mhd.as_ref().is_some_and(|m| m.bface_initialized.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -3604,7 +3623,7 @@ impl CheckpointStream {
                         .rev()
                         .map(|ax| grid.cells[ax] + if ax == d { 1 } else { 0 })
                         .collect();
-                    stream.declare_f64(&format!("{level_path}/partition_0/hydro/magnetic/B{}", d + 1), "data", &face_shape)?;
+                    stream.declare::<Sc>(&format!("{level_path}/partition_0/hydro/magnetic/B{}", d + 1), "data", &face_shape)?;
                 }
             }
         }
@@ -3616,7 +3635,7 @@ impl CheckpointStream {
     }
 
     /// write one box of one dataset. `start` and `count` are in the file's storage order.
-    pub fn block(&mut self, dataset_path: &str, start: &[usize], count: &[usize], data: &[f64]) -> Result<()> {
+    pub fn block<Sc: FieldScalar>(&mut self, dataset_path: &str, start: &[usize], count: &[usize], data: &[Sc]) -> Result<()> {
         if data.len() > self.budget {
             return Err(IoError::Backend(format!(
                 "block of {} cells exceeds the staging budget of {}",
@@ -3635,16 +3654,17 @@ impl CheckpointStream {
 
 /// the dataset path of every cell dataset a tile contributes, in checkpoint order, plus the
 /// face datasets when the tile carries initialized faces.
-pub fn dataset_paths<R, const D: usize, const DOF: usize, Mem>(
+pub fn dataset_paths<R, const D: usize, const DOF: usize, Mem, Sc>(
     level_index: usize,
-    state: &FieldStore<D, DOF, Mem, f64>,
+    state: &FieldStore<D, DOF, Mem, Sc>,
 ) -> Vec<String>
 where
-    R: Regime<f64, D>,
+    R: Regime<Sc, D>,
     Mem: MemorySpace,
+    Sc: FieldScalar,
 {
     let level_path = format!("level_{level_index}");
-    let mut out: Vec<String> = cell_datasets::<R, D, DOF, Mem>(state)
+    let mut out: Vec<String> = cell_datasets::<R, D, DOF, Mem, Sc>(state)
         .into_iter()
         .map(|(group, name, _)| {
             if group.is_empty() {
@@ -3666,16 +3686,17 @@ where
 /// dataset path, the file-order start and count, and the data. this is the one walk the
 /// local writer and a remote worker share, so a coordinator's coverage ledger and a worker's
 /// blocks cannot disagree.
-pub fn owned_blocks<R, const D: usize, const DOF: usize, Mem>(
+pub fn owned_blocks<R, const D: usize, const DOF: usize, Mem, Sc>(
     level_index: usize,
-    tile: &TileView<'_, D, DOF, Mem>,
+    tile: &TileView<'_, D, DOF, Mem, Sc>,
     grid: &GlobalGrid<D>,
     budget: usize,
-    sink: &mut dyn FnMut(&str, &[usize], &[usize], &[f64]) -> Result<()>,
+    sink: &mut dyn FnMut(&str, &[usize], &[usize], &[Sc]) -> Result<()>,
 ) -> Result<()>
 where
-    R: Regime<f64, D>,
+    R: Regime<Sc, D>,
     Mem: MemorySpace,
+    Sc: FieldScalar,
 {
     let sim = tile.state;
     let interior = &sim.geom.interior;
@@ -3687,8 +3708,8 @@ where
     let shift: [isize; D] = std::array::from_fn(|ax| tile.offset[ax] - interior.spaces[ax].lo - grid.interior_lo[ax]);
     let cell_file_of = |ax: usize, c: isize| (c + shift[ax] + ng) as usize;
     let level_path = format!("level_{level_index}");
-    let mut staging: Vec<f64> = Vec::new();
-    for (group, name, field) in cell_datasets::<R, D, DOF, Mem>(sim) {
+    let mut staging: Vec<Sc> = Vec::new();
+    for (group, name, field) in cell_datasets::<R, D, DOF, Mem, Sc>(sim) {
         let dataset_path = if group.is_empty() {
             format!("{level_path}/{name}")
         } else {
@@ -3718,21 +3739,22 @@ where
 }
 
 /// the number of blocks `owned_blocks` produces for one tile: the coverage ledger's capacity.
-pub fn owned_block_count<R, const D: usize, const DOF: usize, Mem>(
-    tile: &TileView<'_, D, DOF, Mem>,
+pub fn owned_block_count<R, const D: usize, const DOF: usize, Mem, Sc>(
+    tile: &TileView<'_, D, DOF, Mem, Sc>,
     grid: &GlobalGrid<D>,
     budget: usize,
 ) -> usize
 where
-    R: Regime<f64, D>,
+    R: Regime<Sc, D>,
     Mem: MemorySpace,
+    Sc: FieldScalar,
 {
     let mut count = 0;
-    let mut sink = |_: &str, _: &[usize], _: &[usize], _: &[f64]| {
+    let mut sink = |_: &str, _: &[usize], _: &[usize], _: &[Sc]| {
         count += 1;
         Ok(())
     };
-    owned_blocks::<R, D, DOF, Mem>(0, tile, grid, budget, &mut sink).expect("a counting sink cannot fail");
+    owned_blocks::<R, D, DOF, Mem, Sc>(0, tile, grid, budget, &mut sink).expect("a counting sink cannot fail");
     count
 }
 
@@ -3787,7 +3809,7 @@ mod partitioned_tests_support {
     /// appears under both the primitive and the conserved bucket and carries one value.
     pub fn unique_cell_fields(sim: &Sim) -> Vec<(String, &symbi_grid::Field<f64, 2, HostMemory>)> {
         let mut out: Vec<(String, &symbi_grid::Field<f64, 2, HostMemory>)> = Vec::new();
-        for (_, name, field) in cell_datasets::<NewtonianMhd, 2, 3, HostMemory>(&sim.store) {
+        for (_, name, field) in cell_datasets::<NewtonianMhd, 2, 3, HostMemory, _>(&sim.store) {
             if !out.iter().any(|(_, f)| std::ptr::eq(*f, field)) {
                 out.push((name, field));
             }
@@ -3904,7 +3926,7 @@ mod partitioned_tests {
         let grid = GlobalGrid::of_state(&whole.store);
         let whole_path = dir.join("whole.h5");
         let tiled_path = dir.join("tiled.h5");
-        write_partitioned_checkpoint::<NewtonianMhd, 2, 3, HostMemory>(&PhysicsIdentity::of(&whole), &[LevelTiles::whole(&whole.store)], whole_path.to_str().unwrap(), &Metadata::new()).unwrap();
+        write_partitioned_checkpoint::<NewtonianMhd, 2, 3, HostMemory, _>(&PhysicsIdentity::of(&whole), &[LevelTiles::whole(&whole.store)], whole_path.to_str().unwrap(), &Metadata::new()).unwrap();
         let level = LevelTiles {
             tiles: vec![
                 TileView { state: &left.store, offset: [0, 0] },
@@ -3914,7 +3936,7 @@ mod partitioned_tests {
             header: None,
         };
         // a staging budget of five cells forces every block through several slabs.
-        write_partitioned_checkpoint_with_budget::<NewtonianMhd, 2, 3, HostMemory>(&PhysicsIdentity::of(&whole), &[level], tiled_path.to_str().unwrap(), &Metadata::new(), 5).unwrap();
+        write_partitioned_checkpoint_with_budget::<NewtonianMhd, 2, 3, HostMemory, _>(&PhysicsIdentity::of(&whole), &[level], tiled_path.to_str().unwrap(), &Metadata::new(), 5).unwrap();
         let a = Hdf5Backend.read(&whole_path).unwrap();
         let b = Hdf5Backend.read(&tiled_path).unwrap();
         assert_trees_equal(&a, &b, "");
@@ -3944,8 +3966,8 @@ mod partitioned_tests {
         let a = dir.join("wide.h5");
         let b = dir.join("cell.h5");
         let id = PhysicsIdentity::of(&whole);
-        write_partitioned_checkpoint::<NewtonianMhd, 2, 3, HostMemory>(&id, &[LevelTiles::whole(&whole.store)], a.to_str().unwrap(), &Metadata::new()).unwrap();
-        write_partitioned_checkpoint_with_budget::<NewtonianMhd, 2, 3, HostMemory>(&id, &[LevelTiles::whole(&whole.store)], b.to_str().unwrap(), &Metadata::new(), 1).unwrap();
+        write_partitioned_checkpoint::<NewtonianMhd, 2, 3, HostMemory, _>(&id, &[LevelTiles::whole(&whole.store)], a.to_str().unwrap(), &Metadata::new()).unwrap();
+        write_partitioned_checkpoint_with_budget::<NewtonianMhd, 2, 3, HostMemory, _>(&id, &[LevelTiles::whole(&whole.store)], b.to_str().unwrap(), &Metadata::new(), 1).unwrap();
         assert_trees_equal(&Hdf5Backend.read(&a).unwrap(), &Hdf5Backend.read(&b).unwrap(), "");
     }
 
@@ -3953,7 +3975,7 @@ mod partitioned_tests {
     fn a_write_that_cannot_open_its_file_publishes_nothing() {
         let sim = tile([0, 0], [4, 4]);
         let target = scratch("sealed").join("absent").join("run.h5");
-        let err = write_partitioned_checkpoint::<NewtonianMhd, 2, 3, HostMemory>(&PhysicsIdentity::of(&sim), &[LevelTiles::whole(&sim.store)], target.to_str().unwrap(), &Metadata::new()).unwrap_err();
+        let err = write_partitioned_checkpoint::<NewtonianMhd, 2, 3, HostMemory, _>(&PhysicsIdentity::of(&sim), &[LevelTiles::whole(&sim.store)], target.to_str().unwrap(), &Metadata::new()).unwrap_err();
         assert!(matches!(err, IoError::Backend(_)), "{err:?}");
         assert!(!target.exists());
     }
@@ -3965,10 +3987,10 @@ mod partitioned_tests {
 
 /// read `region` of the dataset at `dataset_path` into `field`, one box of at most `budget`
 /// cells at a time.
-fn read_region<const D: usize, Mem: MemorySpace>(
+fn read_region<const D: usize, Mem: MemorySpace, Sc: FieldScalar>(
     path: &Path,
     dataset_path: &str,
-    field: &symbi_grid::Field<f64, D, Mem>,
+    field: &symbi_grid::Field<Sc, D, Mem>,
     region: &symbi_algebra::Domain<D>,
     file_of: &dyn Fn(usize, isize) -> usize,
     budget: usize,
@@ -3976,7 +3998,7 @@ fn read_region<const D: usize, Mem: MemorySpace>(
     let view = field.view_mut();
     for chunk in chunk_region(region, budget) {
         let (start, count) = slab_start_and_count(&chunk, file_of);
-        let data = read_slab(path, dataset_path, &start, &count)?;
+        let data = read_slab::<Sc>(path, dataset_path, &start, &count)?;
         let mut ii = 0usize;
         for_each_cell_axis0(&chunk, |coord| {
             view.set(coord, data[ii]);
@@ -3986,14 +4008,18 @@ fn read_region<const D: usize, Mem: MemorySpace>(
     Ok(())
 }
 
-/// the read `read_region` makes, checked without reading: the dataset holds every file index the
-/// region maps to
-fn check_region<const D: usize>(
+/// the read `read_region` makes, checked without reading a value: the dataset is stored in the
+/// field element `Sc`, by its header, and holds every file index the region maps to
+fn check_region<const D: usize, Sc: FieldScalar>(
     path: &Path,
     dataset_path: &str,
     region: &symbi_algebra::Domain<D>,
     file_of: &dyn Fn(usize, isize) -> usize,
 ) -> Result<()> {
+    let stored = symbi_io::dataset_dtype(path, dataset_path)?;
+    if stored != Sc::DTYPE {
+        return Err(IoError::TypeMismatch { path: dataset_path.into(), expected: Sc::DTYPE.name(), actual: stored.name() });
+    }
     let shape = dataset_shape(path, dataset_path)?;
     if region.volume() == 0 {
         return Ok(());
@@ -4013,8 +4039,8 @@ fn check_region<const D: usize>(
 /// the retry guard state a checkpoint recorded: the consecutive severely reduced root steps onto
 /// the store, and the thresholds as the recorded ones the opening report compares with the
 /// configured ones. a file written before the guard existed records neither: the streak starts at 0
-fn restore_retry_guard<const D: usize, const DOF: usize, Mem: MemorySpace>(
-    store: &mut FieldStore<D, DOF, Mem, f64>,
+fn restore_retry_guard<const D: usize, const DOF: usize, Mem: MemorySpace, Sc: FieldScalar>(
+    store: &mut FieldStore<D, DOF, Mem, Sc>,
     get: impl Fn(&str) -> Option<Attr>,
     pass: RestorePass,
 ) -> Result<()> {
@@ -4086,6 +4112,29 @@ where
     partitioned_level_pass(sim, path, level_index, offset, grid, RestorePass::Check)
 }
 
+/// the field precision the checkpoint at `path` holds: the element type its required conserved
+/// density dataset is stored in, by the dataset's header. the stored datasets are the authority;
+/// the `field_precision` attribute, where the file carries one, must name the same type.
+pub fn checkpoint_field_precision(path: &str) -> Result<symbi_io::DType> {
+    let file = Path::new(path);
+    let dataset_path = "level_0/conserved/den";
+    let stored = symbi_io::dataset_dtype(file, dataset_path)?;
+    if !matches!(stored, symbi_io::DType::F32 | symbi_io::DType::F64) {
+        return Err(IoError::TypeMismatch { path: dataset_path.into(), expected: "f32 or f64", actual: stored.name() });
+    }
+    let meta = read_attrs(file, "metadata")?;
+    if let Some(named) = attr_of(&meta, FIELD_PRECISION_ATTR) {
+        let named = named.as_str(&format!("metadata/{FIELD_PRECISION_ATTR}"))?;
+        if named != stored.name() {
+            return Err(IoError::Backend(format!(
+                "checkpoint '{path}': metadata/{FIELD_PRECISION_ATTR} names {named} and {dataset_path} is stored as {}; the file's attribute and its field datasets disagree",
+                stored.name()
+            )));
+        }
+    }
+    Ok(stored)
+}
+
 /// one pass of the partitioned load: `Check` reads and checks, `Apply` also writes. a caller that
 /// loads several tiles or levels runs `Check` over all of them before `Apply` over any
 pub fn partitioned_level_pass<R, const D: usize, const DOF: usize, M, E, S, Mem>(
@@ -4102,6 +4151,54 @@ where
     E: Eos<f64>,
     S: ExecutionSpace,
     Mem: MemorySpace,
+{
+    partitioned_fields_pass(sim, path, level_index, offset, grid, pass)?;
+    partitioned_sidecars_pass(sim, path, level_index, offset, grid, pass)
+}
+
+/// restore the fields of level `level_index` of the checkpoint at `path` into `sim`, a tile of a
+/// partition of the level's grid whose first interior cell sits at `offset`: every check of
+/// `partitioned_fields_pass` over every dataset, then the load. a refused file leaves `sim` as
+/// it was.
+pub fn restore_partitioned_fields<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc>(
+    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
+    path: &str,
+    level_index: usize,
+    offset: [isize; D],
+    grid: &GlobalGrid<D>,
+) -> Result<()>
+where
+    R: Regime<Sc, D>,
+    M: Metric<Sc, D> + Copy,
+    E: Eos<Sc>,
+    S: ExecutionSpace,
+    Mem: MemorySpace,
+    Sc: FieldScalar,
+{
+    partitioned_fields_pass(sim, path, level_index, offset, grid, RestorePass::Check)?;
+    partitioned_fields_pass(sim, path, level_index, offset, grid, RestorePass::Apply)
+}
+
+/// the part of `partitioned_level_pass` a run's field precision governs: the file's identity
+/// and clocks, then every cell dataset the store carries (conserved and saved primitives) and
+/// every face of the staggered field, each stored in the run's field element `Sc`. the check
+/// pass reads each dataset's stored type from its header and refuses another type by the
+/// dataset's path with both types, so a field of another precision reaches no store.
+pub fn partitioned_fields_pass<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc>(
+    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
+    path: &str,
+    level_index: usize,
+    offset: [isize; D],
+    grid: &GlobalGrid<D>,
+    pass: RestorePass,
+) -> Result<()>
+where
+    R: Regime<Sc, D>,
+    M: Metric<Sc, D> + Copy,
+    E: Eos<Sc>,
+    S: ExecutionSpace,
+    Mem: MemorySpace,
+    Sc: FieldScalar,
 {
     let file = Path::new(path);
     let root = read_attrs(file, "")?;
@@ -4122,6 +4219,12 @@ where
             "checkpoint '{path}' holds a {regime} run; this run is {}",
             regime_name(&sim.physics.regime)
         )));
+    }
+    if let Some(named) = attr_of(&meta, FIELD_PRECISION_ATTR) {
+        let named = named.as_str(&format!("metadata/{FIELD_PRECISION_ATTR}"))?;
+        if named != Sc::DTYPE.name() {
+            return Err(IoError::TypeMismatch { path: format!("metadata/{FIELD_PRECISION_ATTR}"), expected: Sc::DTYPE.name(), actual: if named == "f32" { "f32" } else if named == "f64" { "f64" } else { "an unknown precision" } });
+        }
     }
     restore_retry_guard(&mut sim.store, |name| attr_of(&meta, name).cloned(), pass)?;
     let level_path = format!("level_{level_index}");
@@ -4181,14 +4284,14 @@ where
         r
     };
     let cell_file_of = |ax: usize, c: isize| (c + shift[ax] + ng) as usize;
-    for (group, name, field) in cell_datasets::<R, D, DOF, Mem>(&sim.store) {
+    for (group, name, field) in cell_datasets::<R, D, DOF, Mem, _>(&sim.store) {
         let dataset_path = if group.is_empty() {
             format!("{level_path}/{name}")
         } else {
             format!("{level_path}/{group}/{name}")
         };
         match pass {
-            RestorePass::Check => check_region(file, &dataset_path, &cell_region, &cell_file_of)?,
+            RestorePass::Check => check_region::<D, Sc>(file, &dataset_path, &cell_region, &cell_file_of)?,
             RestorePass::Apply => read_region(file, &dataset_path, field, &cell_region, &cell_file_of, budget)?,
         }
     }
@@ -4201,7 +4304,7 @@ where
             let dataset_path = format!("{level_path}/partition_0/hydro/magnetic/B{}/data", d + 1);
             let region = interior.extend(d, 0, 1);
             match pass {
-                RestorePass::Check => check_region(file, &dataset_path, &region, &face_file_of)?,
+                RestorePass::Check => check_region::<D, Sc>(file, &dataset_path, &region, &face_file_of)?,
                 RestorePass::Apply => read_region(file, &dataset_path, &mhd.bface[d], &region, &face_file_of, budget)?,
             }
         }
@@ -4209,6 +4312,28 @@ where
             mhd.bface_initialized.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
+    Ok(())
+}
+
+/// the part of `partitioned_level_pass` held in double precision under every field precision:
+/// the tracer populations repartitioned by owner and the body state
+fn partitioned_sidecars_pass<R, const D: usize, const DOF: usize, M, E, S, Mem>(
+    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+    path: &str,
+    level_index: usize,
+    offset: [isize; D],
+    grid: &GlobalGrid<D>,
+    pass: RestorePass,
+) -> Result<()>
+where
+    R: Regime<f64, D>,
+    M: Metric<f64, D> + Copy,
+    E: Eos<f64>,
+    S: ExecutionSpace,
+    Mem: MemorySpace,
+{
+    let file = Path::new(path);
+    let interior = sim.geom.interior.clone();
     // the tracer populations: the tile keeps the tracers whose owner cell it holds, in stored
     // order; a tracer owned by no cell (escaped, or in a sink reservoir) rides the first tile
     let has_population = read_group(file, "tracers").is_ok() || read_group(file, "continuous_tracers").is_ok();
@@ -4330,7 +4455,7 @@ mod partitioned_restart_tests {
             grid: grid.clone(),
             header: None,
         };
-        write_partitioned_checkpoint::<NewtonianMhd, 2, 3, HostMemory>(&PhysicsIdentity::of(&source[0]), &[level], path.to_str().unwrap(), &Metadata::new()).unwrap();
+        write_partitioned_checkpoint::<NewtonianMhd, 2, 3, HostMemory, _>(&PhysicsIdentity::of(&source[0]), &[level], path.to_str().unwrap(), &Metadata::new()).unwrap();
         let path = path.to_str().unwrap();
         // three tiles cut where the source had none, each starting blank.
         let cuts = [([0isize, 0], [2usize, 6]), ([2, 0], [3, 6]), ([5, 0], [3, 6])];
@@ -4377,7 +4502,7 @@ mod partitioned_restart_tests {
         let mut source = tile([0, 0], [8, 6]);
         source.time = 1.25;
         source.iteration = 40;
-        write_partitioned_checkpoint::<NewtonianMhd, 2, 3, HostMemory>(&PhysicsIdentity::of(&source), &[LevelTiles::whole(&source.store)], path.to_str().unwrap(), &Metadata::new()).unwrap();
+        write_partitioned_checkpoint::<NewtonianMhd, 2, 3, HostMemory, _>(&PhysicsIdentity::of(&source), &[LevelTiles::whole(&source.store)], path.to_str().unwrap(), &Metadata::new()).unwrap();
         // a grid one row short: refused by the region check, which reads after the clock
         let mut other = marked(tile([0, 0], [8, 5]));
         let wrong = GlobalGrid::of_state(&other.store);
@@ -4415,7 +4540,7 @@ mod partitioned_restart_tests {
         let source = tile([0, 0], [8, 6]);
         let diagnostic = Metadata::new().with("restartable", false);
         let (partitioned, whole) = (dir.join("partitioned.crashed.h5"), dir.join("whole.crashed.h5"));
-        write_partitioned_checkpoint::<NewtonianMhd, 2, 3, HostMemory>(&PhysicsIdentity::of(&source), &[LevelTiles::whole(&source.store)], partitioned.to_str().unwrap(), &diagnostic).unwrap();
+        write_partitioned_checkpoint::<NewtonianMhd, 2, 3, HostMemory, _>(&PhysicsIdentity::of(&source), &[LevelTiles::whole(&source.store)], partitioned.to_str().unwrap(), &diagnostic).unwrap();
         write_checkpoint(&source, whole.to_str().unwrap(), &diagnostic).unwrap();
 
         let mut tile_dest = marked(blank([0, 0], [8, 6]));
@@ -4455,7 +4580,7 @@ mod partitioned_restart_tests {
         let dir = scratch("refuse_restart");
         let path = dir.join("one.h5");
         let source = tile([0, 0], [8, 6]);
-        write_partitioned_checkpoint::<NewtonianMhd, 2, 3, HostMemory>(&PhysicsIdentity::of(&source), &[LevelTiles::whole(&source.store)], path.to_str().unwrap(), &Metadata::new()).unwrap();
+        write_partitioned_checkpoint::<NewtonianMhd, 2, 3, HostMemory, _>(&PhysicsIdentity::of(&source), &[LevelTiles::whole(&source.store)], path.to_str().unwrap(), &Metadata::new()).unwrap();
         let mut other = blank([0, 0], [8, 4]);
         let wrong = GlobalGrid::of_state(&other.store);
         let err = load_partitioned_level(&mut other, path.to_str().unwrap(), 0, [0, 0], &wrong).unwrap_err();

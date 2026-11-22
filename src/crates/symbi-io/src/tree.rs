@@ -37,6 +37,50 @@ impl DType {
     }
 }
 
+impl DType {
+    /// the type by the name a checkpoint and a refusal state it under
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::F64 => "f64",
+            Self::F32 => "f32",
+            Self::I64 => "i64",
+            Self::U64 => "u64",
+            Self::U8 => "u8",
+        }
+    }
+}
+
+/// the element of a field dataset: a run's field precision, single or double. a field is
+/// written, read and compared in this type; a dataset stored in the other is another
+/// precision's state and is refused by name.
+pub trait FieldElement: hdf5_metno::H5Type + Copy + PartialEq + std::fmt::Debug + Send + Sync + 'static {
+    const DTYPE: DType;
+    /// the borrowed write payload over a slice of this element
+    fn data_ref(data: &[Self]) -> DataRef<'_>;
+    /// the values of a read buffer stored in this element
+    fn values(buf: &DataBuf) -> Option<&[Self]>;
+}
+
+impl FieldElement for f64 {
+    const DTYPE: DType = DType::F64;
+    fn data_ref(data: &[Self]) -> DataRef<'_> {
+        DataRef::F64(data)
+    }
+    fn values(buf: &DataBuf) -> Option<&[Self]> {
+        if let DataBuf::F64(v) = buf { Some(v) } else { None }
+    }
+}
+
+impl FieldElement for f32 {
+    const DTYPE: DType = DType::F32;
+    fn data_ref(data: &[Self]) -> DataRef<'_> {
+        DataRef::F32(data)
+    }
+    fn values(buf: &DataBuf) -> Option<&[Self]> {
+        if let DataBuf::F32(v) = buf { Some(v) } else { None }
+    }
+}
+
 // ---- DataRef / DataBuf: borrow vs owned -----------------------------------
 
 /// borrow of a contiguous slice of one of the supported scalar types — the

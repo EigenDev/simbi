@@ -185,6 +185,9 @@ struct Config {
     checkpoint_interval: f64,
     data_dir: String,
     restart_path: Option<String>,
+    /// the field precision the run asks for; `None` where the configuration leaves it unsaid,
+    /// which a fresh run reads as double precision and a resumed run as its checkpoint's
+    field_precision: Option<FieldPrecision>,
     // natural time unit for checkpoint names + display: reported time is
     // `time / time_unit`, labeled `time_unit_label` ("t" = code units).
     time_unit: f64,
@@ -1554,6 +1557,10 @@ fn parse_config(dict: &Bound<'_, PyDict>) -> PyResult<Config> {
             .flatten()
             .and_then(|value| value.extract::<String>().ok())
             .filter(|path| !path.is_empty()),
+        field_precision: match dict.get_item("field_precision").ok().flatten().and_then(|value| value.extract::<Option<String>>().ok()).flatten() {
+            Some(named) => Some(FieldPrecision::parse(&named).map_err(PyValueError::new_err)?),
+            None => None,
+        },
         time_unit: {
             let u = get_f64_or(dict, "time_unit", 1.0);
             if u > 0.0 { u } else { 1.0 }
@@ -4389,10 +4396,16 @@ fn opening_record(cfg: &Config, line: &str, notable: bool) {
 }
 
 fn host_eos(cfg: &Config) -> EosSelect<f64> {
+    host_eos_in::<f64>(cfg)
+}
+
+/// the configured closure in the run's field precision: the adiabatic index enters the fields'
+/// scalar here
+fn host_eos_in<Sc: symbi_hydro::Scalar>(cfg: &Config) -> EosSelect<Sc> {
     if cfg.eos_name == "synge" {
         EosSelect::Tm(TaubMathews)
     } else {
-        EosSelect::Ideal(IdealGas { gamma: cfg.gamma })
+        EosSelect::Ideal(IdealGas { gamma: Sc::from_f64(cfg.gamma) })
     }
 }
 
@@ -6649,7 +6662,7 @@ where
             header: None,
         };
         let t_io = std::time::Instant::now();
-        write_partitioned_checkpoint::<R, D, DOF, Mem>(&identity, &[level], path, &failure_checkpoint_metadata(cfg, cp_index, crash_mark.get()))
+        write_partitioned_checkpoint::<R, D, DOF, Mem, _>(&identity, &[level], path, &failure_checkpoint_metadata(cfg, cp_index, crash_mark.get()))
             .map_err(|e| checkpoint_write_error(path, e))?;
         Ok(t_io.elapsed().as_secs_f64())
     };
@@ -7221,7 +7234,7 @@ where
             tiles.iter().map(|h| h.levels.iter().map(|l| l.state.prepare_checkpoint_halo()).collect()).collect();
         let t_io = std::time::Instant::now();
         let meta = failure_checkpoint_metadata(cfg, cp_index, crash_mark);
-        let written = write_partitioned_checkpoint::<R, D, DOF, Mem>(&identity, &levels, path, &meta)
+        let written = write_partitioned_checkpoint::<R, D, DOF, Mem, _>(&identity, &levels, path, &meta)
             .map_err(|e| checkpoint_write_error(path, e))
             .map(|()| t_io.elapsed().as_secs_f64());
         for (h, tile_halos) in tiles.iter().zip(&halos) {
@@ -7750,7 +7763,7 @@ macro_rules! build_and_run_magnetized_decomposed_refined {
                         let lin = global_lin::<$d>(&tile_lo, &idx, &n);
                         let gidx: [isize; $d] = std::array::from_fn(|ax| tile_lo[ax] as isize + idx[ax]);
                         let mag: [f64; 3] = std::array::from_fn(|k| {
-                            if k < $d { face_avg_cell_b::<$d>(&bufs[k], k, gidx, n) } else { bufs[k][lin] }
+                            if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, gidx, n) } else { bufs[k][lin] }
                         });
                         $prim(&prims[lin], mag)
                     })
@@ -7821,7 +7834,7 @@ macro_rules! build_and_run_magnetized_decomposed_refined {
                     .set_initial_indexed(|idx, _x| {
                         let lin = global_lin::<$d>(&[0; $d], &idx, &n);
                         let mag: [f64; 3] = std::array::from_fn(|k| {
-                            if k < $d { face_avg_cell_b::<$d>(&bufs[k], k, idx, n) } else { bufs[k][lin] }
+                            if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, idx, n) } else { bufs[k][lin] }
                         });
                         $prim(&prims[lin], mag)
                     })
@@ -8291,7 +8304,10 @@ macro_rules! lin_index {
 /// conserved state carries the magnetic terms exactly (the flat path's zero-seed +
 /// bcell-from-bface heal applies a euclidean energy patch that is wrong under a metric, and
 /// never installs the -(v.B) B_i momentum block).
-fn face_avg_cell_b<const D: usize>(faces: &[f64], k: usize, idx: [isize; D], n: [usize; D]) -> f64 {
+fn face_avg_cell_b<const D: usize, T>(faces: &[T], k: usize, idx: [isize; D], n: [usize; D]) -> T
+where
+    T: Copy + From<f32> + std::ops::Add<Output = T> + std::ops::Mul<Output = T>,
+{
     let mut dims = n;
     dims[k] += 1;
     let lin = |c: [usize; D]| -> usize {
@@ -8306,7 +8322,7 @@ fn face_avg_cell_b<const D: usize>(faces: &[f64], k: usize, idx: [isize; D], n: 
     let lo: [usize; D] = std::array::from_fn(|ax| idx[ax] as usize);
     let mut hi = lo;
     hi[k] += 1;
-    0.5 * (faces[lin(lo)] + faces[lin(hi)])
+    T::from(0.5) * (faces[lin(lo)] + faces[lin(hi)])
 }
 
 /// slice a global per-axis staggered face buffer into the face buffer for one tile, in the
@@ -8353,21 +8369,18 @@ fn tile_face_buffer<const D: usize>(
 /// (rho, vx, vy, vz, p — no cell B); the staggered face B from `staggered_bfields`:
 /// in-grid axes `0..D` seed the CT faces (the divergence-free truth; cell B is the
 /// bcell-from-bface kernel's job), transverse axes `D..3` seed cell-centered B.
-macro_rules! build_and_run_mhd {
-    ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty) => {{
+/// the state of an unrefined magnetized adiabatic run on one grid, its fields in the scalar
+/// `$sc`: the grid, the boundaries and the time integrator of the configuration, the gas seeded
+/// from the generator's rows, and the staggered field from its face buffers. the generators'
+/// values are double precision; each enters the fields in the run's precision here, and the
+/// cell field is the average of the two faces bounding the cell as the fields hold them. one
+/// builder serves both precisions.
+macro_rules! magnetized_state {
+    ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty, $sc:ty) => {{
         let cfg: &Config = $cfg;
         let prims: &[Vec<f64>] = $prims;
         let bufs: &[Vec<f64>] = $bufs;
-        type Sim = SimDefaultGeneric<$regime_ty, $d, 3, $geom_ty, EosSelect<f64>>;
-
-        // gpus>1 -> the decomposed multi-gpu path (validated separately above by
-        // validate_gpu_request); gpus<=1 -> the single-device path below, bit-identical.
-        if cfg.n_gpus > 1 {
-            return build_and_run_mhd_decomposed!(
-                $cfg, $prims, $bufs, $regime, $regime_ty, $d, $geom, $geom_ty
-            );
-        }
-
+        type State = symbi::sim::state::SimStateGeneric<$regime_ty, $d, 3, $geom_ty, EosSelect<$sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, $sc>;
         let n: [usize; $d] = std::array::from_fn(|ax| cfg.n_cells[ax]);
         let total: usize = n.iter().product();
         if prims.len() != total {
@@ -8384,8 +8397,8 @@ macro_rules! build_and_run_mhd {
         }
         let origin: [f64; $d] = std::array::from_fn(|ax| cfg.x_lo[ax]);
         let spacing: [f64; $d] = std::array::from_fn(|ax| cfg.dx[ax]);
-
-        let sim = Sim::build($regime, host_eos(cfg), $geom)
+        let faces: Vec<Vec<$sc>> = bufs[0..$d].iter().map(|face| face.iter().map(|&value| value as $sc).collect()).collect();
+        State::build($regime, host_eos_in::<$sc>(cfg), $geom)
             .cells(n)
             .origin(origin)
             .spacing(spacing)
@@ -8404,24 +8417,40 @@ macro_rules! build_and_run_mhd {
                 // state carries every magnetic term from step zero. seeding a zero cell B instead
                 // drops the relativistic momentum's B^2 v - (v.B) B block, and the stage-1
                 // bcell_from_bface energy heal recovers it only at v = 0 (and euclidean-only).
-                let mag_arr: [f64; 3] = std::array::from_fn(|k| {
+                let mag_arr: [$sc; 3] = std::array::from_fn(|k| {
                     if k < $d {
-                        face_avg_cell_b::<$d>(&bufs[k], k, idx, n)
+                        face_avg_cell_b::<$d, $sc>(&faces[k], k, idx, n)
                     } else {
-                        bufs[k][lin]
+                        bufs[k][lin] as $sc
                     }
                 });
                 MhdPrim::new(
                     Prim::adiabatic(
-                        Density(row[0]),
-                        Tensor::new([row[1], row[2], row[3]]),
-                        Pressure(row[4]),
+                        Density(row[0] as $sc),
+                        Tensor::new([row[1] as $sc, row[2] as $sc, row[3] as $sc]),
+                        Pressure(row[4] as $sc),
                     ),
                     Tensor::new(mag_arr),
                 )
             })
-            .seed_faces_indexed(&bufs[0..$d])
-            .build();
+            .seed_faces_indexed(&faces)
+            .build()
+    }};
+}
+
+macro_rules! build_and_run_mhd {
+    ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty) => {{
+        let cfg: &Config = $cfg;
+
+        // gpus>1 -> the decomposed multi-gpu path (validated separately above by
+        // validate_gpu_request); gpus<=1 -> the single-device path below, bit-identical.
+        if cfg.n_gpus > 1 {
+            return build_and_run_mhd_decomposed!(
+                $cfg, $prims, $bufs, $regime, $regime_ty, $d, $geom, $geom_ty
+            );
+        }
+
+        let sim = magnetized_state!($cfg, $prims, $bufs, $regime, $regime_ty, $d, $geom, $geom_ty, f64);
 
         // attach immersed bodies (gravity / accretion sinks) when the config declares any;
         // body-free runs keep the original sim untouched. a refined run attaches them to the
@@ -8509,7 +8538,7 @@ macro_rules! build_and_run_imhd {
                 let row = &prims[lin];
                 let mag_arr: [f64; 3] = std::array::from_fn(|k| {
                     if k < $d {
-                        face_avg_cell_b::<$d>(&bufs[k], k, idx, n)
+                        face_avg_cell_b::<$d, f64>(&bufs[k], k, idx, n)
                     } else {
                         bufs[k][lin]
                     }
@@ -8662,7 +8691,7 @@ macro_rules! build_and_run_mhd_decomposed {
                         let gidx: [isize; $d] =
                             std::array::from_fn(|ax| tile_lo[ax] as isize + idx[ax]);
                         let mag_arr: [f64; 3] = std::array::from_fn(|k| {
-                            if k < $d { face_avg_cell_b::<$d>(&bufs[k], k, gidx, n) } else { bufs[k][lin] }
+                            if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, gidx, n) } else { bufs[k][lin] }
                         });
                         MhdPrim::new(Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])), Tensor::new(mag_arr))
                     })
@@ -8711,7 +8740,7 @@ macro_rules! build_and_run_mhd_decomposed {
                 }
                 let row = &prims[lin];
                 let mag_arr: [f64; 3] = std::array::from_fn(|k| {
-                    if k < $d { face_avg_cell_b::<$d>(&bufs[k], k, idx, n) } else { bufs[k][lin] }
+                    if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, idx, n) } else { bufs[k][lin] }
                 });
                 MhdPrim::new(Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])), Tensor::new(mag_arr))
             })
@@ -8819,7 +8848,7 @@ macro_rules! build_and_run_imhd_decomposed {
                         let gidx: [isize; $d] =
                             std::array::from_fn(|ax| tile_lo[ax] as isize + idx[ax]);
                         let mag_arr: [f64; 3] = std::array::from_fn(|k| {
-                            if k < $d { face_avg_cell_b::<$d>(&bufs[k], k, gidx, n) } else { bufs[k][lin] }
+                            if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, gidx, n) } else { bufs[k][lin] }
                         });
                         MhdPrimG::<f64, 3, IsoModel>::new(PrimG::isothermal(Density(row[0]), Tensor::new([row[1], row[2], row[3]])), Tensor::new(mag_arr))
                     })
@@ -8866,7 +8895,7 @@ macro_rules! build_and_run_imhd_decomposed {
                 }
                 let row = &prims[lin];
                 let mag_arr: [f64; 3] = std::array::from_fn(|k| {
-                    if k < $d { face_avg_cell_b::<$d>(&bufs[k], k, idx, n) } else { bufs[k][lin] }
+                    if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, idx, n) } else { bufs[k][lin] }
                 });
                 MhdPrimG::<f64, 3, IsoModel>::new(PrimG::isothermal(Density(row[0]), Tensor::new([row[1], row[2], row[3]])), Tensor::new(mag_arr))
             })
@@ -9876,6 +9905,277 @@ mod run_stack_tests {
 /// runtime dispatch on the config tags -> a monomorphized sim. hydro regimes
 /// (newtonian/rhd/isothermal) x cartesian (+ curvilinear for adiabatic) x 1/2/3d;
 /// the mhd regimes (rmhd/nmhd/imhd) x cartesian x 1/2/3d.
+/// the precision a run holds its fields in. clocks, timesteps, receipts, bodies, tracers and
+/// metadata are double precision under either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FieldPrecision {
+    Single,
+    Double,
+}
+
+impl FieldPrecision {
+    fn name(self) -> &'static str {
+        match self {
+            FieldPrecision::Single => "f32",
+            FieldPrecision::Double => "f64",
+        }
+    }
+
+    fn parse(named: &str) -> Result<Self, String> {
+        match named {
+            "f32" => Ok(FieldPrecision::Single),
+            "f64" => Ok(FieldPrecision::Double),
+            other => Err(format!("field_precision '{other}': a run holds its fields in f32 or f64")),
+        }
+    }
+}
+
+/// the precision this run holds its fields in: the configuration's request; where it leaves the
+/// precision unsaid, the precision of the checkpoint it resumes, and double precision on a fresh
+/// run. a checkpoint's precision is the element type its field datasets are stored in, and a
+/// request for another is refused here, before the run builds or writes anything: a resume
+/// converts no field.
+fn field_precision_of(cfg: &Config) -> Result<FieldPrecision, String> {
+    let held = match cfg.restart_path.as_deref() {
+        Some(path) => {
+            let stored = symbi_sim::checkpoint::checkpoint_field_precision(path).map_err(|e| format!("checkpoint '{path}': {e}"))?;
+            Some((path, FieldPrecision::parse(stored.name())?))
+        }
+        None => None,
+    };
+    match (cfg.field_precision, held) {
+        (Some(asked), Some((path, held))) if asked != held => Err(format!(
+            "field_precision = {} against the checkpoint '{path}', whose fields are stored as {} (level_0/conserved/den): \
+             a resume continues in the checkpoint's precision and converts no field. leave field_precision unset to resume in {}",
+            asked.name(),
+            held.name(),
+            held.name()
+        )),
+        (Some(asked), _) => Ok(asked),
+        (None, Some((_, held))) => Ok(held),
+        (None, None) => Ok(FieldPrecision::Double),
+    }
+}
+
+/// the first property of this run that a single-precision march leaves to double precision, or
+/// `None` for a run it carries: an unrefined magnetized ideal gas (relativistic or newtonian
+/// MHD) on one host grid of a flat cartesian box or the cartesian kerr-schild box, with no
+/// side-car held in double precision.
+fn single_precision_refusal(cfg: &Config) -> Option<String> {
+    let named = |what: &str| Some(format!("field_precision = f32 with {what}: single-precision fields run on one unrefined host grid of a magnetized ideal gas; this combination runs in f64"));
+    if cfg!(feature = "gpu") {
+        return named("a device build");
+    }
+    if !matches!(cfg.regime.as_str(), "rmhd" | "nmhd") {
+        return named(&format!("the {} regime", cfg.regime));
+    }
+    if cfg.coord_system != "cartesian" {
+        return named(&format!("the {} chart", cfg.coord_system));
+    }
+    let flat = cfg.spacetime == "minkowski";
+    let curved_box = cfg.regime == "rmhd" && cfg.dims == 3 && matches!(cfg.spacetime.as_str(), "schwarzschild_ks" | "kerr_ks");
+    if !flat && !curved_box {
+        return named(&format!("the {} spacetime in {} dimensions", cfg.spacetime, cfg.dims));
+    }
+    if cfg.n_gpus > 1 {
+        return named("several tiles");
+    }
+    if cfg.refinement_enabled {
+        return named("mesh refinement");
+    }
+    if cfg.eos_name != "ideal" {
+        return named(&format!("the {} equation of state", cfg.eos_name));
+    }
+    if carries_bodies(cfg) || cfg.bonded_assembly.is_some() {
+        return named("immersed bodies");
+    }
+    if cfg.n_tracers > 0 || !cfg.cohort_ic.is_empty() {
+        return named("tracers");
+    }
+    if !cfg.chi_ic.is_empty() {
+        return named("a passive scalar");
+    }
+    if cfg.mesh_motion || cfg.motion_json.is_some() {
+        return named("a moving mesh");
+    }
+    if cfg.viscosity != 0.0 || cfg.alpha != 0.0 || cfg.resistivity != 0.0 {
+        return named("viscosity or resistivity");
+    }
+    if cfg.excision_radius > 0.0 {
+        return named("a horizon excision");
+    }
+    if !cfg.source_jsons.is_empty() || !cfg.driven_exprs.is_empty() || !cfg.gradient_bcs.is_empty() {
+        return named("a user source or a driven boundary");
+    }
+    if !cfg.census_jsons.is_empty() || cfg.equilibrium_json.is_some() || cfg.perturbation_json.is_some() {
+        return named("a registered reduction, a declared equilibrium or a seeded perturbation");
+    }
+    if cfg.wb_reconstruction || cfg.azimuthal_shear.is_some() {
+        return named("well-balanced reconstruction or an azimuthal shear");
+    }
+    None
+}
+
+/// the march of one unrefined grid whose fields are held in `Sc`, with the run's checkpoints:
+/// the resumed checkpoint checked whole and then loaded, the initial state published, a
+/// checkpoint at every scheduled time, the state an interrupt or a halted step leaves, and the
+/// final state. the schedule, the names and the metadata are the ones every run writes.
+fn run_grid_loop<R, const D: usize, M, K, Sc>(
+    sim: &mut symbi::sim::state::SimStateGeneric<R, D, 3, M, EosSelect<Sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, Sc>,
+    kernels: &K,
+    cfg: &Config,
+) -> Result<symbi_sim::run_diagnostics::RunDiagnostics, String>
+where
+    R: Regime<Sc, D, Energy = <R as Regime<Sc, 3>>::Energy> + Regime<Sc, 3>,
+    M: symbi_geometry::Metric<Sc, D> + symbi_geometry::Metric<Sc, 3> + Copy,
+    EosSelect<Sc>: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy>,
+    K: KernelSet<D, 3, DefaultMemory, Sc>,
+    Sc: symbi_sim::checkpoint::FieldScalar,
+    <R as Regime<Sc, 3>>::Cons: symbi_hydro::state::SeedableCons<Sc, 3>,
+    <R as Regime<Sc, 3>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, 3>,
+{
+    use symbi::sim::grid_march::{march, prime};
+    use symbi_sim::checkpoint::{GlobalGrid, restore_partitioned_fields, write_checkpoint};
+    // the conservation receipts are booked from double-precision fields
+    symbi_sim::conservation_ledger::declare_absent("a single-precision run; these receipts are booked on double-precision fields");
+    sim.time = cfg.start_time;
+    sim.max_dt = cfg.max_dt;
+    sim.retry_guard = retry_guard_of(cfg);
+    sim.retry_exclusion = retry_exclusion_of(cfg);
+    let resumed = match cfg.restart_path.as_deref() {
+        Some(path) => {
+            symbi_sim::checkpoint::require_restartable(path)?;
+            // the whole grid as one tile of its own partition: every check before any write
+            let grid = GlobalGrid::of_state(&sim.store);
+            let offset = grid.interior_lo;
+            restore_partitioned_fields(sim, path, 0, offset, &grid).map_err(|e| format!("checkpoint '{path}': {e}"))?;
+            kernels.ghost_fill(sim);
+            true
+        }
+        None => {
+            prime(sim, kernels).map_err(|e| e.to_string())?;
+            false
+        }
+    };
+    let mut cadence = CheckpointCadence::of(cfg);
+    let time_width = checkpoint_time_width(cfg);
+    let mut table = Table::new(&if cfg.name.is_empty() { "SIMBI".to_string() } else { format!("SIMBI  -  {}", cfg.name) }, false);
+    if let Some(log) = log_path(cfg) {
+        let _ = table.set_log_file(std::path::Path::new(&log));
+    }
+    table.post_success(&format!("field precision {}", Sc::DTYPE.name()));
+    // the un-evolved state of a fresh run, under the run's start index
+    if !resumed && (sim.time == 0.0 || cfg.checkpoint_index == 0) {
+        let initial = checkpoint_name(cfg, &checkpoint_tag(cfg, cadence.idx_width, time_width, sim.time, cfg.checkpoint_index));
+        write_checkpoint(sim, &initial, &checkpoint_metadata(cfg, cfg.checkpoint_index)).map_err(|e| checkpoint_write_error(&initial, e))?;
+        table.post_success(&format!("checkpoint {initial}  ({}, initial condition)", fmt_time_msg(cfg, sim.time)));
+    }
+    let guard = SignalGuard::install();
+    let mut failed_write: Option<String> = None;
+    let start_iteration = sim.iteration;
+    let diagnostics = if step_cap_reached(cfg, sim.iteration) {
+        symbi_sim::run_diagnostics::RunDiagnostics::default()
+    } else {
+        march(sim, kernels, cfg.t_final, 1, |state| {
+            if step_cap_reached(cfg, state.iteration) {
+                return std::ops::ControlFlow::Break(());
+            }
+            if guard.stop_requested() {
+                let restart = checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Interrupted));
+                if let Err(e) = write_checkpoint(state, &restart, &checkpoint_metadata(cfg, cadence.index)) {
+                    failed_write = Some(checkpoint_write_error(&restart, e));
+                }
+                return std::ops::ControlFlow::Break(());
+            }
+            if cadence.due(state.time) {
+                let path = checkpoint_name(cfg, &cadence.tag(cfg, time_width, state.time, cadence.index));
+                match write_checkpoint(state, &path, &checkpoint_metadata(cfg, cadence.index)) {
+                    Ok(()) => table.post_success(&format!("checkpoint {path}  ({})", fmt_time_msg(cfg, state.time))),
+                    Err(e) => {
+                        failed_write = Some(checkpoint_write_error(&path, e));
+                        return std::ops::ControlFlow::Break(());
+                    }
+                }
+                cadence.advance(state.time);
+            }
+            std::ops::ControlFlow::Continue(())
+        })
+    };
+    if let Some(failure) = failed_write {
+        return Err(failure);
+    }
+    if guard.stop_requested() {
+        let summary = format!("interrupted — {} steps, t = {:.4} · restart {}", sim.iteration, sim.time, checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Interrupted)));
+        table.post_warning(&summary);
+        table.exit_frame(ExitKind::Interrupt, &summary);
+        return Ok(diagnostics);
+    }
+    if let Some(halt) = diagnostics.halt.as_ref() {
+        // the state the halted step restored, published for inspection alone
+        let crashed = checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Crashed));
+        write_checkpoint(sim, &crashed, &failure_checkpoint_metadata(cfg, cadence.index, Some(false))).map_err(|e| checkpoint_write_error(&crashed, e))?;
+        let cause = crash_cause(halt.dt_cfl, None, halt.step.as_ref());
+        let summary = format!("crashed — {} steps, t = {:.4} — {cause} · state {crashed}", halt.iter, halt.time);
+        table.post_error(&summary);
+        table.exit_frame(ExitKind::Crash, &summary);
+        return Err(summary);
+    }
+    let final_path = checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Completed));
+    write_checkpoint(sim, &final_path, &checkpoint_metadata(cfg, cadence.index)).map_err(|e| checkpoint_write_error(&final_path, e))?;
+    let summary = format!(
+        "complete — {} steps to iteration {}, t = {:.4}, fields {} · final {final_path}",
+        segment_steps(start_iteration, sim.iteration),
+        sim.iteration,
+        sim.time,
+        Sc::DTYPE.name()
+    );
+    table.post_success(&summary);
+    table.exit_frame(ExitKind::Success, &summary);
+    Ok(diagnostics)
+}
+
+/// one single-precision magnetized run: the state from the builder every magnetized run uses,
+/// the kernel set of the state's regime under the configured limiter, solver and CT method, and
+/// the grid march with the run's checkpoints
+macro_rules! single_precision_mhd {
+    ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty) => {{
+        let cfg: &Config = $cfg;
+        let mut sim = magnetized_state!(cfg, $prims, $bufs, $regime, $regime_ty, $d, $geom, $geom_ty, f32);
+        let kernels = sim
+            .substrate()
+            .theta(build_theta(cfg))
+            .with_solver(cfg.solver)
+            .map_err(|e| format!("substrate/solver: {e:?}"))?
+            .ct_method(cfg.ct_method);
+        run_grid_loop(&mut sim, &kernels, cfg)
+    }};
+}
+
+/// a run whose fields are single precision, on the charts `single_precision_refusal` admits
+fn single_precision_run(cfg: &Config, prims: &[Vec<f64>], bufs: &[Vec<f64>]) -> Result<symbi_sim::run_diagnostics::RunDiagnostics, String> {
+    if let Some(refusal) = single_precision_refusal(cfg) {
+        return Err(refusal);
+    }
+    let (mass, spin) = (cfg.schwarzschild_mass as f32, cfg.kerr_spin as f32);
+    macro_rules! of_regime {
+        ($regime:expr, $regime_ty:ty) => {
+            match (cfg.dims, cfg.spacetime.as_str()) {
+                (1, "minkowski") => single_precision_mhd!(cfg, prims, bufs, $regime, $regime_ty, 1, Cartesian, Cartesian),
+                (2, "minkowski") => single_precision_mhd!(cfg, prims, bufs, $regime, $regime_ty, 2, Cartesian, Cartesian),
+                (3, "minkowski") => single_precision_mhd!(cfg, prims, bufs, $regime, $regime_ty, 3, Cartesian, Cartesian),
+                (dims, spacetime) => Err(format!("field_precision = f32 on the {spacetime} spacetime in {dims} dimensions with the {} regime runs in f64", cfg.regime)),
+            }
+        };
+    }
+    match (cfg.regime.as_str(), cfg.spacetime.as_str()) {
+        ("rmhd", "schwarzschild_ks") => single_precision_mhd!(cfg, prims, bufs, Rmhd, Rmhd, 3, SchwarzschildKSCartesian { mass }, SchwarzschildKSCartesian<f32>),
+        ("rmhd", "kerr_ks") => single_precision_mhd!(cfg, prims, bufs, Rmhd, Rmhd, 3, KerrKSCartesian { mass, spin }, KerrKSCartesian<f32>),
+        ("rmhd", _) => of_regime!(Rmhd, Rmhd),
+        ("nmhd", _) => of_regime!(NewtonianMhd, NewtonianMhd),
+        (other, _) => Err(format!("field_precision = f32 with the {other} regime runs in f64")),
+    }
+}
+
 fn dispatch_and_run(
     cfg: &Config,
     prims: &[Vec<f64>],
@@ -9886,6 +10186,10 @@ fn dispatch_and_run(
     if cfg.n_gpus > 1 {
         validate_tiled_march(cfg)?;
         validate_tiled_balance(cfg)?;
+    }
+    // the run boundary: the compiled scalar variant is selected here, once
+    if field_precision_of(cfg)? == FieldPrecision::Single {
+        return single_precision_run(cfg, prims, bfields);
     }
     match cfg.regime.as_str() {
         "newtonian" => hydro_dispatch!(cfg, prims, Newtonian, Newtonian),
@@ -12573,6 +12877,10 @@ fn axis_maps_any(cfg: &Config) -> bool {
 
 fn validate_launch_scope(cfg: &Config, workers: usize) -> Result<(), String> {
     let refused = |what: &str| Err(format!("{what} is outside the distributed first release"));
+    // launched workers exchange and checkpoint double-precision fields
+    if field_precision_of(cfg)? == FieldPrecision::Single {
+        return Err("field_precision = f32 on launched workers: the workers' halo exchange and checkpoint blocks carry f64 fields; single-precision fields run on one unrefined host grid".to_string());
+    }
     if !matches!(cfg.regime.as_str(), "newtonian" | "rhd" | "isothermal" | "nmhd" | "imhd" | "rmhd") {
         return refused(&format!("the {} regime", cfg.regime));
     }
@@ -13096,7 +13404,7 @@ fn run_refined_worker_process(
                                 let lin = global_lin::<$d>(&tile_lo, &idx, &n);
                                 let row = &prims[lin];
                                 let gidx: [isize; $d] = std::array::from_fn(|ax| tile_lo[ax] as isize + idx[ax]);
-                                let mag: [f64; 3] = std::array::from_fn(|k| if k < $d { face_avg_cell_b::<$d>(&bufs[k], k, gidx, n) } else { bufs[k][lin] });
+                                let mag: [f64; 3] = std::array::from_fn(|k| if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, gidx, n) } else { bufs[k][lin] });
                                 MhdPrim::new(Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])), Tensor::new(mag))
                             })
                             .seed_faces_indexed(&tile_faces)
@@ -13116,7 +13424,7 @@ fn run_refined_worker_process(
                             .set_initial_indexed(|idx, _x| {
                                 let lin = global_lin::<$d>(&[0; $d], &idx, &n);
                                 let row = &prims[lin];
-                                let mag: [f64; 3] = std::array::from_fn(|k| if k < $d { face_avg_cell_b::<$d>(&bufs[k], k, idx, n) } else { bufs[k][lin] });
+                                let mag: [f64; 3] = std::array::from_fn(|k| if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, idx, n) } else { bufs[k][lin] });
                                 MhdPrim::new(Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])), Tensor::new(mag))
                             })
                             .seed_faces_indexed(&bufs[0..$d])
@@ -13254,7 +13562,7 @@ fn run_refined_worker_process(
                                 let lin = global_lin::<$d>(&tile_lo, &idx, &n);
                                 let row = &prims[lin];
                                 let gidx: [isize; $d] = std::array::from_fn(|ax| tile_lo[ax] as isize + idx[ax]);
-                                let mag: [f64; 3] = std::array::from_fn(|k| if k < $d { face_avg_cell_b::<$d>(&bufs[k], k, gidx, n) } else { bufs[k][lin] });
+                                let mag: [f64; 3] = std::array::from_fn(|k| if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, gidx, n) } else { bufs[k][lin] });
                                 MhdPrimG::<f64, 3, IsoModel>::new(PrimG::isothermal(Density(row[0]), Tensor::new([row[1], row[2], row[3]])), Tensor::new(mag))
                             })
                             .seed_faces_indexed(&tile_faces)
@@ -13286,7 +13594,7 @@ fn run_refined_worker_process(
                             .set_initial_indexed(|idx, _x| {
                                 let lin = global_lin::<$d>(&[0; $d], &idx, &n);
                                 let row = &prims[lin];
-                                let mag: [f64; 3] = std::array::from_fn(|k| if k < $d { face_avg_cell_b::<$d>(&bufs[k], k, idx, n) } else { bufs[k][lin] });
+                                let mag: [f64; 3] = std::array::from_fn(|k| if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, idx, n) } else { bufs[k][lin] });
                                 MhdPrimG::<f64, 3, IsoModel>::new(PrimG::isothermal(Density(row[0]), Tensor::new([row[1], row[2], row[3]])), Tensor::new(mag))
                             })
                             .seed_faces_indexed(&bufs[0..$d])
@@ -14336,7 +14644,7 @@ fn run_worker_process(
                         let gidx: [isize; $d] =
                             std::array::from_fn(|ax| tile_lo[ax] as isize + idx[ax]);
                         let mag: [f64; 3] = std::array::from_fn(|k| {
-                            if k < $d { face_avg_cell_b::<$d>(&bufs[k], k, gidx, n) } else { bufs[k][lin] }
+                            if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, gidx, n) } else { bufs[k][lin] }
                         });
                         MhdPrim::new(
                             Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])),
@@ -14369,7 +14677,7 @@ fn run_worker_process(
                         let lin = global_lin::<$d>(&[0; $d], &idx, &n);
                         let row = &prims[lin];
                         let mag: [f64; 3] = std::array::from_fn(|k| {
-                            if k < $d { face_avg_cell_b::<$d>(&bufs[k], k, idx, n) } else { bufs[k][lin] }
+                            if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, idx, n) } else { bufs[k][lin] }
                         });
                         MhdPrim::new(Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])), Tensor::new(mag))
                     })
@@ -14423,7 +14731,7 @@ fn run_worker_process(
                         let gidx: [isize; $d] =
                             std::array::from_fn(|ax| tile_lo[ax] as isize + idx[ax]);
                         let mag: [f64; 3] = std::array::from_fn(|k| {
-                            if k < $d { face_avg_cell_b::<$d>(&bufs[k], k, gidx, n) } else { bufs[k][lin] }
+                            if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, gidx, n) } else { bufs[k][lin] }
                         });
                         MhdPrim::new(
                             Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])),
@@ -14456,7 +14764,7 @@ fn run_worker_process(
                         let lin = global_lin::<$d>(&[0; $d], &idx, &n);
                         let row = &prims[lin];
                         let mag: [f64; 3] = std::array::from_fn(|k| {
-                            if k < $d { face_avg_cell_b::<$d>(&bufs[k], k, idx, n) } else { bufs[k][lin] }
+                            if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, idx, n) } else { bufs[k][lin] }
                         });
                         MhdPrim::new(Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])), Tensor::new(mag))
                     })
@@ -14611,7 +14919,7 @@ fn run_worker_process(
                         let gidx: [isize; $d] =
                             std::array::from_fn(|ax| tile_lo[ax] as isize + idx[ax]);
                         let mag: [f64; 3] = std::array::from_fn(|k| {
-                            if k < $d { face_avg_cell_b::<$d>(&bufs[k], k, gidx, n) } else { bufs[k][lin] }
+                            if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, gidx, n) } else { bufs[k][lin] }
                         });
                         MhdPrimG::<f64, 3, IsoModel>::new(
                             PrimG::isothermal(Density(row[0]), Tensor::new([row[1], row[2], row[3]])),
@@ -14645,7 +14953,7 @@ fn run_worker_process(
                         let lin = global_lin::<$d>(&[0; $d], &idx, &n);
                         let row = &prims[lin];
                         let mag: [f64; 3] = std::array::from_fn(|k| {
-                            if k < $d { face_avg_cell_b::<$d>(&bufs[k], k, idx, n) } else { bufs[k][lin] }
+                            if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, idx, n) } else { bufs[k][lin] }
                         });
                         MhdPrimG::<f64, 3, IsoModel>::new(PrimG::isothermal(Density(row[0]), Tensor::new([row[1], row[2], row[3]])), Tensor::new(mag))
                     })

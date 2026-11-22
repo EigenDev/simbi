@@ -19,3 +19,4 @@ pub use symbi_sim::{checkpoint, decomp, driver, hydro_ops, placement, state, sub
 pub use symbi_refinement::refinement;
 
 pub mod evolve;
+pub mod grid_march;

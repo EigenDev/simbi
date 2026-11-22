@@ -187,8 +187,8 @@ where
     R: Regime<f64, D>,
     Mem: MemorySpace,
 {
-    let n_cell = cell_datasets::<R, D, DOF, Mem>(authority).len();
-    let n_datasets = dataset_paths::<R, D, DOF, Mem>(0, authority).len();
+    let n_cell = cell_datasets::<R, D, DOF, Mem, _>(authority).len();
+    let n_datasets = dataset_paths::<R, D, DOF, Mem, _>(0, authority).len();
     let ng = grid.ng as isize;
     plan.tiles
         .iter()
@@ -363,7 +363,7 @@ where
     // every level's datasets, numbered in level order: (level, index within the level, path)
     let mut datasets: Vec<(usize, usize, String)> = Vec::new();
     for (li, level) in levels.iter().enumerate() {
-        for (di, path) in dataset_paths::<R, D, DOF, Mem>(li, level.template()).into_iter().enumerate() {
+        for (di, path) in dataset_paths::<R, D, DOF, Mem, _>(li, level.template()).into_iter().enumerate() {
             datasets.push((li, di, path));
         }
     }
@@ -412,7 +412,7 @@ where
         Some(sets)
     };
     if fabric.is_coordinator() {
-        let opened = CheckpointStream::open::<R, D, DOF, Mem>(
+        let opened = CheckpointStream::open::<R, D, DOF, Mem, _>(
             identity,
             levels,
             req.path,
@@ -448,7 +448,7 @@ where
                     let block = decode_block::<D>(&bytes).expect("an encoded block decodes");
                     admit(&mut ledgers, &mut stream, me, &block).map_err(|e| IoError::Backend(e.to_string()))
                 };
-                owned_blocks::<R, D, DOF, Mem>(li, view, &level.grid, budget, &mut sink)?;
+                owned_blocks::<R, D, DOF, Mem, _>(li, view, &level.grid, budget, &mut sink)?;
             }
         }
         let start = Instant::now();
@@ -509,7 +509,7 @@ where
                     }
                     Ok(())
                 };
-                owned_blocks::<R, D, DOF, Mem>(li, view, &level.grid, budget, &mut sink)?;
+                owned_blocks::<R, D, DOF, Mem, _>(li, view, &level.grid, budget, &mut sink)?;
             }
         }
         let vote = sent_ok && !req.vote_no;

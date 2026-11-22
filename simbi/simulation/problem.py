@@ -19,7 +19,7 @@ import math
 import warnings
 from abc import abstractmethod
 from pathlib import Path
-from typing import Annotated, Any, Callable, ClassVar, Optional, Sequence, Union
+from typing import Annotated, Any, Callable, ClassVar, Literal, Optional, Sequence, Union
 
 import numpy as np
 from numpy.typing import NDArray
@@ -567,6 +567,20 @@ class SimbiProblem(BaseModel):
             cli=True,
             checkpoint_safe=True,
             description="checkpoint file to resume from",
+        ),
+    ]
+    field_precision: Annotated[
+        Optional[Literal["f32", "f64"]],
+        ProblemParam(
+            None,
+            cli=True,
+            checkpoint_safe=True,
+            description=(
+                "the precision the run holds its fields in: f32 or f64. left unset, a fresh "
+                "run uses f64 and a resumed run continues in the precision its checkpoint "
+                "stores; a request that differs from a resumed checkpoint is refused. clocks, "
+                "timesteps and receipts are f64 under either"
+            ),
         ),
     ]
     log_output: Annotated[

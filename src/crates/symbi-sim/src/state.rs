@@ -2922,19 +2922,19 @@ impl<const D: usize, const DOF: usize, Mem: MemoryStorage, Sc: Scalar + OrderedN
     }
 }
 
-impl<const D: usize, const DOF: usize, Mem: MemoryStorage> FieldStore<D, DOF, Mem, f64> {
+impl<const D: usize, const DOF: usize, Mem: MemoryStorage, Sc: Scalar + OrderedNumeric> FieldStore<D, DOF, Mem, Sc> {
     /// the regime's primitive at a cell from the stored primitive fields: density, the velocity
     /// components, the pressure where the gas carries energy, and on a magnetized store the cell
     /// field
-    pub fn prim_at_as<R>(&self, coord: [isize; D]) -> <R as Regime<f64, DOF>>::Prim
+    pub fn prim_at_as<R>(&self, coord: [isize; D]) -> <R as Regime<Sc, DOF>>::Prim
     where
-        R: Regime<f64, DOF>,
-        <R as Regime<f64, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<f64, DOF>,
+        R: Regime<Sc, DOF>,
+        <R as Regime<Sc, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, DOF>,
         Mem: MemorySpace,
     {
         use symbi_hydro::state::PrimFromSlots;
         let prim = &self.fields.prim;
-        let mut slots: Vec<f64> = Vec::with_capacity(2 + 2 * DOF);
+        let mut slots: Vec<Sc> = Vec::with_capacity(2 + 2 * DOF);
         slots.push(*prim.rho.view().at(coord));
         for k in 0..DOF {
             slots.push(*prim.vel[k].view().at(coord));
@@ -2947,13 +2947,13 @@ impl<const D: usize, const DOF: usize, Mem: MemoryStorage> FieldStore<D, DOF, Me
                 slots.push(*mhd.bcell[k].view().at(coord));
             }
         }
-        <R as Regime<f64, DOF>>::Prim::from_slots(&slots)
+        <R as Regime<Sc, DOF>>::Prim::from_slots(&slots)
     }
 
     /// the conserved fields a halo carries, in a fixed order
-    fn halo_conserved_fields(&self) -> Vec<&Field<f64, D, Mem>> {
+    fn halo_conserved_fields(&self) -> Vec<&Field<Sc, D, Mem>> {
         let cons = &self.fields.cons;
-        let mut fields: Vec<&Field<f64, D, Mem>> = vec![&cons.den];
+        let mut fields: Vec<&Field<Sc, D, Mem>> = vec![&cons.den];
         fields.extend(cons.mom.iter());
         fields.extend(cons.nrg_field());
         fields.extend(cons.chi_field());
@@ -2967,18 +2967,18 @@ impl<const D: usize, const DOF: usize, Mem: MemoryStorage> FieldStore<D, DOF, Me
     /// on tiles). returns the halo it replaced, which `restore_checkpoint_halo` writes back after
     /// the checkpoint so the run continues independent of when it checkpoints. the interior and the
     /// stored primitives are untouched
-    pub fn prepare_checkpoint_halo_with<R, M, E>(&self, physics: &Physics<R, M, E>) -> Vec<Vec<f64>>
+    pub fn prepare_checkpoint_halo_with<R, M, E>(&self, physics: &Physics<R, M, E>) -> Vec<Vec<Sc>>
     where
-        R: Regime<f64, D> + Regime<f64, DOF>,
-        M: Metric<f64, D> + Metric<f64, DOF>,
-        E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, DOF>>::Energy>,
-        <R as Regime<f64, DOF>>::Cons: symbi_hydro::state::SeedableCons<f64, DOF>,
-        <R as Regime<f64, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<f64, DOF>,
+        R: Regime<Sc, D> + Regime<Sc, DOF>,
+        M: Metric<Sc, D> + Metric<Sc, DOF>,
+        E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, DOF>>::Energy>,
+        <R as Regime<Sc, DOF>>::Cons: symbi_hydro::state::SeedableCons<Sc, DOF>,
+        <R as Regime<Sc, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, DOF>,
         Mem: MemorySpace,
     {
         let interior = &self.geom.interior;
         let ghost = |c: &[isize; D]| !interior.contains(*c);
-        let saved: Vec<Vec<f64>> = self
+        let saved: Vec<Vec<Sc>> = self
             .halo_conserved_fields()
             .iter()
             .map(|f| {
@@ -2998,7 +2998,7 @@ impl<const D: usize, const DOF: usize, Mem: MemoryStorage> FieldStore<D, DOF, Me
     }
 
     /// write back the conserved halo `prepare_checkpoint_halo_with` replaced
-    pub fn restore_checkpoint_halo(&self, saved: &[Vec<f64>]) where Mem: MemorySpace {
+    pub fn restore_checkpoint_halo(&self, saved: &[Vec<Sc>]) where Mem: MemorySpace {
         let interior = &self.geom.interior;
         for (f, values) in self.halo_conserved_fields().into_iter().zip(saved) {
             let view = f.view_mut();

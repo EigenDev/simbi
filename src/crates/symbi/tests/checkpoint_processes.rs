@@ -670,7 +670,7 @@ fn two_workers_write_the_reference_checkpoint() {
         header: None,
     };
     let ref_path = dir.join("reference.h5");
-    write_partitioned_checkpoint_with_budget::<Newtonian, 2, 2, HostMemory>(
+    write_partitioned_checkpoint_with_budget::<Newtonian, 2, 2, HostMemory, _>(
         &PhysicsIdentity::of(&at_six[0].0),
         &[level],
         ref_path.to_str().unwrap(),
