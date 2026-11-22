@@ -397,6 +397,12 @@ where
         None
     }
 
+    /// what `c2p` consumes of `store`, as `flux_inputs` states it for the flux. `None` where
+    /// the set declares nothing, and its recovery is then held in the span that folds it
+    fn c2p_inputs(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>) -> Option<Vec<crate::stage_readiness::StageInput>> {
+        None
+    }
+
     /// `c2p` as a value that owns everything it reads besides the store, for a thread other
     /// than the one holding this set: the same operation, bit for bit, its status left in the
     /// store. `None` where the recovery reads state this set alone holds

@@ -200,6 +200,32 @@ impl AdiabaticStageRead {
         );
     }
 
+    /// the baked kernel `c2p` launches on `sim`
+    fn c2p_kernel<Mem, Sc, const D: usize, const DOF: usize>(sim: &FieldStore<D, DOF, Mem, Sc>) -> String
+    where
+        Mem: MemoryStorage + Sync,
+        Sc: Scalar + OrderedNumeric,
+    {
+        let sfx = symbi_discretize::kernel_slug::newtonian_lift_suffix(sim.geom.coords, DOF, D);
+        format!("adiabatic_c2p{sfx}_{D}d")
+    }
+
+    /// what `c2p` consumes of `sim`, read off the inputs the baked kernel binds: the conserved
+    /// state as the stage hook leaves it ahead of the recovery, at the cell alone. `None` where
+    /// the kernel reads a field outside the conserved state
+    pub fn c2p_inputs<Mem, Sc, const D: usize, const DOF: usize>(&self, sim: &FieldStore<D, DOF, Mem, Sc>) -> Option<Vec<symbi_sim::stage_readiness::StageInput>>
+    where
+        Mem: MemoryStorage + Sync,
+        Sc: Scalar + OrderedNumeric,
+    {
+        use symbi_ir::{FieldRef, StateSlot};
+        use symbi_sim::stage::{FieldSet, PhaseKind};
+        use symbi_sim::stage_readiness::{Part, StageInput, Version};
+        let bound = crate::regimes::substrate_kernels::kernel_bindings(&Self::c2p_kernel(sim));
+        let reads_cons_alone = bound.iter().filter(|(_, written)| !written).all(|(read, _)| matches!(read, FieldRef::State { slot: StateSlot::Cons, .. }));
+        reads_cons_alone.then(|| vec![StageInput { field: FieldSet::CONS, part: Part::Interior, version: Version::AfterHook(PhaseKind::C2p), reach: 0 }])
+    }
+
     /// the primitives recovered from the conserved fields, with the recovery status of each cell
     pub fn c2p<Mem, Sc, const D: usize, const DOF: usize>(&self, sim: &FieldStore<D, DOF, Mem, Sc>)
     where
@@ -216,8 +242,7 @@ impl AdiabaticStageRead {
             .prim
             .pre_field()
             .expect("Newtonian requires prim.pre");
-        let sfx = symbi_discretize::kernel_slug::newtonian_lift_suffix(sim.geom.coords, DOF, D);
-        let name = format!("adiabatic_c2p{sfx}_{D}d");
+        let name = Self::c2p_kernel(sim);
         let scalars = scalars_for(&name, |bind| match bind {
             ScalarBind::Ref(ScalarRef::Gamma) => Sc::from_f64(self.gamma),
             o => panic!("adiabatic c2p: unexpected scalar {o:?}"),
@@ -643,6 +668,10 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
         }
         let (read, fused) = (self.stage_read(), self.fused_source.clone());
         Some(Box::new(move |sim, dt, a0, ac| read.godunov(sim, dt, a0, ac, fused.as_ref())))
+    }
+
+    fn c2p_inputs(&self, sim: &FieldStore<D, DOF, Mem, Sc>) -> Option<Vec<symbi_sim::stage_readiness::StageInput>> {
+        self.stage_read().c2p_inputs(sim)
     }
 
     fn c2p_apart(&self) -> Option<symbi_sim::substrate_seam::RecoveryApart<D, DOF, Mem, Sc>> {

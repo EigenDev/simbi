@@ -17,7 +17,9 @@
 //   around it, consumes what the store holds there: for each input, the value
 //   the last active phase ahead of it left, or the entry value. the step-entry
 //   and the stage-entry values of a field are one value at the first stage of a
-//   step and two values at every later stage
+//   step and two values at every later stage. the stage hook fired as the
+//   recovery phase opens may adjust the conserved state, so the recovery's
+//   dispatch holds the hook's version of it
 // an operator that declares nothing is held in the span.
 //
 // usage:
@@ -43,6 +45,8 @@ pub enum Version {
     StageEntry,
     /// the value the named phase of this stage leaves
     After(PhaseKind),
+    /// the value the stage hook leaves as the named phase opens, ahead of that phase's dispatch
+    AfterHook(PhaseKind),
 }
 
 /// one input of a stage operator
@@ -51,7 +55,10 @@ pub struct StageInput {
     pub field: FieldSet,
     pub part: Part,
     pub version: Version,
-    /// cells of the halo the read reaches, zero for an interior read
+    /// cells of the halo the read reaches: how far past the tile's own cells and faces an
+    /// exchange must have filled. zero where every operand lies on the tile, which a read of
+    /// several of the tile's own cells or faces also is (the update reads both faces bounding
+    /// a cell); the count says nothing of the operator's stencil within the tile
     pub reach: u8,
 }
 
@@ -115,12 +122,39 @@ fn written_part(phase: &Phase) -> Part {
 /// entry value, which for the step snapshot is the step's and for every other field the stage's
 pub fn held_before(pipeline: &[Phase], gates: Gates, kind: PhaseKind, field: FieldSet, part: Part) -> Version {
     let at = pipeline.iter().position(|phase| phase.kind == kind).expect("the pipeline holds the operator's phase");
-    pipeline[..at]
-        .iter()
-        .rev()
-        .filter(|phase| phase.gate.active(gates.additive, gates.bodies, gates.fofc, gates.chi))
-        .find(|phase| phase.writes.meets(field) && written_part(phase) == part)
-        .map_or(if field == FieldSet::UN { Version::StepEntry } else { Version::StageEntry }, |phase| Version::After(phase.kind))
+    let hooked = |phase: &Phase| part == Part::Interior && hook_writes_ahead_of(phase.kind).meets(field);
+    // the operator's own phase opens with its hook, ahead of the dispatch
+    if hooked(&pipeline[at]) {
+        return Version::AfterHook(kind);
+    }
+    for phase in pipeline[..at].iter().rev().filter(|phase| phase.gate.active(gates.additive, gates.bodies, gates.fofc, gates.chi)) {
+        if phase.writes.meets(field) && written_part(phase) == part {
+            return Version::After(phase.kind);
+        }
+        if hooked(phase) {
+            return Version::AfterHook(phase.kind);
+        }
+    }
+    if field == FieldSet::UN { Version::StepEntry } else { Version::StageEntry }
+}
+
+/// the fields the stage hook may write as the phase of kind `kind` opens, ahead of that phase's
+/// dispatch: the hook before the recovery adjusts the stage's conserved output
+fn hook_writes_ahead_of(kind: PhaseKind) -> FieldSet {
+    if kind == PhaseKind::C2p { FieldSet::CONS } else { FieldSet::NONE }
+}
+
+/// whether a store holding `facts` holds what `inputs` consume of its primitives as a stage
+/// opens: the part of the opening decision that changes from stage to stage
+pub fn holds_at_stage_open(inputs: &[StageInput], facts: StoreFacts) -> Result<(), Declined> {
+    for input in inputs.iter().filter(|input| input.field.meets(FieldSet::PRIM)) {
+        match input.part {
+            Part::Interior if !facts.interior_recovered => return Err(Declined::InteriorUnrecovered),
+            Part::Halo if input.reach > 0 && !facts.halo_current => return Err(Declined::HaloBehind(*input)),
+            Part::Interior | Part::Halo => {}
+        }
+    }
+    Ok(())
 }
 
 /// whether the operator of kind `kind`, consuming `inputs`, may run at its place in `pipeline`
@@ -158,14 +192,7 @@ pub fn ready_at_stage_open(pipeline: &[Phase], gates: Gates, kind: PhaseKind, in
             return Err(Declined::WrittenAhead(*input, phase.name));
         }
     }
-    for input in inputs.iter().filter(|input| input.field.meets(FieldSet::PRIM)) {
-        match input.part {
-            Part::Interior if !facts.interior_recovered => return Err(Declined::InteriorUnrecovered),
-            Part::Halo if input.reach > 0 && !facts.halo_current => return Err(Declined::HaloBehind(*input)),
-            Part::Interior | Part::Halo => {}
-        }
-    }
-    Ok(())
+    holds_at_stage_open(inputs, facts)
 }
 
 #[cfg(test)]
@@ -297,6 +324,40 @@ mod tests {
                 Err(Declined::HoldsOtherVersion(HIGH_ORDER, Version::After(PhaseKind::Fofc)))
             );
         }
+    }
+
+    #[test]
+    fn the_recovery_consumes_the_conserved_state_its_hook_leaves_and_the_correction_its_status() {
+        let hooked = StageInput { field: FieldSet::CONS, part: Part::Interior, version: Version::AfterHook(PhaseKind::C2p), reach: 0 };
+        for gates in every_gate() {
+            for stage in 0..3 {
+                assert_eq!(ready_at_its_place(STAGE_PIPELINE, gates, PhaseKind::C2p, &[hooked], stage), Ok(()), "{gates:?}");
+            }
+            // a recovery declared on the update's raw output, or on a source's, would run ahead
+            // of the hook: it is refused with the version the dispatch holds
+            for raw in [PhaseKind::Godunov, PhaseKind::SourceApply, PhaseKind::BodySource] {
+                let ahead_of_hook = StageInput { version: Version::After(raw), ..hooked };
+                assert_eq!(
+                    ready_at_its_place(STAGE_PIPELINE, gates, PhaseKind::C2p, &[ahead_of_hook], 1),
+                    Err(Declined::HoldsOtherVersion(ahead_of_hook, Version::AfterHook(PhaseKind::C2p)))
+                );
+            }
+            // the correction holds the recovery's status and primitives, and the hook's
+            // conserved state
+            assert_eq!(held_before(STAGE_PIPELINE, gates, PhaseKind::Fofc, FieldSet::STATUS, Part::Interior), Version::After(PhaseKind::C2p));
+            assert_eq!(held_before(STAGE_PIPELINE, gates, PhaseKind::Fofc, FieldSet::PRIM, Part::Interior), Version::After(PhaseKind::C2p));
+            assert_eq!(held_before(STAGE_PIPELINE, gates, PhaseKind::Fofc, FieldSet::CONS, Part::Interior), Version::AfterHook(PhaseKind::C2p));
+            // a source ahead of the recovery holds what the last active writer left
+            let ahead = if gates.additive { Version::After(PhaseKind::SourceApply) } else { Version::After(PhaseKind::Godunov) };
+            assert_eq!(held_before(STAGE_PIPELINE, gates, PhaseKind::BodySource, FieldSet::CONS, Part::Interior), ahead);
+        }
+    }
+
+    #[test]
+    fn the_stage_facts_alone_decide_what_a_settled_flux_asks_of_a_stage() {
+        assert_eq!(holds_at_stage_open(&FLUX, READY), Ok(()));
+        assert_eq!(holds_at_stage_open(&FLUX, StoreFacts { halo_current: false, ..READY }), Err(Declined::HaloBehind(HALO)));
+        assert_eq!(holds_at_stage_open(&FLUX, StoreFacts { interior_recovered: false, ..READY }), Err(Declined::InteriorUnrecovered));
     }
 
     #[test]

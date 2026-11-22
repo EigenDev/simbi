@@ -1220,8 +1220,9 @@ struct TileRun<const D: usize, const DOF: usize, M: MemorySpace> {
     fluxes: Vec<crate::substrate_seam::FluxApart<D, DOF, M, f64>>,
     updates: Vec<crate::substrate_seam::UpdateApart<D, DOF, M, f64>>,
     recoveries: Vec<crate::substrate_seam::RecoveryApart<D, DOF, M, f64>>,
-    /// each tile's stage gates and the inputs its flux declares
-    flux_inputs: Vec<(crate::stage_readiness::Gates, Vec<crate::stage_readiness::StageInput>)>,
+    /// the inputs each tile's flux declares, checked against the stage order when the run
+    /// settled; a stage checks them against what the tile holds
+    flux_inputs: Vec<Vec<crate::stage_readiness::StageInput>>,
 }
 
 impl<const D: usize, const DOF: usize, M: MemorySpace> TileRun<D, DOF, M> {
@@ -1245,7 +1246,7 @@ impl<const D: usize, const DOF: usize, M: MemorySpace> TileRun<D, DOF, M> {
             .map(|k| {
                 let inputs = kernels[k].flux_inputs().ok_or(Declined::Undeclared)?;
                 ready_at_stage_open(STAGE_PIPELINE, gates(k), PhaseKind::Flux, &inputs, met)?;
-                Ok((gates(k), inputs))
+                Ok(inputs)
             })
             .collect();
         // the update at its place at every stage of the scheme
@@ -1253,12 +1254,20 @@ impl<const D: usize, const DOF: usize, M: MemorySpace> TileRun<D, DOF, M> {
             let inputs = kernels[k].godunov_inputs(stores[k]).ok_or(Declined::Undeclared)?;
             (0..n_stages).try_for_each(|stage| ready_at_its_place(STAGE_PIPELINE, gates(k), PhaseKind::Godunov, &inputs, stage))
         });
+        // the recovery at its place, its hook ahead of it, at every stage
+        let recovery_ready = (0..stores.len()).try_for_each(|k| {
+            let inputs = kernels[k].c2p_inputs(stores[k]).ok_or(Declined::Undeclared)?;
+            (0..n_stages).try_for_each(|stage| ready_at_its_place(STAGE_PIPELINE, gates(k), PhaseKind::C2p, &inputs, stage))
+        });
         let chosen = plan(
             request(),
             facts,
             [fluxes.is_some(), updates.is_some(), recoveries.is_some()],
-            flux_inputs.as_ref().map(|_| ()).map_err(Declined::reason),
-            update_ready.map_err(|declined| declined.reason()),
+            [
+                flux_inputs.as_ref().map(|_| ()).map_err(Declined::reason),
+                update_ready.map_err(|declined| declined.reason()),
+                recovery_ready.map_err(|declined| declined.reason()),
+            ],
         );
         Self {
             plan: chosen,
@@ -1340,15 +1349,12 @@ where
     // what its flux consumes as this stage opens. operators run with the tiles together leave
     // the marks, the exchanges, the agreements and the receipts on this thread in tile order
     fn ahead_of_marks(&mut self) -> Result<(), WorkerError> {
-        use crate::stage::{PhaseKind, STAGE_PIPELINE};
         let (stores, kernels, n_stages) = (self.stores, self.kernels, self.args.n_stages);
         let run = self.run.get_or_insert_with(|| TileRun::settle(stores, kernels, n_stages));
         if !run.plan.flux {
             return Ok(());
         }
-        let holds = run.flux_inputs.iter().zip(stores).all(|((gates, inputs), store)| {
-            crate::stage_readiness::ready_at_stage_open(STAGE_PIPELINE, *gates, PhaseKind::Flux, inputs, store.stage_open_facts()).is_ok()
-        });
+        let holds = run.flux_inputs.iter().zip(stores).all(|(inputs, store)| crate::stage_readiness::holds_at_stage_open(inputs, store.stage_open_facts()).is_ok());
         if !holds {
             return Ok(());
         }

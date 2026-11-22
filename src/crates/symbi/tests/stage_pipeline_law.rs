@@ -697,6 +697,9 @@ fn recoveries_finishing_out_of_order_report_each_stores_failure_in_store_order()
             KernelSet::snapshot(set, tile);
         }
         let stores: Vec<&Store> = tiles.iter().map(|tile| &**tile).collect();
+        // the stage's receipts book on this thread: each store's extrema as its recovery
+        // phase opens, the cells its correction corrected
+        let booked = symbi_sim::conservation_ledger::open_scope();
         let planted = std::cell::Cell::new(0);
         if scheduled {
             for (store, cell) in stores.iter().zip(BAD) {
@@ -785,7 +788,16 @@ fn recoveries_finishing_out_of_order_report_each_stores_failure_in_store_order()
                 store.geom.interior.iter().filter(|&cc| *view.at(cc) != 0.0).map(|cc| (cc, view.at(cc).to_bits())).collect()
             })
             .collect();
-        let outcomes: Vec<_> = (0..3).map(|kk| fold_stage_from_correction(stores[kk], &sets[kk], args, false, &mut |point| plant(kk, point))).collect();
+        // the stores are three grids, each with walls of its own: the book closes one stage a
+        // store as that store's correction ends. the first holds every store's extrema, booked
+        // as the recovery phases opened
+        let outcomes: Vec<_> = (0..3)
+            .map(|kk| {
+                let outcome = fold_stage_from_correction(stores[kk], &sets[kk], args, false, &mut |point| plant(kk, point));
+                symbi_sim::conservation_ledger::close_stage();
+                outcome
+            })
+            .collect();
         let flagged: Vec<_> = stores.iter().map(|store| symbi_sim::hydro_ops::flagged_cells(*store)).collect();
         for (kk, store) in stores.iter().enumerate() {
             seen.borrow_mut().insert((kk, "flux after the correction"), flux_bits(store));
@@ -799,7 +811,17 @@ fn recoveries_finishing_out_of_order_report_each_stores_failure_in_store_order()
                 fields.iter().flat_map(|field| { let view = field.view(); store.geom.interior.iter().map(move |cc| view.at(cc).to_bits()).collect::<Vec<_>>() }).collect()
             })
             .collect();
-        (marked, status, outcomes, flagged, evidence, bits, seen.into_inner())
+        // a step every store accepted commits its receipts, any other discards them
+        if outcomes.iter().all(|outcome| *outcome == symbi_sim::stage::StageOutcome::Accepted) {
+            symbi_sim::conservation_ledger::step_commit();
+        } else {
+            symbi_sim::conservation_ledger::step_discard();
+        }
+        let (attempted, accepted) = symbi_sim::conservation_ledger::ledger_report();
+        let corrections = symbi_sim::conservation_ledger::corrections_report();
+        drop(booked);
+        let receipts = (symbi_sim::conservation_ledger::to_values(&attempted), symbi_sim::conservation_ledger::to_values(&accepted), corrections, attempted, accepted);
+        (marked, status, outcomes, flagged, evidence, bits, seen.into_inner(), receipts)
     };
     for scheduled in [false, true] {
         let in_order = run(false, scheduled);
@@ -825,6 +847,30 @@ fn recoveries_finishing_out_of_order_report_each_stores_failure_in_store_order()
             assert!(of("flux after the flux phase") == of("flux at the update's output"), "store {kk}: a face flux changed ahead of the update's output");
             let changed = of("flux after the correction") != of("flux after the flux phase");
             assert_eq!(changed, BAD[kk].is_some(), "store {kk}: whether the correction changed a face flux");
+        }
+        // the receipts: the attempted and accepted totals bit for bit, and the corrected cells.
+        // the extrema were booked on the state the hook left: the lowest specific internal
+        // energy is the refused cell's, in the first store that carries one
+        let bits_of = |values: &Vec<f64>| values.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits_of(&together.7.0), bits_of(&in_order.7.0), "the attempted receipts");
+        assert_eq!(bits_of(&together.7.1), bits_of(&in_order.7.1), "the accepted receipts");
+        assert_eq!(together.7.2, in_order.7.2, "the corrected cells the receipts name");
+        let (attempted, accepted) = (in_order.7.3, in_order.7.4);
+        // a store whose correction ends in a retry books no walls: the scheduled cells leave
+        // the middle store's stage alone
+        assert_eq!(attempted.stages, if scheduled { 1 } else { 3 }, "one stage a store that closed its correction");
+        assert!(attempted.lowest_specific_internal.value < -1.0e2, "the extrema missed the refused cell: {:?}", attempted.lowest_specific_internal);
+        assert!(
+            [[21, 9, 0], [5, 3, 0]].contains(&attempted.lowest_specific_internal.cell),
+            "the lowest specific internal energy is booked at {:?}", attempted.lowest_specific_internal.cell
+        );
+        if scheduled {
+            assert_eq!(accepted.stages, 0, "a rejected step's receipts stay out of the accepted totals");
+        } else {
+            assert_eq!(accepted.stages, 3);
+            assert_eq!(accepted.lowest_specific_internal, attempted.lowest_specific_internal);
+            let named: Vec<[isize; 3]> = in_order.7.2.iter().map(|&(cell, _)| cell).collect();
+            assert!(named.contains(&[21, 9, 0]) && named.contains(&[5, 3, 0]), "the receipts name the corrected cells {named:?}");
         }
         // the stage exercised what it compares: both marks counted their cell, the correction
         // flagged it, and the scheduled cells froze, each store's evidence naming its own cell
@@ -932,4 +978,94 @@ fn the_second_stage_update_consumes_the_step_entry_and_the_stage_entry_states() 
         assert_eq!(ready_at_its_place(STAGE_PIPELINE, gates, PhaseKind::Godunov, &[wrong, high_order], 0), Ok(()));
         assert_eq!(ready_at_its_place(STAGE_PIPELINE, gates, PhaseKind::Godunov, &[wrong, high_order], 1), Err(Declined::HoldsOtherVersion(wrong, held)));
     }
+}
+
+/// on a cylindrical annulus the baked update binds the primitives its geometric source reads,
+/// and the declaration read off those bindings names them at the stage's entry beside the
+/// conserved state, the step snapshot and the high-order flux; the update and the recovery are
+/// ready at their places at both stages of a two-stage scheme
+#[test]
+fn the_curvilinear_update_declares_the_primitives_its_geometric_source_binds() {
+    use symbi::regimes::substrate_newton::AdiabaticSubstrateKernelSet;
+    use symbi_geometry::Cylindrical;
+    use symbi_sim::stage::{FieldSet, PhaseKind, STAGE_PIPELINE};
+    use symbi_sim::stage_readiness::{Gates, Part, StageInput, Version, ready_at_its_place};
+    type Disk = SimStateGeneric<Newtonian, 2, 2, Cylindrical, IdealGas<f64>, CpuSpace, HostMemory>;
+    let disk = Disk::build(Newtonian, IdealGas { gamma: GAMMA }, Cylindrical)
+        .cells([16, 24])
+        .origin([1.0, 0.0])
+        .spacing([1.0 / 16.0, std::f64::consts::TAU / 24.0])
+        .boundaries(Boundaries::per_axis([[BoundaryType::Outflow, BoundaryType::Outflow], [BoundaryType::Periodic, BoundaryType::Periodic]]))
+        .finish()
+        .expect("the annulus allocates");
+    let set = AdiabaticSubstrateKernelSet::<HostMemory, f64, 2>::new(GAMMA, 0.3, &disk.geom.allocated);
+    let store: &FieldStore<2, 2, HostMemory, f64> = &disk;
+    let declared = KernelSet::<2, 2, HostMemory, f64>::godunov_inputs(&set, store).expect("every field the cylindrical update binds has a declared version");
+    let input = |field, version| StageInput { field, part: Part::Interior, version, reach: 0 };
+    for expected in [
+        input(FieldSet::CONS, Version::StageEntry),
+        input(FieldSet::UN, Version::StepEntry),
+        input(FieldSet::FLUX, Version::After(PhaseKind::Flux)),
+        input(FieldSet::PRIM, Version::StageEntry),
+    ] {
+        assert!(declared.contains(&expected), "the cylindrical update declares {declared:?}, without {expected:?}");
+    }
+    assert_eq!(declared.len(), 4);
+    let recovery = KernelSet::<2, 2, HostMemory, f64>::c2p_inputs(&set, store).expect("the cylindrical recovery reads the conserved state alone");
+    assert_eq!(recovery, vec![input(FieldSet::CONS, Version::AfterHook(PhaseKind::C2p))]);
+    let gates = Gates { additive: KernelSet::<2, 2, HostMemory, f64>::has_additive_source(&set), bodies: store.has_bodies(), fofc: KernelSet::<2, 2, HostMemory, f64>::fofc_active(&set), chi: store.has_passive_scalar() };
+    for stage in 0..2 {
+        assert_eq!(ready_at_its_place(STAGE_PIPELINE, gates, PhaseKind::Godunov, &declared, stage), Ok(()));
+        assert_eq!(ready_at_its_place(STAGE_PIPELINE, gates, PhaseKind::C2p, &recovery, stage), Ok(()));
+    }
+}
+
+/// a set whose update is the baked kernel fused with a source declares that kernel's bindings
+/// and hands the update over; a set whose update is fused with a runtime source at run time
+/// declares nothing and hands nothing over, and the schedule keeps its update, and the
+/// recovery after it, in tile order
+#[test]
+fn a_fused_update_is_declared_from_its_own_kernel_or_held_in_tile_order() {
+    use symbi::regimes::substrate_kernels::FusedSourceBinding;
+    use symbi::regimes::substrate_newton::AdiabaticSubstrateKernelSet;
+    use symbi_hydro::NEWTONIAN_SPEC;
+    use symbi_sim::stage::{FieldSet, PhaseKind};
+    use symbi_sim::stage_readiness::{Part, StageInput, Version};
+    use symbi_sim::tile_schedule::{Facts, Request, plan};
+    use symbi_source_compile::expr_bridge::build_user_source;
+    use symbi_source_compile::{FusedSourceFamily, SimulationLaws, SourceConfig};
+    type Kernels = AdiabaticSubstrateKernelSet<HostMemory, f64, 2>;
+    let tile = flow_tile(0);
+    let store: &Store = &tile;
+    let input = |field, version| StageInput { field, part: Part::Interior, version, reach: 0 };
+    // the baked family: the update launches `adiabatic_godunov_stage_with_uniform_accel_2d`
+    let pair = SimulationLaws::new(&NEWTONIAN_SPEC)
+        .with_fused_family(FusedSourceFamily::UniformAcceleration { g_ext: vec![0.4, 0.0] }, 2)
+        .derive_fused_binding()
+        .expect("a fused family produces a binding");
+    assert_eq!(pair.0, "uniform_accel");
+    let baked = Kernels::new(GAMMA, 0.4, &tile.geom.allocated).with_fused_source(FusedSourceBinding::from_pair(pair));
+    let plain = Kernels::new(GAMMA, 0.4, &tile.geom.allocated);
+    let of = |set: &Kernels| KernelSet::<2, 2, HostMemory, f64>::godunov_inputs(set, store);
+    let declared = of(&baked).expect("the baked fused update declares its inputs");
+    for expected in [input(FieldSet::CONS, Version::StageEntry), input(FieldSet::UN, Version::StepEntry), input(FieldSet::FLUX, Version::After(PhaseKind::Flux))] {
+        assert!(declared.contains(&expected), "the baked fused update declares {declared:?}, without {expected:?}");
+    }
+    // read off the kernel the fused update launches, a kernel of its own beside the plain one
+    use symbi::regimes::substrate_kernels::{godunov_kernel_name, godunov_with_sources_kernel_name, kernel_bindings};
+    let (fused_kernel, plain_kernel) = (godunov_with_sources_kernel_name(store, "adiabatic", "uniform_accel"), godunov_kernel_name(store, "adiabatic"));
+    assert_eq!((fused_kernel.as_str(), plain_kernel.as_str()), ("adiabatic_godunov_stage_with_uniform_accel_2d", "adiabatic_godunov_stage_2d"));
+    assert!(!kernel_bindings(&fused_kernel).is_empty(), "the fused kernel is baked with its bindings");
+    assert!(of(&plain).is_some());
+    assert!(KernelSet::<2, 2, HostMemory, f64>::godunov_apart(&baked).is_some());
+    // the run-time fusion: a source compiled into the update when the run starts
+    let source = SourceConfig::from_json(r#"{"kind": "force", "dim": 2, "outputs": [0, 1], "params": [], "vocabulary":{"reads":["x_0"],"params":[]}, "nodes": [ {"op": "VARIABLE_X1"}, {"op": "CONSTANT", "value": 0.0} ]}"#).expect("the source parses");
+    let built = build_user_source(&source, &NEWTONIAN_SPEC).expect("the source lowers");
+    let mut at_run_time = Kernels::new(GAMMA, 0.4, &tile.geom.allocated).with_runtime_source(built, source.params.clone());
+    at_run_time.fuse_runtime = true;
+    assert!(of(&at_run_time).is_none() && KernelSet::<2, 2, HostMemory, f64>::godunov_apart(&at_run_time).is_none());
+    assert!(KernelSet::<2, 2, HostMemory, f64>::flux_apart(&at_run_time).is_some());
+    let facts = Facts { tiles: 4, pool_threads: 6, host: true };
+    let held = plan(Request::Auto, facts, [true, false, true], [Ok(()), Err("undeclared"), Ok(())]);
+    assert_eq!((held.name(), held.phases().as_str()), ("tiles-together", "flux"));
 }

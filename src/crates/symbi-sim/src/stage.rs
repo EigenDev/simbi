@@ -85,6 +85,8 @@ impl FieldSet {
     pub const USTAGE: Self = FieldSet(1 << 3);
     /// the conserved state at the step's entry, held by the per-step snapshot
     pub const UN: Self = FieldSet(1 << 4);
+    /// the recovery's per-cell status
+    pub const STATUS: Self = FieldSet(1 << 5);
     pub const fn or(self, o: Self) -> Self {
         FieldSet(self.0 | o.0)
     }
@@ -243,7 +245,7 @@ pub const STAGE_PIPELINE: &[Phase] = &[
         name: "c2p",
         kind: PhaseKind::C2p,
         reads: FieldSet::CONS,
-        writes: FieldSet::PRIM,
+        writes: FieldSet::PRIM.or(FieldSet::STATUS),
         gate: Gate::Always,
     },
     // first-order flux correction: redo any zone whose high-order c2p went
@@ -252,7 +254,8 @@ pub const STAGE_PIPELINE: &[Phase] = &[
     Phase {
         name: "fofc",
         kind: PhaseKind::Fofc,
-        reads: FieldSet::CONS.or(FieldSet::PRIM).or(FieldSet::USTAGE),
+        // the correction's decision reads the status the recovery left
+        reads: FieldSet::CONS.or(FieldSet::PRIM).or(FieldSet::USTAGE).or(FieldSet::STATUS),
         // the redo splices the first-order fluxes into the troubled cells' faces and rewrites
         // those cells' conserved and primitive state
         writes: FieldSet::PRIM.or(FieldSet::CONS).or(FieldSet::FLUX),
@@ -786,6 +789,10 @@ where
     };
     // the step-entry snapshot stands through every stage of the step
     have = have.or(FieldSet::UN);
+    // a span that starts past the recovery takes the status it left
+    if recovery_ahead || span == StageSpan::FromCorrection {
+        have = have.or(FieldSet::STATUS);
+    }
     let mut reached_correction = false;
     let mut reached_curl = false;
     let mut before_update = true;
