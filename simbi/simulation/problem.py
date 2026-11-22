@@ -1192,6 +1192,17 @@ class SimbiProblem(BaseModel):
         `chi_dens` derivable in the viz."""
         return None
 
+    def initial_primitive_cell(self):
+        """the initial gas state as a function of one cell, for a config whose state at a
+        cell depends on that cell alone: a callable taking the cell's global index
+        (ii[, jj[, kk]]) on the whole grid and returning its (rho, v.., p) row. each worker
+        of a launch then evaluates the cells it owns. such a config builds its
+        `initial_primitive_state` from the same callable
+        (`simbi.simulation.cellwise.gas_state_from_cells`), so every layout holds one state.
+        None, the default, for a state that depends on the order the grid is walked in (a
+        random stream, an accumulated sum): every worker then walks the whole iterator."""
+        return None
+
     # =========================================================================
     # abstract method - must be implemented by subclass
     # =========================================================================

@@ -959,6 +959,16 @@ def launch_worker(
     _require_backend_features(problem, backend)
     prim_iterator, bfield_iterators = _get_iterators(problem)
     prim_iterator = _check_first_tuple(problem, prim_iterator)
+    # a config that states its initial state cell by cell lets the backend ask for the cells
+    # of the tiles this worker owns; the backend decides whether the run takes that path
+    cell = problem.initial_primitive_cell()
+    prim_cells = None
+    if cell is not None:
+        from .cellwise import rows_of_block
+
+        def prim_cells(lo, shape):
+            return rows_of_block(cell, lo, shape)
+
     # the python side of the startup timeline; the backend reports the drain, build, and
     # rendezvous on its own line
     # `entered` is the epoch time this call began: against the process start it measures
@@ -971,6 +981,7 @@ def launch_worker(
     )
     backend.launch_worker(
         prim_gen=prim_iterator,
+        prim_cells=prim_cells,
         staggered_bfields=bfield_iterators,
         chi_field=problem.passive_scalar(),
         a=problem.scale_factor,

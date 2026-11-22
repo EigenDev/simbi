@@ -2298,6 +2298,88 @@ fn drain_prims(prim_gen: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<f64>>> {
     Ok(buf)
 }
 
+/// the initial primitive rows of the tiles one worker holds, each tile's rows end to end in
+/// the generator order (axis 0 fastest) over the tile's own cells
+struct OwnedRows {
+    width: usize,
+    /// by whole-grid tile number: the tile's cells per axis and its rows
+    tiles: std::collections::HashMap<usize, (Vec<usize>, Vec<f64>)>,
+}
+
+impl OwnedRows {
+    /// the row of the cell at interior index `idx` of tile `flat`
+    fn row<const D: usize>(&self, flat: usize, idx: &[isize; D]) -> &[f64] {
+        let (shape, rows) = &self.tiles[&flat];
+        let extent: [usize; D] = std::array::from_fn(|ax| shape[ax]);
+        let at = global_lin::<D>(&[0; D], idx, &extent) * self.width;
+        &rows[at..at + self.width]
+    }
+
+    /// the cells whose rows are held
+    fn cells(&self) -> usize {
+        self.tiles.values().map(|(_, rows)| rows.len() / self.width).sum()
+    }
+
+    /// one held row, the rows all being one width
+    fn any_row(&self) -> Vec<f64> {
+        self.tiles.values().next().map(|(_, rows)| rows[..self.width].to_vec()).unwrap_or_default()
+    }
+}
+
+/// the tiles `launch.worker` holds on the grid of `cfg`, each as its whole-grid tile number,
+/// the global index of its first cell and its cells per axis
+fn owned_tile_boxes(cfg: &Config, launch: &WorkerLaunch) -> Result<Vec<(usize, Vec<usize>, Vec<usize>)>, String> {
+    fn boxes<const D: usize>(cfg: &Config, launch: &WorkerLaunch) -> Result<Vec<(usize, Vec<usize>, Vec<usize>)>, String> {
+        let n: [usize; D] = std::array::from_fn(|ax| cfg.n_cells[ax]);
+        let partition = tile_partition(n, cfg)?;
+        if launch.owner.len() != partition.n_tiles() {
+            return Err(format!("the owner map names {} tiles; the partition has {}", launch.owner.len(), partition.n_tiles()));
+        }
+        let counts = partition.counts();
+        Ok((0..partition.n_tiles())
+            .filter(|&flat| launch.owner[flat] == launch.worker)
+            .map(|flat| {
+                let extents = partition.tile_extents(symbi::sim::decomp::unflatten(flat, counts));
+                (flat, extents.iter().map(|&(start, _)| start).collect(), extents.iter().map(|&(_, size)| size).collect())
+            })
+            .collect())
+    }
+    match cfg.dims {
+        1 => boxes::<1>(cfg, launch),
+        2 => boxes::<2>(cfg, launch),
+        3 => boxes::<3>(cfg, launch),
+        other => Err(format!("a {other}-dimensional grid is outside the distributed first release")),
+    }
+}
+
+/// why a worker of this run walks the config's whole-grid iterator, or `None` where it asks
+/// the config for the cells of its own tiles: a flat newtonian hydro run on host tiles whose
+/// config states its initial state cell by cell, with no consumer of the whole grid's rows
+fn whole_iterator_reason(cfg: &Config, cellwise: bool) -> Option<&'static str> {
+    if !cellwise {
+        return Some("the config states its initial state as an iterator over the whole grid");
+    }
+    if cfg!(feature = "gpu") {
+        return Some("a device worker: the cells of owned tiles are evaluated for host tiles");
+    }
+    if cfg.regime != "newtonian" {
+        return Some("a regime beyond newtonian hydro");
+    }
+    if cfg.refinement_enabled {
+        return Some("a refined run: its levels seed from the whole grid's rows");
+    }
+    if cfg.n_tracers > 0 || !cfg.cohort_ic.is_empty() {
+        return Some("a tracer population seeds from the whole grid's density");
+    }
+    if !cfg.chi_ic.is_empty() {
+        return Some("the passive scalar arrives as an iterator over the whole grid");
+    }
+    if cfg.excision_radius > 0.0 {
+        return Some("the excision floors scale with the whole grid's lowest density and pressure");
+    }
+    None
+}
+
 fn initial_excision_scales(prims: &[Vec<f64>]) -> Result<(f64, f64), String> {
     let rho_scale = prims
         .iter()
@@ -14007,6 +14089,7 @@ where
 fn run_worker_process(
     cfg: &Config,
     prims: &[Vec<f64>],
+    owned: Option<&OwnedRows>,
     bufs: &[Vec<f64>],
     launch: &WorkerLaunch,
     drained: std::time::Duration,
@@ -14019,7 +14102,9 @@ fn run_worker_process(
     use symbi_sim::atlas::{Placement, TileId};
 
     validate_run(cfg)?;
-    validate_declared_target(cfg, validate_primitive_rows(cfg, prims)?)?;
+    // rows held tile by tile are one width; one of them stands for the checks of a row's shape
+    let probe: Vec<Vec<f64>> = owned.map(|held| vec![held.any_row()]).unwrap_or_default();
+    validate_declared_target(cfg, validate_primitive_rows(cfg, if owned.is_some() { &probe } else { prims })?)?;
     validate_tiled_march(cfg)?;
     validate_launch_scope(cfg, launch.workers)?;
     let fault = LaunchFault::from_env(launch.worker)?;
@@ -14032,7 +14117,7 @@ fn run_worker_process(
         ($d:tt) => {{
     let n: [usize; $d] = std::array::from_fn(|ax| cfg.n_cells[ax]);
     let total: usize = n.iter().product();
-    if prims.len() != total {
+    if owned.is_none() && prims.len() != total {
         return Err(format!("prim_gen yielded {} cells, expected {total}", prims.len()));
     }
     if !cfg.chi_ic.is_empty() && cfg.chi_ic.len() != total {
@@ -14108,8 +14193,12 @@ fn run_worker_process(
                     .allocate()
                     .map_err(|e| format!("tile {flat} allocate: {e:?}"))?
                     .set_initial_indexed(|idx, _x| {
-                        let lin = global_lin::<$d>(&tile_lo, &idx, &n);
-                        let row = &prims[lin];
+                        // the cell's row: from the rows of this tile's own cells, or from the
+                        // whole grid's rows at the cell's global index
+                        let row: &[f64] = match owned {
+                            Some(held) => held.row::<$d>(flat, &idx),
+                            None => &prims[global_lin::<$d>(&tile_lo, &idx, &n)],
+                        };
                         Prim::adiabatic(Density(row[0]), Tensor::new(std::array::from_fn(|k| row[1 + k])), Pressure(row[1 + $dof]))
                     })
                     .build();
@@ -15709,7 +15798,7 @@ fn drain_cohort(cohort_field: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<u16>> {
 /// leaves it to the rendezvous file), the bind address and advertised host, and the checkpoint
 /// block size in cells.
 #[pyfunction]
-#[pyo3(signature = (prim_gen, staggered_bfields, sim_info, launch, chi_field=None, a=None, adot=None, cohort_field=None))]
+#[pyo3(signature = (prim_gen, staggered_bfields, sim_info, launch, chi_field=None, a=None, adot=None, cohort_field=None, prim_cells=None))]
 #[allow(clippy::too_many_arguments)]
 fn launch_worker(
     py: Python<'_>,
@@ -15721,6 +15810,7 @@ fn launch_worker(
     a: Option<&Bound<'_, PyAny>>,
     adot: Option<&Bound<'_, PyAny>>,
     cohort_field: Option<&Bound<'_, PyAny>>,
+    prim_cells: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<()> {
     let mut cfg = parse_config(sim_info)?;
     let get = |key: &str| -> PyResult<Bound<'_, PyAny>> {
@@ -15759,11 +15849,50 @@ fn launch_worker(
         let _ = std::io::stderr().write_all(line.as_bytes());
     }
     let drain_clock = std::time::Instant::now();
-    let prims = drain_prims(prim_gen)?;
     let bufs = if matches!(cfg.regime.as_str(), "nmhd" | "imhd" | "rmhd") { drain_bfields(staggered_bfields)? } else { Vec::new() };
     cfg.chi_ic = drain_dye(chi_field)?;
     cfg.cohort_ic = drain_cohort(cohort_field)?;
     sample_scale_factor(&mut cfg, a, adot)?;
+    // the initial rows: the cells of this worker's own tiles, asked of a config that states
+    // its state cell by cell, or the whole grid's rows from the config's iterator. a layout
+    // the partition refuses takes the iterator, and the run reports the refusal as before
+    let prim_cells = prim_cells.filter(|cells| !cells.is_none());
+    let boxes = owned_tile_boxes(&cfg, &params);
+    let reason = whole_iterator_reason(&cfg, prim_cells.is_some()).or(boxes.is_err().then_some("the layout's partition is refused"));
+    let global_cells: usize = cfg.n_cells[..cfg.dims.min(3)].iter().product();
+    let owned_cells: usize = boxes.as_ref().map_or(0, |boxes| boxes.iter().map(|(_, _, shape)| shape.iter().product::<usize>()).sum());
+    let (prims, owned) = match (reason, prim_cells, boxes) {
+        (None, Some(cells), Ok(boxes)) => {
+            let mut held = OwnedRows { width: 0, tiles: std::collections::HashMap::new() };
+            for (flat, lo, shape) in boxes {
+                let (width, rows): (usize, Vec<f64>) = cells.call1((lo, shape.clone()))?.extract()?;
+                let expected = shape.iter().product::<usize>() * width;
+                if width == 0 || rows.len() != expected || (held.width != 0 && held.width != width) {
+                    return Err(PyValueError::new_err(format!(
+                        "the cells of tile {flat} came back as {} values of rows {width} wide; its {} cells need {expected}",
+                        rows.len(),
+                        shape.iter().product::<usize>()
+                    )));
+                }
+                held.width = width;
+                held.tiles.insert(flat, (shape, rows));
+            }
+            (Vec::new(), Some(held))
+        }
+        _ => (drain_prims(prim_gen)?, None),
+    };
+    if std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1") {
+        use std::io::Write;
+        let evaluated = owned.as_ref().map_or(prims.len(), OwnedRows::cells);
+        let line = format!(
+            "SIMBI initial state: worker={}/{} source={} rows_evaluated={evaluated} rows_retained={evaluated} owned_cells={owned_cells} global_cells={global_cells} reason: {}\n",
+            params.worker,
+            params.workers,
+            if owned.is_some() { "owned-cells" } else { "whole-grid-iterator" },
+            reason.unwrap_or("the config states its initial state cell by cell: each worker evaluates the cells of its own tiles"),
+        );
+        let _ = std::io::stderr().write_all(line.as_bytes());
+    }
     // the excision floors scale with the whole grid's initial atmosphere, as on the single grid:
     // every worker reads the same rows, fresh or resumed
     if cfg.excision_radius > 0.0 {
@@ -15775,7 +15904,7 @@ fn launch_worker(
         on_run_stack(|| {
             // every worker continues the totals and the coverage the restart checkpoint carried
             seed_conservation_ledger(&cfg);
-            run_worker_process(&cfg, &prims, &bufs, &params, drained)
+            run_worker_process(&cfg, &prims, owned.as_ref(), &bufs, &params, drained)
         })
     })
         .map_err(PyRuntimeError::new_err)
