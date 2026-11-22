@@ -820,3 +820,45 @@ def test_scheduler_started_workers_take_the_layouts_assignment_and_resume_under_
         assert torus_receipts.coverage(read(three / name)[2]) == torus_receipts.Coverage(0, "recorded")
     last = torus_receipts.ledger(read(three / names[-1])[2])
     assert last.stages > torus_receipts.ledger(read(four / names[1])[2]).stages and last.viscous_steps > 0, "the resumed segment booked nothing"
+
+
+@ph.cpu_only
+def test_the_torus_workers_evaluate_their_own_cells_and_publish_the_single_grids_states(tmp_path: Path) -> None:
+    """the torus states its initial state cell by cell on its log-radial mesh: four workers
+    under uneven cuts and a permuted owner map each evaluate the cells of their own tiles, and
+    every checkpoint from the initial one on holds the single grid's fields"""
+    import re
+
+    from spb_torus_analysis import read
+
+    # the cuts cross the torus along both axes, so each of the four tiles holds torus cells
+    cuts, owner, log = [[33], [12]], [3, 1, 0, 2], []
+    one = _run(tmp_path / "one", "A")
+    four, held, _, _ = _place(tmp_path / "four", "A", owner, cuts, flags=["--explain-plan"], stderr=log)
+    assert held == {0: [2], 1: [1], 2: [3], 3: [0]}, f"the workers hold {held}"
+    line = r"SIMBI initial state: worker=(\d+)/\d+ source=(\S+) rows_evaluated=(\d+) rows_retained=(\d+) owned_cells=(\d+) global_cells=(\d+) reason: (.+)"
+    reports = {int(found[0]): found[1:] for found in re.findall(line, log[0])}
+    assert sorted(reports) == [0, 1, 2, 3], f"initial-state reports from workers {sorted(reports)}"
+    for worker, (source, evaluated, retained, owned, _, reason) in reports.items():
+        assert source == "owned-cells" and evaluated == retained == owned, f"worker {worker} reports {reports[worker]}: {reason}"
+    whole = int(reports[0][4])
+    evaluated = {worker: int(report[1]) for worker, report in reports.items()}
+    # the tiles are numbered with the polar axis fastest: tiles 0 and 1 hold 33 x 12 cells each,
+    # tiles 2 and 3 hold 10 x 12, and the owner map deals them to workers 3, 1, 0, 2
+    assert sum(evaluated.values()) == whole and evaluated == {0: 120, 1: 396, 2: 120, 3: 396}, f"the four tiles evaluated {evaluated} of {whole} cells"
+    names = [p.name for p in _numbered(one)]
+    assert len(names) >= 4 and names == [p.name for p in _numbered(four)]
+    # the initial state: every tile holds cells of the torus, whose density varies along both
+    # axes, so a tile evaluated at another's indices holds other values
+    (_, initial, _), (_, placed, _) = read(one / names[0]), read(four / names[0])
+    assert initial.keys() == placed.keys()
+    density = initial["den"]
+    ambient = density.min()
+    for theta in (slice(0, 12), slice(12, None)):
+        for radius in (slice(0, 33), slice(33, None)):
+            tile = density[theta, radius]
+            assert len(np.unique(tile[tile > ambient])) >= 3, f"the tile at {theta}, {radius} holds {int((tile > ambient).sum())} torus cells; the comparison places nothing there"
+    for name in initial:
+        assert np.array_equal(initial[name], placed[name]), f"the initial {name} of four workers differs from the single grid's"
+    for name in names[1:]:
+        _assert_same_receipts_and_state(four / name, one / name, "four workers evaluating their own cells against one grid")

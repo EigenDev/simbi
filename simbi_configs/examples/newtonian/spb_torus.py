@@ -41,9 +41,10 @@ from typing import Annotated
 from pydantic import computed_field, model_validator
 
 from simbi import ProblemParam, SimbiProblem
+from simbi.simulation.cellwise import gas_state_from_cells
 from simbi.types import BoundaryCondition, CellSpacing, CoordSystem, Regime
 from simbi.types.bodies import BodyCapability, GravitationalProperties, ImmersedBodyConfig
-from simbi.types.typing import GasStateGenerator, InitialStateType
+from simbi.types.typing import InitialStateType
 
 ORBIT = 2.0 * math.pi
 OUTER_RADIUS = 4.0
@@ -183,26 +184,32 @@ class SpbTorus(SimbiProblem):
             )
         ]
 
-    def initial_primitive_state(self) -> InitialStateType:
+    def cell_function(self):
+        """the state of one cell as a function of its global index (ii, jj): the torus where
+        its enthalpy is positive and its density above the ambient medium's, the ambient medium
+        elsewhere"""
         gamma = self.adiabatic_index
         distortion = RUNS[self.run][5]
         n = 1.0 / (gamma - 1.0)
         a = polytropic_constant(self.run)
+        nr, nt = self.resolution
+        (rl, rh), (tl, th) = self.bounds
 
-        def gas_state() -> GasStateGenerator:
-            nr, nt = self.resolution
-            (rl, rh), (tl, th) = self.bounds
-            for jj in range(nt):
-                theta = tl + (jj + 0.5) * (th - tl) / nt
-                for ii in range(nr):
-                    lo, hi = rl * (rh / rl) ** (ii / nr), rl * (rh / rl) ** ((ii + 1) / nr)
-                    r = 0.5 * (lo + hi)
-                    w = torus_enthalpy(r, theta, distortion) / (n + 1.0)
-                    if w > 0.0:
-                        rho = (w / a) ** n
-                        if rho > AMBIENT_DENSITY:
-                            yield (rho, 0.0, 0.0, 1.0 / (r * math.sin(theta)), a * rho**gamma)
-                            continue
-                    yield (AMBIENT_DENSITY, 0.0, 0.0, 0.0, AMBIENT_DENSITY / r)
+        def cell(ii: int, jj: int) -> tuple[float, float, float, float, float]:
+            theta = tl + (jj + 0.5) * (th - tl) / nt
+            lo, hi = rl * (rh / rl) ** (ii / nr), rl * (rh / rl) ** ((ii + 1) / nr)
+            r = 0.5 * (lo + hi)
+            w = torus_enthalpy(r, theta, distortion) / (n + 1.0)
+            if w > 0.0:
+                rho = (w / a) ** n
+                if rho > AMBIENT_DENSITY:
+                    return (rho, 0.0, 0.0, 1.0 / (r * math.sin(theta)), a * rho**gamma)
+            return (AMBIENT_DENSITY, 0.0, 0.0, 0.0, AMBIENT_DENSITY / r)
 
-        return gas_state
+        return cell
+
+    def initial_primitive_cell(self):
+        return self.cell_function()
+
+    def initial_primitive_state(self) -> InitialStateType:
+        return gas_state_from_cells(self.resolution, self.cell_function())
