@@ -126,6 +126,51 @@ impl AdiabaticStageRead {
         }
     }
 
+    fn godunov_prefix(&self) -> &'static str {
+        if self.azimuthal_source_control { "adiabatic_azimuthal_source_control" } else { "adiabatic" }
+    }
+
+    /// what `godunov` consumes of `sim`, read off the bindings of the baked kernel it launches:
+    /// the stage's own conserved state, the step-entry snapshot, the face fluxes as the flux
+    /// phase leaves them (high order, the walls applied), and the stage-entry primitives a
+    /// geometric source reads, each at the cell alone. `None` where the kernel binds a field
+    /// outside these
+    pub fn godunov_inputs<Mem, Sc, const D: usize, const DOF: usize>(
+        &self,
+        sim: &FieldStore<D, DOF, Mem, Sc>,
+        fused_source: Option<&FusedSourceBinding>,
+    ) -> Option<Vec<symbi_sim::stage_readiness::StageInput>>
+    where
+        Mem: MemoryStorage + Sync,
+        Sc: Scalar + OrderedNumeric,
+    {
+        use crate::regimes::substrate_kernels::{godunov_kernel_name, godunov_with_sources_kernel_name, kernel_bindings};
+        use symbi_ir::{FieldRef, StateSlot};
+        use symbi_sim::stage::{FieldSet, PhaseKind};
+        use symbi_sim::stage_readiness::{Part, StageInput, Version};
+        let name = match fused_source {
+            None => godunov_kernel_name(sim, self.godunov_prefix()),
+            Some(bound) => godunov_with_sources_kernel_name(sim, self.godunov_prefix(), &bound.source_id),
+        };
+        let mut inputs: Vec<StageInput> = Vec::new();
+        for (bound, _) in kernel_bindings(&name).iter() {
+            let (field, version) = match bound {
+                FieldRef::State { slot: StateSlot::Cons, .. } => (FieldSet::CONS, Version::StageEntry),
+                FieldRef::State { slot: StateSlot::UN, .. } => (FieldSet::UN, Version::StepEntry),
+                FieldRef::State { slot: StateSlot::Flux, .. } | FieldRef::MassFlux(_) | FieldRef::NrgFlux(_) | FieldRef::MomFlux { .. } => {
+                    (FieldSet::FLUX, Version::After(PhaseKind::Flux))
+                }
+                FieldRef::PrimRho | FieldRef::PrimPre | FieldRef::PrimVel(_) => (FieldSet::PRIM, Version::StageEntry),
+                _ => return None,
+            };
+            let input = StageInput { field, part: Part::Interior, version, reach: 0 };
+            if !inputs.contains(&input) {
+                inputs.push(input);
+            }
+        }
+        Some(inputs)
+    }
+
     /// the conserved update from the face fluxes, with the baked source `fused_source` names
     pub fn godunov<Mem, Sc, const D: usize, const DOF: usize>(
         &self,
@@ -146,7 +191,7 @@ impl AdiabaticStageRead {
         dispatch_godunov_maybe_fused(
             sim,
             pre,
-            if self.azimuthal_source_control { "adiabatic_azimuthal_source_control" } else { "adiabatic" },
+            self.godunov_prefix(),
             dt,
             a0,
             ac,
@@ -516,6 +561,13 @@ impl<Mem: MemoryStorage, Sc: Scalar + OrderedNumeric, const D: usize>
 impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize>
     AdiabaticSubstrateKernelSet<Mem, Sc, D>
 {
+    /// whether this set's update is a kernel fused with a runtime source or with the bodies, a
+    /// compiled kernel the set alone holds. without a runtime source the fused body kernel is
+    /// taken on request alone (`SYMBI_FUSE=1`), and the update is otherwise the plain one
+    fn update_is_fused_here(&self) -> bool {
+        self.fuse_runtime && (self.runtime_source.is_some() || crate::regimes::substrate_kernels::fuse_override())
+    }
+
     /// the values the flux, the conserved update and the recovery read from this set
     pub fn stage_read(&self) -> AdiabaticStageRead {
         AdiabaticStageRead {
@@ -577,12 +629,16 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
         ])
     }
 
+    fn godunov_inputs(&self, sim: &FieldStore<D, DOF, Mem, Sc>) -> Option<Vec<symbi_sim::stage_readiness::StageInput>> {
+        // declared for the plain update, the one `godunov_apart` hands over
+        if self.update_is_fused_here() {
+            return None;
+        }
+        self.stage_read().godunov_inputs(sim, self.fused_source.as_ref())
+    }
+
     fn godunov_apart(&self) -> Option<symbi_sim::substrate_seam::UpdateApart<D, DOF, Mem, Sc>> {
-        // the update fused with a runtime source or with the bodies reads a compiled kernel this
-        // set holds. without a runtime source the fused body kernel is taken on request alone
-        // (`SYMBI_FUSE=1`), and the update is otherwise the plain one
-        let fused_here = self.fuse_runtime && (self.runtime_source.is_some() || crate::regimes::substrate_kernels::fuse_override());
-        if fused_here {
+        if self.update_is_fused_here() {
             return None;
         }
         let (read, fused) = (self.stage_read(), self.fused_source.clone());

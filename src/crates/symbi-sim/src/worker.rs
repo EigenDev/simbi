@@ -1211,6 +1211,65 @@ pub fn fail<L: Link>(fabric: &mut Fabric<L>, err: WorkerError) -> WorkerError {
     err
 }
 
+/// the part of a worker's tile schedule that stands for the whole run: the plan chosen from the
+/// worker's tiles, its pool, the operators its kernel sets hand over and what those operators
+/// declare they consume, with the operators themselves and the flux's declared inputs. what a
+/// stage adds is what each tile holds as the stage opens
+struct TileRun<const D: usize, const DOF: usize, M: MemorySpace> {
+    plan: crate::tile_schedule::TilePlan,
+    fluxes: Vec<crate::substrate_seam::FluxApart<D, DOF, M, f64>>,
+    updates: Vec<crate::substrate_seam::UpdateApart<D, DOF, M, f64>>,
+    recoveries: Vec<crate::substrate_seam::RecoveryApart<D, DOF, M, f64>>,
+    /// each tile's stage gates and the inputs its flux declares
+    flux_inputs: Vec<(crate::stage_readiness::Gates, Vec<crate::stage_readiness::StageInput>)>,
+}
+
+impl<const D: usize, const DOF: usize, M: MemorySpace> TileRun<D, DOF, M> {
+    fn settle<K: KernelSet<D, DOF, M, f64>>(stores: &[&FieldStore<D, DOF, M, f64>], kernels: &[&K], n_stages: usize) -> Self {
+        use crate::stage::{PhaseKind, STAGE_PIPELINE};
+        use crate::stage_readiness::{Declined, Gates, StoreFacts, ready_at_its_place, ready_at_stage_open};
+        use crate::tile_schedule::{Facts, held_in_tile_order, plan, request};
+        let facts = Facts { tiles: stores.len(), pool_threads: symbi_exec::policy::pool_of_caller().0, host: M::IS_HOST_RESIDENT && !M::IS_DEVICE_ACCESSIBLE };
+        let none = |plan| Self { plan, fluxes: Vec::new(), updates: Vec::new(), recoveries: Vec::new(), flux_inputs: Vec::new() };
+        if let Some(reason) = held_in_tile_order(request(), &facts) {
+            return none(crate::tile_schedule::TilePlan::tile_order(facts, reason));
+        }
+        let fluxes: Option<Vec<_>> = kernels.iter().map(|kernel| kernel.flux_apart()).collect();
+        let updates: Option<Vec<_>> = kernels.iter().map(|kernel| kernel.godunov_apart()).collect();
+        let recoveries: Option<Vec<_>> = kernels.iter().map(|kernel| kernel.c2p_apart()).collect();
+        let gates = |k: usize| Gates { additive: kernels[k].has_additive_source(), bodies: stores[k].has_bodies(), fofc: kernels[k].fofc_active(), chi: stores[k].has_passive_scalar() };
+        // the flux against the stage order alone, a tile's own facts taken as met: the stages
+        // check those as they open
+        let met = StoreFacts { interior_recovered: true, halo_current: true };
+        let flux_inputs: Result<Vec<_>, Declined> = (0..stores.len())
+            .map(|k| {
+                let inputs = kernels[k].flux_inputs().ok_or(Declined::Undeclared)?;
+                ready_at_stage_open(STAGE_PIPELINE, gates(k), PhaseKind::Flux, &inputs, met)?;
+                Ok((gates(k), inputs))
+            })
+            .collect();
+        // the update at its place at every stage of the scheme
+        let update_ready = (0..stores.len()).try_for_each(|k| {
+            let inputs = kernels[k].godunov_inputs(stores[k]).ok_or(Declined::Undeclared)?;
+            (0..n_stages).try_for_each(|stage| ready_at_its_place(STAGE_PIPELINE, gates(k), PhaseKind::Godunov, &inputs, stage))
+        });
+        let chosen = plan(
+            request(),
+            facts,
+            [fluxes.is_some(), updates.is_some(), recoveries.is_some()],
+            flux_inputs.as_ref().map(|_| ()).map_err(Declined::reason),
+            update_ready.map_err(|declined| declined.reason()),
+        );
+        Self {
+            plan: chosen,
+            fluxes: fluxes.filter(|_| chosen.flux).unwrap_or_default(),
+            updates: updates.filter(|_| chosen.update).unwrap_or_default(),
+            recoveries: recoveries.filter(|_| chosen.recovery).unwrap_or_default(),
+            flux_inputs: flux_inputs.ok().filter(|_| chosen.flux).unwrap_or_default(),
+        }
+    }
+}
+
 /// one stage of a worker's tiles: each tile folds on its device under the run's stage hook, the
 /// axis rings are assembled across the workers, the troubled flags cross the cuts at the stage's
 /// troubled exchange point, and every agreement is one vote of this worker over the fabric
@@ -1241,8 +1300,8 @@ where
     injected: Option<[isize; D]>,
     /// a test fault rejects this stage
     forced: bool,
-    /// the schedule this stage's tile-local operators took, once chosen
-    plan: Option<crate::tile_schedule::TilePlan>,
+    /// the run's tile schedule, settled at the first stage that asks
+    run: &'a mut Option<TileRun<D, DOF, M>>,
     /// whether this stage's face fluxes were computed that way
     fluxed_together: bool,
     /// whether this stage's conserved updates were made one tile to a pool thread
@@ -1276,54 +1335,44 @@ where
         self.stores.len()
     }
 
-    // the schedule of the stage's tile-local operators, chosen from the worker's tiles, its pool
-    // and the operators each tile's kernel set hands over. operators run with the tiles together
-    // leave the marks, the exchanges, the agreements and the receipts on this thread in tile order
+    // the stage's tile-local operators under the run's schedule. a run in tile order asks
+    // nothing more of a stage; a run with its tiles together asks each tile whether it holds
+    // what its flux consumes as this stage opens. operators run with the tiles together leave
+    // the marks, the exchanges, the agreements and the receipts on this thread in tile order
     fn ahead_of_marks(&mut self) -> Result<(), WorkerError> {
-        use crate::tile_schedule::{Facts, held_in_tile_order, plan, request};
-        let facts = Facts {
-            tiles: self.stores.len(),
-            pool_threads: symbi_exec::policy::pool_of_caller().0,
-            host: M::IS_HOST_RESIDENT && !M::IS_DEVICE_ACCESSIBLE,
-        };
-        let open = held_in_tile_order(request(), &facts).is_none();
-        let fluxes: Option<Vec<_>> = if open { self.kernels.iter().map(|kernel| kernel.flux_apart()).collect() } else { None };
-        let updates: Option<Vec<_>> = if open { self.kernels.iter().map(|kernel| kernel.godunov_apart()).collect() } else { None };
-        let recoveries: Option<Vec<_>> = if open { self.kernels.iter().map(|kernel| kernel.c2p_apart()).collect() } else { None };
-        // whether every tile may compute its flux now, from what its kernel set declares the
-        // flux consumes, the stage order under the tile's gates, and what the tile holds
-        let flux_ready = (0..self.stores.len()).try_for_each(|k| {
-            use crate::stage_readiness::{Declined, Gates, ready_at_stage_open};
-            let (store, kernel) = (self.stores[k], self.kernels[k]);
-            let gates = Gates { additive: kernel.has_additive_source(), bodies: store.has_bodies(), fofc: kernel.fofc_active(), chi: store.has_passive_scalar() };
-            let inputs = kernel.flux_inputs().ok_or(Declined::Undeclared)?;
-            ready_at_stage_open(crate::stage::STAGE_PIPELINE, gates, crate::stage::PhaseKind::Flux, &inputs, store.stage_open_facts())
-        });
-        let chosen = plan(request(), facts, [fluxes.is_some(), updates.is_some(), recoveries.is_some()], flux_ready.map_err(|declined| declined.reason()));
-        self.plan = Some(chosen);
-        if let (true, Some(fluxes)) = (chosen.flux, fluxes) {
-            crate::stage::fold_fluxes_ahead(self.stores, &fluxes);
-            self.fluxed_together = true;
+        use crate::stage::{PhaseKind, STAGE_PIPELINE};
+        let (stores, kernels, n_stages) = (self.stores, self.kernels, self.args.n_stages);
+        let run = self.run.get_or_insert_with(|| TileRun::settle(stores, kernels, n_stages));
+        if !run.plan.flux {
+            return Ok(());
         }
+        let holds = run.flux_inputs.iter().zip(stores).all(|((gates, inputs), store)| {
+            crate::stage_readiness::ready_at_stage_open(STAGE_PIPELINE, *gates, PhaseKind::Flux, inputs, store.stage_open_facts()).is_ok()
+        });
+        if !holds {
+            return Ok(());
+        }
+        crate::stage::fold_fluxes_ahead(stores, &run.fluxes);
+        self.fluxed_together = true;
         // each tile in order through every phase before its update, the updates together, and
         // the marks then fold each tile from the phase after its update
-        if let (true, Some(updates)) = (chosen.update, updates) {
-            for k in 0..self.stores.len() {
-                let (store, kernel, args, hook) = (self.stores[k], self.kernels[k], self.args, &mut *self.stage_hook);
+        if run.plan.update {
+            for k in 0..stores.len() {
+                let (store, kernel, args, hook) = (stores[k], kernels[k], self.args, &mut *self.stage_hook);
                 crate::stage::fold_stage_before_update(store, kernel, args, &mut |hp| hook(k, store, hp, args));
             }
-            crate::stage::fold_updates_ahead(self.stores, &updates, self.args);
+            crate::stage::fold_updates_ahead(stores, &run.updates, self.args);
             self.updated_together = true;
         }
         // each tile in order from the phase after its update through its sources, its stage
         // hook and its extrema, the recoveries together, and the marks then read each tile's
         // recovery status in tile order
-        if let (true, Some(recoveries)) = (chosen.recovery, recoveries) {
-            for k in 0..self.stores.len() {
-                let (store, kernel, args, hook) = (self.stores[k], self.kernels[k], self.args, &mut *self.stage_hook);
+        if run.plan.recovery {
+            for k in 0..stores.len() {
+                let (store, kernel, args, hook) = (stores[k], kernels[k], self.args, &mut *self.stage_hook);
                 crate::stage::fold_stage_before_recovery(store, kernel, args, &mut |hp| hook(k, store, hp, args));
             }
-            crate::stage::fold_recoveries_ahead(self.stores, &recoveries);
+            crate::stage::fold_recoveries_ahead(stores, &run.recoveries);
             self.recovered_together = true;
         }
         Ok(())
@@ -1852,6 +1901,8 @@ where
     tracer_entry: Option<Vec<crate::tracers::TileTracerSnapshot<D>>>,
     /// the slip run's plans beyond the state, on a run carrying a magnetic-slip body
     slip: Option<&'a SlipPlans<'a, D>>,
+    /// the run's tile schedule, settled once and kept across the steps
+    tile_run: &'a mut Option<TileRun<D, DOF, M>>,
 }
 
 impl<const D: usize, const DOF: usize, M, K, T, L> WorkerRootAttempt<'_, '_, '_, '_, D, DOF, M, K, T, L>
@@ -1875,6 +1926,7 @@ where
         let stage_hook = &mut *self.stage_hook;
         let timing = &mut *self.timing;
         let report = &mut *self.report;
+        let tile_run = &mut *self.tile_run;
         let deadline = cfg.deadline;
         let n = stores.len();
         macro_rules! shared {
@@ -1930,7 +1982,7 @@ where
                 attempt,
                 injected,
                 forced: attempt == 0 && cfg.injection.reject_at.contains(&(iter, stage.index)),
-                plan: None,
+                run: &mut *tile_run,
                 fluxed_together: false,
                 updated_together: false,
                 recovered_together: false,
@@ -1946,7 +1998,8 @@ where
                 };
                 crate::tile_schedule::TilePlan::tile_order(facts, "the tiles share an axis ring, reconciled between the stage's edge EMF and its curl")
             };
-            report.tile_plan.get_or_insert(level_stage.plan.unwrap_or_else(ring_plan));
+            let settled = level_stage.run.as_ref().map(|run| run.plan);
+            report.tile_plan.get_or_insert(settled.unwrap_or_else(ring_plan));
             report.flux_stages_together += u64::from(level_stage.fluxed_together);
             report.update_stages_together += u64::from(level_stage.updated_together);
             report.recovery_stages_together += u64::from(level_stage.recovered_together);
@@ -2724,6 +2777,7 @@ where
     };
     let mut t = cfg.start_time;
     let mut iter: u64 = 0;
+    let mut tile_run = None;
     // the cap bounds the root iteration itself, a resumed run's checkpointed iterations included
     while t < cfg.t_final && (cfg.max_steps == 0 || stores[0].iteration < cfg.max_steps) {
         // the timestep: the exact minimum over owned cells, then the fabric minimum over
@@ -2811,6 +2865,7 @@ where
             injection_ledgers: Vec::new(),
             tracer_entry: None,
             slip,
+            tile_run: &mut tile_run,
         };
         let step = crate::step_transaction::take_root_step(&mut root, &guard, dt, t)?;
         injection_ledgers = std::mem::take(&mut root.injection_ledgers);

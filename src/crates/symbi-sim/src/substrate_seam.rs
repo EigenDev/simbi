@@ -384,6 +384,12 @@ where
         None
     }
 
+    /// what `godunov_stage` consumes of `store`, as `flux_inputs` states it for the flux. `None`
+    /// where the set declares nothing, and its update is then held in the span that folds it
+    fn godunov_inputs(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>) -> Option<Vec<crate::stage_readiness::StageInput>> {
+        None
+    }
+
     /// `godunov_stage` as a value that owns everything it reads besides the store, for a thread
     /// other than the one holding this set: the same operation, bit for bit. `None` where the
     /// update reads state this set alone holds

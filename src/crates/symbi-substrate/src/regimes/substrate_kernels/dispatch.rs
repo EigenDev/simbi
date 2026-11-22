@@ -3634,18 +3634,7 @@ pub fn dispatch_godunov<const D: usize, const DOF: usize, Mem, Sc>(
     Sc: Scalar + OrderedNumeric,
 {
     let geom = &sim.geom;
-    let sfx = if matches!(prefix, "adiabatic" | "iso") {
-        match symbi_discretize::kernel_slug::newtonian_lift_suffix(geom.coords, DOF, D) {
-            "" => geom_suffix(geom.coords, DOF, D),
-            lift => lift,
-        }
-    } else {
-        geom_suffix(geom.coords, DOF, D)
-    };
-    // the spacetime tag: flat -> "", Schwarzschild -> "_schw" (the lapse-densitized GR kernel).
-    // orthogonal to the spatial `sfx`.
-    let st_sfx = spacetime_slug(geom.spacetime);
-    let name = format!("{prefix}_godunov_stage{sfx}{st_sfx}_{D}d");
+    let name = godunov_kernel_name(sim, prefix);
     // scalars by name: dt + the SSP Shu-Osher convex coefficients (a0, ac) + the per-axis grid
     // scalars. the single stage kernel `cons = a0*u_n + ac*fe` serves every explicit SSP scheme
     // — the driver feeds the per-stage (a0, ac); forward-Euler is (0, 1). the kernel's declared
@@ -3826,6 +3815,37 @@ pub fn dispatch_godunov_maybe_fused<const D: usize, const DOF: usize, Mem, Sc>(
     }
 }
 
+/// the baked kernel `dispatch_godunov` launches on `sim` for the regime `prefix`
+pub fn godunov_kernel_name<const D: usize, const DOF: usize, Mem, Sc>(sim: &FieldStore<D, DOF, Mem, Sc>, prefix: &str) -> String
+where
+    Mem: MemoryStorage,
+    Sc: Scalar + OrderedNumeric,
+{
+    let geom = &sim.geom;
+    let sfx = if matches!(prefix, "adiabatic" | "iso") {
+        match symbi_discretize::kernel_slug::newtonian_lift_suffix(geom.coords, DOF, D) {
+            "" => geom_suffix(geom.coords, DOF, D),
+            lift => lift,
+        }
+    } else {
+        geom_suffix(geom.coords, DOF, D)
+    };
+    // the spacetime tag: flat -> "", Schwarzschild -> "_schw" (the lapse-densitized GR kernel).
+    // orthogonal to the spatial `sfx`.
+    let st_sfx = spacetime_slug(geom.spacetime);
+    format!("{prefix}_godunov_stage{sfx}{st_sfx}_{D}d")
+}
+
+/// the baked kernel `dispatch_godunov_with_sources` launches on `sim` for the source `source_id`
+pub fn godunov_with_sources_kernel_name<const D: usize, const DOF: usize, Mem, Sc>(sim: &FieldStore<D, DOF, Mem, Sc>, prefix: &str, source_id: &str) -> String
+where
+    Mem: MemoryStorage,
+    Sc: Scalar + OrderedNumeric,
+{
+    let sfx = geom_suffix(sim.geom.coords, DOF, D);
+    format!("{prefix}_godunov_stage_with_{source_id}{sfx}_{D}d")
+}
+
 /// **fused-source godunov dispatch.** the same metadata-driven path as
 /// `dispatch_godunov`, but selects the AOT-baked fused kernel
 /// `{prefix}_godunov_{kind}_with_{source_id}{sfx}_{D}d` and feeds it the spec source's
@@ -3862,8 +3882,7 @@ pub fn dispatch_godunov_with_sources<const D: usize, const DOF: usize, Mem, Sc>(
     Sc: Scalar + OrderedNumeric,
 {
     let geom = &sim.geom;
-    let sfx = geom_suffix(geom.coords, DOF, D);
-    let name = format!("{prefix}_godunov_stage_with_{source_id}{sfx}_{D}d");
+    let name = godunov_with_sources_kernel_name(sim, prefix, source_id);
     // map-aware: the kernel rebuilds face positions from (x_lo, dx, map kind), where `dx` is the
     // log decade-slope on a log axis. `kernel_geom` returns `physical_geom` verbatim without maps.
     let (x_lo_phys, dx_phys) = kernel_geom(

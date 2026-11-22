@@ -83,6 +83,8 @@ impl FieldSet {
     pub const PRIM: Self = FieldSet(1 << 1);
     pub const FLUX: Self = FieldSet(1 << 2);
     pub const USTAGE: Self = FieldSet(1 << 3);
+    /// the conserved state at the step's entry, held by the per-step snapshot
+    pub const UN: Self = FieldSet(1 << 4);
     pub const fn or(self, o: Self) -> Self {
         FieldSet(self.0 | o.0)
     }
@@ -186,7 +188,9 @@ pub const STAGE_PIPELINE: &[Phase] = &[
     Phase {
         name: "godunov_stage",
         kind: PhaseKind::Godunov,
-        reads: FieldSet::CONS.or(FieldSet::FLUX),
+        // the shu-osher update a0*u_n + ac*fe(cons): the step-entry snapshot, the stage's own
+        // conserved state, the face fluxes, and the primitives a geometric source reads
+        reads: FieldSet::CONS.or(FieldSet::FLUX).or(FieldSet::UN).or(FieldSet::PRIM),
         writes: FieldSet::CONS,
         gate: Gate::Always,
     },
@@ -249,7 +253,9 @@ pub const STAGE_PIPELINE: &[Phase] = &[
         name: "fofc",
         kind: PhaseKind::Fofc,
         reads: FieldSet::CONS.or(FieldSet::PRIM).or(FieldSet::USTAGE),
-        writes: FieldSet::PRIM,
+        // the redo splices the first-order fluxes into the troubled cells' faces and rewrites
+        // those cells' conserved and primitive state
+        writes: FieldSet::PRIM.or(FieldSet::CONS).or(FieldSet::FLUX),
         gate: Gate::Fofc,
     },
     // the dye rides after fofc: it consumes the (possibly spliced) mass flux
@@ -778,6 +784,8 @@ where
             .or(FieldSet::FLUX)
             .or(FieldSet::USTAGE),
     };
+    // the step-entry snapshot stands through every stage of the step
+    have = have.or(FieldSet::UN);
     let mut reached_correction = false;
     let mut reached_curl = false;
     let mut before_update = true;

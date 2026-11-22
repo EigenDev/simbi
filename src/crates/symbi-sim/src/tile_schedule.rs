@@ -103,8 +103,9 @@ pub fn held_in_tile_order(request: Request, facts: &Facts) -> Option<&'static st
 
 /// the plan for `facts`, given which of the flux, the conserved update and the recovery every
 /// tile's kernel set hands over (`hands`, in that order) and whether every tile may compute its
-/// flux as the stage opens (`flux_ready`, the refusal in words otherwise)
-pub fn plan(request: Request, facts: Facts, hands: [bool; 3], flux_ready: Result<(), &'static str>) -> TilePlan {
+/// flux as the stage opens (`flux_ready`) and make its update at the update's place apart from
+/// the span around it (`update_ready`), each with the refusal in words otherwise
+pub fn plan(request: Request, facts: Facts, hands: [bool; 3], flux_ready: Result<(), &'static str>, update_ready: Result<(), &'static str>) -> TilePlan {
     if let Some(reason) = held_in_tile_order(request, &facts) {
         return TilePlan::tile_order(facts, reason);
     }
@@ -118,6 +119,10 @@ pub fn plan(request: Request, facts: Facts, hands: [bool; 3], flux_ready: Result
     let [flux, update, recovery] = [hands[0] && asked >= 1, hands[1] && asked >= 2, hands[2] && asked >= 3];
     if !flux {
         return TilePlan::tile_order(facts, "a tile's kernel set keeps its flux to the thread that holds it");
+    }
+    // an update its declarations hold in the span keeps the phases after it there too
+    if let (true, Err(reason)) = (update, update_ready) {
+        return TilePlan { facts, flux, update: false, recovery: false, reason };
     }
     let recovery = update && recovery;
     let reason = match (update, recovery) {
@@ -136,10 +141,10 @@ mod tests {
 
     #[test]
     fn several_host_tiles_on_several_threads_run_together() {
-        let chosen = plan(Request::Auto, MANY, [true; 3], Ok(()));
+        let chosen = plan(Request::Auto, MANY, [true; 3], Ok(()), Ok(()));
         assert!(chosen.flux && chosen.update && chosen.recovery);
         assert_eq!((chosen.name(), chosen.phases().as_str()), ("tiles-together", "flux+update+recovery"));
-        assert_eq!(plan(Request::Auto, Facts { tiles: 2, pool_threads: 2, host: true }, [true; 3], Ok(())).phases(), "flux+update+recovery");
+        assert_eq!(plan(Request::Auto, Facts { tiles: 2, pool_threads: 2, host: true }, [true; 3], Ok(()), Ok(())).phases(), "flux+update+recovery");
     }
 
     #[test]
@@ -151,7 +156,7 @@ mod tests {
             (Request::Auto, Facts { host: false, ..MANY }),
             (Request::TileOrder, MANY),
         ] {
-            let chosen = plan(request, facts, [true; 3], Ok(()));
+            let chosen = plan(request, facts, [true; 3], Ok(()), Ok(()));
             assert_eq!((chosen.name(), chosen.phases().as_str()), ("tile-order", "none"), "{request:?} {facts:?}");
             assert_eq!(Some(chosen.reason), held_in_tile_order(request, &facts));
         }
@@ -159,25 +164,31 @@ mod tests {
 
     #[test]
     fn an_operator_runs_together_only_when_the_one_before_it_does() {
-        assert_eq!(plan(Request::Auto, MANY, [true, false, true], Ok(())).phases(), "flux");
-        assert_eq!(plan(Request::Auto, MANY, [true, true, false], Ok(())).phases(), "flux+update");
-        assert_eq!(plan(Request::Auto, MANY, [false, true, true], Ok(())).phases(), "none");
-        assert_eq!(plan(Request::Through(1), MANY, [true; 3], Ok(())).phases(), "flux");
-        assert_eq!(plan(Request::Through(2), MANY, [true; 3], Ok(())).phases(), "flux+update");
-        assert_eq!(plan(Request::Through(3), MANY, [true; 3], Ok(())), TilePlan { ..plan(Request::Auto, MANY, [true; 3], Ok(())) });
+        assert_eq!(plan(Request::Auto, MANY, [true, false, true], Ok(()), Ok(())).phases(), "flux");
+        assert_eq!(plan(Request::Auto, MANY, [true, true, false], Ok(()), Ok(())).phases(), "flux+update");
+        assert_eq!(plan(Request::Auto, MANY, [false, true, true], Ok(()), Ok(())).phases(), "none");
+        assert_eq!(plan(Request::Through(1), MANY, [true; 3], Ok(()), Ok(())).phases(), "flux");
+        assert_eq!(plan(Request::Through(2), MANY, [true; 3], Ok(()), Ok(())).phases(), "flux+update");
+        assert_eq!(plan(Request::Through(3), MANY, [true; 3], Ok(()), Ok(())), TilePlan { ..plan(Request::Auto, MANY, [true; 3], Ok(()), Ok(())) });
     }
 
     #[test]
     fn a_flux_held_at_its_place_keeps_every_operator_in_tile_order() {
-        let held = plan(Request::Auto, MANY, [true; 3], Err("the halo is behind"));
+        let held = plan(Request::Auto, MANY, [true; 3], Err("the halo is behind"), Ok(()));
         assert_eq!((held.name(), held.phases().as_str(), held.reason), ("tile-order", "none", "the halo is behind"));
+    }
+
+    #[test]
+    fn an_update_held_in_its_span_leaves_the_flux_together_alone() {
+        let held = plan(Request::Auto, MANY, [true; 3], Ok(()), Err("another version"));
+        assert_eq!((held.name(), held.phases().as_str(), held.reason), ("tiles-together", "flux", "another version"));
     }
 
     #[test]
     fn every_plan_states_its_reason() {
         let mut reasons = std::collections::BTreeSet::new();
         for hands in [[true; 3], [true, false, false], [true, true, false], [false; 3]] {
-            reasons.insert(plan(Request::Auto, MANY, hands, Ok(())).reason);
+            reasons.insert(plan(Request::Auto, MANY, hands, Ok(()), Ok(())).reason);
         }
         assert_eq!(reasons.len(), 4);
         assert!(reasons.iter().all(|reason| !reason.is_empty()));

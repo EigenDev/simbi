@@ -706,7 +706,26 @@ fn recoveries_finishing_out_of_order_report_each_stores_failure_in_store_order()
                 }
             }
         }
+        // the face fluxes and the conserved state of each store as the stage hook sees them
+        let flux_bits = |store: &Store| -> Vec<u64> {
+            let faces = [&store.fields.flux[0].den, &store.fields.flux[1].den, store.fields.flux[0].nrg.as_ref().expect("flux.nrg"), store.fields.flux[1].nrg.as_ref().expect("flux.nrg")];
+            faces.iter().flat_map(|field| { let view = field.view(); store.geom.interior.iter().map(move |cc| view.at(cc).to_bits()).collect::<Vec<_>>() }).collect()
+        };
+        let cons_bits = |store: &Store| -> Vec<u64> {
+            let cons = &store.fields.cons;
+            let fields = [&cons.den, &cons.mom[0], &cons.mom[1], cons.nrg_field().expect("cons.nrg")];
+            fields.iter().flat_map(|field| { let view = field.view(); store.geom.interior.iter().map(move |cc| view.at(cc).to_bits()).collect::<Vec<_>>() }).collect()
+        };
+        let seen = std::cell::RefCell::new(std::collections::BTreeMap::new());
         let plant = |kk: usize, point: HookPoint| {
+            match point {
+                HookPoint::AfterFlux => drop(seen.borrow_mut().insert((kk, "flux after the flux phase"), flux_bits(stores[kk]))),
+                HookPoint::BeforeC2p if !seen.borrow().contains_key(&(kk, "flux at the update's output")) => {
+                    seen.borrow_mut().insert((kk, "flux at the update's output"), flux_bits(stores[kk]));
+                    seen.borrow_mut().insert((kk, "conserved at the update's output"), cons_bits(stores[kk]));
+                }
+                _ => {}
+            }
             if let (false, HookPoint::BeforeC2p, Some(cell)) = (scheduled, point, BAD[kk]) {
                 stores[kk].fields.cons.nrg_field().expect("cons.nrg").set(cell, -1.0e3);
                 planted.set(planted.get() + 1);
@@ -768,6 +787,9 @@ fn recoveries_finishing_out_of_order_report_each_stores_failure_in_store_order()
             .collect();
         let outcomes: Vec<_> = (0..3).map(|kk| fold_stage_from_correction(stores[kk], &sets[kk], args, false, &mut |point| plant(kk, point))).collect();
         let flagged: Vec<_> = stores.iter().map(|store| symbi_sim::hydro_ops::flagged_cells(*store)).collect();
+        for (kk, store) in stores.iter().enumerate() {
+            seen.borrow_mut().insert((kk, "flux after the correction"), flux_bits(store));
+        }
         let evidence: Vec<String> = stores.iter().enumerate().flat_map(|(kk, store)| symbi_sim::retry_guard::take_evidence(*store, &format!("store {kk}"), 0)).collect();
         let bits: Vec<Vec<u64>> = stores
             .iter()
@@ -777,7 +799,7 @@ fn recoveries_finishing_out_of_order_report_each_stores_failure_in_store_order()
                 fields.iter().flat_map(|field| { let view = field.view(); store.geom.interior.iter().map(move |cc| view.at(cc).to_bits()).collect::<Vec<_>>() }).collect()
             })
             .collect();
-        (marked, status, outcomes, flagged, evidence, bits)
+        (marked, status, outcomes, flagged, evidence, bits, seen.into_inner())
     };
     for scheduled in [false, true] {
         let in_order = run(false, scheduled);
@@ -793,6 +815,17 @@ fn recoveries_finishing_out_of_order_report_each_stores_failure_in_store_order()
         assert_eq!(together.3, in_order.3, "the cells each store's correction flagged");
         assert_eq!(together.4, in_order.4, "the rejection evidence, store by store");
         assert!(together.5 == in_order.5, "a conserved or primitive value differs");
+        // the first update consumed the flux the flux phase left: the faces are the same bits
+        // at its output, in either order of execution, and so is the state it produced. the
+        // correction then changed a face flux of each store it corrected and of no other, and
+        // what follows it holds the same final flux in either order
+        assert!(together.6 == in_order.6, "a face flux or the update's output differs");
+        for kk in 0..3 {
+            let of = |what: &'static str| &in_order.6[&(kk, what)];
+            assert!(of("flux after the flux phase") == of("flux at the update's output"), "store {kk}: a face flux changed ahead of the update's output");
+            let changed = of("flux after the correction") != of("flux after the flux phase");
+            assert_eq!(changed, BAD[kk].is_some(), "store {kk}: whether the correction changed a face flux");
+        }
         // the stage exercised what it compares: both marks counted their cell, the correction
         // flagged it, and the scheduled cells froze, each store's evidence naming its own cell
         use symbi_sim::stage::StageOutcome::{Accepted, RetryStep};
@@ -835,4 +868,68 @@ fn a_stores_flux_is_ready_once_its_halo_follows_its_recovery() {
     KernelSet::c2p(&set, store);
     assert_eq!(ready(), Err(Declined::HaloBehind(halo)), "the next recovery leaves it behind again");
     assert!(KernelSet::<2, 2, HostMemory, f64>::flux_inputs(&Recorder::new(false, false)).is_none());
+}
+
+/// the second stage of a two-stage scheme on the adiabatic set: the step-entry snapshot and the
+/// stage's own conserved state differ at the checked cell, the update is a0*u_n + ac*fe(cons)
+/// with each in its place, and the declaration the set reads off its baked kernel's bindings
+/// names both versions and the high-order flux
+#[test]
+fn the_second_stage_update_consumes_the_step_entry_and_the_stage_entry_states() {
+    use symbi::regimes::substrate_newton::AdiabaticSubstrateKernelSet;
+    use symbi_sim::stage::{FieldSet, HookPoint, PhaseKind, STAGE_PIPELINE, StageArgs, fold_stage};
+    use symbi_sim::stage_readiness::{Declined, Gates, Part, StageInput, Version, ready_at_its_place};
+    const CELL: [isize; 2] = [11, 7];
+    const DT: f64 = 5.0e-4;
+    let tile = flow_tile(1);
+    let set = AdiabaticSubstrateKernelSet::<HostMemory, f64, 2>::new(GAMMA, 0.4, &tile.geom.allocated);
+    let store: &Store = &tile;
+    KernelSet::c2p(&set, store);
+    KernelSet::ghost_fill(&set, store);
+    KernelSet::snapshot(&set, store);
+    let input = |field, version| StageInput { field, part: Part::Interior, version, reach: 0 };
+    let (own, snapshot, high_order) = (input(FieldSet::CONS, Version::StageEntry), input(FieldSet::UN, Version::StepEntry), input(FieldSet::FLUX, Version::After(PhaseKind::Flux)));
+    let declared = KernelSet::<2, 2, HostMemory, f64>::godunov_inputs(&set, store).expect("the adiabatic set declares its update's inputs");
+    let mut sorted = declared.clone();
+    sorted.sort_by_key(|declared| format!("{declared:?}"));
+    let mut expected = vec![own, snapshot, high_order];
+    expected.sort_by_key(|declared| format!("{declared:?}"));
+    assert_eq!(sorted, expected, "the inputs the baked cartesian update binds");
+    let gates = Gates { additive: KernelSet::<2, 2, HostMemory, f64>::has_additive_source(&set), bodies: store.has_bodies(), fofc: KernelSet::<2, 2, HostMemory, f64>::fofc_active(&set), chi: store.has_passive_scalar() };
+    for stage in 0..2 {
+        assert_eq!(ready_at_its_place(STAGE_PIPELINE, gates, PhaseKind::Godunov, &declared, stage), Ok(()));
+    }
+    // the first stage of the step, whole
+    let first = StageArgs { dt: DT, a0: 0.0, ac: 1.0, stage: 0, n_stages: 2, injection_weight: 1.0, allow_elision: true, exit_fraction: 1.0 };
+    let _ = fold_stage(store, &set, first, &mut |_: HookPoint| {});
+    let conserved = |cons: &ConsFieldsGeneric<2, 2, HostMemory, f64>| [*cons.den.view().at(CELL), *cons.mom[0].view().at(CELL), *cons.mom[1].view().at(CELL), *cons.nrg_field().expect("nrg").view().at(CELL)];
+    let (u_n, u_stage) = (conserved(&store.workspace.u_n), conserved(&store.fields.cons));
+    for comp in 0..4 {
+        assert!((u_n[comp] - u_stage[comp]).abs() > 1.0e-9 * u_n[comp].abs().max(1.0), "component {comp}: the step entry {} and the stage entry {} coincide at the checked cell", u_n[comp], u_stage[comp]);
+    }
+    // the second stage's fluxes, then its update twice from the same stage state: as the scheme
+    // weights it, and as the forward-euler operator alone
+    KernelSet::flux(&set, store, 0);
+    KernelSet::flux(&set, store, 1);
+    let saved: Vec<Vec<f64>> = [&store.fields.cons.den, &store.fields.cons.mom[0], &store.fields.cons.mom[1], store.fields.cons.nrg_field().expect("nrg")].iter().map(|field| field.download().expect("a host field")).collect();
+    KernelSet::godunov_stage(&set, store, DT, 0.5, 0.5);
+    let weighted = conserved(&store.fields.cons);
+    for (field, values) in [&store.fields.cons.den, &store.fields.cons.mom[0], &store.fields.cons.mom[1], store.fields.cons.nrg_field().expect("nrg")].iter().zip(&saved) {
+        field.upload(values).expect("a host field");
+    }
+    KernelSet::godunov_stage(&set, store, DT, 0.0, 1.0);
+    let euler = conserved(&store.fields.cons);
+    for comp in 0..4 {
+        let scale = u_n[comp].abs().max(1.0);
+        let from_both = 0.5 * u_n[comp] + 0.5 * euler[comp];
+        let from_the_stage_alone = 0.5 * u_stage[comp] + 0.5 * euler[comp];
+        assert!((weighted[comp] - from_both).abs() <= 1.0e-14 * scale, "component {comp}: {} against a0*u_n + ac*fe = {}", weighted[comp], from_both);
+        assert!((weighted[comp] - from_the_stage_alone).abs() > 1.0e-10 * scale, "component {comp}: the update is blind to which state stands in the a0 term");
+    }
+    // a declaration that names either state by the other's version passes the first stage and
+    // is refused at this one
+    for (wrong, held) in [(input(FieldSet::CONS, Version::StepEntry), Version::StageEntry), (input(FieldSet::UN, Version::StageEntry), Version::StepEntry)] {
+        assert_eq!(ready_at_its_place(STAGE_PIPELINE, gates, PhaseKind::Godunov, &[wrong, high_order], 0), Ok(()));
+        assert_eq!(ready_at_its_place(STAGE_PIPELINE, gates, PhaseKind::Godunov, &[wrong, high_order], 1), Err(Declined::HoldsOtherVersion(wrong, held)));
+    }
 }

@@ -13,11 +13,17 @@
 // - the store's own facts close the decision: its interior primitives are
 //   recovered, and its primitive halo holds the neighbors' values of the
 //   exchange that followed the last recovery
-// an operator that declares nothing is held at its place.
+// - an operator run at its own place, apart from the span that folds the phases
+//   around it, consumes what the store holds there: for each input, the value
+//   the last active phase ahead of it left, or the entry value. the step-entry
+//   and the stage-entry values of a field are one value at the first stage of a
+//   step and two values at every later stage
+// an operator that declares nothing is held in the span.
 //
 // usage:
 //  let inputs = kernels.flux_inputs().ok_or(Declined::Undeclared)?;
 //  ready_at_stage_open(STAGE_PIPELINE, gates, PhaseKind::Flux, &inputs, facts)?;
+//  ready_at_its_place(STAGE_PIPELINE, gates, PhaseKind::Godunov, &update_inputs, stage)?;
 // =============================================================================
 use crate::stage::{FieldSet, Phase, PhaseKind};
 
@@ -31,6 +37,8 @@ pub enum Part {
 /// which value of a field an operator consumes
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Version {
+    /// the value the step opened with
+    StepEntry,
     /// the value the stage opens with
     StageEntry,
     /// the value the named phase of this stage leaves
@@ -78,6 +86,8 @@ pub enum Declined {
     InteriorUnrecovered,
     /// the store's primitive halo is behind its neighbors' interiors
     HaloBehind(StageInput),
+    /// at the operator's place the store holds another version of the input, the one named
+    HoldsOtherVersion(StageInput, Version),
 }
 
 impl Declined {
@@ -89,6 +99,7 @@ impl Declined {
             Declined::WrittenAhead(..) => "a phase ahead of the flux writes a field the flux reads",
             Declined::InteriorUnrecovered => "a tile's interior primitives are yet to be recovered",
             Declined::HaloBehind(_) => "a tile's primitive halo is behind its neighbors: the exchange after the last recovery has yet to complete",
+            Declined::HoldsOtherVersion(..) => "at an operator's place a tile holds another version of a field than the one the operator declares",
         }
     }
 }
@@ -97,6 +108,37 @@ impl Declined {
 /// phase the interior
 fn written_part(phase: &Phase) -> Part {
     if phase.kind == PhaseKind::GhostFill { Part::Halo } else { Part::Interior }
+}
+
+/// the version of `part` of `field` a store holds when the operator of kind `kind` runs at its
+/// place in `pipeline` under `gates`: the one the last active phase ahead of it left, or the
+/// entry value, which for the step snapshot is the step's and for every other field the stage's
+pub fn held_before(pipeline: &[Phase], gates: Gates, kind: PhaseKind, field: FieldSet, part: Part) -> Version {
+    let at = pipeline.iter().position(|phase| phase.kind == kind).expect("the pipeline holds the operator's phase");
+    pipeline[..at]
+        .iter()
+        .rev()
+        .filter(|phase| phase.gate.active(gates.additive, gates.bodies, gates.fofc, gates.chi))
+        .find(|phase| phase.writes.meets(field) && written_part(phase) == part)
+        .map_or(if field == FieldSet::UN { Version::StepEntry } else { Version::StageEntry }, |phase| Version::After(phase.kind))
+}
+
+/// whether the operator of kind `kind`, consuming `inputs`, may run at its place in `pipeline`
+/// at stage `stage` (zero-based) apart from the span that folds the phases around it: every
+/// input's declared version is the one the store holds there
+pub fn ready_at_its_place(pipeline: &[Phase], gates: Gates, kind: PhaseKind, inputs: &[StageInput], stage: usize) -> Result<(), Declined> {
+    let at = pipeline.iter().position(|phase| phase.kind == kind).expect("the pipeline holds the operator's phase");
+    for input in inputs {
+        assert!(pipeline[at].reads.contains(input.field), "the operator declares an input its phase does not read");
+        let held = held_before(pipeline, gates, kind, input.field, input.part);
+        // the step opens with its first stage: the two entry values are one there
+        let entries = |version| matches!(version, Version::StepEntry | Version::StageEntry);
+        let same = input.version == held || (stage == 0 && entries(input.version) && entries(held));
+        if !same {
+            return Err(Declined::HoldsOtherVersion(*input, held));
+        }
+    }
+    Ok(())
 }
 
 /// whether the operator of kind `kind`, consuming `inputs`, may run on a store holding `facts`
@@ -197,6 +239,64 @@ mod tests {
         assert_eq!(ready_at_stage_open(STAGE_PIPELINE, gates, PhaseKind::Flux, &[INTERIOR], behind), Ok(()));
         let unrecovered = StoreFacts { interior_recovered: false, ..READY };
         assert_eq!(ready_at_stage_open(STAGE_PIPELINE, gates, PhaseKind::Flux, &FLUX, unrecovered), Err(Declined::InteriorUnrecovered));
+    }
+
+    const U_STAGE: StageInput = StageInput { field: FieldSet::CONS, part: Part::Interior, version: Version::StageEntry, reach: 0 };
+    const U_N: StageInput = StageInput { field: FieldSet::UN, part: Part::Interior, version: Version::StepEntry, reach: 0 };
+    const HIGH_ORDER: StageInput = StageInput { field: FieldSet::FLUX, part: Part::Interior, version: Version::After(PhaseKind::Flux), reach: 0 };
+    const UPDATE: [StageInput; 3] = [U_STAGE, U_N, HIGH_ORDER];
+
+    #[test]
+    fn the_update_is_ready_at_its_place_in_the_canonical_stage_at_every_stage_under_every_gate() {
+        for gates in every_gate() {
+            for stage in 0..3 {
+                assert_eq!(ready_at_its_place(STAGE_PIPELINE, gates, PhaseKind::Godunov, &UPDATE, stage), Ok(()), "{gates:?} stage {stage}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_step_entry_and_the_stage_entry_states_are_one_at_the_first_stage_alone() {
+        let gates = every_gate()[0];
+        // the stage's own conserved state declared as the step's, and the step snapshot as the
+        // stage's: each passes where the two coincide and is refused from the second stage on
+        let own_as_step = StageInput { version: Version::StepEntry, ..U_STAGE };
+        let snapshot_as_stage = StageInput { version: Version::StageEntry, ..U_N };
+        for (wrong, held) in [(own_as_step, Version::StageEntry), (snapshot_as_stage, Version::StepEntry)] {
+            assert_eq!(ready_at_its_place(STAGE_PIPELINE, gates, PhaseKind::Godunov, &[wrong, HIGH_ORDER], 0), Ok(()));
+            for stage in 1..3 {
+                assert_eq!(ready_at_its_place(STAGE_PIPELINE, gates, PhaseKind::Godunov, &[wrong, HIGH_ORDER], stage), Err(Declined::HoldsOtherVersion(wrong, held)));
+            }
+        }
+    }
+
+    #[test]
+    fn the_update_holds_the_high_order_flux_and_the_phases_past_the_correction_the_corrected_one() {
+        for gates in every_gate() {
+            assert_eq!(held_before(STAGE_PIPELINE, gates, PhaseKind::Godunov, FieldSet::FLUX, Part::Interior), Version::After(PhaseKind::Flux));
+            // the dye update follows the correction and consumes its spliced mass flux
+            let past = if gates.fofc { Version::After(PhaseKind::Fofc) } else { Version::After(PhaseKind::Flux) };
+            assert_eq!(held_before(STAGE_PIPELINE, gates, PhaseKind::ChiUpdate, FieldSet::FLUX, Part::Interior), past, "{gates:?}");
+            // an update declared on the corrected flux is refused: the correction follows it
+            let corrected = StageInput { version: Version::After(PhaseKind::Fofc), ..HIGH_ORDER };
+            assert_eq!(
+                ready_at_its_place(STAGE_PIPELINE, gates, PhaseKind::Godunov, &[U_STAGE, U_N, corrected], 1),
+                Err(Declined::HoldsOtherVersion(corrected, Version::After(PhaseKind::Flux)))
+            );
+        }
+    }
+
+    #[test]
+    fn a_flux_rewritten_between_the_flux_and_the_update_holds_the_update_in_its_span() {
+        let mut pipeline: Vec<Phase> = STAGE_PIPELINE.iter().map(|ph| Phase { name: ph.name, kind: ph.kind, reads: ph.reads, writes: ph.writes, gate: ph.gate }).collect();
+        let at = pipeline.iter().position(|ph| ph.kind == PhaseKind::Godunov).unwrap();
+        pipeline.insert(at, Phase { name: "early_splice", kind: PhaseKind::Fofc, reads: FieldSet::FLUX, writes: FieldSet::FLUX, gate: Gate::Always });
+        for stage in 0..2 {
+            assert_eq!(
+                ready_at_its_place(&pipeline, every_gate()[0], PhaseKind::Godunov, &UPDATE, stage),
+                Err(Declined::HoldsOtherVersion(HIGH_ORDER, Version::After(PhaseKind::Fofc)))
+            );
+        }
     }
 
     #[test]
