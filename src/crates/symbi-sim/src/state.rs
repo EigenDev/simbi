@@ -1105,10 +1105,6 @@ pub struct RkWorkspaceGeneric<
     /// folds the rest of the stage: that span's flux phase takes the fluxes as they stand and
     /// clears the mark
     pub flux_ahead: std::sync::atomic::AtomicBool,
-    /// set when this stage was folded up to its conserved update and the update made, ahead of
-    /// the span that folds the rest of the stage: that span starts past the update and clears
-    /// the mark
-    pub update_ahead: std::sync::atomic::AtomicBool,
     /// set when this stage was folded up to its recovery and the recovery made, ahead of the
     /// span that folds the rest of the stage: that span starts past the recovery and clears
     /// the mark
@@ -3525,7 +3521,6 @@ where
             flux_reads_stage_faces: std::sync::atomic::AtomicBool::new(false),
             fofc_marked: std::sync::atomic::AtomicBool::new(false),
             flux_ahead: std::sync::atomic::AtomicBool::new(false),
-            update_ahead: std::sync::atomic::AtomicBool::new(false),
             recovery_ahead: std::sync::atomic::AtomicBool::new(false),
             flux_ho: array_cons_zeros_with_energy(&allocated, has_energy)?,
             fofc_flag: Field::zeros(&allocated)?,

@@ -389,9 +389,44 @@ enum StageSpan {
     FromStageCurlThroughMark,
     /// every phase before the conserved update
     BeforeUpdate,
-    /// after a conserved update made ahead: every phase from the one after it up to the
+    /// after a conserved update made apart: every phase from the one after it up to the
     /// recovery, with the recovery phase's scheduled fault, hook and extrema
     BeforeRecovery,
+}
+
+/// the place of the conserved update in the stage order: the phases before it and the phases
+/// after it are the two tile-ordered ranges of a stage whose update is made apart, and neither
+/// holds the update
+fn update_place() -> usize {
+    STAGE_PIPELINE.iter().position(|ph| ph.kind == PhaseKind::Godunov).expect("the pipeline has a conserved update")
+}
+
+/// a store folded through every phase before its conserved update (`fold_stage_before_update`):
+/// the update is due on it, once. `fold_updates_ahead` takes it.
+#[must_use = "a store folded up to its update is owed the update"]
+#[derive(Debug)]
+pub struct UpdateDue {
+    store: usize,
+}
+
+/// a store whose conserved update was made apart (`fold_updates_ahead`): its stage resumes at
+/// the phase after the update, once. `fold_stage_after_update_through_mark` or
+/// `fold_stage_before_recovery` takes it.
+#[must_use = "a store updated apart is owed the rest of its stage"]
+#[derive(Debug)]
+pub struct AfterUpdate {
+    store: usize,
+    /// the place in the stage order where the store's fold resumes
+    resume: usize,
+}
+
+/// the identity a token carries of the store it was issued for
+fn store_id<const D: usize, const DOF: usize, Mem, Sc>(sim: &FieldStore<D, DOF, Mem, Sc>) -> usize
+where
+    Mem: MemoryStorage,
+    Sc: Scalar + OrderedNumeric,
+{
+    sim as *const FieldStore<D, DOF, Mem, Sc> as usize
 }
 
 /// fold one RK stage of the canonical pipeline over a kernel set.
@@ -406,7 +441,7 @@ where
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    let outcome = fold_span(sim, kernels, args, StageSpan::Whole, hook).0;
+    let outcome = fold_span(sim, kernels, args, StageSpan::Whole, 0, hook).0;
     // one store folded whole is the stage's only part
     if crate::conservation_ledger::scope_is_open() {
         crate::conservation_ledger::close_stage();
@@ -428,7 +463,25 @@ where
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    fold_span(sim, kernels, args, StageSpan::ThroughMark, hook).1
+    fold_span(sim, kernels, args, StageSpan::ThroughMark, 0, hook).1
+}
+
+/// `fold_stage_through_mark` for a store whose conserved update was made apart: every phase
+/// from the one after the update up to the recovery, then the troubled-cell mark
+pub fn fold_stage_after_update_through_mark<const D: usize, const DOF: usize, Mem, Sc, K>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
+    kernels: &K,
+    args: StageArgs,
+    after: AfterUpdate,
+    hook: &mut impl FnMut(HookPoint),
+) -> u64
+where
+    Mem: MemoryStorage,
+    Sc: Scalar + OrderedNumeric,
+    K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
+{
+    assert_eq!(after.store, store_id(sim), "the store resumed is the store updated");
+    fold_span(sim, kernels, args, StageSpan::ThroughMark, after.resume, hook).1
 }
 
 /// the first span of a stage folded in three: every phase through the stage's complete edge EMF.
@@ -444,7 +497,7 @@ pub fn fold_stage_through_emf<const D: usize, const DOF: usize, Mem, Sc, K>(
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    let _ = fold_span(sim, kernels, args, StageSpan::ThroughStageEmf, hook);
+    let _ = fold_span(sim, kernels, args, StageSpan::ThroughStageEmf, 0, hook);
 }
 
 /// the second span of a stage folded in three: the curl of the reconciled EMF and every phase
@@ -461,7 +514,7 @@ where
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    fold_span(sim, kernels, args, StageSpan::FromStageCurlThroughMark, hook).1
+    fold_span(sim, kernels, args, StageSpan::FromStageCurlThroughMark, 0, hook).1
 }
 
 /// the second span of a stage folded in two: the correction and every phase after it.
@@ -482,7 +535,7 @@ where
 {
     let mark = &sim.workspace.fofc_cut_trouble;
     mark.store(cut_trouble, std::sync::atomic::Ordering::Relaxed);
-    let outcome = fold_span(sim, kernels, args, StageSpan::FromCorrection, hook).0;
+    let outcome = fold_span(sim, kernels, args, StageSpan::FromCorrection, 0, hook).0;
     mark.store(false, std::sync::atomic::Ordering::Relaxed);
     sim.workspace
         .fofc_marked
@@ -533,36 +586,48 @@ pub fn fold_fluxes_ahead<const D: usize, const DOF: usize, Mem, Sc>(
 }
 
 /// the first span of a stage whose conserved update is made apart: every phase before the
-/// update, the flux phase's hook and scheduled fault included. `fold_updates_ahead` must follow.
+/// update, the flux phase's hook and scheduled fault included. the store is then owed its
+/// update, which `fold_updates_ahead` makes.
 pub fn fold_stage_before_update<const D: usize, const DOF: usize, Mem, Sc, K>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
     kernels: &K,
     args: StageArgs,
     hook: &mut impl FnMut(HookPoint),
-) where
+) -> UpdateDue
+where
     Mem: MemoryStorage,
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    let _ = fold_span(sim, kernels, args, StageSpan::BeforeUpdate, hook);
+    let _ = fold_span(sim, kernels, args, StageSpan::BeforeUpdate, 0, hook);
+    UpdateDue { store: store_id(sim) }
 }
 
 /// the conserved update of one stage on every store, one store to a pool thread, after
 /// `fold_stage_before_update` has folded each store up to it. `updates[k]` is store `k`'s
-/// kernel set's update (`KernelSet::godunov_apart`). each store is left marked, and
-/// `fold_stage_through_mark` then folds it from the phase after the update. each store's own
-/// phases keep their order; the update reads and writes its own store alone.
+/// kernel set's update (`KernelSet::godunov_apart`) and `due[k]` what its first span left owed.
+/// returns, store by store, where each store's stage resumes: the phase after the update,
+/// which `fold_stage_after_update_through_mark` or `fold_stage_before_recovery` folds on from.
+/// each store's own phases keep their order; the update reads and writes its own store alone.
 pub fn fold_updates_ahead<const D: usize, const DOF: usize, Mem, Sc>(
     stores: &[&FieldStore<D, DOF, Mem, Sc>],
     updates: &[crate::substrate_seam::UpdateApart<D, DOF, Mem, Sc>],
     args: StageArgs,
-) where
+    due: Vec<UpdateDue>,
+) -> Vec<AfterUpdate>
+where
     Mem: MemoryStorage,
     Sc: Scalar + OrderedNumeric,
     FieldStore<D, DOF, Mem, Sc>: Sync,
 {
     assert_eq!(stores.len(), updates.len());
     assert!(Mem::IS_HOST_RESIDENT && !Mem::IS_DEVICE_ACCESSIBLE, "the stores are host stores");
+    assert!(
+        due.len() == stores.len() && due.iter().zip(stores).all(|(owed, sim)| owed.store == store_id(*sim)),
+        "every store is folded up to its update, in store order, before the updates"
+    );
+    let resume = update_place() + 1;
+    let after = stores.iter().map(|sim| AfterUpdate { store: store_id(*sim), resume }).collect();
     prof("godunov_stage", || {
         symbi_exec::policy::tasks_together(stores.len(), |kk| {
             let sim = stores[kk];
@@ -571,9 +636,9 @@ pub fn fold_updates_ahead<const D: usize, const DOF: usize, Mem, Sc>(
                 "the store was folded up to its update before the update"
             );
             updates[kk](sim, args.dt, args.a0, args.ac);
-            sim.workspace.update_ahead.store(true, std::sync::atomic::Ordering::Relaxed);
         })
     });
+    after
 }
 
 /// the second span of a stage whose recovery is made apart, after `fold_updates_ahead`: every
@@ -584,13 +649,15 @@ pub fn fold_stage_before_recovery<const D: usize, const DOF: usize, Mem, Sc, K>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
     kernels: &K,
     args: StageArgs,
+    after: AfterUpdate,
     hook: &mut impl FnMut(HookPoint),
 ) where
     Mem: MemoryStorage,
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    let _ = fold_span(sim, kernels, args, StageSpan::BeforeRecovery, hook);
+    assert_eq!(after.store, store_id(sim), "the store resumed is the store updated");
+    let _ = fold_span(sim, kernels, args, StageSpan::BeforeRecovery, after.resume, hook);
 }
 
 /// the recovery of one stage on every store, one store to a pool thread, after
@@ -613,8 +680,7 @@ pub fn fold_recoveries_ahead<const D: usize, const DOF: usize, Mem, Sc>(
         symbi_exec::policy::tasks_together(stores.len(), |kk| {
             let sim = stores[kk];
             assert!(
-                !sim.workspace.update_ahead.load(std::sync::atomic::Ordering::Relaxed)
-                    && !sim.workspace.recovery_ahead.load(std::sync::atomic::Ordering::Relaxed),
+                !sim.workspace.recovery_ahead.load(std::sync::atomic::Ordering::Relaxed),
                 "the store was folded up to its recovery, once, before the recovery"
             );
             recoveries[kk](sim);
@@ -727,6 +793,9 @@ fn fold_span<const D: usize, const DOF: usize, Mem, Sc, K>(
     kernels: &K,
     args: StageArgs,
     span: StageSpan,
+    // the place in the stage order where the span's range opens: zero, or the phase after a
+    // conserved update made apart
+    from: usize,
     hook: &mut impl FnMut(HookPoint),
 ) -> (StageOutcome, u64)
 where
@@ -777,13 +846,15 @@ where
     // including the fofc retry.
     // the redo's normal-B input, captured before any phase runs. a stage folded in two
     // captures in its first span.
-    // a stage folded up to its update and updated ahead of this span opened there
-    let update_ahead = sim.workspace.update_ahead.swap(false, std::sync::atomic::Ordering::Relaxed);
+    // a span that resumes past the conserved update follows an update made apart: the stage
+    // opened in the span that folded the store up to it
+    let update_ahead = from > update_place();
+    assert!(from == 0 || from == update_place() + 1, "a span starts where the stage opens or at the phase after the conserved update");
     assert!(
         !update_ahead || matches!(span, StageSpan::ThroughMark | StageSpan::BeforeRecovery),
-        "a conserved update made ahead belongs to the span that folds on from it"
+        "a conserved update made apart is followed by the span that folds on from it"
     );
-    assert!(update_ahead || span != StageSpan::BeforeRecovery, "the span up to the recovery follows an update made ahead");
+    assert!(update_ahead || span != StageSpan::BeforeRecovery, "the span up to the recovery follows an update made apart");
     // a stage folded up to its recovery and recovered ahead of this span opened there
     let recovery_ahead = sim.workspace.recovery_ahead.swap(false, std::sync::atomic::Ordering::Relaxed);
     assert!(
@@ -835,7 +906,11 @@ where
     let mut reached_curl = false;
     let mut before_update = true;
     let mut before_recovery = true;
-    for ph in STAGE_PIPELINE {
+    for (place, ph) in STAGE_PIPELINE.iter().enumerate() {
+        // the span's range of the stage order opens at `from`
+        if place < from {
+            continue;
+        }
         if ph.kind == PhaseKind::Godunov {
             before_update = false;
             if span == StageSpan::BeforeUpdate {
@@ -843,11 +918,11 @@ where
                 std::mem::forget(audit);
                 return (StageOutcome::Accepted, 0);
             }
-            if update_ahead || recovery_ahead {
+            if recovery_ahead {
                 continue;
             }
         }
-        if (update_ahead || recovery_ahead) && before_update {
+        if recovery_ahead && before_update {
             continue;
         }
         // a recovery made ahead: this span starts at the phase after it
