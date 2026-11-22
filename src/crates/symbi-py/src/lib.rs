@@ -2353,14 +2353,17 @@ fn owned_tile_boxes(cfg: &Config, launch: &WorkerLaunch) -> Result<Vec<(usize, V
 }
 
 /// why a worker of this run walks the config's whole-grid iterator, or `None` where it asks
-/// the config for the cells of its own tiles: a flat newtonian hydro run on host tiles whose
-/// config states its initial state cell by cell, with no consumer of the whole grid's rows
+/// the config for the cells of its own tiles: a flat newtonian hydro run whose config states
+/// its initial state cell by cell, with no consumer of the whole grid's rows. a device worker
+/// takes the owned cells where SIMBI_OWNED_CELLS_DEVICE=1 asks for them
+/// (`device_tiles_walk_the_iterator`)
 fn whole_iterator_reason(cfg: &Config, cellwise: bool) -> Option<&'static str> {
     if !cellwise {
         return Some("the config states its initial state as an iterator over the whole grid");
     }
-    if cfg!(feature = "gpu") {
-        return Some("a device worker: the cells of owned tiles are evaluated for host tiles");
+    let device_asked = std::env::var("SIMBI_OWNED_CELLS_DEVICE").is_ok_and(|v| v == "1");
+    if let Some(reason) = device_tiles_walk_the_iterator(cfg!(feature = "gpu"), device_asked) {
+        return Some(reason);
     }
     if cfg.regime != "newtonian" {
         return Some("a regime beyond newtonian hydro");
@@ -2397,6 +2400,29 @@ fn initial_excision_scales(prims: &[Vec<f64>]) -> Result<(f64, f64), String> {
         );
     }
     Ok((rho_scale, pre_scale))
+}
+
+/// why a build with device tiles walks the whole-grid iterator: the launch left owned cells on
+/// device tiles unasked. the seed of a device tile writes each row through the host view of the
+/// tile's host-accessible managed storage, as the seed of a host tile does, so the owned rows
+/// reach it by the same statement
+fn device_tiles_walk_the_iterator(device_build: bool, device_asked: bool) -> Option<&'static str> {
+    (device_build && !device_asked)
+        .then_some("a device worker: the cells of owned tiles are evaluated on device tiles where SIMBI_OWNED_CELLS_DEVICE=1 asks for them")
+}
+
+#[cfg(test)]
+mod initial_state_source_tests {
+    use super::device_tiles_walk_the_iterator;
+
+    #[test]
+    fn a_device_worker_takes_owned_cells_only_where_the_launch_asks() {
+        assert_eq!(device_tiles_walk_the_iterator(false, false), None);
+        assert_eq!(device_tiles_walk_the_iterator(false, true), None);
+        assert_eq!(device_tiles_walk_the_iterator(true, true), None);
+        let refused = device_tiles_walk_the_iterator(true, false).expect("a device build that was left unasked walks the iterator");
+        assert!(refused.contains("SIMBI_OWNED_CELLS_DEVICE=1"), "{refused}");
+    }
 }
 
 #[cfg(test)]

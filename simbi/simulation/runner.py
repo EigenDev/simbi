@@ -958,16 +958,30 @@ def launch_worker(
         raise RuntimeError("no backend is available for launch")
     _require_backend_features(problem, backend)
     prim_iterator, bfield_iterators = _get_iterators(problem)
-    prim_iterator = _check_first_tuple(problem, prim_iterator)
     # a config that states its initial state cell by cell lets the backend ask for the cells
-    # of the tiles this worker owns; the backend decides whether the run takes that path
+    # of the tiles this worker owns; the backend decides whether the run takes that path, and
+    # the row contract is checked on the path it takes: on the first row of the first block
+    # it asks for, or on the first row it pulls from the whole-grid iterator. an iterator
+    # config is checked here, before the backend starts
     cell = problem.initial_primitive_cell()
     prim_cells = None
-    if cell is not None:
+    if cell is None:
+        prim_iterator = _check_first_tuple(problem, prim_iterator)
+    else:
         from .cellwise import rows_of_block
 
+        prim_iterator = _checked_on_first_pull(problem, prim_iterator)
+        checked = []
+
         def prim_cells(lo, shape):
-            return rows_of_block(cell, lo, shape)
+            width, rows = rows_of_block(cell, lo, shape)
+            if not checked:
+                checked.append(True)
+                try:
+                    _check_row(problem, rows[:width])
+                except ValueError as exc:
+                    raise ValueError(f"{exc} (the cell at global index {tuple(lo)}, the first this worker owns)") from None
+            return width, rows
 
     # the python side of the startup timeline; the backend reports the drain, build, and
     # rendezvous on its own line
@@ -1024,6 +1038,20 @@ def _check_first_tuple(problem: SimbiProblem, it: GasStateGenerator) -> GasState
             f"tuples; check that the config returns the generator function itself "
             f"(not gen()) or vice versa at the call boundary: {exc}"
         ) from None
+    _check_row(problem, first)
+    return itertools.chain([first], it)
+
+
+def _checked_on_first_pull(problem: SimbiProblem, it: GasStateGenerator) -> GasStateGenerator:
+    """the iterator of `_check_first_tuple`, its first tuple pulled and checked when the
+    consumer pulls its first row: an iterator left unread evaluates no cell"""
+    yield from _check_first_tuple(problem, it)
+
+
+def _check_row(problem: SimbiProblem, first: Sequence[float]) -> None:
+    """require one per-cell row to meet the contract of `initial_primitive_state`: a numeric
+    (rho, v.., p) sequence of the regime's width with finite entries and positive density"""
+    name = type(problem).__name__
     # where the regime fixes the width exactly, pin it: the reader maps the tuple
     # positionally, so a too-long tuple silently shifts a trailing field (e.g.
     # pressure) into an ignored slot without erroring. regimes whose width is
@@ -1081,7 +1109,6 @@ def _check_first_tuple(problem: SimbiProblem, it: GasStateGenerator) -> GasState
             f"{name}.initial_primitive_state: the first cell's density is "
             f"{vals[0]} — density must be positive"
         )
-    return itertools.chain([first], it)
 
 
 def _validate_generator(

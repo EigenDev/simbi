@@ -13,9 +13,14 @@
 # - the shear layer's default perturbation, one random stream walked in grid
 #   order, takes the whole-grid iterator on every worker, says so, and
 #   publishes the single grid's state
+# - with the config's callbacks counted in every worker process, a worker
+#   evaluates the cell function once per owned cell and pulls no row of the
+#   whole-grid iterator, the worker whose tiles exclude the grid origin
+#   included; the row contract is checked on a row that worker owns
 #
 # run: pytest -m simulation simbi/simulation/tests/test_launch_initial_state.py
 # =============================================================================
+import json
 import re
 from pathlib import Path
 
@@ -137,3 +142,95 @@ def test_a_stream_perturbation_walks_the_whole_iterator_on_every_worker_and_says
     with h5py.File(cell_initial, "r") as a, h5py.File(initial, "r") as b:
         cell, stream = _interior(a), _interior(b)
         assert any((cell[name] != stream[name]).any() for name in cell), "the stream and the cell perturbations coincide"
+
+
+# the shear layer with its two callbacks counted: every process that evaluated a cell or pulled a
+# whole-grid row writes its counts at exit, with the launch arguments naming its worker. a cell
+# named in SIMBI_TEST_NEGATIVE_CELL holds a negative density
+COUNTED = """
+import atexit
+import json
+import os
+import sys
+
+from simbi.simulation.cellwise import gas_state_from_cells
+from simbi_configs.examples.newtonian.kh import KelvinHelmholtz
+
+COUNTS = {"cell_calls": 0, "origin_calls": 0, "whole_grid_pulls": 0}
+NEGATIVE = tuple(int(part) for part in os.environ["SIMBI_TEST_NEGATIVE_CELL"].split(",")) if "SIMBI_TEST_NEGATIVE_CELL" in os.environ else None
+
+
+@atexit.register
+def report():
+    if COUNTS["cell_calls"] or COUNTS["whole_grid_pulls"]:
+        with open(os.path.join(os.environ["SIMBI_TEST_COUNTS"], f"{os.getpid()}.json"), "w") as out:
+            json.dump({**COUNTS, "argv": sys.argv}, out)
+
+
+class CountedShearLayer(KelvinHelmholtz):
+    def counted_cell(self, ii, jj):
+        COUNTS["cell_calls"] += 1
+        COUNTS["origin_calls"] += (ii, jj) == (0, 0)
+        rho, vx, vy, pressure = self.cell_state(ii, jj)
+        return (-rho if (ii, jj) == NEGATIVE else rho, vx, vy, pressure)
+
+    def initial_primitive_cell(self):
+        return self.counted_cell
+
+    def initial_primitive_state(self):
+        walk = gas_state_from_cells(self.resolution, self.counted_cell)
+
+        def gas_state():
+            for row in walk():
+                COUNTS["whole_grid_pulls"] += 1
+                yield row
+
+        return gas_state
+"""
+
+
+def _counted(tmp_path: Path, name: str, negative: tuple[int, int] | None = None, expect_ok: bool = True):
+    """a two-worker launch of the counted shear layer under uneven cuts, worker 0 holding the two
+    tiles away from the grid origin: the run, the workers' reports and each worker's counts"""
+    script, counts = tmp_path / "counted_shear_layer.py", tmp_path / f"{name}-counts"
+    script.write_text(COUNTED)
+    counts.mkdir()
+    env = {**ph.environment(), "SIMBI_TEST_COUNTS": str(counts)}
+    if negative is not None:
+        env["SIMBI_TEST_NEGATIVE_CELL"] = f"{negative[0]},{negative[1]}"
+    args = ["--max-steps", "1", "--resolution", f"{RESOLUTION[0]},{RESOLUTION[1]}", "--checkpoint-interval", "1e9", "--explain-plan"]
+    run = ph.launch(script, tmp_path / name, 2, args=args, env=env, timeout=600, cuts=[[17], [25]], owner=[1, 0, 0, 1], expect_ok=expect_ok)
+    reports = {int(found[0]): (found[1], int(found[2]), int(found[3]), int(found[4]), int(found[5]), found[6]) for found in LINE.findall(run.stderr)}
+    by_worker = {}
+    for path in counts.glob("*.json"):
+        record = json.loads(path.read_text())
+        argv = record.pop("argv")
+        if "--worker" in argv:
+            by_worker.setdefault(int(argv[argv.index("--worker") + 1]), []).append(record)
+    return run, reports, by_worker
+
+
+def test_a_worker_evaluates_each_owned_cell_once_and_pulls_no_whole_grid_row(tmp_path: Path) -> None:
+    whole = RESOLUTION[0] * RESOLUTION[1]
+    run, reports, counts = _counted(tmp_path, "counted")
+    assert all(code == 0 for code in run.exits.values()), f"worker exit codes {run.exits}"
+    owned = _owned(reports)
+    # tile 0 holds the grid origin and belongs to worker 1: worker 0's tiles exclude it
+    assert owned == {0: 27 * 25 + 17 * 11, 1: 17 * 25 + 27 * 11} and sum(owned.values()) == whole
+    assert sorted(counts) == [0, 1] and all(len(records) == 1 for records in counts.values()), f"count records by worker: {counts}"
+    assert {worker: records[0] for worker, records in counts.items()} == {
+        0: {"cell_calls": owned[0], "origin_calls": 0, "whole_grid_pulls": 0},
+        1: {"cell_calls": owned[1], "origin_calls": 1, "whole_grid_pulls": 0},
+    }, f"callback counts by worker: {counts}"
+
+
+def test_the_row_contract_is_checked_on_a_row_the_worker_owns(tmp_path: Path) -> None:
+    # the first cell worker 0 owns, the corner of the tile above the origin tile, holds a negative
+    # density; the grid origin, which worker 1 owns, holds a valid state
+    run, _, counts = _counted(tmp_path, "negative", negative=(0, 25), expect_ok=False)
+    assert run.returncode != 0, "a negative density in an owned cell passed the launch"
+    # the report wraps its lines in a frame: read it as one run of words
+    said = " ".join(run.stderr.replace("│", " ").split())
+    assert "density must be positive (the cell at global index (0, 25), the first this worker owns)" in said, run.stderr[-2000:]
+    # the fixture reaches the check: the refusing worker evaluated its first block and no whole-grid row
+    assert counts.get(0) and counts[0][0]["whole_grid_pulls"] == 0 and counts[0][0]["cell_calls"] > 0, f"count records by worker: {counts}"
