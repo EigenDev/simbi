@@ -19,6 +19,9 @@
 #   face stored in another precision, and a precision asked against the
 #   checkpoint's are each refused by name with nothing written
 # - a run outside the single-precision scope is refused by name
+# - the same contract on a curved background: relativistic MHD on the 3D
+#   cartesian schwarzschild kerr-schild box (HLLE, contact CT, ideal gas),
+#   whose stored faces carry a field with zero weighted divergence
 #
 # run: pytest -m simulation simbi/simulation/tests/test_field_precision.py
 # =============================================================================
@@ -236,3 +239,108 @@ def test_a_run_outside_the_single_precision_scope_is_refused_by_name(tmp_path: P
     said = " ".join((done.stdout + done.stderr).replace("│", " ").split())
     assert done.returncode != 0 and "field_precision = f32 with the newtonian regime" in said and "runs in f64" in said, said[-1500:]
     assert not list((tmp_path / "kh").glob("*.h5")) if (tmp_path / "kh").exists() else True
+
+
+# the cartesian kerr-schild box outside the horizon of a hole of mass 0.2: a smooth moving gas and
+# a field along x whose face values make the metric-weighted face flux uniform along x
+CURVED = """
+import math
+from functools import partial
+from typing import Annotated
+
+from simbi import ProblemParam, SimbiProblem
+from simbi.types import BoundaryCondition, CoordSystem, Regime, Solver
+from simbi.types.input import Spacetime
+
+LO, HI, MASS, B0 = 1.2, 2.2, 0.2, 0.1
+
+
+class CurvedBox(SimbiProblem):
+    adiabatic_index: Annotated[float, ProblemParam(4.0 / 3.0, description="adiabatic index")]
+    resolution: Annotated[tuple[int, int, int], ProblemParam((8, 8, 8), cli=True, description="grid resolution")]
+    bounds: Annotated[list[tuple[float, float]], ProblemParam([(LO, HI), (LO, HI), (LO, HI)], description="domain boundaries")]
+    coord_system: Annotated[CoordSystem, ProblemParam(CoordSystem.CARTESIAN, description="coordinate system")]
+    regime: Annotated[Regime, ProblemParam(Regime.RMHD, description="physics regime")]
+    spacetime: Annotated[Spacetime, ProblemParam(Spacetime.SCHWARZSCHILD_KS, description="background spacetime")]
+    schwarzschild_mass: Annotated[float, ProblemParam(MASS, description="mass of the hole")]
+    solver: Annotated[Solver, ProblemParam(Solver.HLLE, description="numerical solver")]
+    boundary_conditions: Annotated[list[BoundaryCondition], ProblemParam([BoundaryCondition.OUTFLOW], description="boundary conditions")]
+    end_time: Annotated[float, ProblemParam(0.12, cli=True, checkpoint_safe=True, description="end time")]
+
+    def initial_primitive_state(self):
+        ni, nj, nk = self.resolution
+        d = (HI - LO) / ni
+        s = 2.0 * math.pi
+
+        def gas_state():
+            for kk in range(nk):
+                for jj in range(nj):
+                    for ii in range(ni):
+                        x, y, z = (LO + (c + 0.5) * d for c in (ii, jj, kk))
+                        yield (1.0 + 0.2 * math.sin(s * x), 0.1 * math.sin(s * y), 0.1 * math.sin(s * z), 0.1 * math.sin(s * x), 0.5)
+
+        def b_field(axis):
+            for kk in range(nk + (axis == 2)):
+                for jj in range(nj + (axis == 1)):
+                    for ii in range(ni + (axis == 0)):
+                        if axis != 0:
+                            yield 0.0
+                            continue
+                        # the x face at (x_face, y_center, z_center): sqrt(det gamma) = sqrt(1 + 2M/r)
+                        x, y, z = LO + ii * d, LO + (jj + 0.5) * d, LO + (kk + 0.5) * d
+                        yield B0 / math.sqrt(1.0 + 2.0 * MASS / math.sqrt(x * x + y * y + z * z))
+
+        return (gas_state, partial(b_field, 0), partial(b_field, 1), partial(b_field, 2))
+"""
+
+
+def _curved(script: Path, out: Path, *flags: str) -> subprocess.CompletedProcess:
+    cmd = ["-m", "simbi.cli", "run", str(script), "--data-directory", str(out), "--checkpoint-interval", "0.05", *flags]
+    done = subprocess.run([sys.executable, *cmd], capture_output=True, text=True, timeout=900, env=ph.environment())
+    assert done.returncode == 0, f"{' '.join(cmd)} failed:\n{done.stdout[-1500:]}\n{done.stderr[-3000:]}"
+    return done
+
+
+def _weighted_divergence(fields: dict[str, np.ndarray], n: int = 8) -> float:
+    """the largest metric-weighted divergence of the stored faces over the largest weighted face
+    value, in double precision: the weight of a face is sqrt(1 + 2M/r) at its center"""
+    lo, d, mass = 1.2, 1.0 / n, 0.2
+    total, scale = np.zeros((n, n, n)), 0.0
+    for axis in range(3):
+        face = np.asarray(fields[f"level_0/partition_0/hydro/magnetic/B{axis + 1}/data"], dtype=np.float64)
+        # storage order is (z, y, x); the faces of `axis` are one longer along it
+        coords = [lo + (np.arange(n + (ax == axis)) + (0.0 if ax == axis else 0.5)) * d for ax in range(3)]
+        z, y, x = np.meshgrid(coords[2], coords[1], coords[0], indexing="ij")
+        weighted = face * np.sqrt(1.0 + 2.0 * mass / np.sqrt(x * x + y * y + z * z))
+        scale = max(scale, float(np.abs(weighted).max()))
+        total += np.diff(weighted, axis=2 - axis)
+    return float(np.abs(total).max() / scale)
+
+
+def test_the_curved_box_runs_in_both_precisions_and_resumes_in_its_checkpoints(tmp_path: Path) -> None:
+    script = tmp_path / "curved_box.py"
+    script.write_text(CURVED)
+    _curved(script, tmp_path / "wide")
+    _curved(script, tmp_path / "narrow", "--field-precision", "f32")
+    narrow, wide = _final(tmp_path / "narrow"), _final(tmp_path / "wide")
+    steps = _clock(narrow)[0]
+    assert steps >= 6 and _clock(wide)[0] == steps, f"the curved box took {steps} and {_clock(wide)[0]} steps"
+    for path, precision in ((narrow, "f32"), (wide, "f64")):
+        fields = _fields(path)
+        governed = _governed(fields)
+        assert all(data.dtype == DTYPE[precision] for data in governed.values()) and _named(path) == precision
+        epsilon = float(np.finfo(DTYPE[precision]).eps)
+        # the faces moved and kept the weighted divergence at roundoff: four epsilon a step
+        initial = _fields(sorted(path.parent.glob("*000_000*.h5"))[0])
+        assert (initial[FACES[0].replace("B1", "B2")] != fields[FACES[0].replace("B1", "B2")]).any(), f"{precision}: the transverse faces never moved"
+        assert _weighted_divergence(fields) <= 4.0 * steps * epsilon, f"{precision}: weighted divergence {_weighted_divergence(fields):e} after {steps} steps"
+    # the two precisions' pressures agree to accumulated single-precision rounding
+    a, b = _governed(_fields(narrow)), _governed(_fields(wide))
+    name = next(key for key in b if key.endswith("primitives/pre"))
+    gap = float(np.abs(a[name].astype(np.float64) - b[name]).max() / np.abs(b[name]).max())
+    assert 1.0e3 * np.finfo(np.float64).eps < gap <= 8.0 * steps * np.finfo(np.float32).eps, f"the curved pressures differ by {gap:e} after {steps} steps"
+    # a scheduled single-precision checkpoint resumes with no flag to the uninterrupted bits
+    part = sorted(p for p in (tmp_path / "narrow").glob("*.h5") if "final" not in p.name and "000_000" not in p.name)[0]
+    assert 0 < _clock(part)[0] < steps
+    _curved(script, tmp_path / "resumed", "--checkpoint", str(part))
+    _same_bits(_final(tmp_path / "resumed"), narrow, "the curved box resumed in single precision")
