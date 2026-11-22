@@ -14102,9 +14102,11 @@ fn run_worker_process(
     use symbi_sim::atlas::{Placement, TileId};
 
     validate_run(cfg)?;
-    // rows held tile by tile are one width; one of them stands for the checks of a row's shape
+    // rows held tile by tile are one width: one of them stands as the whole-grid rows for
+    // every reader of a row's shape, and the tiles read their own rows
     let probe: Vec<Vec<f64>> = owned.map(|held| vec![held.any_row()]).unwrap_or_default();
-    validate_declared_target(cfg, validate_primitive_rows(cfg, if owned.is_some() { &probe } else { prims })?)?;
+    let prims: &[Vec<f64>] = if owned.is_some() { &probe } else { prims };
+    validate_declared_target(cfg, validate_primitive_rows(cfg, prims)?)?;
     validate_tiled_march(cfg)?;
     validate_launch_scope(cfg, launch.workers)?;
     let fault = LaunchFault::from_env(launch.worker)?;
