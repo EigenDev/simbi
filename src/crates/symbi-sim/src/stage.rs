@@ -75,7 +75,7 @@ where
 /// the regime-independent data-flow sets a phase reads/writes; the fold
 /// asserts (debug) that a phase's reads were produced earlier in the stage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FieldSet(u8);
+pub struct FieldSet(u16);
 
 impl FieldSet {
     pub const NONE: Self = FieldSet(0);
@@ -87,6 +87,13 @@ impl FieldSet {
     pub const UN: Self = FieldSet(1 << 4);
     /// the recovery's per-cell status
     pub const STATUS: Self = FieldSet(1 << 5);
+    /// the per-cell left and right wave speeds a speed pass materializes for a flux fan or an
+    /// edge electric field that reads them
+    pub const WAVE_SPEEDS: Self = FieldSet(1 << 6);
+    /// the edge electric field of the constrained transport
+    pub const EMF: Self = FieldSet(1 << 7);
+    /// the magnetic field: the staggered faces and the cell field interpolated from them
+    pub const MAG: Self = FieldSet(1 << 8);
     pub const fn or(self, o: Self) -> Self {
         FieldSet(self.0 | o.0)
     }
@@ -96,6 +103,21 @@ impl FieldSet {
     /// whether the two sets share a field
     pub fn meets(self, other: Self) -> bool {
         self.0 & other.0 != 0
+    }
+    /// the fields of the set by name
+    pub fn name(self) -> String {
+        const NAMES: [(FieldSet, &str); 9] = [
+            (FieldSet::CONS, "the conserved state"),
+            (FieldSet::PRIM, "the primitives"),
+            (FieldSet::FLUX, "the face fluxes"),
+            (FieldSet::USTAGE, "the stage-entry snapshot"),
+            (FieldSet::UN, "the step-entry snapshot"),
+            (FieldSet::STATUS, "the recovery status"),
+            (FieldSet::WAVE_SPEEDS, "the wave speeds"),
+            (FieldSet::EMF, "the edge electric field"),
+            (FieldSet::MAG, "the magnetic field"),
+        ];
+        NAMES.iter().filter(|(field, _)| self.meets(*field)).map(|(_, name)| *name).collect::<Vec<_>>().join(" and ")
     }
 }
 
@@ -169,22 +191,27 @@ pub const STAGE_PIPELINE: &[Phase] = &[
     Phase {
         name: "wave_speeds",
         kind: PhaseKind::WaveSpeeds,
-        reads: FieldSet::PRIM,
-        writes: FieldSet::NONE,
+        reads: FieldSet::PRIM.or(FieldSet::MAG),
+        // on a store whose kernel set runs a speed pass (`KernelSet::runs_speed_pass`)
+        writes: FieldSet::WAVE_SPEEDS,
         gate: Gate::Always,
     },
     Phase {
         name: "flux",
         kind: PhaseKind::Flux,
-        reads: FieldSet::PRIM,
+        // the primitives and the magnetic field the stage opens with, and the wave speeds where
+        // the solver's fan reads them; a kernel set's declaration names which it consumes
+        reads: FieldSet::PRIM.or(FieldSet::MAG).or(FieldSet::WAVE_SPEEDS),
         writes: FieldSet::FLUX,
         gate: Gate::Always,
     },
     Phase {
         name: "efield",
         kind: PhaseKind::Efield,
-        reads: FieldSet::FLUX,
-        writes: FieldSet::NONE,
+        // the ideal edge electric field from the induction fluxes and the stage's state, its
+        // upwind coefficients from the wave speeds where the method reads them
+        reads: FieldSet::FLUX.or(FieldSet::PRIM).or(FieldSet::MAG).or(FieldSet::WAVE_SPEEDS),
+        writes: FieldSet::EMF,
         gate: Gate::Always,
     },
     Phase {
@@ -203,22 +230,26 @@ pub const STAGE_PIPELINE: &[Phase] = &[
     Phase {
         name: "stage_emf",
         kind: PhaseKind::StageEmf,
-        reads: FieldSet::CONS,
-        writes: FieldSet::NONE,
+        // the resistive current from the live faces, added to the ideal field in place
+        reads: FieldSet::CONS.or(FieldSet::EMF).or(FieldSet::MAG),
+        writes: FieldSet::EMF,
         gate: Gate::Always,
     },
     Phase {
         name: "axis_emf",
         kind: PhaseKind::AxisEmf,
-        reads: FieldSet::NONE,
-        writes: FieldSet::NONE,
+        // on a store holding edges on a coordinate axis
+        reads: FieldSet::EMF,
+        writes: FieldSet::EMF,
         gate: Gate::Always,
     },
     Phase {
         name: "stage_curl",
         kind: PhaseKind::StageCurl,
-        reads: FieldSet::CONS,
-        writes: FieldSet::NONE,
+        // the faces from the curl of the edge field, the cell field from the faces, and the
+        // energy carrying the cell field's magnetic part
+        reads: FieldSet::CONS.or(FieldSet::EMF).or(FieldSet::MAG),
+        writes: FieldSet::MAG.or(FieldSet::CONS),
         gate: Gate::Always,
     },
     Phase {
@@ -459,12 +490,14 @@ where
     outcome
 }
 
-/// whether the face flux may run ahead of the span that opens a stage: every phase the pipeline
-/// places before it leaves the fields it reads as they are
+/// whether a face flux that consumes the stage's opening state alone may run ahead of the span
+/// that opens a stage: every phase the pipeline places before it leaves the primitives and the
+/// magnetic field as they are. a flux whose fan reads the wave speeds waits for the speed pass;
+/// the readiness decision declines it (`stage_readiness::ready_at_stage_open`)
 pub(crate) fn flux_leads_the_stage() -> bool {
     let at = STAGE_PIPELINE.iter().position(|ph| ph.kind == PhaseKind::Flux).expect("the pipeline has a flux phase");
-    let reads = STAGE_PIPELINE[at].reads;
-    STAGE_PIPELINE[..at].iter().all(|ph| !ph.writes.meets(reads))
+    let opening = FieldSet::PRIM.or(FieldSet::MAG);
+    STAGE_PIPELINE[at].reads.contains(opening) && STAGE_PIPELINE[..at].iter().all(|ph| !ph.writes.meets(opening))
 }
 
 /// the face flux of one stage along every axis on every store, one store to a pool thread,
@@ -780,13 +813,18 @@ where
 
     let tag = stage_tag(args.stage, args.n_stages);
     let mut have = match span {
-        StageSpan::ThroughMark if update_ahead || recovery_ahead => FieldSet::CONS.or(FieldSet::PRIM).or(FieldSet::FLUX).or(FieldSet::USTAGE),
+        StageSpan::ThroughMark if update_ahead || recovery_ahead => FieldSet::CONS.or(FieldSet::PRIM).or(FieldSet::FLUX).or(FieldSet::USTAGE).or(FieldSet::WAVE_SPEEDS).or(FieldSet::EMF),
         StageSpan::Whole | StageSpan::ThroughMark | StageSpan::ThroughStageEmf | StageSpan::BeforeUpdate => FieldSet::CONS.or(FieldSet::PRIM),
+        // a span that resumes a stage takes what the spans ahead of it left
         StageSpan::FromCorrection | StageSpan::FromStageCurlThroughMark | StageSpan::BeforeRecovery => FieldSet::CONS
             .or(FieldSet::PRIM)
             .or(FieldSet::FLUX)
-            .or(FieldSet::USTAGE),
+            .or(FieldSet::USTAGE)
+            .or(FieldSet::WAVE_SPEEDS)
+            .or(FieldSet::EMF),
     };
+    // the magnetic field stands from the stage's opening
+    have = have.or(FieldSet::MAG);
     // the step-entry snapshot stands through every stage of the step
     have = have.or(FieldSet::UN);
     // a span that starts past the recovery takes the status it left

@@ -642,7 +642,7 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
         Some(Box::new(move |sim, dir| read.flux(sim, dir)))
     }
 
-    fn flux_inputs(&self) -> Option<Vec<symbi_sim::stage_readiness::StageInput>> {
+    fn flux_inputs(&self, _store: &FieldStore<D, DOF, Mem, Sc>) -> Option<Vec<symbi_sim::stage_readiness::StageInput>> {
         use symbi_sim::stage::FieldSet;
         use symbi_sim::stage_readiness::{Part, StageInput, Version};
         // the primitives the stage opens with: each cell's own, and its neighbors' as far as the

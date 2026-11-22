@@ -20,10 +20,17 @@
 //   step and two values at every later stage. the stage hook fired as the
 //   recovery phase opens may adjust the conserved state, so the recovery's
 //   dispatch holds the hook's version of it
+// - the table states what a phase writes where it runs. a store's gates say which phases its
+//   kernel set runs: a speed pass where a flux fan or an edge electric field reads the wave
+//   speeds, the constrained transport on a magnetized store, the ring reconciliation on a store
+//   holding edges on a coordinate axis. a phase a store leaves out writes nothing there, so a
+//   gas store's plan holds no magnetic phase
+// - a ring whose copies lie on several tiles is reconciled across them, between the tiles'
+//   complete edge fields and their curls: the curl of such a tile waits for that fact
 // an operator that declares nothing is held in the span.
 //
 // usage:
-//  let inputs = kernels.flux_inputs().ok_or(Declined::Undeclared)?;
+//  let inputs = kernels.flux_inputs(store).ok_or(Declined::Undeclared)?;
 //  ready_at_stage_open(STAGE_PIPELINE, gates, PhaseKind::Flux, &inputs, facts)?;
 //  ready_at_its_place(STAGE_PIPELINE, gates, PhaseKind::Godunov, &update_inputs, stage)?;
 // =============================================================================
@@ -69,6 +76,80 @@ pub struct Gates {
     pub bodies: bool,
     pub fofc: bool,
     pub chi: bool,
+    /// the kernel set runs a wave-speed pass: a flux fan or an edge electric field reads the speeds
+    pub speeds: bool,
+    /// the store carries a magnetic field: the constrained-transport phases run
+    pub magnetic: bool,
+    /// the store holds edges on a coordinate axis: their rings are reconciled ahead of the curl
+    pub rings: bool,
+}
+
+impl Gates {
+    /// the gates of a gas store: no speed pass, no magnetic field, no axis ring
+    pub const fn gas(additive: bool, bodies: bool, fofc: bool, chi: bool) -> Self {
+        Self { additive, bodies, fofc, chi, speeds: false, magnetic: false, rings: false }
+    }
+}
+
+/// the gates of `store` under the kernel set `kernels`
+pub fn gates_of<K, const D: usize, const DOF: usize, Mem, Sc>(store: &crate::state::FieldStore<D, DOF, Mem, Sc>, kernels: &K) -> Gates
+where
+    K: crate::substrate_seam::KernelSet<D, DOF, Mem, Sc> + ?Sized,
+    Mem: symbi_xpu::MemoryStorage,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+{
+    Gates {
+        additive: kernels.has_additive_source(),
+        bodies: store.has_bodies(),
+        fofc: kernels.fofc_active(),
+        chi: store.has_passive_scalar(),
+        speeds: kernels.runs_speed_pass(store),
+        magnetic: store.fields.mhd.is_some(),
+        rings: !crate::axis_ring::axis_rings(store).is_empty(),
+    }
+}
+
+/// whether a store under `gates` runs `phase`
+pub fn performed(phase: &Phase, gates: Gates) -> bool {
+    phase.gate.active(gates.additive, gates.bodies, gates.fofc, gates.chi)
+        && match phase.kind {
+            PhaseKind::WaveSpeeds => gates.speeds,
+            PhaseKind::Efield | PhaseKind::StageEmf | PhaseKind::StageCurl => gates.magnetic,
+            PhaseKind::AxisEmf => gates.magnetic && gates.rings,
+            _ => true,
+        }
+}
+
+/// the phases a store under `gates` runs, in the stage order
+pub fn performed_phases(pipeline: &[Phase], gates: Gates) -> Vec<&'static str> {
+    pipeline.iter().filter(|phase| performed(phase, gates)).map(|phase| phase.name).collect()
+}
+
+/// the phases that write `part` of `field` ahead of the operator of kind `kind` on a store under
+/// `gates`, in the stage order: the chain of producers whose last link leaves the value the
+/// operator consumes
+pub fn producers(pipeline: &[Phase], gates: Gates, kind: PhaseKind, field: FieldSet, part: Part) -> Vec<&'static str> {
+    let at = pipeline.iter().position(|phase| phase.kind == kind).expect("the pipeline holds the operator's phase");
+    pipeline[..at]
+        .iter()
+        .filter(|phase| performed(phase, gates) && phase.writes.meets(field) && written_part(phase) == part)
+        .map(|phase| phase.name)
+        .collect()
+}
+
+/// each input of the operator of kind `kind` with the chain of phases that produce it ahead of
+/// the operator, in words: an input no phase writes is the value the stage opens with
+pub fn explain(pipeline: &[Phase], gates: Gates, kind: PhaseKind, inputs: &[StageInput]) -> Vec<String> {
+    let at = pipeline.iter().position(|phase| phase.kind == kind).expect("the pipeline holds the operator's phase");
+    inputs
+        .iter()
+        .map(|input| {
+            let chain = producers(pipeline, gates, kind, input.field, input.part);
+            let part = if input.part == Part::Halo { " halo" } else { "" };
+            let from = if chain.is_empty() { "as the stage opens".to_string() } else { format!("after {}", chain.join(" -> ")) };
+            format!("{} consumes {}{part} {from}", pipeline[at].name, input.field.name())
+        })
+        .collect()
 }
 
 /// what a store holds as its stage opens
@@ -78,6 +159,10 @@ pub struct StoreFacts {
     pub interior_recovered: bool,
     /// the primitive halo holds the neighbors' values exchanged after the last recovery
     pub halo_current: bool,
+    /// every axis ring the store touches holds one reconciled edge field on all its copies:
+    /// reconciled on the store itself where it holds its rings whole, across the tiles sharing
+    /// them otherwise
+    pub rings_reconciled: bool,
 }
 
 /// why an operator stays at its place in the pipeline
@@ -95,6 +180,8 @@ pub enum Declined {
     HaloBehind(StageInput),
     /// at the operator's place the store holds another version of the input, the one named
     HoldsOtherVersion(StageInput, Version),
+    /// the input is the reconciled edge field of a ring whose copies await their reconciliation
+    RingUnreconciled(StageInput),
 }
 
 impl Declined {
@@ -107,6 +194,7 @@ impl Declined {
             Declined::InteriorUnrecovered => "a tile's interior primitives are yet to be recovered",
             Declined::HaloBehind(_) => "a tile's primitive halo is behind its neighbors: the exchange after the last recovery has yet to complete",
             Declined::HoldsOtherVersion(..) => "at an operator's place a tile holds another version of a field than the one the operator declares",
+            Declined::RingUnreconciled(_) => "the copies of an axis ring a tile shares await their reconciliation across the tiles",
         }
     }
 }
@@ -127,7 +215,7 @@ pub fn held_before(pipeline: &[Phase], gates: Gates, kind: PhaseKind, field: Fie
     if hooked(&pipeline[at]) {
         return Version::AfterHook(kind);
     }
-    for phase in pipeline[..at].iter().rev().filter(|phase| phase.gate.active(gates.additive, gates.bodies, gates.fofc, gates.chi)) {
+    for phase in pipeline[..at].iter().rev().filter(|phase| performed(phase, gates)) {
         if phase.writes.meets(field) && written_part(phase) == part {
             return Version::After(phase.kind);
         }
@@ -144,10 +232,11 @@ fn hook_writes_ahead_of(kind: PhaseKind) -> FieldSet {
     if kind == PhaseKind::C2p { FieldSet::CONS } else { FieldSet::NONE }
 }
 
-/// whether a store holding `facts` holds what `inputs` consume of its primitives as a stage
-/// opens: the part of the opening decision that changes from stage to stage
+/// whether a store holding `facts` holds what `inputs` consume of its primitives and its
+/// magnetic field, which one exchange moves together, as a stage opens: the part of the opening
+/// decision that changes from stage to stage
 pub fn holds_at_stage_open(inputs: &[StageInput], facts: StoreFacts) -> Result<(), Declined> {
-    for input in inputs.iter().filter(|input| input.field.meets(FieldSet::PRIM)) {
+    for input in inputs.iter().filter(|input| input.field.meets(FieldSet::PRIM.or(FieldSet::MAG))) {
         match input.part {
             Part::Interior if !facts.interior_recovered => return Err(Declined::InteriorUnrecovered),
             Part::Halo if input.reach > 0 && !facts.halo_current => return Err(Declined::HaloBehind(*input)),
@@ -175,6 +264,15 @@ pub fn ready_at_its_place(pipeline: &[Phase], gates: Gates, kind: PhaseKind, inp
     Ok(())
 }
 
+/// whether a store holding `facts` holds the reconciled edge field `inputs` consume: an input
+/// of the version the ring reconciliation leaves waits for every ring the store touches
+pub fn holds_reconciled_rings(inputs: &[StageInput], facts: StoreFacts) -> Result<(), Declined> {
+    match inputs.iter().find(|input| input.field.meets(FieldSet::EMF) && input.version == Version::After(PhaseKind::AxisEmf)) {
+        Some(input) if !facts.rings_reconciled => Err(Declined::RingUnreconciled(*input)),
+        _ => Ok(()),
+    }
+}
+
 /// whether the operator of kind `kind`, consuming `inputs`, may run on a store holding `facts`
 /// as its stage opens, under the stage order `pipeline` and the store's `gates`
 pub fn ready_at_stage_open(pipeline: &[Phase], gates: Gates, kind: PhaseKind, inputs: &[StageInput], facts: StoreFacts) -> Result<(), Declined> {
@@ -186,7 +284,7 @@ pub fn ready_at_stage_open(pipeline: &[Phase], gates: Gates, kind: PhaseKind, in
         }
         let writer = pipeline[..at]
             .iter()
-            .filter(|phase| phase.gate.active(gates.additive, gates.bodies, gates.fofc, gates.chi))
+            .filter(|phase| performed(phase, gates))
             .find(|phase| phase.writes.meets(input.field) && written_part(phase) == input.part);
         if let Some(phase) = writer {
             return Err(Declined::WrittenAhead(*input, phase.name));
@@ -200,13 +298,13 @@ mod tests {
     use super::*;
     use crate::stage::{Gate, STAGE_PIPELINE};
 
-    const READY: StoreFacts = StoreFacts { interior_recovered: true, halo_current: true };
+    const READY: StoreFacts = StoreFacts { interior_recovered: true, halo_current: true, rings_reconciled: false };
     const INTERIOR: StageInput = StageInput { field: FieldSet::PRIM, part: Part::Interior, version: Version::StageEntry, reach: 0 };
     const HALO: StageInput = StageInput { field: FieldSet::PRIM, part: Part::Halo, version: Version::StageEntry, reach: 2 };
     const FLUX: [StageInput; 2] = [INTERIOR, HALO];
 
     fn every_gate() -> Vec<Gates> {
-        (0..16).map(|bits| Gates { additive: bits & 1 != 0, bodies: bits & 2 != 0, fofc: bits & 4 != 0, chi: bits & 8 != 0 }).collect()
+        (0..16).map(|bits| Gates::gas(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0)).collect()
     }
 
     /// the stage order with `phase` placed ahead of everything
@@ -364,5 +462,113 @@ mod tests {
     fn an_input_produced_within_the_stage_is_never_ready_at_its_opening() {
         let recovered = StageInput { version: Version::After(PhaseKind::C2p), ..INTERIOR };
         assert_eq!(ready_at_stage_open(STAGE_PIPELINE, every_gate()[0], PhaseKind::Flux, &[recovered], READY), Err(Declined::ProducedInStage(recovered)));
+    }
+
+    const MAGNETIC: [&str; 5] = ["wave_speeds", "efield", "stage_emf", "axis_emf", "stage_curl"];
+    const OWN: fn(FieldSet, Version) -> StageInput = |field, version| StageInput { field, part: Part::Interior, version, reach: 0 };
+
+    /// the stage order with the phases of kinds `a` and `b` exchanged
+    fn exchanged(a: PhaseKind, b: PhaseKind) -> Vec<Phase> {
+        let mut pipeline: Vec<Phase> = STAGE_PIPELINE.iter().map(|ph| Phase { name: ph.name, kind: ph.kind, reads: ph.reads, writes: ph.writes, gate: ph.gate }).collect();
+        let (ia, ib) = (pipeline.iter().position(|ph| ph.kind == a).unwrap(), pipeline.iter().position(|ph| ph.kind == b).unwrap());
+        pipeline.swap(ia, ib);
+        pipeline
+    }
+
+    #[test]
+    fn a_gas_store_runs_no_speed_pass_and_no_constrained_transport() {
+        for gates in every_gate() {
+            let run = performed_phases(STAGE_PIPELINE, gates);
+            assert!(MAGNETIC.iter().all(|name| !run.contains(name)), "a gas store runs {run:?}");
+            assert!(run.contains(&"flux") && run.contains(&"godunov_stage") && run.contains(&"c2p"));
+            // no phase of a gas store produces a wave speed, an edge field or a magnetic field
+            for field in [FieldSet::WAVE_SPEEDS, FieldSet::EMF, FieldSet::MAG] {
+                assert!(producers(STAGE_PIPELINE, gates, PhaseKind::GhostFill, field, Part::Interior).is_empty());
+            }
+            // the curl's place leaves a gas store's conserved state to the update and the sources
+            assert_eq!(held_before(STAGE_PIPELINE, gates, PhaseKind::SourceApply, FieldSet::CONS, Part::Interior), Version::After(PhaseKind::Godunov));
+        }
+        let magnetized = Gates { speeds: true, magnetic: true, rings: true, ..Gates::gas(false, false, false, false) };
+        let run = performed_phases(STAGE_PIPELINE, magnetized);
+        assert!(MAGNETIC.iter().all(|name| run.contains(name)), "the fixture's magnetized store runs {run:?}");
+    }
+
+    #[test]
+    fn a_flux_whose_fan_reads_the_wave_speeds_waits_for_the_speed_pass() {
+        let speeds = OWN(FieldSet::WAVE_SPEEDS, Version::After(PhaseKind::WaveSpeeds));
+        let reads_them = [INTERIOR, HALO, speeds];
+        let pass = Gates { speeds: true, magnetic: true, ..Gates::gas(false, false, false, false) };
+        // at the stage's opening the speeds are yet to be produced
+        assert_eq!(ready_at_stage_open(STAGE_PIPELINE, pass, PhaseKind::Flux, &reads_them, READY), Err(Declined::ProducedInStage(speeds)));
+        // at its place, behind the pass, the flux holds them
+        assert_eq!(ready_at_its_place(STAGE_PIPELINE, pass, PhaseKind::Flux, &reads_them, 0), Ok(()));
+        assert_eq!(producers(STAGE_PIPELINE, pass, PhaseKind::Flux, FieldSet::WAVE_SPEEDS, Part::Interior), vec!["wave_speeds"]);
+        assert_eq!(explain(STAGE_PIPELINE, pass, PhaseKind::Flux, &[speeds]), vec!["flux consumes the wave speeds after wave_speeds"]);
+        // a flux placed ahead of the pass holds the speeds the stage opened with
+        let early = exchanged(PhaseKind::WaveSpeeds, PhaseKind::Flux);
+        assert_eq!(ready_at_its_place(&early, pass, PhaseKind::Flux, &reads_them, 0), Err(Declined::HoldsOtherVersion(speeds, Version::StageEntry)));
+        // a set that reads the speeds and runs no pass holds stale ones
+        let no_pass = Gates { speeds: false, ..pass };
+        assert_eq!(ready_at_its_place(STAGE_PIPELINE, no_pass, PhaseKind::Flux, &reads_them, 0), Err(Declined::HoldsOtherVersion(speeds, Version::StageEntry)));
+        // a flux that claims the opening speeds while a pass rewrites them is declined by name
+        let claims_opening = OWN(FieldSet::WAVE_SPEEDS, Version::StageEntry);
+        assert_eq!(ready_at_stage_open(STAGE_PIPELINE, pass, PhaseKind::Flux, &[claims_opening], READY), Err(Declined::WrittenAhead(claims_opening, "wave_speeds")));
+    }
+
+    #[test]
+    fn a_flux_with_its_own_fan_opens_the_stage_whether_or_not_another_operator_takes_the_speeds() {
+        let own_fan = [INTERIOR, HALO, OWN(FieldSet::MAG, Version::StageEntry)];
+        for speeds in [false, true] {
+            let gates = Gates { speeds, magnetic: true, ..Gates::gas(false, false, false, false) };
+            assert_eq!(ready_at_stage_open(STAGE_PIPELINE, gates, PhaseKind::Flux, &own_fan, READY), Ok(()));
+            assert_eq!(performed_phases(STAGE_PIPELINE, gates).contains(&"wave_speeds"), speeds);
+        }
+        // the edge field of an upwind method is the operator that takes them
+        let upwind = [OWN(FieldSet::FLUX, Version::After(PhaseKind::Flux)), OWN(FieldSet::WAVE_SPEEDS, Version::After(PhaseKind::WaveSpeeds))];
+        let gates = Gates { speeds: true, magnetic: true, ..Gates::gas(false, false, false, false) };
+        assert_eq!(ready_at_its_place(STAGE_PIPELINE, gates, PhaseKind::Efield, &upwind, 0), Ok(()));
+        assert_eq!(
+            explain(STAGE_PIPELINE, gates, PhaseKind::Efield, &upwind),
+            vec!["efield consumes the face fluxes after flux", "efield consumes the wave speeds after wave_speeds"]
+        );
+    }
+
+    #[test]
+    fn the_curl_consumes_the_edge_field_the_stage_completes_and_reconciles() {
+        let flat = Gates { magnetic: true, ..Gates::gas(false, false, false, false) };
+        let polar = Gates { rings: true, ..flat };
+        let completed = OWN(FieldSet::EMF, Version::After(PhaseKind::StageEmf));
+        let reconciled = OWN(FieldSet::EMF, Version::After(PhaseKind::AxisEmf));
+        assert_eq!(producers(STAGE_PIPELINE, flat, PhaseKind::StageCurl, FieldSet::EMF, Part::Interior), vec!["efield", "stage_emf"]);
+        assert_eq!(producers(STAGE_PIPELINE, polar, PhaseKind::StageCurl, FieldSet::EMF, Part::Interior), vec!["efield", "stage_emf", "axis_emf"]);
+        assert_eq!(
+            explain(STAGE_PIPELINE, polar, PhaseKind::StageCurl, &[reconciled]),
+            vec!["stage_curl consumes the edge electric field after efield -> stage_emf -> axis_emf"]
+        );
+        for stage in 0..2 {
+            assert_eq!(ready_at_its_place(STAGE_PIPELINE, flat, PhaseKind::StageCurl, &[completed], stage), Ok(()));
+            assert_eq!(ready_at_its_place(STAGE_PIPELINE, polar, PhaseKind::StageCurl, &[reconciled], stage), Ok(()));
+            // a curl that takes the completed field on a store with axis rings holds the reconciled one
+            assert_eq!(
+                ready_at_its_place(STAGE_PIPELINE, polar, PhaseKind::StageCurl, &[completed], stage),
+                Err(Declined::HoldsOtherVersion(completed, Version::After(PhaseKind::AxisEmf)))
+            );
+            // a curl placed ahead of the reconciliation holds the completed, unreconciled field
+            let early = exchanged(PhaseKind::AxisEmf, PhaseKind::StageCurl);
+            assert_eq!(
+                ready_at_its_place(&early, polar, PhaseKind::StageCurl, &[reconciled], stage),
+                Err(Declined::HoldsOtherVersion(reconciled, Version::After(PhaseKind::StageEmf)))
+            );
+            // and one placed ahead of the completion holds the ideal field alone
+            let earlier = exchanged(PhaseKind::StageEmf, PhaseKind::StageCurl);
+            assert_eq!(
+                ready_at_its_place(&earlier, flat, PhaseKind::StageCurl, &[completed], stage),
+                Err(Declined::HoldsOtherVersion(completed, Version::After(PhaseKind::Efield)))
+            );
+        }
+        // a ring shared with other tiles is reconciled across them: the curl waits for that fact
+        assert_eq!(holds_reconciled_rings(&[reconciled], READY), Err(Declined::RingUnreconciled(reconciled)));
+        assert_eq!(holds_reconciled_rings(&[reconciled], StoreFacts { rings_reconciled: true, ..READY }), Ok(()));
+        assert_eq!(holds_reconciled_rings(&[completed], READY), Ok(()));
     }
 }

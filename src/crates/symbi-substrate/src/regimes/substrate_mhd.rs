@@ -487,6 +487,36 @@ where
         .build()
     }
 
+    /// whether the face flux of any sweep direction reads the per-cell wave speeds, by its baked
+    /// bindings: a fan built from `wave_speed_{l,r}[dir]` of the two cells sharing each face. a
+    /// solver that computes its own fan binds neither
+    fn flux_reads_speeds(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> bool {
+        (0..D).any(|dir| {
+            kernel_bindings(&self.face_flux_kernel(sim, dir))
+                .iter()
+                .any(|(field, is_output)| !is_output && matches!(field, FieldRef::WaveSpeedL(_) | FieldRef::WaveSpeedR(_)))
+        })
+    }
+
+    /// whether the per-cell speed pass runs on `sim`.
+    /// flat background: the materializing regimes (RMHD always; NMHD and isothermal MHD under
+    /// UCT, whose edge-EMF coefficients read `wave_speed_{l,r}`); the others compute speeds
+    /// inline in the flux.
+    /// curved background: the speeds have two consumers, the UCT edge EMF (its corner
+    /// coefficients) and the HLL flux fan (davis estimate). the HLLD arm solves its own
+    /// five-wave fan and the rusanov fallback uses the state-independent light-cone bound, so
+    /// the flux is asked through its bindings. a flux that consumed the fields with the pass
+    /// left out would read their zero initialization, which collapses the fan onto the shift
+    /// alone and leaves zero dissipation on every axis whose shift component vanishes: a
+    /// one-sided, odd-even-decoupled sweep that grows a grid-scale checkerboard.
+    fn speed_pass_runs(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> bool {
+        if spacetime_slug(sim.geom.spacetime).is_empty() {
+            R::SPEC.materializes_wave_speeds || (self.ct_method == CtMethod::Uct && matches!(Self::kernel_prefix(), "nmhd" | "imhd"))
+        } else {
+            self.flux_reads_speeds(sim) || self.ct_method == CtMethod::Uct
+        }
+    }
+
     /// the face-flux kernel the production sweep runs for `dir` under the configured solver.
     fn face_flux_kernel(&self, sim: &FieldStore<D, 3, Mem, Sc>, dir: usize) -> String {
         let gr_solver = if matches!(self.solver, Solver::Hlld) {
@@ -1218,30 +1248,11 @@ where
     }
 
     fn wave_speeds(&self, sim: &FieldStore<D, 3, Mem, Sc>) {
-        // materializing regimes (RMHD always; NMHD under UCT, whose edge-EMF coefficients read
-        // wave_speed_l/r) run the per-cell pass; others compute speeds inline in the flux.
-        let materialize = R::SPEC.materializes_wave_speeds
-            || (self.ct_method == CtMethod::Uct
-                && matches!(Self::kernel_prefix(), "nmhd" | "imhd"));
+        if !self.speed_pass_runs(sim) {
+            return;
+        }
         let st = spacetime_slug(sim.geom.spacetime);
-        // GR: the per-cell speeds have two consumers — the GR-UCT edge EMF (its corner
-        // coefficients) and the GR HLL flux fan, which reads `wave_speed_{l,r}[dir]` from the two
-        // cells sharing each face (davis estimate). the HLLD arm solves its own five-wave fan and
-        // the rusanov fallback uses the state-independent light-cone bound, so neither reads them.
-        // ask the kernel rather than re-deriving which arm reads what: a flux that consumes the
-        // fields while this pass is skipped sees their zero initialization, which collapses the fan
-        // onto the shift alone and leaves zero dissipation on every axis whose shift component
-        // vanishes — a one-sided, odd-even-decoupled sweep that grows a grid-scale checkerboard.
         if !st.is_empty() {
-            let reads_speeds = |name: &str| {
-                kernel_bindings(name).iter().any(|(field, is_output)| {
-                    !is_output && matches!(field, FieldRef::WaveSpeedL(_) | FieldRef::WaveSpeedR(_))
-                })
-            };
-            let flux_consumes = (0..D).any(|dir| reads_speeds(&self.face_flux_kernel(sim, dir)));
-            if !flux_consumes && self.ct_method != CtMethod::Uct {
-                return;
-            }
             let gsfx = mhd_geom_suffix(sim.geom.coords, &sim.geom.axes);
             let wsname = format!("{}_wave_speeds_cell{gsfx}{st}_{D}d", Self::kernel_prefix());
             let (x_lo_k, dx_k) = kernel_geom(
@@ -1281,9 +1292,6 @@ where
                 &[],
                 &scalars,
             );
-            return;
-        }
-        if !materialize {
             return;
         }
         // the fan of slot d follows the component grid axis d carries; the r-z chart lifts its
@@ -1673,6 +1681,78 @@ where
             self.theta,
         );
     }
+    fn runs_speed_pass(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> bool {
+        self.speed_pass_runs(sim)
+    }
+
+    fn flux_inputs(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> Option<Vec<symbi_sim::stage_readiness::StageInput>> {
+        use symbi_sim::stage::{FieldSet, PhaseKind};
+        use symbi_sim::stage_readiness::{Part, StageInput, Version};
+        // by the baked bindings of each sweep direction's kernel: the primitives and the
+        // magnetic field the stage opens with, each cell's own and its neighbors' as far as the
+        // reconstruction reaches, and the wave speeds the speed pass leaves where the fan reads
+        // them
+        let reach = <Self as KernelSet<D, 3, Mem, Sc>>::reconstruction_reach(self);
+        let opening = |field| [
+            StageInput { field, part: Part::Interior, version: Version::StageEntry, reach: 0 },
+            StageInput { field, part: Part::Halo, version: Version::StageEntry, reach },
+        ];
+        let mut inputs: Vec<StageInput> = Vec::new();
+        for dir in 0..D {
+            for (bound, written) in kernel_bindings(&self.face_flux_kernel(sim, dir)).iter() {
+                if *written {
+                    continue;
+                }
+                let read: Vec<StageInput> = match bound {
+                    FieldRef::PrimRho | FieldRef::PrimPre | FieldRef::PrimVel(_) => opening(FieldSet::PRIM).to_vec(),
+                    FieldRef::PrimMag(_) | FieldRef::BCell(_) | FieldRef::ConsMag(_) | FieldRef::BFaceNormal => opening(FieldSet::MAG).to_vec(),
+                    FieldRef::WaveSpeedL(_) | FieldRef::WaveSpeedR(_) => {
+                        vec![StageInput { field: FieldSet::WAVE_SPEEDS, part: Part::Interior, version: Version::After(PhaseKind::WaveSpeeds), reach: 0 }]
+                    }
+                    _ => return None,
+                };
+                for input in read {
+                    if !inputs.contains(&input) {
+                        inputs.push(input);
+                    }
+                }
+            }
+        }
+        Some(inputs)
+    }
+
+    fn efield_inputs(&self, _sim: &FieldStore<D, 3, Mem, Sc>) -> Option<Vec<symbi_sim::stage_readiness::StageInput>> {
+        use symbi_sim::stage::{FieldSet, PhaseKind};
+        use symbi_sim::stage_readiness::{Part, StageInput, Version};
+        let own = |field, version| StageInput { field, part: Part::Interior, version, reach: 0 };
+        // the induction fluxes of this stage's sweep with the stage's velocities and field; the
+        // upwind method's corner coefficients read the wave speeds
+        let mut inputs = vec![
+            own(FieldSet::FLUX, Version::After(PhaseKind::Flux)),
+            own(FieldSet::PRIM, Version::StageEntry),
+            own(FieldSet::MAG, Version::StageEntry),
+        ];
+        if self.edge_ct_method() == CtMethod::Uct {
+            inputs.push(own(FieldSet::WAVE_SPEEDS, Version::After(PhaseKind::WaveSpeeds)));
+        }
+        Some(inputs)
+    }
+
+    fn curl_inputs(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> Option<Vec<symbi_sim::stage_readiness::StageInput>> {
+        use symbi_sim::stage::{FieldSet, PhaseKind};
+        use symbi_sim::stage_readiness::{Part, StageInput, Version};
+        let own = |field, version| StageInput { field, part: Part::Interior, version, reach: 0 };
+        // the stage's complete edge field, one value per ring where the store holds edges on a
+        // coordinate axis; the faces the stage opens with; and the updated energy, which the
+        // face-to-cell field corrects by its magnetic part
+        let emf = if symbi_sim::axis_ring::axis_rings(sim).is_empty() { PhaseKind::StageEmf } else { PhaseKind::AxisEmf };
+        Some(vec![
+            own(FieldSet::EMF, Version::After(emf)),
+            own(FieldSet::MAG, Version::StageEntry),
+            own(FieldSet::CONS, Version::After(PhaseKind::Godunov)),
+        ])
+    }
+
     fn stage_emf(&self, sim: &FieldStore<D, 3, Mem, Sc>, _dt: f64, stage: u8) {
         crate::regimes::mhd_substrate::complete_stage_emf(sim, stage, self.resistivity);
     }

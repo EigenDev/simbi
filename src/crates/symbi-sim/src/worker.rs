@@ -1228,7 +1228,7 @@ struct TileRun<const D: usize, const DOF: usize, M: MemorySpace> {
 impl<const D: usize, const DOF: usize, M: MemorySpace> TileRun<D, DOF, M> {
     fn settle<K: KernelSet<D, DOF, M, f64>>(stores: &[&FieldStore<D, DOF, M, f64>], kernels: &[&K], n_stages: usize) -> Self {
         use crate::stage::{PhaseKind, STAGE_PIPELINE};
-        use crate::stage_readiness::{Declined, Gates, StoreFacts, ready_at_its_place, ready_at_stage_open};
+        use crate::stage_readiness::{Declined, StoreFacts, ready_at_its_place, ready_at_stage_open};
         use crate::tile_schedule::{Facts, held_in_tile_order, plan, request};
         let facts = Facts { tiles: stores.len(), pool_threads: symbi_exec::policy::pool_of_caller().0, host: M::IS_HOST_RESIDENT && !M::IS_DEVICE_ACCESSIBLE };
         let none = |plan| Self { plan, fluxes: Vec::new(), updates: Vec::new(), recoveries: Vec::new(), flux_inputs: Vec::new() };
@@ -1238,13 +1238,13 @@ impl<const D: usize, const DOF: usize, M: MemorySpace> TileRun<D, DOF, M> {
         let fluxes: Option<Vec<_>> = kernels.iter().map(|kernel| kernel.flux_apart()).collect();
         let updates: Option<Vec<_>> = kernels.iter().map(|kernel| kernel.godunov_apart()).collect();
         let recoveries: Option<Vec<_>> = kernels.iter().map(|kernel| kernel.c2p_apart()).collect();
-        let gates = |k: usize| Gates { additive: kernels[k].has_additive_source(), bodies: stores[k].has_bodies(), fofc: kernels[k].fofc_active(), chi: stores[k].has_passive_scalar() };
+        let gates = |k: usize| crate::stage_readiness::gates_of(stores[k], kernels[k]);
         // the flux against the stage order alone, a tile's own facts taken as met: the stages
         // check those as they open
-        let met = StoreFacts { interior_recovered: true, halo_current: true };
+        let met = StoreFacts { interior_recovered: true, halo_current: true, rings_reconciled: false };
         let flux_inputs: Result<Vec<_>, Declined> = (0..stores.len())
             .map(|k| {
-                let inputs = kernels[k].flux_inputs().ok_or(Declined::Undeclared)?;
+                let inputs = kernels[k].flux_inputs(stores[k]).ok_or(Declined::Undeclared)?;
                 ready_at_stage_open(STAGE_PIPELINE, gates(k), PhaseKind::Flux, &inputs, met)?;
                 Ok(inputs)
             })

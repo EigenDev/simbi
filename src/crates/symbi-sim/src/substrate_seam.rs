@@ -377,10 +377,30 @@ where
         None
     }
 
-    /// what `flux` consumes of the store: each field, the part of it, the version of the value
+    /// what `flux` consumes of `store`: each field, the part of it, the version of the value
     /// and the reach into the halo. `None` where the set declares nothing, and its flux is
     /// then held at its place in the stage
-    fn flux_inputs(&self) -> Option<Vec<crate::stage_readiness::StageInput>> {
+    fn flux_inputs(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>) -> Option<Vec<crate::stage_readiness::StageInput>> {
+        None
+    }
+
+    /// whether `wave_speeds` materializes the per-cell speeds on `store`: a flux fan or an edge
+    /// electric field of this set reads them. a set whose solvers compute their own fans runs
+    /// no pass
+    fn runs_speed_pass(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>) -> bool {
+        false
+    }
+
+    /// what `efield` consumes of `store`, as `flux_inputs` states it for the flux. `None` where
+    /// the set declares nothing
+    fn efield_inputs(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>) -> Option<Vec<crate::stage_readiness::StageInput>> {
+        None
+    }
+
+    /// what `stage_curl` consumes of `store`, as `flux_inputs` states it for the flux: the edge
+    /// electric field as the stage completes it, reconciled where the store holds axis rings.
+    /// `None` where the set declares nothing
+    fn curl_inputs(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>) -> Option<Vec<crate::stage_readiness::StageInput>> {
         None
     }
 

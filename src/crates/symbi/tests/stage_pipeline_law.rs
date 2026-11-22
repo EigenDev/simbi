@@ -901,11 +901,11 @@ fn a_stores_flux_is_ready_once_its_halo_follows_its_recovery() {
     let tile = flow_tile(0);
     let set = AdiabaticSubstrateKernelSet::<HostMemory, f64, 2>::new(GAMMA, 0.4, &tile.geom.allocated);
     let store: &Store = &tile;
-    let inputs = KernelSet::<2, 2, HostMemory, f64>::flux_inputs(&set).expect("the adiabatic set declares its flux inputs");
+    let inputs = KernelSet::<2, 2, HostMemory, f64>::flux_inputs(&set, store).expect("the adiabatic set declares its flux inputs");
     let halo = StageInput { field: FieldSet::PRIM, part: Part::Halo, version: Version::StageEntry, reach: KernelSet::<2, 2, HostMemory, f64>::reconstruction_reach(&set) };
     assert_eq!(inputs, vec![StageInput { field: FieldSet::PRIM, part: Part::Interior, version: Version::StageEntry, reach: 0 }, halo]);
     assert!(halo.reach >= 2);
-    let gates = Gates { additive: KernelSet::<2, 2, HostMemory, f64>::has_additive_source(&set), bodies: store.has_bodies(), fofc: KernelSet::<2, 2, HostMemory, f64>::fofc_active(&set), chi: store.has_passive_scalar() };
+    let gates = Gates::gas(KernelSet::<2, 2, HostMemory, f64>::has_additive_source(&set), store.has_bodies(), KernelSet::<2, 2, HostMemory, f64>::fofc_active(&set), store.has_passive_scalar());
     let ready = || ready_at_stage_open(STAGE_PIPELINE, gates, PhaseKind::Flux, &inputs, store.stage_open_facts());
     KernelSet::c2p(&set, store);
     assert_eq!(ready(), Err(Declined::HaloBehind(halo)), "a recovery leaves the halo behind the interior");
@@ -913,7 +913,7 @@ fn a_stores_flux_is_ready_once_its_halo_follows_its_recovery() {
     assert_eq!(ready(), Ok(()));
     KernelSet::c2p(&set, store);
     assert_eq!(ready(), Err(Declined::HaloBehind(halo)), "the next recovery leaves it behind again");
-    assert!(KernelSet::<2, 2, HostMemory, f64>::flux_inputs(&Recorder::new(false, false)).is_none());
+    assert!(KernelSet::<2, 2, HostMemory, f64>::flux_inputs(&Recorder::new(false, false), store).is_none());
 }
 
 /// the second stage of a two-stage scheme on the adiabatic set: the step-entry snapshot and the
@@ -941,7 +941,7 @@ fn the_second_stage_update_consumes_the_step_entry_and_the_stage_entry_states() 
     let mut expected = vec![own, snapshot, high_order];
     expected.sort_by_key(|declared| format!("{declared:?}"));
     assert_eq!(sorted, expected, "the inputs the baked cartesian update binds");
-    let gates = Gates { additive: KernelSet::<2, 2, HostMemory, f64>::has_additive_source(&set), bodies: store.has_bodies(), fofc: KernelSet::<2, 2, HostMemory, f64>::fofc_active(&set), chi: store.has_passive_scalar() };
+    let gates = Gates::gas(KernelSet::<2, 2, HostMemory, f64>::has_additive_source(&set), store.has_bodies(), KernelSet::<2, 2, HostMemory, f64>::fofc_active(&set), store.has_passive_scalar());
     for stage in 0..2 {
         assert_eq!(ready_at_its_place(STAGE_PIPELINE, gates, PhaseKind::Godunov, &declared, stage), Ok(()));
     }
@@ -1013,7 +1013,7 @@ fn the_curvilinear_update_declares_the_primitives_its_geometric_source_binds() {
     assert_eq!(declared.len(), 4);
     let recovery = KernelSet::<2, 2, HostMemory, f64>::c2p_inputs(&set, store).expect("the cylindrical recovery reads the conserved state alone");
     assert_eq!(recovery, vec![input(FieldSet::CONS, Version::AfterHook(PhaseKind::C2p))]);
-    let gates = Gates { additive: KernelSet::<2, 2, HostMemory, f64>::has_additive_source(&set), bodies: store.has_bodies(), fofc: KernelSet::<2, 2, HostMemory, f64>::fofc_active(&set), chi: store.has_passive_scalar() };
+    let gates = Gates::gas(KernelSet::<2, 2, HostMemory, f64>::has_additive_source(&set), store.has_bodies(), KernelSet::<2, 2, HostMemory, f64>::fofc_active(&set), store.has_passive_scalar());
     for stage in 0..2 {
         assert_eq!(ready_at_its_place(STAGE_PIPELINE, gates, PhaseKind::Godunov, &declared, stage), Ok(()));
         assert_eq!(ready_at_its_place(STAGE_PIPELINE, gates, PhaseKind::C2p, &recovery, stage), Ok(()));
