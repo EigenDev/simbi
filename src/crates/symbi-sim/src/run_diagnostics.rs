@@ -28,6 +28,23 @@ pub struct MarchHalt {
     pub step: Option<crate::step_transaction::StepHalt>,
 }
 
+impl MarchHalt {
+    /// whether the state the halt left is the last accepted one, which a restart may resume
+    pub fn restartable(&self) -> bool {
+        halt_leaves_accepted_state(self.step.as_ref())
+    }
+}
+
+/// whether a march that stopped short holds its last accepted state, the mark every driver
+/// writes into the `.crashed` file: the step transaction reports a halted step after the complete
+/// restore of the step's captured entry (every restore asserts a complete capture, and a panic is
+/// contained only where the restore covers the whole state), so a halt that names its step holds
+/// the step entry. a failed timestep estimate and a panic outside a contained attempt name no
+/// step: they hold a state no accepted step produced
+pub fn halt_leaves_accepted_state(step: Option<&crate::step_transaction::StepHalt>) -> bool {
+    step.is_some()
+}
+
 /// the accepted evidence of one run.
 #[derive(Clone, Debug, Default)]
 pub struct RunDiagnostics {

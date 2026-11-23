@@ -377,13 +377,10 @@ pub struct CrashReport {
 }
 
 impl CrashReport {
-    /// whether the state the crash left is the last accepted one, which a restart may resume: a
-    /// halt is reported only by the step transaction, after the complete restore of the step's
-    /// captured entry (every restore asserts a complete capture, and a panic is contained only
-    /// where the restore covers the whole state). a panic outside a contained attempt and the
-    /// timestep watchdog leave a state no accepted step produced
+    /// whether the state the crash left is the last accepted one, which a restart may resume: the
+    /// state a halted root step restored
     pub fn restartable(&self) -> bool {
-        self.halt.is_some()
+        symbi_sim::run_diagnostics::halt_leaves_accepted_state(self.halt.as_ref())
     }
 }
 

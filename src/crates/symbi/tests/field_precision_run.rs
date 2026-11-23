@@ -16,6 +16,10 @@
 // - a file whose last-restored dataset, a staggered face, is stored in the
 //   other precision is refused with the store left as it was: every dataset is
 //   checked before any is loaded
+// - a march that stops short reports whether its state may be resumed, the
+//   same in each precision: a step the retry guard refuses is restored to its
+//   entry, which a restart continues to the uninterrupted run's bits; a failed
+//   timestep estimate names no step and leaves a state for inspection alone
 //
 // run: cargo test -p symbi --test field_precision_run
 // =============================================================================
@@ -37,6 +41,8 @@ use symbi_hydro::rmhd::Rmhd;
 use symbi_hydro::state::Prim;
 use symbi_io::{DType, IoError, Metadata};
 use symbi_sim::checkpoint::{FIELD_PRECISION_ATTR, GlobalGrid, checkpoint_field_precision, restore_partitioned_fields, write_checkpoint};
+use symbi_sim::retry_guard::RetryGuard;
+use symbi_sim::step_transaction::StepHalt;
 use symbi_xpu::{CpuSpace, HostMemory};
 
 const N: [usize; 2] = [16, 12];
@@ -190,6 +196,45 @@ macro_rules! precision {
                 let named = named.iter().find(|(key, _)| key == FIELD_PRECISION_ATTR).expect("the file names its field precision");
                 assert_eq!(named.1.as_str(FIELD_PRECISION_ATTR).expect("a string"), expected.name());
             }
+
+            /// the fixture at `MID_STEP` under a retry guard that counts every accepted step as
+            /// severely reduced and ends the run at the first: the next step is attempted, refused
+            /// and restored. the halt names its step and is restartable, the store holds the step
+            /// entry, and a store restored from that state reaches the uninterrupted run's bits
+            pub fn a_refused_step_leaves_a_restartable_entry(name: &str) {
+                let entry = marched(Some(MID_STEP));
+                let next = marched(Some(MID_STEP + 1));
+                let fields = |sim: &Sim| -> Bits { let all = bits(sim); all[..all.len() - 1].to_vec() };
+                assert_ne!(fields(&next), fields(&entry), "{name}: the refused step moves no field; a missing restore would pass");
+                let mut sim = marched(Some(MID_STEP));
+                let k = kernels(&sim);
+                sim.retry_guard = RetryGuard { severe_ratio: 1.0, sustained_steps: 1, ..RetryGuard::default() };
+                let halt = march(&mut sim, &k, T_END, 1, |_| ControlFlow::Continue(())).halt.expect("the guard ends the run at its next step");
+                assert!(matches!(halt.step, Some(StepHalt::Guard(_))), "{name}: {halt:?}");
+                assert!(halt.restartable(), "{name}: a restored step entry is marked for inspection alone");
+                assert_eq!((halt.iter, halt.time.to_bits()), (entry.iteration, entry.time.to_bits()), "{name}: the halt reports another clock");
+                assert_eq!(fields(&sim), fields(&entry), "{name}: the halted step left the store off its entry");
+                assert_eq!((sim.iteration, sim.time.to_bits()), (entry.iteration, entry.time.to_bits()), "{name}: the halted step moved the clock");
+                let path = scratch(name).join("crashed.h5");
+                write_checkpoint(&sim, path.to_str().unwrap(), &Metadata::new()).expect("the crash file writes");
+                let again = resumed(&path).expect("the crash file restores");
+                assert_eq!(bits(&again), bits(&marched(None)), "{name}: the run resumed from the halted step's entry left the uninterrupted run");
+            }
+
+            /// the fixture at `MID_STEP` with one cell's pressure made NaN: the timestep estimate
+            /// fails, the march halts on that state with no step named, and the halt is the kind a
+            /// restart refuses
+            pub fn a_failed_estimate_leaves_a_state_for_inspection(name: &str) {
+                let mut sim = marched(Some(MID_STEP));
+                let k = kernels(&sim);
+                let cell = sim.geom.interior.iter().nth(N[0] + 3).expect("an interior cell");
+                sim.fields.prim.pre_field().expect("an energy regime").view_mut().set(cell, <$s>::NAN);
+                let entry = sim.iteration;
+                let halt = march(&mut sim, &k, T_END, 1, |_| ControlFlow::Continue(())).halt.expect("the estimate over a NaN pressure fails");
+                assert!(halt.step.is_none() && !(halt.dt_cfl.is_finite() && halt.dt_cfl > 0.0), "{name}: {halt:?}");
+                assert_eq!(sim.iteration, entry, "{name}: a step was taken on the failed estimate");
+                assert!(!halt.restartable(), "{name}: the state of a failed estimate is marked restartable");
+            }
         }
     };
 }
@@ -219,6 +264,18 @@ fn a_single_precision_run_resumes_from_its_checkpoint_bit_for_bit() {
     // the two precisions are two runs: the single-precision state is the double-precision one to rounding
     let (narrow, wide) = (single::bits(&single::marched(None)), double::bits(&double::marched(None)));
     assert_ne!(narrow[0], wide[0], "the single-precision run holds the double-precision bits; it computed in double");
+}
+
+#[test]
+fn a_step_the_retry_guard_refuses_leaves_a_restartable_entry_in_each_precision() {
+    double::a_refused_step_leaves_a_restartable_entry("refused-double");
+    single::a_refused_step_leaves_a_restartable_entry("refused-single");
+}
+
+#[test]
+fn a_failed_timestep_estimate_leaves_a_state_for_inspection_in_each_precision() {
+    double::a_failed_estimate_leaves_a_state_for_inspection("estimate-double");
+    single::a_failed_estimate_leaves_a_state_for_inspection("estimate-single");
 }
 
 /// the string attribute `name` of the group `group` in the file at `path`, rewritten or removed

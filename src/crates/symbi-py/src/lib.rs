@@ -10111,9 +10111,10 @@ where
         return Ok(diagnostics);
     }
     if let Some(halt) = diagnostics.halt.as_ref() {
-        // the state the halted step restored, published for inspection alone
+        // the state the march stopped on: the entry a halted step restored, which a restart may
+        // resume, or the state a failed timestep estimate was taken from, for inspection alone
         let crashed = checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Crashed));
-        write_checkpoint(sim, &crashed, &failure_checkpoint_metadata(cfg, cadence.index, Some(false))).map_err(|e| checkpoint_write_error(&crashed, e))?;
+        write_checkpoint(sim, &crashed, &failure_checkpoint_metadata(cfg, cadence.index, Some(halt.restartable()))).map_err(|e| checkpoint_write_error(&crashed, e))?;
         let cause = crash_cause(halt.dt_cfl, None, halt.step.as_ref());
         let summary = format!("crashed — {} steps, t = {:.4} — {cause} · state {crashed}", halt.iter, halt.time);
         table.post_error(&summary);
