@@ -6,7 +6,9 @@
 // leaves the scope by one property and shows the loop refuses it before any
 // step, naming the property, on a single worker over the in-process link; the
 // admitted properties (a one-dimensional grid, a constant viscosity, a dye)
-// march to their end.
+// march to their end. the refusal of a forced rejection stands beside its
+// control: the magnetized plane replays the rejection into an accepted step,
+// and the same plane with its step-entry snapshot removed is refused at entry.
 //
 // run: cargo test -p symbi --test worker_refusals
 // =============================================================================
@@ -99,42 +101,45 @@ fn refused(result: Result<(), WorkerError>, expect: &str) {
     }
 }
 
-/// a forced rejection needs the whole step entry kept: the flat magnetized set keeps no
-/// step-entry snapshot, so a run that injects a rejection on it is refused at entry.
-#[test]
-fn a_forced_rejection_without_a_complete_rollback_snapshot_is_refused() {
-    use symbi::prelude::SimSubstrate;
+type MhdSim = SimStateGeneric<symbi_hydro::newtonian_mhd::NewtonianMhd, 2, 3, Cartesian, IdealGas<f64>, CpuSpace, HostMemory>;
+
+/// the flat magnetized plane a forced rejection is injected on: a sheared flow across a uniform
+/// field on a periodic grid, allocated with its step-entry snapshot as every magnetized store is
+fn magnetized_plane() -> MhdSim {
     use symbi_hydro::mhd_state::MhdPrim;
     use symbi_hydro::newtonian_mhd::NewtonianMhd;
-    let mut sim = SimStateGeneric::<NewtonianMhd, 2, 3, Cartesian, IdealGas<f64>, CpuSpace, HostMemory>::build(
-        NewtonianMhd,
-        IdealGas { gamma: 5.0 / 3.0 },
-        Cartesian,
-    )
-    .cells([16, 16])
-    .spacing([1.0 / 16.0; 2])
-    .boundaries(Boundaries::uniform(BoundaryType::Periodic))
-    .timestepping(Timestepping::Rk2)
-    .allocate()
-    .unwrap()
-    .set_initial(|[_x, y]| {
-        MhdPrim::new(
-            Prim::adiabatic(Density(1.0), Tensor::new([0.1 * y, 0.0, 0.0]), Pressure(1.0)),
-            Tensor::new([0.0, 0.5, 0.0]),
-        )
-    })
-    .seed_faces_uniform([0.0, 0.5])
-    .build();
+    MhdSim::build(NewtonianMhd, IdealGas { gamma: 5.0 / 3.0 }, Cartesian)
+        .cells([16, 16])
+        .spacing([1.0 / 16.0; 2])
+        .boundaries(Boundaries::uniform(BoundaryType::Periodic))
+        .timestepping(Timestepping::Rk2)
+        .allocate()
+        .unwrap()
+        .set_initial(|[_x, y]| {
+            MhdPrim::new(
+                Prim::adiabatic(Density(1.0), Tensor::new([0.1 * y, 0.0, 0.0]), Pressure(1.0)),
+                Tensor::new([0.0, 0.5, 0.0]),
+            )
+        })
+        .seed_faces_uniform([0.0, 0.5])
+        .build()
+}
+
+/// one worker marching the magnetized plane for one step with a rejection forced on the first
+/// stage of the first step: the march's outcome and the accepted steps its callback saw
+fn march_with_a_forced_rejection(sim: &mut MhdSim) -> (Result<symbi_sim::worker::WorkerReport, WorkerError>, Vec<u64>) {
+    use symbi::prelude::SimSubstrate;
     let kern = sim.substrate();
     let partition = Partition::uniform([16, 16], [1, 1]).unwrap();
-    let schema = plan_schema(&*sim);
+    let schema = plan_schema(&**sim);
     let plan = ExchangePlan::compile(&partition, &Topology::wrapping([true; 2]), &schema, sim.geom.ng).unwrap();
     let placement = Placement::new(1, vec![WorkerId(0)]).unwrap();
     let exchange = PlanExchange::new(&plan, &placement, WorkerId(0), PhaseTable::flat(2).unwrap());
     let mut fabric = exchange.fabric(Loopback::new(), SessionId(1));
-    let mut stores = [&mut *sim];
+    let mut stores = [&mut **sim];
     let mut cfg = config(RegimeKind::NewtonianMhd);
     cfg.injection.reject_at = vec![(0, 0)];
+    let mut seen = Vec::new();
     let result = evolve_worker(
         &[TileId(0)],
         &mut stores,
@@ -144,10 +149,50 @@ fn a_forced_rejection_without_a_complete_rollback_snapshot_is_refused() {
         &LocalCopy,
         &mut fabric,
         &cfg,
-        |_, _, _, _| Ok(std::ops::ControlFlow::Continue(())),
-    )
-    .map(|_| ());
-    refused(result, "a forced rejection on a kernel set without a complete rollback snapshot");
+        |steps, _, _, _| {
+            seen.push(steps);
+            Ok(ControlFlow::Continue(()))
+        },
+    );
+    (result, seen)
+}
+
+/// the positive control of the entry refusal: the magnetized plane keeps its whole step entry,
+/// so a forced rejection is admitted, recorded, and replayed into an accepted step.
+#[test]
+fn a_forced_rejection_on_a_complete_rollback_snapshot_is_replayed_into_an_accepted_step() {
+    use symbi::prelude::SimSubstrate;
+    use symbi::sim::substrate_seam::KernelSet;
+    let mut sim = magnetized_plane();
+    assert!(
+        sim.substrate().field_rollback_is_complete(&*sim),
+        "the magnetized plane keeps an incomplete step entry; the control admits nothing"
+    );
+    let (result, seen) = march_with_a_forced_rejection(&mut sim);
+    let report = result.expect("a forced rejection on a complete snapshot ended the march");
+    assert_eq!(report.rejections, 1, "the forced rejection went unrecorded");
+    assert_eq!(report.steps, 1, "the replayed step was left unaccepted");
+    assert_eq!(seen.last(), Some(&1), "the callback saw the accepted steps {seen:?}");
+}
+
+/// a deliberately incomplete store: the magnetized plane with its step-entry snapshot taken out
+/// by hand before the worker enters, a state no builder produces. a forced rejection needs the
+/// whole step entry kept, so the worker refuses the run at entry, by name, ahead of the first
+/// call of its step callback.
+#[test]
+fn a_forced_rejection_without_a_complete_rollback_snapshot_is_refused() {
+    use symbi::prelude::SimSubstrate;
+    use symbi::sim::substrate_seam::KernelSet;
+    let mut sim = magnetized_plane();
+    let taken = sim.fields.mhd.as_mut().expect("a magnetized store").step_snapshot.take();
+    assert!(taken.is_some(), "the magnetized plane was built without a step-entry snapshot; nothing was removed");
+    assert!(
+        !sim.substrate().field_rollback_is_complete(&*sim),
+        "the store without its snapshot still reports a complete rollback; the refusal has no cause"
+    );
+    let (result, seen) = march_with_a_forced_rejection(&mut sim);
+    assert!(seen.is_empty(), "the step callback ran, at accepted steps {seen:?}, before the refusal");
+    refused(result.map(|_| ()), "a forced rejection on a kernel set without a complete rollback snapshot");
 }
 
 #[test]
