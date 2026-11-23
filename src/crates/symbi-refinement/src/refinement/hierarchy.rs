@@ -5316,10 +5316,7 @@ where
         let mut flux_eq = Vec::with_capacity(self.levels.len());
         let mut residual_eq = Vec::with_capacity(self.levels.len());
         for (ll, (level, anchored)) in self.levels.iter().zip(&anchor).enumerate() {
-            level.kernels.wave_speeds(&level.state);
-            for dd in 0..NDIM {
-                level.kernels.flux(&level.state, dd);
-            }
+            symbi_sim::stage::fold_flux_with_its_operands(&level.state, &level.kernels);
             flux_eq.push(snapshot_flux(&level.state)?);
 
             // one forward-euler stage of the shared pipeline, evaluated entirely at the target:
@@ -6338,10 +6335,7 @@ where
         for (k, &i) in grid.order.iter().enumerate() {
             let level = &tiles[i].levels[ll];
             symbi_xpu::with_device(grid.devices[k], || {
-                level.kernels.wave_speeds(&level.state);
-                for dd in 0..NDIM {
-                    level.kernels.flux(&level.state, dd);
-                }
+                symbi_sim::stage::fold_flux_with_its_operands(&level.state, &level.kernels);
             });
             flux_eq[i][ll] = Some(snapshot_flux(&level.state)?);
             if tiles[i].level_evolves_cells(ll) {

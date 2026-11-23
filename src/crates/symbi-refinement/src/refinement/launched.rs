@@ -2299,10 +2299,7 @@ where
             let level = &tiles[k].levels[ll];
             let dev = devices[ids[r].0 as usize];
             with_device(dev, || {
-                level.kernels.wave_speeds(&level.state);
-                for dd in 0..D {
-                    level.kernels.flux(&level.state, dd);
-                }
+                symbi_sim::stage::fold_flux_with_its_operands(&level.state, &level.kernels);
             });
             fluxes[k][ll] = Some(snapshot_flux(&level.state).map_err(|e| fail(fabric, numerics(format!("stationary target flux: {e:?}"))))?);
             // a tile whose level lies wholly under a finer level evolves no cell of it and offers

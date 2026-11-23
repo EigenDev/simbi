@@ -6462,10 +6462,7 @@ where
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("stationary target anchor: {e:?}"))?;
     for (store, kernel) in sh.iter().zip(kernels) {
-        kernel.wave_speeds(*store);
-        for dd in 0..D {
-            kernel.flux(*store, dd);
-        }
+        symbi_sim::stage::fold_flux_with_its_operands(*store, *kernel);
     }
     let probe_dt = sh.iter().zip(kernels).map(|(store, kernel)| kernel.cfl(*store)).fold(f64::INFINITY, f64::min);
     if !(probe_dt.is_finite() && probe_dt > 0.0) {
@@ -15624,10 +15621,7 @@ where
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(|e| WorkerError::Numerics(format!("stationary target anchor: {e:?}")))?;
                     for (store, kernel) in sh.iter().zip(&kernels) {
-                        kernel.wave_speeds(*store);
-                        for dd in 0..D {
-                            kernel.flux(*store, dd);
-                        }
+                        symbi_sim::stage::fold_flux_with_its_operands(*store, *kernel);
                     }
                     let local = sh.iter().zip(&kernels).map(|(store, kernel)| kernel.cfl(*store)).fold(f64::INFINITY, f64::min);
                     let agreed = f64::from_bits(fabric.collective(symbi_fabric::OpKind::Min, local.to_bits(), deadline)?);

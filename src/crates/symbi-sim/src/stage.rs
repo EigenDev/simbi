@@ -553,6 +553,50 @@ pub(crate) fn flux_leads_the_stage() -> bool {
     STAGE_PIPELINE[at].reads.contains(opening) && STAGE_PIPELINE[..at].iter().all(|ph| !ph.writes.meets(opening))
 }
 
+/// the phases of `pipeline` that produce an operand of its flux phase: each phase placed ahead
+/// of the flux whose writes meet the flux phase's reads, in pipeline order
+pub fn flux_operand_phases(pipeline: &[Phase]) -> Vec<&Phase> {
+    let at = pipeline.iter().position(|ph| ph.kind == PhaseKind::Flux).expect("the pipeline has a flux phase");
+    pipeline[..at].iter().filter(|ph| ph.writes.meets(pipeline[at].reads)).collect()
+}
+
+/// the face fluxes of the state a store holds, along every axis, apart from a stage: the flux
+/// calculation with the operands the canonical order produces for it. each phase
+/// `flux_operand_phases` names runs first, in pipeline order, so the fluxes are the ones the
+/// flux phase of a stage opened on this state computes. the acts a stage adds at the flux
+/// phase's place (the dye flux, a scheduled fault, the stage hook) belong to the stage. a
+/// producing phase this fold has no dispatch for is refused by name
+pub fn fold_flux_with_its_operands<const D: usize, const DOF: usize, Mem, Sc, K>(sim: &FieldStore<D, DOF, Mem, Sc>, kernels: &K)
+where
+    Mem: MemoryStorage,
+    Sc: Scalar + OrderedNumeric,
+    K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
+{
+    fold_flux_with_its_operands_of(STAGE_PIPELINE, sim, kernels)
+}
+
+/// `fold_flux_with_its_operands` over a stated pipeline
+pub fn fold_flux_with_its_operands_of<const D: usize, const DOF: usize, Mem, Sc, K>(pipeline: &[Phase], sim: &FieldStore<D, DOF, Mem, Sc>, kernels: &K)
+where
+    Mem: MemoryStorage,
+    Sc: Scalar + OrderedNumeric,
+    K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
+{
+    for ph in flux_operand_phases(pipeline) {
+        match ph.kind {
+            PhaseKind::WaveSpeeds => kernels.wave_speeds(sim),
+            _ => panic!(
+                "a face flux apart from a stage: the phase '{}' produces {} for the flux, and the fold has no dispatch for it",
+                ph.name,
+                ph.writes.name()
+            ),
+        }
+    }
+    for dd in 0..D {
+        kernels.flux(sim, dd);
+    }
+}
+
 /// the face flux of one stage along every axis on every store, one store to a pool thread,
 /// ahead of the spans that fold the rest of the stage in store order. `fluxes[k]` is store `k`'s
 /// kernel set's flux (`KernelSet::flux_apart`). each store is left marked, and the span that
