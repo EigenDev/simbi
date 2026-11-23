@@ -173,6 +173,8 @@ static HALO_TRANSFERS: std::sync::Mutex<std::collections::BTreeMap<(i32, i32), (
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 // the strips and payloads moved before the first step: the priming exchange
 static HALO_STARTUP: std::sync::Mutex<(Vec<((i32, i32), (u64, u64))>, Vec<((i32, i32), (u64, u64))>)> = std::sync::Mutex::new((Vec::new(), Vec::new()));
+/// the strips the marches of this process handed to their halo transport
+static HALO_STRIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static HALO_SCRATCH_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static HALO_SCRATCH_ALLOCATED_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 fn profiling() -> bool {
@@ -258,9 +260,10 @@ pub fn report_phase_calls() -> Vec<(&'static str, u64)> {
     PHASE_CALLS.lock().unwrap().iter().map(|(k, v)| (*k, *v)).collect()
 }
 
-/// book one halo strip of `cells` cells moved from logical device `src` to `dst`; a no-op with
-/// the profile off
+/// book one halo strip of `cells` cells moved from logical device `src` to `dst`: the process's
+/// strip count always, the traffic profile with the profile on
 pub fn tally_halo_strip(src: i32, dst: i32, cells: usize) {
+    HALO_STRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if !profiling() {
         return;
     }
@@ -268,6 +271,12 @@ pub fn tally_halo_strip(src: i32, dst: i32, cells: usize) {
     let pair = traffic.entry((src, dst)).or_insert((0, 0));
     pair.0 += 1;
     pair.1 += cells as u64;
+}
+
+/// the halo strips this process has handed to a transport so far, counted with the profile on
+/// or off: zero for a march whose schedule plans no exchange
+pub fn halo_strip_count() -> u64 {
+    HALO_STRIPS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// the halo traffic of the run as ((source device, destination device), (strips, cells)) rows

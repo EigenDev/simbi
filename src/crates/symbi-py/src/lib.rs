@@ -10067,6 +10067,30 @@ fn device_launch_count() -> u64 {
     symbi::symbi_exec::engine::gpu_launch_count()
 }
 
+/// the halo strips this process has handed to a halo transport so far: a run's strips are the
+/// difference of two readings, zero for one grid, whose periodic faces its own ghost fill wraps
+#[pyfunction]
+fn halo_strip_count() -> u64 {
+    symbi_sim::driver::halo_strip_count()
+}
+
+/// the device this process computes on, as one line: the host's name, the visible device count
+/// and the name and pci address of the current device on a device build, `host` on a host build
+#[pyfunction]
+fn device_identity() -> String {
+    #[cfg(feature = "gpu")]
+    {
+        let visible = symbi::symbi_xpu::device_count().map_or_else(|e| format!("unreadable ({e})"), |n| n.to_string());
+        let name = symbi::symbi_xpu::device_info().map_or_else(|e| format!("unreadable ({e})"), |info| info.name);
+        let pci = symbi::symbi_xpu::pci_bus_id().unwrap_or_else(|e| format!("unreadable ({e})"));
+        return format!("host={} visible={visible} device={name} pci={pci}", host_name());
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        "host".to_string()
+    }
+}
+
 /// the march of one unrefined grid whose fields are held in `Sc`, whole or cut into in-process
 /// tiles, with the run's checkpoints: the resumed checkpoint checked on every tile and then
 /// loaded, the initial state published, a checkpoint at every scheduled time, the state an
@@ -12203,6 +12227,8 @@ fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(launch_worker, m)?)?;
     m.add_function(wrap_pyfunction!(config_digest, m)?)?;
     m.add_function(wrap_pyfunction!(device_launch_count, m)?)?;
+    m.add_function(wrap_pyfunction!(halo_strip_count, m)?)?;
+    m.add_function(wrap_pyfunction!(device_identity, m)?)?;
     m.add_class::<NativeRunDiagnostics>()?;
     m.add_class::<NativeProjectionDiagnostics>()?;
     m.add_class::<NativeGuardDiagnostics>()?;
@@ -16207,6 +16233,8 @@ where
             }
             other => other,
         };
+        // the checkpoint reads the fields on the host, after every kernel that wrote them
+        symbi::sim::decomp::drain_devices::<DefaultMemory>(&devices);
         let halos: Vec<_> = sh.iter().map(|s| s.prepare_checkpoint_halo_with(&physics)).collect();
         let level = LevelTiles { tiles: sh.iter().zip(&my_offsets).map(|(s, &offset)| TileView { state: *s, offset }).collect(), grid: grid.clone(), header: None };
         let extras = failure_checkpoint_metadata(cfg, cp_index, crash_mark.get());
