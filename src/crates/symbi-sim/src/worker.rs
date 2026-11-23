@@ -166,6 +166,14 @@ impl WorkerReport {
     pub fn entering(time: f64) -> Self {
         Self { time, ..Self::default() }
     }
+
+    /// one accepted step of length `dt`: the launch's step count and physical time advance as
+    /// every driver's clock does. the report holds the one clock of a worker march: its loop
+    /// reads the step entry from here and its callback is handed the values this leaves
+    pub fn accept(&mut self, dt: f64) {
+        (self.time, self.steps) = advance_clock(self.time, self.steps, dt);
+        self.dt_sequence.push(dt);
+    }
 }
 
 /// how the workers bring a stage's conservation receipts together
@@ -2820,11 +2828,11 @@ where
         }
         usize::from(sweeping)
     };
-    let mut t = cfg.start_time;
-    let mut iter: u64 = 0;
     let mut tile_run = None;
     // the cap bounds the root iteration itself, a resumed run's checkpointed iterations included
-    while t < cfg.t_final && (cfg.max_steps == 0 || stores[0].iteration < cfg.max_steps) {
+    while report.time < cfg.t_final && (cfg.max_steps == 0 || stores[0].iteration < cfg.max_steps) {
+        // the entry of this step: the time the march stands at and the steps this launch accepted
+        let (t, iter) = (report.time, report.steps);
         // the timestep: the exact minimum over owned cells, then the fabric minimum over
         // workers, consumed as the coordinator's bits, then the final-time clamp.
         // every tile's candidate is validated before the fold: a minimum over f64 prefers the
@@ -3068,10 +3076,8 @@ where
                 crate::tracers::refresh_derived_positions_store(&mut **s, &geometry, tracer_layouts[k]);
             }
         }
-        (t, iter) = advance_clock(t, iter, dt);
-        report.steps = iter;
-        report.time = t;
-        report.dt_sequence.push(dt);
+        report.accept(dt);
+        let (t, iter) = (report.time, report.steps);
         let sh = shared!();
         let clock = Instant::now();
         let flow = on_step(iter, t, &sh, fabric);
@@ -3420,10 +3426,10 @@ where
         let sh = shared!();
         agree_retry_guard(&sh, fabric, deadline).map_err(|e| fail(fabric, e))?;
     }
-    let mut t = cfg.start_time;
-    let mut iter: u64 = 0;
     let mut tile_run = None;
-    while t < cfg.t_final && (cfg.max_steps == 0 || stores[0].iteration < cfg.max_steps) {
+    while report.time < cfg.t_final && (cfg.max_steps == 0 || stores[0].iteration < cfg.max_steps) {
+        // the entry of this step: the time the march stands at and the steps this launch accepted
+        let (t, iter) = (report.time, report.steps);
         // every tile's candidate is judged before the fold, then the fabric minimum over the workers
         let (candidates, max_dt) = {
             let sh = shared!();
@@ -3493,10 +3499,8 @@ where
         for s in stores.iter_mut() {
             (s.time, s.iteration) = advance_clock(s.time, s.iteration, dt);
         }
-        (t, iter) = advance_clock(t, iter, dt);
-        report.steps = iter;
-        report.time = t;
-        report.dt_sequence.push(dt);
+        report.accept(dt);
+        let (t, iter) = (report.time, report.steps);
         let sh = shared!();
         let clock = Instant::now();
         let flow = on_step(iter, t, &sh, fabric);

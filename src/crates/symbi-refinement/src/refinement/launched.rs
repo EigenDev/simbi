@@ -1322,17 +1322,17 @@ where
         let roots: Vec<_> = tiles.iter().map(|h| &*h.levels[0].state).collect();
         symbi_sim::worker::agree_retry_guard(&roots, fabric, deadline).map_err(|e| fail(fabric, e))?;
     }
-    let mut t = base.start_time;
-    let mut iter: u64 = 0;
     // the primed state, before the first step: the callback sees zero accepted steps, where an
     // initial checkpoint holds the seeded fine level
-    match on_step(0, t, &*tiles, fabric) {
+    match on_step(report.steps, report.time, &*tiles, fabric) {
         Ok(ControlFlow::Continue(())) => {}
         Ok(ControlFlow::Break(())) => return Ok(report),
         Err(e) => return Err(fail(fabric, e)),
     }
     // the cap bounds the root iteration itself, a resumed run's checkpointed iterations included
-    while t < base.t_final && (base.max_steps == 0 || tiles[0].levels[0].state.iteration < base.max_steps) {
+    while report.time < base.t_final && (base.max_steps == 0 || tiles[0].levels[0].state.iteration < base.max_steps) {
+        // the entry of this step: the time the march stands at and the steps this launch accepted
+        let (t, iter) = (report.time, report.steps);
         // the global timestep: the minimum root cfl over the held hierarchies, then over the
         // workers, consumed as the coordinator's bits
         // every level's raw candidate is judged before the user clamp, which would replace a
@@ -1898,10 +1898,8 @@ where
                 h.levels[0].state.store.record_census(now, 0, &total);
             }
         }
-        (t, iter) = advance_clock(t, iter, dt);
-        report.steps = iter;
-        report.time = t;
-        report.dt_sequence.push(dt);
+        report.accept(dt);
+        let (t, iter) = (report.time, report.steps);
         if cfg.perturb_fine_face_after == Some(iter) {
             drain_held::<Mem>(held);
             perturb_fine_face(tiles);

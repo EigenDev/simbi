@@ -1309,6 +1309,36 @@ fn patch_faces_on_cuts_at_the_production_halo_match_through_the_prim_stencil() {
     assert_matches_reference_after(test, "resumed", &resumed, &arm, "resumed onto patch faces on cuts at the production halo", &before);
 }
 
+/// a refined march resumed from a checkpoint, whose root level yields an invalid timestep
+/// candidate on one worker before any step: every worker halts with no accepted step and
+/// reports the checkpoint's time, the clock its hierarchies hold. the same resume without the
+/// failed estimate marches on from that time
+#[test]
+fn a_resumed_refined_march_halted_before_its_first_step_reports_the_checkpoints_clock() {
+    if in_worker_role() {
+        worker_main();
+    }
+    let test = "a_resumed_refined_march_halted_before_its_first_step_reports_the_checkpoints_clock";
+    let arm = production_halo_faces();
+    let dir = run_dir(test, "files");
+    let (ckpt, before) = quad_checkpoint(test, &dir);
+    let entered = before.iter().fold(0.0_f64, |t, dt| t + f64::from_bits(*dt));
+    assert!(before.len() == 4 && entered > 0.0, "the checkpoint stands at t = {entered} after {} steps", before.len());
+    let resume = ("W_RESTART_FROM", ckpt.to_str().unwrap().to_string());
+    let halted = run_arm(test, "halted", &arm, &[resume.clone(), ("W_BAD_CFL_WORKER", "1".into()), ("W_BAD_CFL", "0,0".into())]);
+    for (w, o) in halted.iter().enumerate() {
+        assert_ne!(o.code, Some(0), "worker {w} exited zero on the failed estimate");
+        assert!(o.stderr.contains("halted: "), "worker {w}:\n{}", o.stderr);
+        let r = o.report.as_ref().unwrap_or_else(|| panic!("worker {w} published no report:\n{}", o.stderr));
+        assert_eq!(r.steps, 0, "worker {w} reports accepted steps");
+        assert_eq!(r.time, entered.to_bits(), "worker {w} reports t = {} for a march entered at {entered}", f64::from_bits(r.time));
+    }
+    let clean = run_arm(test, "clean", &arm, &[resume]);
+    assert_all_ok(&clean, "the resumed march without the failed estimate");
+    let r = clean[0].report.as_ref().expect("report");
+    assert!(r.steps == arm.steps - 4 && f64::from_bits(r.time) > entered, "the clean resume reports {} steps to t = {}", r.steps, f64::from_bits(r.time));
+}
+
 /// a contribution sent twice and one never sent each end the session on every worker
 /// before the reflux, with no state published
 #[test]
