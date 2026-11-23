@@ -88,12 +88,40 @@ pub struct CheckpointRequest<'a> {
     pub vote_no: bool,
 }
 
-fn encode_block<const D: usize>(
+/// a field scalar whose values a checkpoint block carries across the fabric, each in the bytes
+/// of its own width
+pub trait BlockScalar: crate::checkpoint::FieldScalar + crate::plan_exchange::WireScalar {
+    const BYTES: usize;
+    fn put(self, out: &mut Vec<u8>);
+    fn get(bytes: &[u8]) -> Self;
+}
+
+impl BlockScalar for f64 {
+    const BYTES: usize = 8;
+    fn put(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_bits().to_le_bytes());
+    }
+    fn get(bytes: &[u8]) -> Self {
+        f64::from_bits(u64::from_le_bytes(bytes.try_into().expect("eight bytes")))
+    }
+}
+
+impl BlockScalar for f32 {
+    const BYTES: usize = 4;
+    fn put(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_bits().to_le_bytes());
+    }
+    fn get(bytes: &[u8]) -> Self {
+        f32::from_bits(u32::from_le_bytes(bytes.try_into().expect("four bytes")))
+    }
+}
+
+fn encode_block<const D: usize, Sc: BlockScalar>(
     dataset: u16,
     tile: TileId,
     start: &[usize],
     count: &[usize],
-    data: &[f64],
+    data: &[Sc],
     out: &mut Vec<u8>,
 ) {
     out.clear();
@@ -106,7 +134,7 @@ fn encode_block<const D: usize>(
         out.extend_from_slice(&(*c as u32).to_le_bytes());
     }
     for v in data {
-        out.extend_from_slice(&v.to_bits().to_le_bytes());
+        v.put(out);
     }
 }
 
@@ -176,16 +204,17 @@ impl Entry {
 }
 
 /// the ledger over every tile of the plan and every dataset, sized from the plan.
-fn build_ledger<R, const D: usize, const DOF: usize, Mem>(
+fn build_ledger<R, const D: usize, const DOF: usize, Mem, Sc>(
     plan: &ExchangePlan<D>,
     grid: &GlobalGrid<D>,
-    authority: &crate::state::FieldStore<D, DOF, Mem, f64>,
+    authority: &crate::state::FieldStore<D, DOF, Mem, Sc>,
     budget: usize,
     origin: [isize; D],
 ) -> Vec<Vec<Entry>>
 where
-    R: Regime<f64, D>,
+    R: Regime<Sc, D>,
     Mem: MemorySpace,
+    Sc: BlockScalar,
 {
     let n_cell = cell_datasets::<R, D, DOF, Mem, _>(authority).len();
     let n_datasets = dataset_paths::<R, D, DOF, Mem, _>(0, authority).len();
@@ -231,7 +260,7 @@ where
 /// record one block in the ledger and write it: the block's tile must be owned by
 /// `from`, the box must lie inside that tile's owned box for the dataset, must overlap no
 /// recorded box, and must fit the ledger's capacity.
-fn admit_block(
+fn admit_block<Sc: BlockScalar>(
     ledger: &mut [Vec<Entry>],
     datasets: &[String],
     placement: &Placement,
@@ -257,10 +286,11 @@ fn admit_block(
         )));
     };
     let volume: usize = block.count.iter().product();
-    if block.data.len() != 8 * volume || volume > budget || volume == 0 {
+    if block.data.len() != Sc::BYTES * volume || volume > budget || volume == 0 {
         return Err(reject(format!(
-            "block of {} bytes for a box of {volume} cells",
-            block.data.len()
+            "block of {} bytes for a box of {volume} cells of {} bytes each",
+            block.data.len(),
+            Sc::BYTES
         )));
     }
     if !entry.inside(&block.start, &block.count) {
@@ -281,11 +311,7 @@ fn admit_block(
             block.tile
         )));
     }
-    let values: Vec<f64> = block
-        .data
-        .chunks_exact(8)
-        .map(|c| f64::from_bits(u64::from_le_bytes(c.try_into().expect("eight bytes"))))
-        .collect();
+    let values: Vec<Sc> = block.data.chunks_exact(Sc::BYTES).map(Sc::get).collect();
     stream
         .block(
             &datasets[block.dataset],
@@ -313,38 +339,40 @@ pub struct LevelPlan<'a, const D: usize> {
 /// write one checkpoint across every worker. `level` holds this worker's tiles and the
 /// global grid; `tile_ids` is parallel to `level.tiles`.
 #[allow(clippy::too_many_arguments)]
-pub fn distributed_checkpoint<R, const D: usize, const DOF: usize, Mem, L>(
+pub fn distributed_checkpoint<R, const D: usize, const DOF: usize, Mem, Sc, L>(
     fabric: &mut Fabric<L>,
     plan: &ExchangePlan<D>,
     placement: &Placement,
     identity: &PhysicsIdentity,
-    level: &LevelTiles<'_, D, DOF, Mem>,
+    level: &LevelTiles<'_, D, DOF, Mem, Sc>,
     tile_ids: &[TileId],
     req: &CheckpointRequest<'_>,
 ) -> Result<(), CheckpointError>
 where
-    R: Regime<f64, D>,
+    R: Regime<Sc, D>,
     Mem: MemorySpace,
+    Sc: BlockScalar,
     L: Link,
 {
     let plans = [LevelPlan { plan, placement, origin: [0; D], tile_ids }];
-    distributed_checkpoint_levels::<R, D, DOF, Mem, L>(fabric, &plans, identity, std::slice::from_ref(level), req)
+    distributed_checkpoint_levels::<R, D, DOF, Mem, Sc, L>(fabric, &plans, identity, std::slice::from_ref(level), req)
 }
 
 /// write one checkpoint of several levels across every worker: `levels[i]` holds this
 /// worker's tiles of level `i` (none on a worker holding no tile of a fine level, whose header
 /// then names the level's clock and field set), `plans[i]` the plan that partitions it. a
 /// block's dataset index counts the datasets of every level in order, so it names its level.
-pub fn distributed_checkpoint_levels<R, const D: usize, const DOF: usize, Mem, L>(
+pub fn distributed_checkpoint_levels<R, const D: usize, const DOF: usize, Mem, Sc, L>(
     fabric: &mut Fabric<L>,
     plans: &[LevelPlan<'_, D>],
     identity: &PhysicsIdentity,
-    levels: &[LevelTiles<'_, D, DOF, Mem>],
+    levels: &[LevelTiles<'_, D, DOF, Mem, Sc>],
     req: &CheckpointRequest<'_>,
 ) -> Result<(), CheckpointError>
 where
-    R: Regime<f64, D>,
+    R: Regime<Sc, D>,
     Mem: MemorySpace,
+    Sc: BlockScalar,
     L: Link,
 {
     assert_eq!(plans.len(), levels.len(), "one plan per level");
@@ -429,7 +457,7 @@ where
         let mut ledgers: Vec<Vec<Vec<Entry>>> = plans
             .iter()
             .zip(levels)
-            .map(|(p, l)| build_ledger::<R, D, DOF, Mem>(p.plan, &l.grid, l.template(), budget, p.origin))
+            .map(|(p, l)| build_ledger::<R, D, DOF, Mem, Sc>(p.plan, &l.grid, l.template(), budget, p.origin))
             .collect();
         let admit = |ledgers: &mut Vec<Vec<Vec<Entry>>>, stream: &mut CheckpointStream, from: WorkerId, block: &Block<'_>| {
             let Some((li, di, _)) = datasets.get(block.dataset) else {
@@ -437,14 +465,14 @@ where
             };
             let local = Block { dataset: *di, tile: block.tile, start: block.start.clone(), count: block.count.clone(), data: block.data };
             let level_paths: Vec<String> = datasets.iter().filter(|(l, _, _)| l == li).map(|(_, _, p)| p.clone()).collect();
-            admit_block(&mut ledgers[*li], &level_paths, plans[*li].placement, stream, from, &local, budget)
+            admit_block::<Sc>(&mut ledgers[*li], &level_paths, plans[*li].placement, stream, from, &local, budget)
         };
         let me = fabric.me();
         for (li, (p, level)) in plans.iter().zip(levels).enumerate() {
             for (tile, view) in p.tile_ids.iter().zip(&level.tiles) {
-                let mut sink = |path: &str, start: &[usize], count: &[usize], data: &[f64]| {
+                let mut sink = |path: &str, start: &[usize], count: &[usize], data: &[Sc]| {
                     let mut bytes = Vec::new();
-                    encode_block::<D>(global_index(li, path) as u16, *tile, start, count, data, &mut bytes);
+                    encode_block::<D, Sc>(global_index(li, path) as u16, *tile, start, count, data, &mut bytes);
                     let block = decode_block::<D>(&bytes).expect("an encoded block decodes");
                     admit(&mut ledgers, &mut stream, me, &block).map_err(|e| IoError::Backend(e.to_string()))
                 };
@@ -493,13 +521,13 @@ where
         let mut sent_ok = true;
         for (li, (p, level)) in plans.iter().zip(levels).enumerate() {
             for (tile, view) in p.tile_ids.iter().zip(&level.tiles) {
-                let mut sink = |path: &str, start: &[usize], count: &[usize], data: &[f64]| {
+                let mut sink = |path: &str, start: &[usize], count: &[usize], data: &[Sc]| {
                     let this = index;
                     index += 1;
                     if req.drop_block == Some(this) {
                         return Ok(());
                     }
-                    encode_block::<D>(global_index(li, path) as u16, *tile, start, count, data, &mut bytes);
+                    encode_block::<D, Sc>(global_index(li, path) as u16, *tile, start, count, data, &mut bytes);
                     let repeats = if this == 0 && req.duplicate_first_block { 2 } else { 1 };
                     for _ in 0..repeats {
                         if let Err(e) = fabric.send_block(&bytes, req.deadline) {
@@ -559,23 +587,24 @@ impl AuditBasis {
 /// the audit runs before the checkpoint transaction opens, so a mismatch ends the session
 /// with no temporary created and no file published.
 #[allow(clippy::too_many_arguments)]
-pub fn audited_checkpoint<R, const D: usize, const DOF: usize, Mem, L>(
+pub fn audited_checkpoint<R, const D: usize, const DOF: usize, Mem, Sc, L>(
     fabric: &mut Fabric<L>,
     exchange: &crate::plan_exchange::PlanExchange<'_, D>,
     identity: &PhysicsIdentity,
-    level: &LevelTiles<'_, D, DOF, Mem>,
+    level: &LevelTiles<'_, D, DOF, Mem, Sc>,
     tile_ids: &[TileId],
     req: &CheckpointRequest<'_>,
     basis: AuditBasis,
 ) -> Result<AuditedCheckpointCost, CheckpointError>
 where
-    R: Regime<f64, D>,
+    R: Regime<Sc, D>,
     Mem: MemorySpace,
+    Sc: BlockScalar,
     L: Link,
 {
     let mut cost = AuditedCheckpointCost::default();
     if let AuditBasis::AfterStep(step) = basis.filter_audited(exchange.has_audits()) {
-        let stores: Vec<&crate::state::FieldStore<D, DOF, Mem, f64>> =
+        let stores: Vec<&crate::state::FieldStore<D, DOF, Mem, Sc>> =
             level.tiles.iter().map(|t| t.state).collect();
         let fields = crate::worker::field_lists(tile_ids, &stores, exchange.plan().n_tiles());
         cost.audit = exchange
@@ -593,7 +622,7 @@ where
             })?;
     }
     let clock = std::time::Instant::now();
-    distributed_checkpoint::<R, D, DOF, Mem, L>(
+    distributed_checkpoint::<R, D, DOF, Mem, Sc, L>(
         fabric,
         exchange.plan(),
         exchange.placement(),

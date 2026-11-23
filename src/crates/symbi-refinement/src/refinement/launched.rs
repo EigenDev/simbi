@@ -3003,7 +3003,7 @@ where
             tile_ids: &ids_by_level[level - 1],
         });
     }
-    distributed_checkpoint_levels::<R, D, DOF, Mem, L>(fabric, &level_plans, identity, &levels, req)
+    distributed_checkpoint_levels::<R, D, DOF, Mem, f64, L>(fabric, &level_plans, identity, &levels, req)
         .map_err(|e| checkpoint_err(format!("{e}")))
 }
 

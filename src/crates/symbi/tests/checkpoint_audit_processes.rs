@@ -196,7 +196,7 @@ fn run_worker(me: WorkerId, ckpt: &Path) -> Result<(), String> {
             duplicate_first_block: false,
             vote_no: false,
         };
-        let cost = audited_checkpoint::<NewtonianMhd, 2, 3, HostMemory, _>(
+        let cost = audited_checkpoint::<NewtonianMhd, 2, 3, HostMemory, _, _>(
             &mut fabric, &exchange, &identity, &level, &tiles, &req, AuditBasis::AfterStep(0),
         )
         .map_err(|e| match e {

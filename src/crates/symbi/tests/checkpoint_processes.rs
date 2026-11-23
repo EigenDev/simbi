@@ -310,7 +310,7 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
                 vote_no,
             };
             let before = fabric.buffer_bytes();
-            distributed_checkpoint::<Newtonian, 2, 2, HostMemory, _>(
+            distributed_checkpoint::<Newtonian, 2, 2, HostMemory, _, _>(
                 fabric, &plan, &placement, &identity, &level, &tiles, &req,
             )
             .map_err(|e| WorkerError::Checkpoint(e.to_string()))?;
