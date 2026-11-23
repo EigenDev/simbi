@@ -3639,7 +3639,7 @@ where
                     agreed.dt
                 }
                 Err(crate::driver::TimestepFailure::Invalid(bad)) => {
-                    halt = Some(crate::run_diagnostics::MarchHalt { iter: sh[0].iteration, time: t, dt_cfl: bad.value, dt_prev, step: None });
+                    halt = Some(crate::run_diagnostics::MarchHalt { iter: sh[0].iteration, time: t, dt_cfl: bad.value, dt_prev, step: None, panic: None });
                     break 'march;
                 }
                 Err(crate::driver::TimestepFailure::Collective(never)) => match never {},
@@ -3679,7 +3679,7 @@ where
                     crate::step_transaction::StepHalt::Timestep { dt, .. } => 0.5 * dt,
                     crate::step_transaction::StepHalt::Guard(_) | crate::step_transaction::StepHalt::Unrecoverable { .. } => f64::NAN,
                 };
-                halt = Some(crate::run_diagnostics::MarchHalt { iter: stores[0].iteration, time: t, dt_cfl, dt_prev, step: Some(step) });
+                halt = Some(crate::run_diagnostics::MarchHalt { iter: stores[0].iteration, time: t, dt_cfl, dt_prev, step: Some(step), panic: None });
                 break 'march;
             }
         };

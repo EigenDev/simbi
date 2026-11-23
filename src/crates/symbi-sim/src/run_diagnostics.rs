@@ -17,8 +17,8 @@ use crate::projection_ledger::ProjectionLedger;
 
 /// a march that stopped short of its final time: the root iteration and time its last state
 /// holds, the cfl estimate that failed (non-finite or non-positive; NaN when a root step halted)
-/// and the estimate before it, and the root step the retry guard or the timestep floor ended,
-/// with its evidence.
+/// and the estimate before it, the root step the retry guard or the timestep floor ended, with
+/// its evidence, and the message of a panic that ended a step outside a contained attempt.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarchHalt {
     pub iter: u64,
@@ -26,6 +26,9 @@ pub struct MarchHalt {
     pub dt_cfl: f64,
     pub dt_prev: f64,
     pub step: Option<crate::step_transaction::StepHalt>,
+    /// the payload of a panic caught around a step whose attempt held no restorable entry: the
+    /// stores hold the state the panic fired on, which no accepted step produced
+    pub panic: Option<String>,
 }
 
 impl MarchHalt {

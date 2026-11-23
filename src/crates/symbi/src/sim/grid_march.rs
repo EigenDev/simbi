@@ -373,7 +373,7 @@ where
         let (iter, time, prior) = (sims[0].iteration, sims[0].time, previous_cfl);
         // the halt of a march that stops on this step: a failed estimate carries the estimate, a
         // step the transaction ended carries the step
-        let halted = move |dt_cfl: f64, step: Option<symbi_sim::step_transaction::StepHalt>| MarchHalt { iter, time, dt_cfl, dt_prev: prior, step };
+        let halted = move |dt_cfl: f64, step: Option<symbi_sim::step_transaction::StepHalt>| MarchHalt { iter, time, dt_cfl, dt_prev: prior, step, panic: None };
         let dt = match agree_timestep(candidates, sims[0].max_dt, t_final - time, Ok::<f64, std::convert::Infallible>) {
             Ok(agreed) => {
                 previous_cfl = agreed.raw;
@@ -388,12 +388,27 @@ where
         };
         let guard = sims[0].retry_guard;
         let mut attempt = GridAttempt { sims: &mut *sims, kernels, schedule, devices, transport, axis_rings, restorable: false };
-        match take_root_step(&mut attempt, &guard, dt, time) {
-            Ok::<_, std::convert::Infallible>(RootStep::Accepted { .. }) => {}
-            Ok(RootStep::Halted(step)) => {
+        // a panic inside an attempt that holds a restorable entry ends in the transaction, which
+        // restores the entry and reports the step halted. a panic that leaves the transaction
+        // fired where no entry was held: the march halts on the state it fired on, which a
+        // restart refuses, and reports the message. the panic hook has printed it at its site
+        let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| take_root_step(&mut attempt, &guard, dt, time)));
+        match step {
+            Ok(Ok::<_, std::convert::Infallible>(RootStep::Accepted { .. })) => {}
+            Ok(Ok(RootStep::Halted(step))) => {
                 symbi_sim::guard_ledger::step_discard();
                 let _ = seen!();
                 return diagnostics(Some(halted(f64::NAN, Some(step))));
+            }
+            Err(payload) => {
+                symbi_sim::guard_ledger::step_discard();
+                let message = payload
+                    .downcast_ref::<&'static str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "panic with a non-string payload".to_string());
+                let _ = seen!();
+                return diagnostics(Some(MarchHalt { panic: Some(message), ..halted(f64::NAN, None) }));
             }
         }
         for sim in sims.iter_mut() {
