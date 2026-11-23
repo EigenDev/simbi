@@ -42,7 +42,15 @@ use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 use symbi_fabric::{Fabric, FabricError, Link, OpKind, WorkerId};
 use symbi_grid::Field;
+use symbi_algebra::OrderedNumeric;
+use symbi_carrier::Scalar;
 use symbi_xpu::{MemorySpace, with_device};
+
+/// a scalar a worker's tiles hold their fields in: the kernels compute in it and the exchange
+/// carries it
+pub trait WorkerScalar: Scalar + OrderedNumeric + crate::plan_exchange::WireScalar {}
+
+impl<S: Scalar + OrderedNumeric + crate::plan_exchange::WireScalar> WorkerScalar for S {}
 
 /// outcomes a test harness forces at a named step, outside the numerical path.
 #[derive(Debug, Clone, Default)]
@@ -515,8 +523,8 @@ pub fn reduce_stage_receipts<L: Link>(fabric: &mut Fabric<L>, retry: bool, deadl
 /// one exchange `op` of pass `round` at the iterative `point`: every axis phase of the plans,
 /// each waited to completion; the exchange's kind is `op`'s low bits
 #[allow(clippy::too_many_arguments)]
-pub fn exchange_pass<const D: usize, M, T, L>(
-    parts: &[PlanPart<'_, D, M>],
+pub fn exchange_pass<const D: usize, M, Sc, T, L>(
+    parts: &[PlanPart<'_, D, M, Sc>],
     transport: &T,
     fabric: &mut Fabric<L>,
     point: ExchangePoint,
@@ -529,7 +537,8 @@ pub fn exchange_pass<const D: usize, M, T, L>(
 ) -> Result<(), FabricError>
 where
     M: MemorySpace,
-    T: HaloTransport,
+    Sc: WorkerScalar,
+    T: HaloTransport<Sc>,
     L: Link,
 {
     let clock = Instant::now();
@@ -784,12 +793,12 @@ pub fn device_scope_refusal<const D: usize, const DOF: usize, M: symbi_xpu::Memo
 }
 
 /// `fields[tile][field]` for every held tile, in schema order; unheld tiles are empty.
-pub fn field_lists<'a, const D: usize, const DOF: usize, M: MemorySpace>(
+pub fn field_lists<'a, const D: usize, const DOF: usize, M: MemorySpace, Sc: WorkerScalar>(
     tiles: &[TileId],
-    stores: &[&'a FieldStore<D, DOF, M, f64>],
+    stores: &[&'a FieldStore<D, DOF, M, Sc>],
     n_tiles: usize,
-) -> Vec<Vec<&'a Field<f64, D, M>>> {
-    let mut lists: Vec<Vec<&'a Field<f64, D, M>>> = (0..n_tiles).map(|_| Vec::new()).collect();
+) -> Vec<Vec<&'a Field<Sc, D, M>>> {
+    let mut lists: Vec<Vec<&'a Field<Sc, D, M>>> = (0..n_tiles).map(|_| Vec::new()).collect();
     for (tile, store) in tiles.iter().zip(stores) {
         lists[tile.0 as usize] = plan_fields(store);
     }
@@ -798,10 +807,10 @@ pub fn field_lists<'a, const D: usize, const DOF: usize, M: MemorySpace>(
 
 /// one exchange point: every axis phase in plan order, each waited to completion.
 #[allow(clippy::too_many_arguments)]
-pub fn exchange_point<const D: usize, const DOF: usize, M, T, L>(
+pub fn exchange_point<const D: usize, const DOF: usize, M, Sc, T, L>(
     exchange: &PlanExchange<'_, D>,
     tiles: &[TileId],
-    stores: &[&FieldStore<D, DOF, M, f64>],
+    stores: &[&FieldStore<D, DOF, M, Sc>],
     n_tiles: usize,
     devices: &[i32],
     transport: &T,
@@ -814,7 +823,8 @@ pub fn exchange_point<const D: usize, const DOF: usize, M, T, L>(
 ) -> Result<(), FabricError>
 where
     M: MemorySpace,
-    T: HaloTransport,
+    Sc: WorkerScalar,
+    T: HaloTransport<Sc>,
     L: Link,
 {
     let fields = field_lists(tiles, stores, n_tiles);
@@ -908,22 +918,22 @@ where
 
 /// one plan's share of a phase several plans open together: the plan, the fields of the
 /// tiles it moves (in its schema order, indexed by its tile ids) and the device per tile
-pub struct PlanPart<'a, const D: usize, M: MemorySpace> {
+pub struct PlanPart<'a, const D: usize, M: MemorySpace, Sc = f64> {
     pub plan: &'a PlanExchange<'a, D>,
-    pub fields: &'a [Vec<&'a Field<f64, D, M>>],
+    pub fields: &'a [Vec<&'a Field<Sc, D, M>>],
     pub devices: &'a [i32],
     /// a fault injected into this worker's sends of the part, for the exactly-once gates
     pub fault: Option<StagingFault>,
     /// the fields the part writes, where they differ from the fields it reads
-    pub dst_fields: Option<&'a [Vec<&'a Field<f64, D, M>>]>,
+    pub dst_fields: Option<&'a [Vec<&'a Field<Sc, D, M>>]>,
 }
 
 /// one exchange point over several plans: every axis phase opens once with the union of
 /// the plans' sends and receives (the plans hold disjoint fabric id ranges), so two levels,
 /// or the root state and its conserved seed, move in one phase of the table
 #[allow(clippy::too_many_arguments)]
-pub fn exchange_point_plans<const D: usize, M, T, L>(
-    parts: &[PlanPart<'_, D, M>],
+pub fn exchange_point_plans<const D: usize, M, Sc, T, L>(
+    parts: &[PlanPart<'_, D, M, Sc>],
     transport: &T,
     fabric: &mut Fabric<L>,
     point: ExchangePoint,
@@ -934,7 +944,8 @@ pub fn exchange_point_plans<const D: usize, M, T, L>(
 ) -> Result<(), FabricError>
 where
     M: MemorySpace,
-    T: HaloTransport,
+    Sc: WorkerScalar,
+    T: HaloTransport<Sc>,
     L: Link,
 {
     // the kernels before the exchange complete on the clock of the compute that launched them
@@ -977,9 +988,9 @@ where
 /// `exchange_point` over a prepared field list (`fields[tile][field]` in the plan's schema
 /// order), for a plan over any field set (the conserved seed, a fine level's primitives)
 #[allow(clippy::too_many_arguments)]
-pub fn exchange_point_fields<const D: usize, M, T, L>(
+pub fn exchange_point_fields<const D: usize, M, Sc, T, L>(
     exchange: &PlanExchange<'_, D>,
-    fields: &[Vec<&Field<f64, D, M>>],
+    fields: &[Vec<&Field<Sc, D, M>>],
     devices: &[i32],
     transport: &T,
     fabric: &mut Fabric<L>,
@@ -991,7 +1002,8 @@ pub fn exchange_point_fields<const D: usize, M, T, L>(
 ) -> Result<(), FabricError>
 where
     M: MemorySpace,
-    T: HaloTransport,
+    Sc: WorkerScalar,
+    T: HaloTransport<Sc>,
     L: Link,
 {
     // the kernels before the exchange complete on the clock of the compute that launched them
@@ -1131,15 +1143,16 @@ pub fn decode_body_delta<const D: usize>(idx: usize, words: &[u64]) -> Result<sy
 /// negate the odd components of every polar ghost band this worker holds, after an antipodal
 /// exchange filled it with rotated interior copies and before the physical refill reads the
 /// band's edge. a plan without a seam has no band.
-pub fn flip_polar_bands<const D: usize, const DOF: usize, M, K>(
+pub fn flip_polar_bands<const D: usize, const DOF: usize, M, Sc, K>(
     exchange: &PlanExchange<'_, D>,
     tiles: &[TileId],
-    stores: &[&FieldStore<D, DOF, M, f64>],
+    stores: &[&FieldStore<D, DOF, M, Sc>],
     kernels: &[&K],
     devices: &[i32],
 ) where
     M: MemorySpace,
-    K: KernelSet<D, DOF, M, f64>,
+    Sc: WorkerScalar,
+    K: KernelSet<D, DOF, M, Sc>,
 {
     let plan = exchange.plan();
     let Some(seam) = plan.seam.as_ref() else {
@@ -1157,10 +1170,10 @@ pub fn flip_polar_bands<const D: usize, const DOF: usize, M, K>(
 /// audit the shared interface faces after the exchange `at`, booking the cost. a plan with
 /// no face field along a cut has nothing to audit and opens no phase.
 #[allow(clippy::too_many_arguments)]
-pub fn audit_point<const D: usize, const DOF: usize, M, L>(
+pub fn audit_point<const D: usize, const DOF: usize, M, Sc, L>(
     exchange: &PlanExchange<'_, D>,
     tiles: &[TileId],
-    stores: &[&FieldStore<D, DOF, M, f64>],
+    stores: &[&FieldStore<D, DOF, M, Sc>],
     n_tiles: usize,
     devices: &[i32],
     fabric: &mut Fabric<L>,
@@ -1172,6 +1185,7 @@ pub fn audit_point<const D: usize, const DOF: usize, M, L>(
 ) -> Result<(), WorkerError>
 where
     M: MemorySpace,
+    Sc: WorkerScalar,
     L: Link,
 {
     if !exchange.has_audits() {
@@ -1215,18 +1229,18 @@ pub fn fail<L: Link>(fabric: &mut Fabric<L>, err: WorkerError) -> WorkerError {
 /// worker's tiles, its pool, the operators its kernel sets hand over and what those operators
 /// declare they consume, with the operators themselves and the flux's declared inputs. what a
 /// stage adds is what each tile holds as the stage opens
-struct TileRun<const D: usize, const DOF: usize, M: MemorySpace> {
+struct TileRun<const D: usize, const DOF: usize, M: MemorySpace, Sc: WorkerScalar> {
     plan: crate::tile_schedule::TilePlan,
-    fluxes: Vec<crate::substrate_seam::FluxApart<D, DOF, M, f64>>,
-    updates: Vec<crate::substrate_seam::UpdateApart<D, DOF, M, f64>>,
-    recoveries: Vec<crate::substrate_seam::RecoveryApart<D, DOF, M, f64>>,
+    fluxes: Vec<crate::substrate_seam::FluxApart<D, DOF, M, Sc>>,
+    updates: Vec<crate::substrate_seam::UpdateApart<D, DOF, M, Sc>>,
+    recoveries: Vec<crate::substrate_seam::RecoveryApart<D, DOF, M, Sc>>,
     /// the inputs each tile's flux declares, checked against the stage order when the run
     /// settled; a stage checks them against what the tile holds
     flux_inputs: Vec<Vec<crate::stage_readiness::StageInput>>,
 }
 
-impl<const D: usize, const DOF: usize, M: MemorySpace> TileRun<D, DOF, M> {
-    fn settle<K: KernelSet<D, DOF, M, f64>>(stores: &[&FieldStore<D, DOF, M, f64>], kernels: &[&K], n_stages: usize) -> Self {
+impl<const D: usize, const DOF: usize, M: MemorySpace, Sc: WorkerScalar> TileRun<D, DOF, M, Sc> {
+    fn settle<K: KernelSet<D, DOF, M, Sc>>(stores: &[&FieldStore<D, DOF, M, Sc>], kernels: &[&K], n_stages: usize) -> Self {
         use crate::stage::{PhaseKind, STAGE_PIPELINE};
         use crate::stage_readiness::{Declined, StoreFacts, ready_at_its_place, ready_at_stage_open};
         use crate::tile_schedule::{Facts, held_in_tile_order, plan, request};
@@ -1282,14 +1296,15 @@ impl<const D: usize, const DOF: usize, M: MemorySpace> TileRun<D, DOF, M> {
 /// one stage of a worker's tiles: each tile folds on its device under the run's stage hook, the
 /// axis rings are assembled across the workers, the troubled flags cross the cuts at the stage's
 /// troubled exchange point, and every agreement is one vote of this worker over the fabric
-struct WorkerStage<'a, 'p, 'h, const D: usize, const DOF: usize, M, K, T, L>
+struct WorkerStage<'a, 'p, 'h, const D: usize, const DOF: usize, M, Sc, K, T, L>
 where
     M: MemorySpace,
-    K: KernelSet<D, DOF, M, f64>,
-    T: HaloTransport,
+    Sc: WorkerScalar,
+    K: KernelSet<D, DOF, M, Sc>,
+    T: HaloTransport<Sc>,
     L: Link,
 {
-    stores: &'a [&'a FieldStore<D, DOF, M, f64>],
+    stores: &'a [&'a FieldStore<D, DOF, M, Sc>],
     kernels: &'a [&'a K],
     tiles: &'a [TileId],
     devices: &'a [i32],
@@ -1297,7 +1312,7 @@ where
     transport: &'a T,
     fabric: &'a mut Fabric<L>,
     timing: &'a mut WorkerTiming,
-    stage_hook: &'a mut crate::decomp::TileStageHook<'h, D, DOF, M>,
+    stage_hook: &'a mut crate::decomp::TileStageHook<'h, D, DOF, M, Sc>,
     args: StageArgs,
     axis_rings: bool,
     n_cells: [usize; D],
@@ -1310,7 +1325,7 @@ where
     /// a test fault rejects this stage
     forced: bool,
     /// the run's tile schedule, settled at the first stage that asks
-    run: &'a mut Option<TileRun<D, DOF, M>>,
+    run: &'a mut Option<TileRun<D, DOF, M, Sc>>,
     /// whether this stage's face fluxes were computed that way
     fluxed_together: bool,
     /// whether this stage's conserved updates were made one tile to a pool thread
@@ -1322,11 +1337,12 @@ where
     recovered_together: bool,
 }
 
-impl<const D: usize, const DOF: usize, M, K, T, L> WorkerStage<'_, '_, '_, D, DOF, M, K, T, L>
+impl<const D: usize, const DOF: usize, M, Sc, K, T, L> WorkerStage<'_, '_, '_, D, DOF, M, Sc, K, T, L>
 where
     M: MemorySpace,
-    K: KernelSet<D, DOF, M, f64>,
-    T: HaloTransport,
+    Sc: WorkerScalar,
+    K: KernelSet<D, DOF, M, Sc>,
+    T: HaloTransport<Sc>,
     L: Link,
 {
     fn dev(&self, k: usize) -> i32 {
@@ -1334,11 +1350,12 @@ where
     }
 }
 
-impl<const D: usize, const DOF: usize, M, K, T, L> crate::collective_stage::StageCollective for WorkerStage<'_, '_, '_, D, DOF, M, K, T, L>
+impl<const D: usize, const DOF: usize, M, Sc, K, T, L> crate::collective_stage::StageCollective for WorkerStage<'_, '_, '_, D, DOF, M, Sc, K, T, L>
 where
     M: MemorySpace,
-    K: KernelSet<D, DOF, M, f64>,
-    T: HaloTransport,
+    Sc: WorkerScalar,
+    K: KernelSet<D, DOF, M, Sc>,
+    T: HaloTransport<Sc>,
     L: Link,
 {
     type Error = WorkerError;
@@ -1919,7 +1936,7 @@ where
     /// the slip run's plans beyond the state, on a run carrying a magnetic-slip body
     slip: Option<&'a SlipPlans<'a, D>>,
     /// the run's tile schedule, settled once and kept across the steps
-    tile_run: &'a mut Option<TileRun<D, DOF, M>>,
+    tile_run: &'a mut Option<TileRun<D, DOF, M, f64>>,
 }
 
 impl<const D: usize, const DOF: usize, M, K, T, L> WorkerRootAttempt<'_, '_, '_, '_, D, DOF, M, K, T, L>
@@ -2381,12 +2398,12 @@ pub fn guard_failure<L: Link>(
 /// minimum over the workers as its two 32-bit halves sent as the exact integers one above them
 /// (the minimum reduces over positive finite numbers); a worker whose own words differ from the
 /// minimum, or whose stores disagree among themselves, votes, and one vote refuses the session
-pub fn agree_retry_guard<const D: usize, const DOF: usize, M: MemorySpace, L: Link>(
-    stores: &[&FieldStore<D, DOF, M, f64>],
+pub fn agree_retry_guard<const D: usize, const DOF: usize, M: MemorySpace, Sc: WorkerScalar, L: Link>(
+    stores: &[&FieldStore<D, DOF, M, Sc>],
     fabric: &mut Fabric<L>,
     deadline: Duration,
 ) -> Result<(), WorkerError> {
-    let words = |s: &FieldStore<D, DOF, M, f64>| -> [u64; 6] {
+    let words = |s: &FieldStore<D, DOF, M, Sc>| -> [u64; 6] {
         let [kind, radius] = s.retry_exclusion.words();
         [
             u64::from(s.severe_streak),
@@ -3066,6 +3083,425 @@ where
     report.grant_high_water = (0..exchange.placement().workers)
         .map(|p| fabric.grants().high_water(WorkerId(p)))
         .collect();
+    let accepted = guard_scope.accepted();
+    report.troubled_cells = accepted.troubled_cells.total;
+    report.frozen_cells = accepted.frozen_cells.total;
+    Ok(report)
+}
+
+/// the attempts of one root step of the gas and the staggered field on a worker's tiles, in the
+/// fields' own precision: every held tile's retry snapshot, the stages agreed across the workers
+/// with the halos crossing at each stage's exchange point, and a rejection restoring every tile
+/// with the halos crossing again at the rollback point
+struct GridWorkerAttempt<'a, 's, 'p, const D: usize, const DOF: usize, M, Sc, K, T, L>
+where
+    M: MemorySpace,
+    Sc: WorkerScalar,
+    K: KernelSet<D, DOF, M, Sc>,
+    T: HaloTransport<Sc>,
+    L: Link,
+{
+    tiles: &'a [TileId],
+    stores: &'a mut [&'s mut FieldStore<D, DOF, M, Sc>],
+    kernels: &'a [&'a K],
+    devices: &'a [i32],
+    exchange: &'a PlanExchange<'p, D>,
+    transport: &'a T,
+    fabric: &'a mut Fabric<L>,
+    cfg: &'a WorkerConfig,
+    timing: &'a mut WorkerTiming,
+    report: &'a mut WorkerReport,
+    stages: &'a [(f64, f64)],
+    has_axis_rings: bool,
+    n_cells: [usize; D],
+    ring_len: u64,
+    iter: u64,
+    attempt: u16,
+    restorable: bool,
+    tile_run: &'a mut Option<TileRun<D, DOF, M, Sc>>,
+}
+
+impl<const D: usize, const DOF: usize, M, Sc, K, T, L> GridWorkerAttempt<'_, '_, '_, D, DOF, M, Sc, K, T, L>
+where
+    M: MemorySpace,
+    Sc: WorkerScalar,
+    K: KernelSet<D, DOF, M, Sc>,
+    T: HaloTransport<Sc>,
+    L: Link,
+{
+    /// the cut halos at `point`, the polar bands signed, the physical ghosts at the cut corners,
+    /// and the audit of every shared face `at` where the run audits every point
+    fn refresh(&mut self, point: ExchangePoint, at: AuditAt) -> Result<(), WorkerError> {
+        let (tiles, devices, kernels, deadline) = (self.tiles, self.devices, self.kernels, self.cfg.deadline);
+        let sh: Vec<&FieldStore<D, DOF, M, Sc>> = self.stores.iter().map(|s| &**s).collect();
+        exchange_point(self.exchange, tiles, &sh, devices.len(), devices, self.transport, self.fabric, point, self.iter, self.attempt, deadline, &mut self.timing.exchange)
+            .map_err(|e| fail(self.fabric, e.into()))?;
+        flip_polar_bands(self.exchange, tiles, &sh, kernels, devices);
+        for k in 0..sh.len() {
+            with_device(devices[tiles[k].0 as usize], || kernels[k].ghost_fill(sh[k]));
+        }
+        if self.cfg.audit_every_point {
+            audit_point(self.exchange, tiles, &sh, devices.len(), devices, self.fabric, at, self.iter, self.attempt, deadline, self.report).map_err(|e| fail(self.fabric, e))?;
+        }
+        Ok(())
+    }
+
+    /// the stages of the root step across the workers. returns whether the step stands
+    fn stages(&mut self, dt: f64) -> Result<bool, WorkerError> {
+        let (stages, iter, attempt) = (self.stages, self.iter, self.attempt);
+        for stage in stage_schedule(stages) {
+            let args = StageArgs {
+                dt,
+                a0: stage.a0,
+                ac: stage.ac,
+                stage: stage.index,
+                n_stages: stages.len(),
+                injection_weight: downstream_injection_weight(stages, stage.index),
+                allow_elision: false,
+                exit_fraction: crate::driver::stage_exit_fraction(stages, stage.index),
+            };
+            let agreed = {
+                let sh: Vec<&FieldStore<D, DOF, M, Sc>> = self.stores.iter().map(|s| &**s).collect();
+                let injected = self
+                    .cfg
+                    .injection
+                    .trouble_at
+                    .filter(|&(at_step, at_stage, _)| attempt == 0 && (at_step, at_stage) == (iter, stage.index))
+                    .map(|(_, _, cell)| std::array::from_fn(|ax| cell[ax]));
+                let mut level_stage = WorkerStage {
+                    stores: &sh,
+                    kernels: self.kernels,
+                    tiles: self.tiles,
+                    devices: self.devices,
+                    exchange: self.exchange,
+                    transport: self.transport,
+                    fabric: &mut *self.fabric,
+                    timing: &mut *self.timing,
+                    stage_hook: &mut |_, _, _, _| {},
+                    args,
+                    axis_rings: self.has_axis_rings,
+                    n_cells: self.n_cells,
+                    ring_len: self.ring_len,
+                    deadline: self.cfg.deadline,
+                    iter,
+                    attempt,
+                    injected,
+                    forced: attempt == 0 && self.cfg.injection.reject_at.contains(&(iter, stage.index)),
+                    run: &mut *self.tile_run,
+                    fluxed_together: false,
+                    updated_together: false,
+                    after_update: Vec::new(),
+                    recovered_together: false,
+                };
+                let agreed = crate::collective_stage::collective_stage(&mut level_stage)?;
+                let settled = level_stage.run.as_ref().map(|run| run.plan);
+                self.report.flux_stages_together += u64::from(level_stage.fluxed_together);
+                self.report.update_stages_together += u64::from(level_stage.updated_together);
+                self.report.recovery_stages_together += u64::from(level_stage.recovered_together);
+                if let Some(plan) = settled {
+                    self.report.tile_plan.get_or_insert(plan);
+                }
+                agreed
+            };
+            self.report.troubled_exchanges += u64::from(agreed.exchanged);
+            self.report.neighbor_corrections += agreed.neighbor_corrections;
+            if agreed.retry {
+                self.report.rejections += 1;
+                return Ok(false);
+            }
+            self.refresh(ExchangePoint::Stage(stage.index as u8), AuditAt::Stage(stage.index as u8))?;
+        }
+        Ok(true)
+    }
+}
+
+impl<const D: usize, const DOF: usize, M, Sc, K, T, L> crate::step_transaction::RootAttempt for GridWorkerAttempt<'_, '_, '_, D, DOF, M, Sc, K, T, L>
+where
+    M: MemorySpace,
+    Sc: WorkerScalar,
+    K: KernelSet<D, DOF, M, Sc>,
+    T: HaloTransport<Sc>,
+    L: Link,
+{
+    type Error = WorkerError;
+
+    fn rejectable(&mut self) -> bool {
+        self.kernels.iter().any(|k| k.fofc_active()) || self.cfg.injection.rejection_armed || !self.cfg.injection.reject_at.is_empty()
+    }
+
+    fn capture(&mut self, dt: f64, restorable: bool) -> Result<(), WorkerError> {
+        self.restorable = restorable;
+        let multistage = needs_step_snapshot(self.stages);
+        for k in 0..self.stores.len() {
+            let (store, kernel, dev) = (&*self.stores[k], self.kernels[k], self.devices[self.tiles[k].0 as usize]);
+            if restorable {
+                with_device(dev, || kernel.snapshot_retry(store));
+            }
+            if multistage {
+                with_device(dev, || kernel.snapshot(store));
+            }
+        }
+        for s in self.stores.iter_mut() {
+            s.dt = dt;
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, dt: f64) -> Result<bool, WorkerError> {
+        self.stages(dt)
+    }
+
+    fn evidence(&mut self, rejections: u32) -> Vec<String> {
+        // every worker books the agreed rejection with the evidence its own tiles hold
+        let mut evidence = Vec::new();
+        for (k, store) in self.stores.iter().enumerate() {
+            let site = format!("worker {}, tile {}, level 0", self.fabric.me().0, self.tiles[k].0);
+            evidence.extend(crate::retry_guard::take_evidence(&**store, &site, rejections));
+        }
+        evidence
+    }
+
+    fn restore(&mut self) -> Result<(), WorkerError> {
+        assert!(self.restorable, "a root step restored from an incomplete capture");
+        for k in 0..self.stores.len() {
+            let (store, kernel) = (&*self.stores[k], self.kernels[k]);
+            // a replay from anything but the step entry is another computation: every worker ends
+            // the session
+            if !kernel.field_rollback_is_complete(store) {
+                return Err(fail(self.fabric, WorkerError::Numerics("a step was rejected on a kernel set without a complete rollback snapshot; the replay cannot start from the step entry".into())));
+            }
+            with_device(self.devices[self.tiles[k].0 as usize], || kernel.restore_step(store));
+            store.reset_state_clock();
+        }
+        self.refresh(ExchangePoint::Rollback, AuditAt::Rollback)?;
+        self.attempt += 1;
+        Ok(())
+    }
+
+    fn severe_streak(&mut self) -> u32 {
+        self.stores[0].severe_streak
+    }
+
+    fn set_severe_streak(&mut self, streak: u32) {
+        for store in self.stores.iter_mut() {
+            store.severe_streak = streak;
+        }
+    }
+}
+
+/// evolve the gas and the staggered field of this worker's tiles, in the fields' own precision,
+/// from `cfg.start_time` until `cfg.t_final` or `cfg.max_steps`: the march of `evolve_worker` for
+/// stores that carry no tracers, bodies, mesh motion, excision or registered reductions, whose
+/// side-cars are double precision. the timestep, the stages' agreements, the troubled flags and
+/// every halo cross the workers as `evolve_worker` carries them, a halo's values in the element of
+/// its field. `on_primed` sees the primed state before the first step and `on_step` the state
+/// after every accepted step, each with the fabric, so a checkpoint runs there. the session stays
+/// open on return.
+#[allow(clippy::too_many_arguments)]
+pub fn evolve_grid_worker<const D: usize, const DOF: usize, M, Sc, K, T, L, F>(
+    tiles: &[TileId],
+    stores: &mut [&mut FieldStore<D, DOF, M, Sc>],
+    kernels: &[&K],
+    devices: &[i32],
+    exchange: &PlanExchange<'_, D>,
+    transport: &T,
+    fabric: &mut Fabric<L>,
+    cfg: &WorkerConfig,
+    on_primed: &mut dyn FnMut(&[&FieldStore<D, DOF, M, Sc>], &mut Fabric<L>) -> Result<(), WorkerError>,
+    mut on_step: F,
+) -> Result<WorkerReport, WorkerError>
+where
+    M: MemorySpace,
+    Sc: WorkerScalar,
+    K: KernelSet<D, DOF, M, Sc>,
+    T: HaloTransport<Sc>,
+    L: Link,
+    F: FnMut(u64, f64, &[&FieldStore<D, DOF, M, Sc>], &mut Fabric<L>) -> Result<ControlFlow<()>, WorkerError>,
+{
+    let n = stores.len();
+    assert!(n == tiles.len() && n == kernels.len(), "tiles, stores and kernel sets are parallel");
+    let n_tiles = devices.len();
+    let dev = |k: usize| devices[tiles[k].0 as usize];
+    macro_rules! shared {
+        () => {{
+            let sh: Vec<&FieldStore<D, DOF, M, Sc>> = stores.iter().map(|s| &**s).collect();
+            sh
+        }};
+    }
+    // the stores this march carries hold the gas and the staggered field alone
+    for store in stores.iter() {
+        let carried = if store.tracers.is_some() || store.continuous_tracers.is_some() {
+            Some("a tracer population")
+        } else if store.has_bodies() {
+            Some("immersed bodies")
+        } else if store.motion.a != 1.0 || store.motion.a_dot != 0.0 || store.motion_law.is_some() {
+            Some("a moving mesh")
+        } else if !store.censuses.is_empty() {
+            Some("a registered reduction")
+        } else {
+            None
+        };
+        if let Some(carried) = carried {
+            return Err(fail(fabric, WorkerError::Refused(format!("the grid worker march carries the gas and the staggered field alone; a store holds {carried}"))));
+        }
+    }
+    let deadline = cfg.deadline;
+    let mut timing = WorkerTiming::default();
+    let march_start = Instant::now();
+    let mut in_callback = Duration::ZERO;
+    let stages = cfg.timestepping.stages();
+    if exchange.table().stages() as usize != stages.len() || exchange.table().substeps() != 0 {
+        return Err(fail(
+            fabric,
+            WorkerError::Refused(format!("the phase table holds {} stages and {} substeps for a scheme of {} stages", exchange.table().stages(), exchange.table().substeps(), stages.len())),
+        ));
+    }
+    // whether any worker holds an edge on a coordinate axis, agreed once; the ring vector spans
+    // the whole grid of the plan's tiles
+    let n_cells: [usize; D] = std::array::from_fn(|ax| exchange.plan().tiles.iter().map(|t| (t.offset[ax] + t.interior[ax].size() as isize) as usize).max().unwrap_or(0));
+    let local_rings = {
+        let sh = shared!();
+        sh.iter().any(|s| !crate::axis_ring::axis_rings(*s).is_empty())
+    };
+    let has_axis_rings = fabric.collective(OpKind::Any, u64::from(local_rings), deadline).map_err(|e| fail(fabric, e.into()))? != 0;
+    let ring_len = {
+        let sh = shared!();
+        sh.first().map_or(0, |s| crate::axis_ring::ring_vector_len(n_cells, s.geom.coords))
+    };
+    let mut report = WorkerReport::default();
+    // prime: primitives and physical ghosts, the cut halos, the physical ghosts again at the cut
+    // corners, the audit of every shared face as the workers seeded it, then the
+    // initial-condition check. a resumed tile keeps the primitives its checkpoint stored
+    {
+        let sh = shared!();
+        for k in 0..n {
+            with_device(dev(k), || {
+                if !sh[k].primitives_loaded {
+                    kernels[k].c2p(sh[k]);
+                }
+                kernels[k].ghost_fill(sh[k]);
+            });
+        }
+        exchange_point(exchange, tiles, &sh, n_tiles, devices, transport, fabric, ExchangePoint::Prime, 0, 0, deadline, &mut timing.exchange).map_err(|e| fail(fabric, e.into()))?;
+        flip_polar_bands(exchange, tiles, &sh, kernels, devices);
+        for k in 0..n {
+            with_device(dev(k), || kernels[k].ghost_fill(sh[k]));
+        }
+        audit_point(exchange, tiles, &sh, n_tiles, devices, fabric, AuditAt::Prime, 0, 0, deadline, &mut report).map_err(|e| fail(fabric, e))?;
+        crate::decomp::drain_devices::<M>(devices);
+        for (k, store) in sh.iter().enumerate() {
+            let err = crate::hydro_ops::scan_c2p_errors(store);
+            if err.is_err() {
+                return Err(fail(fabric, WorkerError::Numerics(format!("c2p failed on initial conditions (tile {:?}): {err}", tiles[k]))));
+            }
+        }
+    }
+    {
+        let sh = shared!();
+        let clock = Instant::now();
+        let primed = on_primed(&sh, fabric);
+        in_callback += clock.elapsed();
+        primed.map_err(|e| fail(fabric, e))?;
+    }
+    let guard_scope = crate::guard_ledger::open_scope();
+    // every worker resumes the same retry guard: the streak a checkpoint recorded and the
+    // configured thresholds
+    {
+        let sh = shared!();
+        agree_retry_guard(&sh, fabric, deadline).map_err(|e| fail(fabric, e))?;
+    }
+    let mut t = cfg.start_time;
+    let mut iter: u64 = 0;
+    let mut tile_run = None;
+    while t < cfg.t_final && (cfg.max_steps == 0 || stores[0].iteration < cfg.max_steps) {
+        // every tile's candidate is judged before the fold, then the fabric minimum over the workers
+        let (candidates, max_dt) = {
+            let sh = shared!();
+            let candidates: Vec<f64> = (0..n)
+                .map(|k| {
+                    let candidate = with_device(dev(k), || kernels[k].cfl(sh[k]));
+                    if k == 0 && cfg.injection.invalid_cfl_at == Some(iter) { f64::NAN } else { candidate }
+                })
+                .collect();
+            (candidates, sh[0].max_dt)
+        };
+        let agreed = agree_worker_timestep(candidates, max_dt, cfg.t_final - t, fabric, deadline, &mut timing.collectives).map_err(|e| fail(fabric, e))?;
+        let mut dt = match agreed {
+            AgreedStep::Step(agreed) => agreed.dt,
+            AgreedStep::Halt(Some(bad)) => {
+                report.halt = Some(format!("invalid CFL candidate {:e} on tile {:?} at iter {iter} (time {t:.4e})", bad.value, tiles[bad.index]));
+                break;
+            }
+            AgreedStep::Halt(None) => {
+                report.halt = Some(format!("an invalid CFL candidate on another worker at iter {iter} (time {t:.4e})"));
+                break;
+            }
+        };
+        if let Some((at, bits)) = cfg.injection.cap_dt_at {
+            if at == iter {
+                dt = dt.min(f64::from_bits(bits));
+            }
+        }
+        let guard = stores[0].retry_guard;
+        let mut root = GridWorkerAttempt {
+            tiles,
+            stores: &mut *stores,
+            kernels,
+            devices,
+            exchange,
+            transport,
+            fabric: &mut *fabric,
+            cfg,
+            timing: &mut timing,
+            report: &mut report,
+            stages,
+            has_axis_rings,
+            n_cells,
+            ring_len,
+            iter,
+            attempt: 0,
+            restorable: false,
+            tile_run: &mut tile_run,
+        };
+        let step = crate::step_transaction::take_root_step(&mut root, &guard, dt, t)?;
+        drop(root);
+        let dt = match step {
+            crate::step_transaction::RootStep::Accepted { dt } => dt,
+            // the halted step left every store at its entry, on every worker alike
+            crate::step_transaction::RootStep::Halted(crate::step_transaction::StepHalt::Guard(failure)) => {
+                report.halt = Some(guard_failure(fabric, failure, &cfg.injection, deadline)?);
+                report.halt_from_step = true;
+                break;
+            }
+            crate::step_transaction::RootStep::Halted(crate::step_transaction::StepHalt::Timestep { detail, .. } | crate::step_transaction::StepHalt::Unrecoverable { detail }) => {
+                report.halt = Some(detail);
+                report.halt_from_step = true;
+                break;
+            }
+        };
+        // the stores stand on a fixed mesh: each clock advances by the accepted timestep
+        for s in stores.iter_mut() {
+            (s.time, s.iteration) = advance_clock(s.time, s.iteration, dt);
+        }
+        (t, iter) = advance_clock(t, iter, dt);
+        report.steps = iter;
+        report.time = t;
+        report.dt_sequence.push(dt);
+        let sh = shared!();
+        let clock = Instant::now();
+        let flow = on_step(iter, t, &sh, fabric);
+        in_callback += clock.elapsed();
+        match flow {
+            Ok(ControlFlow::Continue(())) => {}
+            Ok(ControlFlow::Break(())) => break,
+            Err(e) => return Err(fail(fabric, e)),
+        }
+    }
+    timing.march = march_start.elapsed();
+    timing.callback = in_callback;
+    timing.compute = timing.march.saturating_sub(timing.collectives + timing.exchange + in_callback);
+    report.timing = timing;
+    report.grant_high_water = (0..exchange.placement().workers).map(|p| fabric.grants().high_water(WorkerId(p))).collect();
     let accepted = guard_scope.accepted();
     report.troubled_cells = accepted.troubled_cells.total;
     report.frozen_cells = accepted.frozen_cells.total;
