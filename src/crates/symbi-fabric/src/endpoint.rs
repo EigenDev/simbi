@@ -985,6 +985,7 @@ impl<L: Link> Fabric<L> {
             loop {
                 let mut inbox = std::mem::take(&mut self.inbox);
                 let polled = self.link.poll(self.me, &mut inbox);
+                let awaited = self.collective.result.is_none();
                 let result = match polled {
                     Ok(Some((from, header))) => self.handle(from, header, &inbox).map(|()| true),
                     Ok(None) => Ok(false),
@@ -996,6 +997,12 @@ impl<L: Link> Fabric<L> {
                         taken = true;
                         self.stats.transitions += 1;
                         if self.blocks.staged.is_some() {
+                            return Ok(());
+                        }
+                        // the frame that completes the pending collective ends the call: the
+                        // caller takes the result, and whatever its sender sent or did after it,
+                        // an abort or a close of the stream, is met by the next call
+                        if awaited && self.collective.result.is_some() {
                             return Ok(());
                         }
                     }
@@ -1989,6 +1996,13 @@ impl<L: Link> Fabric<L> {
     /// tell every peer this worker is terminating. best effort: a peer already gone is not
     /// an error here, since the session is ending either way.
     pub fn abort(&mut self, detail: &str) {
+        // the link carries payloads up to its bound: a longer reason travels as its leading
+        // part, cut at a character boundary
+        let mut fits = detail.len().min(self.link.max_payload());
+        while !detail.is_char_boundary(fits) {
+            fits -= 1;
+        }
+        let detail = &detail[..fits];
         let header = Header {
             kind: Kind::Abort,
             session: self.session,
