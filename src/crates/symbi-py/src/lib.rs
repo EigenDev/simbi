@@ -10019,6 +10019,19 @@ fn single_precision_refusal(cfg: &Config) -> Option<String> {
     None
 }
 
+/// why launched workers run a single-precision request the one-host run admits in f64, or
+/// `None` on the spacetimes whose single-precision workers are held to the one-grid run by two
+/// processes: flat space, and the schwarzschild hole on the three-dimensional kerr-schild box,
+/// the one curved chart `single_precision_refusal` admits beside the spinning hole's
+fn worker_precision_refusal(spacetime: &str) -> Option<String> {
+    if matches!(spacetime, "minkowski" | "schwarzschild_ks") {
+        return None;
+    }
+    Some(format!(
+        "field_precision = f32 on launched workers on the {spacetime} spacetime: single-precision workers hold a flat cartesian grid or the schwarzschild kerr-schild box; this combination runs in f64, or in f32 on one host"
+    ))
+}
+
 /// the switch that admits single-precision fields on a device build, within `device_precision_refusal`
 const SINGLE_PRECISION_DEVICE_SWITCH: &str = "SIMBI_F32_DEVICE";
 
@@ -12958,6 +12971,7 @@ fn axis_maps_any(cfg: &Config) -> bool {
 fn validate_launch_scope(cfg: &Config, workers: usize) -> Result<(), String> {
     let refused = |what: &str| Err(format!("{what} is outside the distributed first release"));
     // single-precision workers hold the grids the single-precision run holds, on a flat spacetime
+    // or around a schwarzschild hole
     if field_precision_of(cfg)? == FieldPrecision::Single {
         if cfg!(feature = "gpu") {
             return Err("field_precision = f32 on launched workers of a device build: the device halo transports carry f64 fields; single-precision workers run on a host build".to_string());
@@ -12965,8 +12979,8 @@ fn validate_launch_scope(cfg: &Config, workers: usize) -> Result<(), String> {
         if let Some(refusal) = single_precision_refusal(cfg) {
             return Err(refusal);
         }
-        if cfg.spacetime != "minkowski" {
-            return Err(format!("field_precision = f32 on launched workers on the {} spacetime: single-precision workers hold a flat cartesian grid; this combination runs in f64, or in f32 on one host", cfg.spacetime));
+        if let Some(refusal) = worker_precision_refusal(&cfg.spacetime) {
+            return Err(refusal);
         }
     }
     if !matches!(cfg.regime.as_str(), "newtonian" | "rhd" | "isothermal" | "nmhd" | "imhd" | "rmhd") {
@@ -15221,11 +15235,11 @@ fn run_worker_process(
             return Err("field_precision = f32 on launched workers reads the whole grid's rows; rows held tile by tile are double-precision tiles'".to_string());
         }
         macro_rules! narrow_tiles {
-            ($regime:expr, $regime_ty:ty) => {{
+            ($regime:expr, $regime_ty:ty, $geom:expr, $geom_ty:ty) => {{
                 let mut tiles = Vec::with_capacity(mine.len());
                 for &flat in &mine {
                     let place = whole.place(&partition, unflatten(flat, counts));
-                    let sim = magnetized_state!(cfg, prims, bufs, $regime, $regime_ty, $d, Cartesian, Cartesian, f32, &whole, &place);
+                    let sim = magnetized_state!(cfg, prims, bufs, $regime, $regime_ty, $d, $geom, $geom_ty, f32, &whole, &place);
                     let kernels = sim
                         .substrate()
                         .theta(build_theta(cfg))
@@ -15238,9 +15252,21 @@ fn run_worker_process(
                 grid_worker_session(cfg, launch, fault, drained, built, &partition, placement, &topology, me, &mine, &offsets, tiles)
             }};
         }
+        // the schwarzschild hole on the three-dimensional kerr-schild box: each tile's kernels
+        // evaluate the metric at the whole grid's coordinates of its cells, the mass in the
+        // fields' precision
+        macro_rules! narrow_box {
+            (3) => {
+                narrow_tiles!(Rmhd, Rmhd, SchwarzschildKSCartesian { mass: cfg.schwarzschild_mass as f32 }, SchwarzschildKSCartesian<f32>)
+            };
+            ($other:tt) => {
+                Err(format!("field_precision = f32 on launched workers on the {} spacetime in {} dimensions runs in f64", cfg.spacetime, $other))
+            };
+        }
         return match (cfg.regime.as_str(), cfg.spacetime.as_str()) {
-            ("rmhd", "minkowski") => narrow_tiles!(Rmhd, Rmhd),
-            ("nmhd", "minkowski") => narrow_tiles!(NewtonianMhd, NewtonianMhd),
+            ("rmhd", "minkowski") => narrow_tiles!(Rmhd, Rmhd, Cartesian, Cartesian),
+            ("nmhd", "minkowski") => narrow_tiles!(NewtonianMhd, NewtonianMhd, Cartesian, Cartesian),
+            ("rmhd", "schwarzschild_ks") => narrow_box!($d),
             (regime, spacetime) => Err(format!("field_precision = f32 on launched workers with the {regime} regime on the {spacetime} spacetime runs in f64")),
         };
     }
@@ -16691,6 +16717,19 @@ mod device_precision_tests {
             let refusal = device_precision_refusal(regime, dims, spacetime, devices, true).unwrap_or_else(|| panic!("{regime} {dims}D {spacetime} on {devices} admitted"));
             assert!(refusal.contains(named) && refusal.contains("runs in f64"), "{refusal}");
         }
+    }
+}
+
+#[cfg(test)]
+mod worker_precision_tests {
+    use super::worker_precision_refusal;
+
+    #[test]
+    fn single_precision_workers_hold_flat_space_and_the_schwarzschild_box() {
+        assert!(worker_precision_refusal("minkowski").is_none());
+        assert!(worker_precision_refusal("schwarzschild_ks").is_none());
+        let spinning = worker_precision_refusal("kerr_ks").expect("the spinning hole on single-precision workers");
+        assert!(spinning.contains("the kerr_ks spacetime") && spinning.contains("runs in f64"), "{spinning}");
     }
 }
 
