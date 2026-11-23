@@ -17,14 +17,20 @@
 #   file the device wrote stores the conserved state, the saved primitives and
 #   the staggered faces in the run's precision and names it
 # - seed and first recovery: the initial file of the device holds the host's
-#   seeded faces bit for bit and its recovered state to one step's rounding
-# - timestep: at each scheduled checkpoint the two runs stand at the same
-#   accepted step and time, and their timesteps agree to the steps' rounding
-# - update, faces: at each scheduled checkpoint and at the end time the gas
-#   and the staggered faces of the device stand on the host's to the rounding
-#   a step commits, summed over the steps, with the largest difference, its
-#   dataset and its cell recorded; each run's face divergence, computed here
-#   from the stored faces, is at roundoff
+#   seeded faces in type, shape and bytes, and its recovered state to one
+#   step's rounding
+# - timestep: the two backends choose their own timesteps, so their accepted
+#   step counts and accumulated times are compared as a drift: at each
+#   scheduled checkpoint the counts stand within one step, and where they are
+#   equal the times and the timesteps agree to the steps' rounding
+# - update, faces: fields are compared across the backends at matched physical
+#   times, the end times both runs land on exactly: a short pair of runs and
+#   the long pair. there the gas and the staggered faces of the device stand
+#   on the host's to the rounding a step commits, summed over the steps, with
+#   the largest difference, its dataset and its cell recorded. every value on
+#   either side is finite, and a dataset the host holds at zero is measured
+#   over the largest magnitude of its part. each run's face divergence,
+#   computed here from the stored faces, is at roundoff in every file
 # - restart: the first scheduled checkpoint the device wrote resumes on the
 #   device to the uninterrupted device run's clock, face bits and state bits.
 #   both arms hold the same checkpoint schedule, so neither takes a step the
@@ -49,8 +55,9 @@ pytestmark = [pytest.mark.simulation, ph.gpu_only]
 
 SWITCH = "SIMBI_F32_DEVICE"
 RESOLUTION = (24, 20)
-# two scheduled checkpoints fall inside the run
+# two scheduled checkpoints fall inside the long run; the short run ends on the first
 END_TIME, INTERVAL = "0.25", "0.1"
+EARLY_TIME = "0.1"
 DTYPE = {"f32": np.float32, "f64": np.float64}
 # the operators of one stage that run as device kernels on a magnetized plane, at the least: the
 # flux along each axis, the edge EMF, the curl, the conserved update and the recovery
@@ -78,8 +85,8 @@ print("HALO_STRIPS", backend.halo_strip_count() - strips)
 """ % RESOLUTION
 
 
-def run(out: Path, mode: str, precision: str, checkpoint: Path | None = None, switch: bool = True, tiles: int = 1, check: bool = True):
-    """the vortex to `END_TIME` on the backend `mode` with its fields in `precision` ("stored"
+def run(out: Path, mode: str, precision: str, checkpoint: Path | None = None, switch: bool = True, tiles: int = 1, check: bool = True, end: str = END_TIME):
+    """the vortex to `end` on the backend `mode` with its fields in `precision` ("stored"
     resumes in the checkpoint's): the process, and what it reported of itself: the device kernels
     it launched, the halo strips it handed to a transport, and its identity line"""
     env = {name: value for name, value in ph.environment().items() if name != SWITCH}
@@ -88,7 +95,7 @@ def run(out: Path, mode: str, precision: str, checkpoint: Path | None = None, sw
     if tiles > 1:
         # the logical devices fold onto the visible gpu, so the request reaches the precision's own admission
         env["SYMBI_GPU_OVERSUBSCRIBE"] = "1"
-    args = [str(out), mode, precision, END_TIME, INTERVAL, str(tiles)] + ([str(checkpoint)] if checkpoint is not None else [])
+    args = [str(out), mode, precision, end, INTERVAL, str(tiles)] + ([str(checkpoint)] if checkpoint is not None else [])
     done = ph.python(ph.snippet_args(SNIPPET, *args), f"{mode} {precision}", timeout=900, env=env, check=check)
     seen = {}
     for name, pattern in (("launches", LAUNCHES), ("strips", STRIPS)):
@@ -151,21 +158,48 @@ PARTS = {"gas": lambda name: "/magnetic/" not in name, "faces": lambda name: "/m
 
 
 def gap(got: Path, want: Path, part: str) -> tuple[float, str, tuple]:
-    """the largest difference between two files' datasets of `part`, each over its dataset's
-    largest magnitude, with the dataset and the index holding it"""
+    """the largest difference between two files' datasets of `part`, with the dataset and the
+    index holding it. each dataset is measured over the reference's largest magnitude in it, and
+    a dataset the reference holds at zero over the largest magnitude of the part, so a value
+    grown where the reference has none is measured on the scale of its neighbors. a value on
+    either side that is not finite is an infinite difference, named with its side"""
     a, b = fields(got), fields(want)
     assert sorted(a) == sorted(b), f"datasets {sorted(a)} against {sorted(b)}"
-    names = [name for name in a if PARTS[part](name)]
+    names = sorted(name for name in a if PARTS[part](name))
     assert names, f"no dataset of the {part} in {sorted(a)}"
-    worst = (0.0, "", ())
     for name in names:
         assert a[name].shape == b[name].shape, f"{name} is {a[name].shape} against {b[name].shape}"
-        scale = float(np.abs(b[name]).max())
-        if scale > 0.0:
-            apart = np.abs(a[name].astype(np.float64) - b[name].astype(np.float64)) / scale
-            at = np.unravel_index(int(apart.argmax()), apart.shape)
-            worst = max(worst, (float(apart[at]), name, tuple(int(i) for i in at)))
+        for side, data in (("candidate", a[name]), ("reference", b[name])):
+            wild = np.argwhere(~np.isfinite(data))
+            if len(wild):
+                return (float("inf"), f"{name} (not finite in the {side})", tuple(int(ii) for ii in wild[0]))
+    part_scale = max(float(np.abs(b[name]).max()) for name in names)
+    worst = (0.0, "", ())
+    for name in names:
+        scale = float(np.abs(b[name]).max()) or part_scale or 1.0
+        apart = np.abs(a[name].astype(np.float64) - b[name].astype(np.float64)) / scale
+        at = np.unravel_index(int(apart.argmax()), apart.shape)
+        if float(apart[at]) > worst[0]:
+            worst = (float(apart[at]), name, tuple(int(ii) for ii in at))
     return worst
+
+
+def unlike_bits(got: Path, want: Path, part: str) -> str | None:
+    """the first dataset of `part` the two files hold differently in type, shape or bytes, with
+    the first index that differs; nothing when every dataset of the part is the same bits"""
+    a, b = fields(got), fields(want)
+    assert sorted(a) == sorted(b), f"datasets {sorted(a)} against {sorted(b)}"
+    names = sorted(name for name in a if PARTS[part](name))
+    assert names, f"no dataset of the {part} in {sorted(a)}"
+    for name in names:
+        if a[name].dtype != b[name].dtype or a[name].shape != b[name].shape:
+            return f"{name} is {a[name].dtype}{a[name].shape} against {b[name].dtype}{b[name].shape}"
+        if a[name].tobytes() != b[name].tobytes():
+            width = a[name].dtype.itemsize
+            unlike = np.frombuffer(a[name].tobytes(), dtype=f"V{width}") != np.frombuffer(b[name].tobytes(), dtype=f"V{width}")
+            at = tuple(int(ii) for ii in np.unravel_index(int(unlike.argmax()), a[name].shape))
+            return f"{name} differs in {int(unlike.sum())} of {a[name].size} values, the first at {list(at)}: {a[name][at]!r} against {b[name][at]!r}"
+    return None
 
 
 def step_size(path: Path) -> float:
@@ -179,21 +213,43 @@ def initial(out: Path) -> Path:
     return found[0]
 
 
-def measure(root: Path, precision: str, device: str = "gpu", host: str = "cpu") -> dict:
-    """the runs of one precision on the backend `device` and on `host`, and what each rung of
-    the comparison measured: the runs' own reports, and at the initial file, each scheduled
-    checkpoint and the end time the two clocks, the timesteps, the largest gas and face
-    differences with their place, and each run's face divergence. the first scheduled checkpoint
-    of the device run is resumed on the device"""
-    _, on_device = run(root / "device", device, precision)
-    _, on_host = run(root / "host", host, precision)
+RUNS = ("device", "host", "resumed", "early device", "early host")
+
+
+def launch(root: Path, precision: str, device: str = "gpu", host: str = "cpu") -> dict:
+    """the runs of one precision and what each reported of itself: the long pair on the backend
+    `device` and on `host`, the first scheduled checkpoint of the long device run resumed on the
+    device, and the short pair ending at `EARLY_TIME`"""
+    reports = {"device": run(root / "device", device, precision)[1], "host": run(root / "host", host, precision)[1]}
     marks = {name: scheduled(root / name) for name in ("device", "host")}
     assert len(marks["device"]) == len(marks["host"]) == 2, f"scheduled checkpoints: {[p.name for p in marks['device']]} and {[p.name for p in marks['host']]}"
-    _, resumed = run(root / "resumed", device, "stored", checkpoint=marks["device"][0])
-    rungs = {}
-    files = [("initial", initial), ("first checkpoint", lambda out: scheduled(out)[0]), ("second checkpoint", lambda out: scheduled(out)[1]), ("end", final)]
-    for label, pick in files:
-        dev, ref = pick(root / "device"), pick(root / "host")
+    reports["resumed"] = run(root / "resumed", device, "stored", checkpoint=marks["device"][0])[1]
+    reports["early device"] = run(root / "early_device", device, precision, end=EARLY_TIME)[1]
+    reports["early host"] = run(root / "early_host", host, precision, end=EARLY_TIME)[1]
+    return {"precision": precision, "root": root, **reports}
+
+
+# the files the two backends are compared at. the matched ones stand at one physical time in both
+# runs by construction; a scheduled checkpoint stands where each run's own timesteps carried it
+MATCHED = {
+    "initial": ("device", "host", lambda out: initial(out)),
+    f"matched t = {EARLY_TIME}": ("early_device", "early_host", lambda out: final(out)),
+    f"matched t = {END_TIME}": ("device", "host", lambda out: final(out)),
+}
+DRIFTING = {
+    "first checkpoint": ("device", "host", lambda out: scheduled(out)[0]),
+    "second checkpoint": ("device", "host", lambda out: scheduled(out)[1]),
+}
+EARLY, END = f"matched t = {EARLY_TIME}", f"matched t = {END_TIME}"
+
+
+def survey(seen: dict) -> dict:
+    """what the files of `launch` hold at each rung: the two clocks, the timesteps, the largest
+    gas and face differences with their place, the first face bits that differ, each run's face
+    divergence, and the width the device file stores and names"""
+    root, rungs = seen["root"], {}
+    for label, (device, host, pick) in {**MATCHED, **DRIFTING}.items():
+        dev, ref = pick(root / device), pick(root / host)
         rungs[label] = {
             "device": dev,
             "host": ref,
@@ -201,21 +257,29 @@ def measure(root: Path, precision: str, device: str = "gpu", host: str = "cpu") 
             "dt": (step_size(dev), step_size(ref)),
             "gas": gap(dev, ref, "gas"),
             "faces": gap(dev, ref, "faces"),
+            "face bits": unlike_bits(dev, ref, "faces"),
             "divergence": (divergence(dev), divergence(ref)),
             "stored": sorted({str(data.dtype) for data in fields(dev).values()}),
             "named": named(dev),
         }
-    return {"precision": precision, "device": on_device, "host": on_host, "resumed": resumed, "rungs": rungs, "resumed_final": final(root / "resumed"), "root": root}
+    return {**seen, "rungs": rungs, "resumed_final": final(root / "resumed")}
+
+
+def measure(root: Path, precision: str, device: str = "gpu", host: str = "cpu") -> dict:
+    return survey(launch(root, precision, device, host))
 
 
 def record(seen: dict) -> str:
     lines = [f"DEVICE PRECISION {seen['precision']} (files under {seen['root']})"]
-    for name in ("device", "host", "resumed"):
+    for name in RUNS:
         lines.append(f"  {name}: launches {seen[name]['launches']}, halo strips {seen[name]['strips']}, {seen[name]['identity']}")
     for label, rung in seen["rungs"].items():
+        (taken, time), (host_taken, host_time) = rung["clock"]
+        kind = "clocks drift" if label in DRIFTING else "clocks"
         lines.append(
-            f"  {label}: clocks {rung['clock'][0]} / {rung['clock'][1]}, dt {rung['dt'][0]:.9e} / {rung['dt'][1]:.9e}, gas {rung['gas'][0]:.3e} at {rung['gas'][1]}{list(rung['gas'][2])}, "
-            f"faces {rung['faces'][0]:.3e} at {rung['faces'][1]}{list(rung['faces'][2])}, divergence {rung['divergence'][0]:.3e} / {rung['divergence'][1]:.3e}, stored {rung['stored']} named {rung['named']}"
+            f"  {label}: {kind} {rung['clock'][0]} / {rung['clock'][1]} (steps {taken - host_taken:+d}, time {time - host_time:+.3e}), dt {rung['dt'][0]:.9e} / {rung['dt'][1]:.9e}, "
+            f"gas {rung['gas'][0]:.3e} at {rung['gas'][1]}{list(rung['gas'][2])}, faces {rung['faces'][0]:.3e} at {rung['faces'][1]}{list(rung['faces'][2])}, "
+            f"divergence {rung['divergence'][0]:.3e} / {rung['divergence'][1]:.3e}, stored {rung['stored']} named {rung['named']}"
         )
     return "\n".join(lines)
 
@@ -225,19 +289,21 @@ def judge(seen: dict, on_a_device: bool = True) -> None:
     `on_a_device` false judges two host runs: the mechanics of the comparison, with no launch"""
     precision, rungs = seen["precision"], seen["rungs"]
     epsilon = float(np.finfo(DTYPE[precision]).eps)
-    end = rungs["end"]
+    end = rungs[END]
     steps = end["clock"][0][0]
-    source = {name: dict(part.split("=", 1) for part in (seen[name]["identity"] or "").split(" ")[:4] if "=" in part) for name in ("device", "host", "resumed")}
+    source = {name: dict(part.split("=", 1) for part in (seen[name]["identity"] or "").split(" ")[:4] if "=" in part) for name in RUNS}
     assert all(source[name].get("source") for name in source) and len({source[name]["source"] for name in source}) == 1, f"[identity] the runs' extensions are built from {source}"
     assert source["device"]["precision"] == precision, f"[identity] the device run was asked for {source['device']}"
-    # every stage of every step launches its operators on the device, and the host run launches none
+    # every stage of every step launches its operators on the device, and the host runs launch none
     floor = STAGE_KERNELS * STAGES * steps
     if on_a_device:
         assert seen["device"]["launches"] is not None and seen["device"]["launches"] >= floor, f"[dispatch] {precision}: {seen['device']['launches']} device launches over {steps} steps, under {floor}"
-        assert seen["resumed"]["launches"] is not None and seen["resumed"]["launches"] > 0, f"[dispatch] {precision}: the resumed run launched {seen['resumed']['launches']} device kernels"
-    assert seen["host"]["launches"] == 0, f"[dispatch] {precision}: the host run launched {seen['host']['launches']} device kernels"
+        for name in ("resumed", "early device"):
+            assert seen[name]["launches"] is not None and seen[name]["launches"] > 0, f"[dispatch] {precision}: the {name} run launched {seen[name]['launches']} device kernels"
+    for name in ("host", "early host"):
+        assert seen[name]["launches"] == 0, f"[dispatch] {precision}: the {name} run launched {seen[name]['launches']} device kernels"
     # one grid plans no exchange: the host copy transport the march carries moves nothing
-    for name in ("device", "host", "resumed"):
+    for name in RUNS:
         assert seen[name]["strips"] == 0, f"[topology] {precision}: the {name} run handed {seen[name]['strips']} halo strips to its transport; one grid wraps its own faces"
     # the run evolves: steps taken, faces and gas moved from the seed, every file in the precision
     assert steps >= 20, f"[state] {precision}: the device run took {steps} steps"
@@ -248,35 +314,60 @@ def judge(seen: dict, on_a_device: bool = True) -> None:
     # the seed is written by the host in both runs, and the first recovery follows it
     first = rungs["initial"]
     assert first["clock"][0] == first["clock"][1] == (0, 0.0), f"[seed] {precision}: the initial files stand at {first['clock']}"
-    assert first["faces"][0] == 0.0, f"[seed] {precision}: the seeded faces differ by {first['faces'][0]:e} at {first['faces'][1]}{list(first['faces'][2])}"
+    assert first["face bits"] is None, f"[seed] {precision}: the seeded faces: {first['face bits']}"
     assert first["gas"][0] <= 8.0 * epsilon, f"[first recovery] {precision}: the primed state differs by {first['gas'][0]:e} at {first['gas'][1]}{list(first['gas'][2])}"
+
     # a device kernel may contract a multiply and an add into one rounding where the host rounds
     # twice, which moves an operation's result by a rounding of the fields' precision. a step
     # commits a few such roundings to each value of this smooth flow: eight epsilon a step,
-    # summed over the steps, bounds the fields' difference at a matched step. the host's two
+    # summed over the steps, bounds the fields' difference at a matched time. the host's two
     # precisions differ by 3 epsilon of the narrower after 20 steps of this kind of flow
-    for label in ("first checkpoint", "second checkpoint", "end"):
+    def drift(label: str, landed: bool = False) -> float:
+        # each backend accumulates its own timesteps: the wave speed that sets a timestep moves
+        # with the fields, so the timesteps and their sum agree to the fields' bound, which is
+        # far under one timestep, and the step counts at one file stand within one step. the
+        # last step of a run that lands on its end time is the remainder of the time before it,
+        # so the two remainders differ by the drift of the accumulated time
         rung = rungs[label]
         (taken, time), (host_taken, host_time) = rung["clock"]
-        assert taken == host_taken and time == host_time, f"[timestep] {precision}: at the {label} the device stands at step {taken}, t = {time!r}, and the host at step {host_taken}, t = {host_time!r}"
-        bound = 8.0 * taken * epsilon
-        apart = abs(rung["dt"][0] / rung["dt"][1] - 1.0)
-        assert apart <= bound, f"[timestep] {precision}: the timesteps at the {label} differ by {apart:e}, over {bound:e}"
+        assert abs(taken - host_taken) <= 1, f"[timestep] {precision}: at the {label} the device has taken {taken} steps to t = {time!r} and the host {host_taken} to t = {host_time!r}"
+        bound = 8.0 * max(taken, host_taken) * epsilon
+        if taken == host_taken:
+            apart = abs(rung["dt"][0] - rung["dt"][1]) / (abs(host_time) if landed else abs(rung["dt"][1]))
+            assert apart <= bound, f"[timestep] {precision}: the timesteps at the {label}, {rung['dt'][0]!r} and {rung['dt'][1]!r}, differ by {apart:e} of {'the time' if landed else 'the step'} after {taken} steps, over {bound:e}"
+            assert abs(time - host_time) <= bound * abs(host_time), f"[timestep] {precision}: at step {taken}, the {label}, the device stands at t = {time!r} and the host at t = {host_time!r}, over {bound:e}"
+        return bound
+
+    def matched(label: str, at: str) -> None:
+        rung = rungs[label]
+        (taken, time), (_, host_time) = rung["clock"]
+        assert time == host_time == float(at), f"[timestep] {precision}: the runs to t = {at} end at {time!r} on the device and {host_time!r} on the host; the fields are compared at one time alone"
+        bound = drift(label, landed=True)
         assert rung["gas"][0] <= bound, f"[update] {precision}: at the {label} the gas differs by {rung['gas'][0]:e} at {rung['gas'][1]}{list(rung['gas'][2])} after {taken} steps, over {bound:e}"
         assert rung["faces"][0] <= bound, f"[faces] {precision}: at the {label} the faces differ by {rung['faces'][0]:e} at {rung['faces'][1]}{list(rung['faces'][2])} after {taken} steps, over {bound:e}"
+
+    def solenoidal(label: str) -> None:
         # each run's faces keep their divergence at roundoff: four epsilon a step
-        for name, value in zip(("device", "host"), rung["divergence"]):
+        taken = max(count for count, _ in rungs[label]["clock"])
+        for name, value in zip(("device", "host"), rungs[label]["divergence"]):
             assert value <= 4.0 * taken * epsilon, f"[faces] {precision}: the {name} run's face divergence at the {label} is {value:e} after {taken} steps"
-    assert end["clock"][0][1] == float(END_TIME), f"[timestep] {precision}: the runs end at {end['clock']}"
+
+    early = rungs[EARLY]["clock"][0][0]
+    assert 5 < early < steps - 5, f"[state] {precision}: the short run took {early} steps of the long run's {steps}"
+    matched(EARLY, EARLY_TIME)
+    solenoidal(EARLY)
+    for label in DRIFTING:
+        drift(label)
+        solenoidal(label)
+    matched(END, END_TIME)
+    solenoidal(END)
     # the device checkpoint resumed on the device: the clock, then the faces, then every dataset
     mark = rungs["first checkpoint"]["clock"][0][0]
     assert 2 < mark < steps - 3, f"[restart] {precision}: the resumed checkpoint stands at step {mark} of {steps}"
     resumed, whole = seen["resumed_final"], end["device"]
     assert clock(resumed) == clock(whole), f"[restart] {precision}: the resumed run ends at {clock(resumed)} and the uninterrupted one at {clock(whole)}"
-    a, b = fields(resumed), fields(whole)
-    for name in sorted(a):
-        if "/magnetic/" in name:
-            assert a[name].tobytes() == b[name].tobytes(), f"[restart] {precision}: the resumed faces {name} differ in {int((a[name] != b[name]).sum())} of {a[name].size} values"
+    unlike = unlike_bits(resumed, whole, "faces")
+    assert unlike is None, f"[restart] {precision}: the resumed faces: {unlike}"
     same_bits(resumed, whole, f"[restart] {precision}: the device run resumed from its own checkpoint")
 
 
