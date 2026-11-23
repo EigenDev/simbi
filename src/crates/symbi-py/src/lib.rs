@@ -9967,7 +9967,10 @@ fn field_precision_of(cfg: &Config) -> Result<FieldPrecision, String> {
 fn single_precision_refusal(cfg: &Config) -> Option<String> {
     let named = |what: &str| Some(format!("field_precision = f32 with {what}: single-precision fields run on an unrefined host grid of a magnetized ideal gas, whole, cut into in-process tiles or held by launched workers; this combination runs in f64"));
     if cfg!(feature = "gpu") {
-        return named("a device build");
+        let opted = std::env::var(SINGLE_PRECISION_DEVICE_SWITCH).is_ok_and(|v| v == "1");
+        if let Some(refusal) = device_precision_refusal(&cfg.regime, cfg.dims, &cfg.spacetime, cfg.n_gpus, opted) {
+            return Some(refusal);
+        }
     }
     if !matches!(cfg.regime.as_str(), "rmhd" | "nmhd") {
         return named(&format!("the {} regime", cfg.regime));
@@ -10014,6 +10017,41 @@ fn single_precision_refusal(cfg: &Config) -> Option<String> {
         return named("well-balanced reconstruction or an azimuthal shear");
     }
     None
+}
+
+/// the switch that admits single-precision fields on a device build, within `device_precision_refusal`
+const SINGLE_PRECISION_DEVICE_SWITCH: &str = "SIMBI_F32_DEVICE";
+
+/// why a device build runs a single-precision request in f64, or `None` where it holds the
+/// fields in f32 on the device: the flat two-dimensional relativistic magnetized gas on one grid
+/// and one device, asked for by the switch. the single-precision kernels of every other
+/// combination, the device halo transports and the device workers carry no hardware evidence
+fn device_precision_refusal(regime: &str, dims: usize, spacetime: &str, devices: usize, opted: bool) -> Option<String> {
+    let scope = "the flat two-dimensional rmhd grid on one device";
+    if !opted {
+        return Some(format!(
+            "field_precision = f32 with a device build: single-precision fields on a device are opt-in for {scope} ({SINGLE_PRECISION_DEVICE_SWITCH}=1) and run in f64 otherwise"
+        ));
+    }
+    let outside = if regime != "rmhd" {
+        Some(format!("the {regime} regime"))
+    } else if dims != 2 {
+        Some(format!("a {dims}-dimensional grid"))
+    } else if spacetime != "minkowski" {
+        Some(format!("the {spacetime} spacetime"))
+    } else if devices != 1 {
+        Some(format!("{devices} tiles or devices"))
+    } else {
+        None
+    };
+    outside.map(|what| format!("field_precision = f32 with a device build and {what}: {SINGLE_PRECISION_DEVICE_SWITCH}=1 admits {scope}; this combination runs in f64"))
+}
+
+/// the device kernel launches of this process so far: zero on a host build. a run's launches
+/// are the difference of two readings
+#[pyfunction]
+fn device_launch_count() -> u64 {
+    symbi::symbi_exec::engine::gpu_launch_count()
 }
 
 /// the march of one unrefined grid whose fields are held in `Sc`, whole or cut into in-process
@@ -12151,6 +12189,7 @@ fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_simulation, m)?)?;
     m.add_function(wrap_pyfunction!(launch_worker, m)?)?;
     m.add_function(wrap_pyfunction!(config_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(device_launch_count, m)?)?;
     m.add_class::<NativeRunDiagnostics>()?;
     m.add_class::<NativeProjectionDiagnostics>()?;
     m.add_class::<NativeGuardDiagnostics>()?;
@@ -12920,6 +12959,9 @@ fn validate_launch_scope(cfg: &Config, workers: usize) -> Result<(), String> {
     let refused = |what: &str| Err(format!("{what} is outside the distributed first release"));
     // single-precision workers hold the grids the single-precision run holds, on a flat spacetime
     if field_precision_of(cfg)? == FieldPrecision::Single {
+        if cfg!(feature = "gpu") {
+            return Err("field_precision = f32 on launched workers of a device build: the device halo transports carry f64 fields; single-precision workers run on a host build".to_string());
+        }
         if let Some(refusal) = single_precision_refusal(cfg) {
             return Err(refusal);
         }
@@ -16627,6 +16669,29 @@ fn cpu_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[pymodule]
 fn gpu_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     register(m)
+}
+
+#[cfg(test)]
+mod device_precision_tests {
+    use super::device_precision_refusal;
+
+    #[test]
+    fn the_switch_admits_one_flat_plane_of_rmhd_on_one_device_and_nothing_else() {
+        assert!(device_precision_refusal("rmhd", 2, "minkowski", 1, true).is_none());
+        // without the switch the admitted combination itself is refused, naming the switch
+        let unasked = device_precision_refusal("rmhd", 2, "minkowski", 1, false).expect("an unasked device run");
+        assert!(unasked.contains("SIMBI_F32_DEVICE=1") && unasked.contains("opt-in"), "{unasked}");
+        for (regime, dims, spacetime, devices, named) in [
+            ("nmhd", 2, "minkowski", 1, "the nmhd regime"),
+            ("rmhd", 3, "minkowski", 1, "a 3-dimensional grid"),
+            ("rmhd", 1, "minkowski", 1, "a 1-dimensional grid"),
+            ("rmhd", 2, "kerr_ks", 1, "the kerr_ks spacetime"),
+            ("rmhd", 2, "minkowski", 2, "2 tiles or devices"),
+        ] {
+            let refusal = device_precision_refusal(regime, dims, spacetime, devices, true).unwrap_or_else(|| panic!("{regime} {dims}D {spacetime} on {devices} admitted"));
+            assert!(refusal.contains(named) && refusal.contains("runs in f64"), "{refusal}");
+        }
+    }
 }
 
 #[cfg(test)]
