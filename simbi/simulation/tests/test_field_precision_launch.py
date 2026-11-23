@@ -20,6 +20,15 @@
 # corrections on a clean tile, with no cell frozen; the files hold f32 fields.
 # a worker holding its fields in the other precision is refused at the
 # handshake by that name: both processes exit failing and nothing is written.
+# a resumed launch that halts on a failed timestep estimate before accepting a
+# step reports no accepted step and the checkpoint's clock, and its crash file
+# holds that clock, for inspection alone.
+# the placement is free at each start: the plane cut into four uneven tiles
+# (70, 30, 80 and 76 columns) is held by three workers under one owner map,
+# where the troubled tile and its clean neighbor sit on two workers and the
+# cut at column 70 lies inside one worker, and resumed under another, where
+# those two tiles share a worker and the cut at column 70 crosses the link; the
+# chain whole grid -> first map -> second map ends on the whole grid's bits.
 #
 # run: pytest -m simulation simbi/simulation/tests/test_field_precision_launch.py
 # =============================================================================
@@ -43,7 +52,16 @@ CUT = 100
 END_TIME, INTERVAL = "0.022", "0.006"
 DTYPE = {"f32": np.float32, "f64": np.float64}
 FLAGS = {"f64": (), "f32": ("--field-precision", "f32")}
-FIELDS = re.compile(r"SIMBI launch fields: worker=(\d+)/2 precision=(\w+) troubled_exchanges=(\d+) neighbor_corrections=(\d+) troubled_cells=(\d+) frozen_cells=(\d+) halo_frames_sent=(\d+) halo_payload_bytes_sent=(\d+)")
+FIELDS = re.compile(
+    r"SIMBI launch fields: worker=(?P<worker>\d+)/\d+ precision=(?P<precision>\w+) troubled_exchanges=(?P<exchanges>\d+) neighbor_corrections=(?P<neighbor>\d+) "
+    r"troubled_cells=(?P<troubled>\d+) frozen_cells=(?P<frozen>\d+) halo_frames_sent=(?P<frames>\d+) halo_payload_bytes_sent=(?P<bytes>\d+)"
+)
+# four uneven tiles along x, and two owner maps over three workers: under the first the cut at
+# column 100, beside the troubled column, lies between workers 0 and 1 and the cut at column 70
+# inside worker 0; under the second the cut at column 100 lies inside worker 2 and the cut at
+# column 70 between workers 1 and 2
+CUTS = [[70, 100, 180], []]
+OWNERS = {"first": [0, 0, 1, 2], "second": [1, 2, 2, 0]}
 EXIT = re.compile(r"launch: worker (\d+) exit (-?\d+)")
 
 SHOCK = '''
@@ -98,6 +116,22 @@ def _launch(script: Path, out: Path, layout: Path, *flags: str, env: dict | None
     if check:
         assert done.returncode == 0, f"the launch {' '.join(flags)} failed:\n{done.stdout[-1500:]}\n{done.stderr[-4000:]}"
     return done
+
+
+def _reports(done: subprocess.CompletedProcess) -> dict[int, dict]:
+    """each worker's own report of its march: its precision as text, its counts as integers"""
+    out = {}
+    for match in FIELDS.finditer(done.stdout + done.stderr):
+        fields = match.groupdict()
+        out[int(fields.pop("worker"))] = {key: value if key == "precision" else int(value) for key, value in fields.items()}
+    return out
+
+
+def _placed(path: Path, owner: list[int]) -> Path:
+    """the layout of the four tiles of `CUTS` on three workers under `owner`"""
+    cuts = ", ".join("[" + ", ".join(str(c) for c in axis) + "]" for axis in CUTS)
+    path.write_text(f"[execution]\nworkers = 3\n\n[partition]\ncuts = [{cuts}]\nowner = {owner}\n\n[checkpoint]\nstaging_mb = 1\n")
+    return path
 
 
 def _only(out: Path, pattern: str) -> Path:
@@ -175,15 +209,87 @@ def test_a_corrected_face_crosses_the_worker_cut_and_the_partition_changes_on_re
     if precision == "f32":
         # the premise, from the resumed workers' own report: the troubled cells sit left of the
         # cut, the worker right of it corrected clean tiles, and no cell froze
-        reports = {int(m[0]): m for m in FIELDS.findall(done.stdout + done.stderr)}
+        reports = _reports(done)
         assert sorted(reports) == [0, 1], f"the workers' reports: {reports}\n{done.stderr[-3000:]}"
-        (_, held0, exchanges0, _, troubled0, frozen0, frames0, bytes0), (_, held1, _, neighbor1, _, frozen1, _, _) = reports[0], reports[1]
-        assert held0 == held1 == "f32", f"the workers held {held0} and {held1}"
-        assert int(troubled0) > 0 and int(exchanges0) > 0, f"no troubled cell on the worker left of the cut: {reports[0]}"
-        assert int(reports[1][4]) == 0, f"the worker right of the cut holds troubled cells of its own: {reports[1]}"
-        assert int(neighbor1) > 0, f"the worker right of the cut ran no correction on a clean tile: {reports[1]}"
-        assert int(frozen0) == int(frozen1) == 0, f"cells froze: {reports}"
-        assert int(frames0) > 0 and int(bytes0) % 4 == 0
+        assert reports[0]["precision"] == reports[1]["precision"] == "f32", f"the workers held {reports}"
+        assert reports[0]["troubled"] > 0 and reports[0]["exchanges"] > 0, f"no troubled cell on the worker left of the cut: {reports[0]}"
+        assert reports[1]["troubled"] == 0, f"the worker right of the cut holds troubled cells of its own: {reports[1]}"
+        assert reports[1]["neighbor"] > 0, f"the worker right of the cut ran no correction on a clean tile: {reports[1]}"
+        assert reports[0]["frozen"] == reports[1]["frozen"] == 0, f"cells froze: {reports}"
+        assert reports[0]["frames"] > 0 and reports[0]["bytes"] % 4 == 0
+
+
+@pytest.mark.parametrize("precision", ["f64", "f32"])
+def test_a_resumed_launch_halted_before_its_first_step_names_the_checkpoints_clock(tmp_path: Path, shock, precision: str) -> None:
+    script, layout = shock
+    _whole(script, tmp_path / "whole", *FLAGS[precision])
+    mark = _scheduled(tmp_path / "whole")[0]
+    step, time = _clock(mark)
+    assert step > 2 and time > 0.005, f"the checkpoint stands at step {step}, t = {time}"
+    # worker 1 reports a failed timestep estimate at the first step of the resumed march
+    out = tmp_path / "halted"
+    done = _launch(script, out, layout, "--checkpoint", str(mark), env=dict(ph.environment(), SIMBI_FABRIC_INJECT="bad_cfl:1:0"), check=False)
+    said = " ".join((done.stdout + done.stderr).replace("│", " ").split())
+    assert done.returncode != 0 and "invalid CFL candidate" in said, said[-2000:]
+    exits = {int(worker): int(code) for worker, code in EXIT.findall(done.stdout + done.stderr)}
+    assert sorted(exits) == [0, 1] and all(code != 0 for code in exits.values()), f"the workers exited {exits}"
+    # no step was accepted in this launch, and the stores stand at the checkpoint's time
+    assert f"crashed — 0 steps, t = {time:.4f}" in said, f"{precision}: the summary of a halt at t = {time}:\n{said[-2000:]}"
+    assert "t = 0.0000" not in said, f"{precision}: the summary names time zero:\n{said[-2000:]}"
+    crashed = _only(out, "*crashed*.h5")
+    assert _clock(crashed) == (step, time), f"{precision}: the crash file stands at {_clock(crashed)}"
+    with h5py.File(crashed, "r") as f:
+        assert bool(f["metadata"].attrs["restartable"]) is False, f"{precision}: the state of a failed estimate is marked restartable"
+    assert not list(out.glob("*final*.h5"))
+
+
+@pytest.mark.parametrize("precision", ["f64", "f32"])
+def test_the_owner_map_changes_on_restart_over_three_workers(tmp_path: Path, shock, precision: str) -> None:
+    script, _ = shock
+    flags = FLAGS[precision]
+    _whole(script, tmp_path / "whole", *flags)
+    whole, marks = _only(tmp_path / "whole", "*final*.h5"), _scheduled(tmp_path / "whole")
+    assert len(marks) == 3, f"checkpoints at {[_clock(p) for p in marks]}"
+    first, second = (_placed(tmp_path / f"{name}.toml", owner) for name, owner in OWNERS.items())
+    # a fresh launch under the first map
+    fresh = _launch(script, tmp_path / "fresh", first, *flags)
+    _same(_only(tmp_path / "fresh", "*final*.h5"), whole, f"{precision}: three workers against the whole grid")
+    # whole grid -> first map -> second map, each from the checkpoint the one before wrote
+    one = _launch(script, tmp_path / "under-first", first, "--checkpoint", str(marks[0]))
+    handed = _scheduled(tmp_path / "under-first")
+    assert len(handed) == 2, f"the first map wrote {[p.name for p in handed]}"
+    _same(handed[0], marks[1], f"{precision}: the first map's checkpoint against the whole grid's of the same step")
+    two = _launch(script, tmp_path / "under-second", second, "--checkpoint", str(handed[0]))
+    later = _scheduled(tmp_path / "under-second")
+    assert len(later) == 1, f"the second map wrote {[p.name for p in later]}"
+    _same(later[0], marks[2], f"{precision}: the second map's checkpoint against the whole grid's of the same step")
+    final = _only(tmp_path / "under-second", "*final*.h5")
+    _same(final, whole, f"{precision}: whole grid -> first owner map -> second owner map")
+    steps, epsilon = _clock(final)[0], float(np.finfo(DTYPE[precision]).eps)
+    assert _divergence(final) <= 4.0 * steps * epsilon, f"{precision}: face divergence {_divergence(final):e} after {steps} steps"
+    if precision == "f32":
+        # the premises, from the workers' own reports. under the first map worker 0 holds the
+        # troubled tile, and worker 1, clean, corrects on the flag that crosses the link
+        for name, done in (("fresh", fresh), ("resumed under the first map", one)):
+            reports = _reports(done)
+            assert sorted(reports) == [0, 1, 2] and all(r["precision"] == "f32" and r["frozen"] == 0 and r["frames"] > 0 for r in reports.values()), f"{name}: {reports}"
+            assert reports[0]["troubled"] > 0 and reports[1]["troubled"] == 0 and reports[2]["troubled"] == 0, f"{name}: the troubled cells sit off worker 0: {reports}"
+            assert reports[1]["neighbor"] > 0, f"{name}: worker 1 ran no correction on a clean tile: {reports}"
+        # under the second map worker 2 holds the troubled tile and its clean neighbor: the flag
+        # reaches the clean tile by a copy inside the worker
+        reports = _reports(two)
+        assert sorted(reports) == [0, 1, 2] and all(r["precision"] == "f32" and r["frozen"] == 0 and r["frames"] > 0 for r in reports.values()), f"second map: {reports}"
+        assert reports[2]["troubled"] > 0 and reports[0]["troubled"] == 0 and reports[1]["troubled"] == 0, f"second map: the troubled cells sit off worker 2: {reports}"
+        assert reports[2]["neighbor"] > 0, f"second map: worker 2 ran no correction on its clean tile: {reports}"
+        # the cut between two tiles of one worker moves by a copy inside the worker and the other
+        # cuts over the link, in the same exchanges: a worker holding two adjacent tiles sends the
+        # link what a worker holding one tile sends (measured 2177 frames each over the fresh
+        # run), and twice that where its two tiles share no cut
+        frames = {worker: report["frames"] for worker, report in _reports(fresh).items()}
+        assert frames[0] == frames[1] == frames[2], f"first map: halo frames {frames}"
+        apart = _reports(_launch(script, tmp_path / "apart", _placed(tmp_path / "apart.toml", [0, 1, 0, 2]), *flags))
+        assert apart[0]["frames"] == 2 * frames[0] and apart[1]["frames"] == frames[1], f"tiles 0 and 2 on one worker: {apart}, against {frames}"
+        _same(_only(tmp_path / "apart", "*final*.h5"), whole, "f32: a worker holding two tiles that share no cut")
 
 
 def test_a_worker_holding_another_precision_is_refused_at_the_handshake(tmp_path: Path, shock) -> None:
