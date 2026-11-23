@@ -144,10 +144,8 @@ pub enum FieldKind {
     CellBand(u8),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Element {
-    F64,
-}
+/// the scalar a field's values are held in and exchanged as
+pub use symbi_fabric::Element;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldEntry {
@@ -191,6 +189,15 @@ impl FieldSchema {
             kind: FieldKind::Face(axis),
             element: Element::F64,
         });
+        self
+    }
+
+    /// every field of the schema held in `element`: the schema of a run whose fields are that
+    /// precision
+    pub fn held_in(mut self, element: Element) -> Self {
+        for entry in self.entries.iter_mut() {
+            entry.element = element;
+        }
         self
     }
 
@@ -1727,7 +1734,8 @@ impl<const D: usize> ExchangePlan<D> {
                     h.u8(band);
                 }
             }
-            h.u8(0);
+            // the element's stable tag: two schemas apart in precision alone digest apart
+            h.u8(e.element.tag());
         }
         for per_tile in &self.fields {
             for f in per_tile {
@@ -2127,6 +2135,26 @@ mod tests {
         let b =
             Placement::new(4, vec![WorkerId(0), WorkerId(1), WorkerId(2), WorkerId(3)]).unwrap();
         assert_ne!(a.digest(), b.digest());
+    }
+
+    #[test]
+    fn plan_digest_changes_with_field_precision_alone() {
+        let wide = ExchangePlan::compile(&ragged(), &Topology::open(), &hydro_schema(), 2).unwrap();
+        let narrow = ExchangePlan::compile(&ragged(), &Topology::open(), &hydro_schema().held_in(Element::F32), 2).unwrap();
+        // the two plans move the same regions of the same fields: their transfers are equal
+        assert!(wide.transfers().count() > 0);
+        assert!(wide.transfers().zip(narrow.transfers()).all(|(a, b)| a == b) && wide.transfers().count() == narrow.transfers().count());
+        assert!(narrow.schema.entries.iter().all(|e| e.element == Element::F32) && wide.schema.entries.iter().all(|e| e.element == Element::F64));
+        assert_ne!(wide.digest, narrow.digest, "two plans apart in field precision alone share a digest");
+        // one field of another precision is enough
+        let mut mixed = hydro_schema();
+        mixed.entries[0].element = Element::F32;
+        let mixed = ExchangePlan::compile(&ragged(), &Topology::open(), &mixed, 2).unwrap();
+        assert!(mixed.digest != wide.digest && mixed.digest != narrow.digest);
+        // a double-precision field enters the digest under the tag every plan held before a second
+        // element existed, so a double-precision plan's digest stands
+        assert_eq!(Element::F64.tag(), 0);
+        assert_eq!(wide.digest, ExchangePlan::compile(&ragged(), &Topology::open(), &hydro_schema().held_in(Element::F64), 2).unwrap().digest);
     }
 
     #[test]

@@ -156,6 +156,7 @@ fn identity(workers: u32) -> Identity {
         ng: 2,
         workers,
         block_credit: BLOCK_CREDIT,
+        field_element: symbi_fabric::Element::F64,
     }
 }
 

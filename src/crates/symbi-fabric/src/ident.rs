@@ -167,3 +167,46 @@ mod tests {
         assert!(e(0, 1, 2, 1) < e(1, 0, 0, 0));
     }
 }
+
+/// the scalar a halo transfer's values are held in and sent as: the precision of the field the
+/// transfer carries. each element has one stable tag, which the plan digest and the handshake
+/// state, and one encoded width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Element {
+    F64,
+    F32,
+}
+
+impl Element {
+    /// the element's stable tag: zero for `F64`, the tag every digest held before a second
+    /// element existed
+    pub const fn tag(self) -> u8 {
+        match self {
+            Element::F64 => 0,
+            Element::F32 => 1,
+        }
+    }
+
+    pub const fn of_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Element::F64),
+            1 => Some(Element::F32),
+            _ => None,
+        }
+    }
+
+    /// the bytes one value takes in a halo frame's payload
+    pub const fn bytes(self) -> usize {
+        match self {
+            Element::F64 => 8,
+            Element::F32 => 4,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Element::F64 => "f64",
+            Element::F32 => "f32",
+        }
+    }
+}

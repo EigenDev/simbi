@@ -261,6 +261,7 @@ fn worker_main() -> ! {
             ng: 2,
             workers: WORKERS as u32,
             block_credit: 4096,
+            field_element: symbi_fabric::Element::F64,
         },
         startup: STARTUP,
     };

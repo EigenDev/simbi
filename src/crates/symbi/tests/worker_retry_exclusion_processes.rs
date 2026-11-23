@@ -131,6 +131,7 @@ fn run_worker(me: WorkerId) -> Result<(), WorkerError> {
             ng: built[0].geom.ng as u32,
             workers: 2,
             block_credit: 4096,
+            field_element: symbi_fabric::Element::F64,
         },
         startup: DEADLINE,
     };

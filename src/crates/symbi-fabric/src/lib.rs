@@ -28,11 +28,11 @@ pub mod trace;
 
 pub use endpoint::{
     ABSENT, PASS_KINDS,
-    Fabric, Link, Loopback, OpKind, PhaseCounts, PhaseCountsBuilder, PhaseSpec, Progress, RecvState, SendState, Stats,
+    Fabric, HaloValue, Link, Loopback, OpKind, PhaseCounts, PhaseCountsBuilder, PhaseSpec, Progress, RecvState, SendState, Stats,
     assemble_windows, window_entries,
 };
 pub use error::{AbortReason, Deadline, FabricError};
 pub use frame::{HEADER_LEN, Header, Kind, MAGIC, VERSION};
 pub use grant::{CHECKPOINT_ATTEMPT, GrantTable, PhaseRules};
-pub use ident::{Digest, Epoch, Fnv, OpId, SessionId, TransferId, WorkerId};
+pub use ident::{Digest, Element, Epoch, Fnv, OpId, SessionId, TransferId, WorkerId};
 pub use tcp::{LinkStats, TcpLink};

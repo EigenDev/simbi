@@ -7,6 +7,10 @@
 // a phase this worker never sends in, a buffer packed twice. every refusal is a
 // protocol error; every valid sequence, including a grant that arrives before
 // the receiver has opened the phase, completes with no error.
+// a transfer carries its values in the element its endpoint was told: the same
+// strip is 8 bytes a value as f64 and 4 as f32 on the link, the header apart,
+// the f32 values arrive bit for bit, and a pack, a read or a frame of the other
+// element is refused by name.
 //
 // run: cargo test -p symbi-fabric --test inprocess
 // =============================================================================
@@ -15,7 +19,7 @@ use std::cell::Cell;
 use std::time::{Duration, Instant};
 use symbi_fabric::frame::encode_f64s;
 use symbi_fabric::{
-    ABSENT, Epoch, Fabric, FabricError, Header, Kind, Link, Loopback, OpKind, PhaseSpec, Progress,
+    ABSENT, Element, Epoch, Fabric, FabricError, Header, Kind, Link, Loopback, OpKind, PhaseSpec, Progress,
     SessionId, TransferId, WorkerId, assemble_windows, window_entries,
 };
 
@@ -1263,4 +1267,74 @@ fn every_strip_of_a_phase_crosses_a_stream_in_one_pass_each_way() {
     }
     a.close().unwrap();
     b.close().unwrap();
+}
+
+/// the axis-0 phase with both transfers held in `element`, the strip `values` sent each way;
+/// the payload bytes each endpoint handed to the link and the frames it sent
+fn strip_bytes(element: Element, values: [f64; 3]) -> (u64, u64) {
+    let link = Loopback::new();
+    let (a, b) = pair(&link);
+    let (mut a, mut b) = (a.with_elements(&[element; 4]), b.with_elements(&[element; 4]));
+    let e = epoch(0, 0, 0);
+    match element {
+        Element::F64 => {
+            a.pack_as::<f64>(T0, |buf| buf.copy_from_slice(&values)).unwrap();
+            b.pack_as::<f64>(T1, |buf| buf.copy_from_slice(&values)).unwrap();
+        }
+        Element::F32 => {
+            a.pack_as::<f32>(T0, |buf| buf.copy_from_slice(&values.map(|v| v as f32))).unwrap();
+            b.pack_as::<f32>(T1, |buf| buf.copy_from_slice(&values.map(|v| v as f32))).unwrap();
+        }
+    }
+    a.open(PhaseSpec { epoch: e, sends: &[(T0, B)], receives: &[(T1, B)] }).unwrap();
+    b.open(PhaseSpec { epoch: e, sends: &[(T1, A)], receives: &[(T0, A)] }).unwrap();
+    drive(&mut [&mut a, &mut b]).unwrap();
+    match element {
+        Element::F64 => assert_eq!(b.payload_as::<f64>(T0).unwrap(), &values),
+        Element::F32 => {
+            let got: Vec<u32> = b.payload_as::<f32>(T0).unwrap().iter().map(|v| v.to_bits()).collect();
+            assert_eq!(got, values.map(|v| (v as f32).to_bits()), "the f32 strip arrived as other bits");
+            // the element a transfer carries is the one it is read as
+            let refused = b.payload_as::<f64>(T0).unwrap_err().to_string();
+            assert!(refused.contains("read as f64 values; it carries f32"), "{refused}");
+        }
+    }
+    (a.stats().halo_payload_bytes_sent, a.stats().halo_frames_sent)
+}
+
+#[test]
+fn a_strip_takes_four_bytes_a_value_in_single_precision_and_eight_in_double() {
+    // values no single-precision number holds exactly, so a strip widened on the way differs
+    let values = [0.1, -2.0 / 3.0, 1.0e-3];
+    let (wide, wide_frames) = strip_bytes(Element::F64, values);
+    let (narrow, narrow_frames) = strip_bytes(Element::F32, values);
+    assert_eq!((wide_frames, narrow_frames), (1, 1), "one halo frame a strip");
+    assert_eq!(wide, 8 * values.len() as u64, "the f64 strip's payload");
+    assert_eq!(narrow, 4 * values.len() as u64, "the f32 strip's payload");
+    assert_eq!(symbi_fabric::HEADER_LEN, 44, "the header a frame adds to either payload");
+}
+
+#[test]
+fn a_pack_or_a_frame_of_another_element_is_refused_by_name() {
+    let link = Loopback::new();
+    let (a, b) = pair(&link);
+    let (mut a, mut b) = (a.with_elements(&[Element::F32; 4]), b.with_elements(&[Element::F32; 4]));
+    let refused = a.pack(T0, |buf| buf.fill(1.0)).unwrap_err().to_string();
+    assert!(refused.contains("pack of f64 values") && refused.contains("carries f32"), "{refused}");
+    // a peer that sends the strip as f64: twice the bytes the receiver's transfer holds
+    let e = epoch(0, 0, 0);
+    a.pack_as::<f32>(T0, |buf| buf.fill(1.0)).unwrap();
+    b.pack_as::<f32>(T1, |buf| buf.fill(2.0)).unwrap();
+    a.open(PhaseSpec { epoch: e, sends: &[(T0, B)], receives: &[(T1, B)] }).unwrap();
+    let (header, bytes) = halo(e, T1, &[2.0, 2.0, 2.0]);
+    link.inject(B, A, header, &bytes);
+    let mut refused = None;
+    for _ in 0..8 {
+        if let Err(e) = a.progress() {
+            refused = Some(e.to_string());
+            break;
+        }
+    }
+    let refused = refused.expect("the f64 frame for an f32 transfer is refused");
+    assert!(refused.contains("carries 24 bytes for 3 f32 values"), "{refused}");
 }

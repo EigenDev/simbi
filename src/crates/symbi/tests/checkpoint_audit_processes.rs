@@ -136,6 +136,7 @@ fn run_worker(me: WorkerId, ckpt: &Path) -> Result<(), String> {
             ng: built[0].geom.ng as u32,
             workers: WORKERS,
             block_credit: credit,
+            field_element: symbi_fabric::Element::F64,
         },
         startup: DEADLINE,
     };

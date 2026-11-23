@@ -5,7 +5,7 @@
 // placement: transfers with both ends on this worker move by the local halo
 // transport, sends pack their source region into the fabric's buffer for the
 // transfer, receives are posted and their payloads scattered once landed. the
-// fabric sees transfer ids and f64 values; the field, its region, and the
+// fabric sees transfer ids and values in the field's element; the field, its region, and the
 // iteration order live here.
 //
 // a phase runs in three calls so a driver can interleave workers: `open_axis`
@@ -95,6 +95,24 @@ pub enum StagingFault {
 use symbi_fabric::{Epoch, Fabric, FabricError, Link, PhaseSpec, TransferId, WorkerId};
 use symbi_grid::Field;
 use symbi_xpu::MemorySpace;
+
+/// a scalar the exchange carries in a field: a halo value of the fabric whose bits an audit
+/// compares and which widens into a report
+pub trait WireScalar: symbi_fabric::HaloValue + Default + Into<f64> {
+    fn bits(self) -> u64;
+}
+
+impl WireScalar for f64 {
+    fn bits(self) -> u64 {
+        self.to_bits()
+    }
+}
+
+impl WireScalar for f32 {
+    fn bits(self) -> u64 {
+        u64::from(self.to_bits())
+    }
+}
 
 /// what one kind of strip cost a worker: the strips moved, their payload, and the time in them
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -485,9 +503,9 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     /// edge EMFs, so they agree exactly when the two tiles started from the same face values
     /// and computed the same EMFs on the cut; the first differing face is returned as the
     /// error. a pair of tiles held by one worker is compared in place.
-    pub fn audit<M: MemorySpace, L: Link>(
+    pub fn audit<Sc: WireScalar, M: MemorySpace, L: Link>(
         &self,
-        fields: &[Vec<&Field<f64, D, M>>],
+        fields: &[Vec<&Field<Sc, D, M>>],
         fabric: &mut Fabric<L>,
         at: AuditAt,
         step: u64,
@@ -498,9 +516,9 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     }
 
     /// `audit` at any audit point of the table, a fine level's included
-    pub fn audit_at<M: MemorySpace, L: Link>(
+    pub fn audit_at<Sc: WireScalar, M: MemorySpace, L: Link>(
         &self,
-        fields: &[Vec<&Field<f64, D, M>>],
+        fields: &[Vec<&Field<Sc, D, M>>],
         fabric: &mut Fabric<L>,
         point: ExchangePoint,
         step: u64,
@@ -522,9 +540,9 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     /// open the audit phase of `epoch.axis`: compare the interfaces whose two tiles this
     /// worker holds, pack the lower copies bound for another worker, post the receives. the
     /// phase's grants leave on the fabric's next pass, so the caller waits on it at once.
-    pub fn audit_open_axis<M: MemorySpace, L: Link>(
+    pub fn audit_open_axis<Sc: WireScalar, M: MemorySpace, L: Link>(
         &self,
-        fields: &[Vec<&Field<f64, D, M>>],
+        fields: &[Vec<&Field<Sc, D, M>>],
         fabric: &mut Fabric<L>,
         epoch: Epoch,
         cost: &mut AuditCost,
@@ -541,9 +559,9 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     /// worker holds, pack the lower copies bound for another worker, and name the sends and
     /// receives the phase opens with
     #[allow(clippy::type_complexity)]
-    pub fn audit_stage_axis<M: MemorySpace, L: Link>(
+    pub fn audit_stage_axis<Sc: WireScalar, M: MemorySpace, L: Link>(
         &self,
-        fields: &[Vec<&Field<f64, D, M>>],
+        fields: &[Vec<&Field<Sc, D, M>>],
         fabric: &mut Fabric<L>,
         axis: usize,
         cost: &mut AuditCost,
@@ -554,14 +572,14 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
             let f = t.field as usize;
             match (self.owns(t.src), self.owns(t.dst)) {
                 (true, true) => {
-                    let mut below = vec![0.0; t.len];
+                    let mut below = vec![Sc::default(); t.len];
                     gather(fields[t.src.0 as usize][f], &t.src_region, &mut below);
                     compare(self.plan, t, fields[t.dst.0 as usize][f], &below)?;
                     cost.faces += t.len as u64;
                 }
                 (true, false) => {
                     let field = fields[t.src.0 as usize][f];
-                    fabric.pack(self.fabric_id(t), |buf| gather(field, &t.src_region, buf))?;
+                    fabric.pack_as::<Sc>(self.fabric_id(t), |buf| gather(field, &t.src_region, buf))?;
                     sends.push((self.fabric_id(t), self.placement.owner_of(t.dst)));
                     cost.wire_bytes += 8 * t.len as u64;
                 }
@@ -574,9 +592,9 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
 
     /// compare every landed lower copy of `axis` with this worker's upper copy and close
     /// the phase.
-    pub fn audit_finish_axis<M: MemorySpace, L: Link>(
+    pub fn audit_finish_axis<Sc: WireScalar, M: MemorySpace, L: Link>(
         &self,
-        fields: &[Vec<&Field<f64, D, M>>],
+        fields: &[Vec<&Field<Sc, D, M>>],
         fabric: &mut Fabric<L>,
         axis: usize,
         cost: &mut AuditCost,
@@ -587,9 +605,9 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
 
     /// compare every landed lower copy of `axis` with this worker's upper copy, the phase
     /// left open for the other plans sharing it
-    pub fn audit_land_axis<M: MemorySpace, L: Link>(
+    pub fn audit_land_axis<Sc: WireScalar, M: MemorySpace, L: Link>(
         &self,
-        fields: &[Vec<&Field<f64, D, M>>],
+        fields: &[Vec<&Field<Sc, D, M>>],
         fabric: &mut Fabric<L>,
         axis: usize,
         cost: &mut AuditCost,
@@ -597,7 +615,7 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
         for t in self.audits(axis) {
             if self.owns(t.dst) && !self.owns(t.src) {
                 let field = fields[t.dst.0 as usize][t.field as usize];
-                compare(self.plan, t, field, fabric.payload(self.fabric_id(t))?)?;
+                compare(self.plan, t, field, fabric.payload_as::<Sc>(self.fabric_id(t))?)?;
                 fabric.mark_unpacked(self.fabric_id(t))?;
                 cost.faces += t.len as u64;
             }
@@ -653,9 +671,9 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     /// open the phase of `epoch.axis`: move the both-local transfers, pack the sends, post
     /// the receives. `fields[tile][field]` lists each held tile's fields in schema order;
     /// tiles this worker does not hold are never indexed.
-    pub fn open_axis<M: MemorySpace, T: HaloTransport, L: Link>(
+    pub fn open_axis<Sc: WireScalar, M: MemorySpace, T: HaloTransport<Sc>, L: Link>(
         &self,
-        fields: &[Vec<&Field<f64, D, M>>],
+        fields: &[Vec<&Field<Sc, D, M>>],
         devices: &[i32],
         transport: &T,
         fabric: &mut Fabric<L>,
@@ -672,9 +690,9 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     /// the first half of `open_axis`: the both-local transfers moved, the sends packed, and
     /// the sends and receives of the phase returned for the caller to open, so several
     /// plans can share one phase
-    pub fn stage_axis<M: MemorySpace, T: HaloTransport, L: Link>(
+    pub fn stage_axis<Sc: WireScalar, M: MemorySpace, T: HaloTransport<Sc>, L: Link>(
         &self,
-        fields: &[Vec<&Field<f64, D, M>>],
+        fields: &[Vec<&Field<Sc, D, M>>],
         devices: &[i32],
         transport: &T,
         fabric: &mut Fabric<L>,
@@ -684,9 +702,9 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     }
 
     /// `stage_axis` with a fault injected into this worker's sends
-    pub fn stage_axis_faulted<M: MemorySpace, T: HaloTransport, L: Link>(
+    pub fn stage_axis_faulted<Sc: WireScalar, M: MemorySpace, T: HaloTransport<Sc>, L: Link>(
         &self,
-        fields: &[Vec<&Field<f64, D, M>>],
+        fields: &[Vec<&Field<Sc, D, M>>],
         devices: &[i32],
         transport: &T,
         fabric: &mut Fabric<L>,
@@ -699,10 +717,10 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     /// `stage_axis_faulted` for a plan reading `fields` and writing `dst_fields`: a transfer
     /// held within this worker copies from the one list into the other
     #[allow(clippy::too_many_arguments)]
-    pub fn stage_axis_into<M: MemorySpace, T: HaloTransport, L: Link>(
+    pub fn stage_axis_into<Sc: WireScalar, M: MemorySpace, T: HaloTransport<Sc>, L: Link>(
         &self,
-        fields: &[Vec<&Field<f64, D, M>>],
-        dst_fields: &[Vec<&Field<f64, D, M>>],
+        fields: &[Vec<&Field<Sc, D, M>>],
+        dst_fields: &[Vec<&Field<Sc, D, M>>],
         devices: &[i32],
         transport: &T,
         fabric: &mut Fabric<L>,
@@ -740,7 +758,7 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
                         continue;
                     }
                     let field = fields[src][f];
-                    fabric.pack(self.fabric_id(t), |buf| gather(field, &t.src_region, buf))?;
+                    fabric.pack_as::<Sc>(self.fabric_id(t), |buf| gather(field, &t.src_region, buf))?;
                     if let Some(clock) = clock {
                         profile_add(point, epoch.step, epoch.axis as usize, |cost| cost.pack.add(cells_of(&t.src_region), clock.elapsed()));
                     }
@@ -758,9 +776,9 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     }
 
     /// scatter every landed receive of `axis` into its destination region and close the phase.
-    pub fn finish_axis<M: MemorySpace, L: Link>(
+    pub fn finish_axis<Sc: WireScalar, M: MemorySpace, L: Link>(
         &self,
-        fields: &[Vec<&Field<f64, D, M>>],
+        fields: &[Vec<&Field<Sc, D, M>>],
         fabric: &mut Fabric<L>,
         axis: usize,
     ) -> Result<(), FabricError> {
@@ -768,9 +786,9 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     }
 
     /// `finish_axis` for the phase opened at `point`, which selects the fields that moved.
-    pub fn finish_axis_at<M: MemorySpace, L: Link>(
+    pub fn finish_axis_at<Sc: WireScalar, M: MemorySpace, L: Link>(
         &self,
-        fields: &[Vec<&Field<f64, D, M>>],
+        fields: &[Vec<&Field<Sc, D, M>>],
         fabric: &mut Fabric<L>,
         axis: usize,
         point: ExchangePoint,
@@ -786,7 +804,7 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     /// boxes are derived from the partition on every worker and the held fields by the builder, so
     /// this compares the two before the session moves a value; the first transfer landing past
     /// its field is named
-    pub fn check_destinations<M: MemorySpace>(&self, fields: &[Vec<&Field<f64, D, M>>]) -> Result<(), String> {
+    pub fn check_destinations<Sc: WireScalar, M: MemorySpace>(&self, fields: &[Vec<&Field<Sc, D, M>>]) -> Result<(), String> {
         for t in self.plan.transfers().filter(|t| self.owns(t.dst)) {
             let field = fields
                 .get(t.dst.0 as usize)
@@ -803,9 +821,9 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
         Ok(())
     }
 
-    pub fn unpack_axis_at<M: MemorySpace, L: Link>(
+    pub fn unpack_axis_at<Sc: WireScalar, M: MemorySpace, L: Link>(
         &self,
-        fields: &[Vec<&Field<f64, D, M>>],
+        fields: &[Vec<&Field<Sc, D, M>>],
         fabric: &mut Fabric<L>,
         axis: usize,
         point: ExchangePoint,
@@ -833,7 +851,7 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
                     dom.spaces
                 );
                 let clock = profile_clock();
-                scatter(field, &t.dst_region, fabric.payload(self.fabric_id(t))?);
+                scatter(field, &t.dst_region, fabric.payload_as::<Sc>(self.fabric_id(t))?);
                 fabric.mark_unpacked(self.fabric_id(t))?;
                 if let Some(clock) = clock {
                     profile_add(point, step, axis, |cost| cost.unpack.add(cells_of(&t.dst_region), clock.elapsed()));
@@ -911,7 +929,11 @@ pub fn fabric_for<const D: usize, L: Link>(
     }
     let prime = first.table.byte_of(ExchangePoint::Prime).expect("every table holds the prime") as usize;
     let default = counts.get(prime).expect("the prime has counts").clone();
+    // every transfer holds its values in the element of the field it carries
+    let elements: Vec<symbi_fabric::Element> =
+        plans.iter().flat_map(|plan| plan.plan.transfers().map(|t| plan.plan.schema.entries[t.field as usize].element)).collect();
     let fabric = Fabric::new(link, first.me, session, first.placement.workers as usize, D, &lens, default)
+        .with_elements(&elements)
         .with_count_classes(counts)
         .with_phase_rules(first.table.rules());
     passes.into_iter().fold(fabric, |f, ((byte, kind), c)| f.with_pass_counts(byte, kind, c))
@@ -979,24 +1001,24 @@ impl From<InterfaceMismatch> for AuditError {
 
 /// compare the lower tile's copy `theirs` of an audited face with the upper tile's own copy
 /// in `field`, bit for bit, in region iteration order.
-fn compare<const D: usize, M: MemorySpace>(
+fn compare<const D: usize, Sc: WireScalar, M: MemorySpace>(
     plan: &ExchangePlan<D>,
     t: &crate::atlas::Transfer<D>,
-    field: &Field<f64, D, M>,
-    theirs: &[f64],
+    field: &Field<Sc, D, M>,
+    theirs: &[Sc],
 ) -> Result<(), InterfaceMismatch> {
     let view = field.view();
     for (c, below) in domain_of(&t.dst_region).iter().zip(theirs) {
         let above = *view.at(c);
-        if above.to_bits() != below.to_bits() {
+        if above.bits() != below.bits() {
             return Err(InterfaceMismatch {
                 below: t.src,
                 above: t.dst,
                 axis: t.axis,
                 field: plan.schema.entries[t.field as usize].name.clone(),
                 face: c.to_vec(),
-                below_value: *below,
-                above_value: above,
+                below_value: (*below).into(),
+                above_value: above.into(),
             });
         }
     }
@@ -1004,10 +1026,10 @@ fn compare<const D: usize, M: MemorySpace>(
 }
 
 /// read `region` of `field` into `buf` in region iteration order.
-pub fn gather<const D: usize, M: MemorySpace>(
-    field: &Field<f64, D, M>,
+pub fn gather<const D: usize, Sc: WireScalar, M: MemorySpace>(
+    field: &Field<Sc, D, M>,
     region: &[Span; D],
-    buf: &mut [f64],
+    buf: &mut [Sc],
 ) {
     let dom = field.domain();
     for a in 0..D {
@@ -1025,10 +1047,10 @@ pub fn gather<const D: usize, M: MemorySpace>(
 }
 
 /// write `buf` over `region` of `field` in region iteration order.
-pub fn scatter<const D: usize, M: MemorySpace>(
-    field: &Field<f64, D, M>,
+pub fn scatter<const D: usize, Sc: WireScalar, M: MemorySpace>(
+    field: &Field<Sc, D, M>,
     region: &[Span; D],
-    buf: &[f64],
+    buf: &[Sc],
 ) {
     let dom = field.domain();
     for a in 0..D {
@@ -1049,8 +1071,8 @@ pub fn scatter<const D: usize, M: MemorySpace>(
 /// `point`: each plan compares its local pairs and stages its remote copies, the phase opens
 /// once with the union, and every landed copy is compared against its plan's upper copy. the
 /// first differing face ends the audit as an error
-pub fn audit_plans<const D: usize, M: MemorySpace, L: Link>(
-    parts: &[(&PlanExchange<'_, D>, &[Vec<&Field<f64, D, M>>])],
+pub fn audit_plans<const D: usize, Sc: WireScalar, M: MemorySpace, L: Link>(
+    parts: &[(&PlanExchange<'_, D>, &[Vec<&Field<Sc, D, M>>])],
     fabric: &mut Fabric<L>,
     point: ExchangePoint,
     step: u64,

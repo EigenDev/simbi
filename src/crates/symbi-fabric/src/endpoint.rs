@@ -28,7 +28,8 @@
 // =============================================================================
 
 use crate::error::{AbortReason, Deadline, FabricError};
-use crate::frame::{HEADER_LEN, Header, Kind, decode_f64s, encode_f64s};
+use crate::frame::{HEADER_LEN, Header, Kind, decode_f32s, decode_f64s, encode_f32s, encode_f64s};
+use crate::ident::Element;
 use crate::grant::GrantTable;
 use crate::ident::{Epoch, SessionId, TransferId, WorkerId};
 use std::cell::RefCell;
@@ -181,9 +182,100 @@ pub enum RecvState {
     Unpacked,
 }
 
+/// the values of one transfer, held in the element of the field it carries
+#[derive(Debug)]
+pub enum Values {
+    F64(Vec<f64>),
+    F32(Vec<f32>),
+}
+
+impl Values {
+    fn zeros(element: Element, len: usize) -> Self {
+        match element {
+            Element::F64 => Values::F64(vec![0.0; len]),
+            Element::F32 => Values::F32(vec![0.0; len]),
+        }
+    }
+
+    fn element(&self) -> Element {
+        match self {
+            Values::F64(_) => Element::F64,
+            Values::F32(_) => Element::F32,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Values::F64(v) => v.len(),
+            Values::F32(v) => v.len(),
+        }
+    }
+
+    /// the bytes the values take in a halo frame's payload
+    fn encoded_len(&self) -> usize {
+        self.len() * self.element().bytes()
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Values::F64(v) => encode_f64s(v, out),
+            Values::F32(v) => encode_f32s(v, out),
+        }
+    }
+
+    fn decode(&mut self, bytes: &[u8]) {
+        match self {
+            Values::F64(v) => decode_f64s(bytes, v),
+            Values::F32(v) => decode_f32s(bytes, v),
+        }
+    }
+}
+
+/// a scalar a halo transfer carries: the values of a transfer are read and written as a slice
+/// of the element its buffer holds
+pub trait HaloValue: Copy + 'static {
+    const ELEMENT: Element;
+    #[doc(hidden)]
+    fn slice(values: &Values) -> Option<&[Self]>;
+    #[doc(hidden)]
+    fn slice_mut(values: &mut Values) -> Option<&mut [Self]>;
+}
+
+impl HaloValue for f64 {
+    const ELEMENT: Element = Element::F64;
+    fn slice(values: &Values) -> Option<&[Self]> {
+        match values {
+            Values::F64(v) => Some(v),
+            Values::F32(_) => None,
+        }
+    }
+    fn slice_mut(values: &mut Values) -> Option<&mut [Self]> {
+        match values {
+            Values::F64(v) => Some(v),
+            Values::F32(_) => None,
+        }
+    }
+}
+
+impl HaloValue for f32 {
+    const ELEMENT: Element = Element::F32;
+    fn slice(values: &Values) -> Option<&[Self]> {
+        match values {
+            Values::F32(v) => Some(v),
+            Values::F64(_) => None,
+        }
+    }
+    fn slice_mut(values: &mut Values) -> Option<&mut [Self]> {
+        match values {
+            Values::F32(v) => Some(v),
+            Values::F64(_) => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Slot {
-    buf: Vec<f64>,
+    buf: Values,
     send: SendState,
     recv: RecvState,
     peer: Option<WorkerId>,
@@ -207,6 +299,8 @@ pub struct Stats {
     pub transitions: u64,
     pub halo_frames_sent: u64,
     pub halo_frames_received: u64,
+    /// the payload bytes of the halo frames handed to the link, their headers apart
+    pub halo_payload_bytes_sent: u64,
     /// waiting passes that moved no byte and changed no state, each followed by a pause
     pub idle_pauses: u64,
     /// waiting passes that advanced, each followed at once by the next pass
@@ -551,7 +645,7 @@ impl<L: Link> Fabric<L> {
             slots: lens
                 .iter()
                 .map(|&len| Slot {
-                    buf: vec![0.0; len],
+                    buf: Values::zeros(Element::F64, len),
                     send: SendState::Idle,
                     recv: RecvState::Idle,
                     peer: None,
@@ -712,7 +806,7 @@ impl<L: Link> Fabric<L> {
     pub fn buffer_bytes(&self) -> usize {
         self.slots
             .iter()
-            .map(|s| s.buf.capacity() * 8)
+            .map(|s| s.buf.encoded_len())
             .sum::<usize>()
             + self.scratch.capacity()
             + self.inbox.capacity()
@@ -731,19 +825,49 @@ impl<L: Link> Fabric<L> {
             .ok_or_else(|| self.local(format!("unknown transfer {id:?}")))
     }
 
-    /// fill a send buffer. the buffer is leased from here until the phase closes, so a
-    /// second pack before then is refused.
-    pub fn pack(
+    /// hold every transfer's values in the element given for it, in transfer id order: the
+    /// precision of the field each transfer carries. an endpoint holds double-precision values
+    /// until told otherwise
+    pub fn with_elements(mut self, elements: &[Element]) -> Self {
+        assert_eq!(elements.len(), self.slots.len(), "one element a transfer");
+        for (slot, &element) in self.slots.iter_mut().zip(elements) {
+            slot.buf = Values::zeros(element, slot.buf.len());
+        }
+        self
+    }
+
+    /// the element transfer `id` carries
+    pub fn element(&self, id: TransferId) -> Result<Element, FabricError> {
+        Ok(self.slot(id)?.buf.element())
+    }
+
+    /// `pack_as` for a transfer carrying double-precision values
+    pub fn pack(&mut self, id: TransferId, fill: impl FnOnce(&mut [f64])) -> Result<(), FabricError> {
+        self.pack_as::<f64>(id, fill)
+    }
+
+    /// `payload_as` for a transfer carrying double-precision values
+    pub fn payload(&self, id: TransferId) -> Result<&[f64], FabricError> {
+        self.payload_as::<f64>(id)
+    }
+
+    /// fill a send buffer with values of the element the transfer carries. the buffer is leased
+    /// from here until the phase closes, so a second pack before then is refused.
+    pub fn pack_as<S: HaloValue>(
         &mut self,
         id: TransferId,
-        fill: impl FnOnce(&mut [f64]),
+        fill: impl FnOnce(&mut [S]),
     ) -> Result<(), FabricError> {
         let state = self.slot(id)?.send;
         if state != SendState::Idle {
             return Err(self.local(format!("pack of {id:?} while its buffer is {state:?}")));
         }
+        let held = self.slot(id)?.buf.element();
         let slot = &mut self.slots[id.0 as usize];
-        fill(&mut slot.buf);
+        let Some(values) = S::slice_mut(&mut slot.buf) else {
+            return Err(FabricError::protocol(self.me, format!("pack of {} values into {id:?}, which carries {}", S::ELEMENT.name(), held.name())));
+        };
+        fill(values);
         slot.send = SendState::Packed;
         Ok(())
     }
@@ -1038,18 +1162,19 @@ impl<L: Link> Fabric<L> {
                         format!("halo for {id:?} expected from {:?}", slot.peer),
                     ));
                 }
-                if header.payload_len as usize != 8 * slot.buf.len() {
+                if header.payload_len as usize != slot.buf.encoded_len() {
                     return Err(FabricError::protocol(
                         from,
                         format!(
-                            "halo for {id:?} carries {} bytes for {} values",
+                            "halo for {id:?} carries {} bytes for {} {} values",
                             header.payload_len,
-                            slot.buf.len()
+                            slot.buf.len(),
+                            slot.buf.element().name()
                         ),
                     ));
                 }
                 let slot = &mut self.slots[id.0 as usize];
-                decode_f64s(payload, &mut slot.buf);
+                slot.buf.decode(payload);
                 slot.recv = RecvState::Received;
                 self.stats.halo_frames_received += 1;
                 Ok(())
@@ -1724,7 +1849,7 @@ impl<L: Link> Fabric<L> {
             // a link holds the payload frames its buffer has room for: when this one has none,
             // the frames ahead of it are written out first, so every send of the phase leaves in
             // the pass its stream accepts it
-            let bytes = self.slots[id.0 as usize].buf.len() * 8;
+            let bytes = self.slots[id.0 as usize].buf.encoded_len();
             if !self.link.ready_for(to, bytes) && refused != Some(p) {
                 self.tolerating_done(|link| link.flush_writes())?;
             }
@@ -1735,7 +1860,7 @@ impl<L: Link> Fabric<L> {
                 continue;
             }
             let slot = &mut self.slots[id.0 as usize];
-            encode_f64s(&slot.buf, &mut self.scratch);
+            slot.buf.encode(&mut self.scratch);
             let header = Header {
                 kind: Kind::Halo,
                 session: self.session,
@@ -1747,6 +1872,7 @@ impl<L: Link> Fabric<L> {
             slot.send = SendState::Sent;
             self.stats.transitions += 1;
             self.stats.halo_frames_sent += 1;
+            self.stats.halo_payload_bytes_sent += header.payload_len as u64;
         }
         let all_received = self.phase.receives.iter().all(|id| {
             matches!(
@@ -1800,13 +1926,14 @@ impl<L: Link> Fabric<L> {
         }
     }
 
-    /// a received payload, for the caller to scatter.
-    pub fn payload(&self, id: TransferId) -> Result<&[f64], FabricError> {
+    /// a received payload, for the caller to scatter, as values of the element the transfer
+    /// carries.
+    pub fn payload_as<S: HaloValue>(&self, id: TransferId) -> Result<&[S], FabricError> {
         let slot = self.slot(id)?;
         if slot.recv != RecvState::Received {
             return Err(self.local(format!("payload of {id:?} read while {:?}", slot.recv)));
         }
-        Ok(&slot.buf)
+        S::slice(&slot.buf).ok_or_else(|| self.local(format!("payload of {id:?} read as {} values; it carries {}", S::ELEMENT.name(), slot.buf.element().name())))
     }
 
     pub fn mark_unpacked(&mut self, id: TransferId) -> Result<(), FabricError> {

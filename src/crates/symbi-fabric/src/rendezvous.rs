@@ -51,6 +51,8 @@ pub struct Identity {
     pub ng: u32,
     pub workers: u32,
     pub block_credit: u32,
+    /// the precision of the fields this worker holds and exchanges
+    pub field_element: crate::ident::Element,
 }
 
 #[derive(Debug, Clone)]
@@ -236,6 +238,7 @@ impl Hello {
         put_u32(&mut out, self.identity.ng);
         put_u32(&mut out, self.identity.workers);
         put_u32(&mut out, self.identity.block_credit);
+        out.push(self.identity.field_element.tag());
         put_u16(&mut out, self.port);
         put_u16(&mut out, self.host.len() as u16);
         out.extend_from_slice(self.host.as_bytes());
@@ -261,6 +264,8 @@ impl Hello {
         let ng = c.u32()?;
         let workers = c.u32()?;
         let block_credit = c.u32()?;
+        let field_tag = c.u8()?;
+        let field_element = crate::ident::Element::of_tag(field_tag).ok_or_else(|| FabricError::Rendezvous { detail: format!("a hello names the field element tag {field_tag}, which this build does not hold") })?;
         let port = c.u16()?;
         let host = c.host()?;
         let byte_order = c.u8()?;
@@ -276,6 +281,7 @@ impl Hello {
                 ng,
                 workers,
                 block_credit,
+                field_element,
             },
             port,
             host,
@@ -310,6 +316,14 @@ fn disagreement(mine: &Hello, theirs: &Hello, worker: WorkerId) -> Option<String
     {
         return Some(format!(
             "build or configuration disagreement with {worker:?}"
+        ));
+    }
+    // the precision is named ahead of the plan, whose digest it also enters
+    if t.field_element != m.field_element {
+        return Some(format!(
+            "field precision disagreement with {worker:?}: this worker holds {} fields, {worker:?} holds {}",
+            m.field_element.name(),
+            t.field_element.name()
         ));
     }
     if t.plan_digest != m.plan_digest {
@@ -675,6 +689,7 @@ mod tests {
             ng: 2,
             workers: 2,
             block_credit: 4096,
+            field_element: crate::ident::Element::F64,
         }
     }
 
@@ -705,7 +720,7 @@ mod tests {
         assert!(
             disagreement(&mine, &previous, WorkerId(1))
                 .unwrap()
-                .contains("protocol 7 against 9")
+                .contains("protocol 7 against 10")
         );
         let mut table = mine.clone();
         table.identity.phase_table_digest = Digest(11);
@@ -714,6 +729,13 @@ mod tests {
                 .unwrap()
                 .contains("phase table")
         );
+        // a worker holding its fields in another precision is refused by that name, ahead of the
+        // plan whose digest the precision also changes
+        let mut precision = mine.clone();
+        precision.identity.field_element = crate::ident::Element::F32;
+        precision.identity.plan_digest = Digest(9);
+        let said = disagreement(&mine, &precision, WorkerId(1)).unwrap();
+        assert!(said.contains("field precision") && said.contains("holds f64 fields") && said.contains("holds f32"), "{said}");
         let mut plan = mine.clone();
         plan.identity.plan_digest = Digest(9);
         assert!(
@@ -799,6 +821,7 @@ mod trickle_tests {
                 ng: 2,
                 workers: 2,
                 block_credit: 1,
+                field_element: crate::ident::Element::F64,
             },
             startup: Duration::from_secs(1),
         };
@@ -823,6 +846,7 @@ mod trickle_tests {
                 ng: 2,
                 workers: 2,
                 block_credit: 1,
+                field_element: crate::ident::Element::F64,
             },
             port: 1,
             host: "127.0.0.1".into(),

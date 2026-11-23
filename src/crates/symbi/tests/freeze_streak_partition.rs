@@ -209,6 +209,7 @@ fn launched(schedule: Schedule) -> Option<String> {
             ng: a.geom.ng as u32,
             workers: 1,
             block_credit: 4096,
+            field_element: symbi_fabric::Element::F64,
         },
         startup: DEADLINE,
     };

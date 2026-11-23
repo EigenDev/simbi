@@ -554,9 +554,9 @@ fn prim_fields<const D: usize, const DOF: usize, M: MemorySpace, Sc: Scalar + Or
 /// the fields a compiled exchange plan moves, in schema order: the primitive set as
 /// `prim_fields` lists it, then the staggered face-normal fields for MHD, then the
 /// troubled-cell flag.
-pub fn plan_fields<const D: usize, const DOF: usize, M: MemorySpace>(
-    store: &FieldStore<D, DOF, M>,
-) -> Vec<&Field<f64, D, M>> {
+pub fn plan_fields<const D: usize, const DOF: usize, M: MemorySpace, Sc: Scalar + OrderedNumeric>(
+    store: &FieldStore<D, DOF, M, Sc>,
+) -> Vec<&Field<Sc, D, M>> {
     let mut fields = prim_fields(store);
     if let Some(mhd) = store.fields.mhd.as_ref() {
         fields.extend(mhd.bface.b.iter());
@@ -668,8 +668,8 @@ impl<const D: usize> FinePartition<D> {
 
 /// the schema `plan_fields` realizes: one entry per field, cells first, faces after, so a
 /// plan compiled from it indexes `plan_fields` directly.
-pub fn plan_schema<const D: usize, const DOF: usize, M: MemorySpace>(
-    store: &FieldStore<D, DOF, M>,
+pub fn plan_schema<const D: usize, const DOF: usize, M: MemorySpace, Sc: Scalar + OrderedNumeric + symbi_fabric::HaloValue>(
+    store: &FieldStore<D, DOF, M, Sc>,
 ) -> crate::atlas::FieldSchema {
     let mut schema = crate::atlas::FieldSchema::new().cell("rho");
     for i in 0..store.fields.prim.vel.len() {
@@ -693,7 +693,8 @@ pub fn plan_schema<const D: usize, const DOF: usize, M: MemorySpace>(
     // moves at the `Troubled` points only.
     schema = schema.cell_band("fofc_flag", TROUBLE_REACH as u8);
     debug_assert_eq!(schema.len(), plan_fields(store).len());
-    schema
+    // every field of a store is held in the store's scalar
+    schema.held_in(Sc::ELEMENT)
 }
 
 /// the schema of a level's band plan: the primitive density and the band equilibria over the

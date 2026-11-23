@@ -198,6 +198,7 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), FabricError> 
             ng: arm.ng as u32,
             workers: arm.workers(),
             block_credit: 4096,
+            field_element: symbi_fabric::Element::F64,
         },
         startup: STARTUP_DEADLINE,
     };

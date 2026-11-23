@@ -14158,6 +14158,7 @@ where
             ng: ng as u32,
             workers: launch.workers as u32,
             block_credit: credit,
+            field_element: symbi_fabric::Element::F64,
         },
         startup: std::time::Duration::from_secs(120),
     };
@@ -15361,6 +15362,7 @@ where
             ng: ng as u32,
             workers: launch.workers as u32,
             block_credit: credit,
+            field_element: symbi_fabric::Element::F64,
         },
         startup: std::time::Duration::from_secs(120),
     };

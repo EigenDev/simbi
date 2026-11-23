@@ -366,6 +366,7 @@ macro_rules! plane_suite {
                         ng: built[0].0.geom.ng as u32,
                         workers,
                         block_credit: 4096,
+                        field_element: symbi_fabric::Element::F64,
                     },
                     startup: DEADLINE,
                 };

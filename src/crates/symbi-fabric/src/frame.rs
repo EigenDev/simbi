@@ -42,8 +42,10 @@ pub const MAGIC: [u8; 4] = *b"SFAB";
 /// phase. version 8 widens the phase index to 32 bits, its low byte at offset 26 and its three
 /// high bytes at offsets 33..36, so a nested refined table holds more than 255 phases. version 9
 /// adds the deposit collective, whose contribution carries words the coordinator keeps and whose
-/// result is one word of flags.
-pub const VERSION: u16 = 9;
+/// result is one word of flags. version 10 sends a halo transfer's values in the precision of the
+/// field it carries, four bytes a value for a single-precision field and eight for a
+/// double-precision one, and the Hello states the precision of the fields a worker holds.
+pub const VERSION: u16 = 10;
 pub const HEADER_LEN: usize = 44;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +177,21 @@ pub fn decode_f64s(bytes: &[u8], out: &mut [f64]) {
     }
 }
 
+pub fn encode_f32s(values: &[f32], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(values.len() * 4);
+    for v in values {
+        out.extend_from_slice(&v.to_bits().to_le_bytes());
+    }
+}
+
+pub fn decode_f32s(bytes: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(bytes.len(), out.len() * 4);
+    for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+        out[i] = f32::from_bits(u32::from_le_bytes(chunk.try_into().expect("four bytes")));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,15 +236,17 @@ mod tests {
         m[0] = b'X';
         assert!(matches!(Header::decode(&m), Err(FrameError::Magic(_))));
         let mut v = bytes;
-        v[4] = 10;
+        v[4] = 11;
         assert!(matches!(Header::decode(&v), Err(FrameError::Version(_))));
-        // the previous protocol versions, whose exchange-point bytes mean different points
-        for previous in [1u16, 2, 3, 4, 5, 6, 7, 8] {
+        // the previous protocol versions, whose exchange-point bytes mean different points; a
+        // version 9 worker, which holds and sends every halo value in eight bytes, is refused on
+        // its first frame
+        for previous in [1u16, 2, 3, 4, 5, 6, 7, 8, 9] {
             let mut old = bytes;
             old[4..6].copy_from_slice(&previous.to_le_bytes());
             assert!(matches!(Header::decode(&old), Err(FrameError::Version(v)) if v == previous));
         }
-        assert_eq!(VERSION, 9, "a change of wire meaning takes a new version and a new pin");
+        assert_eq!(VERSION, 10, "a change of wire meaning takes a new version and a new pin");
         let mut k = bytes;
         k[6] = 200;
         assert!(matches!(Header::decode(&k), Err(FrameError::Kind(200))));

@@ -241,6 +241,7 @@ fn rendezvous(s: &Session, arm: &Arm, plan_digest: Digest, ng: usize) -> Rendezv
             ng: ng as u32,
             workers: arm.workers(),
             block_credit: 4096,
+            field_element: symbi_fabric::Element::F64,
         },
         startup: STARTUP_DEADLINE,
     }
