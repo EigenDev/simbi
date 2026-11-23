@@ -19,6 +19,10 @@
 #   face stored in another precision, and a precision asked against the
 #   checkpoint's are each refused by name with nothing written
 # - a run outside the single-precision scope is refused by name
+# - a run that stops short marks its `.crashed` file the same way in each
+#   precision: a step the retry guard refuses is restored, the file holds the
+#   checkpoint the run resumed from bit for bit and a restart of it reaches the
+#   uninterrupted run; a failed timestep estimate leaves a file a restart refuses
 # - the same contract on a curved background: relativistic MHD on the 3D
 #   cartesian schwarzschild kerr-schild box (HLLE, contact CT, ideal gas),
 #   whose stored faces carry a field with zero weighted divergence
@@ -239,6 +243,56 @@ def test_a_run_outside_the_single_precision_scope_is_refused_by_name(tmp_path: P
     said = " ".join((done.stdout + done.stderr).replace("│", " ").split())
     assert done.returncode != 0 and "field_precision = f32 with the newtonian regime" in said and "runs in f64" in said, said[-1500:]
     assert not list((tmp_path / "kh").glob("*.h5")) if (tmp_path / "kh").exists() else True
+
+
+def _halted(out: Path, checkpoint: Path, *flags: str) -> tuple[str, Path]:
+    """the report and the `.crashed` file of a resume that stops short"""
+    done = _run(out, "--checkpoint", str(checkpoint), *flags, check=False)
+    said = " ".join((done.stdout + done.stderr).replace("│", " ").split())
+    assert done.returncode != 0, f"the resume of {checkpoint.name} with {flags} ran to its end:\n{said[-800:]}"
+    assert not list(out.glob("*final*.h5")), "a run that stopped short published a final checkpoint"
+    crashed = sorted(out.glob("*crashed*.h5"))
+    assert len(crashed) == 1, f"{out} holds {sorted(p.name for p in out.glob('*.h5'))}"
+    return said, crashed[0]
+
+
+def _restartable(path: Path) -> bool | None:
+    with h5py.File(path, "r") as f:
+        mark = f["metadata"].attrs.get("restartable")
+    return None if mark is None else bool(mark)
+
+
+@pytest.mark.parametrize("precision", ["f64", "f32"])
+def test_a_step_the_retry_guard_refuses_leaves_a_crash_file_a_restart_continues(runs, tmp_path: Path, precision: str) -> None:
+    part, whole = runs[precision]["part"], runs[precision]["whole"]
+    # a guard that counts every accepted step as severely reduced and ends the run at the first:
+    # the step after the checkpoint is attempted, refused and restored
+    said, crashed = _halted(tmp_path / "halted", part, "--retry-severe-ratio", "1.0", "--retry-sustained-steps", "1")
+    assert "1 consecutive root steps accepted at or below 1 of their candidate timestep" in said, said[-1500:]
+    assert _clock(part)[0] > 2 and _clock(part) != _clock(whole), "the halted step is the run's first or its last"
+    assert _restartable(crashed) is True, f"{precision}: the restored step entry is marked restartable = {_restartable(crashed)}"
+    assert _named(crashed) == precision
+    _same_bits(crashed, part, f"{precision}: the crash file against the checkpoint the halted step entered from")
+    # the crash file resumes under the run's own guard to the uninterrupted run's bits
+    _run(tmp_path / "resumed", "--checkpoint", str(crashed))
+    _same_bits(_final(tmp_path / "resumed"), whole, f"{precision}: resumed from the halted step's entry")
+
+
+@pytest.mark.parametrize("precision", ["f64", "f32"])
+def test_a_failed_timestep_estimate_leaves_a_crash_file_a_restart_refuses(runs, tmp_path: Path, precision: str) -> None:
+    part = runs[precision]["part"]
+    poisoned = _copy(part, tmp_path / "poisoned" / part.name)
+    with h5py.File(poisoned, "r+") as f:
+        pressure = f["level_0/partition_0/hydro/primitives/pre"]
+        values = pressure[()]
+        values[tuple(extent // 2 for extent in values.shape)] = np.nan
+        pressure[...] = values
+    said, crashed = _halted(tmp_path / "halted", poisoned)
+    assert "invalid cfl dt" in said, said[-1500:]
+    assert _clock(crashed) == _clock(part), f"{precision}: a step was taken on the failed estimate: {_clock(crashed)}"
+    assert _restartable(crashed) is False, f"{precision}: the state of a failed estimate is marked restartable = {_restartable(crashed)}"
+    said = _refused(tmp_path / "again", crashed)
+    assert "restartable = false" in said, said[-1500:]
 
 
 # the cartesian kerr-schild box outside the horizon of a hole of mass 0.2: a smooth moving gas and
