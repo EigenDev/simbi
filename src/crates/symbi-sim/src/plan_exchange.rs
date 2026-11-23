@@ -221,6 +221,10 @@ pub struct PlanExchange<'p, const D: usize> {
     /// the fabric transfer id of this plan's first transfer: several plans share one fabric
     /// with disjoint id ranges
     id_offset: u32,
+    /// per axis, the places in the plan's transfer list of the transfers this worker has a part
+    /// in, as source or destination, in plan order: the worker's share of the validated plan,
+    /// derived once
+    held: Vec<Vec<u32>>,
 }
 
 impl<'p, const D: usize> PlanExchange<'p, D> {
@@ -228,6 +232,12 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     /// the handshake identity
     pub fn new(plan: &'p ExchangePlan<D>, placement: &'p Placement, me: WorkerId, table: PhaseTable) -> Self {
         debug_assert_eq!(placement.owner.len(), plan.n_tiles());
+        let mine = |tile: TileId| placement.owner_of(tile) == me;
+        let held = plan
+            .axes
+            .iter()
+            .map(|phase| phase.transfers.iter().enumerate().filter(|(_, t)| mine(t.src) || mine(t.dst)).map(|(at, _)| at as u32).collect())
+            .collect();
         Self {
             plan,
             placement,
@@ -235,7 +245,26 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
             table,
             role: PlanRole::RootState,
             id_offset: 0,
+            held,
         }
+    }
+
+    /// the transfers of `axis` this worker has a part in, as source or destination, in plan order
+    pub fn held_transfers(&self, axis: usize) -> impl Iterator<Item = &'p crate::atlas::Transfer<D>> + '_ {
+        let listed = &self.plan.axes[axis].transfers;
+        self.held[axis].iter().map(move |&at| &listed[at as usize])
+    }
+
+    /// every transfer's value count where this worker has a part in it and zero elsewhere,
+    /// indexed by transfer id: the buffers this worker's endpoint fills or reads
+    pub fn held_lens(&self) -> Vec<usize> {
+        let mut lens = vec![0; self.plan.transfers().count()];
+        for axis in 0..self.plan.axes.len() {
+            for t in self.held_transfers(axis) {
+                lens[t.id.0 as usize] = t.len;
+            }
+        }
+        lens
     }
 
     /// this plan's role in the session and the fabric id its transfers start at
@@ -629,19 +658,21 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
         self.plan.transfers().any(|t| t.audit)
     }
 
+    /// the audits of `axis` this worker has a part in
     fn audits(&self, axis: usize) -> impl Iterator<Item = &crate::atlas::Transfer<D>> {
-        self.plan.axes[axis].transfers.iter().filter(|t| t.audit)
+        self.held_transfers(axis).filter(|t| t.audit)
     }
 
     /// the ghost regions of `tile` that a `Troubled` exchange writes, from every neighbor,
     /// local or remote: where a neighbor's troubled cell shows up on this tile.
     pub fn trouble_regions(&self, tile: TileId) -> Vec<symbi_algebra::Domain<D>> {
         let at = self.troubled_point();
-        self.plan
-            .transfers()
-            .filter(|t| t.dst == tile && self.moves(t, at))
-            .map(|t| domain_of(&t.dst_region))
-            .collect()
+        let lands = |t: &&crate::atlas::Transfer<D>| t.dst == tile && self.moves(t, at);
+        if self.owns(tile) {
+            // every transfer into a held tile is in the worker's share of the plan
+            return (0..self.plan.axes.len()).flat_map(|axis| self.held_transfers(axis)).filter(lands).map(|t| domain_of(&t.dst_region)).collect();
+        }
+        self.plan.transfers().filter(lands).map(|t| domain_of(&t.dst_region)).collect()
     }
 
     /// the local index of global cell `cell` on `tile`, when the tile's interior holds it.
@@ -727,7 +758,6 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
         epoch: Epoch,
         fault: Option<StagingFault>,
     ) -> Result<(Vec<(TransferId, WorkerId)>, Vec<(TransferId, WorkerId)>), FabricError> {
-        let phase = &self.plan.axes[epoch.axis as usize];
         let point = self
             .table
             .point_of(epoch.point)
@@ -735,7 +765,8 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
         let kind = Self::kind_of(point, epoch.op);
         let mut sends = Vec::new();
         let mut receives = Vec::new();
-        for t in phase.transfers.iter().filter(|t| self.moves_in(t, point, kind)) {
+        // a transfer between two tiles of other workers is no part of this worker's stage
+        for t in self.held_transfers(epoch.axis as usize).filter(|t| self.moves_in(t, point, kind)) {
             let (src, dst) = (t.src.0 as usize, t.dst.0 as usize);
             let f = t.field as usize;
             let clock = profile_clock();
@@ -768,7 +799,7 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
                     }
                 }
                 (false, true) => receives.push((self.fabric_id(t), self.placement.owner_of(t.src))),
-                (false, false) => {}
+                (false, false) => unreachable!("a held transfer names a tile of this worker"),
             }
         }
         transport.complete();
@@ -830,10 +861,7 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     ) -> Result<(), FabricError> {
         let kind = Self::kind_of(point, fabric.phase_epoch().map_or(0, |e| e.op));
         let step = fabric.phase_epoch().map_or(0, |e| e.step);
-        let moved = self.plan.axes[axis]
-            .transfers
-            .iter()
-            .filter(|t| self.moves_in(t, point, kind));
+        let moved = self.held_transfers(axis).filter(|t| self.moves_in(t, point, kind));
         for t in moved {
             if self.owns(t.dst) && !self.owns(t.src) {
                 let field = fields[t.dst.0 as usize][t.field as usize];
@@ -913,7 +941,8 @@ pub fn fabric_for<const D: usize, L: Link>(
         assert_eq!(plan.placement.workers, first.placement.workers);
         assert_eq!(plan.table.digest(), first.table.digest(), "every plan walks one phase table");
         assert_eq!(plan.id_offset as usize, lens.len(), "plans occupy disjoint id ranges in offset order");
-        lens.extend(plan.lens());
+        // a buffer for each transfer this worker fills or reads; the ids keep their plan places
+        lens.extend(plan.held_lens());
     }
     let counts = session_phase_counts(plans);
     let mut passes: std::collections::BTreeMap<(usize, u8), Vec<Vec<u32>>> = std::collections::BTreeMap::new();

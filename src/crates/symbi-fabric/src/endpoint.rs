@@ -635,6 +635,8 @@ impl<L: Link> Fabric<L> {
         assert_eq!(sends_per_peer_axis.len(), workers);
         assert!(sends_per_peer_axis.iter().all(|p| p.len() == axes));
         let largest = lens.iter().copied().max().unwrap_or(0) * 8;
+        // a phase lists transfers that carry values: the ones given a length here
+        let carried = lens.iter().filter(|&&len| len > 0).count();
         Self {
             me,
             session,
@@ -659,8 +661,8 @@ impl<L: Link> Fabric<L> {
             phase: Phase {
                 open: false,
                 epoch: none_epoch(),
-                sends: Vec::with_capacity(lens.len()),
-                receives: Vec::with_capacity(lens.len()),
+                sends: Vec::with_capacity(carried),
+                receives: Vec::with_capacity(carried),
                 send_counts: vec![0; workers],
                 granted: vec![false; workers],
             },
