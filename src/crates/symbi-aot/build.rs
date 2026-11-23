@@ -2172,7 +2172,7 @@ fn gen_rmhd_bcell_from_bface_gr(out_dir: &str, ndim: u8, geom: &Geom) {
     emit_gv(out_dir, &name, ndim, &program);
 }
 
-// the GR-UCT machinery: the per-cell shifted BF-bound wave speeds (materialized for the edge
+// the GR-UCT machinery: the per-cell shifted exact-quartic wave speeds (materialized for the edge
 // coefficients) + the densitized UCT-HLL corner EMF. one gen per (spacing, spacetime).
 // the gr-uct-hlld wave-sum edge EMF (schwarzschild only — zero shift). the per-cell shifted
 // wave speeds are shared with the hll-uct bake (rmhd_wave_speeds_cell); this adds only the EMF.
@@ -2202,7 +2202,7 @@ fn gen_rmhd_gr_uct_hlld(out_dir: &str, geom: &Geom) {
     );
 }
 
-// the per-cell shifted BF-bound wave speeds on a curved chart -> wave_speed_l/r[d]. two consumers:
+// the per-cell shifted exact-quartic wave speeds on a curved chart -> wave_speed_l/r[d]. two consumers:
 // the GR HLL face flux (its davis fan reads the two cells sharing each face) and the GR-UCT edge
 // EMF (its corner coefficients). every GR RMHD family that bakes an HLL face flux must bake this,
 // or that flux reads the fields' zero initialization and runs with no dissipation.

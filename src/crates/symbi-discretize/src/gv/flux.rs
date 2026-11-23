@@ -1041,11 +1041,12 @@ pub fn rmhd_flux_gv(ndim: u8, dir: u8, coord_n: usize) -> KernelProgram {
 }
 
 /// the RMHD face flux on a curved spatial metric — the GRMHD path (valencia covariant U/F via
-/// `RmhdGr` + the fast-magnetosonic-bound coordinate wave speeds). PLM-reconstruct the 8 MHD
+/// `RmhdGr` + the per-cell exact-quartic coordinate wave speeds). PLM-reconstruct the 8 MHD
 /// primitives (the normal B from the staggered face field, gardiner-stone), build the in-kernel
 /// `SpatialMetric` + lapse at the swept-axis face, and run the HLL fan at the `RmhdGr` regime.
-/// wave speeds are inline (the bound is closed-form), so the GR path computes them in the flux
-/// kernel where the flat kernel reads a materialized per-cell quartic. on the kerr-schild chart
+/// the fan's speeds are read, like the flat kernel's, from the per-cell fields the speed pass
+/// materializes (`rmhd_wave_speeds_cell_gr_gv`): the davis extremes of the two cells sharing the
+/// face, each cell's value formed at its own center with its own metric. on the kerr-schild chart
 /// the fan carries the radial shift exactly like the RHD GR flux — with the induction transpose
 /// term: the true mag-row flux
 /// is `(alpha v^n - beta^n) B^i - (alpha v^i - beta^i) B^n`, so beyond the uniform

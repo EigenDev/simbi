@@ -1379,8 +1379,8 @@ pub fn rmhd_edge_emf_uct_gv(ndim: usize, g1: usize, g2: usize) -> KernelProgram 
 /// the curved-spacetime UCT-HLL edge EMF for the 2.5D (r, theta) poloidal plane — the master
 /// form [`rmhd_edge_emf_uct_gv`] producing the densitized corner EMF `Etilde_phi` the GR curl
 /// consumes. generalization (GR-UCT): (1) the edge signal speeds are the shifted
-/// coordinate speeds materialized by `rmhd_wave_speeds_cell_gr_gv` (the BF fast bound minus the
-/// shift — quartic-free; the flux still computes its own inline); (2) the advective velocity is
+/// coordinate speeds materialized by `rmhd_wave_speeds_cell_gr_gv` (the exact quartic roots of
+/// the local orthonormal frame minus the shift, the fields the HLL face flux reads too); (2) the advective velocity is
 /// the transport velocity `vtilde = alpha v - beta` at the corner (the upwound physical v
 /// transformed there); (3) the whole master EMF is densitized by `sqrt(gamma)(corner)` — since
 /// reconstruction co-locates all four staggered fields at the corner, one metric factor scales

@@ -620,14 +620,15 @@ pub fn rmhd_wave_speed_map_gv(
 /// — one computation, three consumers (flux, CFL, UCT-HLL). the zero-clamp for the HLL fan is
 /// applied at the flux (min/max of the two cells, clamped), so the stored values are raw.
 /// the curved-spacetime per-cell RMHD wave speeds — the shifted coordinate characteristic
-/// speeds `lambda_pm = (RmhdGr fast-magnetosonic BF speed) - beta^d` per grid direction,
-/// materialized into wave_speed_l/r for the GR-UCT edge coefficients. where the flat kernel
-/// solves the exact magnetosonic quartic, these carry the algebraic fast bound `c_ms^2 = c_s^2
-/// + v_A^2 - c_s^2 v_A^2` through the two-velocity BF transform — cheaper, and the sole
-/// consumer is the UCT edge EMF (the GR flux computes its own inline). the shift makes them the
+/// speeds `lambda_pm = (exact magnetosonic quartic root) - beta^d` per grid direction,
+/// materialized into wave_speed_l/r. the roots are the flat kernel's quartic solved in the
+/// local orthonormal frame (`rmhd_gr_wave_speeds_axis`), one solve per cell and axis, with two
+/// consumers: the HLL fan of the GR face flux, which takes the davis extremes of the two cells
+/// sharing a face, and the corner coefficients of the GR-UCT edge EMF. the shift makes them the
 /// induction system's coordinate speeds, consistent with the transport velocity
-/// vtilde = alpha v - beta the edge advection uses. metric at the cell centroid (the c2p point),
-/// ungridded polar slot at pi/2. baked per (spacetime, spacing).
+/// vtilde = alpha v - beta the edge advection uses. the timestep takes its own, cheaper bound
+/// (`rmhd_magnetosonic_cfl_map_gr_gv`), which contains these. metric at the cell centroid (the
+/// c2p point), ungridded polar slot at pi/2. baked per (spacetime, spacing).
 pub fn rmhd_wave_speeds_cell_gr_gv(
     spacetime: Spacetime,
     coords: Coords,

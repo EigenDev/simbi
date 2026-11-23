@@ -247,6 +247,10 @@ impl<S: Scalar, const D: usize> Regime<S, D> for RmhdGr<S, D> {
         // the fast-magnetosonic bound c_ms^2 = c_s^2 + v_A^2 - c_s^2 v_A^2 through the
         // Banyuls-Font two-velocity transform (vn = contravariant v^n; v_sq = the physical
         // norm; gamma^{nn} the inverse-metric normal) — the RHD fan with c_ms for c_s.
+        // this is the regime's estimate for a solver handed the regime alone. the baked curved
+        // kernels take their speeds elsewhere: the HLL fan and the upwind edge field read the
+        // exact quartic roots of `rmhd_gr_wave_speeds_axis`, and the timestep the bound of
+        // `rmhd_magnetosonic_cfl_speeds_gr`.
         let cs_sq = sound_speed_sq(eos, prim.rho, prim.pre);
         let vsq = self.metric.norm_sq_contra(&prim.vel);
         let w_sq = lorentz_factor_sq(vsq);
@@ -486,6 +490,79 @@ mod tests {
             );
             assert!(gl >= -1.0 && gr_ <= 1.0, "inside the light cone");
         }
+    }
+
+    /// the kerr-schild slice of a schwarzschild hole of mass `m` at the cartesian point `x`:
+    /// gamma_ij = delta_ij + 2H l_i l_j with H = m/r and l = x/r, its exact inverse, the lapse
+    /// 1/sqrt(1 + 2H) and the shift beta^i = 2H l^i/(1 + 2H)
+    fn kerr_schild_point(m: f64, x: [f64; 3]) -> (SpatialMetric<f64, 3>, f64, [f64; 3]) {
+        let r = (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt();
+        let (h2, l) = (2.0 * m / r, [x[0] / r, x[1] / r, x[2] / r]);
+        let delta = |ii: usize, jj: usize| if ii == jj { 1.0 } else { 0.0 };
+        let gamma = Matrix::<f64, 3> { data: std::array::from_fn(|ii| std::array::from_fn(|jj| delta(ii, jj) + h2 * l[ii] * l[jj])) };
+        let gamma_inv = Matrix::<f64, 3> { data: std::array::from_fn(|ii| std::array::from_fn(|jj| delta(ii, jj) - h2 * l[ii] * l[jj] / (1.0 + h2))) };
+        (
+            SpatialMetric::new(Gamma::new(gamma), GammaInv::new(gamma_inv)),
+            1.0 / (1.0 + h2).sqrt(),
+            std::array::from_fn(|ii| h2 * l[ii] / (1.0 + h2)),
+        )
+    }
+
+    /// the timestep's speed bound contains the flux fan's speeds, operand for operand as the
+    /// kernels form them: on one cell, axis, spatial metric, lapse and shift, the coordinate
+    /// speeds the curved CFL map takes (`rmhd_magnetosonic_cfl_speeds_gr` less the shift) bracket
+    /// the coordinate speeds the per-cell speed kernel stores for the HLL fan and the upwind edge
+    /// field (`rmhd_gr_wave_speeds_axis` less the shift), so the rate max(|s_l|, |s_r|) the
+    /// timestep folds is at least the fan's. a replacement of either estimate holds this
+    #[test]
+    fn the_curved_cfl_bound_contains_the_quartic_fan_speeds_on_a_kerr_schild_slice() {
+        let eos = IdealGas { gamma: 5.0 / 3.0 };
+        // a fixed-seed linear congruential stream in [0, 1)
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut draw = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut compared, mut tightest, mut loosest, mut bent) = (0usize, f64::INFINITY, 0.0f64, 0.0f64);
+        for x in [[2.2, 0.4, -0.3], [1.1, 1.9, 0.8], [-3.0, 2.5, 4.0], [0.3, -0.2, 6.0], [20.0, -15.0, 9.0]] {
+            let (metric, alpha, beta) = kerr_schild_point(1.0, x);
+            // gamma_xy = 2 m x y / r^3
+            bent = bent.max((2.0 * x[0] * x[1] / (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).powf(1.5)).abs());
+            for _ in 0..400 {
+                // a velocity of any direction with lorentz factor up to 7, a field from weak to
+                // dominant, a gas from cold to hot
+                let dir: [f64; 3] = std::array::from_fn(|_| 2.0 * draw() - 1.0);
+                let norm = metric.norm_sq_contra(&Tensor::new(dir)).sqrt();
+                let speed = 0.99 * draw();
+                let vel = Tensor::new(dir.map(|c| c * speed / norm));
+                let field = 10.0f64.powf(3.0 * draw() - 2.0);
+                let mag = Tensor::new(std::array::from_fn(|_| field * (2.0 * draw() - 1.0)));
+                let prim = MhdPrim { hydro: Prim { rho: 1.0, vel, pre: 10.0f64.powf(4.0 * draw() - 3.0) }, mag };
+                for axis in 0..3 {
+                    let (fan_l, fan_r) = rmhd_gr_wave_speeds_axis(&eos, &prim, &metric, alpha, axis);
+                    let (cfl_l, cfl_r) = crate::rmhd::rmhd_magnetosonic_cfl_speeds_gr(&eos, &prim, &Tensor::<f64, 3>::unit(axis), &metric, alpha);
+                    assert!(fan_l.is_finite() && fan_r.is_finite() && fan_l < fan_r, "the fan at {x:?} axis {axis} is ({fan_l}, {fan_r}) for {prim:?}");
+                    // the coordinate speeds both kernels form
+                    let (fan, cfl) = ([fan_l - beta[axis], fan_r - beta[axis]], [cfl_l - beta[axis], cfl_r - beta[axis]]);
+                    let slack = 1.0e-12;
+                    assert!(
+                        cfl[0] <= fan[0] + slack && fan[1] <= cfl[1] + slack,
+                        "at {x:?} axis {axis} the timestep's bound ({}, {}) leaves out the fan ({}, {}) for {prim:?}",
+                        cfl[0], cfl[1], fan[0], fan[1]
+                    );
+                    let (fan_rate, cfl_rate) = (fan[0].abs().max(fan[1].abs()), cfl[0].abs().max(cfl[1].abs()));
+                    assert!(fan_rate <= cfl_rate + slack, "at {x:?} axis {axis} the timestep's rate {cfl_rate} is under the fan's {fan_rate} for {prim:?}");
+                    tightest = tightest.min((fan[0] - cfl[0]).min(cfl[1] - fan[1]));
+                    loosest = loosest.max((fan[0] - cfl[0]).max(cfl[1] - fan[1]));
+                    compared += 1;
+                }
+            }
+        }
+        println!("compared {compared} (cell, axis) pairs: smallest margin {tightest:e}, largest {loosest:e}");
+        assert!(bent > 0.1, "the slices are diagonal to {bent}; the metric plays no part");
+        // the two estimates are different numbers: a bound that equaled the fan everywhere would
+        // make the containment hold for either inequality
+        assert!(loosest > 1.0e-2, "the bound sits within {loosest} of the fan on every state; the two estimates are one");
     }
 
     #[test]
