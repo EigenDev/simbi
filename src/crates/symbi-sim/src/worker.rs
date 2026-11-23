@@ -104,8 +104,10 @@ pub struct WorkerConfig {
 
 #[derive(Debug, Clone, Default)]
 pub struct WorkerReport {
+    /// the root steps this march accepted
     pub steps: u64,
     pub rejections: u64,
+    /// the physical time of the stores: the march's entry clock until a step is accepted
     pub time: f64,
     /// the accepted timestep of every step, in order
     pub dt_sequence: Vec<f64>,
@@ -156,6 +158,14 @@ pub struct WorkerReport {
     /// when this worker entered and completed the halo exchange a test fault times, in
     /// microseconds of the host's clock since the unix epoch; a held worker enters after its hold
     pub timed_exchange: Option<(u128, u128)>,
+}
+
+impl WorkerReport {
+    /// the report of a march entering at `time` with no step accepted: a march that halts before
+    /// its first step reports the clock its stores hold
+    pub fn entering(time: f64) -> Self {
+        Self { time, ..Self::default() }
+    }
 }
 
 /// how the workers bring a stage's conservation receipts together
@@ -2687,7 +2697,7 @@ where
         .collect();
     let mut injection_ledgers: Vec<std::collections::BTreeMap<crate::mass_transport::ContainerId, f64>>;
 
-    let mut report = WorkerReport::default();
+    let mut report = WorkerReport::entering(cfg.start_time);
     if std::env::var("SIMBI_EXCHANGE_PROFILE").is_ok_and(|v| v == "1") {
         crate::plan_exchange::profile_start(D);
     }
@@ -3368,7 +3378,7 @@ where
         let sh = shared!();
         sh.first().map_or(0, |s| crate::axis_ring::ring_vector_len(n_cells, s.geom.coords))
     };
-    let mut report = WorkerReport::default();
+    let mut report = WorkerReport::entering(cfg.start_time);
     // prime: primitives and physical ghosts, the cut halos, the physical ghosts again at the cut
     // corners, the audit of every shared face as the workers seeded it, then the
     // initial-condition check. a resumed tile keeps the primitives its checkpoint stored

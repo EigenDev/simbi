@@ -659,7 +659,7 @@ where
     let mut timing = WorkerTiming::default();
     let march_start = Instant::now();
     let mut in_callback = Duration::ZERO;
-    let mut report = WorkerReport::default();
+    let mut report = WorkerReport::entering(base.start_time);
 
     // the field lists of each plan: root primitives by root tile id, root conserved by root
     // tile id, fine primitives by fine tile id; rebuilt per point since the borrows are short

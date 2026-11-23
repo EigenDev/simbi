@@ -19,6 +19,9 @@
 //   frames stand
 // - two workers holding their fields in different precisions part at the
 //   handshake by that name, before any field moves, and both exit failing
+// - a march entered at a nonzero time that halts before accepting a step
+//   reports no accepted step and the clock it entered at, on the grid march
+//   in each precision and on `evolve_worker`
 //
 // run: cargo test -p symbi --test worker_grid_precision_processes
 // =============================================================================
@@ -219,19 +222,27 @@ macro_rules! precision {
                 let (link, session) = connect(&r, max_payload)?;
                 let mut fabric = exchange.fabric(link, session);
                 let mut injection = Injection::default();
+                // a failed timestep estimate on this worker's first tile at the march's first step
+                if env_u64("W_BAD_CFL_ON") == Some(me.0 as u64) {
+                    injection.invalid_cfl_at = Some(0);
+                }
+                let start_time: f64 = std::env::var("W_START").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
                 if let Some(stage) = env_u64("W_TROUBLE_STAGE") {
                     injection.trouble_at = Some((TROUBLE_STEP, stage as usize, [env_u64("W_TROUBLE_I").unwrap() as isize, env_u64("W_TROUBLE_J").unwrap() as isize, 0]));
                 }
                 let cfg = WorkerConfig {
                     regime: RegimeKind::of::<$s, 2, NewtonianMhd>(),
                     timestepping: Timestepping::Rk2,
-                    start_time: 0.0,
+                    start_time,
                     t_final: 10.0,
                     max_steps: STEPS,
                     deadline: TRANSFER_DEADLINE,
                     injection,
                     audit_every_point: true,
                 };
+                for sim in built.iter_mut() {
+                    sim.time = start_time;
+                }
                 let mut stores: Vec<&mut FieldStore<2, 3, HostMemory, $s>> = built.iter_mut().map(|s| &mut **s).collect();
                 let kernel_refs: Vec<_> = kernels.iter().collect();
                 let report = march(&tiles, &mut stores, &kernel_refs, &devices, &exchange, &mut fabric, &cfg)?;
@@ -241,7 +252,7 @@ macro_rules! precision {
                 std::fs::write(&out, dump(&built, &mine, &partition)).unwrap();
                 let div = built.iter().map(tile_div).fold(0.0, f64::max);
                 println!(
-                    "REPORT steps={} exchanges={} neighbor={} troubled={} frozen={} audits={} div={} audit_faces={} audit_bytes={} audit_us={} exchange_us={} halo_frames={} halo_bytes={}",
+                    "REPORT steps={} exchanges={} neighbor={} troubled={} frozen={} audits={} div={} audit_faces={} audit_bytes={} audit_us={} exchange_us={} halo_frames={} halo_bytes={} time={} halted={}",
                     report.steps,
                     report.troubled_exchanges,
                     report.neighbor_corrections,
@@ -254,7 +265,9 @@ macro_rules! precision {
                     report.audit_cost.elapsed.as_micros(),
                     report.timing.exchange.as_micros(),
                     stats.halo_frames_sent,
-                    stats.halo_payload_bytes_sent
+                    stats.halo_payload_bytes_sent,
+                    report.time.to_bits(),
+                    u8::from(report.halt.is_some())
                 );
                 Ok(())
             }
@@ -331,6 +344,9 @@ struct Report {
     /// the halo frames this worker sent and the bytes of their payloads, the headers apart
     halo_frames: u64,
     halo_bytes: u64,
+    /// the physical time the march reports, and whether it halted
+    time: f64,
+    halted: bool,
 }
 
 struct Outcome {
@@ -360,6 +376,8 @@ fn parse_report(stdout: &str) -> Option<Report> {
         exchange_us: field("exchange_us")?.parse().ok()?,
         halo_frames: field("halo_frames")?.parse().ok()?,
         halo_bytes: field("halo_bytes")?.parse().ok()?,
+        time: f64::from_bits(field("time")?.parse().ok()?),
+        halted: field("halted")? == "1",
     })
 }
 
@@ -613,4 +631,33 @@ fn workers_holding_different_precisions_part_at_the_handshake_by_name() {
     }
     let said: String = outcomes.iter().map(|o| o.stderr.as_str()).collect::<Vec<_>>().join("\n");
     assert!(said.contains("field precision disagreement") && said.contains("f32") && said.contains("f64"), "the refusal names no precision:\n{said}");
+}
+
+#[test]
+fn a_march_halted_before_its_first_step_reports_its_entry_clock() {
+    if in_worker_role() {
+        worker_main();
+    }
+    let test = "a_march_halted_before_its_first_step_reports_its_entry_clock";
+    const START: f64 = 0.375;
+    for (name, precision, reference) in [("grid f32", "f32", false), ("grid f64", "f64", false), ("worker march f64", "f64", true)] {
+        // worker 1 holds the failed estimate; worker 0 learns of it through the vote
+        let mut env = with(precision, &[("W_START", START.to_string()), ("W_BAD_CFL_ON", "1".to_string())]);
+        if reference {
+            env.push(("W_MARCH", "reference".to_string()));
+        }
+        let outcomes = run_arm(test, &name.replace(' ', "_"), &two_workers(), &env);
+        assert_all_ok(&outcomes, name);
+        for (w, o) in outcomes.iter().enumerate() {
+            let r = o.report.as_ref().expect("report");
+            assert!(r.halted, "{name}: worker {w} did not halt on the failed estimate");
+            assert_eq!(r.steps, 0, "{name}: worker {w} reports accepted steps");
+            assert_eq!(r.time.to_bits(), START.to_bits(), "{name}: worker {w} reports t = {} for a march entered at {START}", r.time);
+        }
+    }
+    // premise: the same arms without the failed estimate march on from the entry clock
+    let clean = run_arm(test, "clean", &two_workers(), &with("f32", &[("W_START", START.to_string())]));
+    assert_all_ok(&clean, "clean");
+    let r = clean[0].report.as_ref().expect("report");
+    assert!(!r.halted && r.steps == STEPS && r.time > START, "the clean march from {START} reports {} steps to t = {}", r.steps, r.time);
 }
