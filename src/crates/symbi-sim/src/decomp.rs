@@ -192,17 +192,8 @@ impl<Sc: Scalar + 'static> HaloTransport<Sc> for LocalCopy {
         _src_dev: i32,
         _dst_dev: i32,
     ) {
-        // the regions lie inside their fields, release-active: the views index by absolute cell, so
-        // a region past a field reads or writes past its storage
-        for (role, field, region) in [("source", src, src_region), ("destination", dst, dst_region)] {
-            let dom = field.domain();
-            assert!(
-                (0..D).all(|a| region.spaces[a].lo >= dom.spaces[a].lo && region.spaces[a].hi <= dom.spaces[a].hi),
-                "a local copy's {role} region {:?} lies outside its field's domain {:?}",
-                region.spaces,
-                dom.spaces
-            );
-        }
+        assert_strip_inside("source", src.domain(), src_region);
+        assert_strip_inside("destination", dst.domain(), dst_region);
         let sv = src.view();
         let mut dv = dst.view_mut();
         for (sc, dc) in src_region.iter().zip(dst_region.iter()) {
@@ -211,12 +202,47 @@ impl<Sc: Scalar + 'static> HaloTransport<Sc> for LocalCopy {
     }
 }
 
+/// a strip's region lies inside the domain its field is allocated over, release-active: a strip
+/// copy addresses its field by absolute cell, so a region past the field reads or writes past
+/// its storage
+fn assert_strip_inside<const D: usize>(role: &str, field: &Domain<D>, region: &Domain<D>) {
+    assert!(
+        (0..D).all(|a| region.spaces[a].lo >= field.spaces[a].lo && region.spaces[a].hi <= field.spaces[a].hi),
+        "a strip copy's {role} region {:?} lies outside its field's domain {:?}",
+        region.spaces,
+        field.spaces
+    );
+}
+
+/// the element offset of every cell of `region` in the buffer of a field allocated over
+/// `field`, in the region's iteration order: the offsets the field's views address, each below
+/// the field's element count. they count elements, so one list serves a field of any width
+#[cfg(any(feature = "gpu", test))]
+fn strip_offsets<'a, const D: usize>(role: &str, field: &'a Domain<D>, region: &'a Domain<D>) -> impl Iterator<Item = u32> + 'a {
+    assert_strip_inside(role, field, region);
+    assert!(field.volume() <= u32::MAX as usize, "a field of {} elements exceeds the strip copy's 32-bit offsets", field.volume());
+    region.iter().map(move |cell| field.flat_index(cell) as u32)
+}
+
+/// the source and the cache key of the device strip copy for a field whose elements are
+/// `element_bytes` wide: the kernel moves whole elements between two buffers of that width, so
+/// the element type is the one place the width enters. eight bytes is the text and the key the
+/// double-precision transports have always compiled
+#[cfg(any(feature = "gpu", test))]
+fn halo_copy_kernel(element_bytes: usize) -> (std::borrow::Cow<'static, str>, &'static str) {
+    match element_bytes {
+        8 => (std::borrow::Cow::Borrowed(HALO_COPY_KERNEL), "decomp/halo_copy"),
+        4 => (std::borrow::Cow::Owned(HALO_COPY_KERNEL.replace("double", "float")), "decomp/halo_copy_f32"),
+        other => panic!("the device strip copy moves 4- and 8-byte elements; this field's are {other} bytes"),
+    }
+}
+
 // a D-independent gather/scatter copy kernel: thread i moves one strip cell, reading and
 // writing precomputed flat offsets into each field's own buffer. one kernel covers every
 // dimension and every stride because the geometry is baked into the index arrays. this is
 // the same pack/move/unpack primitive a peer-copy or mpi transport reuses -- only the move
 // (here a same-buffer-space device copy) changes.
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "gpu", test))]
 const HALO_COPY_KERNEL: &str = r#"
 extern "C" __global__ void halo_copy(
     const double* src,
@@ -250,19 +276,19 @@ thread_local! {
 }
 
 /// device-side transport: the strip copy runs as a gpu kernel, with no host roundtrip of
-/// the field data. the per-cell flat-offset arrays are precomputed on the host into pooled
-/// unified buffers; the data itself never leaves the device. on a host backend it falls
-/// back to the proven cell-for-cell copy.
+/// the field data, in the field's own precision. the per-cell flat-offset arrays are
+/// precomputed on the host into pooled unified buffers; the data itself never leaves the
+/// device. on a host backend it falls back to the proven cell-for-cell copy.
 #[cfg(feature = "gpu")]
 pub struct DeviceCopy;
 
 #[cfg(feature = "gpu")]
-impl HaloTransport for DeviceCopy {
+impl<Sc: Scalar + 'static> HaloTransport<Sc> for DeviceCopy {
     fn copy_region<const D: usize, M: MemorySpace>(
         &self,
-        src: &Field<f64, D, M>,
+        src: &Field<Sc, D, M>,
         src_region: &Domain<D>,
-        dst: &Field<f64, D, M>,
+        dst: &Field<Sc, D, M>,
         dst_region: &Domain<D>,
         _src_dev: i32,
         _dst_dev: i32,
@@ -274,13 +300,14 @@ impl HaloTransport for DeviceCopy {
         }
 
         let n = src_region.volume();
-        debug_assert_eq!(n, dst_region.volume(), "src/dst strip shapes differ");
+        assert_eq!(n, dst_region.volume(), "a strip's source and destination hold different cell counts");
         if n == 0 {
             return;
         }
 
         let sdom = src.domain();
         let ddom = dst.domain();
+        let (source, key) = halo_copy_kernel(std::mem::size_of::<Sc>());
         let src_ptr = src.as_ptr() as u64;
         let dst_ptr = dst.as_mut_ptr() as u64;
         let n_u32 = n as u32;
@@ -301,18 +328,18 @@ impl HaloTransport for DeviceCopy {
             // the View::at offsets because both index the field's allocated domain.
             let sp = bufs.sidx.as_mut_ptr::<u32>();
             let dp = bufs.didx.as_mut_ptr::<u32>();
-            for (i, (sc, dc)) in src_region.iter().zip(dst_region.iter()).enumerate() {
+            for (i, (from, to)) in strip_offsets("source", sdom, src_region).zip(strip_offsets("destination", ddom, dst_region)).enumerate() {
                 unsafe {
-                    *sp.add(i) = sdom.flat_index(sc) as u32;
-                    *dp.add(i) = ddom.flat_index(dc) as u32;
+                    *sp.add(i) = from;
+                    *dp.add(i) = to;
                 }
             }
             let sidx_ptr = bufs.sidx.as_ptr::<u32>() as u64;
             let didx_ptr = bufs.didx.as_ptr::<u32>() as u64;
 
             let kernel = current_dispatcher().jit_kernel_keyed(
-                HALO_COPY_KERNEL,
-                "decomp/halo_copy",
+                &source,
+                key,
                 "halo_copy",
             );
             let mut args = KernelArgs::new();
@@ -4498,6 +4525,84 @@ mod tests {
         exchange_ito_coefficients, migrate_continuous_tracers,
         spawn_decomposed_continuous_injection, unflatten,
     };
+
+    // the device strip copy gathers and scatters by element offset: the offsets of a strip are
+    // the ones a host view addresses, in a field of either width, and they stay inside the field
+    #[test]
+    fn strip_offsets_address_the_cells_a_view_addresses_in_either_width() {
+        use symbi_algebra::{Domain, Space};
+        use symbi_grid::Field;
+        use symbi_xpu::HostMemory;
+        // a 7 by 5 field with two ghost layers, addressed from (-2, -2)
+        let domain = Domain::<2>::new([Space { name: "x", lo: -2, hi: 9 }, Space { name: "y", lo: -2, hi: 7 }]);
+        // the two-deep ghost strip above the interior along x, over the interior rows, and the
+        // interior strip that fills it
+        let ghost = Domain::<2>::new([Space { name: "x", lo: 7, hi: 9 }, Space { name: "y", lo: 0, hi: 5 }]);
+        let interior = Domain::<2>::new([Space { name: "x", lo: 0, hi: 2 }, Space { name: "y", lo: 0, hi: 5 }]);
+        macro_rules! of_width {
+            ($s:ty) => {{
+                let field = Field::<$s, 2, HostMemory>::zeros(&domain).expect("a host field");
+                for (ordinal, cell) in domain.iter().enumerate() {
+                    *field.view_mut().at_mut(cell) = ordinal as $s;
+                }
+                for region in [&ghost, &interior] {
+                    let offsets: Vec<u32> = super::strip_offsets("source", &domain, region).collect();
+                    assert_eq!(offsets.len(), region.volume());
+                    for (cell, offset) in region.iter().zip(&offsets) {
+                        assert!((*offset as usize) < domain.volume(), "offset {offset} of {cell:?} lies past the field's {} elements", domain.volume());
+                        // the element at the offset is the element the view holds for the cell
+                        let stored = unsafe { *field.as_ptr().add(*offset as usize) };
+                        assert_eq!(stored, *field.view().at(cell), "offset {offset} of {cell:?}");
+                    }
+                    let mut distinct = offsets.clone();
+                    distinct.sort_unstable();
+                    distinct.dedup();
+                    assert_eq!(distinct.len(), offsets.len(), "two cells of a strip share an offset");
+                }
+                // the scatter a strip copy performs, on the host: the ghost strip takes the interior strip
+                let from: Vec<u32> = super::strip_offsets("source", &domain, &interior).collect();
+                let to: Vec<u32> = super::strip_offsets("destination", &domain, &ghost).collect();
+                let base = field.as_ptr() as *mut $s;
+                for (from, to) in from.iter().zip(&to) {
+                    unsafe { *base.add(*to as usize) = *base.add(*from as usize) };
+                }
+                for (source, target) in interior.iter().zip(ghost.iter()) {
+                    assert_eq!(*field.view().at(target), *field.view().at(source));
+                }
+            }};
+        }
+        of_width!(f32);
+        of_width!(f64);
+    }
+
+    #[test]
+    #[should_panic(expected = "lies outside its field's domain")]
+    fn strip_offsets_refuse_a_region_past_the_field() {
+        use symbi_algebra::{Domain, Space};
+        let domain = Domain::<2>::new([Space { name: "x", lo: -2, hi: 9 }, Space { name: "y", lo: -2, hi: 7 }]);
+        let past = Domain::<2>::new([Space { name: "x", lo: 8, hi: 10 }, Space { name: "y", lo: 0, hi: 5 }]);
+        let _ = super::strip_offsets("destination", &domain, &past).count();
+    }
+
+    #[test]
+    fn the_strip_copy_kernel_takes_its_element_type_from_the_fields_width() {
+        let (wide, wide_key) = super::halo_copy_kernel(8);
+        // the double-precision text and key are the ones the transport has always compiled
+        assert_eq!(&*wide, super::HALO_COPY_KERNEL);
+        assert_eq!(wide_key, "decomp/halo_copy");
+        assert!(wide.contains("const double* src") && wide.contains("double* dst") && !wide.contains("float"));
+        let (narrow, narrow_key) = super::halo_copy_kernel(4);
+        assert_ne!(narrow_key, wide_key, "the two widths share a cache key");
+        assert!(narrow.contains("const float* src") && narrow.contains("float* dst") && !narrow.contains("double"));
+        // the element type is the only difference between the two texts
+        assert_eq!(narrow.replace("float", "double"), &*wide);
+    }
+
+    #[test]
+    #[should_panic(expected = "moves 4- and 8-byte elements")]
+    fn the_strip_copy_kernel_refuses_another_width() {
+        let _ = super::halo_copy_kernel(2);
+    }
 
     #[test]
     fn partition_uniform_round_trips_counts_and_ranges() {

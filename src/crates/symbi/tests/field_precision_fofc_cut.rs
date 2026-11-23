@@ -22,8 +22,16 @@
 //   face are equal
 // the four-tile arm adds a cut along y at row 3 of 8, so every troubled row
 // also meets a tile corner.
+// the fixture is one text over the execution space, the memory, the halo
+// transport and the device of each tile. the host arms hold the tiles in host
+// memory under the host copy. a device build adds the two-tile arm with every
+// tile in device memory on one device, its strips moved by the device strip
+// copy in the fields' precision; the host reads its fields after the march's
+// own synchronization. the same arm with the tiles on two devices is the
+// device map `|tile| tile as i32` under the peer transport.
 //
 // run: cargo test -p symbi --test field_precision_fofc_cut
+// on a gpu node: cargo test -p symbi --features hip --test field_precision_fofc_cut
 // =============================================================================
 use std::ops::ControlFlow;
 
@@ -78,10 +86,15 @@ pub struct Run {
 
 macro_rules! precision {
     ($module:ident, $s:ty) => {
+        precision!($module, $s, CpuSpace, HostMemory, LocalCopy, |_tile: usize| 0);
+    };
+    // the fields' precision, where the kernels run, where the fields live, what moves a strip
+    // across a cut, and the logical device of each tile
+    ($module:ident, $s:ty, $space:ty, $mem:ty, $transport:expr, $device:expr) => {
         mod $module {
             use super::*;
 
-            type Sim = SimStateGeneric<Rmhd, 2, 3, Cartesian, IdealGas<$s>, CpuSpace, HostMemory, $s>;
+            type Sim = SimStateGeneric<Rmhd, 2, 3, Cartesian, IdealGas<$s>, $space, $mem, $s>;
 
             fn tile(place: &PlacedTile<2>, ts: Timestepping, collide: usize) -> Sim {
                 Sim::build(Rmhd, IdealGas { gamma: GAMMA as $s }, Cartesian)
@@ -117,12 +130,13 @@ macro_rules! precision {
                     .collect();
                 let kernels: Vec<&_> = kernels.iter().collect();
                 let schedule = Schedule::derive(counts, tiles[0].geom.ng, &whole().topology(counts));
-                let devices = vec![0; tiles.len()];
+                let devices: Vec<i32> = (0..tiles.len()).map($device).collect();
+                let transport = $transport;
                 let (mut left_only_steps, mut unseen, mut unequal_flux, mut corrected_faces) = (0u64, 0u64, 0u64, 0u64);
                 {
                     let mut sims: Vec<&mut Sim> = tiles.iter_mut().collect();
-                    prime_tiles(&sims, &kernels, &schedule, &devices, &LocalCopy).expect("the seed recovers");
-                    let halt = march_tiles(&mut sims, &kernels, &schedule, &devices, &LocalCopy, T_END, 1, |state| {
+                    prime_tiles(&sims, &kernels, &schedule, &devices, &transport).expect("the seed recovers");
+                    let halt = march_tiles(&mut sims, &kernels, &schedule, &devices, &transport, T_END, 1, |state| {
                         if state.len() == 1 {
                             return ControlFlow::Continue(());
                         }
@@ -210,6 +224,11 @@ macro_rules! precision {
 }
 precision!(single, f32);
 precision!(double, f64);
+// every tile in device memory on one device, the strips moved by the device strip copy
+#[cfg(feature = "gpu")]
+precision!(device_single, f32, symbi_xpu::DeviceSpace, symbi_xpu::DeviceMemory, symbi_sim::decomp::DeviceCopy, |_tile: usize| 0);
+#[cfg(feature = "gpu")]
+precision!(device_double, f64, symbi_xpu::DeviceSpace, symbi_xpu::DeviceMemory, symbi_sim::decomp::DeviceCopy, |_tile: usize| 0);
 
 fn a_correction_crosses_the_cut(name: &str, run: fn([Vec<usize>; 2], Timestepping, usize) -> Run, ts: Timestepping, cuts: [Vec<usize>; 2], collide: usize) {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -250,4 +269,19 @@ fn a_double_precision_correction_crosses_a_tile_corner() {
 #[test]
 fn a_single_precision_correction_crosses_a_tile_corner() {
     a_correction_crosses_the_cut("f32, rk2, four tiles", single::run, Timestepping::Rk2, [vec![CUT], vec![CUT_Y]], CUT + 1);
+}
+
+// two tiles on one device: the troubled flag, the corrected flux and the accepted state cross the
+// cut through the device strip copy, against one grid on the same device
+
+#[cfg(feature = "gpu")]
+#[test]
+fn a_double_precision_correction_crosses_an_uneven_cut_between_two_tiles_on_one_device() {
+    a_correction_crosses_the_cut("f64, euler, two tiles on one device", device_double::run, Timestepping::Euler, [vec![CUT], vec![]], CUT + 1);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn a_single_precision_correction_crosses_an_uneven_cut_between_two_tiles_on_one_device() {
+    a_correction_crosses_the_cut("f32, euler, two tiles on one device", device_single::run, Timestepping::Euler, [vec![CUT], vec![]], CUT + 1);
 }
