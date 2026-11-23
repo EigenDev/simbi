@@ -38,6 +38,7 @@ END_TIME, INTERVAL = "0.12", "0.05"
 DTYPE = {"f32": np.float32, "f64": np.float64}
 
 ARM = '''
+import json
 import math
 import os
 from functools import partial
@@ -79,6 +80,8 @@ class Arm(SimbiProblem):
     solver: Annotated[Solver, ProblemParam(Solver.HLLE, description="numerical solver")]
     boundary_conditions: Annotated[list[BoundaryCondition], ProblemParam([BoundaryCondition.PERIODIC], description="boundary conditions")]
     end_time: Annotated[float, ProblemParam(0.12, cli=True, checkpoint_safe=True, description="end time")]
+    gpus: Annotated[int, ProblemParam(int(os.environ.get("ARM_TILES", "1")), ge=1, checkpoint_safe=True, description="in-process tiles")]
+    decompose: Annotated[list[list[int]], ProblemParam(json.loads(os.environ.get("ARM_CUTS", "[]")), checkpoint_safe=True, description="the cell each axis is cut at")]
 
     def initial_primitive_state(self):
         ni, nj, nk = CELLS

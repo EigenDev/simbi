@@ -298,7 +298,9 @@ def test_a_failed_timestep_estimate_leaves_a_crash_file_a_restart_refuses(runs, 
 # the cartesian kerr-schild box outside the horizon of a hole of mass 0.2: a smooth moving gas and
 # a field along x whose face values make the metric-weighted face flux uniform along x
 CURVED = """
+import json
 import math
+import os
 from functools import partial
 from typing import Annotated
 
@@ -320,6 +322,8 @@ class CurvedBox(SimbiProblem):
     solver: Annotated[Solver, ProblemParam(Solver.HLLE, description="numerical solver")]
     boundary_conditions: Annotated[list[BoundaryCondition], ProblemParam([BoundaryCondition.OUTFLOW], description="boundary conditions")]
     end_time: Annotated[float, ProblemParam(0.12, cli=True, checkpoint_safe=True, description="end time")]
+    gpus: Annotated[int, ProblemParam(int(os.environ.get("CURVED_TILES", "1")), ge=1, checkpoint_safe=True, description="in-process tiles")]
+    decompose: Annotated[list[list[int]], ProblemParam(json.loads(os.environ.get("CURVED_CUTS", "[]")), checkpoint_safe=True, description="the cell each axis is cut at")]
 
     def initial_primitive_state(self):
         ni, nj, nk = self.resolution
