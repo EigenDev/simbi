@@ -19,6 +19,7 @@
 #   on the whole grid continues to the uninterrupted bits
 # the relativistic box on the cartesian kerr-schild background, its walls open,
 # ends on the same bits whole and cut along x into tiles of 3 and 5 cells.
+# one grid hands no strip to its halo transport, and two tiles do.
 #
 # run: pytest -m simulation simbi/simulation/tests/test_field_precision_tiles.py
 # =============================================================================
@@ -156,3 +157,15 @@ def test_the_curved_box_ends_on_the_same_bits_whole_and_cut(tmp_path: Path, prec
     steps, epsilon = _clock(finals["tiles"])[0], float(np.finfo(DTYPE[precision]).eps)
     weighted = _weighted_divergence({f"level_0/{name}": data for name, data in stored.items()})
     assert weighted <= 4.0 * steps * epsilon, f"{precision}: the weighted divergence of the cut box {weighted:e} after {steps} steps"
+
+
+def test_one_grid_hands_no_strip_to_its_halo_transport_and_two_tiles_do(tmp_path: Path) -> None:
+    """the strip count a one-grid run reports is the premise of the one-device run: the periodic
+    faces of one grid are wrapped by its own ghost fill, and the count moves once the grid is cut"""
+    from simbi.simulation.tests.test_field_precision_device import run
+
+    _, whole = run(tmp_path / "whole", "cpu", "f32")
+    _, cut = run(tmp_path / "cut", "cpu", "f32", tiles=2)
+    assert whole["strips"] == 0, f"one periodic grid handed {whole['strips']} strips to its transport"
+    assert cut["strips"] is not None and cut["strips"] > 0, f"two tiles handed {cut['strips']} strips to their transport"
+    assert whole["launches"] == cut["launches"] == 0
