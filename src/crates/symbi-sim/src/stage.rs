@@ -554,7 +554,12 @@ pub(crate) fn flux_leads_the_stage() -> bool {
 }
 
 /// the phases of `pipeline` that produce an operand of its flux phase: each phase placed ahead
-/// of the flux whose writes meet the flux phase's reads, in pipeline order
+/// of the flux whose writes meet the flux phase's reads, in pipeline order. the selection is one
+/// level deep and reads the table alone: a phase whose product only another producer reads is
+/// left out, and a producer is listed whatever its gate, its kernel set deciding on the store
+/// whether it has work (`KernelSet::wave_speeds` returns at once where no operator reads the
+/// speeds). the canonical order holds one producer, the speed pass, which reads the primitives
+/// and the magnetic field a recovered store already holds
 pub fn flux_operand_phases(pipeline: &[Phase]) -> Vec<&Phase> {
     let at = pipeline.iter().position(|ph| ph.kind == PhaseKind::Flux).expect("the pipeline has a flux phase");
     pipeline[..at].iter().filter(|ph| ph.writes.meets(pipeline[at].reads)).collect()
