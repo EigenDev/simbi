@@ -194,7 +194,7 @@ impl HaloTransport for HostHalo {
 
     fn complete(&self) {
         match self {
-            HostHalo::Strips(t) => t.complete(),
+            HostHalo::Strips(t) => HaloTransport::<f64>::complete(t),
             HostHalo::Batched(t) => t.complete(),
         }
     }

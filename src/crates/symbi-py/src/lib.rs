@@ -7750,7 +7750,7 @@ macro_rules! build_and_run_magnetized_decomposed_refined {
                 // the tile's slice of each global face buffer: a face shared by two tiles reads the
                 // same global value in both
                 let tile_faces: Vec<Vec<f64>> =
-                    (0..$d).map(|d| tile_face_buffer::<$d>(&bufs[d], n, m, tile_lo, d)).collect();
+                    (0..$d).map(|d| tile_face_buffer::<$d, f64>(&bufs[d], n, m, tile_lo, d)).collect();
                 let mut sim = Sim::build($regime, $eos, $geom)
                     .placed(&whole, &tile)
                     .ghosts(ghost_width(cfg))
@@ -8332,13 +8332,13 @@ where
 /// domain is `m` extended +1 on `d`, offset `tile_lo` cells into the global grid. the shared internal face (a tile's hi-`d` face == its
 /// neighbor's lo-`d` face) maps to the same global index in both tiles, so both seed it
 /// identically -- the CT normal-face consistency the decomposition requires, by construction.
-fn tile_face_buffer<const D: usize>(
-    global: &[f64],
+fn tile_face_buffer<const D: usize, T: Copy>(
+    global: &[T],
     n: [usize; D],
     m: [usize; D],
     tile_lo: [usize; D],
     d: usize,
-) -> Vec<f64> {
+) -> Vec<T> {
     let gdim: [usize; D] = std::array::from_fn(|ax| n[ax] + usize::from(ax == d));
     let ldim: [usize; D] = std::array::from_fn(|ax| m[ax] + usize::from(ax == d));
     let vol: usize = ldim.iter().product();
@@ -8376,12 +8376,14 @@ fn tile_face_buffer<const D: usize>(
 /// cell field is the average of the two faces bounding the cell as the fields hold them. one
 /// builder serves both precisions.
 macro_rules! magnetized_state {
-    ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty, $sc:ty) => {{
+    ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty, $sc:ty, $whole:expr, $tile:expr) => {{
         let cfg: &Config = $cfg;
         let prims: &[Vec<f64>] = $prims;
         let bufs: &[Vec<f64>] = $bufs;
+        let whole: &WholeGrid<$d> = $whole;
+        let tile: &symbi_sim::placement::PlacedTile<$d> = $tile;
         type State = symbi::sim::state::SimStateGeneric<$regime_ty, $d, 3, $geom_ty, EosSelect<$sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, $sc>;
-        let n: [usize; $d] = std::array::from_fn(|ax| cfg.n_cells[ax]);
+        let n: [usize; $d] = whole.cells;
         let total: usize = n.iter().product();
         if prims.len() != total {
             return Err(format!(
@@ -8395,23 +8397,23 @@ macro_rules! magnetized_state {
                 bufs.len()
             ));
         }
-        let origin: [f64; $d] = std::array::from_fn(|ax| cfg.x_lo[ax]);
-        let spacing: [f64; $d] = std::array::from_fn(|ax| cfg.dx[ax]);
+        let tile_lo = tile.offset;
+        // the whole grid's faces in the run's precision, and the tile's part of each: a face two
+        // tiles share reads one whole-grid value in both
         let faces: Vec<Vec<$sc>> = bufs[0..$d].iter().map(|face| face.iter().map(|&value| value as $sc).collect()).collect();
+        let tile_faces: Vec<Vec<$sc>> = (0..$d).map(|d| tile_face_buffer::<$d, $sc>(&faces[d], n, tile.cells, tile_lo, d)).collect();
         State::build($regime, host_eos_in::<$sc>(cfg), $geom)
-            .cells(n)
-            .origin(origin)
-            .spacing(spacing)
+            .placed(whole, tile)
             .ghosts(ghost_width(cfg))
-            .coord_maps(axis_maps::<$d>(cfg))
-            .boundaries(boundaries_nd::<$d>(&cfg.boundaries))
             .cfl(cfg.cfl)
             .timestepping(cfg.timestepping)
             .cyl_plane(cfg.cyl_plane)
             .allocate()
             .map_err(|e| format!("allocate failed: {e:?}"))?
             .set_initial_indexed(|idx, _x| {
-                let lin = lin_index!(idx, n, $d);
+                // the tile's cell on the whole grid: the row the generators yield for it
+                let lin = global_lin(&tile_lo, &idx, &n);
+                let gidx: [isize; $d] = std::array::from_fn(|ax| tile_lo[ax] as isize + idx[ax]);
                 let row = &prims[lin];
                 // gridded components seed the true cell B (the face average) so the conserved
                 // state carries every magnetic term from step zero. seeding a zero cell B instead
@@ -8419,7 +8421,7 @@ macro_rules! magnetized_state {
                 // bcell_from_bface energy heal recovers it only at v = 0 (and euclidean-only).
                 let mag_arr: [$sc; 3] = std::array::from_fn(|k| {
                     if k < $d {
-                        face_avg_cell_b::<$d, $sc>(&faces[k], k, idx, n)
+                        face_avg_cell_b::<$d, $sc>(&faces[k], k, gidx, n)
                     } else {
                         bufs[k][lin] as $sc
                     }
@@ -8433,7 +8435,7 @@ macro_rules! magnetized_state {
                     Tensor::new(mag_arr),
                 )
             })
-            .seed_faces_indexed(&faces)
+            .seed_faces_indexed(&tile_faces)
             .build()
     }};
 }
@@ -8450,7 +8452,8 @@ macro_rules! build_and_run_mhd {
             );
         }
 
-        let sim = magnetized_state!($cfg, $prims, $bufs, $regime, $regime_ty, $d, $geom, $geom_ty, f64);
+        let whole = whole_grid::<$d>(cfg);
+        let sim = magnetized_state!($cfg, $prims, $bufs, $regime, $regime_ty, $d, $geom, $geom_ty, f64, &whole, &whole.single());
 
         // attach immersed bodies (gravity / accretion sinks) when the config declares any;
         // body-free runs keep the original sim untouched. a refined run attaches them to the
@@ -8669,7 +8672,7 @@ macro_rules! build_and_run_mhd_decomposed {
                 // per-tile slice of each global face buffer (axis-0-fastest over the tile face
                 // domain); the shared internal face reads the same global value in both neighbors.
                 let tile_faces: Vec<Vec<f64>> =
-                    (0..$d).map(|d| tile_face_buffer::<$d>(&bufs[d], n, m, tile_lo, d)).collect();
+                    (0..$d).map(|d| tile_face_buffer::<$d, f64>(&bufs[d], n, m, tile_lo, d)).collect();
                 let sim = Sim::build($regime, host_eos(cfg), $geom)
                     .placed(&whole, &tile)
                     .cfl(cfg.cfl)
@@ -8829,7 +8832,7 @@ macro_rules! build_and_run_imhd_decomposed {
             let dev = flat as i32;
             let built = symbi::symbi_xpu::with_device(dev, || -> Result<(Sim, _), String> {
                 let tile_faces: Vec<Vec<f64>> =
-                    (0..$d).map(|d| tile_face_buffer::<$d>(&bufs[d], n, m, tile_lo, d)).collect();
+                    (0..$d).map(|d| tile_face_buffer::<$d, f64>(&bufs[d], n, m, tile_lo, d)).collect();
                 let sim = Sim::build(IsothermalMhd, Isothermal { cs: cfg.cs }, $geom)
                     .placed(&whole, &tile)
                     .cfl(cfg.cfl)
@@ -9962,7 +9965,7 @@ fn field_precision_of(cfg: &Config) -> Result<FieldPrecision, String> {
 /// MHD) on one host grid of a flat cartesian box or the cartesian kerr-schild box, with no
 /// side-car held in double precision.
 fn single_precision_refusal(cfg: &Config) -> Option<String> {
-    let named = |what: &str| Some(format!("field_precision = f32 with {what}: single-precision fields run on one unrefined host grid of a magnetized ideal gas; this combination runs in f64"));
+    let named = |what: &str| Some(format!("field_precision = f32 with {what}: single-precision fields run on an unrefined host grid of a magnetized ideal gas, whole or cut into in-process tiles; this combination runs in f64"));
     if cfg!(feature = "gpu") {
         return named("a device build");
     }
@@ -9976,9 +9979,6 @@ fn single_precision_refusal(cfg: &Config) -> Option<String> {
     let curved_box = cfg.regime == "rmhd" && cfg.dims == 3 && matches!(cfg.spacetime.as_str(), "schwarzschild_ks" | "kerr_ks");
     if !flat && !curved_box {
         return named(&format!("the {} spacetime in {} dimensions", cfg.spacetime, cfg.dims));
-    }
-    if cfg.n_gpus > 1 {
-        return named("several tiles");
     }
     if cfg.refinement_enabled {
         return named("mesh refinement");
@@ -10016,13 +10016,17 @@ fn single_precision_refusal(cfg: &Config) -> Option<String> {
     None
 }
 
-/// the march of one unrefined grid whose fields are held in `Sc`, with the run's checkpoints:
-/// the resumed checkpoint checked whole and then loaded, the initial state published, a
-/// checkpoint at every scheduled time, the state an interrupt or a halted step leaves, and the
-/// final state. the schedule, the names and the metadata are the ones every run writes.
+/// the march of one unrefined grid whose fields are held in `Sc`, whole or cut into in-process
+/// tiles, with the run's checkpoints: the resumed checkpoint checked on every tile and then
+/// loaded, the initial state published, a checkpoint at every scheduled time, the state an
+/// interrupt or a halted step leaves, and the final state. `tiles` are in the schedule's flat
+/// order, `offsets` the index of each tile's first cell on `grid`. the schedule, the names and
+/// the metadata are the ones every run writes.
 fn run_grid_loop<R, const D: usize, M, K, Sc>(
-    sim: &mut symbi::sim::state::SimStateGeneric<R, D, 3, M, EosSelect<Sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, Sc>,
-    kernels: &K,
+    mut tiles: Vec<(symbi::sim::state::SimStateGeneric<R, D, 3, M, EosSelect<Sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, Sc>, K)>,
+    offsets: Vec<[isize; D]>,
+    grid: symbi_sim::checkpoint::GlobalGrid<D>,
+    schedule: &symbi::sim::decomp::Schedule<D>,
     cfg: &Config,
 ) -> Result<symbi_sim::run_diagnostics::RunDiagnostics, String>
 where
@@ -10030,30 +10034,44 @@ where
     M: symbi_geometry::Metric<Sc, D> + symbi_geometry::Metric<Sc, 3> + Copy,
     EosSelect<Sc>: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy>,
     K: KernelSet<D, 3, DefaultMemory, Sc>,
-    Sc: symbi_sim::checkpoint::FieldScalar,
+    Sc: symbi_sim::checkpoint::FieldScalar + 'static,
     <R as Regime<Sc, 3>>::Cons: symbi_hydro::state::SeedableCons<Sc, 3>,
     <R as Regime<Sc, 3>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, 3>,
 {
-    use symbi::sim::grid_march::{march, prime};
-    use symbi_sim::checkpoint::{GlobalGrid, restore_partitioned_fields, write_checkpoint};
+    use symbi::sim::decomp::{LocalCopy, refresh_halos};
+    use symbi::sim::grid_march::{march_tiles, prime_tiles};
+    use symbi_sim::checkpoint::{RestorePass, partitioned_fields_pass, write_tiled_checkpoint};
+    type State<R, const D: usize, M, Sc> = symbi::sim::state::SimStateGeneric<R, D, 3, M, EosSelect<Sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, Sc>;
     // the conservation receipts are booked from double-precision fields
     symbi_sim::conservation_ledger::declare_absent("a single-precision run; these receipts are booked on double-precision fields");
-    sim.time = cfg.start_time;
-    sim.max_dt = cfg.max_dt;
-    sim.retry_guard = retry_guard_of(cfg);
-    sim.retry_exclusion = retry_exclusion_of(cfg);
+    let devices: Vec<i32> = (0..tiles.len() as i32).collect();
+    let (mut sims, kernels): (Vec<&mut State<R, D, M, Sc>>, Vec<&K>) = tiles.iter_mut().map(|(sim, kernels)| (sim, &*kernels)).unzip();
+    for sim in sims.iter_mut() {
+        sim.time = cfg.start_time;
+        sim.max_dt = cfg.max_dt;
+        sim.retry_guard = retry_guard_of(cfg);
+        sim.retry_exclusion = retry_exclusion_of(cfg);
+    }
+    // the tiles of one state with their places on the grid, as the checkpoint writer takes them
+    let write = |state: &[&State<R, D, M, Sc>], path: &str, meta: &Metadata| {
+        let placed: Vec<_> = state.iter().copied().zip(offsets.iter().copied()).collect();
+        write_tiled_checkpoint(&placed, &grid, path, meta).map_err(|e| checkpoint_write_error(path, e))
+    };
     let resumed = match cfg.restart_path.as_deref() {
         Some(path) => {
             symbi_sim::checkpoint::require_restartable(path)?;
-            // the whole grid as one tile of its own partition: every check before any write
-            let grid = GlobalGrid::of_state(&sim.store);
-            let offset = grid.interior_lo;
-            restore_partitioned_fields(sim, path, 0, offset, &grid).map_err(|e| format!("checkpoint '{path}': {e}"))?;
-            kernels.ghost_fill(sim);
+            // every tile is checked before any is loaded
+            for pass in [RestorePass::Check, RestorePass::Apply] {
+                for (tile, sim) in sims.iter_mut().enumerate() {
+                    partitioned_fields_pass(sim, path, 0, offsets[tile], &grid, pass).map_err(|e| format!("checkpoint '{path}': {e}"))?;
+                }
+            }
+            let stores: Vec<_> = sims.iter().map(|sim| &sim.store).collect();
+            refresh_halos(&stores, &kernels, schedule, &devices, &LocalCopy);
             true
         }
         None => {
-            prime(sim, kernels).map_err(|e| e.to_string())?;
+            prime_tiles(&sims, &kernels, schedule, &devices, &LocalCopy).map_err(|e| e.to_string())?;
             false
         }
     };
@@ -10064,39 +10082,43 @@ where
         let _ = table.set_log_file(std::path::Path::new(&log));
     }
     table.post_success(&format!("field precision {}", Sc::DTYPE.name()));
+    if sims.len() > 1 {
+        table.post_success(&format!("{} in-process tiles", sims.len()));
+    }
     // the un-evolved state of a fresh run, under the run's start index
-    if !resumed && (sim.time == 0.0 || cfg.checkpoint_index == 0) {
-        let initial = checkpoint_name(cfg, &checkpoint_tag(cfg, cadence.idx_width, time_width, sim.time, cfg.checkpoint_index));
-        write_checkpoint(sim, &initial, &checkpoint_metadata(cfg, cfg.checkpoint_index)).map_err(|e| checkpoint_write_error(&initial, e))?;
-        table.post_success(&format!("checkpoint {initial}  ({}, initial condition)", fmt_time_msg(cfg, sim.time)));
+    if !resumed && (sims[0].time == 0.0 || cfg.checkpoint_index == 0) {
+        let initial = checkpoint_name(cfg, &checkpoint_tag(cfg, cadence.idx_width, time_width, sims[0].time, cfg.checkpoint_index));
+        let state: Vec<&State<R, D, M, Sc>> = sims.iter().map(|sim| &**sim).collect();
+        write(&state, &initial, &checkpoint_metadata(cfg, cfg.checkpoint_index))?;
+        table.post_success(&format!("checkpoint {initial}  ({}, initial condition)", fmt_time_msg(cfg, sims[0].time)));
     }
     let guard = SignalGuard::install();
     let mut failed_write: Option<String> = None;
-    let start_iteration = sim.iteration;
-    let diagnostics = if step_cap_reached(cfg, sim.iteration) {
+    let start_iteration = sims[0].iteration;
+    let diagnostics = if step_cap_reached(cfg, sims[0].iteration) {
         symbi_sim::run_diagnostics::RunDiagnostics::default()
     } else {
-        march(sim, kernels, cfg.t_final, 1, |state| {
-            if step_cap_reached(cfg, state.iteration) {
+        march_tiles(&mut sims, &kernels, schedule, &devices, &LocalCopy, cfg.t_final, 1, |state| {
+            if step_cap_reached(cfg, state[0].iteration) {
                 return std::ops::ControlFlow::Break(());
             }
             if guard.stop_requested() {
                 let restart = checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Interrupted));
-                if let Err(e) = write_checkpoint(state, &restart, &checkpoint_metadata(cfg, cadence.index)) {
-                    failed_write = Some(checkpoint_write_error(&restart, e));
+                if let Err(e) = write(state, &restart, &checkpoint_metadata(cfg, cadence.index)) {
+                    failed_write = Some(e);
                 }
                 return std::ops::ControlFlow::Break(());
             }
-            if cadence.due(state.time) {
-                let path = checkpoint_name(cfg, &cadence.tag(cfg, time_width, state.time, cadence.index));
-                match write_checkpoint(state, &path, &checkpoint_metadata(cfg, cadence.index)) {
-                    Ok(()) => table.post_success(&format!("checkpoint {path}  ({})", fmt_time_msg(cfg, state.time))),
+            if cadence.due(state[0].time) {
+                let path = checkpoint_name(cfg, &cadence.tag(cfg, time_width, state[0].time, cadence.index));
+                match write(state, &path, &checkpoint_metadata(cfg, cadence.index)) {
+                    Ok(()) => table.post_success(&format!("checkpoint {path}  ({})", fmt_time_msg(cfg, state[0].time))),
                     Err(e) => {
-                        failed_write = Some(checkpoint_write_error(&path, e));
+                        failed_write = Some(e);
                         return std::ops::ControlFlow::Break(());
                     }
                 }
-                cadence.advance(state.time);
+                cadence.advance(state[0].time);
             }
             std::ops::ControlFlow::Continue(())
         })
@@ -10104,8 +10126,10 @@ where
     if let Some(failure) = failed_write {
         return Err(failure);
     }
+    let state: Vec<&State<R, D, M, Sc>> = sims.iter().map(|sim| &**sim).collect();
+    let (iteration, time) = (state[0].iteration, state[0].time);
     if guard.stop_requested() {
-        let summary = format!("interrupted — {} steps, t = {:.4} · restart {}", sim.iteration, sim.time, checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Interrupted)));
+        let summary = format!("interrupted — {iteration} steps, t = {time:.4} · restart {}", checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Interrupted)));
         table.post_warning(&summary);
         table.exit_frame(ExitKind::Interrupt, &summary);
         return Ok(diagnostics);
@@ -10114,7 +10138,7 @@ where
         // the state the march stopped on: the entry a halted step restored, which a restart may
         // resume, or the state a failed timestep estimate was taken from, for inspection alone
         let crashed = checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Crashed));
-        write_checkpoint(sim, &crashed, &failure_checkpoint_metadata(cfg, cadence.index, Some(halt.restartable()))).map_err(|e| checkpoint_write_error(&crashed, e))?;
+        write(&state, &crashed, &failure_checkpoint_metadata(cfg, cadence.index, Some(halt.restartable())))?;
         let cause = crash_cause(halt.dt_cfl, None, halt.step.as_ref());
         let summary = format!("crashed — {} steps, t = {:.4} — {cause} · state {crashed}", halt.iter, halt.time);
         table.post_error(&summary);
@@ -10122,12 +10146,10 @@ where
         return Err(summary);
     }
     let final_path = checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Completed));
-    write_checkpoint(sim, &final_path, &checkpoint_metadata(cfg, cadence.index)).map_err(|e| checkpoint_write_error(&final_path, e))?;
+    write(&state, &final_path, &checkpoint_metadata(cfg, cadence.index))?;
     let summary = format!(
-        "complete — {} steps to iteration {}, t = {:.4}, fields {} · final {final_path}",
-        segment_steps(start_iteration, sim.iteration),
-        sim.iteration,
-        sim.time,
+        "complete — {} steps to iteration {iteration}, t = {time:.4}, fields {} · final {final_path}",
+        segment_steps(start_iteration, iteration),
         Sc::DTYPE.name()
     );
     table.post_success(&summary);
@@ -10135,20 +10157,30 @@ where
     Ok(diagnostics)
 }
 
-/// one single-precision magnetized run: the state from the builder every magnetized run uses,
-/// the kernel set of the state's regime under the configured limiter, solver and CT method, and
-/// the grid march with the run's checkpoints
+/// one single-precision magnetized run: every tile's state from the builder every magnetized
+/// run uses, each with the kernel set of its regime under the configured limiter, solver and CT
+/// method, and the grid march over the tiles with the run's checkpoints. one device is one tile
 macro_rules! single_precision_mhd {
     ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty) => {{
         let cfg: &Config = $cfg;
-        let mut sim = magnetized_state!(cfg, $prims, $bufs, $regime, $regime_ty, $d, $geom, $geom_ty, f32);
-        let kernels = sim
-            .substrate()
-            .theta(build_theta(cfg))
-            .with_solver(cfg.solver)
-            .map_err(|e| format!("substrate/solver: {e:?}"))?
-            .ct_method(cfg.ct_method);
-        run_grid_loop(&mut sim, &kernels, cfg)
+        let whole = whole_grid::<$d>(cfg);
+        let partition = tile_partition(whole.cells, cfg)?;
+        let counts = partition.counts();
+        let mut tiles = Vec::with_capacity(partition.n_tiles());
+        for flat in 0..partition.n_tiles() {
+            let place = whole.place(&partition, symbi::sim::decomp::unflatten(flat, counts));
+            let sim = magnetized_state!(cfg, $prims, $bufs, $regime, $regime_ty, $d, $geom, $geom_ty, f32, &whole, &place);
+            let kernels = sim
+                .substrate()
+                .theta(build_theta(cfg))
+                .with_solver(cfg.solver)
+                .map_err(|e| format!("substrate/solver: {e:?}"))?
+                .ct_method(cfg.ct_method);
+            tiles.push((sim, kernels));
+        }
+        let ng = tiles[0].0.geom.ng;
+        let schedule = symbi::sim::decomp::Schedule::derive(counts, ng, &chart_topology(cfg, &whole, counts));
+        run_grid_loop(tiles, tile_offsets(&partition), decomposed_grid::<$d>(cfg, ng), &schedule, cfg)
     }};
 }
 
@@ -12880,7 +12912,7 @@ fn validate_launch_scope(cfg: &Config, workers: usize) -> Result<(), String> {
     let refused = |what: &str| Err(format!("{what} is outside the distributed first release"));
     // launched workers exchange and checkpoint double-precision fields
     if field_precision_of(cfg)? == FieldPrecision::Single {
-        return Err("field_precision = f32 on launched workers: the workers' halo exchange and checkpoint blocks carry f64 fields; single-precision fields run on one unrefined host grid".to_string());
+        return Err("field_precision = f32 on launched workers: the workers' halo exchange and checkpoint blocks carry f64 fields; single-precision fields run on an unrefined host grid, whole or cut into in-process tiles".to_string());
     }
     if !matches!(cfg.regime.as_str(), "newtonian" | "rhd" | "isothermal" | "nmhd" | "imhd" | "rmhd") {
         return refused(&format!("the {} regime", cfg.regime));
@@ -13392,7 +13424,7 @@ fn run_refined_worker_process(
                     for &flat in &layout.mine {
                         let tile = place(flat);
                         let (tile_lo, m) = (tile.offset, tile.cells);
-                        let tile_faces: Vec<Vec<f64>> = (0..$d).map(|d| tile_face_buffer::<$d>(&bufs[d], n, m, tile_lo, d)).collect();
+                        let tile_faces: Vec<Vec<f64>> = (0..$d).map(|d| tile_face_buffer::<$d, f64>(&bufs[d], n, m, tile_lo, d)).collect();
                         // the rollback snapshot restores every level's faces when a step is rejected
                         let sim = Sim::build($regime, host_eos(cfg), $geom)
                             .placed(&whole, &tile)
@@ -13550,7 +13582,7 @@ fn run_refined_worker_process(
                     for &flat in &layout.mine {
                         let tile = place(flat);
                         let (tile_lo, m) = (tile.offset, tile.cells);
-                        let tile_faces: Vec<Vec<f64>> = (0..$d).map(|d| tile_face_buffer::<$d>(&bufs[d], n, m, tile_lo, d)).collect();
+                        let tile_faces: Vec<Vec<f64>> = (0..$d).map(|d| tile_face_buffer::<$d, f64>(&bufs[d], n, m, tile_lo, d)).collect();
                         // the rollback snapshot restores every level's faces when a step is rejected
                         let sim = Sim::build(IsothermalMhd, Isothermal { cs: cfg.cs }, Cartesian)
                             .placed(&whole, &tile)
@@ -14631,7 +14663,7 @@ fn run_worker_process(
                 // each tile's slice of the global staggered buffers: a shared interface face
                 // reads the same global value on both of its tiles
                 let tile_faces: Vec<Vec<f64>> =
-                    (0..$d).map(|d| tile_face_buffer::<$d>(&bufs[d], n, m, tile_lo, d)).collect();
+                    (0..$d).map(|d| tile_face_buffer::<$d, f64>(&bufs[d], n, m, tile_lo, d)).collect();
                 let sim = Sim::build(NewtonianMhd, host_eos(cfg), $geom)
                     .placed(&whole, &tile)
                     .cfl(cfg.cfl)
@@ -14718,7 +14750,7 @@ fn run_worker_process(
                 // each tile's slice of the global staggered buffers: a shared interface face
                 // reads the same global value on both of its tiles
                 let tile_faces: Vec<Vec<f64>> =
-                    (0..$d).map(|d| tile_face_buffer::<$d>(&bufs[d], n, m, tile_lo, d)).collect();
+                    (0..$d).map(|d| tile_face_buffer::<$d, f64>(&bufs[d], n, m, tile_lo, d)).collect();
                 let sim = Sim::build(Rmhd, host_eos(cfg), $geom)
                     .placed(&whole, &tile)
                     .cfl(cfg.cfl)
@@ -14906,7 +14938,7 @@ fn run_worker_process(
                 tile.boundaries = seam_faces_as_cuts(tile.boundaries.clone(), seam.as_ref());
                 let (tile_lo, m) = (tile.offset, tile.cells);
                 let tile_faces: Vec<Vec<f64>> =
-                    (0..$d).map(|d| tile_face_buffer::<$d>(&bufs[d], n, m, tile_lo, d)).collect();
+                    (0..$d).map(|d| tile_face_buffer::<$d, f64>(&bufs[d], n, m, tile_lo, d)).collect();
                 let sim = Sim::build(IsothermalMhd, Isothermal { cs: cfg.cs }, $geom)
                     .placed(&whole, &tile)
                     .cfl(cfg.cfl)

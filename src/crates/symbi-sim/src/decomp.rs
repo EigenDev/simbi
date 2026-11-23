@@ -24,7 +24,8 @@ use crate::driver::{advance_state_clock, book_horizon_receipt, horizon_request};
 use crate::state::{Boundaries, BoundaryType, FieldStore, PartitionGeometry, Timestepping};
 use crate::substrate_seam::KernelSet;
 use std::ops::ControlFlow;
-use symbi_algebra::{Domain, Side};
+use symbi_algebra::{Domain, OrderedNumeric, Side};
+use symbi_carrier::Scalar;
 use symbi_grid::Field;
 use symbi_xpu::MemorySpace;
 #[cfg(feature = "gpu")]
@@ -44,12 +45,12 @@ use symbi_xpu::{KernelArgs, LaunchConfig, MemoryBlock, with_device};
 /// `symbi_xpu::memcpy_peer` resolves to `cuMemcpyPeer` on nvidia and `hipMemcpyPeer` on amd — and it
 /// is correct whether or not peer access could be enabled for the pair: without it the driver stages
 /// through host memory, which costs bandwidth but never correctness.
-pub trait HaloTransport {
+pub trait HaloTransport<Sc = f64> {
     fn copy_region<const D: usize, M: MemorySpace>(
         &self,
-        src: &Field<f64, D, M>,
+        src: &Field<Sc, D, M>,
         src_region: &Domain<D>,
-        dst: &Field<f64, D, M>,
+        dst: &Field<Sc, D, M>,
         dst_region: &Domain<D>,
         src_dev: i32,
         dst_dev: i32,
@@ -158,12 +159,12 @@ impl MessageTransport for MessageQueue {
 /// device pair are counted the same way whichever transport moves them
 pub struct Tallied<'a, T>(pub &'a T);
 
-impl<T: HaloTransport> HaloTransport for Tallied<'_, T> {
+impl<Sc, T: HaloTransport<Sc>> HaloTransport<Sc> for Tallied<'_, T> {
     fn copy_region<const D: usize, M: MemorySpace>(
         &self,
-        src: &Field<f64, D, M>,
+        src: &Field<Sc, D, M>,
         src_region: &Domain<D>,
-        dst: &Field<f64, D, M>,
+        dst: &Field<Sc, D, M>,
         dst_region: &Domain<D>,
         src_dev: i32,
         dst_dev: i32,
@@ -177,15 +178,16 @@ impl<T: HaloTransport> HaloTransport for Tallied<'_, T> {
     }
 }
 
-/// the proven in-process transport: a direct view-to-view copy.
+/// the proven in-process transport: a direct view-to-view copy of a field's elements, in the
+/// field's own precision.
 pub struct LocalCopy;
 
-impl HaloTransport for LocalCopy {
+impl<Sc: Scalar + 'static> HaloTransport<Sc> for LocalCopy {
     fn copy_region<const D: usize, M: MemorySpace>(
         &self,
-        src: &Field<f64, D, M>,
+        src: &Field<Sc, D, M>,
         src_region: &Domain<D>,
-        dst: &Field<f64, D, M>,
+        dst: &Field<Sc, D, M>,
         dst_region: &Domain<D>,
         _src_dev: i32,
         _dst_dev: i32,
@@ -529,19 +531,19 @@ pub enum ExchangeSet {
     Cons,
 }
 
-fn exchange_set_fields<'a, const D: usize, const DOF: usize, M: MemorySpace>(
-    store: &'a FieldStore<D, DOF, M>,
+fn exchange_set_fields<'a, const D: usize, const DOF: usize, M: MemorySpace, Sc: Scalar + OrderedNumeric>(
+    store: &'a FieldStore<D, DOF, M, Sc>,
     set: ExchangeSet,
-) -> Vec<&'a Field<f64, D, M>> {
+) -> Vec<&'a Field<Sc, D, M>> {
     match set {
         ExchangeSet::Prim => prim_fields(store),
         ExchangeSet::Cons => store.fields.cons.exchange_fields(),
     }
 }
 
-fn prim_fields<const D: usize, const DOF: usize, M: MemorySpace>(
-    store: &FieldStore<D, DOF, M>,
-) -> Vec<&Field<f64, D, M>> {
+fn prim_fields<const D: usize, const DOF: usize, M: MemorySpace, Sc: Scalar + OrderedNumeric>(
+    store: &FieldStore<D, DOF, M, Sc>,
+) -> Vec<&Field<Sc, D, M>> {
     let mut fields = store.fields.prim.exchange_fields();
     if let Some(mhd) = store.fields.mhd.as_ref() {
         fields.extend(mhd.bcell.b.iter());
@@ -739,9 +741,9 @@ pub fn exchange_faces<const D: usize, const DOF: usize, M: MemorySpace, T: HaloT
 }
 
 #[allow(clippy::too_many_arguments)]
-fn exchange_faces_set<const D: usize, const DOF: usize, M: MemorySpace, T: HaloTransport>(
-    lo: &FieldStore<D, DOF, M>,
-    hi: &FieldStore<D, DOF, M>,
+fn exchange_faces_set<const D: usize, const DOF: usize, M: MemorySpace, Sc: Scalar + OrderedNumeric, T: HaloTransport<Sc>>(
+    lo: &FieldStore<D, DOF, M, Sc>,
+    hi: &FieldStore<D, DOF, M, Sc>,
     leg: &Leg<D>,
     reach: usize,
     lo_dev: i32,
@@ -1370,16 +1372,16 @@ fn polar_legs<const D: usize>(
 /// a slab lands on its physical partner.
 /// `visit` receives (source tile, source field, source region, destination tile, destination
 /// field, destination region, tag).
-fn polar_transfers<const D: usize, const DOF: usize, M: MemorySpace, F>(
-    dst: &FieldStore<D, DOF, M>,
-    src: &FieldStore<D, DOF, M>,
+fn polar_transfers<const D: usize, const DOF: usize, M: MemorySpace, Sc: Scalar + OrderedNumeric, F>(
+    dst: &FieldStore<D, DOF, M, Sc>,
+    src: &FieldStore<D, DOF, M, Sc>,
     leg: &PolarLeg<D>,
     seam: &PolarSeam,
     reach: usize,
     tag_base: u64,
     mut visit: F,
 ) where
-    F: FnMut(usize, &Field<f64, D, M>, &Domain<D>, usize, &Field<f64, D, M>, &Domain<D>, u64),
+    F: FnMut(usize, &Field<Sc, D, M>, &Domain<D>, usize, &Field<Sc, D, M>, &Domain<D>, u64),
 {
     let (mirror, az) = (seam.mirror, seam.azimuth);
     let dg = &dst.geom;
@@ -1421,7 +1423,7 @@ fn polar_transfers<const D: usize, const DOF: usize, M: MemorySpace, F>(
     };
     let dst_fields = prim_fields(dst);
     let src_fields = prim_fields(src);
-    let inside = |what: &str, field: &Field<f64, D, M>, r: &Domain<D>| {
+    let inside = |what: &str, field: &Field<Sc, D, M>, r: &Domain<D>| {
         let dom = field.domain();
         for a in 0..D {
             debug_assert!(
@@ -1503,14 +1505,15 @@ where
 /// negate the odd components of every polar ghost band the antipodal legs filled: the band is
 /// a rotated copy of the interior, and the components the half-turn reverses take their sign
 /// here, once, before the physical-boundary refill reads the band's edge.
-fn flip_polar_bands<const D: usize, const DOF: usize, M, K>(
-    tiles: &[&FieldStore<D, DOF, M>],
+fn flip_polar_bands<const D: usize, const DOF: usize, M, Sc, K>(
+    tiles: &[&FieldStore<D, DOF, M, Sc>],
     kernels: &[&K],
     schedule: &Schedule<D>,
     devices: &[i32],
 ) where
     M: MemorySpace,
-    K: KernelSet<D, DOF, M, f64>,
+    Sc: Scalar + OrderedNumeric,
+    K: KernelSet<D, DOF, M, Sc>,
 {
     let Some(seam) = schedule.seam() else {
         return;
@@ -1629,8 +1632,8 @@ pub fn unflatten<const D: usize>(mut flat: usize, dims: [usize; D]) -> [usize; D
 /// `devices[flatten(tile_coord, counts)]` is the logical device each tile lives on, parallel
 /// to `tiles`. device identity lives here, in the decomposition's tile->device map (the way a
 /// real spmd driver keeps it); the field carries none -- the exchange is the one cross-device step.
-pub fn exchange_grid<const D: usize, const DOF: usize, M: MemorySpace, T: HaloTransport>(
-    tiles: &[&FieldStore<D, DOF, M>],
+pub fn exchange_grid<const D: usize, const DOF: usize, M: MemorySpace, Sc: Scalar + OrderedNumeric, T: HaloTransport<Sc>>(
+    tiles: &[&FieldStore<D, DOF, M, Sc>],
     schedule: &Schedule<D>,
     devices: &[i32],
     transport: &T,
@@ -1647,8 +1650,8 @@ pub const TROUBLE_REACH: usize = 1;
 /// ghost regions it received. every leg is written in full each call, so a ghost flag left
 /// by an earlier stage is replaced. a tile with a set flag inside a received region runs the
 /// correction even with a clean interior.
-pub fn exchange_trouble<const D: usize, const DOF: usize, M: MemorySpace, T: HaloTransport>(
-    tiles: &[&FieldStore<D, DOF, M>],
+pub fn exchange_trouble<const D: usize, const DOF: usize, M: MemorySpace, Sc: Scalar + OrderedNumeric, T: HaloTransport<Sc>>(
+    tiles: &[&FieldStore<D, DOF, M, Sc>],
     schedule: &Schedule<D>,
     devices: &[i32],
     transport: &T,
@@ -1710,16 +1713,16 @@ pub enum Phase {
 /// field, destination region, tag). the tag is a pure function of the leg's position, the
 /// direction and the field index, so two processes walking the same schedule name the same
 /// transfer identically.
-fn leg_transfers<const D: usize, const DOF: usize, M: MemorySpace, F>(
-    lo: &FieldStore<D, DOF, M>,
-    hi: &FieldStore<D, DOF, M>,
+fn leg_transfers<const D: usize, const DOF: usize, M: MemorySpace, Sc: Scalar + OrderedNumeric, F>(
+    lo: &FieldStore<D, DOF, M, Sc>,
+    hi: &FieldStore<D, DOF, M, Sc>,
     leg: &Leg<D>,
     reach: usize,
     set: ExchangeSet,
     tag_base: u64,
     mut visit: F,
 ) where
-    F: FnMut(usize, &Field<f64, D, M>, &Domain<D>, usize, &Field<f64, D, M>, &Domain<D>, u64),
+    F: FnMut(usize, &Field<Sc, D, M>, &Domain<D>, usize, &Field<Sc, D, M>, &Domain<D>, u64),
 {
     let LegRegions {
         lo_ghost,
@@ -1848,8 +1851,8 @@ pub fn exchange_grid_phase<
     }
 }
 
-fn exchange_grid_set<const D: usize, const DOF: usize, M: MemorySpace, T: HaloTransport>(
-    tiles: &[&FieldStore<D, DOF, M>],
+fn exchange_grid_set<const D: usize, const DOF: usize, M: MemorySpace, Sc: Scalar + OrderedNumeric, T: HaloTransport<Sc>>(
+    tiles: &[&FieldStore<D, DOF, M, Sc>],
     schedule: &Schedule<D>,
     devices: &[i32],
     transport: &T,
@@ -1858,8 +1861,8 @@ fn exchange_grid_set<const D: usize, const DOF: usize, M: MemorySpace, T: HaloTr
     crate::driver::prof("exchange", || exchange_grid_set_timed(tiles, schedule, devices, transport, set))
 }
 
-fn exchange_grid_set_timed<const D: usize, const DOF: usize, M: MemorySpace, T: HaloTransport>(
-    tiles: &[&FieldStore<D, DOF, M>],
+fn exchange_grid_set_timed<const D: usize, const DOF: usize, M: MemorySpace, Sc: Scalar + OrderedNumeric, T: HaloTransport<Sc>>(
+    tiles: &[&FieldStore<D, DOF, M, Sc>],
     schedule: &Schedule<D>,
     devices: &[i32],
     transport: &T,
@@ -2705,16 +2708,17 @@ where
 
 /// the stage-entry contract over every tile: primitives and physical ghosts, the cut halos, and
 /// the physical ghosts again at the cut corners
-pub fn prime_tiles<const D: usize, const DOF: usize, M, K, T>(
-    tiles: &[&FieldStore<D, DOF, M, f64>],
+pub fn prime_tiles<const D: usize, const DOF: usize, M, Sc, K, T>(
+    tiles: &[&FieldStore<D, DOF, M, Sc>],
     kernels: &[&K],
     schedule: &Schedule<D>,
     devices: &[i32],
     transport: &T,
 ) where
     M: MemorySpace,
-    K: KernelSet<D, DOF, M, f64>,
-    T: HaloTransport,
+    Sc: Scalar + OrderedNumeric,
+    K: KernelSet<D, DOF, M, Sc>,
+    T: HaloTransport<Sc>,
 {
     for i in 0..tiles.len() {
         symbi_xpu::with_device(devices[i], || {
@@ -2722,13 +2726,31 @@ pub fn prime_tiles<const D: usize, const DOF: usize, M, K, T>(
             kernels[i].ghost_fill(tiles[i]);
         });
     }
+    refresh_halos(tiles, kernels, schedule, devices, transport);
+    drain_devices::<M>(devices);
+}
+
+/// the halos of every tile from the tiles' interiors: the cut halos by the schedule's exchange,
+/// the polar bands signed, then the physical ghosts, whose corners beside a cut read the
+/// exchanged halo
+pub fn refresh_halos<const D: usize, const DOF: usize, M, Sc, K, T>(
+    tiles: &[&FieldStore<D, DOF, M, Sc>],
+    kernels: &[&K],
+    schedule: &Schedule<D>,
+    devices: &[i32],
+    transport: &T,
+) where
+    M: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+    K: KernelSet<D, DOF, M, Sc>,
+    T: HaloTransport<Sc>,
+{
     drain_devices::<M>(devices);
     exchange_grid(tiles, schedule, devices, transport);
     flip_polar_bands(tiles, kernels, schedule, devices);
     for i in 0..tiles.len() {
         symbi_xpu::with_device(devices[i], || kernels[i].ghost_fill(tiles[i]));
     }
-    drain_devices::<M>(devices);
 }
 
 /// one forward-euler stage of length `dt` over every tile, split as the march splits it: every
@@ -2800,27 +2822,56 @@ where
 /// one stage of the flat in-process tiles: each tile folds on its device under the run's stage
 /// hook, the troubled flags cross the cuts by the in-process exchange, and every agreement is the
 /// tiles' own
-struct FlatStage<'a, 'h, const D: usize, const DOF: usize, M, K, T>
+struct FlatStage<'a, 'h, const D: usize, const DOF: usize, M, Sc, K, T>
 where
     M: MemorySpace,
-    K: KernelSet<D, DOF, M, f64>,
-    T: HaloTransport,
+    Sc: Scalar + OrderedNumeric,
+    K: KernelSet<D, DOF, M, Sc>,
+    T: HaloTransport<Sc>,
 {
-    stores: &'a [&'a FieldStore<D, DOF, M, f64>],
+    stores: &'a [&'a FieldStore<D, DOF, M, Sc>],
     kernels: &'a [&'a K],
     schedule: &'a Schedule<D>,
     devices: &'a [i32],
     transport: &'a T,
-    stage_hook: &'a mut TileStageHook<'h, D, DOF, M>,
+    stage_hook: &'a mut TileStageHook<'h, D, DOF, M, Sc>,
     args: crate::stage::StageArgs,
     axis_rings: bool,
 }
 
-impl<const D: usize, const DOF: usize, M, K, T> crate::collective_stage::StageCollective for FlatStage<'_, '_, D, DOF, M, K, T>
+/// one stage of the tiles of one process, agreed across the cuts: every tile folds through its
+/// troubled-cell mark on its device, the flags cross the cuts where any tile is troubled, and
+/// every tile corrects. `axis_rings` holds where the tiles share an axis ring, whose edges are
+/// reconciled between the stage's edge EMF and its curl. the halos of the stage's state are the
+/// caller's to refresh
+#[allow(clippy::too_many_arguments)]
+pub fn tile_stage<const D: usize, const DOF: usize, M, Sc, K, T>(
+    stores: &[&FieldStore<D, DOF, M, Sc>],
+    kernels: &[&K],
+    schedule: &Schedule<D>,
+    devices: &[i32],
+    transport: &T,
+    stage_hook: &mut TileStageHook<'_, D, DOF, M, Sc>,
+    args: crate::stage::StageArgs,
+    axis_rings: bool,
+) -> crate::collective_stage::StageAgreement
 where
     M: MemorySpace,
-    K: KernelSet<D, DOF, M, f64>,
-    T: HaloTransport,
+    Sc: Scalar + OrderedNumeric,
+    K: KernelSet<D, DOF, M, Sc>,
+    T: HaloTransport<Sc>,
+{
+    let mut stage = FlatStage { stores, kernels, schedule, devices, transport, stage_hook, args, axis_rings };
+    let Ok::<_, std::convert::Infallible>(agreed) = crate::collective_stage::collective_stage(&mut stage);
+    agreed
+}
+
+impl<const D: usize, const DOF: usize, M, Sc, K, T> crate::collective_stage::StageCollective for FlatStage<'_, '_, D, DOF, M, Sc, K, T>
+where
+    M: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+    K: KernelSet<D, DOF, M, Sc>,
+    T: HaloTransport<Sc>,
 {
     type Error = std::convert::Infallible;
 
@@ -2954,13 +3005,8 @@ where
 
     // the next step's reconstruction reads the drained gas across the cuts
     fn refresh_halos(&mut self) -> Result<(), Self::Error> {
-        drain_devices::<M>(self.devices);
         let sh: Vec<&FieldStore<D, DOF, M, f64>> = self.stores.iter().map(|s| &**s).collect();
-        exchange_grid(&sh, self.schedule, self.devices, self.transport);
-        flip_polar_bands(&sh, self.kernels, self.schedule, self.devices);
-        for i in 0..sh.len() {
-            symbi_xpu::with_device(self.devices[i], || self.kernels[i].ghost_fill(sh[i]));
-        }
+        refresh_halos(&sh, self.kernels, self.schedule, self.devices, self.transport);
         Ok(())
     }
 
@@ -3073,13 +3119,8 @@ where
     // the physical ghosts refill after the exchange: a corner where a domain boundary meets a cut
     // reads the exchanged halo
     fn refresh_halos(&mut self) -> Result<(), Self::Error> {
-        drain_devices::<M>(self.devices);
         let sh: Vec<&FieldStore<D, DOF, M, f64>> = self.stores.iter().map(|s| &**s).collect();
-        exchange_grid(&sh, self.schedule, self.devices, self.transport);
-        flip_polar_bands(&sh, self.kernels, self.schedule, self.devices);
-        for i in 0..sh.len() {
-            symbi_xpu::with_device(self.devices[i], || self.kernels[i].ghost_fill(sh[i]));
-        }
+        refresh_halos(&sh, self.kernels, self.schedule, self.devices, self.transport);
         Ok(())
     }
 
@@ -3212,17 +3253,7 @@ where
                 allow_elision: false,
                 exit_fraction: crate::driver::stage_exit_fraction(stages, stage.index),
             };
-            let mut level_stage = FlatStage {
-                stores: &sh,
-                kernels,
-                schedule,
-                devices,
-                transport,
-                stage_hook: &mut *stage_hook,
-                args,
-                axis_rings: has_axis_rings,
-            };
-            let Ok::<_, std::convert::Infallible>(agreed) = crate::collective_stage::collective_stage(&mut level_stage);
+            let agreed = tile_stage(&sh, kernels, schedule, devices, transport, &mut *stage_hook, args, has_axis_rings);
             retry = agreed.retry;
             if retry {
                 break;
@@ -3254,13 +3285,8 @@ where
         for (ii, store) in self.stores.iter().enumerate() {
             symbi_xpu::with_device(self.devices[ii], || self.kernels[ii].c2p(&**store));
         }
-        drain_devices::<M>(self.devices);
         let sh: Vec<&FieldStore<D, DOF, M, f64>> = self.stores.iter().map(|s| &**s).collect();
-        exchange_grid(&sh, self.schedule, self.devices, self.transport);
-        flip_polar_bands(&sh, self.kernels, self.schedule, self.devices);
-        for ii in 0..sh.len() {
-            symbi_xpu::with_device(self.devices[ii], || self.kernels[ii].ghost_fill(sh[ii]));
-        }
+        refresh_halos(&sh, self.kernels, self.schedule, self.devices, self.transport);
     }
 
     /// the material drain D(dt) on every tile at the whole grid's Alfven stiffness, then the rebuild
@@ -3395,13 +3421,8 @@ where
                 im.diagnostics.reset();
             }
         }
-        drain_devices::<M>(self.devices);
         let sh: Vec<&FieldStore<D, DOF, M, f64>> = self.stores.iter().map(|s| &**s).collect();
-        exchange_grid(&sh, self.schedule, self.devices, self.transport);
-        flip_polar_bands(&sh, self.kernels, self.schedule, self.devices);
-        for ii in 0..sh.len() {
-            symbi_xpu::with_device(self.devices[ii], || self.kernels[ii].ghost_fill(sh[ii]));
-        }
+        refresh_halos(&sh, self.kernels, self.schedule, self.devices, self.transport);
         Ok(())
     }
 
@@ -3423,8 +3444,8 @@ where
     }
 }
 
-pub type TileStageHook<'h, const D: usize, const DOF: usize, M> =
-    dyn FnMut(usize, &FieldStore<D, DOF, M, f64>, crate::stage::HookPoint, crate::stage::StageArgs) + 'h;
+pub type TileStageHook<'h, const D: usize, const DOF: usize, M, Sc = f64> =
+    dyn FnMut(usize, &FieldStore<D, DOF, M, Sc>, crate::stage::HookPoint, crate::stage::StageArgs) + 'h;
 
 /// whether the tiles of a flat march book conservation receipts: one tile always does, and
 /// several do where every kernel set's receipts are exact sums that merge; otherwise the reason

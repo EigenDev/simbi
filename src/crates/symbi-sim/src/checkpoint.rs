@@ -943,6 +943,37 @@ where
     write_hierarchy_checkpoint(&[sim], path, extras)
 }
 
+/// write one unrefined grid held by several tiles into one file: `tiles` pairs each tile with
+/// the index of its first interior cell on `grid`, and the first tile authors the global
+/// metadata. the file is the one `write_checkpoint` writes of the same grid held whole.
+///
+/// every tile's conserved halo is published as the conserved state of its halo primitives
+/// (`prepare_checkpoint_halo`) and restored once the file is written.
+pub fn write_tiled_checkpoint<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc>(
+    tiles: &[(&SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>, [isize; D])],
+    grid: &GlobalGrid<D>,
+    path: &str,
+    extras: &Metadata,
+) -> Result<()>
+where
+    R: Regime<Sc, D, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF>,
+    M: Metric<Sc, D> + Metric<Sc, DOF> + Copy,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy>,
+    S: ExecutionSpace,
+    Mem: MemorySpace,
+    Sc: FieldScalar,
+    <R as Regime<Sc, DOF>>::Cons: symbi_hydro::state::SeedableCons<Sc, DOF>,
+    <R as Regime<Sc, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, DOF>,
+{
+    let saved: Vec<_> = tiles.iter().map(|(s, _)| s.store.prepare_checkpoint_halo_with(&s.physics)).collect();
+    let level = LevelTiles { tiles: tiles.iter().map(|(s, offset)| TileView { state: &s.store, offset: *offset }).collect(), grid: grid.clone(), header: None };
+    let written = write_partitioned_checkpoint::<R, D, DOF, Mem, Sc>(&PhysicsIdentity::of(tiles[0].0), &[level], path, extras);
+    for ((s, _), halo) in tiles.iter().zip(&saved) {
+        s.store.restore_checkpoint_halo(halo);
+    }
+    written
+}
+
 /// write every level of a hierarchy, each held whole by one state, into one file: `levels[0]`
 /// is the coarse level and authors the global metadata.
 ///
