@@ -14887,11 +14887,7 @@ where
     let result: Result<(u64, f64, Option<String>), String> = outcome.map_err(|e| e.to_string()).and_then(|report| {
         // a march every worker agreed to halt publishes its step entry, the last accepted state,
         // as crashed in place of the final snapshot
-        let outcome = if report.halt.is_some() { CheckpointOutcome::Crashed } else { CheckpointOutcome::Completed };
-        let final_path = checkpoint_name(cfg, checkpoint_status_tag(outcome));
-        if report.halt.is_some() {
-            crash_mark.set(Some(report.halt_from_step));
-        }
+        let final_path = closing_snapshot(cfg, &report, &crash_mark);
         write(&tiles, &mut fabric, &final_path, cadence.index, report.steps).map_err(|e| e.to_string())?;
         if let Some(r) = reporter.as_mut() {
             r.checkpoint_written(cfg, &final_path, report.time, 0.0);
@@ -16382,11 +16378,7 @@ where
         let sh: Vec<&symbi_sim::state::FieldStore<D, DOF, DefaultMemory, f64>> = stores.iter().map(|s| &**s).collect();
         // a march every worker agreed to halt publishes its step entry, the last accepted state,
         // as crashed in place of the final snapshot
-        let outcome = if report.halt.is_some() { CheckpointOutcome::Crashed } else { CheckpointOutcome::Completed };
-        let final_path = checkpoint_name(cfg, checkpoint_status_tag(outcome));
-        if report.halt.is_some() {
-            crash_mark.set(Some(report.halt_from_step));
-        }
+        let final_path = closing_snapshot(cfg, &report, &crash_mark);
         let io = write(
             &sh,
             &mut fabric,
@@ -16733,11 +16725,7 @@ where
         let sh: Vec<&Store<D, Sc>> = stores.iter().map(|s| &**s).collect();
         // a march every worker agreed to halt publishes its last accepted state as crashed in
         // place of the final snapshot, restartable where a halted step restored its entry
-        let outcome = if report.halt.is_some() { CheckpointOutcome::Crashed } else { CheckpointOutcome::Completed };
-        let final_path = checkpoint_name(cfg, checkpoint_status_tag(outcome));
-        if report.halt.is_some() {
-            crash_mark.set(Some(report.halt_from_step));
-        }
+        let final_path = closing_snapshot(cfg, &report, &crash_mark);
         let io = write(&sh, &mut fabric, &final_path, cadence.index, report.steps.checked_sub(1).map_or(AuditBasis::Primed, AuditBasis::AfterStep))?;
         if let Some(r) = reporter.borrow_mut().as_mut() {
             r.checkpoint_written(cfg, &final_path, report.time, io);
@@ -16775,6 +16763,17 @@ where
         Ok((report.steps, report.time, report.halt))
     })();
     end_launch(cfg, &mut fabric, reporter.into_inner(), start_iteration, outcome)
+}
+
+/// the name of the snapshot a launched march ends on: the final one of a completed march, the
+/// crashed one of a march every worker agreed to halt. a halted march also leaves `crash_mark`
+/// saying whether the halt came from a step, whose entry the snapshot then holds restartable
+fn closing_snapshot(cfg: &Config, report: &symbi_sim::worker::WorkerReport, crash_mark: &std::cell::Cell<Option<bool>>) -> String {
+    let outcome = if report.halt.is_some() { CheckpointOutcome::Crashed } else { CheckpointOutcome::Completed };
+    if report.halt.is_some() {
+        crash_mark.set(Some(report.halt_from_step));
+    }
+    checkpoint_name(cfg, checkpoint_status_tag(outcome))
 }
 
 /// the end of one worker's launched session, from the outcome of its march as the steps it
