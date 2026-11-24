@@ -41,9 +41,9 @@ pytestmark = [pytest.mark.simulation, ph.cpu_only]
 CELLS = RESOLUTION[0] * RESOLUTION[1]
 # the row the reductions read: row 18 of 36, below the cut at row 25
 ROW = RESOLUTION[1] // 2
-# four tiles of 17 x 25, 27 x 25, 17 x 11 and 27 x 11 cells on three workers: the two tiles
-# above the cut at row 25, which miss the row, are worker 2's
-CUTS, OWNER = [[17], [25]], [0, 1, 2, 2]
+# four tiles on three workers, numbered with y fastest: 17 x 25, 17 x 11, 27 x 25 and 27 x 11
+# cells. the two tiles above the cut at row 25, which miss the row, are worker 2's
+CUTS, OWNER = [[17], [25]], [0, 2, 1, 2]
 TILES = {0: [(17, 25)], 1: [(27, 25)], 2: [(17, 11), (27, 11)]}
 REDUCTIONS = re.compile(r"SIMBI initial reductions: worker=(\d+)/\d+ stages=(\d+) agreed=(\S+) collective_words=(\d+)")
 

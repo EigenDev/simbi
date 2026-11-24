@@ -983,13 +983,13 @@ def launch_worker(
         def cell(*index):
             return bound["cell"](*index)
 
-        def bind(values):
+        def under_agreed(values):
             bound["cell"], bound["face"] = reduced.state(tuple(values))
 
         reductions = {
             "kinds": [stage.kind for stage in reduced.stages],
             "local": lambda stage, lo, shape, earlier: float(reduced.stages[stage].local(lo, shape, tuple(earlier))),
-            "bind": bind,
+            "bind": under_agreed,
         }
     prim_cells = None
     if cell is None:
