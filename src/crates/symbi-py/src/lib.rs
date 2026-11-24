@@ -2316,6 +2316,10 @@ struct OwnedRows {
     /// the tile's faces across that axis, one more point along it than the tile has cells;
     /// a component out of the grid sits at the tile's cell centers
     magnetic: std::collections::HashMap<usize, Vec<Vec<f64>>>,
+    /// on a resumed run: the row of the first cell the worker owns, which stands in every
+    /// cell of its tiles, beside a zero field, until the checkpoint restores the conserved
+    /// state, the saved primitives and the faces over each tile's whole allocation
+    standing: Option<Vec<f64>>,
 }
 
 /// the points of magnetic component `component` over a box of `cells` cells per axis: one
@@ -2338,6 +2342,9 @@ fn tile_magnetic<'a, const D: usize>(
     tile_lo: [usize; D],
 ) -> std::borrow::Cow<'a, [Vec<f64>]> {
     match owned {
+        Some(held) if held.standing.is_some() => {
+            std::borrow::Cow::Owned((0..3).map(|component| vec![0.0; staggered_shape(component, &m).iter().product()]).collect())
+        }
         Some(held) => std::borrow::Cow::Borrowed(held.magnetic[&flat].as_slice()),
         None => std::borrow::Cow::Owned((0..3).map(|component| tile_face_buffer::<D, f64>(&bufs[component], n, m, tile_lo, component)).collect()),
     }
@@ -2359,6 +2366,9 @@ fn tile_cell_b<const D: usize>(magnetic: &[Vec<f64>], idx: [isize; D], m: [usize
 impl OwnedRows {
     /// the row of the cell at interior index `idx` of tile `flat`
     fn row<const D: usize>(&self, flat: usize, idx: &[isize; D]) -> &[f64] {
+        if let Some(row) = &self.standing {
+            return row;
+        }
         let (shape, rows) = &self.tiles[&flat];
         let extent: [usize; D] = std::array::from_fn(|ax| shape[ax]);
         let at = global_lin::<D>(&[0; D], idx, &extent) * self.width;
@@ -2367,11 +2377,17 @@ impl OwnedRows {
 
     /// the cells whose rows are held
     fn cells(&self) -> usize {
+        if self.standing.is_some() {
+            return 1;
+        }
         self.tiles.values().map(|(_, rows)| rows.len() / self.width).sum()
     }
 
     /// one held row, the rows all being one width
     fn any_row(&self) -> Vec<f64> {
+        if let Some(row) = &self.standing {
+            return row.clone();
+        }
         self.tiles.values().next().map(|(_, rows)| rows[..self.width].to_vec()).unwrap_or_default()
     }
 }
@@ -2495,6 +2511,7 @@ mod tile_magnetic_tests {
             width: 0,
             tiles: std::collections::HashMap::new(),
             magnetic: std::collections::HashMap::from([(3, (0..3).map(|component| evaluated(component, lo, m)).collect())]),
+            standing: None,
         }
     }
 
@@ -16786,7 +16803,21 @@ fn launch_worker(
     let mut points_evaluated = 0usize;
     let (prims, owned, bufs) = match (reason, prim_cells, boxes) {
         (None, Some(cells), Ok(boxes)) => {
-            let mut held = OwnedRows { width: 0, tiles: std::collections::HashMap::new(), magnetic: std::collections::HashMap::new() };
+            let mut held = OwnedRows { width: 0, tiles: std::collections::HashMap::new(), magnetic: std::collections::HashMap::new(), standing: None };
+            // a resumed worker asks for the first cell it owns, the row the contract is checked
+            // on, and for no other value: the checkpoint restores every field of its tiles
+            let boxes = match (cfg.restart_path.is_some(), boxes.first()) {
+                (true, Some((_, lo, shape))) => {
+                    let (width, row): (usize, Vec<f64>) = cells.call1((lo.clone(), vec![1usize; shape.len()]))?.extract()?;
+                    if width == 0 || row.len() != width {
+                        return Err(PyValueError::new_err(format!("the first owned cell came back as {} values of a row {width} wide", row.len())));
+                    }
+                    held.width = width;
+                    held.standing = Some(row);
+                    Vec::new()
+                }
+                _ => boxes,
+            };
             for (flat, lo, shape) in boxes {
                 // the tile's magnetic components at their own staggered points, asked by
                 // global index: the faces on the tile's rim are asked by each tile they bound
@@ -16834,12 +16865,17 @@ fn launch_worker(
     if std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1") {
         use std::io::Write;
         let evaluated = owned.as_ref().map_or(prims.len(), OwnedRows::cells);
+        let resumed = owned.as_ref().is_some_and(|held| held.standing.is_some());
         let line = format!(
             "SIMBI initial state: worker={}/{} source={} rows_evaluated={evaluated} rows_retained={evaluated} owned_cells={owned_cells} global_cells={global_cells} reason: {}\n",
             params.worker,
             params.workers,
-            if owned.is_some() { "owned-cells" } else { "whole-grid-iterator" },
-            reason.unwrap_or("the config states its initial state cell by cell: each worker evaluates the cells of its own tiles"),
+            if resumed { "checkpoint" } else if owned.is_some() { "owned-cells" } else { "whole-grid-iterator" },
+            reason.unwrap_or(if resumed {
+                "the checkpoint restores every field of the worker's tiles: the first owned cell is evaluated for the row contract"
+            } else {
+                "the config states its initial state cell by cell: each worker evaluates the cells of its own tiles"
+            }),
         );
         let _ = std::io::stderr().write_all(line.as_bytes());
         if magnetized {
@@ -16849,7 +16885,7 @@ fn launch_worker(
                 "SIMBI initial field: worker={}/{} source={} points_evaluated={points_evaluated} points_retained={points_evaluated} owned_points={owned_points} global_points={global_points}\n",
                 params.worker,
                 params.workers,
-                if owned.is_some() { "owned-points" } else { "whole-grid-iterator" },
+                if resumed { "checkpoint" } else if owned.is_some() { "owned-points" } else { "whole-grid-iterator" },
             );
             let _ = std::io::stderr().write_all(line.as_bytes());
         }

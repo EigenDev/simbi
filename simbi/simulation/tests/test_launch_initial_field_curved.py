@@ -14,7 +14,8 @@
 #   iterators, bit for bit
 # - a launch resumed from the workers' first scheduled checkpoint under
 #   another placement (cut at column 5 and row 3, the four tiles interleaved
-#   over the two workers) ends on the same bits
+#   over the two workers) evaluates one row a worker and no field point, and
+#   ends on the same bits
 # - the divergence of the stored faces, weighted by sqrt(det gamma) at each
 #   face's own position, is at the precision's roundoff in the opening
 #   checkpoint and stays there beside the cut
@@ -145,7 +146,10 @@ def test_two_workers_seed_the_schwarzschild_box_from_their_own_cells_and_faces(t
     handed = _scheduled(tmp_path / "launched")
     assert len(handed) == 2, f"the workers wrote {[p.name for p in handed]}"
     done = _go("launch", pointwise, tmp_path / "moved", "--layout", str(four), "--checkpoint", str(handed[0]), "--explain-plan")
-    _owned(done, {0: [(N - 5, 3, N), (5, N - 3, N)], 1: [(5, 3, N), (N - 5, N - 3, N)]})
+    # each resumed worker evaluates one row for the contract and takes its fields from the checkpoint
+    text = done.stdout + done.stderr
+    assert sorted((int(found[0]), found[1], int(found[2])) for found in STATE.findall(text)) == [(0, "checkpoint", 1), (1, "checkpoint", 1)], text[-3000:]
+    assert sorted((int(found[0]), found[1], int(found[2])) for found in FIELD.findall(text)) == [(0, "checkpoint", 0), (1, "checkpoint", 0)] and FACTORY.findall(text) == []
     moved = _only(tmp_path / "moved", "*final*.h5")
     _same(moved, whole, f"{precision}: the workers' checkpoint resumed under another placement")
     beside = _weighted_divergence(moved, MASS)[:, :, CUT - 1 : CUT + 1]

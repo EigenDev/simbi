@@ -8,6 +8,8 @@
 #   owner map publish the single grid's initial checkpoint and the single
 #   grid's state after a few steps, bit for bit, and a launch resumed under
 #   another partition reaches the same state
+# - a resumed worker evaluates the first cell it owns, the row the contract is
+#   checked on, and takes every field from the checkpoint
 # - at a fixed cell count per worker, each worker's evaluated rows equal its
 #   owned cells and sum to the whole grid, as the grid grows with the workers
 # - the shear layer's default perturbation, one random stream walked in grid
@@ -104,10 +106,11 @@ def test_workers_evaluating_their_own_cells_publish_the_single_grids_initial_sta
     _same_state(_files(tmp_path / "four")[0], initial, "the initial state of four workers")
     _same_state(four.final, final, "four workers")
     # the two-worker run stopped partway and resumed on three workers under other cuts: each
-    # resumed worker still evaluates its own cells alone, and the checkpoint supplies the state
+    # resumed worker evaluates one cell, and the checkpoint supplies the state
     partial, _ = _launched(tmp_path / "partial", STEPS // 2, 2, cuts=[[17], [25]], owner=[1, 0, 0, 1])
     resumed, reports = _launched(tmp_path / "resumed", STEPS, 3, cuts=[[12, 31], []], owner=[2, 0, 1], checkpoint=partial.final)
-    assert sum(_owned(reports).values()) == whole
+    for worker, (source, evaluated, retained, owned, _, reason) in reports.items():
+        assert (source, evaluated, retained) == ("checkpoint", 1, 1) and 0 < owned < whole and "the checkpoint restores every field" in reason, f"resumed worker {worker} reports {reports[worker]}"
     _same_state(resumed.final, final, "three workers resumed from two under other cuts")
 
 
@@ -189,7 +192,7 @@ class CountedShearLayer(KelvinHelmholtz):
 """
 
 
-def _counted(tmp_path: Path, name: str, negative: tuple[int, int] | None = None, expect_ok: bool = True):
+def _counted(tmp_path: Path, name: str, negative: tuple[int, int] | None = None, expect_ok: bool = True, steps: int = 1, checkpoint: Path | None = None):
     """a two-worker launch of the counted shear layer under uneven cuts, worker 0 holding the two
     tiles away from the grid origin: the run, the workers' reports and each worker's counts"""
     script, counts = tmp_path / "counted_shear_layer.py", tmp_path / f"{name}-counts"
@@ -198,7 +201,8 @@ def _counted(tmp_path: Path, name: str, negative: tuple[int, int] | None = None,
     env = {**ph.environment(), "SIMBI_TEST_COUNTS": str(counts)}
     if negative is not None:
         env["SIMBI_TEST_NEGATIVE_CELL"] = f"{negative[0]},{negative[1]}"
-    args = ["--max-steps", "1", "--resolution", f"{RESOLUTION[0]},{RESOLUTION[1]}", "--checkpoint-interval", "1e9", "--explain-plan"]
+    args = ["--max-steps", str(steps), "--resolution", f"{RESOLUTION[0]},{RESOLUTION[1]}", "--checkpoint-interval", "1e9", "--explain-plan"]
+    args += ["--checkpoint", str(checkpoint)] if checkpoint is not None else []
     run = ph.launch(script, tmp_path / name, 2, args=args, env=env, timeout=600, cuts=[[17], [25]], owner=[1, 0, 0, 1], expect_ok=expect_ok)
     reports = {int(found[0]): (found[1], int(found[2]), int(found[3]), int(found[4]), int(found[5]), found[6]) for found in LINE.findall(run.stderr)}
     by_worker = {}
@@ -234,3 +238,18 @@ def test_the_row_contract_is_checked_on_a_row_the_worker_owns(tmp_path: Path) ->
     assert "density must be positive (the cell at global index (0, 25), the first this worker owns)" in said, run.stderr[-2000:]
     # the fixture reaches the check: the refusing worker evaluated its first block and no whole-grid row
     assert counts.get(0) and counts[0][0]["whole_grid_pulls"] == 0 and counts[0][0]["cell_calls"] > 0, f"count records by worker: {counts}"
+
+
+def test_a_resumed_worker_evaluates_one_owned_cell_and_no_whole_grid_row(tmp_path: Path) -> None:
+    first, _, _ = _counted(tmp_path, "first", steps=2)
+    run, reports, counts = _counted(tmp_path, "resumed", steps=4, checkpoint=first.final)
+    assert all(code == 0 for code in run.exits.values()), f"worker exit codes {run.exits}"
+    with h5py.File(run.final, "r") as f:
+        assert int(f["level_0"].attrs["iteration"]) == 4, "the resumed run took no step past its checkpoint"
+    assert sorted(counts) == [0, 1] and all(len(records) == 1 for records in counts.values()), f"count records by worker: {counts}"
+    # worker 1 owns the grid origin, the first cell of its first tile; worker 0's first cell is another
+    assert {worker: records[0] for worker, records in counts.items()} == {
+        0: {"cell_calls": 1, "origin_calls": 0, "whole_grid_pulls": 0},
+        1: {"cell_calls": 1, "origin_calls": 1, "whole_grid_pulls": 0},
+    }, f"callback counts of the resumed workers: {counts}"
+    assert all(report[:3] == ("checkpoint", 1, 1) for report in reports.values()), f"the resumed workers report {reports}"

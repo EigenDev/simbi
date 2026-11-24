@@ -12,6 +12,9 @@
 #   double precision, with a field that varies across each cut and a discrete
 #   divergence at roundoff computed here from the stored faces; a launch
 #   resumed under another partition reaches the same state
+# - a resumed worker calls the cell function once, for the row the contract
+#   is checked on, and the face function and the factory zero times: the
+#   checkpoint supplies its fields
 # - the reference is the same vortex stated as whole-grid iterators in nested
 #   loops, which every worker walks in full and says so
 # - with the config's callbacks counted in every worker process, a worker
@@ -242,6 +245,14 @@ def _owned(run, state: dict, field: dict) -> tuple[dict[int, int], dict[int, int
     return {worker: report[1] for worker, report in state.items()}, {worker: report[1] for worker, report in field.items()}
 
 
+def _restored(run, state: dict, field: dict) -> None:
+    """every resumed worker evaluated one row and no point, and none called the whole-grid factory"""
+    for worker in state:
+        assert state[worker][:3] == ("checkpoint", 1, 1) and "the checkpoint restores every field" in state[worker][5], f"resumed worker {worker} reports rows {state[worker]}"
+        assert field[worker][:3] == ("checkpoint", 0, 0) and field[worker][3] > 0, f"resumed worker {worker} reports points {field[worker]}"
+    assert FACTORY.findall(run.stderr) == [], "a resumed worker called the whole-grid factory"
+
+
 def _faces(path: Path) -> tuple[np.ndarray, np.ndarray]:
     """the stored face fields: B1 over (y, x faces) and B2 over (y faces, x)"""
     with h5py.File(path, "r") as f:
@@ -289,7 +300,7 @@ def test_workers_evaluating_their_own_cells_and_faces_publish_the_single_grids_s
     # the two-worker run stopped partway and resumed on three workers under other cuts
     partial, _, _ = _launched(MHD_SCRIPT, tmp_path / "partial", STEPS // 2, 2, cuts=CUTS, owner=OWNER)
     resumed, state, field = _launched(MHD_SCRIPT, tmp_path / "resumed", STEPS, 3, cuts=[[12, 31], []], owner=[2, 0, 1], checkpoint=partial.final)
-    _owned(resumed, state, field)
+    _restored(resumed, state, field)
     _same_state(resumed.final, final, "three workers resumed from two under other cuts")
 
 
@@ -306,7 +317,7 @@ def test_a_field_stated_as_whole_grid_iterators_is_walked_in_full_by_every_worke
     _same_state(run.final, final, "the iterated vortex on two workers")
 
 
-def _counted(tmp_path: Path, regime: str, name: str, displaced: int | None = None, inside: bool = False, expect_ok: bool = True):
+def _counted(tmp_path: Path, regime: str, name: str, displaced: int | None = None, inside: bool = False, expect_ok: bool = True, steps: int = 1, checkpoint: Path | None = None):
     script, counts = _written(COUNTED, regime, tmp_path / "counted_orszag_tang.py"), tmp_path / f"{name}-counts"
     counts.mkdir()
     env = {**ph.environment(), "SIMBI_TEST_COUNTS": str(counts)}
@@ -317,7 +328,7 @@ def _counted(tmp_path: Path, regime: str, name: str, displaced: int | None = Non
     if not expect_ok:
         args = ["--max-steps", "1", "--resolution", f"{RESOLUTION[0]},{RESOLUTION[1]},1", "--checkpoint-interval", "1e9"]
         return ph.launch(script, tmp_path / name, 2, args=args, env=env, timeout=600, cuts=CUTS, owner=OWNER, expect_ok=False), {}, {}, {}
-    run, state, field = _launched(script, tmp_path / name, 1, 2, env=env, cuts=CUTS, owner=OWNER)
+    run, state, field = _launched(script, tmp_path / name, steps, 2, env=env, checkpoint=checkpoint, cuts=CUTS, owner=OWNER)
     by_worker: dict[int, list[dict]] = {}
     for path in counts.glob("*.json"):
         record = json.loads(path.read_text())
@@ -334,6 +345,16 @@ def test_a_worker_calls_the_cell_and_face_functions_once_per_owned_point_and_no_
         worker: {"cell_calls": rows[worker], "point_calls": [sum(_points(shape)[component] for shape in shapes) for component in range(3)], "factory_calls": 0}
         for worker, shapes in tiles.items()
     }, f"callback counts by worker: {counts}"
+
+
+def test_a_resumed_worker_calls_the_cell_function_once_and_the_face_function_and_factory_never(tmp_path: Path, regime: str) -> None:
+    first, _, _, _ = _counted(tmp_path, regime, "first", steps=2)
+    run, state, field, counts = _counted(tmp_path, regime, "resumed", steps=4, checkpoint=first.final)
+    _restored(run, state, field)
+    with h5py.File(run.final, "r") as f:
+        assert int(f["level_0"].attrs["iteration"]) == 4, "the resumed run took no step past its checkpoint"
+    assert sorted(counts) == [0, 1] and all(len(records) == 1 for records in counts.values()), f"count records by worker: {counts}"
+    assert all(records[0] == {"cell_calls": 1, "point_calls": [0, 0, 0], "factory_calls": 0} for records in counts.values()), f"callback counts of the resumed workers: {counts}"
 
 
 def test_a_worker_evaluating_its_faces_one_index_off_is_reported(tmp_path: Path, regime: str, reference) -> None:
