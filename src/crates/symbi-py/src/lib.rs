@@ -16011,17 +16011,23 @@ where
     // every peer why before it ends, so each ends on that reason at its next wait
     if let Some((seed, write, floors)) = agreed {
         let workers = launch.workers as u64;
+        // a worker that ends on a peer's word leaves the telling to that peer, whose reason
+        // every worker then holds first-hand
+        let peer_ended = std::cell::Cell::new(false);
         let seeded = seed.seed(&mut |largest, local| {
-            let listed = fabric
-                .assemble_windowed(workers, &[(u64::from(me.0), local.to_bits())], deadline)
-                .map_err(|e| format!("worker {} agreeing on an initial value: {e}", me.0))?;
+            let listed = fabric.assemble_windowed(workers, &[(u64::from(me.0), local.to_bits())], deadline).map_err(|e| {
+                peer_ended.set(matches!(e, symbi_fabric::FabricError::PeerAborted { .. }));
+                format!("worker {} agreeing on an initial value: {e}", me.0)
+            })?;
             let values = listed.into_iter().map(f64::from_bits);
             Ok(if largest { values.fold(f64::NEG_INFINITY, f64::max) } else { values.fold(f64::INFINITY, f64::min) })
         });
         let seeded = match seeded {
             Ok(seeded) => seeded,
             Err(reason) => {
-                fabric.abort(&reason);
+                if !peer_ended.get() {
+                    fabric.abort(&reason);
+                }
                 return Err(reason);
             }
         };
