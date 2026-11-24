@@ -21,14 +21,24 @@
 # magnetized_state_from_points builds the whole grid's four generators.
 # a face two tiles share is evaluated by each at the one global index, so both
 # hold one value.
+#
+# a state scaled by values reduced over the whole grid (a peak density, a
+# smallest plasma beta) is stated as a ReducedState: an ordered list of
+# reductions, each the largest or the smallest of a quantity over a box of
+# cells given the agreed values of the earlier ones, and the cell and face
+# functions under the agreed values. the largest and the smallest of a set are
+# the same whatever boxes the set is split into, so one grid, the tiles of one
+# process and the workers of a launch agree on the same values, and
+# state_from_reductions builds the whole grid's generators from them.
 # usage:
 #  def initial_primitive_cell(self):
 #      return self._cell
 #  def initial_primitive_state(self):
 #      return gas_state_from_cells(self.resolution, self._cell)
 # =============================================================================
+from dataclasses import dataclass
 from itertools import product
-from typing import Callable, Iterator, Sequence
+from typing import Callable, Iterator, Optional, Sequence
 
 CellFunction = Callable[..., Sequence[float]]
 FaceFunction = Callable[..., float]
@@ -92,3 +102,44 @@ def magnetized_state_from_points(resolution: Sequence[int], cell: CellFunction, 
         return values
 
     return (gas_state_from_cells(resolution, cell), component(0), component(1), component(2))
+
+
+@dataclass(frozen=True)
+class Reduction:
+    """one value reduced over the grid: `kind` is "max" or "min", and `local(lo, shape,
+    earlier)` is the value over the cells of the box [lo, lo + shape) of global indices given
+    the agreed values of the earlier reductions. a box that holds no cell the reduction
+    selects returns the value the reduction starts from"""
+
+    kind: str
+    local: Callable[[Sequence[int], Sequence[int], Sequence[float]], float]
+
+
+@dataclass(frozen=True)
+class ReducedState:
+    """an initial state scaled by reduced values: the reductions in order, and
+    `state(values)`, the cell function and the face function (None for a gas alone) under
+    the agreed values"""
+
+    stages: Sequence[Reduction]
+    state: Callable[[Sequence[float]], tuple[CellFunction, Optional[FaceFunction]]]
+
+
+def agreed_values(stages: Sequence[Reduction], boxes: Sequence[tuple[Sequence[int], Sequence[int]]]) -> list[float]:
+    """each reduction's value over the boxes together, in order"""
+    values: list[float] = []
+    for stage in stages:
+        if stage.kind not in ("max", "min"):
+            raise ValueError(f"an initial reduction of kind {stage.kind!r}; the kinds are 'max' and 'min'")
+        combine = max if stage.kind == "max" else min
+        values.append(combine(float(stage.local(lo, shape, tuple(values))) for lo, shape in boxes))
+    return values
+
+
+def state_from_reductions(resolution: Sequence[int], reduced: ReducedState):
+    """the whole grid's generator functions of a reduced state: the reductions run over the
+    whole grid as one box, and the gas (and field) generators walk the state under them"""
+    cell, face = reduced.state(tuple(agreed_values(reduced.stages, [([0] * len(resolution), list(resolution))])))
+    if face is None:
+        return gas_state_from_cells(resolution, cell)
+    return magnetized_state_from_points(resolution, cell, face)

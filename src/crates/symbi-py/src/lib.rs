@@ -2392,6 +2392,145 @@ impl OwnedRows {
     }
 }
 
+/// the rows and, for a magnetized run, the magnetic points of the tiles in `boxes`, asked of
+/// the config's cell callback and point callback by global index, and the points evaluated.
+/// a face on the rim of a tile is asked by each tile it bounds
+fn evaluate_owned(
+    cells: &Bound<'_, PyAny>,
+    points: Option<&Bound<'_, PyAny>>,
+    boxes: &[(usize, Vec<usize>, Vec<usize>)],
+) -> PyResult<(OwnedRows, usize)> {
+    let mut held = OwnedRows { width: 0, tiles: std::collections::HashMap::new(), magnetic: std::collections::HashMap::new(), standing: None };
+    let mut points_evaluated = 0usize;
+    for (flat, lo, shape) in boxes {
+        if let Some(points) = points {
+            let mut components = Vec::with_capacity(3);
+            for component in 0..3 {
+                let extent = staggered_shape(component, shape);
+                let values: Vec<f64> = points.call1((component, lo.clone(), extent.clone()))?.extract()?;
+                if values.len() != extent.iter().product::<usize>() {
+                    return Err(PyValueError::new_err(format!(
+                        "magnetic component {component} of tile {flat} came back as {} values; its points number {}",
+                        values.len(),
+                        extent.iter().product::<usize>()
+                    )));
+                }
+                points_evaluated += values.len();
+                components.push(values);
+            }
+            held.magnetic.insert(*flat, components);
+        }
+        let (width, rows): (usize, Vec<f64>) = cells.call1((lo.clone(), shape.clone()))?.extract()?;
+        let expected = shape.iter().product::<usize>() * width;
+        if width == 0 || rows.len() != expected || (held.width != 0 && held.width != width) {
+            return Err(PyValueError::new_err(format!(
+                "the cells of tile {flat} came back as {} values of rows {width} wide; its {} cells need {expected}",
+                rows.len(),
+                shape.iter().product::<usize>()
+            )));
+        }
+        held.width = width;
+        held.tiles.insert(*flat, (shape.clone(), rows));
+    }
+    Ok((held, points_evaluated))
+}
+
+/// the counts a worker reports of its initial state under SIMBI_EXPLAIN_PLAN=1
+#[derive(Clone)]
+struct InitialReport {
+    worker: usize,
+    workers: usize,
+    owned_cells: usize,
+    global_cells: usize,
+    /// the points of the owned tiles, a face on a cut between two of them counted on both;
+    /// `None` for a gas without a magnetic field
+    points: Option<(usize, usize)>,
+}
+
+impl InitialReport {
+    /// one line for the rows and, for a magnetized run, one for the points, each one write so
+    /// the lines of concurrent workers sharing a stream stay whole
+    fn print(&self, source: [&str; 2], rows: usize, points: usize, reason: &str) {
+        use std::io::Write;
+        if !std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1") {
+            return;
+        }
+        let line = format!(
+            "SIMBI initial state: worker={}/{} source={} rows_evaluated={rows} rows_retained={rows} owned_cells={} global_cells={} reason: {reason}\n",
+            self.worker, self.workers, source[0], self.owned_cells, self.global_cells
+        );
+        let _ = std::io::stderr().write_all(line.as_bytes());
+        if let Some((owned_points, global_points)) = self.points {
+            let line = format!(
+                "SIMBI initial field: worker={}/{} source={} points_evaluated={points} points_retained={points} owned_points={owned_points} global_points={global_points}\n",
+                self.worker, self.workers, source[1]
+            );
+            let _ = std::io::stderr().write_all(line.as_bytes());
+        }
+    }
+}
+
+/// the initial state of a run whose config scales it by values reduced over the whole grid:
+/// the largest or the smallest of a quantity, stage by stage, a later stage reading the
+/// agreed values of the earlier ones. each worker reduces a stage over the cells of its own
+/// tiles, the workers agree on the stage's value over the session, and each then evaluates
+/// the cells and points of its own tiles under the agreed values
+struct AgreedSeed {
+    /// per stage: true for the largest value, false for the smallest
+    largest: Vec<bool>,
+    /// `local(stage, lo, shape, earlier)`: the stage's value over one box of cells
+    local: Py<PyAny>,
+    /// `bind(values)`: fix the agreed values the cell and point callbacks evaluate under
+    bind: Py<PyAny>,
+    cells: Py<PyAny>,
+    points: Option<Py<PyAny>>,
+    boxes: Vec<(usize, Vec<usize>, Vec<usize>)>,
+    report: InitialReport,
+}
+
+impl AgreedSeed {
+    /// reduce every stage over this worker's tiles, agree on it through `agree(largest, local)`,
+    /// and evaluate the worker's own rows and points under the agreed values
+    fn seed(&self, agree: &mut dyn FnMut(bool, f64) -> Result<f64, String>) -> Result<OwnedRows, String> {
+        let mut values: Vec<f64> = Vec::with_capacity(self.largest.len());
+        for (stage, &largest) in self.largest.iter().enumerate() {
+            let local = Python::attach(|py| -> PyResult<f64> {
+                let mut over_tiles = if largest { f64::NEG_INFINITY } else { f64::INFINITY };
+                for (_, lo, shape) in &self.boxes {
+                    let value: f64 = self.local.bind(py).call1((stage, lo.clone(), shape.clone(), values.clone()))?.extract()?;
+                    over_tiles = if largest { over_tiles.max(value) } else { over_tiles.min(value) };
+                }
+                Ok(over_tiles)
+            })
+            .map_err(|e| format!("stage {stage} of the initial reductions: {e}"))?;
+            if local.is_nan() {
+                return Err(format!("stage {stage} of the initial reductions is not a number on worker {}", self.report.worker));
+            }
+            values.push(agree(largest, local)?);
+        }
+        let (held, points) = Python::attach(|py| -> PyResult<(OwnedRows, usize)> {
+            self.bind.bind(py).call1((values.clone(),))?;
+            evaluate_owned(self.cells.bind(py), self.points.as_ref().map(|points| points.bind(py)), &self.boxes)
+        })
+        .map_err(|e| format!("the initial state under the agreed values: {e}"))?;
+        if std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1") {
+            use std::io::Write;
+            let agreed: Vec<String> = values.iter().map(|value| format!("{value:e}")).collect();
+            let line = format!(
+                "SIMBI initial reductions: worker={}/{} stages={} agreed={} collective_words={}\n",
+                self.report.worker,
+                self.report.workers,
+                values.len(),
+                agreed.join(","),
+                values.len() * self.report.workers
+            );
+            let _ = std::io::stderr().write_all(line.as_bytes());
+        }
+        self.report.print(["owned-cells", "owned-points"], held.cells(), points, "the workers agreed on the values reduced over the grid: each evaluates the cells of its own tiles under them");
+        Ok(held)
+    }
+}
+
 /// the tiles `launch.worker` holds on the grid of `cfg`, each as its whole-grid tile number,
 /// the global index of its first cell and its cells per axis
 fn owned_tile_boxes(cfg: &Config, launch: &WorkerLaunch) -> Result<Vec<(usize, Vec<usize>, Vec<usize>)>, String> {
@@ -2423,16 +2562,24 @@ fn owned_tile_boxes(cfg: &Config, launch: &WorkerLaunch) -> Result<Vec<(usize, V
 /// states its initial state cell by cell, or a newtonian or relativistic mhd run whose config
 /// also states its field point by point (`facewise`), on the flat cartesian grid or the
 /// three-dimensional kerr-schild box of a schwarzschild hole, with no consumer of the whole
-/// grid's rows. a device
+/// grid's rows. `reduced` is described where it is read. a device
 /// worker takes the owned cells where SIMBI_OWNED_CELLS_DEVICE=1 asks for them
 /// (`device_tiles_walk_the_iterator`)
-fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool) -> Option<&'static str> {
+fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool, reduced: Option<bool>) -> Option<&'static str> {
     if !cellwise {
         return Some("the config states its initial state as an iterator over the whole grid");
     }
     let device_asked = std::env::var("SIMBI_OWNED_CELLS_DEVICE").is_ok_and(|v| v == "1");
     if let Some(reason) = device_tiles_walk_the_iterator(cfg!(feature = "gpu"), device_asked) {
         return Some(reason);
+    }
+    // `reduced` is a config that scales its state by values reduced over the grid, with whether
+    // this worker holds single-precision tiles: the double-precision magnetized workers agree
+    // on those values over their session
+    match (cfg.regime.as_str(), reduced) {
+        ("nmhd" | "rmhd", Some(false)) | (_, None) => {}
+        (_, Some(true)) => return Some("single-precision tiles seed from the whole grid where the config reduces values over it"),
+        _ => return Some("values reduced over the grid are agreed by magnetized workers; this regime seeds from the whole grid"),
     }
     match cfg.regime.as_str() {
         "newtonian" => {}
@@ -14694,6 +14841,7 @@ fn run_worker_process(
     cfg: &Config,
     prims: &[Vec<f64>],
     owned: Option<&OwnedRows>,
+    agreed: Option<&AgreedSeed>,
     bufs: &[Vec<f64>],
     launch: &WorkerLaunch,
     drained: std::time::Duration,
@@ -14763,6 +14911,9 @@ fn run_worker_process(
             session_over!($regime_ty, $dof, $tiles, None, None)
         }};
         ($regime_ty:ty, $dof:literal, $tiles:ident, $seed:expr, $perturb:expr) => {{
+            session_over!($regime_ty, $dof, $tiles, $seed, $perturb, None)
+        }};
+        ($regime_ty:ty, $dof:literal, $tiles:ident, $seed:expr, $perturb:expr, $agreed:expr) => {{
             let ng = $tiles[0].0.geom.ng;
             let grid = decomposed_grid::<$d>(cfg, ng);
             for ((sim, _), &flat) in $tiles.iter_mut().zip(&mine) {
@@ -14772,7 +14923,7 @@ fn run_worker_process(
             }
             let built = build_clock.elapsed();
             worker_session::<$regime_ty, _, _, _, $d, $dof>(
-                cfg, launch, fault, drained, built, &partition, placement, &topology, me, &mine, &offsets, $tiles, $seed, $perturb,
+                cfg, launch, fault, drained, built, &partition, placement, &topology, me, &mine, &offsets, $tiles, $seed, $perturb, $agreed,
             )
         }};
     }
@@ -14966,7 +15117,26 @@ fn run_worker_process(
                     }
                 }
             }
-            session_over!(NewtonianMhd, 3, tiles)
+            // the write of a tile from the rows and points evaluated under agreed values: the
+            // statements of the build above, over the same cells and faces
+            let write = |sim: &Sim, flat: usize, held: &OwnedRows| {
+                let m: [usize; $d] = std::array::from_fn(|ax| (sim.geom.interior.spaces[ax].hi - sim.geom.interior.spaces[ax].lo) as usize);
+                let magnetic = tile_magnetic::<$d>(Some(held), &[], flat, n, m, [0; $d]);
+                for idx in sim.geom.interior.iter() {
+                    let row = held.row::<$d>(flat, &idx);
+                    sim.seed_cell(
+                        idx,
+                        &MhdPrim::new(
+                            Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])),
+                            Tensor::new(tile_cell_b::<$d>(&magnetic, idx, m)),
+                        ),
+                    );
+                }
+                for axis in 0..$d {
+                    sim.seed_face_indexed(axis, &magnetic[axis]);
+                }
+            };
+            session_over!(NewtonianMhd, 3, tiles, None, None, agreed.map(|seed| (seed, &write as &dyn Fn(&Sim, usize, &OwnedRows))))
         }};
     }
     macro_rules! rmhd_tiles {
@@ -15051,7 +15221,26 @@ fn run_worker_process(
                     }
                 }
             }
-            session_over!(Rmhd, 3, tiles)
+            // the write of a tile from the rows and points evaluated under agreed values: the
+            // statements of the build above, over the same cells and faces
+            let write = |sim: &Sim, flat: usize, held: &OwnedRows| {
+                let m: [usize; $d] = std::array::from_fn(|ax| (sim.geom.interior.spaces[ax].hi - sim.geom.interior.spaces[ax].lo) as usize);
+                let magnetic = tile_magnetic::<$d>(Some(held), &[], flat, n, m, [0; $d]);
+                for idx in sim.geom.interior.iter() {
+                    let row = held.row::<$d>(flat, &idx);
+                    sim.seed_cell(
+                        idx,
+                        &MhdPrim::new(
+                            Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])),
+                            Tensor::new(tile_cell_b::<$d>(&magnetic, idx, m)),
+                        ),
+                    );
+                }
+                for axis in 0..$d {
+                    sim.seed_face_indexed(axis, &magnetic[axis]);
+                }
+            };
+            session_over!(Rmhd, 3, tiles, None, None, agreed.map(|seed| (seed, &write as &dyn Fn(&Sim, usize, &OwnedRows))))
         }};
     }
     macro_rules! iso_tiles {
@@ -15544,6 +15733,7 @@ fn worker_session<R, G, E, K, const D: usize, const DOF: usize>(
     mut tiles: Vec<(SimDefaultGeneric<R, D, DOF, G, E>, K)>,
     seed_target: Option<&dyn Fn(&SimDefaultGeneric<R, D, DOF, G, E>)>,
     perturb_over_target: Option<&dyn Fn(&mut SimDefaultGeneric<R, D, DOF, G, E>) -> Result<(), String>>,
+    agreed: Option<(&AgreedSeed, &dyn Fn(&SimDefaultGeneric<R, D, DOF, G, E>, usize, &OwnedRows))>,
 ) -> Result<(), String>
 where
     symbi::symbi_geometry::Cartesian: symbi::symbi_geometry::Metric<f64, D>,
@@ -15715,6 +15905,21 @@ where
     let binding = session_device_binding(launch.worker, &fault);
     symbi_sim::device_identity::agree_device_bindings(&mut fabric, launch.worker, launch.workers, &binding, deadline)
         .map_err(|e| e.to_string())?;
+    // a state scaled by values reduced over the grid: every worker contributes its own tiles'
+    // value of a stage at its own place in a list as long as the session, takes the largest or
+    // the smallest of the list, and seeds its tiles under the agreed values. a worker whose
+    // tiles hold no cell of a stage contributes the stage's neutral value like any other
+    if let Some((seed, write)) = agreed {
+        let workers = launch.workers as u64;
+        let held = seed.seed(&mut |largest, local| {
+            let listed = fabric.assemble_windowed(workers, &[(u64::from(me.0), local.to_bits())], deadline).map_err(|e| e.to_string())?;
+            let values = listed.into_iter().map(f64::from_bits);
+            Ok(if largest { values.fold(f64::NEG_INFINITY, f64::max) } else { values.fold(f64::INFINITY, f64::min) })
+        })?;
+        for ((sim, _), &flat) in tiles.iter().zip(mine) {
+            write(sim, flat, &held);
+        }
+    }
     let devices = vec![0i32; partition.n_tiles()];
     let ng_session = tiles[0].0.geom.ng;
     let restart_grid = decomposed_grid::<D>(cfg, ng_session);
@@ -16726,7 +16931,7 @@ fn drain_cohort(cohort_field: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<u16>> {
 /// leaves it to the rendezvous file), the bind address and advertised host, and the checkpoint
 /// block size in cells.
 #[pyfunction]
-#[pyo3(signature = (prim_gen, staggered_bfields, sim_info, launch, chi_field=None, a=None, adot=None, cohort_field=None, prim_cells=None, face_points=None))]
+#[pyo3(signature = (prim_gen, staggered_bfields, sim_info, launch, chi_field=None, a=None, adot=None, cohort_field=None, prim_cells=None, face_points=None, reductions=None))]
 #[allow(clippy::too_many_arguments)]
 fn launch_worker(
     py: Python<'_>,
@@ -16740,6 +16945,7 @@ fn launch_worker(
     cohort_field: Option<&Bound<'_, PyAny>>,
     prim_cells: Option<&Bound<'_, PyAny>>,
     face_points: Option<&Bound<'_, PyAny>>,
+    reductions: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<()> {
     let mut cfg = parse_config(sim_info)?;
     let get = |key: &str| -> PyResult<Bound<'_, PyAny>> {
@@ -16789,7 +16995,13 @@ fn launch_worker(
     // its field iterators here, ahead of the dye and the cohort, the order a config whose
     // generators share one random stream is written against. the dye and the cohort, read
     // next, can still send a point-by-point config to the iterators
-    let source = |cfg: &Config| whole_iterator_reason(cfg, prim_cells.is_some(), face_points.is_some()).or(boxes.is_err().then_some("the layout's partition is refused"));
+    let reductions = reductions.filter(|stages| !stages.is_none());
+    // the precision this worker's tiles hold: the run's, or the other one under the test fault
+    // that hands one worker the other precision. a precision the run refuses reads as double
+    // here and is refused by name where the tiles are built
+    let narrow = matches!(field_precision_of(&cfg), Ok(FieldPrecision::Single)) != LaunchFault::from_env(params.worker).is_ok_and(|fault| fault.other_precision);
+    let reduced = reductions.map(|_| narrow);
+    let source = |cfg: &Config| whole_iterator_reason(cfg, prim_cells.is_some(), face_points.is_some(), reduced).or(boxes.is_err().then_some("the layout's partition is refused"));
     let early = if magnetized && source(&cfg).is_some() { Some(drain_bfields(staggered_bfields)?) } else { None };
     cfg.chi_ic = drain_dye(chi_field)?;
     cfg.cohort_ic = drain_cohort(cohort_field)?;
@@ -16800,56 +17012,73 @@ fn launch_worker(
     let owned_cells: usize = owned_shapes.iter().map(|shape| shape.iter().product::<usize>()).sum();
     let global_points: usize =
         if magnetized { (0..3).map(|component| staggered_shape(component, &cfg.n_cells[..cfg.dims.min(3)]).iter().product::<usize>()).sum() } else { 0 };
-    let mut points_evaluated = 0usize;
+    let owned_points: usize = owned_shapes.iter().map(|shape| (0..3).map(|component| staggered_shape(component, shape).iter().product::<usize>()).sum::<usize>()).sum();
+    let report = InitialReport {
+        worker: params.worker,
+        workers: params.workers,
+        owned_cells,
+        global_cells,
+        points: magnetized.then_some((owned_points, global_points)),
+    };
+    let points = face_points.filter(|_| magnetized);
+    let mut agreed = None;
     let (prims, owned, bufs) = match (reason, prim_cells, boxes) {
+        // a config that scales its state by values reduced over the grid: the tiles are built
+        // over one standing row and a zero field, and seeded once the session has agreed on
+        // the values; a resumed run takes its fields from the checkpoint and reduces nothing
+        (None, Some(cells), Ok(boxes)) if reductions.is_some() => {
+            let stages = reductions.expect("matched above");
+            let item = |key: &str| stages.get_item(key);
+            let kinds: Vec<String> = item("kinds")?.extract()?;
+            let mut largest = Vec::with_capacity(kinds.len());
+            for kind in &kinds {
+                largest.push(match kind.as_str() {
+                    "max" => true,
+                    "min" => false,
+                    other => return Err(PyValueError::new_err(format!("an initial reduction of kind '{other}'; the kinds are 'max' and 'min'"))),
+                });
+            }
+            let resumed = cfg.restart_path.is_some();
+            if resumed {
+                report.print(["checkpoint", "checkpoint"], 0, 0, "the checkpoint restores every field of the worker's tiles: no value is reduced and no cell evaluated");
+            } else {
+                agreed = Some(AgreedSeed {
+                    largest,
+                    local: item("local")?.unbind(),
+                    bind: item("bind")?.unbind(),
+                    cells: cells.clone().unbind(),
+                    points: points.map(|points| points.clone().unbind()),
+                    boxes,
+                    report: report.clone(),
+                });
+            }
+            let held = OwnedRows {
+                width: 5,
+                tiles: std::collections::HashMap::new(),
+                magnetic: std::collections::HashMap::new(),
+                standing: Some(vec![1.0, 0.0, 0.0, 0.0, 1.0]),
+            };
+            (Vec::new(), Some(held), Vec::new())
+        }
         (None, Some(cells), Ok(boxes)) => {
-            let mut held = OwnedRows { width: 0, tiles: std::collections::HashMap::new(), magnetic: std::collections::HashMap::new(), standing: None };
             // a resumed worker asks for the first cell it owns, the row the contract is checked
             // on, and for no other value: the checkpoint restores every field of its tiles
-            let boxes = match (cfg.restart_path.is_some(), boxes.first()) {
+            let held = match (cfg.restart_path.is_some(), boxes.first()) {
                 (true, Some((_, lo, shape))) => {
                     let (width, row): (usize, Vec<f64>) = cells.call1((lo.clone(), vec![1usize; shape.len()]))?.extract()?;
                     if width == 0 || row.len() != width {
                         return Err(PyValueError::new_err(format!("the first owned cell came back as {} values of a row {width} wide", row.len())));
                     }
-                    held.width = width;
-                    held.standing = Some(row);
-                    Vec::new()
+                    let held = OwnedRows { width, tiles: std::collections::HashMap::new(), magnetic: std::collections::HashMap::new(), standing: Some(row) };
+                    report.print(["checkpoint", "checkpoint"], 1, 0, "the checkpoint restores every field of the worker's tiles: the first owned cell is evaluated for the row contract");
+                    held
                 }
-                _ => boxes,
+                _ => {
+                    let (held, evaluated) = evaluate_owned(cells, points, &boxes)?;
+                    report.print(["owned-cells", "owned-points"], held.cells(), evaluated, "the config states its initial state cell by cell: each worker evaluates the cells of its own tiles");
+                    held
+                }
             };
-            for (flat, lo, shape) in boxes {
-                // the tile's magnetic components at their own staggered points, asked by
-                // global index: the faces on the tile's rim are asked by each tile they bound
-                if let (true, Some(points)) = (magnetized, face_points) {
-                    let mut components = Vec::with_capacity(3);
-                    for component in 0..3 {
-                        let extent = staggered_shape(component, &shape);
-                        let values: Vec<f64> = points.call1((component, lo.clone(), extent.clone()))?.extract()?;
-                        if values.len() != extent.iter().product::<usize>() {
-                            return Err(PyValueError::new_err(format!(
-                                "magnetic component {component} of tile {flat} came back as {} values; its points number {}",
-                                values.len(),
-                                extent.iter().product::<usize>()
-                            )));
-                        }
-                        points_evaluated += values.len();
-                        components.push(values);
-                    }
-                    held.magnetic.insert(flat, components);
-                }
-                let (width, rows): (usize, Vec<f64>) = cells.call1((lo, shape.clone()))?.extract()?;
-                let expected = shape.iter().product::<usize>() * width;
-                if width == 0 || rows.len() != expected || (held.width != 0 && held.width != width) {
-                    return Err(PyValueError::new_err(format!(
-                        "the cells of tile {flat} came back as {} values of rows {width} wide; its {} cells need {expected}",
-                        rows.len(),
-                        shape.iter().product::<usize>()
-                    )));
-                }
-                held.width = width;
-                held.tiles.insert(flat, (shape, rows));
-            }
             (Vec::new(), Some(held), Vec::new())
         }
         _ => {
@@ -16858,38 +17087,11 @@ fn launch_worker(
                 None if magnetized => drain_bfields(staggered_bfields)?,
                 None => Vec::new(),
             };
-            points_evaluated = bufs.iter().map(Vec::len).sum();
-            (drain_prims(prim_gen)?, None, bufs)
+            let prims = drain_prims(prim_gen)?;
+            report.print(["whole-grid-iterator", "whole-grid-iterator"], prims.len(), bufs.iter().map(Vec::len).sum(), reason.unwrap_or("the layout's partition is refused"));
+            (prims, None, bufs)
         }
     };
-    if std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1") {
-        use std::io::Write;
-        let evaluated = owned.as_ref().map_or(prims.len(), OwnedRows::cells);
-        let resumed = owned.as_ref().is_some_and(|held| held.standing.is_some());
-        let line = format!(
-            "SIMBI initial state: worker={}/{} source={} rows_evaluated={evaluated} rows_retained={evaluated} owned_cells={owned_cells} global_cells={global_cells} reason: {}\n",
-            params.worker,
-            params.workers,
-            if resumed { "checkpoint" } else if owned.is_some() { "owned-cells" } else { "whole-grid-iterator" },
-            reason.unwrap_or(if resumed {
-                "the checkpoint restores every field of the worker's tiles: the first owned cell is evaluated for the row contract"
-            } else {
-                "the config states its initial state cell by cell: each worker evaluates the cells of its own tiles"
-            }),
-        );
-        let _ = std::io::stderr().write_all(line.as_bytes());
-        if magnetized {
-            // the points of the owned tiles, a face on a cut between two of them counted on both
-            let owned_points: usize = owned_shapes.iter().map(|shape| (0..3).map(|component| staggered_shape(component, shape).iter().product::<usize>()).sum::<usize>()).sum();
-            let line = format!(
-                "SIMBI initial field: worker={}/{} source={} points_evaluated={points_evaluated} points_retained={points_evaluated} owned_points={owned_points} global_points={global_points}\n",
-                params.worker,
-                params.workers,
-                if resumed { "checkpoint" } else if owned.is_some() { "owned-points" } else { "whole-grid-iterator" },
-            );
-            let _ = std::io::stderr().write_all(line.as_bytes());
-        }
-    }
     // the excision floors scale with the whole grid's initial atmosphere, as on the single grid:
     // every worker reads the same rows, fresh or resumed
     if cfg.excision_radius > 0.0 {
@@ -16901,7 +17103,7 @@ fn launch_worker(
         on_run_stack(|| {
             // every worker continues the totals and the coverage the restart checkpoint carried
             seed_conservation_ledger(&cfg);
-            run_worker_process(&cfg, &prims, owned.as_ref(), &bufs, &params, drained)
+            run_worker_process(&cfg, &prims, owned.as_ref(), agreed.as_ref(), &bufs, &params, drained)
         })
     })
         .map_err(PyRuntimeError::new_err)

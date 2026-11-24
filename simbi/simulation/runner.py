@@ -971,6 +971,26 @@ def launch_worker(
     # it asks for, or on the first row it pulls from the whole-grid iterator. an iterator
     # config is checked here, before the backend starts
     cell = problem.initial_primitive_cell()
+    # a config that scales its state by values reduced over the grid states the reductions and
+    # the cell and face functions under their agreed values: the backend reduces each over
+    # this worker's tiles, agrees on it with the other workers, binds the agreed values, and
+    # then asks for cells and faces as of any config that states them
+    reduced = problem.initial_reduced_state()
+    reductions = None
+    bound: dict = {}
+    if reduced is not None:
+
+        def cell(*index):
+            return bound["cell"](*index)
+
+        def bind(values):
+            bound["cell"], bound["face"] = reduced.state(tuple(values))
+
+        reductions = {
+            "kinds": [stage.kind for stage in reduced.stages],
+            "local": lambda stage, lo, shape, earlier: float(reduced.stages[stage].local(lo, shape, tuple(earlier))),
+            "bind": bind,
+        }
     prim_cells = None
     if cell is None:
         prim_iterator = _check_first_tuple(problem, prim_iterator)
@@ -993,6 +1013,11 @@ def launch_worker(
     # a magnetized config that also states its field point by point answers for the faces of
     # one tile the same way
     face = problem.initial_magnetic_face() if cell is not None else None
+    if reduced is not None:
+
+        def face(component, *index):
+            return bound["face"](component, *index)
+
     face_points = None
     if face is not None:
         from .cellwise import values_of_points
@@ -1014,6 +1039,7 @@ def launch_worker(
         prim_gen=prim_iterator,
         prim_cells=prim_cells,
         face_points=face_points,
+        reductions=reductions,
         staggered_bfields=bfield_iterators,
         chi_field=problem.passive_scalar(),
         a=problem.scale_factor,

@@ -1230,6 +1230,17 @@ class SimbiProblem(BaseModel):
         field stated as iterators over the whole grid."""
         return None
 
+    def initial_reduced_state(self):
+        """the initial state of a config that scales it by values reduced over the whole grid,
+        as a `simbi.simulation.cellwise.ReducedState`: the reductions in order (the largest
+        or the smallest of a quantity over a box of cells) and the cell and face functions
+        under the agreed values. the workers of a launch reduce each over their own tiles,
+        agree on the values, and evaluate their own cells and faces under them. such a config
+        builds its `initial_primitive_state` from the same object
+        (`simbi.simulation.cellwise.state_from_reductions`). None, the default, for a state
+        that needs no reduced value."""
+        return None
+
     # =========================================================================
     # abstract method - must be implemented by subclass
     # =========================================================================
