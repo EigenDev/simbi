@@ -49,7 +49,7 @@ from simbi.simulation.tests.test_launch import bounded_processes  # noqa: F401  
 pytestmark = [pytest.mark.simulation, ph.cpu_only]
 
 N = 24
-END_TIME, INTERVAL = "0.9", "0.3"
+END_TIME, INTERVAL = "0.8", "0.3"
 # tiles are numbered with the last cut axis fastest: (x, z) = (0, 0), (0, 1), (0, 2), (1, 0), ..
 X_CUT, Z_CUTS = 9, (5, 12)
 THREE = f"[execution]\nworkers = 3\n\n[partition]\ncuts = [[{X_CUT}], [], [{Z_CUTS[0]}, {Z_CUTS[1]}]]\nowner = [2, 2, 0, 2, 1, 1]\n\n[checkpoint]\nstaging_mb = 1\n"
