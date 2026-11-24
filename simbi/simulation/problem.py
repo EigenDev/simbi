@@ -1217,6 +1217,19 @@ class SimbiProblem(BaseModel):
         random stream, an accumulated sum): every worker then walks the whole iterator."""
         return None
 
+    def initial_magnetic_face(self):
+        """the initial magnetic field as a function of one staggered point, for a config whose
+        field at a point depends on that point alone: a callable taking a component (0, 1, 2)
+        and a global index (ii[, jj[, kk]]) and returning that component there. a component
+        along a grid axis is asked on the faces across that axis, index ii along it naming
+        the lower face of cell ii and running one past the last cell; a component out of the
+        grid is asked at the cell centers. together with `initial_primitive_cell` it lets each
+        worker of a launch evaluate the cells and faces of its own tiles. such a config
+        builds its `initial_primitive_state` from the same two callables
+        (`simbi.simulation.cellwise.magnetized_state_from_points`). None, the default, for a
+        field stated as iterators over the whole grid."""
+        return None
+
     # =========================================================================
     # abstract method - must be implemented by subclass
     # =========================================================================

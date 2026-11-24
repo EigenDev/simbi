@@ -2311,6 +2311,49 @@ struct OwnedRows {
     width: usize,
     /// by whole-grid tile number: the tile's cells per axis and its rows
     tiles: std::collections::HashMap<usize, (Vec<usize>, Vec<f64>)>,
+    /// by whole-grid tile number, for a magnetized run: the three magnetic components over
+    /// the tile, each end to end with axis 0 fastest. a component along a grid axis sits on
+    /// the tile's faces across that axis, one more point along it than the tile has cells;
+    /// a component out of the grid sits at the tile's cell centers
+    magnetic: std::collections::HashMap<usize, Vec<Vec<f64>>>,
+}
+
+/// the points of magnetic component `component` over a box of `cells` cells per axis: one
+/// more along the component's own axis where that axis is a grid axis
+fn staggered_shape(component: usize, cells: &[usize]) -> Vec<usize> {
+    cells.iter().enumerate().map(|(ax, &count)| count + usize::from(ax == component)).collect()
+}
+
+/// the three magnetic components over one tile of `m` cells whose first cell sits at
+/// `tile_lo` on the whole grid of `n` cells, each end to end with axis 0 fastest over the
+/// tile's own points: the values the worker evaluated for the tile, or the tile's part of
+/// the whole grid's buffers. a face two tiles share carries one global index, so both hold
+/// one value
+fn tile_magnetic<'a, const D: usize>(
+    owned: Option<&'a OwnedRows>,
+    bufs: &[Vec<f64>],
+    flat: usize,
+    n: [usize; D],
+    m: [usize; D],
+    tile_lo: [usize; D],
+) -> std::borrow::Cow<'a, [Vec<f64>]> {
+    match owned {
+        Some(held) => std::borrow::Cow::Borrowed(held.magnetic[&flat].as_slice()),
+        None => std::borrow::Cow::Owned((0..3).map(|component| tile_face_buffer::<D, f64>(&bufs[component], n, m, tile_lo, component)).collect()),
+    }
+}
+
+/// the magnetic field of the cell at interior index `idx` of a tile of `m` cells, from the
+/// tile's three components: the mean of the cell's two faces for a component along a grid
+/// axis, the cell-centered value for a component out of the grid
+fn tile_cell_b<const D: usize>(magnetic: &[Vec<f64>], idx: [isize; D], m: [usize; D]) -> [f64; 3] {
+    std::array::from_fn(|component| {
+        if component < D {
+            face_avg_cell_b::<D, f64>(&magnetic[component], component, idx, m)
+        } else {
+            magnetic[component][global_lin::<D>(&[0; D], &idx, &m)]
+        }
+    })
 }
 
 impl OwnedRows {
@@ -2359,12 +2402,14 @@ fn owned_tile_boxes(cfg: &Config, launch: &WorkerLaunch) -> Result<Vec<(usize, V
     }
 }
 
-/// why a worker of this run walks the config's whole-grid iterator, or `None` where it asks
-/// the config for the cells of its own tiles: a flat newtonian hydro run whose config states
-/// its initial state cell by cell, with no consumer of the whole grid's rows. a device worker
-/// takes the owned cells where SIMBI_OWNED_CELLS_DEVICE=1 asks for them
+/// why a worker of this run walks the config's whole-grid iterators, or `None` where it asks
+/// the config for the cells and faces of its own tiles: a newtonian hydro run whose config
+/// states its initial state cell by cell, or a flat newtonian mhd run in double precision
+/// whose config also states its field point by point (`facewise`), with no consumer of the
+/// whole grid's rows. `narrow` is a worker holding its fields in single precision. a device
+/// worker takes the owned cells where SIMBI_OWNED_CELLS_DEVICE=1 asks for them
 /// (`device_tiles_walk_the_iterator`)
-fn whole_iterator_reason(cfg: &Config, cellwise: bool) -> Option<&'static str> {
+fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool, narrow: bool) -> Option<&'static str> {
     if !cellwise {
         return Some("the config states its initial state as an iterator over the whole grid");
     }
@@ -2372,8 +2417,20 @@ fn whole_iterator_reason(cfg: &Config, cellwise: bool) -> Option<&'static str> {
     if let Some(reason) = device_tiles_walk_the_iterator(cfg!(feature = "gpu"), device_asked) {
         return Some(reason);
     }
-    if cfg.regime != "newtonian" {
-        return Some("a regime beyond newtonian hydro");
+    match cfg.regime.as_str() {
+        "newtonian" => {}
+        "nmhd" => {
+            if !facewise {
+                return Some("the config states its magnetic field as iterators over the whole grid");
+            }
+            if cfg.spacetime != "minkowski" {
+                return Some("a magnetized run on a curved spacetime seeds from the whole grid's faces");
+            }
+            if narrow {
+                return Some("single-precision tiles narrow the whole grid's rows and faces");
+            }
+        }
+        _ => return Some("a regime beyond newtonian hydro and newtonian mhd"),
     }
     if cfg.refinement_enabled {
         return Some("a refined run: its levels seed from the whole grid's rows");
@@ -2416,6 +2473,65 @@ fn initial_excision_scales(prims: &[Vec<f64>]) -> Result<(f64, f64), String> {
 fn device_tiles_walk_the_iterator(device_build: bool, device_asked: bool) -> Option<&'static str> {
     (device_build && !device_asked)
         .then_some("a device worker: the cells of owned tiles are evaluated on device tiles where SIMBI_OWNED_CELLS_DEVICE=1 asks for them")
+}
+
+#[cfg(test)]
+mod tile_magnetic_tests {
+    use super::{OwnedRows, face_avg_cell_b, global_lin, staggered_shape, tile_cell_b, tile_face_buffer, tile_magnetic};
+
+    /// a field whose value names its component and its global index
+    fn point(component: usize, ii: usize, jj: usize) -> f64 {
+        1000.0 * component as f64 + 37.0 * jj as f64 + ii as f64 + 0.25
+    }
+
+    /// one component over the box of `cells` cells at `lo`, axis 0 fastest
+    fn evaluated(component: usize, lo: [usize; 2], cells: [usize; 2]) -> Vec<f64> {
+        let shape = staggered_shape(component, &cells);
+        (0..shape[1]).flat_map(|jj| (0..shape[0]).map(move |ii| point(component, lo[0] + ii, lo[1] + jj))).collect()
+    }
+
+    fn held(lo: [usize; 2], m: [usize; 2]) -> OwnedRows {
+        OwnedRows {
+            width: 0,
+            tiles: std::collections::HashMap::new(),
+            magnetic: std::collections::HashMap::from([(3, (0..3).map(|component| evaluated(component, lo, m)).collect())]),
+        }
+    }
+
+    #[test]
+    fn a_tiles_own_points_equal_its_part_of_the_whole_grids_and_average_to_the_same_cell_field() {
+        let (n, lo, m) = ([7usize, 5], [3usize, 2], [4usize, 3]);
+        let bufs: Vec<Vec<f64>> = (0..3).map(|component| evaluated(component, [0, 0], n)).collect();
+        let owned = held(lo, m);
+        let sliced = tile_magnetic::<2>(None, &bufs, 3, n, m, lo);
+        let own = tile_magnetic::<2>(Some(&owned), &[], 3, n, m, lo);
+        assert_eq!(sliced.len(), 3);
+        assert_eq!(sliced.iter().map(Vec::len).collect::<Vec<_>>(), vec![5 * 3, 4 * 4, 4 * 3]);
+        assert_eq!(&*sliced, &*own);
+        // the faces across each grid axis are the whole grid's at the tile's global indices
+        for component in 0..2 {
+            assert_eq!(own[component], tile_face_buffer::<2, f64>(&bufs[component], n, m, lo, component));
+        }
+        // each cell's field is the whole grid's: the mean of its two faces read at the cell's
+        // global index, and the out-of-grid component at its global cell
+        for jj in 0..m[1] as isize {
+            for ii in 0..m[0] as isize {
+                let global = [lo[0] as isize + ii, lo[1] as isize + jj];
+                let want = [
+                    face_avg_cell_b::<2, f64>(&bufs[0], 0, global, n),
+                    face_avg_cell_b::<2, f64>(&bufs[1], 1, global, n),
+                    bufs[2][global_lin::<2>(&lo, &[ii, jj], &n)],
+                ];
+                assert_eq!(tile_cell_b::<2>(&own, [ii, jj], m), want, "cell ({ii}, {jj})");
+            }
+        }
+        // a tile evaluated one index off along either axis holds other points
+        for displaced in [[lo[0] + 1, lo[1]], [lo[0], lo[1] + 1]] {
+            let off = held(displaced, m);
+            let other = tile_magnetic::<2>(Some(&off), &[], 3, n, m, lo);
+            assert!((0..3).all(|component| other[component] != sliced[component]), "a tile at {displaced:?} holds the points of the tile at {lo:?}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -14743,7 +14859,7 @@ fn run_worker_process(
     macro_rules! nmhd_tiles {
         ($geom:expr, $geom_ty:ty) => {{
             type Sim = SimDefaultGeneric<NewtonianMhd, $d, 3, $geom_ty, EosSelect<f64>>;
-            if bufs.len() < 3 {
+            if owned.is_none() && bufs.len() < 3 {
                 return Err(format!("mhd needs 3 staggered b-field generators, got {}", bufs.len()));
             }
             let mut tiles = Vec::with_capacity(mine.len());
@@ -14753,10 +14869,9 @@ fn run_worker_process(
                 let mut tile = whole.place(&partition, tc);
                 tile.boundaries = seam_faces_as_cuts(tile.boundaries.clone(), seam.as_ref());
                 let (tile_lo, m) = (tile.offset, tile.cells);
-                // each tile's slice of the global staggered buffers: a shared interface face
-                // reads the same global value on both of its tiles
-                let tile_faces: Vec<Vec<f64>> =
-                    (0..$d).map(|d| tile_face_buffer::<$d, f64>(&bufs[d], n, m, tile_lo, d)).collect();
+                // the tile's own magnetic points: a face it shares with a neighbor carries one
+                // global index, so both tiles hold one value
+                let magnetic = tile_magnetic::<$d>(owned, bufs, flat, n, m, tile_lo);
                 let sim = Sim::build(NewtonianMhd, host_eos(cfg), $geom)
                     .placed(&whole, &tile)
                     .cfl(cfg.cfl)
@@ -14765,19 +14880,18 @@ fn run_worker_process(
                     .allocate()
                     .map_err(|e| format!("tile {flat} allocate: {e:?}"))?
                     .set_initial_indexed(|idx, _x| {
-                        let lin = global_lin::<$d>(&tile_lo, &idx, &n);
-                        let row = &prims[lin];
-                        let gidx: [isize; $d] =
-                            std::array::from_fn(|ax| tile_lo[ax] as isize + idx[ax]);
-                        let mag: [f64; 3] = std::array::from_fn(|k| {
-                            if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, gidx, n) } else { bufs[k][lin] }
-                        });
+                        // the cell's row: from the rows of this tile's own cells, or from the
+                        // whole grid's rows at the cell's global index
+                        let row: &[f64] = match owned {
+                            Some(held) => held.row::<$d>(flat, &idx),
+                            None => &prims[global_lin::<$d>(&tile_lo, &idx, &n)],
+                        };
                         MhdPrim::new(
                             Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])),
-                            Tensor::new(mag),
+                            Tensor::new(tile_cell_b::<$d>(&magnetic, idx, m)),
                         )
                     })
-                    .seed_faces_indexed(&tile_faces)
+                    .seed_faces_indexed(&magnetic[0..$d])
                     .build();
                 // the immersed bodies and their shaped walls, every tile holding the whole set
                 let sim = if !carries_bodies(cfg) { sim } else { attach_bodies_and_shapes!(sim, cfg, $d) };
@@ -14830,7 +14944,7 @@ fn run_worker_process(
     macro_rules! rmhd_tiles {
         ($geom:expr, $geom_ty:ty) => {{
             type Sim = SimDefaultGeneric<Rmhd, $d, 3, $geom_ty, EosSelect<f64>>;
-            if bufs.len() < 3 {
+            if owned.is_none() && bufs.len() < 3 {
                 return Err(format!("mhd needs 3 staggered b-field generators, got {}", bufs.len()));
             }
             let mut tiles = Vec::with_capacity(mine.len());
@@ -14840,10 +14954,9 @@ fn run_worker_process(
                 let mut tile = whole.place(&partition, tc);
                 tile.boundaries = seam_faces_as_cuts(tile.boundaries.clone(), seam.as_ref());
                 let (tile_lo, m) = (tile.offset, tile.cells);
-                // each tile's slice of the global staggered buffers: a shared interface face
-                // reads the same global value on both of its tiles
-                let tile_faces: Vec<Vec<f64>> =
-                    (0..$d).map(|d| tile_face_buffer::<$d, f64>(&bufs[d], n, m, tile_lo, d)).collect();
+                // the tile's own magnetic points: a face it shares with a neighbor carries one
+                // global index, so both tiles hold one value
+                let magnetic = tile_magnetic::<$d>(owned, bufs, flat, n, m, tile_lo);
                 let sim = Sim::build(Rmhd, host_eos(cfg), $geom)
                     .placed(&whole, &tile)
                     .cfl(cfg.cfl)
@@ -14852,19 +14965,18 @@ fn run_worker_process(
                     .allocate()
                     .map_err(|e| format!("tile {flat} allocate: {e:?}"))?
                     .set_initial_indexed(|idx, _x| {
-                        let lin = global_lin::<$d>(&tile_lo, &idx, &n);
-                        let row = &prims[lin];
-                        let gidx: [isize; $d] =
-                            std::array::from_fn(|ax| tile_lo[ax] as isize + idx[ax]);
-                        let mag: [f64; 3] = std::array::from_fn(|k| {
-                            if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, gidx, n) } else { bufs[k][lin] }
-                        });
+                        // the cell's row: from the rows of this tile's own cells, or from the
+                        // whole grid's rows at the cell's global index
+                        let row: &[f64] = match owned {
+                            Some(held) => held.row::<$d>(flat, &idx),
+                            None => &prims[global_lin::<$d>(&tile_lo, &idx, &n)],
+                        };
                         MhdPrim::new(
                             Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])),
-                            Tensor::new(mag),
+                            Tensor::new(tile_cell_b::<$d>(&magnetic, idx, m)),
                         )
                     })
-                    .seed_faces_indexed(&tile_faces)
+                    .seed_faces_indexed(&magnetic[0..$d])
                     .build();
                 // the immersed bodies and their shaped walls, every tile holding the whole set
                 let sim = if !carries_bodies(cfg) { sim } else { attach_bodies_and_shapes!(sim, cfg, $d) };
@@ -16589,7 +16701,7 @@ fn drain_cohort(cohort_field: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<u16>> {
 /// leaves it to the rendezvous file), the bind address and advertised host, and the checkpoint
 /// block size in cells.
 #[pyfunction]
-#[pyo3(signature = (prim_gen, staggered_bfields, sim_info, launch, chi_field=None, a=None, adot=None, cohort_field=None, prim_cells=None))]
+#[pyo3(signature = (prim_gen, staggered_bfields, sim_info, launch, chi_field=None, a=None, adot=None, cohort_field=None, prim_cells=None, face_points=None))]
 #[allow(clippy::too_many_arguments)]
 fn launch_worker(
     py: Python<'_>,
@@ -16602,6 +16714,7 @@ fn launch_worker(
     adot: Option<&Bound<'_, PyAny>>,
     cohort_field: Option<&Bound<'_, PyAny>>,
     prim_cells: Option<&Bound<'_, PyAny>>,
+    face_points: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<()> {
     let mut cfg = parse_config(sim_info)?;
     let get = |key: &str| -> PyResult<Bound<'_, PyAny>> {
@@ -16640,22 +16753,57 @@ fn launch_worker(
         let _ = std::io::stderr().write_all(line.as_bytes());
     }
     let drain_clock = std::time::Instant::now();
-    let bufs = if matches!(cfg.regime.as_str(), "nmhd" | "imhd" | "rmhd") { drain_bfields(staggered_bfields)? } else { Vec::new() };
-    cfg.chi_ic = drain_dye(chi_field)?;
-    cfg.cohort_ic = drain_cohort(cohort_field)?;
-    sample_scale_factor(&mut cfg, a, adot)?;
+    let magnetized = matches!(cfg.regime.as_str(), "nmhd" | "imhd" | "rmhd");
     // the initial rows: the cells of this worker's own tiles, asked of a config that states
     // its state cell by cell, or the whole grid's rows from the config's iterator. a layout
     // the partition refuses takes the iterator, and the run reports the refusal as before
     let prim_cells = prim_cells.filter(|cells| !cells.is_none());
+    let face_points = face_points.filter(|points| !points.is_none());
     let boxes = owned_tile_boxes(&cfg, &params);
-    let reason = whole_iterator_reason(&cfg, prim_cells.is_some()).or(boxes.is_err().then_some("the layout's partition is refused"));
+    // the precision this worker's tiles hold: the run's, or the other one under the test fault
+    // that hands one worker the other precision. a precision the run refuses reads as double
+    // here and is refused by name where the tiles are built
+    let narrow = magnetized
+        && matches!(field_precision_of(&cfg), Ok(FieldPrecision::Single)) != LaunchFault::from_env(params.worker).is_ok_and(|fault| fault.other_precision);
+    // a run the grid, the regime or the config already holds to the whole-grid iterators pulls
+    // its field iterators here, ahead of the dye and the cohort, the order a config whose
+    // generators share one random stream is written against. the dye and the cohort, read
+    // next, can still send a point-by-point config to the iterators
+    let source = |cfg: &Config| whole_iterator_reason(cfg, prim_cells.is_some(), face_points.is_some(), narrow).or(boxes.is_err().then_some("the layout's partition is refused"));
+    let early = if magnetized && source(&cfg).is_some() { Some(drain_bfields(staggered_bfields)?) } else { None };
+    cfg.chi_ic = drain_dye(chi_field)?;
+    cfg.cohort_ic = drain_cohort(cohort_field)?;
+    sample_scale_factor(&mut cfg, a, adot)?;
+    let reason = source(&cfg);
     let global_cells: usize = cfg.n_cells[..cfg.dims.min(3)].iter().product();
-    let owned_cells: usize = boxes.as_ref().map_or(0, |boxes| boxes.iter().map(|(_, _, shape)| shape.iter().product::<usize>()).sum());
-    let (prims, owned) = match (reason, prim_cells, boxes) {
+    let owned_shapes: Vec<Vec<usize>> = boxes.as_ref().map_or(Vec::new(), |boxes| boxes.iter().map(|(_, _, shape)| shape.clone()).collect());
+    let owned_cells: usize = owned_shapes.iter().map(|shape| shape.iter().product::<usize>()).sum();
+    let global_points: usize =
+        if magnetized { (0..3).map(|component| staggered_shape(component, &cfg.n_cells[..cfg.dims.min(3)]).iter().product::<usize>()).sum() } else { 0 };
+    let mut points_evaluated = 0usize;
+    let (prims, owned, bufs) = match (reason, prim_cells, boxes) {
         (None, Some(cells), Ok(boxes)) => {
-            let mut held = OwnedRows { width: 0, tiles: std::collections::HashMap::new() };
+            let mut held = OwnedRows { width: 0, tiles: std::collections::HashMap::new(), magnetic: std::collections::HashMap::new() };
             for (flat, lo, shape) in boxes {
+                // the tile's magnetic components at their own staggered points, asked by
+                // global index: the faces on the tile's rim are asked by each tile they bound
+                if let (true, Some(points)) = (magnetized, face_points) {
+                    let mut components = Vec::with_capacity(3);
+                    for component in 0..3 {
+                        let extent = staggered_shape(component, &shape);
+                        let values: Vec<f64> = points.call1((component, lo.clone(), extent.clone()))?.extract()?;
+                        if values.len() != extent.iter().product::<usize>() {
+                            return Err(PyValueError::new_err(format!(
+                                "magnetic component {component} of tile {flat} came back as {} values; its points number {}",
+                                values.len(),
+                                extent.iter().product::<usize>()
+                            )));
+                        }
+                        points_evaluated += values.len();
+                        components.push(values);
+                    }
+                    held.magnetic.insert(flat, components);
+                }
                 let (width, rows): (usize, Vec<f64>) = cells.call1((lo, shape.clone()))?.extract()?;
                 let expected = shape.iter().product::<usize>() * width;
                 if width == 0 || rows.len() != expected || (held.width != 0 && held.width != width) {
@@ -16668,9 +16816,17 @@ fn launch_worker(
                 held.width = width;
                 held.tiles.insert(flat, (shape, rows));
             }
-            (Vec::new(), Some(held))
+            (Vec::new(), Some(held), Vec::new())
         }
-        _ => (drain_prims(prim_gen)?, None),
+        _ => {
+            let bufs = match early {
+                Some(bufs) => bufs,
+                None if magnetized => drain_bfields(staggered_bfields)?,
+                None => Vec::new(),
+            };
+            points_evaluated = bufs.iter().map(Vec::len).sum();
+            (drain_prims(prim_gen)?, None, bufs)
+        }
     };
     if std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1") {
         use std::io::Write;
@@ -16683,6 +16839,17 @@ fn launch_worker(
             reason.unwrap_or("the config states its initial state cell by cell: each worker evaluates the cells of its own tiles"),
         );
         let _ = std::io::stderr().write_all(line.as_bytes());
+        if magnetized {
+            // the points of the owned tiles, a face on a cut between two of them counted on both
+            let owned_points: usize = owned_shapes.iter().map(|shape| (0..3).map(|component| staggered_shape(component, shape).iter().product::<usize>()).sum::<usize>()).sum();
+            let line = format!(
+                "SIMBI initial field: worker={}/{} source={} points_evaluated={points_evaluated} points_retained={points_evaluated} owned_points={owned_points} global_points={global_points}\n",
+                params.worker,
+                params.workers,
+                if owned.is_some() { "owned-points" } else { "whole-grid-iterator" },
+            );
+            let _ = std::io::stderr().write_all(line.as_bytes());
+        }
     }
     // the excision floors scale with the whole grid's initial atmosphere, as on the single grid:
     // every worker reads the same rows, fresh or resumed

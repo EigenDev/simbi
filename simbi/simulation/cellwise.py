@@ -10,6 +10,17 @@
 #   owns, in the same order
 # both call the cell function with the same global index, so a cell holds the
 # same row wherever it is evaluated.
+#
+# a magnetic field is stated the same way, as a function of one staggered
+# point: the face function takes a component (0, 1, 2) and a global index and
+# returns that component there. a component along a grid axis lives on the
+# faces across that axis: its index runs over the cells along the other axes
+# and over one more point along its own, index ii naming the lower face of
+# cell ii. a component out of the grid (the third of a plane) lives at the
+# cell centers. values_of_points evaluates one index box of one component, and
+# magnetized_state_from_points builds the whole grid's four generators.
+# a face two tiles share is evaluated by each at the one global index, so both
+# hold one value.
 # usage:
 #  def initial_primitive_cell(self):
 #      return self._cell
@@ -20,6 +31,7 @@ from itertools import product
 from typing import Callable, Iterator, Sequence
 
 CellFunction = Callable[..., Sequence[float]]
+FaceFunction = Callable[..., float]
 
 
 def _indices(lo: Sequence[int], shape: Sequence[int]) -> Iterator[tuple[int, ...]]:
@@ -52,3 +64,31 @@ def rows_of_block(cell: CellFunction, lo: Sequence[int], shape: Sequence[int]) -
             raise ValueError(f"the cell at {index} has {len(row)} entries where the first cell of its block has {width}")
         flat.extend(float(value) for value in row)
     return width, flat
+
+
+def staggered_shape(component: int, cells: Sequence[int]) -> list[int]:
+    """the points of one magnetic component over a box of `cells` cells per axis: one more
+    along the component's own axis where that axis is a grid axis, the cells themselves for
+    a component out of the grid"""
+    return [count + (axis == component) for axis, count in enumerate(cells)]
+
+
+def values_of_points(face: FaceFunction, component: int, lo: Sequence[int], shape: Sequence[int]) -> list[float]:
+    """one magnetic component at the points of the box [lo, lo + shape) of global indices,
+    axis 0 fastest"""
+    return [float(face(component, *index)) for index in _indices(lo, shape)]
+
+
+def magnetized_state_from_points(resolution: Sequence[int], cell: CellFunction, face: FaceFunction):
+    """the whole grid's gas-state generator function and its three staggered-field generator
+    functions from the cell function and the face function"""
+    origin = [0] * len(resolution)
+
+    def component(which: int) -> Callable[[], Iterator[float]]:
+        def values() -> Iterator[float]:
+            for index in _indices(origin, staggered_shape(which, resolution)):
+                yield face(which, *index)
+
+        return values
+
+    return (gas_state_from_cells(resolution, cell), component(0), component(1), component(2))

@@ -19,7 +19,7 @@ import os
 import warnings
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
 from simbi.simulation.results import RunResult, from_native_diagnostics
 from simbi.types.bodies import body_payload
@@ -957,7 +957,14 @@ def launch_worker(
     if backend is None:
         raise RuntimeError("no backend is available for launch")
     _require_backend_features(problem, backend)
-    prim_iterator, bfield_iterators = _get_iterators(problem)
+    explain = os.environ.get("SIMBI_EXPLAIN_PLAN") == "1"
+
+    def whole_grid_state():
+        if explain:
+            print(f"SIMBI initial factory: worker={worker}/{workers} called the config's whole-grid initial_primitive_state", file=sys.stderr, flush=True)
+        return _get_iterators(problem)
+
+    prim_iterator, bfield_iterators = _on_first_pull(whole_grid_state)
     # a config that states its initial state cell by cell lets the backend ask for the cells
     # of the tiles this worker owns; the backend decides whether the run takes that path, and
     # the row contract is checked on the path it takes: on the first row of the first block
@@ -983,6 +990,16 @@ def launch_worker(
                     raise ValueError(f"{exc} (the cell at global index {tuple(lo)}, the first this worker owns)") from None
             return width, rows
 
+    # a magnetized config that also states its field point by point answers for the faces of
+    # one tile the same way
+    face = problem.initial_magnetic_face() if cell is not None else None
+    face_points = None
+    if face is not None:
+        from .cellwise import values_of_points
+
+        def face_points(component, lo, shape):
+            return values_of_points(face, component, lo, shape)
+
     # the python side of the startup timeline; the backend reports the drain, build, and
     # rendezvous on its own line
     # `entered` is the epoch time this call began: against the process start it measures
@@ -996,6 +1013,7 @@ def launch_worker(
     backend.launch_worker(
         prim_gen=prim_iterator,
         prim_cells=prim_cells,
+        face_points=face_points,
         staggered_bfields=bfield_iterators,
         chi_field=problem.passive_scalar(),
         a=problem.scale_factor,
@@ -1014,6 +1032,27 @@ def launch_worker(
             "staging_cells": int(staging_cells),
         },
     )
+
+
+def _on_first_pull(state: Callable[[], tuple[GasStateGenerator, list[StaggeredBFieldGenerator]]]):
+    """the gas iterator and the staggered-field iterators of `state`, which is called once,
+    when a consumer pulls its first value from either: a run that reads neither leaves the
+    config's whole-grid factory uncalled, and a run that reads both reads one call's
+    iterators, so a stochastic config hands the gas and the field one draw"""
+    held: list = []
+
+    def once():
+        if not held:
+            held.append(state())
+        return held[0]
+
+    def gas():
+        yield from once()[0]
+
+    def fields():
+        yield from once()[1]
+
+    return gas(), fields()
 
 
 def _check_first_tuple(problem: SimbiProblem, it: GasStateGenerator) -> GasStateGenerator:
