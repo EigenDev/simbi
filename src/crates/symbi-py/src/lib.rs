@@ -2404,12 +2404,13 @@ fn owned_tile_boxes(cfg: &Config, launch: &WorkerLaunch) -> Result<Vec<(usize, V
 
 /// why a worker of this run walks the config's whole-grid iterators, or `None` where it asks
 /// the config for the cells and faces of its own tiles: a newtonian hydro run whose config
-/// states its initial state cell by cell, or a flat newtonian or relativistic mhd run in
-/// double precision whose config also states its field point by point (`facewise`), with no consumer of the
-/// whole grid's rows. `narrow` is a worker holding its fields in single precision. a device
+/// states its initial state cell by cell, or a newtonian or relativistic mhd run whose config
+/// also states its field point by point (`facewise`), on the flat cartesian grid or the
+/// three-dimensional kerr-schild box of a schwarzschild hole, with no consumer of the whole
+/// grid's rows. a device
 /// worker takes the owned cells where SIMBI_OWNED_CELLS_DEVICE=1 asks for them
 /// (`device_tiles_walk_the_iterator`)
-fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool, narrow: bool) -> Option<&'static str> {
+fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool) -> Option<&'static str> {
     if !cellwise {
         return Some("the config states its initial state as an iterator over the whole grid");
     }
@@ -2423,11 +2424,10 @@ fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool, narrow: b
             if !facewise {
                 return Some("the config states its magnetic field as iterators over the whole grid");
             }
-            if cfg.spacetime != "minkowski" {
-                return Some("a magnetized run on a curved spacetime seeds from the whole grid's faces");
-            }
-            if narrow {
-                return Some("single-precision tiles narrow the whole grid's rows and faces");
+            match (cfg.coord_system.as_str(), cfg.spacetime.as_str(), cfg.dims) {
+                ("cartesian", "minkowski", _) => {}
+                ("cartesian", "schwarzschild_ks", 3) if cfg.regime == "rmhd" => {}
+                _ => return Some("a magnetized run on this chart and spacetime seeds from the whole grid's faces"),
             }
         }
         _ => return Some("a regime beyond newtonian hydro and adiabatic mhd"),
@@ -8489,32 +8489,41 @@ fn tile_face_buffer<const D: usize, T: Copy>(
 /// cell field is the average of the two faces bounding the cell as the fields hold them. one
 /// builder serves both precisions.
 macro_rules! magnetized_state {
-    ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty, $sc:ty, $whole:expr, $tile:expr) => {{
+    ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty, $sc:ty, $whole:expr, $tile:expr) => {
+        magnetized_state!($cfg, $prims, $bufs, $regime, $regime_ty, $d, $geom, $geom_ty, $sc, $whole, $tile, None, 0)
+    };
+    // `$owned` holds the rows and the magnetic points a worker evaluated for its own tiles, the
+    // tile's under the whole-grid tile number `$flat`; without it the tile reads its part of
+    // the whole grid's rows and buffers
+    ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty, $sc:ty, $whole:expr, $tile:expr, $owned:expr, $flat:expr) => {{
         let cfg: &Config = $cfg;
         let prims: &[Vec<f64>] = $prims;
         let bufs: &[Vec<f64>] = $bufs;
+        let owned: Option<&OwnedRows> = $owned;
+        let flat: usize = $flat;
         let whole: &WholeGrid<$d> = $whole;
         let tile: &symbi_sim::placement::PlacedTile<$d> = $tile;
         type State = symbi::sim::state::SimStateGeneric<$regime_ty, $d, 3, $geom_ty, EosSelect<$sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, $sc>;
         let n: [usize; $d] = whole.cells;
         let total: usize = n.iter().product();
-        if prims.len() != total {
+        if owned.is_none() && prims.len() != total {
             return Err(format!(
                 "prim_gen yielded {} cells, expected {total}",
                 prims.len()
             ));
         }
-        if bufs.len() < 3 {
+        if owned.is_none() && bufs.len() < 3 {
             return Err(format!(
                 "mhd needs 3 staggered b-field generators, got {}",
                 bufs.len()
             ));
         }
-        let tile_lo = tile.offset;
-        // the whole grid's faces in the run's precision, and the tile's part of each: a face two
-        // tiles share reads one whole-grid value in both
-        let faces: Vec<Vec<$sc>> = bufs[0..$d].iter().map(|face| face.iter().map(|&value| value as $sc).collect()).collect();
-        let tile_faces: Vec<Vec<$sc>> = (0..$d).map(|d| tile_face_buffer::<$d, $sc>(&faces[d], n, tile.cells, tile_lo, d)).collect();
+        let (tile_lo, m) = (tile.offset, tile.cells);
+        // the tile's own magnetic points, double precision as the config states them, and its
+        // faces in the run's precision: each value narrows once, here, and a face two tiles
+        // share carries one global index, so both hold one value
+        let magnetic = tile_magnetic::<$d>(owned, bufs, flat, n, m, tile_lo);
+        let tile_faces: Vec<Vec<$sc>> = magnetic[0..$d].iter().map(|face| face.iter().map(|&value| value as $sc).collect()).collect();
         State::build($regime, host_eos_in::<$sc>(cfg), $geom)
             .placed(whole, tile)
             .ghosts(ghost_width(cfg))
@@ -8524,19 +8533,21 @@ macro_rules! magnetized_state {
             .allocate()
             .map_err(|e| format!("allocate failed: {e:?}"))?
             .set_initial_indexed(|idx, _x| {
-                // the tile's cell on the whole grid: the row the generators yield for it
-                let lin = global_lin(&tile_lo, &idx, &n);
-                let gidx: [isize; $d] = std::array::from_fn(|ax| tile_lo[ax] as isize + idx[ax]);
-                let row = &prims[lin];
+                // the cell's row: from the rows of this tile's own cells, or from the whole
+                // grid's rows at the cell's global index
+                let row: &[f64] = match owned {
+                    Some(held) => held.row::<$d>(flat, &idx),
+                    None => &prims[global_lin(&tile_lo, &idx, &n)],
+                };
                 // gridded components seed the true cell B (the face average) so the conserved
                 // state carries every magnetic term from step zero. seeding a zero cell B instead
                 // drops the relativistic momentum's B^2 v - (v.B) B block, and the stage-1
                 // bcell_from_bface energy heal recovers it only at v = 0 (and euclidean-only).
                 let mag_arr: [$sc; 3] = std::array::from_fn(|k| {
                     if k < $d {
-                        face_avg_cell_b::<$d, $sc>(&faces[k], k, gidx, n)
+                        face_avg_cell_b::<$d, $sc>(&tile_faces[k], k, idx, m)
                     } else {
-                        bufs[k][lin] as $sc
+                        magnetic[k][global_lin::<$d>(&[0; $d], &idx, &m)] as $sc
                     }
                 });
                 MhdPrim::new(
@@ -15366,15 +15377,12 @@ fn run_worker_process(
         _ => FieldPrecision::Double,
     };
     if held == FieldPrecision::Single {
-        if owned.is_some() {
-            return Err("field_precision = f32 on launched workers reads the whole grid's rows; rows held tile by tile are double-precision tiles'".to_string());
-        }
         macro_rules! narrow_tiles {
             ($regime:expr, $regime_ty:ty, $geom:expr, $geom_ty:ty) => {{
                 let mut tiles = Vec::with_capacity(mine.len());
                 for &flat in &mine {
                     let place = whole.place(&partition, unflatten(flat, counts));
-                    let sim = magnetized_state!(cfg, prims, bufs, $regime, $regime_ty, $d, $geom, $geom_ty, f32, &whole, &place);
+                    let sim = magnetized_state!(cfg, prims, bufs, $regime, $regime_ty, $d, $geom, $geom_ty, f32, &whole, &place, owned, flat);
                     let kernels = sim
                         .substrate()
                         .theta(build_theta(cfg))
@@ -16760,16 +16768,11 @@ fn launch_worker(
     let prim_cells = prim_cells.filter(|cells| !cells.is_none());
     let face_points = face_points.filter(|points| !points.is_none());
     let boxes = owned_tile_boxes(&cfg, &params);
-    // the precision this worker's tiles hold: the run's, or the other one under the test fault
-    // that hands one worker the other precision. a precision the run refuses reads as double
-    // here and is refused by name where the tiles are built
-    let narrow = magnetized
-        && matches!(field_precision_of(&cfg), Ok(FieldPrecision::Single)) != LaunchFault::from_env(params.worker).is_ok_and(|fault| fault.other_precision);
     // a run the grid, the regime or the config already holds to the whole-grid iterators pulls
     // its field iterators here, ahead of the dye and the cohort, the order a config whose
     // generators share one random stream is written against. the dye and the cohort, read
     // next, can still send a point-by-point config to the iterators
-    let source = |cfg: &Config| whole_iterator_reason(cfg, prim_cells.is_some(), face_points.is_some(), narrow).or(boxes.is_err().then_some("the layout's partition is refused"));
+    let source = |cfg: &Config| whole_iterator_reason(cfg, prim_cells.is_some(), face_points.is_some()).or(boxes.is_err().then_some("the layout's partition is refused"));
     let early = if magnetized && source(&cfg).is_some() { Some(drain_bfields(staggered_bfields)?) } else { None };
     cfg.chi_ic = drain_dye(chi_field)?;
     cfg.cohort_ic = drain_cohort(cohort_field)?;

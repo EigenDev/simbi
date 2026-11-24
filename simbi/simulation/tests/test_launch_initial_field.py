@@ -23,7 +23,9 @@
 #   publishes another initial state, and the comparison reports it
 # - at a fixed cell count per worker, each worker's evaluated points equal the
 #   points of its own tiles as the grid grows with the workers
-# - single-precision tiles walk the whole-grid iterators and say so
+# - in single precision the workers evaluate the same double-precision values,
+#   narrow each once where it enters a field, and publish the bits of one
+#   single-precision grid
 #
 # run: pytest -m simulation simbi/simulation/tests/test_launch_initial_field.py
 # =============================================================================
@@ -366,9 +368,22 @@ def test_each_worker_evaluates_the_points_of_its_own_tiles_as_the_grid_grows(tmp
     assert sum(points.values()) == sum(_points(resolution)) + (workers - 1) * tile[1]
 
 
-def test_single_precision_tiles_walk_the_whole_grid_iterators_and_say_so(tmp_path: Path, regime: str) -> None:
-    run, state, field = _launched(_script(regime), tmp_path / "narrow", 1, 2, extra=("--field-precision", "f32"), cuts=CUTS, owner=OWNER)
-    for worker in (0, 1):
-        assert state[worker][0] == "whole-grid-iterator" and "single-precision tiles narrow the whole grid's rows and faces" in state[worker][5], f"worker {worker}: {state[worker]}"
-        assert field[worker][0] == "whole-grid-iterator", f"worker {worker}: {field[worker]}"
-    assert sorted(int(worker) for worker in FACTORY.findall(run.stderr)) == [0, 1]
+def test_single_precision_workers_seed_from_their_own_cells_and_faces(tmp_path: Path, regime: str, iterated: Path) -> None:
+    # one grid in single precision, seeded from the nested-loop iterators through `simbi run`,
+    # to an end time a few steps away
+    ending = ("--end-time", "0.02", "--field-precision", "f32")
+    args = ["--resolution", f"{RESOLUTION[0]},{RESOLUTION[1]},1", "--checkpoint-interval", "1e9", *ending]
+    ph.python(["-m", "simbi.cli", "run", str(iterated), "--data-directory", str(tmp_path / "single"), *args], "single-precision reference", timeout=600)
+    initial, final = _files(tmp_path / "single")
+    with h5py.File(final, "r") as f:
+        steps = int(f["level_0"].attrs["iteration"])
+    assert 3 <= steps <= 40, f"the single-precision reference took {steps} steps"
+    with h5py.File(initial, "r") as f:
+        stored = {f["level_0/partition_0/hydro/magnetic/B1/data"].dtype, f["level_0/conserved/den"].dtype}
+    assert stored == {np.dtype(np.float32)}, f"the single-precision reference stores {stored}"
+    # each worker narrows the double-precision values of its own cells and points where they enter its fields
+    run, state, field = _launched(_script(regime), tmp_path / "narrow", 1000, 2, extra=ending, cuts=CUTS, owner=OWNER)
+    rows, _ = _owned(run, state, field)
+    assert rows == {0: 27 * 25 + 17 * 11, 1: 17 * 25 + 27 * 11}
+    _same_state(_files(tmp_path / "narrow")[0], initial, "the single-precision initial state of two workers")
+    _same_state(run.final, final, "two single-precision workers")
