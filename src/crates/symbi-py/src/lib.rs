@@ -14907,23 +14907,7 @@ where
         }
         Ok((report.steps, report.time, report.halt))
     });
-    match result {
-        Ok((iter, time, Some(cause))) => halted_launch(cfg, reporter, iter, time, &cause),
-        Ok((iter, time, None)) => {
-            if let Some(r) = reporter {
-                let final_path = checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Completed));
-                r.finish(iter, start_iteration + iter, time, &final_path);
-            }
-            Ok(())
-        }
-        Err(msg) => {
-            fabric.abort(&msg);
-            if let Some(r) = reporter {
-                r.fail(&msg);
-            }
-            Err(msg)
-        }
-    }
+    end_launch(cfg, &mut fabric, reporter, start_iteration, result)
 }
 
 /// evolve this worker's tiles through the fabric: the per-tile build of the decomposed path
@@ -16521,24 +16505,7 @@ where
         }
         Ok((report.steps, report.time, report.halt))
     })();
-    let reporter = reporter.into_inner();
-    match outcome {
-        Ok((iter, time, Some(cause))) => halted_launch(cfg, reporter, iter, time, &cause),
-        Ok((iter, time, None)) => {
-            if let Some(r) = reporter {
-                let final_path = checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Completed));
-                r.finish(iter, start_iteration + iter, time, &final_path);
-            }
-            Ok(())
-        }
-        Err(msg) => {
-            fabric.abort(&msg);
-            if let Some(r) = reporter {
-                r.fail(&msg);
-            }
-            Err(msg)
-        }
-    }
+    end_launch(cfg, &mut fabric, reporter.into_inner(), start_iteration, outcome)
 }
 
 /// the fabric session of one worker over tiles of the gas and the staggered field held in `Sc`:
@@ -16807,7 +16774,21 @@ where
         }
         Ok((report.steps, report.time, report.halt))
     })();
-    let reporter = reporter.into_inner();
+    end_launch(cfg, &mut fabric, reporter.into_inner(), start_iteration, outcome)
+}
+
+/// the end of one worker's launched session, from the outcome of its march as the steps it
+/// accepted, the time it reached and the cause of a halt every worker agreed on. a completed
+/// march reports its end state at the iteration the run reached, `start_iteration` being the
+/// iteration it resumed from; a halted march reports the crashed snapshot and exits failing; a
+/// march that ended on an error tells every peer the reason, reports it and exits failing
+fn end_launch<L: symbi_fabric::Link>(
+    cfg: &Config,
+    fabric: &mut symbi_fabric::Fabric<L>,
+    reporter: Option<DecomposedReporter>,
+    start_iteration: u64,
+    outcome: Result<(u64, f64, Option<String>), String>,
+) -> Result<(), String> {
     match outcome {
         Ok((iter, time, Some(cause))) => halted_launch(cfg, reporter, iter, time, &cause),
         Ok((iter, time, None)) => {
