@@ -17,12 +17,12 @@
 #   simbi run gr_fishbone_moncrief_mhd_cartesian --target-beta 100
 # =============================================================================
 import math
-from functools import partial
 from typing import Annotated
 
 from simbi import ProblemParam
 from simbi.types import Regime
-from simbi.types.typing import InitialStateType, StaggeredBFieldGenerator
+from simbi.simulation.cellwise import ReducedState, Reduction, state_from_reductions
+from simbi.types.typing import InitialStateType
 
 from simbi_configs.examples.grhd.gr_fishbone_moncrief_cartesian import (
     GrFishboneMoncriefCartesian,
@@ -103,8 +103,11 @@ class GrFishboneMoncriefMhdCartesian(GrFishboneMoncriefCartesian):
         lz = z / r
         return math.sqrt(1.0 + two_h * (lx * lx + ly * ly + lz * lz))
 
-    def initial_primitive_state(self) -> InitialStateType:
-        gas_state = super().initial_primitive_state()
+    def initial_reduced_state(self) -> ReducedState:
+        """the torus gas and the loop scaled to the target beta, as two reductions over the
+        grid and the cell and face functions under them: the peak density on the equatorial
+        cells of the torus shell, then the smallest plasma beta of the unit-amplitude loop
+        over the equatorial cells at least half as dense as that peak"""
         torus = self.torus()
         nx, ny, nz = self.resolution
         (xlo, _), (ylo, _), (zlo, _) = self.bounds
@@ -171,69 +174,83 @@ class GrFishboneMoncriefMhdCartesian(GrFishboneMoncriefCartesian):
         # scan is O(n^3) expensive and the minimum beta of an equatorial loop sits on
         # the equator by the torus's reflection symmetry.
         k_eq = nz // 2
-        beta_min = math.inf
-        rho_peak = 0.0
-        cells = []
-        for j in range(ny):
-            for i in range(nx):
-                x, y, z = xc(i), yc(j), zc(k_eq)
-                r = math.sqrt(x * x + y * y + z * z)
-                if r < r_lo or r > r_hi:
-                    continue
-                theta = math.acos(max(-1.0, min(1.0, z / r)))
-                state = torus.primitive(r, theta)
-                if state is not None:
-                    cells.append((i, j, state))
-                    rho_peak = max(rho_peak, state[0])
         mm, a = self.schwarzschild_mass, self.kerr_spin
-        for i, j, state in cells:
-            if state[0] < 0.5 * rho_peak:
-                continue
-            x, y, z = xc(i), yc(j), zc(k_eq)
-            bcx = 0.5 * (bx_unit(i, j, k_eq) + bx_unit(i + 1, j, k_eq))
-            bcy = 0.5 * (by_unit(i, j, k_eq) + by_unit(i, j + 1, k_eq))
-            bcz = 0.5 * (bz_unit(i, j, k_eq) + bz_unit(i, j, k_eq + 1))
-            # b^2 = gamma_ij B^i B^j = |B|^2 + 2H (l . B)^2 (the rank-1 lowering).
-            r = self.ks_radius(x, y, z)
-            rr = r * r
-            az = a * z
-            two_h = 2.0 * mm * rr * r / (rr * rr + az * az)
-            den = 1.0 / (rr + a * a)
-            ldotb = (
-                (r * x + a * y) * den * bcx
-                + (r * y - a * x) * den * bcy
-                + (z / r) * bcz
+        held: dict = {}
+
+        def equatorial(lo, shape):
+            """the cells (ii, jj, state) of the box on the equatorial layer, inside the torus
+            shell, where the torus solution exists"""
+            if not lo[2] <= k_eq < lo[2] + shape[2]:
+                return
+            for j in range(lo[1], lo[1] + shape[1]):
+                for i in range(lo[0], lo[0] + shape[0]):
+                    if (i, j) not in held:
+                        x, y, z = xc(i), yc(j), zc(k_eq)
+                        r = math.sqrt(x * x + y * y + z * z)
+                        if r < r_lo or r > r_hi:
+                            held[(i, j)] = None
+                        else:
+                            theta = math.acos(max(-1.0, min(1.0, z / r)))
+                            held[(i, j)] = torus.primitive(r, theta)
+                    state = held[(i, j)]
+                    if state is not None:
+                        yield i, j, state
+
+        def peak_density(lo, shape, earlier) -> float:
+            rho_peak = 0.0
+            for _, _, state in equatorial(lo, shape):
+                rho_peak = max(rho_peak, state[0])
+            return rho_peak
+
+        def smallest_beta(lo, shape, earlier) -> float:
+            rho_peak = earlier[0]
+            beta_min = math.inf
+            for i, j, state in equatorial(lo, shape):
+                if state[0] < 0.5 * rho_peak:
+                    continue
+                x, y, z = xc(i), yc(j), zc(k_eq)
+                bcx = 0.5 * (bx_unit(i, j, k_eq) + bx_unit(i + 1, j, k_eq))
+                bcy = 0.5 * (by_unit(i, j, k_eq) + by_unit(i, j + 1, k_eq))
+                bcz = 0.5 * (bz_unit(i, j, k_eq) + bz_unit(i, j, k_eq + 1))
+                # b^2 = gamma_ij B^i B^j = |B|^2 + 2H (l . B)^2 (the rank-1 lowering).
+                r = self.ks_radius(x, y, z)
+                rr = r * r
+                az = a * z
+                two_h = 2.0 * mm * rr * r / (rr * rr + az * az)
+                den = 1.0 / (rr + a * a)
+                ldotb = (
+                    (r * x + a * y) * den * bcx
+                    + (r * y - a * x) * den * bcy
+                    + (z / r) * bcz
+                )
+                bsq = bcx * bcx + bcy * bcy + bcz * bcz + two_h * ldotb * ldotb
+                if bsq <= 0.0:
+                    continue
+                beta_min = min(beta_min, state[3] / (0.5 * bsq))
+            return beta_min
+
+        unit = (bx_unit, by_unit, bz_unit)
+
+        def state(values):
+            # a grid whose dense core carries no field keeps the loop at zero amplitude
+            beta_min = values[1]
+            a0 = math.sqrt(beta_min / self.target_beta) if math.isfinite(beta_min) else 0.0
+            print(
+                f"fm-mhd cartesian: r_max={torus.r_max:.3f} A0={a0:.4e} "
+                f"(min equatorial-core plasma beta -> {self.target_beta})"
             )
-            bsq = bcx * bcx + bcy * bcy + bcz * bcz + two_h * ldotb * ldotb
-            if bsq <= 0.0:
-                continue
-            beta_min = min(beta_min, state[3] / (0.5 * bsq))
-        a0 = math.sqrt(beta_min / self.target_beta) if math.isfinite(beta_min) else 0.0
-        print(
-            f"fm-mhd cartesian: r_max={torus.r_max:.3f} A0={a0:.4e} "
-            f"(min equatorial-core plasma beta -> {self.target_beta})"
+
+            def face(component: int, ii: int, jj: int, kk: int) -> float:
+                return a0 * unit[component](ii, jj, kk)
+
+            return self.gas_cell(), face
+
+        return ReducedState(
+            stages=(Reduction("max", peak_density), Reduction("min", smallest_beta)),
+            state=state,
         )
 
-        def b_field(bn: str) -> StaggeredBFieldGenerator:
-            if bn == "b1":
-                for k in range(nz):
-                    for j in range(ny):
-                        for i in range(nx + 1):
-                            yield a0 * bx_unit(i, j, k)
-            elif bn == "b2":
-                for k in range(nz):
-                    for j in range(ny + 1):
-                        for i in range(nx):
-                            yield a0 * by_unit(i, j, k)
-            else:
-                for k in range(nz + 1):
-                    for j in range(ny):
-                        for i in range(nx):
-                            yield a0 * bz_unit(i, j, k)
-
-        return (
-            gas_state,
-            partial(b_field, "b1"),
-            partial(b_field, "b2"),
-            partial(b_field, "b3"),
-        )
+    def initial_primitive_state(self) -> InitialStateType:
+        """the whole grid's generators: the reductions over the grid as one box, and the
+        cell and face functions under them"""
+        return state_from_reductions(self.resolution, self.initial_reduced_state())

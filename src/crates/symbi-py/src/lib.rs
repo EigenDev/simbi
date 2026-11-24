@@ -2470,65 +2470,139 @@ impl InitialReport {
     }
 }
 
-/// the initial state of a run whose config scales it by values reduced over the whole grid:
-/// the largest or the smallest of a quantity, stage by stage, a later stage reading the
-/// agreed values of the earlier ones. each worker reduces a stage over the cells of its own
-/// tiles, the workers agree on the stage's value over the session, and each then evaluates
-/// the cells and points of its own tiles under the agreed values
+/// the initial state of a run whose workers agree on values over the whole grid before they
+/// seed: the values a config scales its state by, the largest or the smallest of a quantity,
+/// stage by stage, a later stage reading the agreed values of the earlier ones, and the
+/// scales of a horizon excision's floors, the smallest positive finite density and pressure
+/// of the initial rows. each worker reduces over the cells of its own tiles, the workers
+/// agree on each value over the session, and each then holds the rows and points of its own
+/// tiles under the agreed values
 struct AgreedSeed {
-    /// per stage: true for the largest value, false for the smallest
+    /// per stage of the config's reductions: true for the largest value, false for the smallest
     largest: Vec<bool>,
-    /// `local(stage, lo, shape, earlier)`: the stage's value over one box of cells
-    local: Py<PyAny>,
-    /// `bind(values)`: fix the agreed values the cell and point callbacks evaluate under
-    bind: Py<PyAny>,
+    /// of a config with reductions: `local(stage, lo, shape, earlier)`, the stage's value over
+    /// one box of cells, and `under(values)`, which fixes the agreed values the cell and point
+    /// callbacks evaluate under
+    stages: Option<(Py<PyAny>, Py<PyAny>)>,
     cells: Py<PyAny>,
     points: Option<Py<PyAny>>,
     boxes: Vec<(usize, Vec<usize>, Vec<usize>)>,
     report: InitialReport,
+    /// the run excises a horizon: the workers agree on the scales of its floors
+    excised: bool,
+    /// the run resumes from a checkpoint, which restores every field: the rows are evaluated
+    /// for the floors' scales alone, which follow the initial state
+    resumed: bool,
 }
+
+/// what a worker holds once the session has agreed: the rows and points of its own tiles on
+/// a fresh run, and the scales of the excision floors on an excised one
+struct Seeded {
+    held: Option<OwnedRows>,
+    scales: Option<(f64, f64)>,
+}
+
+/// the smallest positive finite density and pressure of rows `width` wide laid end to end:
+/// the first and the last entry of each row
+fn positive_minima(rows: &[f64], width: usize) -> (f64, f64) {
+    let least = |at: usize| rows.chunks_exact(width).map(|row| row[at]).filter(|value| value.is_finite() && *value > 0.0).fold(f64::INFINITY, f64::min);
+    (least(0), least(width - 1))
+}
+
+const NO_POSITIVE_ATMOSPHERE: &str = "excision atmosphere requires positive finite initial density and pressure";
 
 impl AgreedSeed {
     /// reduce every stage over this worker's tiles, agree on it through `agree(largest, local)`,
-    /// and evaluate the worker's own rows and points under the agreed values
-    fn seed(&self, agree: &mut dyn FnMut(bool, f64) -> Result<f64, String>) -> Result<OwnedRows, String> {
-        let mut values: Vec<f64> = Vec::with_capacity(self.largest.len());
-        for (stage, &largest) in self.largest.iter().enumerate() {
-            let local = Python::attach(|py| -> PyResult<f64> {
-                let mut over_tiles = if largest { f64::NEG_INFINITY } else { f64::INFINITY };
-                for (_, lo, shape) in &self.boxes {
-                    let value: f64 = self.local.bind(py).call1((stage, lo.clone(), shape.clone(), values.clone()))?.extract()?;
-                    over_tiles = if largest { over_tiles.max(value) } else { over_tiles.min(value) };
-                }
-                Ok(over_tiles)
-            })
-            .map_err(|e| format!("stage {stage} of the initial reductions: {e}"))?;
-            if local.is_nan() {
-                return Err(format!("stage {stage} of the initial reductions is not a number on worker {}", self.report.worker));
-            }
-            values.push(agree(largest, local)?);
-        }
-        let (held, points) = Python::attach(|py| -> PyResult<(OwnedRows, usize)> {
-            self.bind.bind(py).call1((values.clone(),))?;
-            evaluate_owned(self.cells.bind(py), self.points.as_ref().map(|points| points.bind(py)), &self.boxes)
-        })
-        .map_err(|e| format!("the initial state under the agreed values: {e}"))?;
-        if std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1") {
+    /// evaluate the worker's own rows and points under the agreed values, and agree on the
+    /// excision floors' scales from the rows. every worker of a session calls `agree` the same
+    /// number of times, the stages and the excision being the run's
+    fn seed(&self, agree: &mut dyn FnMut(bool, f64) -> Result<f64, String>) -> Result<Seeded, String> {
+        let explain = std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1");
+        let say = |line: String| {
             use std::io::Write;
+            if explain {
+                let _ = std::io::stderr().write_all(line.as_bytes());
+            }
+        };
+        let mut values: Vec<f64> = Vec::with_capacity(self.largest.len());
+        if let Some((local, _)) = &self.stages {
+            for (stage, &largest) in self.largest.iter().enumerate() {
+                let over_tiles = Python::attach(|py| -> PyResult<f64> {
+                    let mut over_tiles = if largest { f64::NEG_INFINITY } else { f64::INFINITY };
+                    for (_, lo, shape) in &self.boxes {
+                        let value: f64 = local.bind(py).call1((stage, lo.clone(), shape.clone(), values.clone()))?.extract()?;
+                        over_tiles = if largest { over_tiles.max(value) } else { over_tiles.min(value) };
+                    }
+                    Ok(over_tiles)
+                })
+                .map_err(|e| format!("stage {stage} of the initial reductions on worker {}: {e}", self.report.worker))?;
+                if over_tiles.is_nan() {
+                    return Err(format!("stage {stage} of the initial reductions is not a number on worker {}", self.report.worker));
+                }
+                values.push(agree(largest, over_tiles)?);
+            }
             let agreed: Vec<String> = values.iter().map(|value| format!("{value:e}")).collect();
-            let line = format!(
+            say(format!(
                 "SIMBI initial reductions: worker={}/{} stages={} agreed={} collective_words={}\n",
                 self.report.worker,
                 self.report.workers,
                 values.len(),
                 agreed.join(","),
                 values.len() * self.report.workers
-            );
-            let _ = std::io::stderr().write_all(line.as_bytes());
+            ));
         }
-        self.report.print(["owned-cells", "owned-points"], held.cells(), points, "the workers agreed on the values reduced over the grid: each evaluates the cells of its own tiles under them");
-        Ok(held)
+        // a resumed worker evaluates its rows alone: the checkpoint restores the faces
+        let (held, points) = Python::attach(|py| -> PyResult<(OwnedRows, usize)> {
+            if let Some((_, under)) = &self.stages {
+                under.bind(py).call1((values.clone(),))?;
+            }
+            let points = self.points.as_ref().filter(|_| !self.resumed).map(|points| points.bind(py));
+            evaluate_owned(self.cells.bind(py), points, &self.boxes)
+        })
+        .map_err(|e| format!("the initial state of worker {}'s tiles: {e}", self.report.worker))?;
+        let scales = if self.excised {
+            let (mut rho, mut pre) = (f64::INFINITY, f64::INFINITY);
+            for (_, rows) in held.tiles.values() {
+                let (tile_rho, tile_pre) = positive_minima(rows, held.width);
+                (rho, pre) = (rho.min(tile_rho), pre.min(tile_pre));
+            }
+            let (rho, pre) = (agree(false, rho)?, agree(false, pre)?);
+            if !rho.is_finite() || !pre.is_finite() {
+                return Err(NO_POSITIVE_ATMOSPHERE.to_string());
+            }
+            say(format!(
+                "SIMBI initial excision: worker={}/{} source=owned-cells rho_scale={rho:e} pre_scale={pre:e} rows_reduced={}\n",
+                self.report.worker,
+                self.report.workers,
+                held.cells()
+            ));
+            Some((rho, pre))
+        } else {
+            None
+        };
+        if self.resumed {
+            self.report.print(
+                ["checkpoint", "checkpoint"],
+                held.cells(),
+                0,
+                "the checkpoint restores every field of the worker's tiles: the cells of its tiles are evaluated for the scales of the excision floors, which follow the initial state",
+            );
+            return Ok(Seeded { held: None, scales });
+        }
+        let reason = if self.stages.is_some() {
+            "the workers agreed on the values reduced over the grid: each evaluates the cells of its own tiles under them"
+        } else {
+            "the config states its initial state cell by cell: each worker evaluates the cells of its own tiles"
+        };
+        self.report.print(["owned-cells", "owned-points"], held.cells(), points, reason);
+        Ok(Seeded { held: Some(held), scales })
     }
+}
+
+/// the kernel set of a tile under the agreed scales of the excision floors, as a function of
+/// the set and the two scales; `_tiles` names the kernel type
+fn agreed_floors<S, K: WithExcision>(_tiles: &[(S, K)], radius: f64) -> impl Fn(K, f64, f64) -> K + use<S, K> {
+    move |kernels, rho, pre| kernels.with_excision(radius, rho, pre)
 }
 
 /// the tiles `launch.worker` holds on the grid of `cfg`, each as its whole-grid tile number,
@@ -2565,7 +2639,7 @@ fn owned_tile_boxes(cfg: &Config, launch: &WorkerLaunch) -> Result<Vec<(usize, V
 /// grid's rows. `reduced` is described where it is read. a device
 /// worker takes the owned cells where SIMBI_OWNED_CELLS_DEVICE=1 asks for them
 /// (`device_tiles_walk_the_iterator`)
-fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool, reduced: Option<bool>) -> Option<&'static str> {
+fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool, reduced: bool, narrow: bool) -> Option<&'static str> {
     if !cellwise {
         return Some("the config states its initial state as an iterator over the whole grid");
     }
@@ -2573,13 +2647,15 @@ fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool, reduced: 
     if let Some(reason) = device_tiles_walk_the_iterator(cfg!(feature = "gpu"), device_asked) {
         return Some(reason);
     }
-    // `reduced` is a config that scales its state by values reduced over the grid, with whether
-    // this worker holds single-precision tiles: the double-precision magnetized workers agree
-    // on those values over their session
-    match (cfg.regime.as_str(), reduced) {
-        ("nmhd" | "rmhd", Some(false)) | (_, None) => {}
-        (_, Some(true)) => return Some("single-precision tiles seed from the whole grid where the config reduces values over it"),
-        _ => return Some("values reduced over the grid are agreed by magnetized workers; this regime seeds from the whole grid"),
+    // `reduced` is a config that scales its state by values reduced over the grid, `narrow` a
+    // worker holding single-precision tiles: the double-precision magnetized workers agree on
+    // those values over their session
+    let magnetized = matches!(cfg.regime.as_str(), "nmhd" | "rmhd");
+    if reduced && narrow {
+        return Some("single-precision tiles seed from the whole grid where the config reduces values over it");
+    }
+    if reduced && !magnetized {
+        return Some("values reduced over the grid are agreed by magnetized workers; this regime seeds from the whole grid");
     }
     match cfg.regime.as_str() {
         "newtonian" => {}
@@ -2589,7 +2665,7 @@ fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool, reduced: 
             }
             match (cfg.coord_system.as_str(), cfg.spacetime.as_str(), cfg.dims) {
                 ("cartesian", "minkowski", _) => {}
-                ("cartesian", "schwarzschild_ks", 3) if cfg.regime == "rmhd" => {}
+                ("cartesian", "schwarzschild_ks" | "kerr_ks", 3) if cfg.regime == "rmhd" => {}
                 _ => return Some("a magnetized run on this chart and spacetime seeds from the whole grid's faces"),
             }
         }
@@ -2604,8 +2680,10 @@ fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool, reduced: 
     if !cfg.chi_ic.is_empty() {
         return Some("the passive scalar arrives as an iterator over the whole grid");
     }
-    if cfg.excision_radius > 0.0 {
-        return Some("the excision floors scale with the whole grid's lowest density and pressure");
+    // the double-precision magnetized workers agree on the scales of the excision floors over
+    // their session, each from the rows of its own tiles
+    if cfg.excision_radius > 0.0 && (narrow || !magnetized) {
+        return Some("the excision floors scale with the whole grid's lowest density and pressure, read here from the whole grid's rows");
     }
     None
 }
@@ -2622,9 +2700,7 @@ fn initial_excision_scales(prims: &[Vec<f64>]) -> Result<(f64, f64), String> {
         .filter(|value| value.is_finite() && *value > 0.0)
         .fold(f64::INFINITY, f64::min);
     if !rho_scale.is_finite() || !pre_scale.is_finite() {
-        return Err(
-            "excision atmosphere requires positive finite initial density and pressure".to_string(),
-        );
+        return Err(NO_POSITIVE_ATMOSPHERE.to_string());
     }
     Ok((rho_scale, pre_scale))
 }
@@ -2729,6 +2805,25 @@ mod excision_scale_tests {
             assert_eq!(rho, 2.0 * factor);
             assert_eq!(pre, 0.5 * factor);
         }
+    }
+
+    // the rows of two tiles reduced apart and then together give the whole grid's scales, a
+    // tile of unusable rows contributing the neutral element
+    #[test]
+    fn minima_over_tiles_agree_with_the_whole_grid() {
+        let rows: Vec<Vec<f64>> = vec![
+            vec![3.0, 0.1, 0.0, 0.0, 7.0],
+            vec![0.5, 0.0, 0.0, 0.0, 9.0],
+            vec![2.0, 0.0, 0.0, 0.0, 0.25],
+            vec![-1.0, 0.0, 0.0, 0.0, f64::NAN],
+            vec![0.0, 0.0, 0.0, 0.0, f64::INFINITY],
+        ];
+        let flat = |held: &[Vec<f64>]| held.concat();
+        let (lower, upper, unusable) = (super::positive_minima(&flat(&rows[..2]), 5), super::positive_minima(&flat(&rows[2..3]), 5), super::positive_minima(&flat(&rows[3..]), 5));
+        assert_eq!(unusable, (f64::INFINITY, f64::INFINITY));
+        let together = (lower.0.min(upper.0).min(unusable.0), lower.1.min(upper.1).min(unusable.1));
+        assert_eq!(together, initial_excision_scales(&rows).unwrap());
+        assert_eq!(together, (0.5, 0.25));
     }
 
     #[test]
@@ -15136,7 +15231,8 @@ fn run_worker_process(
                     sim.seed_face_indexed(axis, &magnetic[axis]);
                 }
             };
-            session_over!(NewtonianMhd, 3, tiles, None, None, agreed.map(|seed| (seed, &write as &dyn Fn(&Sim, usize, &OwnedRows))))
+            let floors = agreed_floors(&tiles, cfg.excision_radius);
+            session_over!(NewtonianMhd, 3, tiles, None, None, agreed.map(|seed| (seed, &write as &dyn Fn(&Sim, usize, &OwnedRows), &floors as &dyn Fn(_, f64, f64) -> _)))
         }};
     }
     macro_rules! rmhd_tiles {
@@ -15240,7 +15336,8 @@ fn run_worker_process(
                     sim.seed_face_indexed(axis, &magnetic[axis]);
                 }
             };
-            session_over!(Rmhd, 3, tiles, None, None, agreed.map(|seed| (seed, &write as &dyn Fn(&Sim, usize, &OwnedRows))))
+            let floors = agreed_floors(&tiles, cfg.excision_radius);
+            session_over!(Rmhd, 3, tiles, None, None, agreed.map(|seed| (seed, &write as &dyn Fn(&Sim, usize, &OwnedRows), &floors as &dyn Fn(_, f64, f64) -> _)))
         }};
     }
     macro_rules! iso_tiles {
@@ -15733,7 +15830,7 @@ fn worker_session<R, G, E, K, const D: usize, const DOF: usize>(
     mut tiles: Vec<(SimDefaultGeneric<R, D, DOF, G, E>, K)>,
     seed_target: Option<&dyn Fn(&SimDefaultGeneric<R, D, DOF, G, E>)>,
     perturb_over_target: Option<&dyn Fn(&mut SimDefaultGeneric<R, D, DOF, G, E>) -> Result<(), String>>,
-    agreed: Option<(&AgreedSeed, &dyn Fn(&SimDefaultGeneric<R, D, DOF, G, E>, usize, &OwnedRows))>,
+    agreed: Option<(&AgreedSeed, &dyn Fn(&SimDefaultGeneric<R, D, DOF, G, E>, usize, &OwnedRows), &dyn Fn(K, f64, f64) -> K)>,
 ) -> Result<(), String>
 where
     symbi::symbi_geometry::Cartesian: symbi::symbi_geometry::Metric<f64, D>,
@@ -15905,19 +16002,36 @@ where
     let binding = session_device_binding(launch.worker, &fault);
     symbi_sim::device_identity::agree_device_bindings(&mut fabric, launch.worker, launch.workers, &binding, deadline)
         .map_err(|e| e.to_string())?;
-    // a state scaled by values reduced over the grid: every worker contributes its own tiles'
-    // value of a stage at its own place in a list as long as the session, takes the largest or
-    // the smallest of the list, and seeds its tiles under the agreed values. a worker whose
-    // tiles hold no cell of a stage contributes the stage's neutral value like any other
-    if let Some((seed, write)) = agreed {
+    // the values the workers agree on before any tile holds its state: every worker contributes
+    // its own tiles' value at its own place in a list as long as the session and takes the
+    // largest or the smallest of the list. a worker whose tiles hold no cell a value selects
+    // contributes the value's neutral element like any other. the kernels then take the agreed
+    // scales of the excision floors, ahead of the prime, the first pass that excises, and the
+    // tiles their rows and faces under the agreed values. a worker whose own part fails tells
+    // every peer why before it ends, so each ends on that reason at its next wait
+    if let Some((seed, write, floors)) = agreed {
         let workers = launch.workers as u64;
-        let held = seed.seed(&mut |largest, local| {
-            let listed = fabric.assemble_windowed(workers, &[(u64::from(me.0), local.to_bits())], deadline).map_err(|e| e.to_string())?;
+        let seeded = seed.seed(&mut |largest, local| {
+            let listed = fabric
+                .assemble_windowed(workers, &[(u64::from(me.0), local.to_bits())], deadline)
+                .map_err(|e| format!("worker {} agreeing on an initial value: {e}", me.0))?;
             let values = listed.into_iter().map(f64::from_bits);
             Ok(if largest { values.fold(f64::NEG_INFINITY, f64::max) } else { values.fold(f64::INFINITY, f64::min) })
-        })?;
-        for ((sim, _), &flat) in tiles.iter().zip(mine) {
-            write(sim, flat, &held);
+        });
+        let seeded = match seeded {
+            Ok(seeded) => seeded,
+            Err(reason) => {
+                fabric.abort(&reason);
+                return Err(reason);
+            }
+        };
+        if let Some((rho, pre)) = seeded.scales {
+            tiles = tiles.into_iter().map(|(sim, kernels)| (sim, floors(kernels, rho, pre))).collect();
+        }
+        if let Some(held) = &seeded.held {
+            for ((sim, _), &flat) in tiles.iter().zip(mine) {
+                write(sim, flat, held);
+            }
         }
     }
     let devices = vec![0i32; partition.n_tiles()];
@@ -17000,8 +17114,7 @@ fn launch_worker(
     // that hands one worker the other precision. a precision the run refuses reads as double
     // here and is refused by name where the tiles are built
     let narrow = matches!(field_precision_of(&cfg), Ok(FieldPrecision::Single)) != LaunchFault::from_env(params.worker).is_ok_and(|fault| fault.other_precision);
-    let reduced = reductions.map(|_| narrow);
-    let source = |cfg: &Config| whole_iterator_reason(cfg, prim_cells.is_some(), face_points.is_some(), reduced).or(boxes.is_err().then_some("the layout's partition is refused"));
+    let source = |cfg: &Config| whole_iterator_reason(cfg, prim_cells.is_some(), face_points.is_some(), reductions.is_some(), narrow).or(boxes.is_err().then_some("the layout's partition is refused"));
     let early = if magnetized && source(&cfg).is_some() { Some(drain_bfields(staggered_bfields)?) } else { None };
     cfg.chi_ic = drain_dye(chi_field)?;
     cfg.cohort_ic = drain_cohort(cohort_field)?;
@@ -17022,34 +17135,43 @@ fn launch_worker(
     };
     let points = face_points.filter(|_| magnetized);
     let mut agreed = None;
+    let excised = cfg.excision_radius > 0.0;
     let (prims, owned, bufs) = match (reason, prim_cells, boxes) {
-        // a config that scales its state by values reduced over the grid: the tiles are built
-        // over one standing row and a zero field, and seeded once the session has agreed on
-        // the values; a resumed run takes its fields from the checkpoint and reduces nothing
-        (None, Some(cells), Ok(boxes)) if reductions.is_some() => {
-            let stages = reductions.expect("matched above");
-            let item = |key: &str| stages.get_item(key);
-            let kinds: Vec<String> = item("kinds")?.extract()?;
-            let mut largest = Vec::with_capacity(kinds.len());
-            for kind in &kinds {
-                largest.push(match kind.as_str() {
-                    "max" => true,
-                    "min" => false,
-                    other => return Err(PyValueError::new_err(format!("an initial reduction of kind '{other}'; the kinds are 'max' and 'min'"))),
-                });
-            }
+        // a run whose workers agree on values over the grid before they seed, the values a
+        // config scales its state by or the scales of the excision floors: the tiles are built
+        // over one standing row and a zero field, and seeded once the session has agreed. a
+        // resumed run takes its fields from the checkpoint; without an excision it reduces
+        // and evaluates nothing
+        (None, Some(cells), Ok(boxes)) if reductions.is_some() || excised => {
+            let (largest, stages) = match reductions {
+                Some(stages) => {
+                    let item = |key: &str| stages.get_item(key);
+                    let kinds: Vec<String> = item("kinds")?.extract()?;
+                    let mut largest = Vec::with_capacity(kinds.len());
+                    for kind in &kinds {
+                        largest.push(match kind.as_str() {
+                            "max" => true,
+                            "min" => false,
+                            other => return Err(PyValueError::new_err(format!("an initial reduction of kind '{other}'; the kinds are 'max' and 'min'"))),
+                        });
+                    }
+                    (largest, Some((item("local")?.unbind(), item("bind")?.unbind())))
+                }
+                None => (Vec::new(), None),
+            };
             let resumed = cfg.restart_path.is_some();
-            if resumed {
+            if resumed && !excised {
                 report.print(["checkpoint", "checkpoint"], 0, 0, "the checkpoint restores every field of the worker's tiles: no value is reduced and no cell evaluated");
             } else {
                 agreed = Some(AgreedSeed {
                     largest,
-                    local: item("local")?.unbind(),
-                    bind: item("bind")?.unbind(),
+                    stages,
                     cells: cells.clone().unbind(),
                     points: points.map(|points| points.clone().unbind()),
                     boxes,
                     report: report.clone(),
+                    excised,
+                    resumed,
                 });
             }
             let held = OwnedRows {
@@ -17093,10 +17215,24 @@ fn launch_worker(
         }
     };
     // the excision floors scale with the whole grid's initial atmosphere, as on the single grid:
-    // every worker reads the same rows, fresh or resumed
-    if cfg.excision_radius > 0.0 {
+    // workers that hold the whole grid's rows each read the scales off them, fresh or resumed;
+    // workers that hold their own tiles' rows agree on the scales over their session, and their
+    // kernels take them there
+    if excised && agreed.is_none() {
         (cfg.excision_rho_scale, cfg.excision_pre_scale) =
             initial_excision_scales(&prims).map_err(PyValueError::new_err)?;
+        if std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1") {
+            use std::io::Write;
+            let line = format!(
+                "SIMBI initial excision: worker={}/{} source=whole-grid-iterator rho_scale={:e} pre_scale={:e} rows_reduced={}\n",
+                params.worker,
+                params.workers,
+                cfg.excision_rho_scale,
+                cfg.excision_pre_scale,
+                prims.len()
+            );
+            let _ = std::io::stderr().write_all(line.as_bytes());
+        }
     }
     let drained = drain_clock.elapsed();
     py.detach(|| {

@@ -32,7 +32,8 @@ from typing import Annotated
 
 from simbi import ProblemParam, SimbiProblem
 from simbi.types import BoundaryCondition, CoordSystem, Regime, Solver, Spacetime
-from simbi.types.typing import GasStateGenerator, InitialStateType
+from simbi.simulation.cellwise import gas_state_from_cells
+from simbi.types.typing import InitialStateType
 
 from simbi_configs.helpers.fishbone_moncrief import FishboneMoncrief
 
@@ -263,46 +264,48 @@ class GrFishboneMoncriefCartesian(SimbiProblem):
         rho = self.atm_rho * q ** (-1.5)
         return rho, self.atm_pre_frac * self.atm_rho * q ** (-2.5)
 
-    def initial_primitive_state(self) -> InitialStateType:
+    def gas_cell(self):
+        """the gas of one cell as a function of its global index (ii, jj, kk): the torus where
+        its polytropic pressure exceeds the local corona pressure, the quiescent corona
+        elsewhere, sampled at the cell center"""
         torus = self.torus()
         nx, ny, nz = self.resolution
         (xlo, xhi), (ylo, yhi), (zlo, zhi) = self.bounds
         dx = (xhi - xlo) / nx
         dy = (yhi - ylo) / ny
         dz = (zhi - zlo) / nz
-
         aa = self.kerr_spin
 
-        def gas_state() -> GasStateGenerator:
-            for kk in range(nz):
-                z = zlo + (kk + 0.5) * dz
-                for jj in range(ny):
-                    y = ylo + (jj + 0.5) * dy
-                    for ii in range(nx):
-                        x = xlo + (ii + 0.5) * dx
-                        r = max(self.ks_radius(x, y, z), 1.0e-10)
-                        theta = math.acos(max(-1.0, min(1.0, z / r)))
-                        rho_a, pre_a = self.atmosphere(r, torus.r_max)
-                        state = torus.primitive(r, theta)
-                        # pressure-matched surface: the corona replaces torus gas
-                        # whose polytropic pressure falls below the local corona
-                        # pressure (a pure contact interface, no crush wave).
-                        if state is None or state[3] < pre_a:
-                            # the atmosphere free-falls in the KS chart; leaving it
-                            # at rest is the standard quiescent start (the infall
-                            # develops within a dynamical time and drains into the
-                            # excised hole).
-                            yield (rho_a, 0.0, 0.0, 0.0, pre_a)
-                        else:
-                            rho, v_r, vphi, pre = state
-                            # jacobian map of the contravariant valencia components:
-                            # dr -> ((r x + a y)/(r^2 + a^2), (r y - a x)/(r^2 + a^2), z/r)
-                            # (the kerr-schild l direction; x/r at a = 0) and
-                            # dphi -> (-y, x, 0).
-                            den = 1.0 / (r * r + aa * aa)
-                            vx = v_r * (r * x + aa * y) * den - y * vphi
-                            vy = v_r * (r * y - aa * x) * den + x * vphi
-                            vz = v_r * z / r
-                            yield (rho, vx, vy, vz, pre)
+        def cell(ii: int, jj: int, kk: int) -> tuple[float, float, float, float, float]:
+            x = xlo + (ii + 0.5) * dx
+            y = ylo + (jj + 0.5) * dy
+            z = zlo + (kk + 0.5) * dz
+            r = max(self.ks_radius(x, y, z), 1.0e-10)
+            theta = math.acos(max(-1.0, min(1.0, z / r)))
+            rho_a, pre_a = self.atmosphere(r, torus.r_max)
+            state = torus.primitive(r, theta)
+            # pressure-matched surface: the corona replaces torus gas whose polytropic
+            # pressure falls below the local corona pressure (a pure contact interface,
+            # no crush wave). the corona starts at rest in the KS chart, the standard
+            # quiescent start: the infall develops within a dynamical time and drains
+            # into the excised hole.
+            if state is None or state[3] < pre_a:
+                return (rho_a, 0.0, 0.0, 0.0, pre_a)
+            rho, v_r, vphi, pre = state
+            # jacobian map of the contravariant valencia components:
+            # dr -> ((r x + a y)/(r^2 + a^2), (r y - a x)/(r^2 + a^2), z/r)
+            # (the kerr-schild l direction; x/r at a = 0) and dphi -> (-y, x, 0).
+            den = 1.0 / (r * r + aa * aa)
+            vx = v_r * (r * x + aa * y) * den - y * vphi
+            vy = v_r * (r * y - aa * x) * den + x * vphi
+            vz = v_r * z / r
+            return (rho, vx, vy, vz, pre)
 
-        return gas_state
+        return cell
+
+    def initial_primitive_cell(self):
+        return self.gas_cell()
+
+    def initial_primitive_state(self) -> InitialStateType:
+        """the whole grid's generator, built from the cell function"""
+        return gas_state_from_cells(self.resolution, self.gas_cell())
