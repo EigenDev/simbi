@@ -12,16 +12,18 @@
 //   transfer, and the bytes of transfer buffers its fabric endpoint holds
 // - the time to build the endpoint, to stage a state exchange with its packs,
 //   and to stage it with the packs left out, which is the walk alone
+// - the field lists the worker's exchange point builds for a call, and the
+//   time to build them
 // the worker walks its own share of the plan, derived once when its exchange
 // is built, and its endpoint holds buffers for that share: the walked
-// transfers and the held bytes are the same on every partition, asserted. the
-// times are printed.
+// transfers and the held bytes are the same on every partition, asserted, and
+// so is the one field list a call builds. the times are printed.
 //
 // run: cargo test -p symbi --test exchange_scan_scaling -- --nocapture
 // =============================================================================
 
 use std::time::Instant;
-use symbi::sim::decomp::{LocalCopy, Partition, Topology, plan_fields, plan_schema};
+use symbi::sim::decomp::{LocalCopy, Partition, Topology, plan_schema};
 use symbi::sim::state::*;
 use symbi_algebra::Tensor;
 use symbi_fabric::{Loopback, SessionId, WorkerId};
@@ -34,6 +36,7 @@ use symbi_hydro::state::Prim;
 use symbi_sim::atlas::{ExchangePlan, ExchangePoint, Placement, TileId};
 use symbi_sim::phase_table::PhaseTable;
 use symbi_sim::plan_exchange::{PlanExchange, StagingFault};
+use symbi_sim::worker::field_lists;
 use symbi_xpu::{CpuSpace, HostMemory};
 
 type Sim = SimStateGeneric<NewtonianMhd, 2, 3, Cartesian, IdealGas<f64>, CpuSpace, HostMemory>;
@@ -75,6 +78,8 @@ struct Cost {
     build_micros: f64,
     stage_micros: f64,
     walk_micros: f64,
+    lists: usize,
+    lists_micros: f64,
 }
 
 fn measure(sim: &Sim, side: usize) -> Cost {
@@ -93,8 +98,17 @@ fn measure(sim: &Sim, side: usize) -> Cost {
     let mut fabric = exchange.fabric(Loopback::new(), SessionId(1));
     let build_micros = clock.elapsed().as_secs_f64() * 1.0e6;
     let endpoint_bytes = fabric.buffer_bytes();
-    let mut fields = vec![Vec::new(); tiles];
-    fields[held.0 as usize] = plan_fields(&**sim);
+    // the field lists as the worker's exchange point builds them on every call: one list for
+    // each held tile
+    let stores = [&**sim];
+    let clock = Instant::now();
+    let reps = 200;
+    for _ in 0..reps {
+        std::hint::black_box(field_lists(&exchange, &[held], &stores));
+    }
+    let lists_micros = clock.elapsed().as_secs_f64() * 1.0e6 / reps as f64;
+    let fields = field_lists(&exchange, &[held], &stores);
+    let lists = fields.len();
     let devices = vec![0i32; tiles];
     let epoch = |axis: usize| exchange.epoch(point, 0, 0, axis);
     // the walk alone: every send left unpacked, the fabric's buffers as they were
@@ -131,6 +145,8 @@ fn measure(sim: &Sim, side: usize) -> Cost {
         build_micros,
         stage_micros,
         walk_micros,
+        lists,
+        lists_micros,
     }
 }
 
@@ -138,11 +154,11 @@ fn measure(sim: &Sim, side: usize) -> Cost {
 fn a_worker_with_four_fixed_neighbors_stages_its_exchange_at_one_cost_on_every_partition() {
     let sim = tile();
     let costs: Vec<Cost> = [3, 6, 12, 24, 48, 96].into_iter().map(|side| measure(&sim, side)).collect();
-    println!("tiles    listed walked  mine sends recvs  packed B   listed B   own B endpoint B  build us  stage us   walk us");
+    println!("tiles    listed walked  mine sends recvs  packed B   listed B   own B endpoint B  build us  stage us   walk us lists  lists us");
     for c in &costs {
         println!(
-            "{:>5} {:>9} {:>6} {:>5} {:>5} {:>5} {:>9} {:>10} {:>7} {:>10} {:>9.0} {:>9.1} {:>9.1}",
-            c.side * c.side, c.listed, c.walked, c.mine, c.sends, c.receives, c.packed_bytes, c.held_bytes, c.own_bytes, c.endpoint_bytes, c.build_micros, c.stage_micros, c.walk_micros
+            "{:>5} {:>9} {:>6} {:>5} {:>5} {:>5} {:>9} {:>10} {:>7} {:>10} {:>9.0} {:>9.1} {:>9.1} {:>5} {:>9.2}",
+            c.side * c.side, c.listed, c.walked, c.mine, c.sends, c.receives, c.packed_bytes, c.held_bytes, c.own_bytes, c.endpoint_bytes, c.build_micros, c.stage_micros, c.walk_micros, c.lists, c.lists_micros
         );
     }
     let first = &costs[0];
@@ -156,5 +172,7 @@ fn a_worker_with_four_fixed_neighbors_stages_its_exchange_at_one_cost_on_every_p
         // the stage walks the worker's share, and the endpoint holds that share's buffers
         assert_eq!((c.walked, c.endpoint_bytes), (first.walked, first.endpoint_bytes), "{c:?}");
         assert!(c.walked < first.listed && c.endpoint_bytes < first.held_bytes, "{c:?}");
+        // the exchange point builds one field list, the held tile's, whatever the grid holds
+        assert_eq!(c.lists, 1, "{c:?}");
     }
 }

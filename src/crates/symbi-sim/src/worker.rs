@@ -31,7 +31,7 @@ use crate::driver::{
     advance_clock, advance_state_clock, downstream_injection_weight, needs_step_snapshot,
     AgreedTimestep, InvalidCandidate, TimestepFailure, agree_timestep, stage_schedule,
 };
-use crate::plan_exchange::{AuditCost, AuditError, PlanExchange, StagingFault};
+use crate::plan_exchange::{AuditCost, AuditError, HeldFields, PlanExchange, StagingFault, TileFields};
 use crate::stage::{
     StageArgs, StageOutcome, fold_stage_curl_through_mark, fold_stage_from_correction, fold_stage_through_emf,
     fold_stage_through_mark, raise_troubled_cell,
@@ -667,21 +667,21 @@ impl<'a, const D: usize, T: HaloTransport, L: Link> WorkerSlipCuts<'a, D, T, L> 
         self.failure.borrow_mut().get_or_insert(e);
     }
 
-    /// field lists over every tile of the plan, this worker's tiles filled by `of`
+    /// field lists of this worker's tiles, each filled by `of`
     fn lists<'s, M: MemorySpace, const DOF: usize>(
         &self,
-        plan: &PlanExchange<'_, D>,
+        plan: &'s PlanExchange<'_, D>,
         stores: &[&'s FieldStore<D, DOF, M, f64>],
         of: impl Fn(usize, &'s FieldStore<D, DOF, M, f64>) -> Vec<&'s Field<f64, D, M>>,
-    ) -> Vec<Vec<&'s Field<f64, D, M>>> {
-        let mut lists: Vec<Vec<&Field<f64, D, M>>> = (0..plan.plan().n_tiles()).map(|_| Vec::new()).collect();
+    ) -> HeldFields<'s, f64, D, M> {
+        let mut lists = HeldFields::new(plan.held_tiles());
         for (k, (id, store)) in self.ids.iter().zip(stores).enumerate() {
-            lists[id.0 as usize] = of(k, store);
+            lists.set(*id, of(k, store));
         }
         lists
     }
 
-    fn exchange<M: MemorySpace>(&self, plan: &PlanExchange<'_, D>, fields: &[Vec<&Field<f64, D, M>>], kind: u8) {
+    fn exchange<M: MemorySpace>(&self, plan: &PlanExchange<'_, D>, fields: &dyn TileFields<f64, D, M>, kind: u8) {
         if self.failed() {
             return;
         }
@@ -810,15 +810,16 @@ pub fn device_scope_refusal<const D: usize, const DOF: usize, M: symbi_xpu::Memo
     }
 }
 
-/// `fields[tile][field]` for every held tile, in schema order; unheld tiles are empty.
+/// the fields of every held tile in schema order, a list for each tile `exchange` leaves to
+/// this worker and for no other: its size follows the worker's own tiles
 pub fn field_lists<'a, const D: usize, const DOF: usize, M: MemorySpace, Sc: WorkerScalar>(
+    exchange: &'a PlanExchange<'_, D>,
     tiles: &[TileId],
     stores: &[&'a FieldStore<D, DOF, M, Sc>],
-    n_tiles: usize,
-) -> Vec<Vec<&'a Field<Sc, D, M>>> {
-    let mut lists: Vec<Vec<&'a Field<Sc, D, M>>> = (0..n_tiles).map(|_| Vec::new()).collect();
+) -> HeldFields<'a, Sc, D, M> {
+    let mut lists = HeldFields::new(exchange.held_tiles());
     for (tile, store) in tiles.iter().zip(stores) {
-        lists[tile.0 as usize] = plan_fields(store);
+        lists.set(*tile, plan_fields(store));
     }
     lists
 }
@@ -829,7 +830,6 @@ pub fn exchange_point<const D: usize, const DOF: usize, M, Sc, T, L>(
     exchange: &PlanExchange<'_, D>,
     tiles: &[TileId],
     stores: &[&FieldStore<D, DOF, M, Sc>],
-    n_tiles: usize,
     devices: &[i32],
     transport: &T,
     fabric: &mut Fabric<L>,
@@ -845,7 +845,7 @@ where
     T: HaloTransport<Sc>,
     L: Link,
 {
-    let fields = field_lists(tiles, stores, n_tiles);
+    let fields = field_lists(exchange, tiles, stores);
     exchange_point_fields(exchange, &fields, devices, transport, fabric, point, step, attempt, deadline, spent)?;
     // every held tile's halo now holds its neighbors' primitives as they stand
     for store in stores {
@@ -878,7 +878,6 @@ where
     T: HaloTransport,
     L: Link,
 {
-    let n_tiles = devices.len();
     let dev = |k: usize| devices[tiles[k].0 as usize];
     let mut spent = Duration::ZERO;
     for k in 0..stores.len() {
@@ -887,7 +886,7 @@ where
             kernels[k].ghost_fill(stores[k]);
         });
     }
-    exchange_point(exchange, tiles, stores, n_tiles, devices, transport, fabric, ExchangePoint::EquilibriumPrime, 0, 0, deadline, &mut spent)?;
+    exchange_point(exchange, tiles, stores, devices, transport, fabric, ExchangePoint::EquilibriumPrime, 0, 0, deadline, &mut spent)?;
     flip_polar_bands(exchange, tiles, stores, kernels, devices);
     for k in 0..stores.len() {
         with_device(dev(k), || kernels[k].ghost_fill(stores[k]));
@@ -911,7 +910,7 @@ where
     let any_troubled = fabric.collective(OpKind::Any, u64::from(troubled > 0), deadline)?;
     let mut cut_trouble = vec![false; stores.len()];
     if any_troubled != 0 {
-        exchange_point(exchange, tiles, stores, n_tiles, devices, transport, fabric, ExchangePoint::EquilibriumTroubled, 0, 0, deadline, &mut spent)?;
+        exchange_point(exchange, tiles, stores, devices, transport, fabric, ExchangePoint::EquilibriumTroubled, 0, 0, deadline, &mut spent)?;
         for k in 0..stores.len() {
             cut_trouble[k] = with_device(dev(k), || {
                 exchange.trouble_regions(tiles[k]).iter().any(|region| kernels[k].fofc_flags_in(stores[k], region) > 0)
@@ -938,12 +937,12 @@ where
 /// tiles it moves (in its schema order, indexed by its tile ids) and the device per tile
 pub struct PlanPart<'a, const D: usize, M: MemorySpace, Sc = f64> {
     pub plan: &'a PlanExchange<'a, D>,
-    pub fields: &'a [Vec<&'a Field<Sc, D, M>>],
+    pub fields: &'a dyn TileFields<Sc, D, M>,
     pub devices: &'a [i32],
     /// a fault injected into this worker's sends of the part, for the exactly-once gates
     pub fault: Option<StagingFault>,
     /// the fields the part writes, where they differ from the fields it reads
-    pub dst_fields: Option<&'a [Vec<&'a Field<Sc, D, M>>]>,
+    pub dst_fields: Option<&'a dyn TileFields<Sc, D, M>>,
 }
 
 /// one exchange point over several plans: every axis phase opens once with the union of
@@ -1008,7 +1007,7 @@ where
 #[allow(clippy::too_many_arguments)]
 pub fn exchange_point_fields<const D: usize, M, Sc, T, L>(
     exchange: &PlanExchange<'_, D>,
-    fields: &[Vec<&Field<Sc, D, M>>],
+    fields: &dyn TileFields<Sc, D, M>,
     devices: &[i32],
     transport: &T,
     fabric: &mut Fabric<L>,
@@ -1034,11 +1033,11 @@ where
             crate::decomp::drain_devices::<M>(devices);
             let epoch = exchange.epoch(point, step, attempt, axis);
             let staged = Instant::now();
-            exchange.open_axis(&fields, devices, transport, fabric, epoch)?;
+            exchange.open_axis(fields, devices, transport, fabric, epoch)?;
             let opened = Instant::now();
             fabric.wait(deadline)?;
             let landed = Instant::now();
-            exchange.finish_axis_at(&fields, fabric, axis, point)?;
+            exchange.finish_axis_at(fields, fabric, axis, point)?;
             crate::plan_exchange::profile_phase(point, step, axis, opened - staged, landed - opened, landed.elapsed());
         }
         Ok(())
@@ -1055,7 +1054,6 @@ where
 struct WorkerStep<'a, 'p, const D: usize, K, T, L: Link> {
     exchange: &'a PlanExchange<'p, D>,
     tiles: &'a [TileId],
-    n_tiles: usize,
     devices: &'a [i32],
     transport: &'a T,
     fabric: &'a mut Fabric<L>,
@@ -1104,7 +1102,6 @@ where
             self.exchange,
             self.tiles,
             stores,
-            self.n_tiles,
             self.devices,
             self.transport,
             self.fabric,
@@ -1192,7 +1189,6 @@ pub fn audit_point<const D: usize, const DOF: usize, M, Sc, L>(
     exchange: &PlanExchange<'_, D>,
     tiles: &[TileId],
     stores: &[&FieldStore<D, DOF, M, Sc>],
-    n_tiles: usize,
     devices: &[i32],
     fabric: &mut Fabric<L>,
     at: AuditAt,
@@ -1211,7 +1207,7 @@ where
     }
     // the audit reads the interface faces on the host, after every kernel that wrote them
     crate::decomp::drain_devices::<M>(devices);
-    let fields = field_lists(tiles, stores, n_tiles);
+    let fields = field_lists(exchange, tiles, stores);
     let cost = exchange
         .audit(&fields, fabric, at, step, attempt, deadline)
         .map_err(|e| match e {
@@ -1490,7 +1486,6 @@ where
             self.exchange,
             self.tiles,
             self.stores,
-            self.devices.len(),
             self.devices,
             self.transport,
             self.fabric,
@@ -1607,7 +1602,6 @@ where
         let mut step = WorkerStep {
             exchange: self.exchange,
             tiles: self.tiles,
-            n_tiles: self.devices.len(),
             devices: self.devices,
             transport: self.transport,
             fabric: &mut *self.fabric,
@@ -1640,7 +1634,6 @@ where
             self.exchange,
             tiles,
             &sh,
-            devices.len(),
             devices,
             self.transport,
             self.fabric,
@@ -1659,7 +1652,7 @@ where
             with_device(devices[tiles[k].0 as usize], || kernels[k].ghost_fill(sh[k]));
         }
         if self.audit {
-            audit_point(self.exchange, tiles, &sh, devices.len(), devices, self.fabric, AuditAt::Stage(self.stage), self.iter, self.attempt, self.deadline, self.report)
+            audit_point(self.exchange, tiles, &sh, devices, self.fabric, AuditAt::Stage(self.stage), self.iter, self.attempt, self.deadline, self.report)
                 .map_err(|e| fail(self.fabric, e))?;
         }
         Ok(())
@@ -1761,7 +1754,6 @@ where
             self.exchange,
             self.tiles,
             &sh,
-            self.devices.len(),
             self.devices,
             self.transport,
             self.fabric,
@@ -1869,11 +1861,10 @@ where
     }
 
     fn exchange_coefficients(&mut self) -> Result<(), WorkerError> {
-        let n_tiles = self.devices.len();
-        let mut fields: Vec<Vec<&Field<f64, D, M>>> = (0..n_tiles).map(|_| Vec::new()).collect();
+        let mut fields = HeldFields::new(self.context.coefficients.held_tiles());
         for (k, store) in self.stores.iter().enumerate() {
             let c = store.ito_coefficients.as_ref().expect("ito coefficients were materialized");
-            fields[self.tiles[k].0 as usize] = c.drift.iter().chain(c.variance.iter()).chain(c.third.iter()).collect();
+            fields.set(self.tiles[k], c.drift.iter().chain(c.variance.iter()).chain(c.third.iter()).collect());
         }
         exchange_point_fields(
             self.context.coefficients,
@@ -2105,7 +2096,7 @@ where
         for k in 0..sh.len() {
             with_device(dev(k), || kernels[k].c2p(sh[k]));
         }
-        exchange_point(self.exchange, tiles, &sh, devices.len(), devices, self.transport, self.fabric, point, self.iter, self.attempt, self.cfg.deadline, &mut self.timing.exchange)
+        exchange_point(self.exchange, tiles, &sh, devices, self.transport, self.fabric, point, self.iter, self.attempt, self.cfg.deadline, &mut self.timing.exchange)
             .map_err(|e| fail(self.fabric, e.into()))?;
         flip_polar_bands(self.exchange, tiles, &sh, kernels, devices);
         for k in 0..sh.len() {
@@ -2307,7 +2298,6 @@ where
             self.exchange,
             tiles,
             &sh,
-            devices.len(),
             devices,
             self.transport,
             self.fabric,
@@ -2323,7 +2313,7 @@ where
             with_device(dev(k), || kernels[k].ghost_fill(sh[k]));
         }
         if self.cfg.audit_every_point {
-            audit_point(self.exchange, tiles, &sh, devices.len(), devices, self.fabric, AuditAt::Rollback, self.iter, self.attempt, deadline, self.report)
+            audit_point(self.exchange, tiles, &sh, devices, self.fabric, AuditAt::Rollback, self.iter, self.attempt, deadline, self.report)
                 .map_err(|e| fail(self.fabric, e))?;
         }
         self.attempt += 1;
@@ -2728,7 +2718,6 @@ where
             exchange,
             tiles,
             &sh,
-            n_tiles,
             devices,
             transport,
             fabric,
@@ -2744,7 +2733,7 @@ where
             with_device(dev(k), || kernels[k].ghost_fill(sh[k]));
         }
         audit_point(
-            exchange, tiles, &sh, n_tiles, devices, fabric, AuditAt::Prime, 0, 0, deadline, &mut report,
+            exchange, tiles, &sh, devices, fabric, AuditAt::Prime, 0, 0, deadline, &mut report,
         )
         .map_err(|e| fail(fabric, e))?;
         crate::decomp::drain_devices::<M>(devices);
@@ -2981,7 +2970,6 @@ where
             let mut step = WorkerStep {
                 exchange,
                 tiles,
-                n_tiles,
                 devices,
                 transport,
                 fabric,
@@ -3150,14 +3138,14 @@ where
     fn refresh(&mut self, point: ExchangePoint, at: AuditAt) -> Result<(), WorkerError> {
         let (tiles, devices, kernels, deadline) = (self.tiles, self.devices, self.kernels, self.cfg.deadline);
         let sh: Vec<&FieldStore<D, DOF, M, Sc>> = self.stores.iter().map(|s| &**s).collect();
-        exchange_point(self.exchange, tiles, &sh, devices.len(), devices, self.transport, self.fabric, point, self.iter, self.attempt, deadline, &mut self.timing.exchange)
+        exchange_point(self.exchange, tiles, &sh, devices, self.transport, self.fabric, point, self.iter, self.attempt, deadline, &mut self.timing.exchange)
             .map_err(|e| fail(self.fabric, e.into()))?;
         flip_polar_bands(self.exchange, tiles, &sh, kernels, devices);
         for k in 0..sh.len() {
             with_device(devices[tiles[k].0 as usize], || kernels[k].ghost_fill(sh[k]));
         }
         if self.cfg.audit_every_point {
-            audit_point(self.exchange, tiles, &sh, devices.len(), devices, self.fabric, at, self.iter, self.attempt, deadline, self.report).map_err(|e| fail(self.fabric, e))?;
+            audit_point(self.exchange, tiles, &sh, devices, self.fabric, at, self.iter, self.attempt, deadline, self.report).map_err(|e| fail(self.fabric, e))?;
         }
         Ok(())
     }
@@ -3336,7 +3324,6 @@ where
 {
     let n = stores.len();
     assert!(n == tiles.len() && n == kernels.len(), "tiles, stores and kernel sets are parallel");
-    let n_tiles = devices.len();
     let dev = |k: usize| devices[tiles[k].0 as usize];
     macro_rules! shared {
         () => {{
@@ -3398,12 +3385,12 @@ where
                 kernels[k].ghost_fill(sh[k]);
             });
         }
-        exchange_point(exchange, tiles, &sh, n_tiles, devices, transport, fabric, ExchangePoint::Prime, 0, 0, deadline, &mut timing.exchange).map_err(|e| fail(fabric, e.into()))?;
+        exchange_point(exchange, tiles, &sh, devices, transport, fabric, ExchangePoint::Prime, 0, 0, deadline, &mut timing.exchange).map_err(|e| fail(fabric, e.into()))?;
         flip_polar_bands(exchange, tiles, &sh, kernels, devices);
         for k in 0..n {
             with_device(dev(k), || kernels[k].ghost_fill(sh[k]));
         }
-        audit_point(exchange, tiles, &sh, n_tiles, devices, fabric, AuditAt::Prime, 0, 0, deadline, &mut report).map_err(|e| fail(fabric, e))?;
+        audit_point(exchange, tiles, &sh, devices, fabric, AuditAt::Prime, 0, 0, deadline, &mut report).map_err(|e| fail(fabric, e))?;
         crate::decomp::drain_devices::<M>(devices);
         for (k, store) in sh.iter().enumerate() {
             let err = crate::hydro_ops::scan_c2p_errors(store);

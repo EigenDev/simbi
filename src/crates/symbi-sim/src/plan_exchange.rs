@@ -212,6 +212,108 @@ fn cells_of<const D: usize>(region: &[Span; D]) -> usize {
     region.iter().map(Span::size).product()
 }
 
+/// the fields of the tiles a worker holds, found by a tile's whole-grid number: each tile's
+/// fields in its plan's schema order
+pub trait TileFields<Sc, const D: usize, M: MemorySpace> {
+    /// the fields of `tile`, or `None` for a tile this list holds no fields of
+    fn of(&self, tile: TileId) -> Option<&[&Field<Sc, D, M>]>;
+
+    /// field `field` of `tile`, which the list holds
+    fn at(&self, tile: TileId, field: usize) -> &Field<Sc, D, M> {
+        self.of(tile).unwrap_or_else(|| panic!("the field list holds no fields of {tile:?}"))[field]
+    }
+}
+
+/// one list for every tile of the grid, at the tile's whole-grid number, empty for a tile
+/// held elsewhere: the form of a process that holds every tile
+impl<Sc, const D: usize, M: MemorySpace> TileFields<Sc, D, M> for Vec<Vec<&Field<Sc, D, M>>> {
+    fn of(&self, tile: TileId) -> Option<&[&Field<Sc, D, M>]> {
+        self.get(tile.0 as usize).map(Vec::as_slice)
+    }
+}
+
+/// the lists of the tiles one worker holds and no others: its size follows the worker's
+/// tiles, whatever the grid holds elsewhere. each tile's place in it was bound once, where
+/// the worker's share of the plan was derived (`PlanExchange::held_tiles`)
+pub struct HeldFields<'a, Sc, const D: usize, M: MemorySpace> {
+    /// the held tiles by ascending whole-grid number, each with its place in `lists`
+    places: &'a HeldTiles,
+    lists: Vec<Vec<&'a Field<Sc, D, M>>>,
+}
+
+/// the tiles a worker holds and each tile's place among them, found by its whole-grid number
+pub struct HeldTiles {
+    by_number: Vec<(TileId, u32)>,
+}
+
+impl HeldTiles {
+    /// `tiles` in the order of their places
+    pub fn new(tiles: &[TileId]) -> Self {
+        let mut by_number: Vec<(TileId, u32)> = tiles.iter().enumerate().map(|(place, &tile)| (tile, place as u32)).collect();
+        by_number.sort_by_key(|&(tile, _)| tile.0);
+        Self { by_number }
+    }
+
+    /// the tiles held
+    pub fn len(&self) -> usize {
+        self.by_number.len()
+    }
+
+    /// true where the worker holds no tile
+    pub fn is_empty(&self) -> bool {
+        self.by_number.is_empty()
+    }
+
+    /// the place of `tile` in the worker's order
+    pub fn place_of(&self, tile: TileId) -> Option<usize> {
+        self.by_number.binary_search_by_key(&tile.0, |&(held, _)| held.0).ok().map(|at| self.by_number[at].1 as usize)
+    }
+}
+
+impl<'a, Sc, const D: usize, M: MemorySpace> HeldFields<'a, Sc, D, M> {
+    /// an empty list for each tile of `places`
+    pub fn new(places: &'a HeldTiles) -> Self {
+        Self { places, lists: vec![Vec::new(); places.len()] }
+    }
+
+    /// set the fields of `tile`, which the worker holds
+    pub fn set(&mut self, tile: TileId, fields: Vec<&'a Field<Sc, D, M>>) {
+        let place = self.places.place_of(tile).unwrap_or_else(|| panic!("a field list for {tile:?}, which this worker's share of the plan leaves to another worker"));
+        self.lists[place] = fields;
+    }
+
+    /// the field lists built, one for each held tile
+    pub fn len(&self) -> usize {
+        self.lists.len()
+    }
+
+    /// true where no tile is held
+    pub fn is_empty(&self) -> bool {
+        self.lists.is_empty()
+    }
+}
+
+impl<Sc, const D: usize, M: MemorySpace> TileFields<Sc, D, M> for HeldFields<'_, Sc, D, M> {
+    fn of(&self, tile: TileId) -> Option<&[&Field<Sc, D, M>]> {
+        self.places.place_of(tile).map(|place| self.lists[place].as_slice())
+    }
+}
+
+#[cfg(test)]
+mod held_tiles_tests {
+    use super::{HeldTiles, TileId};
+
+    #[test]
+    fn a_held_tile_is_found_by_its_whole_grid_number_and_a_tile_held_elsewhere_is_absent() {
+        // the places follow the order given, whatever the tiles' numbers
+        let held = HeldTiles::new(&[TileId(7), TileId(2), TileId(9000)]);
+        assert_eq!(held.len(), 3);
+        assert_eq!([7, 2, 9000].map(|tile| held.place_of(TileId(tile))), [Some(0), Some(1), Some(2)]);
+        assert_eq!([0, 3, 8999, 9001].map(|tile| held.place_of(TileId(tile))), [None; 4]);
+        assert!(HeldTiles::new(&[]).is_empty());
+    }
+}
+
 pub struct PlanExchange<'p, const D: usize> {
     plan: &'p ExchangePlan<D>,
     placement: &'p Placement,
@@ -225,6 +327,9 @@ pub struct PlanExchange<'p, const D: usize> {
     /// in, as source or destination, in plan order: the worker's share of the validated plan,
     /// derived once
     held: Vec<Vec<u32>>,
+    /// the tiles this worker holds, each bound to its place among them by ascending
+    /// whole-grid number: the order a field list of the held tiles stands in
+    mine: HeldTiles,
 }
 
 impl<'p, const D: usize> PlanExchange<'p, D> {
@@ -246,7 +351,13 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
             role: PlanRole::RootState,
             id_offset: 0,
             held,
+            mine: HeldTiles::new(&(0..plan.n_tiles() as u32).map(TileId).filter(|&tile| mine(tile)).collect::<Vec<_>>()),
         }
+    }
+
+    /// the tiles this worker holds and each one's place in a field list of them
+    pub fn held_tiles(&self) -> &HeldTiles {
+        &self.mine
     }
 
     /// the transfers of `axis` this worker has a part in, as source or destination, in plan order
@@ -534,7 +645,7 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     /// error. a pair of tiles held by one worker is compared in place.
     pub fn audit<Sc: WireScalar, M: MemorySpace, L: Link>(
         &self,
-        fields: &[Vec<&Field<Sc, D, M>>],
+        fields: &dyn TileFields<Sc, D, M>,
         fabric: &mut Fabric<L>,
         at: AuditAt,
         step: u64,
@@ -547,7 +658,7 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     /// `audit` at any audit point of the table, a fine level's included
     pub fn audit_at<Sc: WireScalar, M: MemorySpace, L: Link>(
         &self,
-        fields: &[Vec<&Field<Sc, D, M>>],
+        fields: &dyn TileFields<Sc, D, M>,
         fabric: &mut Fabric<L>,
         point: ExchangePoint,
         step: u64,
@@ -571,7 +682,7 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     /// phase's grants leave on the fabric's next pass, so the caller waits on it at once.
     pub fn audit_open_axis<Sc: WireScalar, M: MemorySpace, L: Link>(
         &self,
-        fields: &[Vec<&Field<Sc, D, M>>],
+        fields: &dyn TileFields<Sc, D, M>,
         fabric: &mut Fabric<L>,
         epoch: Epoch,
         cost: &mut AuditCost,
@@ -590,7 +701,7 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     #[allow(clippy::type_complexity)]
     pub fn audit_stage_axis<Sc: WireScalar, M: MemorySpace, L: Link>(
         &self,
-        fields: &[Vec<&Field<Sc, D, M>>],
+        fields: &dyn TileFields<Sc, D, M>,
         fabric: &mut Fabric<L>,
         axis: usize,
         cost: &mut AuditCost,
@@ -602,12 +713,12 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
             match (self.owns(t.src), self.owns(t.dst)) {
                 (true, true) => {
                     let mut below = vec![Sc::default(); t.len];
-                    gather(fields[t.src.0 as usize][f], &t.src_region, &mut below);
-                    compare(self.plan, t, fields[t.dst.0 as usize][f], &below)?;
+                    gather(fields.at(t.src, f), &t.src_region, &mut below);
+                    compare(self.plan, t, fields.at(t.dst, f), &below)?;
                     cost.faces += t.len as u64;
                 }
                 (true, false) => {
-                    let field = fields[t.src.0 as usize][f];
+                    let field = fields.at(t.src, f);
                     fabric.pack_as::<Sc>(self.fabric_id(t), |buf| gather(field, &t.src_region, buf))?;
                     sends.push((self.fabric_id(t), self.placement.owner_of(t.dst)));
                     cost.wire_bytes += 8 * t.len as u64;
@@ -623,7 +734,7 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     /// the phase.
     pub fn audit_finish_axis<Sc: WireScalar, M: MemorySpace, L: Link>(
         &self,
-        fields: &[Vec<&Field<Sc, D, M>>],
+        fields: &dyn TileFields<Sc, D, M>,
         fabric: &mut Fabric<L>,
         axis: usize,
         cost: &mut AuditCost,
@@ -636,14 +747,14 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     /// left open for the other plans sharing it
     pub fn audit_land_axis<Sc: WireScalar, M: MemorySpace, L: Link>(
         &self,
-        fields: &[Vec<&Field<Sc, D, M>>],
+        fields: &dyn TileFields<Sc, D, M>,
         fabric: &mut Fabric<L>,
         axis: usize,
         cost: &mut AuditCost,
     ) -> Result<(), AuditError> {
         for t in self.audits(axis) {
             if self.owns(t.dst) && !self.owns(t.src) {
-                let field = fields[t.dst.0 as usize][t.field as usize];
+                let field = fields.at(t.dst, t.field as usize);
                 compare(self.plan, t, field, fabric.payload_as::<Sc>(self.fabric_id(t))?)?;
                 fabric.mark_unpacked(self.fabric_id(t))?;
                 cost.faces += t.len as u64;
@@ -704,7 +815,7 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     /// tiles this worker does not hold are never indexed.
     pub fn open_axis<Sc: WireScalar, M: MemorySpace, T: HaloTransport<Sc>, L: Link>(
         &self,
-        fields: &[Vec<&Field<Sc, D, M>>],
+        fields: &dyn TileFields<Sc, D, M>,
         devices: &[i32],
         transport: &T,
         fabric: &mut Fabric<L>,
@@ -723,7 +834,7 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     /// plans can share one phase
     pub fn stage_axis<Sc: WireScalar, M: MemorySpace, T: HaloTransport<Sc>, L: Link>(
         &self,
-        fields: &[Vec<&Field<Sc, D, M>>],
+        fields: &dyn TileFields<Sc, D, M>,
         devices: &[i32],
         transport: &T,
         fabric: &mut Fabric<L>,
@@ -735,7 +846,7 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     /// `stage_axis` with a fault injected into this worker's sends
     pub fn stage_axis_faulted<Sc: WireScalar, M: MemorySpace, T: HaloTransport<Sc>, L: Link>(
         &self,
-        fields: &[Vec<&Field<Sc, D, M>>],
+        fields: &dyn TileFields<Sc, D, M>,
         devices: &[i32],
         transport: &T,
         fabric: &mut Fabric<L>,
@@ -750,8 +861,8 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     #[allow(clippy::too_many_arguments)]
     pub fn stage_axis_into<Sc: WireScalar, M: MemorySpace, T: HaloTransport<Sc>, L: Link>(
         &self,
-        fields: &[Vec<&Field<Sc, D, M>>],
-        dst_fields: &[Vec<&Field<Sc, D, M>>],
+        fields: &dyn TileFields<Sc, D, M>,
+        dst_fields: &dyn TileFields<Sc, D, M>,
         devices: &[i32],
         transport: &T,
         fabric: &mut Fabric<L>,
@@ -773,9 +884,9 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
             match (self.owns(t.src), self.owns(t.dst)) {
                 (true, true) => {
                     transport.copy_region(
-                        fields[src][f],
+                        fields.at(t.src, f),
                         &domain_of(&t.src_region),
-                        dst_fields[dst][f],
+                        dst_fields.at(t.dst, f),
                         &domain_of(&t.dst_region),
                         devices[src],
                         devices[dst],
@@ -788,7 +899,7 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
                     if fault == Some(StagingFault::Drop) {
                         continue;
                     }
-                    let field = fields[src][f];
+                    let field = fields.at(t.src, f);
                     fabric.pack_as::<Sc>(self.fabric_id(t), |buf| gather(field, &t.src_region, buf))?;
                     if let Some(clock) = clock {
                         profile_add(point, epoch.step, epoch.axis as usize, |cost| cost.pack.add(cells_of(&t.src_region), clock.elapsed()));
@@ -809,7 +920,7 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     /// scatter every landed receive of `axis` into its destination region and close the phase.
     pub fn finish_axis<Sc: WireScalar, M: MemorySpace, L: Link>(
         &self,
-        fields: &[Vec<&Field<Sc, D, M>>],
+        fields: &dyn TileFields<Sc, D, M>,
         fabric: &mut Fabric<L>,
         axis: usize,
     ) -> Result<(), FabricError> {
@@ -819,7 +930,7 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     /// `finish_axis` for the phase opened at `point`, which selects the fields that moved.
     pub fn finish_axis_at<Sc: WireScalar, M: MemorySpace, L: Link>(
         &self,
-        fields: &[Vec<&Field<Sc, D, M>>],
+        fields: &dyn TileFields<Sc, D, M>,
         fabric: &mut Fabric<L>,
         axis: usize,
         point: ExchangePoint,
@@ -835,10 +946,10 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
     /// boxes are derived from the partition on every worker and the held fields by the builder, so
     /// this compares the two before the session moves a value; the first transfer landing past
     /// its field is named
-    pub fn check_destinations<Sc: WireScalar, M: MemorySpace>(&self, fields: &[Vec<&Field<Sc, D, M>>]) -> Result<(), String> {
+    pub fn check_destinations<Sc: WireScalar, M: MemorySpace>(&self, fields: &dyn TileFields<Sc, D, M>) -> Result<(), String> {
         for t in self.plan.transfers().filter(|t| self.owns(t.dst)) {
             let field = fields
-                .get(t.dst.0 as usize)
+                .of(t.dst)
                 .and_then(|list| list.get(t.field as usize))
                 .ok_or_else(|| format!("{:?} plan: tile {:?} holds no field {} the plan writes", self.role, t.dst, t.field))?;
             let dom = field.domain();
@@ -854,7 +965,7 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
 
     pub fn unpack_axis_at<Sc: WireScalar, M: MemorySpace, L: Link>(
         &self,
-        fields: &[Vec<&Field<Sc, D, M>>],
+        fields: &dyn TileFields<Sc, D, M>,
         fabric: &mut Fabric<L>,
         axis: usize,
         point: ExchangePoint,
@@ -864,7 +975,7 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
         let moved = self.held_transfers(axis).filter(|t| self.moves_in(t, point, kind));
         for t in moved {
             if self.owns(t.dst) && !self.owns(t.src) {
-                let field = fields[t.dst.0 as usize][t.field as usize];
+                let field = fields.at(t.dst, t.field as usize);
                 let dom = field.domain();
                 assert!(
                     (0..D).all(|a| t.dst_region[a].lo >= dom.spaces[a].lo && t.dst_region[a].hi <= dom.spaces[a].hi),
@@ -1101,7 +1212,7 @@ pub fn scatter<const D: usize, Sc: WireScalar, M: MemorySpace>(
 /// once with the union, and every landed copy is compared against its plan's upper copy. the
 /// first differing face ends the audit as an error
 pub fn audit_plans<const D: usize, Sc: WireScalar, M: MemorySpace, L: Link>(
-    parts: &[(&PlanExchange<'_, D>, &[Vec<&Field<Sc, D, M>>])],
+    parts: &[(&PlanExchange<'_, D>, &dyn TileFields<Sc, D, M>)],
     fabric: &mut Fabric<L>,
     point: ExchangePoint,
     step: u64,
@@ -1116,14 +1227,14 @@ pub fn audit_plans<const D: usize, Sc: WireScalar, M: MemorySpace, L: Link>(
         let mut sends = Vec::new();
         let mut receives = Vec::new();
         for (plan, fields) in parts {
-            let (s, r) = plan.audit_stage_axis(fields, fabric, axis, &mut cost)?;
+            let (s, r) = plan.audit_stage_axis(*fields, fabric, axis, &mut cost)?;
             sends.extend(s);
             receives.extend(r);
         }
         fabric.open(PhaseSpec { epoch, sends: &sends, receives: &receives })?;
         fabric.wait(deadline)?;
         for (plan, fields) in parts {
-            plan.audit_land_axis(fields, fabric, axis, &mut cost)?;
+            plan.audit_land_axis(*fields, fabric, axis, &mut cost)?;
         }
         fabric.close()?;
     }

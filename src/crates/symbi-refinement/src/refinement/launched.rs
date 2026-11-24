@@ -1063,9 +1063,9 @@ where
                 let root_lists = root_fields!();
                 let fine_lists = fine_fields!();
                 let nested_lists: Vec<_> = (2..depth).map(|level| level_fields!(level, plan_fields)).collect();
-                let mut audits = vec![(&plans.root, &root_lists[..]), (&plans.fine, &fine_lists[..])];
+                let mut audits: Vec<(&PlanExchange<'_, D>, &dyn symbi_sim::plan_exchange::TileFields<f64, D, Mem>)> = vec![(&plans.root, &root_lists), (&plans.fine, &fine_lists)];
                 for (i, nested) in plans.nested.iter().enumerate() {
-                    audits.push((&nested.state, &nested_lists[i][..]));
+                    audits.push((&nested.state, &nested_lists[i]));
                 }
                 drain_held::<Mem>(held);
                 let cost = audit_plans(&audits, fabric, $point, $step, $attempt, deadline)
@@ -2930,9 +2930,9 @@ where
                 lists
             })
             .collect();
-        let mut audits: Vec<(&PlanExchange<'_, D>, &[Vec<&Field<f64, D, Mem>>])> = vec![(&plans.root, &root_lists[..]), (&plans.fine, &level_lists[0][..])];
+        let mut audits: Vec<(&PlanExchange<'_, D>, &dyn symbi_sim::plan_exchange::TileFields<f64, D, Mem>)> = vec![(&plans.root, &root_lists), (&plans.fine, &level_lists[0])];
         for (i, nested) in plans.nested.iter().enumerate() {
-            audits.push((&nested.state, &level_lists[i + 1][..]));
+            audits.push((&nested.state, &level_lists[i + 1]));
         }
         audit_plans(
             &audits,

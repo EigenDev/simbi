@@ -150,7 +150,7 @@ fn run_worker(me: WorkerId, ckpt: &Path) -> Result<(), String> {
             k.c2p(s);
             k.ghost_fill(s);
         }
-        let fields = field_lists(&tiles, &stores, n);
+        let fields = field_lists(&exchange, &tiles, &stores);
         // the prime, then the stage exchanges of one accepted attempt of step 0 (the state
         // itself is unchanged): the audited checkpoint of step 0 follows an accepted attempt
         for point in [ExchangePoint::Prime, ExchangePoint::Stage(0), ExchangePoint::Stage(1)] {

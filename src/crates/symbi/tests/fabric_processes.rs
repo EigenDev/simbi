@@ -226,7 +226,7 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), FabricError> 
 
 fn run_phases(
     exchange: &PlanExchange<'_, 2>,
-    fields: &[Vec<&symbi_grid::Field<f64, 2, HostMemory>>],
+    fields: &dyn symbi_sim::plan_exchange::TileFields<f64, 2, HostMemory>,
     devices: &[i32],
     fabric: &mut Fabric<symbi_fabric::TcpLink>,
     me: WorkerId,

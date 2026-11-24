@@ -606,7 +606,7 @@ where
     if let AuditBasis::AfterStep(step) = basis.filter_audited(exchange.has_audits()) {
         let stores: Vec<&crate::state::FieldStore<D, DOF, Mem, Sc>> =
             level.tiles.iter().map(|t| t.state).collect();
-        let fields = crate::worker::field_lists(tile_ids, &stores, exchange.plan().n_tiles());
+        let fields = crate::worker::field_lists(exchange, tile_ids, &stores);
         cost.audit = exchange
             .audit(
                 &fields,
