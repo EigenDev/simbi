@@ -266,27 +266,24 @@ def prepare_figure(
     # pass optional formatter into the Figure so it can control layout policy
     figure = Figure(config, formatter=formatter)
 
-    # the theme settings are held on the figure rather than pushed into the
-    # global rcParams, and everything that draws runs under them: the axes here,
-    # and every later artist through Figure.styled()
     figure.theme_rc = config.theme.rc_params(
         nfiles=nfiles,
         nfields=len(config.plot.fields) * nlvls,
         overlay_mode=overlay_mode,
     )
 
+    if config.theme.font_serif:
+        # backends resolve the serif family when a canvas is drawn or exported.
+        plt.rcParams["font.family"] = config.theme.font_family
+        plt.rcParams["font.serif"] = [config.theme.font_serif]
+
     with figure.styled():
-        if projection == "polar":
-            fig, ax = plt.subplots(
-                1,
-                1,
-                figsize=config.figure.fig_size,
-                subplot_kw={"projection": "polar"},
-                layout="constrained",
-            )
-        else:
-            fig = plt.figure(figsize=config.figure.fig_size)
-            ax = fig.add_subplot(111)
+        polar = projection == "polar"
+        fig = plt.figure(
+            figsize=config.figure.fig_size,
+            layout="constrained" if polar else None,
+        )
+        ax = fig.add_subplot(111, projection="polar" if polar else None)
 
     figure.fig = fig
     figure.axes["main"] = ax

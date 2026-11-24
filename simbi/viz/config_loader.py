@@ -364,7 +364,7 @@ def load_component_props(
 def load_theme_config(
     config_path: Optional[Union[str, Path]] = None,
     overrides: Optional[Sequence[str]] = None,
-) -> dict[str, Any]:
+) -> ComponentProps | dict[str, Any]:
     """
     Load and return validated theme props (if present) using load_component_props.
 

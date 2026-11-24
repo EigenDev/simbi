@@ -64,13 +64,13 @@ FIELD_MAP: dict[str, str] = {
     "temperature": "T",
     "mach": r"$\mathcal{M}$",
     "mach_static": r"$\mathcal{M}_{\rm static}$",
-    "v1": r"$v_1 / v_0$",
-    "v2": r"$v_2 / v_0$",
-    "v3": r"$v_3 / v_0$",
-    "m1": r"$M_1 / M_0$",
-    "m2": r"$M_2 / M_0$",
-    "m3": r"$M_3 / M_0$",
-    "v": r"$v / v_0$",
+    "v1": r"$v_1$",
+    "v2": r"$v_2$",
+    "v3": r"$v_3$",
+    "m1": r"$M_1$",
+    "m2": r"$M_2$",
+    "m3": r"$M_3$",
+    "v": r"$v$",
     "tau-s": r"$\tau_s$",
     "pmag": r"$p_{\rm mag}$",
     "ptot": r"$p_{\rm tot}$",
@@ -88,14 +88,14 @@ FIELD_MAP: dict[str, str] = {
     "bmu2": r"$b^2$",
     "bmu3": r"$b^3$",
     "emag": r"$E_{\rm mag}$",
-    "accretion_rate": r"$\dot{M} / \dot{M}_0$",
+    "accretion_rate": r"$\dot{M}$",
     "accreted_mass": r"$M_{\rm acc}$",
-    "mdot": r"$\dot{M} / \dot{M_0}$",
+    "mdot": r"$\dot{M}$",
     "maccr": r"$M_{\rm acc}$",
     "j": r"$L_z / L_{z,0}$",
-    "vr": r"$v_r / v_0$",
-    "vphi": r"$v_\phi / v_0$",
-    "vtheta": r"$v_\theta / v_0$",
+    "vr": r"$v_r$",
+    "vphi": r"$v_\phi$",
+    "vtheta": r"$v_\theta$",
     "j_spec": r"$j / j_{0}$",
     "mass_flux": r"$4 \pi r^2 \rho v_r$",
     "div_v": r"$\nabla \cdot \mathbf{v}$",
@@ -146,7 +146,7 @@ class FieldMapper:
         self,
         field: str,
         units: bool = False,
-        normalized: bool = True,
+        normalized: bool = False,
     ) -> str:
         """Get LaTeX string for field(s)"""
         return self._format_field(field, units, normalized)
@@ -194,13 +194,20 @@ class FieldMapper:
 def get_field_str(
     field: str,
     units: bool = False,
-    normalized: bool = True,
+    normalized: bool = False,
 ) -> str:
     """Get LaTeX string for field(s)"""
     mapper = FieldMapper()
     if "$" in field:
         return field  # already formatted
     return mapper.get_field_str(field, units, normalized)
+
+
+def normalization_label(norm: Optional[str]) -> str:
+    """describe the divisor used for a plotted quantity."""
+    if norm in ("max", "min"):
+        return f"divided by own {norm}"
+    return f"divided by {norm}" if norm is not None else ""
 
 
 def get_tracer_field_str(field: str, cohort: Optional[int] = None) -> str:

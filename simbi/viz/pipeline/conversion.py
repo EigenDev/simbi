@@ -18,7 +18,6 @@ from simbi.viz.config import (
     TimeSeriesConfig,
     VisualizationConfig,
 )
-from simbi.viz.formatting import warn_once
 from simbi.viz.utility import get_dimensionality
 
 from ..styling import ThemeManager
@@ -85,6 +84,7 @@ def figure_config_from_args(args: Namespace) -> FigureConfig:
         ylims=_pair_to_bounds(getattr(args, "ylims", None)),
         xlabel=getattr(args, "xlabel", None),
         ylabel=getattr(args, "ylabel", None),
+        legend_labels=getattr(args, "legend_labels", None),
         xscale=getattr(args, "xscale", "linear"),
         yscale=getattr(args, "yscale", "linear"),
         title=getattr(args, "setup", None),
@@ -151,51 +151,14 @@ def animation_config_from_args(args: Namespace) -> AnimationConfig:
 
 
 def theme_config_from_args(args: Namespace) -> ThemeConfig:
-    """Build ThemeConfig from cli arguments.
+    """apply explicit configuration and CLI overrides to the selected theme."""
+    from simbi.viz.config_loader import load_theme_config
 
-    Strategy:
-      - prefer validated theme props loaded via the existing loader (file + overrides)
-      - convert validated ThemeProps -> ThemeConfig using ThemeConfig.from_mapping
-      - if no validated theme props are present, parse the CLI overrides to extract
-        any `theme.*` overrides and pass them to ThemeManager.get_theme
-      - ensure a ThemeConfig is returned in all code paths
-    """
-    # delegate parsing/validation to the config loader when possible to reuse
-    # coercion and pydantic validation, avoiding ad-hoc parsing here.
-    from simbi.viz.config_loader import load_theme_config, parse_overrides
-
-    # try to load validated theme props (from config file and/or --props)
-    theme_props = load_theme_config(
+    props = load_theme_config(
         getattr(args, "config", None), getattr(args, "props", [])
     )
-    if theme_props:
-        # theme_props is a pydantic ThemeProps instance (or mapping); convert safely
-        return ThemeConfig.from_mapping(theme_props)
-
-    # no validated ThemeProps provided: extract any theme.* overrides to pass to ThemeManager
-    overrides = parse_overrides(getattr(args, "props", []))
-    theme_override_dict = overrides.get("theme", {})
-
-    theme_candidate = ThemeManager.get_theme(
-        theme_name=getattr(args, "theme", "default"),
-        theme_props=theme_override_dict,
-    )
-
-    # if ThemeManager already returned a ThemeConfig, use it directly
-    if isinstance(theme_candidate, ThemeConfig):
-        return theme_candidate
-
-    # from_mapping already takes a dict, a pydantic model, or anything else
-    # mapping-like, and keeps only the fields a theme has; any other type
-    # raises, and the recovery is the default theme, so the plot still draws
-    try:
-        return ThemeConfig.from_mapping(theme_candidate)
-    except (TypeError, ValueError) as exc:
-        warn_once(
-            f"theme:{type(exc).__name__}",
-            f"theme could not be read, drawing with the default: {exc}",
-        )
-        return ThemeConfig()
+    overrides = props.model_dump(exclude_unset=True) if isinstance(props, ComponentProps) else props
+    return ThemeManager.get_theme(getattr(args, "theme", "default"), overrides)
 
 
 def config_from_args(args: Namespace) -> VisualizationConfig:

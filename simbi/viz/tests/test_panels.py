@@ -252,7 +252,7 @@ def test_each_panel_carries_its_own_colorbar() -> None:
     # the label sits on whichever axis the bar runs along
     assert [
         bar.ax.get_xlabel() or bar.ax.get_ylabel() for bar in bars.values()
-    ] == ["$D / D_0$", r"$\Gamma \beta$"]
+    ] == ["$D$", r"$\Gamma \beta$"]
 
 
 def test_a_mirrored_pair_puts_each_scale_on_its_own_side() -> None:

@@ -6,9 +6,11 @@ from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 from matplotlib.ticker import MaxNLocator
 
-from simbi.viz.utility import get_field_str
+from simbi.simulation.problem import ConfigError
+from simbi.viz.utility import get_field_str, normalization_label
 
 from .config import FigureConfig
+from .styling.theme import ThemeConfig
 from .types import RenderResult
 
 LABEL_MAP = {
@@ -25,7 +27,8 @@ LABEL_MAP = {
 
 
 def set_title(
-    ax: Axes, fig: Figure, config: FigureConfig, time: Optional[float] = None
+    ax: Axes, fig: Figure, config: FigureConfig, time: Optional[float] = None,
+    *, time_format: str = ThemeConfig.time_format,
 ) -> None:
     """Sets the title on the appropriate object (fig or ax)."""
     title = config.title or "Simulation"
@@ -35,11 +38,10 @@ def set_title(
     if time_scale and title_time is not None:
         title_time /= time_scale
 
-    title_str = (
-        f"{title}, t={title_time:.2f} {time_units}"
-        if title_time is not None
-        else f"{title}"
-    )
+    title_str = title
+    if title_time is not None:
+        timestamp = time_format.format(title_time)
+        title_str = f"{title}, {timestamp} {time_units}".rstrip()
 
     if "polar" in ax.name:
         fig.suptitle(title_str)
@@ -81,9 +83,17 @@ def apply_axis_limits(ax: Axes, config: FigureConfig) -> None:
         ax.set_ylim(config.ylims.min, config.ylims.max)
 
 
-def apply_legend(ax: Axes) -> None:
-    """Adds a legend to the axes."""
-    ax.legend(loc="best")
+def apply_legend(ax: Axes, labels: Optional[list[str]] = None) -> None:
+    """label each legend handle in the order matplotlib draws it."""
+    handles, automatic_labels = ax.get_legend_handles_labels()
+    if labels is None:
+        labels = automatic_labels
+    elif len(labels) != len(handles):
+        raise ConfigError(
+            f"--legend-labels expected {len(handles)} labels in draw order, "
+            f"got {len(labels)}"
+        )
+    ax.legend(handles, labels, loc="best")
 
 
 # a formatting or frame failure is otherwise swallowed silently, and an
@@ -132,8 +142,10 @@ class FigureFormatter:
     the Figure orchestration code and restores single-responsibility.
     """
 
-    def __init__(self, style_config):
+    def __init__(self, style_config, *, time_format=ThemeConfig.time_format, norm=None):
         self.style = style_config
+        self.time_format = time_format
+        self.norm = normalization_label(norm)
 
     def apply_figure_formatting(
         self,
@@ -175,7 +187,7 @@ class FigureFormatter:
         """
         # title and time
         time = getattr(first_data, "time", None)
-        set_title(main_ax, fig, self.style, time)
+        set_title(main_ax, fig, self.style, time, time_format=self.time_format)
 
         results = [entry for entry in rendered_artists if entry is not None]
 
@@ -186,10 +198,8 @@ class FigureFormatter:
 
         derived_ylabel = None
         label_set = list(set(labels))
-        use_legend_from_metadata = len(label_set) > 1
         if len(label_set) == 1:
             derived_ylabel = get_field_str(label_set[0])
-            show_legend = False
 
         # determine axis labels. with no derived label a 1D plot shows a legend
         # and leaves the y axis unlabeled
@@ -217,6 +227,8 @@ class FigureFormatter:
         # not halt the render -- but an unlabeled axis shipped as a success is
         # a defect, and it is the silence that lets one ship
         try:
+            if self.norm and labels:
+                ylabel = f"{ylabel} ({self.norm})" if ylabel else self.norm
             apply_axis_labels(main_ax, self.style, xlabel, ylabel)
         except Exception as exc:
             warn_once(
@@ -262,28 +274,14 @@ class FigureFormatter:
                 f"colorbar:{type(exc).__name__}", f"colorbar failed: {exc}"
             )
 
-        # a legend describes line-like artists; a field render is described by
-        # its colorbar instead
-        has_line_like = any(
-            result.labels
-            or "line" in result.artists
-            or "lines" in result.artists
-            for result in results
-        )
-
-        try:
-            # apply legend when:
-            # - explicitly requested via metadata (multiple labels)
-            # - or has line-like artists and show_legend is True
-            should_show_legend = use_legend_from_metadata or (
-                show_legend and has_line_like
-            )
-
-            # but not when the single label was used as the ylabel
-            if should_show_legend and len(label_set) > 1:
-                apply_legend(main_ax)
-        except Exception as exc:
-            warn_once(f"legend:{type(exc).__name__}", f"legend failed: {exc}")
+        custom_labels = self.style.legend_labels
+        if len(label_set) > 1 or (show_legend and custom_labels is not None):
+            try:
+                apply_legend(main_ax, custom_labels)
+            except ConfigError:
+                raise
+            except Exception as exc:
+                warn_once(f"legend:{type(exc).__name__}", f"legend failed: {exc}")
 
         # polygon values are flat too; use the artists to identify line plots.
         # a field with a line overlay keeps its frame.
@@ -340,6 +338,8 @@ class FigureFormatter:
 
         for slot, (artist, name) in enumerate(entries):
             label = _colorbar_label(name, field_data)
+            if label and self.norm:
+                label = f"{label} ({self.norm})"
             existing = bars.get(slot)
 
             if existing is not None:

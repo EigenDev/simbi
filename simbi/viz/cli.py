@@ -181,6 +181,11 @@ def setup_parser(parser: argparse.ArgumentParser) -> None:
     )
 
     # =========================================================================
+    parser.add_argument(
+        "--linestyles", nargs="+", choices=["solid", "dashed", "dashdot", "dotted"],
+        help="one line style per file for a line overlay",
+    )
+
     # file filtering
     # =========================================================================
     parser.add_argument(
@@ -396,6 +401,13 @@ def setup_parser(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--xlabel", default=None, help="x axis label")
     parser.add_argument("--ylabel", default=None, help="y axis label")
+    parser.add_argument(
+        "--legend-labels",
+        nargs="+",
+        metavar="LABEL",
+        help="one label per legend entry in draw order (overlays use file order, "
+        "then field order). quote labels containing spaces.",
+    )
     parser.add_argument(
         "--xscale",
         choices=["linear", "log", "symlog", "asinh"],

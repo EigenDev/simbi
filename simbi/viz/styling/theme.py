@@ -42,6 +42,8 @@ class ThemeConfig:
     polar_style: dict[str, Any] = field(default_factory=dict)
     colorbar_style: dict[str, Any] = field(default_factory=dict)
     use_tex: bool = False
+    font_serif: str | None = None
+    time_format: str = "t={:.2f}"
     # background colors
     background_colors: dict[str, str] = field(
         default_factory=lambda: {
@@ -89,11 +91,6 @@ class ThemeConfig:
         self, nfiles: int = 1, nfields: int = 1, overlay_mode: bool = False
     ) -> dict:
         """The matplotlib settings this theme asks for.
-
-        These are handed to a style context around the drawing, never pushed
-        into the global rcParams: a theme mutated into the global state
-        outlives the figure it was chosen for and restyles every later figure
-        in the same session.
 
         Args:
             nfiles: number of files being plotted
@@ -145,7 +142,7 @@ class ThemeConfig:
                 # + cycler(marker=markers)
             )
 
-        return {
+        settings = {
             # font settings
             "font.family": self.font_family,
             "font.size": self.font_size,
@@ -165,6 +162,11 @@ class ThemeConfig:
             # text rendering settings
             "text.usetex": self.use_tex,
         }
+
+        if self.font_serif:
+            settings["font.serif"] = [self.font_serif]
+            settings["figure.titlesize"] = self.title_size
+        return settings
 
     def style_axis(self, ax):
         """Apply styling to a specific axis"""

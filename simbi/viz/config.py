@@ -29,6 +29,7 @@ class FigureConfig(BaseModel):
     ylims: Optional[Bounds] = None
     xlabel: Optional[str] = None
     ylabel: Optional[str] = None
+    legend_labels: Optional[list[str]] = None
     xscale: Literal["linear", "log", "symlog", "asinh"] = "linear"
     yscale: Literal["linear", "log", "symlog", "asinh"] = "linear"
     title: Optional[str] = None

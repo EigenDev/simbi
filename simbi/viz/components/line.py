@@ -25,6 +25,7 @@ class LinePlotProps(ComponentProps):
     """Properties for a *single* line plot component."""
 
     label: Optional[str] = None
+    linestyle: Optional[str] = None
     linewidth: float = 2.0
     marker: Optional[str] = None
     marker_size: float = 6.0
@@ -68,6 +69,8 @@ def _create_line_style(props: LinePlotProps) -> dict[str, Any]:
         "linewidth": props.linewidth,
         "alpha": props.alpha,
     }
+    if props.linestyle is not None:
+        style["linestyle"] = props.linestyle
     if props.marker:
         style["marker"] = props.marker
         style["markersize"] = props.marker_size

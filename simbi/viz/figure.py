@@ -27,6 +27,7 @@ from matplotlib.animation import FuncAnimation
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure as MplFigure
 
+from simbi.simulation.problem import ConfigError
 from simbi.viz.components.coord_binning import CoordinateProfileComponent
 from simbi.viz.components.time_series import TimeSeriesPlotComponent
 
@@ -46,7 +47,6 @@ _warn_once = formatting.warn_once
 # a checkpoint can be short or truncated and cost one frame, but a run of failed
 # frames is a movie frozen from that point on, written out with a zero exit code
 MAX_CONSECUTIVE_FRAME_FAILURES = 10
-
 
 
 class Figure:
@@ -85,7 +85,15 @@ class Figure:
         if formatter is not None:
             self.formatter = formatter
         else:
-            self.formatter = formatting.FigureFormatter(self.config.figure)
+            self.formatter = formatting.FigureFormatter(
+                self.config.figure,
+                time_format=self.config.theme.time_format,
+                norm=(
+                    self.config.plot.norm
+                    if self.config.plot.plot_type in ("line", "multidim")
+                    else None
+                ),
+            )
 
     def styled(self):
         """Draw under this figure's theme.
@@ -102,6 +110,8 @@ class Figure:
 
         import matplotlib.style
 
+        if "font.serif" in self.theme_rc:
+            return matplotlib.style.context(self.theme_rc)
         return matplotlib.style.context(["default", self.theme_rc])
 
     def add_component(self, component: Component, data: Any = None):
@@ -394,6 +404,8 @@ class Figure:
         try:
             self.draw_frame(build(file_path), full=full, file_path=file_path)
             self._frame_failures = 0
+        except ConfigError:
+            raise
         except Exception as exc:
             self._frame_failures += 1
             _warn_once("frame-update", f"animation frame failed: {exc}")
@@ -528,6 +540,8 @@ class Figure:
                 ylabel=None,
                 show_legend=True,
             )
+        except ConfigError:
+            raise
         except Exception as exc:
             # a silent formatting failure ships an unlabeled plot as a success
             _warn_once(
@@ -550,6 +564,7 @@ class Figure:
             self.fig,
             self.config.figure,
             getattr(first_data, "time", None),
+            time_format=self.config.theme.time_format,
         )
 
         # a mesh whose vertices moved is rebuilt rather than refilled, so the

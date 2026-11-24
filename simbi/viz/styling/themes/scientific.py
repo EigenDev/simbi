@@ -2,9 +2,12 @@ from ..theme import ThemeConfig
 
 scientific_theme = ThemeConfig(
     # text styling
-    font_family="Times New Roman",
+    font_family="serif",
+    font_serif="Times New Roman",
+    use_tex=True,
     font_size=10,
-    title_size=12,
+    title_size=10,
+    time_format="$t = {:g}$",
     label_size=10,
     text_color="black",
     # line styling
@@ -19,6 +22,4 @@ scientific_theme = ThemeConfig(
     # figure styling
     fig_size=(6, 4.5),  # standard figure size for publications
     dpi=300,
-    # # LaTeX settings
-    use_tex=True,
 )

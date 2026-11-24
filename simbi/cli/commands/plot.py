@@ -8,6 +8,7 @@ import sys
 from argparse import Namespace, _SubParsersAction
 from typing import Optional
 
+from simbi.simulation.problem import ConfigError
 from simbi.viz import (
     config_from_args,
     handle_generate_config,
@@ -83,6 +84,7 @@ def execute(args: Namespace, _: Optional[list] = None) -> None:
         "fields",
         "save_as",
         "setup",
+        "legend_labels",
         "theme",
         "plot_type",
         "frame_rate",
@@ -130,6 +132,11 @@ def execute(args: Namespace, _: Optional[list] = None) -> None:
     if is_overlay and is_animation:
         print("Error: --overlay and --animate are mutually exclusive")
         sys.exit(1)
+
+    if getattr(args, "linestyles", None) and (not is_overlay or plot_type != "line"):
+        raise ConfigError("--linestyles requires a line plot with --overlay")
+    if len(args.files) > 1 and not (is_overlay or is_animation or plot_type == "time_series"):
+        raise ConfigError("multiple checkpoints require --overlay or --animate for this plot")
 
     if tracers_only:
         api.plot_tracers(

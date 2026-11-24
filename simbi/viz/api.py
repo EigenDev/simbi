@@ -11,6 +11,8 @@ from typing import Optional, Sequence
 import matplotlib.pyplot as plt
 import numpy as np
 
+from simbi.simulation.problem import ConfigError
+
 from .components import (
     CoordinateProfileComponent,
     CoordinateProfileProps,
@@ -34,7 +36,7 @@ from .pipeline.coord_binning import create_coordinate_profile_data
 from .pipeline.time_series import create_time_series_data
 from .pipeline.transforms import _compose_pcolormesh, _compose_polygons
 from .types import CoordSystem, FieldData, PolygonData
-from .utility import get_tracer_field_str
+from .utility import get_field_str, get_tracer_field_str, normalization_label
 
 
 # colormaps handed to successive panels of a shared chart. two quantities that
@@ -254,8 +256,9 @@ def plot_tracers(
             cmap=cmap,
         )
         assert figure.fig is not None
-        colorbar = figure.fig.colorbar(mesh, ax=ax)
-        colorbar.set_label(label)
+        with figure.styled():
+            colorbar = figure.fig.colorbar(mesh, ax=ax)
+            colorbar.set_label(label)
     elif tracer_render == "scatter":
         overlay_tracers(
             ax,
@@ -275,7 +278,8 @@ def plot_tracers(
     if chart.projection == "cartesian":
         ax.set_aspect("equal")
     if config.figure.title:
-        ax.set_title(config.figure.title)
+        with figure.styled():
+            ax.set_title(config.figure.title)
 
     if save_as:
         figure.save(save_as)
@@ -852,6 +856,19 @@ def plot_time_series(
     return figure
 
 
+def overlay_file_labels(files: Sequence[str]) -> list[str]:
+    """identify each checkpoint by its shortest distinguishing path suffix."""
+    paths = [Path(file).absolute() for file in files]
+    labels = []
+    for path in paths:
+        others = [other for other in paths if other != path]
+        depth = 1
+        while any(other.parts[-depth:] == path.parts[-depth:] for other in others):
+            depth += 1
+        labels.append(str(Path(*path.parts[-depth:]).with_suffix("")))
+    return labels
+
+
 def plot_overlay(
     config: VisualizationConfig,
     files: Sequence[str],
@@ -901,12 +918,25 @@ def plot_overlay(
     if figure.fig is None:
         raise RuntimeError("figure not initialized")
 
+    linestyles = kwargs.get("linestyles")
+    if linestyles is not None and len(linestyles) != len(files):
+        raise ConfigError("--linestyles requires one style per overlay file")
+
+    if len(fields) == 1:
+        ylabel = get_field_str(fields[0])
+        norm = normalization_label(config.plot.norm)
+        if norm:
+            ylabel = f"{ylabel} ({norm})"
+        ylabel = config.figure.ylabel or ylabel
+        figure.axes["main"].set_ylabel(ylabel)
+
     # iterate through files and add each as a separate line
-    for file_path in files:
+    styles = ("-", "--", "-.", ":")
+    labels = overlay_file_labels(files)
+    for ii, (file_path, file_label) in enumerate(zip(files, labels)):
         sim_data = load_data(file_path)
         plot_data = create_plot_data(sim_data, fields, config)
-
-        file_label = Path(file_path).stem
+        linestyle = linestyles[ii] if linestyles is not None else styles[ii % len(styles)]
 
         for field_data in plot_data.fields:
             if field_data.ndim != 1:
@@ -914,14 +944,10 @@ def plot_overlay(
 
             # create a new component for each file's data
             base_props = _get_props(component_props, "line", LinePlotProps)
-            # override label to include file identifier
-            props = LinePlotProps(
-                label=f"{field_data.name} ({file_label})",
-                linewidth=base_props.linewidth,
-                marker=base_props.marker,
-                marker_size=base_props.marker_size,
-                alpha=base_props.alpha,
-            )
+            props = base_props.model_copy(update={
+                "label": f"{get_field_str(field_data.name)} ({file_label})",
+                "linestyle": linestyle,
+            })
             component = LinePlotComponent(props)
             component.initialize(figure.fig, figure.axes["main"])
             figure.add_component(component, field_data)

@@ -2,6 +2,7 @@ from typing import Optional, Sequence
 
 from simbi.reader.adapter import SimData
 from simbi.reader.computation import FieldComputationError
+from simbi.simulation.problem import ConfigError
 
 from ..config import VisualizationConfig
 from ..types import CoordSystem, FieldData, PlotData
@@ -174,7 +175,9 @@ def create_plot_data(
                     raise ValueError(
                         f"--norm must be a number, 'max', or 'min'; got '{norm}'"
                     )
-            return d if d != 0.0 else 1.0
+            if not np.isfinite(d) or d == 0.0:
+                raise ConfigError(f"--norm {norm} requires a finite, nonzero divisor")
+            return d
 
         sliced_fields = [
             fd.model_copy(update={"values": fd.values / _denom(fd.values)})
