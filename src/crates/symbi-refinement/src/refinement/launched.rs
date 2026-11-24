@@ -34,7 +34,7 @@ use symbi_hydro::regime::Regime;
 use symbi_sim::atlas::{AuditAt, ExchangePoint, FinePoint, TileId};
 use symbi_sim::decomp::{HaloTransport, drain_devices, plan_cons_fields, plan_fields};
 use symbi_sim::driver::advance_clock;
-use symbi_sim::step_transaction::{AttemptOp, AttemptReply, RootStep, ScopedAttempt, StepHalt, take_root_step};
+use symbi_sim::step_transaction::{AttemptOp, AttemptReply, RootStep, ScopedAttempt, take_root_step};
 use symbi_sim::hydro_ops::scan_c2p_errors;
 use symbi_sim::plan_exchange::{AuditError, PlanExchange, PlanRole, StagingFault, audit_plans};
 use symbi_sim::state::FieldStore;
@@ -1864,13 +1864,8 @@ where
         let dt = match step {
             RootStep::Accepted { dt } => dt,
             // the halted step left every level of every tile at its entry, on every worker alike
-            RootStep::Halted(StepHalt::Guard(failure)) => {
-                report.halt = Some(symbi_sim::worker::guard_failure(fabric, failure, &base.injection, deadline)?);
-                report.halt_from_step = true;
-                break;
-            }
-            RootStep::Halted(StepHalt::Timestep { detail, .. } | StepHalt::Unrecoverable { detail }) => {
-                report.halt = Some(detail);
+            RootStep::Halted(halt) => {
+                report.halt = Some(symbi_sim::worker::halted_step_cause(fabric, halt, &base.injection, deadline)?);
                 report.halt_from_step = true;
                 break;
             }

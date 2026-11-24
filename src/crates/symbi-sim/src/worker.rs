@@ -2380,6 +2380,23 @@ pub fn agree_worker_timestep<L: Link>(
     }
 }
 
+/// the cause a halted root step leaves in the report of every worker's march. a step the retry
+/// guard ended waits for every worker to reach the guard's decision, a session with a worker
+/// gone ending through the abort path; a step whose timestep can no longer advance the clock
+/// and a step that panicked name their own cause
+pub fn halted_step_cause<L: Link>(
+    fabric: &mut Fabric<L>,
+    halt: crate::step_transaction::StepHalt,
+    injection: &Injection,
+    deadline: Duration,
+) -> Result<String, WorkerError> {
+    use crate::step_transaction::StepHalt;
+    match halt {
+        StepHalt::Guard(failure) => guard_failure(fabric, failure, injection, deadline),
+        StepHalt::Timestep { detail, .. } | StepHalt::Unrecoverable { detail } => Ok(detail),
+    }
+}
+
 pub fn guard_failure<L: Link>(
     fabric: &mut Fabric<L>,
     failure: crate::retry_guard::RetryGuardFailure,
@@ -2917,16 +2934,8 @@ where
         let dt = match step {
             crate::step_transaction::RootStep::Accepted { dt } => dt,
             // the halted step left every store at its entry, on every worker alike
-            crate::step_transaction::RootStep::Halted(crate::step_transaction::StepHalt::Guard(failure)) => {
-                report.halt = Some(guard_failure(fabric, failure, &cfg.injection, deadline)?);
-                report.halt_from_step = true;
-                break;
-            }
-            crate::step_transaction::RootStep::Halted(
-                crate::step_transaction::StepHalt::Timestep { detail, .. }
-                | crate::step_transaction::StepHalt::Unrecoverable { detail },
-            ) => {
-                report.halt = Some(detail);
+            crate::step_transaction::RootStep::Halted(halt) => {
+                report.halt = Some(halted_step_cause(fabric, halt, &cfg.injection, deadline)?);
                 report.halt_from_step = true;
                 break;
             }
@@ -3471,13 +3480,8 @@ where
         let dt = match step {
             crate::step_transaction::RootStep::Accepted { dt } => dt,
             // the halted step left every store at its entry, on every worker alike
-            crate::step_transaction::RootStep::Halted(crate::step_transaction::StepHalt::Guard(failure)) => {
-                report.halt = Some(guard_failure(fabric, failure, &cfg.injection, deadline)?);
-                report.halt_from_step = true;
-                break;
-            }
-            crate::step_transaction::RootStep::Halted(crate::step_transaction::StepHalt::Timestep { detail, .. } | crate::step_transaction::StepHalt::Unrecoverable { detail }) => {
-                report.halt = Some(detail);
+            crate::step_transaction::RootStep::Halted(halt) => {
+                report.halt = Some(halted_step_cause(fabric, halt, &cfg.injection, deadline)?);
                 report.halt_from_step = true;
                 break;
             }
