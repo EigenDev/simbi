@@ -155,7 +155,7 @@ def test_two_workers_seed_the_schwarzschild_box_from_their_own_cells_and_faces(t
     done = _go("launch", pointwise, tmp_path / "displaced", "--layout", str(two), "--explain-plan", "--max-steps", "1", *flags, env=env)
     _owned(done, {0: [(CUT, N, N)], 1: [(N - CUT, N, N)]})
     displaced = _only(tmp_path / "displaced", "*000_000*.h5")
-    with pytest.raises(AssertionError, match="magnetic/B1/data differs"):
+    with pytest.raises(AssertionError, match="conserved/b1 differs"):
         _same(displaced, opening, f"{precision}: the opening checkpoint with the upper worker's field one index off")
     off = _weighted_divergence(displaced, MASS).max()
     print(f"CURVED SEED {precision}: steps {steps}, seeded divergence {seeded:e}, displaced {off:e}, bound {4.0 * epsilon:e}")
