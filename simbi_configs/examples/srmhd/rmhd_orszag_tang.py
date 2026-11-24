@@ -4,7 +4,6 @@
 # the orszag-tang vortex test case.
 # =============================================================================
 import math
-from functools import partial
 from typing import Annotated
 
 from pydantic import model_validator
@@ -17,11 +16,8 @@ from simbi.types import (
     Regime,
     Solver,
 )
-from simbi.types.typing import (
-    GasStateGenerator,
-    InitialStateType,
-    StaggeredBFieldGenerator,
-)
+from simbi.simulation.cellwise import magnetized_state_from_points
+from simbi.types.typing import InitialStateType
 
 # domain constants
 XMIN = 0.0
@@ -104,61 +100,44 @@ class OrszagTang(SimbiProblem):
         """sound speed parameter."""
         return (self.adiabatic_index - 1.0) / self.adiabatic_index
 
+    def cell_state(self, ii: int, jj: int) -> tuple[float, float, float, float, float]:
+        """the gas of cell (ii, jj): rho = gamma^2 and p = gamma, with the v0-scaled vortex
+        sampled at the cell center"""
+        ni, nj, _ = self.resolution
+        xbounds, ybounds = self.bounds[0], self.bounds[1]
+        dx = (xbounds[1] - xbounds[0]) / ni
+        dy = (ybounds[1] - ybounds[0]) / nj
+        x = xbounds[0] + (ii + 0.5) * dx
+        y = ybounds[0] + (jj + 0.5) * dy
+        vx = -self.v0 * math.sin(2.0 * math.pi * y)
+        vy = +self.v0 * math.sin(2.0 * math.pi * x)
+        return (float(self.adiabatic_index) ** 2, vx, vy, 0.0, float(self.adiabatic_index))
+
+    def face_field(self, component: int, ii: int, jj: int) -> float:
+        """one magnetic component at its staggered point (ii, jj). bx lives on the x-face and
+        samples the transverse y at the cell center (jj + 0.5), by lives on the y-face and
+        samples x at the cell center, so the discrete field keeps the vortex's 180-degree
+        point symmetry about the domain center and stays aligned with the cell-centered
+        velocity. each depends on the transverse coordinate alone, so the discrete divergence
+        is zero. bz is zero."""
+        ni, nj, _ = self.resolution
+        xbounds, ybounds = self.bounds[0], self.bounds[1]
+        dx = (xbounds[1] - xbounds[0]) / ni
+        dy = (ybounds[1] - ybounds[0]) / nj
+        if component == 0:
+            y = ybounds[0] + (jj + 0.5) * dy
+            return -self.b0 * math.sin(2.0 * math.pi * y)
+        if component == 1:
+            x = xbounds[0] + (ii + 0.5) * dx
+            return +self.b0 * math.sin(4.0 * math.pi * x)
+        return 0.0
+
+    def initial_primitive_cell(self):
+        return self.cell_state
+
+    def initial_magnetic_face(self):
+        return self.face_field
+
     def initial_primitive_state(self) -> InitialStateType:
-        """generate initial primitive state for orszag-tang vortex."""
-
-        def gas_state() -> GasStateGenerator:
-            ni, nj, nk = self.resolution
-            xbounds = self.bounds[0]
-            ybounds = self.bounds[1]
-
-            p0 = float(self.adiabatic_index)
-            rho0 = float(self.adiabatic_index) ** 2
-            v0 = self.v0
-
-            dx = (xbounds[1] - xbounds[0]) / ni
-            dy = (ybounds[1] - ybounds[0]) / nj
-
-            for kk in range(nk):
-                for jj in range(nj):
-                    y = ybounds[0] + (jj + 0.5) * dy
-                    for ii in range(ni):
-                        x = xbounds[0] + (ii + 0.5) * dx
-
-                        vx = -v0 * math.sin(2.0 * math.pi * y)
-                        vy = +v0 * math.sin(2.0 * math.pi * x)
-
-                        yield (rho0, vx, vy, 0.0, p0)
-
-        def b_field(bn: str) -> StaggeredBFieldGenerator:
-            ni, nj, nk = self.resolution
-            xbounds = self.bounds[0]
-            ybounds = self.bounds[1]
-
-            dx = (xbounds[1] - xbounds[0]) / ni
-            dy = (ybounds[1] - ybounds[0]) / nj
-            b0 = self.b0
-
-            for kk in range(nk + (bn == "bz")):
-                for jj in range(nj + (bn == "by")):
-                    for ii in range(ni + (bn == "bx")):
-                        if bn == "bx":
-                            # bx lives on the x-face: sample the transverse y at
-                            # the cell center (jj+0.5), so the discrete field is
-                            # symmetric about the domain center. sampling y at the
-                            # edge (jj*dy) breaks the OT 180-degree point symmetry
-                            # and misaligns b against the cell-centered velocity.
-                            y = ybounds[0] + (jj + 0.5) * dy
-                            yield -b0 * math.sin(2.0 * math.pi * y)
-                        elif bn == "by":
-                            # by lives on the y-face: transverse x at the cell center.
-                            x = xbounds[0] + (ii + 0.5) * dx
-                            yield +b0 * math.sin(4.0 * math.pi * x)
-                        else:
-                            yield 0.0
-
-        bx_gen = partial(b_field, "bx")
-        by_gen = partial(b_field, "by")
-        bz_gen = partial(b_field, "bz")
-
-        return (gas_state, bx_gen, by_gen, bz_gen)
+        """the whole grid's generators, built from the cell and the face functions"""
+        return magnetized_state_from_points(self.resolution[:2], self.cell_state, self.face_field)

@@ -2404,8 +2404,8 @@ fn owned_tile_boxes(cfg: &Config, launch: &WorkerLaunch) -> Result<Vec<(usize, V
 
 /// why a worker of this run walks the config's whole-grid iterators, or `None` where it asks
 /// the config for the cells and faces of its own tiles: a newtonian hydro run whose config
-/// states its initial state cell by cell, or a flat newtonian mhd run in double precision
-/// whose config also states its field point by point (`facewise`), with no consumer of the
+/// states its initial state cell by cell, or a flat newtonian or relativistic mhd run in
+/// double precision whose config also states its field point by point (`facewise`), with no consumer of the
 /// whole grid's rows. `narrow` is a worker holding its fields in single precision. a device
 /// worker takes the owned cells where SIMBI_OWNED_CELLS_DEVICE=1 asks for them
 /// (`device_tiles_walk_the_iterator`)
@@ -2419,7 +2419,7 @@ fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool, narrow: b
     }
     match cfg.regime.as_str() {
         "newtonian" => {}
-        "nmhd" => {
+        "nmhd" | "rmhd" => {
             if !facewise {
                 return Some("the config states its magnetic field as iterators over the whole grid");
             }
@@ -2430,7 +2430,7 @@ fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool, narrow: b
                 return Some("single-precision tiles narrow the whole grid's rows and faces");
             }
         }
-        _ => return Some("a regime beyond newtonian hydro and newtonian mhd"),
+        _ => return Some("a regime beyond newtonian hydro and adiabatic mhd"),
     }
     if cfg.refinement_enabled {
         return Some("a refined run: its levels seed from the whole grid's rows");

@@ -2,7 +2,8 @@
 # test_launch_initial_field.py
 #
 # the initial state of a launched magnetized run whose config states its gas
-# cell by cell and its field point by point: the newtonian orszag-tang vortex.
+# cell by cell and its field point by point: the orszag-tang vortex, newtonian
+# and relativistic.
 # every worker evaluates the cells and the staggered points of the tiles it
 # owns and leaves the config's whole-grid factory uncalled:
 # - two and four workers under uneven cuts and a permuted owner map, several
@@ -33,7 +34,7 @@ import numpy as np
 import pytest
 
 from simbi.simulation.tests import parity_harness as ph
-from simbi.simulation.tests.test_launch import MHD_SCRIPT, _same_state
+from simbi.simulation.tests.test_launch import _same_state
 
 pytestmark = [pytest.mark.simulation, ph.cpu_only]
 
@@ -50,16 +51,30 @@ STATE = re.compile(
 FIELD = re.compile(r"SIMBI initial field: worker=(\d+)/\d+ source=(\S+) points_evaluated=(\d+) points_retained=(\d+) owned_points=(\d+) global_points=(\d+)")
 FACTORY = re.compile(r"SIMBI initial factory: worker=(\d+)/\d+")
 
+# the two vortices: the config's module and class, and its uniform density and pressure as the
+# nested loops state them
+VORTEX = {
+    "nmhd": ("simbi_configs.examples.newtonian.nmhd_orszag_tang", "NewtonianOrszagTang", "25.0 / (36.0 * math.pi)", "5.0 / (12.0 * math.pi)"),
+    "rmhd": ("simbi_configs.examples.srmhd.rmhd_orszag_tang", "OrszagTang", "float(self.adiabatic_index) ** 2", "float(self.adiabatic_index)"),
+}
+REGIMES = sorted(VORTEX)
+
+
+def _script(regime: str) -> str:
+    """the vortex's own config file, its gas stated cell by cell and its field point by point"""
+    return VORTEX[regime][0].replace(".", "/") + ".py"
+
+
 # the vortex as whole-grid iterators in nested loops, the statement the cell and face functions
 # replaced: an independent walk of the same formulas
 ITERATORS = """
 import math
 from functools import partial
 
-from simbi_configs.examples.newtonian.nmhd_orszag_tang import NewtonianOrszagTang
+from MODULE import CLASS
 
 
-class IteratedOrszagTang(NewtonianOrszagTang):
+class IteratedOrszagTang(CLASS):
     def initial_primitive_cell(self):
         return None
 
@@ -70,8 +85,8 @@ class IteratedOrszagTang(NewtonianOrszagTang):
         def gas_state():
             ni, nj, nk = self.resolution
             xbounds, ybounds = self.bounds[0], self.bounds[1]
-            rho0 = 25.0 / (36.0 * math.pi)
-            p0 = 5.0 / (12.0 * math.pi)
+            rho0 = RHO0
+            p0 = P0
             v0 = self.v0
             dx = (xbounds[1] - xbounds[0]) / ni
             dy = (ybounds[1] - ybounds[0]) / nj
@@ -121,7 +136,7 @@ import json
 import os
 import sys
 
-from simbi_configs.examples.newtonian.nmhd_orszag_tang import NewtonianOrszagTang
+from MODULE import CLASS
 
 COUNTS = {"cell_calls": 0, "point_calls": [0, 0, 0], "factory_calls": 0}
 WORKER = int(sys.argv[sys.argv.index("--worker") + 1]) if "--worker" in sys.argv else None
@@ -135,7 +150,7 @@ def report():
             json.dump({**COUNTS, "worker": WORKER}, out)
 
 
-class CountedOrszagTang(NewtonianOrszagTang):
+class CountedOrszagTang(CLASS):
     def counted_cell(self, ii, jj):
         COUNTS["cell_calls"] += 1
         return self.cell_state(ii, jj)
@@ -168,11 +183,21 @@ def _files(out: Path) -> tuple[Path, Path]:
     return first[0], last[0]
 
 
+def _written(template: str, regime: str, path: Path) -> Path:
+    """a script template written for one vortex"""
+    module, name, rho0, p0 = VORTEX[regime]
+    path.write_text(template.replace("MODULE", module).replace("CLASS", name).replace("RHO0", rho0).replace("P0", p0))
+    return path
+
+
+@pytest.fixture(scope="module", params=REGIMES)
+def regime(request) -> str:
+    return request.param
+
+
 @pytest.fixture(scope="module")
-def iterated(tmp_path_factory) -> Path:
-    script = tmp_path_factory.mktemp("iterated") / "iterated_orszag_tang.py"
-    script.write_text(ITERATORS)
-    return script
+def iterated(tmp_path_factory, regime: str) -> Path:
+    return _written(ITERATORS, regime, tmp_path_factory.mktemp("iterated") / "iterated_orszag_tang.py")
 
 
 @pytest.fixture(scope="module")
@@ -225,8 +250,9 @@ def _divergence(path: Path) -> float:
     return float(abs(div).max() / (max(abs(b1).max(), abs(b2).max()) * max(RESOLUTION)))
 
 
-def test_workers_evaluating_their_own_cells_and_faces_publish_the_single_grids_state(tmp_path: Path, reference) -> None:
+def test_workers_evaluating_their_own_cells_and_faces_publish_the_single_grids_state(tmp_path: Path, regime: str, reference) -> None:
     initial, final = reference
+    MHD_SCRIPT = _script(regime)
     # the field varies across each cut: B1 along y through the cut at row 25, B2 along x through
     # the cut at column 17, so a tile evaluated at another tile's indices holds other values
     b1, b2 = _faces(initial)
@@ -271,9 +297,8 @@ def test_a_field_stated_as_whole_grid_iterators_is_walked_in_full_by_every_worke
     _same_state(run.final, final, "the iterated vortex on two workers")
 
 
-def _counted(tmp_path: Path, name: str, displaced: int | None = None):
-    script, counts = tmp_path / "counted_orszag_tang.py", tmp_path / f"{name}-counts"
-    script.write_text(COUNTED)
+def _counted(tmp_path: Path, regime: str, name: str, displaced: int | None = None):
+    script, counts = _written(COUNTED, regime, tmp_path / "counted_orszag_tang.py"), tmp_path / f"{name}-counts"
     counts.mkdir()
     env = {**ph.environment(), "SIMBI_TEST_COUNTS": str(counts)}
     if displaced is not None:
@@ -286,8 +311,8 @@ def _counted(tmp_path: Path, name: str, displaced: int | None = None):
     return run, state, field, by_worker
 
 
-def test_a_worker_calls_the_cell_and_face_functions_once_per_owned_point_and_no_factory(tmp_path: Path) -> None:
-    run, state, field, counts = _counted(tmp_path, "counted")
+def test_a_worker_calls_the_cell_and_face_functions_once_per_owned_point_and_no_factory(tmp_path: Path, regime: str) -> None:
+    run, state, field, counts = _counted(tmp_path, regime, "counted")
     rows, _ = _owned(run, state, field)
     assert sorted(counts) == [0, 1] and all(len(records) == 1 for records in counts.values()), f"count records by worker: {counts}"
     tiles = {0: [(27, 25), (17, 11)], 1: [(17, 25), (27, 11)]}
@@ -297,24 +322,24 @@ def test_a_worker_calls_the_cell_and_face_functions_once_per_owned_point_and_no_
     }, f"callback counts by worker: {counts}"
 
 
-def test_a_worker_evaluating_its_faces_one_index_off_is_reported(tmp_path: Path, reference) -> None:
+def test_a_worker_evaluating_its_faces_one_index_off_is_reported(tmp_path: Path, regime: str, reference) -> None:
     initial, _ = reference
-    run, state, field, counts = _counted(tmp_path, "displaced", displaced=0)
+    run, state, field, counts = _counted(tmp_path, regime, "displaced", displaced=0)
     _owned(run, state, field)
     assert counts[0][0]["point_calls"][0] > 0, "the displaced worker evaluated no face"
     with pytest.raises(ph.NumericalDisagreement) as raised:
         _same_state(_files(tmp_path / "displaced")[0], initial, "the initial state with worker 0's faces one index off")
     assert "magnetic" in str(raised.value), f"the comparison names {raised.value}"
     # the control: the same counted config, undisplaced, holds the reference's initial state
-    _counted(tmp_path, "control")
+    _counted(tmp_path, regime, "control")
     _same_state(_files(tmp_path / "control")[0], initial, "the initial state of the counted vortex")
 
 
 @pytest.mark.parametrize("workers", [1, 2, 4])
-def test_each_worker_evaluates_the_points_of_its_own_tiles_as_the_grid_grows(tmp_path: Path, workers: int) -> None:
+def test_each_worker_evaluates_the_points_of_its_own_tiles_as_the_grid_grows(tmp_path: Path, regime: str, workers: int) -> None:
     # 40 x 36 cells a worker: the grid grows along x with the worker count
     tile, resolution = (40, 36), (40 * workers, 36)
-    run, state, field = _launched(MHD_SCRIPT, tmp_path / "points", 1, workers, resolution=resolution, shape=(workers, 1))
+    run, state, field = _launched(_script(regime), tmp_path / "points", 1, workers, resolution=resolution, shape=(workers, 1))
     rows, points = _owned(run, state, field)
     assert rows == {worker: tile[0] * tile[1] for worker in range(workers)}, f"{workers} workers evaluated rows {rows}"
     assert points == {worker: sum(_points(tile)) for worker in range(workers)}, f"{workers} workers evaluated points {points}"
@@ -322,8 +347,8 @@ def test_each_worker_evaluates_the_points_of_its_own_tiles_as_the_grid_grows(tmp
     assert sum(points.values()) == sum(_points(resolution)) + (workers - 1) * tile[1]
 
 
-def test_single_precision_tiles_walk_the_whole_grid_iterators_and_say_so(tmp_path: Path) -> None:
-    run, state, field = _launched(MHD_SCRIPT, tmp_path / "narrow", 1, 2, extra=("--field-precision", "f32"), cuts=CUTS, owner=OWNER)
+def test_single_precision_tiles_walk_the_whole_grid_iterators_and_say_so(tmp_path: Path, regime: str) -> None:
+    run, state, field = _launched(_script(regime), tmp_path / "narrow", 1, 2, extra=("--field-precision", "f32"), cuts=CUTS, owner=OWNER)
     for worker in (0, 1):
         assert state[worker][0] == "whole-grid-iterator" and "single-precision tiles narrow the whole grid's rows and faces" in state[worker][5], f"worker {worker}: {state[worker]}"
         assert field[worker][0] == "whole-grid-iterator", f"worker {worker}: {field[worker]}"
