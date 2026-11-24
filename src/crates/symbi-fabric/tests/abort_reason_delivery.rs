@@ -64,3 +64,41 @@ fn a_reason_within_the_bound_arrives_whole() {
     let reason = "the session does not start";
     assert_eq!(reason_seen_by_the_peer(reason), reason);
 }
+
+/// three fabrics in one process, every pair joined by its own socket pair
+fn three_connected() -> Vec<Fabric<TcpLink>> {
+    let links: Vec<TcpLink> = (0..3).map(|me| TcpLink::new(WorkerId(me), 3, BOUND)).collect();
+    for (low, high) in [(0usize, 1usize), (0, 2), (1, 2)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dialed = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        links[low].attach(WorkerId(high as u32), accepted).unwrap();
+        links[high].attach(WorkerId(low as u32), dialed).unwrap();
+    }
+    links
+        .into_iter()
+        .enumerate()
+        .map(|(me, link)| Fabric::new(link, WorkerId(me as u32), SessionId(7), 3, 1, &[], vec![vec![0], vec![0], vec![0]]))
+        .collect()
+}
+
+// one worker states its reason and leaves; a second, having heard it, leaves without a word.
+// the third, whose links hold the reason from one peer and a closed stream from the other, ends
+// on the reason, whichever of the two peers its link reads first
+#[test]
+fn a_stated_reason_outranks_another_peers_closed_stream() {
+    let reason = "the seed of this worker's tiles failed";
+    for (stating, silent, waiting) in [(1usize, 2usize, 0usize), (1, 0, 2), (2, 0, 1), (0, 1, 2)] {
+        let mut fabrics: Vec<Option<Fabric<TcpLink>>> = three_connected().into_iter().map(Some).collect();
+        let mut leaving = fabrics[stating].take().unwrap();
+        leaving.abort(reason);
+        drop(leaving);
+        drop(fabrics[silent].take());
+        std::thread::sleep(Duration::from_millis(100));
+        let mut left = fabrics[waiting].take().unwrap();
+        match left.service() {
+            Err(FabricError::PeerAborted { peer, detail, .. }) => assert_eq!((peer, detail.as_str()), (WorkerId(stating as u32), reason)),
+            other => panic!("with worker {stating} stating its reason and worker {silent} closing, worker {waiting} saw {other:?}"),
+        }
+    }
+}

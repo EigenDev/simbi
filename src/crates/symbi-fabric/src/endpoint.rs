@@ -979,7 +979,12 @@ impl<L: Link> Fabric<L> {
         // every round that took a frame, up to `SERVICE_ROUNDS` rounds, so the frames a peer
         // sent together are taken in one call and the caller's deadline check stays in reach
         for _ in 0..SERVICE_ROUNDS {
-            self.tolerating_done(|link| link.drive(self.me))?;
+            if let Err(closed) = self.tolerating_done(|link| link.drive(self.me)) {
+                return Err(match closed {
+                    FabricError::Disconnected { .. } => self.reason_stated_beside(closed),
+                    other => other,
+                });
+            }
             if self.blocks.staged.is_some() {
                 return Ok(());
             }
@@ -1020,6 +1025,34 @@ impl<L: Link> Fabric<L> {
             }
         }
         Ok(())
+    }
+
+    /// the error a session ends on when a peer's stream has closed: the reason another peer
+    /// stated before leaving, where the link holds one whole, and the closed stream otherwise.
+    /// a worker that ends on a peer's word closes its own streams without one, so the worker
+    /// that failed is the one whose reason every other worker reports
+    fn reason_stated_beside(&mut self, closed: FabricError) -> FabricError {
+        for _ in 0..SERVICE_ROUNDS {
+            let mut taken = false;
+            loop {
+                let mut inbox = std::mem::take(&mut self.inbox);
+                let handled = match self.link.poll(self.me, &mut inbox) {
+                    Ok(Some((from, header))) => Some(self.handle(from, header, &inbox)),
+                    _ => None,
+                };
+                self.inbox = inbox;
+                match handled {
+                    Some(Err(stated @ FabricError::PeerAborted { .. })) => return stated,
+                    Some(_) => taken = true,
+                    None => break,
+                }
+            }
+            if !taken {
+                break;
+            }
+            let _ = self.link.drive(self.me);
+        }
+        closed
     }
 
     /// run a link operation; a disconnect from a peer that has already sent Done is the

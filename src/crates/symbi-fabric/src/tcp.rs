@@ -583,12 +583,17 @@ impl Link for TcpLink {
     fn drive(&self, _me: WorkerId) -> Result<(), FabricError> {
         let mut peers = self.peers.borrow_mut();
         let mut stats = self.stats.borrow_mut();
+        // every peer is driven before the first failure is reported: the frames the others
+        // sent, a stated reason among them, are whole in their inboxes beside a closed stream
+        let mut failed = None;
         for (idx, peer) in peers.iter_mut().enumerate() {
             if let Some(peer) = peer.as_mut() {
-                Self::drive_peer(WorkerId(idx as u32), peer, &mut stats)?;
+                if let Err(e) = Self::drive_peer(WorkerId(idx as u32), peer, &mut stats) {
+                    failed.get_or_insert(e);
+                }
             }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 
     fn detach(&self, peer: WorkerId) {
