@@ -17,8 +17,10 @@
 # - with the config's callbacks counted in every worker process, a worker
 #   calls the cell function once per owned cell, the face function once per
 #   point of its tiles, and the whole-grid factory zero times
-# - a worker that evaluates its faces one index off publishes another initial
-#   state, and the comparison reports it
+# - a worker that evaluates its faces one index off holds another value than
+#   its neighbor on the faces of their cut, and the launch is refused naming
+#   the shared face; displaced on faces inside its own tile alone, it
+#   publishes another initial state, and the comparison reports it
 # - at a fixed cell count per worker, each worker's evaluated points equal the
 #   points of its own tiles as the grid grows with the workers
 # - single-precision tiles walk the whole-grid iterators and say so
@@ -123,13 +125,16 @@ from simbi.simulation import runner
 script, out, steps, rx, ry = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
 spec = importlib.util.spec_from_file_location("iterated", script)
 module = importlib.util.module_from_spec(spec)
+sys.modules["iterated"] = module
 spec.loader.exec_module(module)
 runner.run(module.IteratedOrszagTang(resolution=(rx, ry, 1), data_directory=out, checkpoint_interval=1e9), compute_mode="cpu", max_steps=steps)
 """
 
 # the vortex with its callbacks counted: every process that evaluated a cell, a point or the
 # whole-grid factory writes its counts at exit, with the launch arguments naming its worker.
-# under SIMBI_TEST_DISPLACED_WORKER that worker evaluates its field one index further along y
+# under SIMBI_TEST_DISPLACED_WORKER that worker evaluates its field one index further along y:
+# every point of it, or under SIMBI_TEST_DISPLACED_INSIDE the x faces 20 to 40 alone, which lie
+# inside the tile the worker holds beyond the cut at column 17
 COUNTED = """
 import atexit
 import json
@@ -141,6 +146,7 @@ from MODULE import CLASS
 COUNTS = {"cell_calls": 0, "point_calls": [0, 0, 0], "factory_calls": 0}
 WORKER = int(sys.argv[sys.argv.index("--worker") + 1]) if "--worker" in sys.argv else None
 DISPLACED = WORKER is not None and os.environ.get("SIMBI_TEST_DISPLACED_WORKER") == str(WORKER)
+INSIDE = "SIMBI_TEST_DISPLACED_INSIDE" in os.environ
 
 
 @atexit.register
@@ -157,7 +163,8 @@ class CountedOrszagTang(CLASS):
 
     def counted_point(self, component, ii, jj):
         COUNTS["point_calls"][component] += 1
-        return self.face_field(component, ii, jj + DISPLACED)
+        displaced = DISPLACED and (not INSIDE or (component == 0 and 20 <= ii <= 40))
+        return self.face_field(component, ii, jj + displaced)
 
     def initial_primitive_cell(self):
         return self.counted_cell
@@ -297,12 +304,17 @@ def test_a_field_stated_as_whole_grid_iterators_is_walked_in_full_by_every_worke
     _same_state(run.final, final, "the iterated vortex on two workers")
 
 
-def _counted(tmp_path: Path, regime: str, name: str, displaced: int | None = None):
+def _counted(tmp_path: Path, regime: str, name: str, displaced: int | None = None, inside: bool = False, expect_ok: bool = True):
     script, counts = _written(COUNTED, regime, tmp_path / "counted_orszag_tang.py"), tmp_path / f"{name}-counts"
     counts.mkdir()
     env = {**ph.environment(), "SIMBI_TEST_COUNTS": str(counts)}
     if displaced is not None:
         env["SIMBI_TEST_DISPLACED_WORKER"] = str(displaced)
+    if inside:
+        env["SIMBI_TEST_DISPLACED_INSIDE"] = "1"
+    if not expect_ok:
+        args = ["--max-steps", "1", "--resolution", f"{RESOLUTION[0]},{RESOLUTION[1]},1", "--checkpoint-interval", "1e9"]
+        return ph.launch(script, tmp_path / name, 2, args=args, env=env, timeout=600, cuts=CUTS, owner=OWNER, expect_ok=False), {}, {}, {}
     run, state, field = _launched(script, tmp_path / name, 1, 2, env=env, cuts=CUTS, owner=OWNER)
     by_worker: dict[int, list[dict]] = {}
     for path in counts.glob("*.json"):
@@ -324,12 +336,19 @@ def test_a_worker_calls_the_cell_and_face_functions_once_per_owned_point_and_no_
 
 def test_a_worker_evaluating_its_faces_one_index_off_is_reported(tmp_path: Path, regime: str, reference) -> None:
     initial, _ = reference
-    run, state, field, counts = _counted(tmp_path, regime, "displaced", displaced=0)
+    # every point of worker 0 displaced: the x faces of the cut at column 17 vary along y, so the
+    # two workers hold two values there and the launch is refused before its first step
+    refused, _, _, _ = _counted(tmp_path, regime, "refused", displaced=0, expect_ok=False)
+    said = " ".join(refused.stderr.replace("│", " ").split())
+    assert refused.returncode != 0 and "shared-face mismatch on bface0 across axis 0" in said, said[-2000:]
+    # the x faces inside worker 0's tile displaced: the launch runs and publishes another state
+    run, state, field, counts = _counted(tmp_path, regime, "displaced", displaced=0, inside=True)
     _owned(run, state, field)
     assert counts[0][0]["point_calls"][0] > 0, "the displaced worker evaluated no face"
     with pytest.raises(ph.NumericalDisagreement) as raised:
         _same_state(_files(tmp_path / "displaced")[0], initial, "the initial state with worker 0's faces one index off")
-    assert "magnetic" in str(raised.value), f"the comparison names {raised.value}"
+    # the first dataset the comparison meets that the displaced x faces reach: the cell field they average to
+    assert "level_0/conserved/b1 differs" in str(raised.value), f"the comparison names {raised.value}"
     # the control: the same counted config, undisplaced, holds the reference's initial state
     _counted(tmp_path, regime, "control")
     _same_state(_files(tmp_path / "control")[0], initial, "the initial state of the counted vortex")
