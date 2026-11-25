@@ -234,7 +234,8 @@ def test_a_resumed_launch_halted_before_its_first_step_names_the_checkpoints_clo
     exits = {int(worker): int(code) for worker, code in EXIT.findall(done.stdout + done.stderr)}
     assert sorted(exits) == [0, 1] and all(code != 0 for code in exits.values()), f"the workers exited {exits}"
     # no step was accepted in this launch, and the stores stand at the checkpoint's time
-    assert f"crashed — 0 steps, t = {time:.4f}" in said, f"{precision}: the summary of a halt at t = {time}:\n{said[-2000:]}"
+    # no step of this launch, at the iteration of the series the checkpoint stands at
+    assert f"crashed — 0 steps, t = {time:.4f} — iteration {step} —" in said, f"{precision}: the summary of a halt at step {step}, t = {time}:\n{said[-2000:]}"
     assert "t = 0.0000" not in said, f"{precision}: the summary names time zero:\n{said[-2000:]}"
     crashed = _only(out, "*crashed*.h5")
     assert _clock(crashed) == (step, time), f"{precision}: the crash file stands at {_clock(crashed)}"

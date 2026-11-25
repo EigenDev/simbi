@@ -2788,6 +2788,19 @@ mod initial_state_source_tests {
 }
 
 #[cfg(test)]
+mod halt_summary_tests {
+    // a run resumed at iteration 120 that halts before its first step, and one that halts
+    // seven steps in
+    #[test]
+    fn a_halt_names_the_steps_of_this_run_and_the_iteration_of_the_series() {
+        let entry = super::halt_summary(super::segment_steps(120, 120), 120, 0.375, "no timestep", "run.chkpt.crashed.h5");
+        assert_eq!(entry, "crashed — 0 steps, t = 0.3750 — iteration 120 — no timestep · state run.chkpt.crashed.h5");
+        let later = super::halt_summary(7, 120 + 7, 0.5, "the retry guard", "run.chkpt.crashed.h5");
+        assert!(later.starts_with("crashed — 7 steps, t = 0.5000 — iteration 127 — the retry guard"), "{later}");
+    }
+}
+
+#[cfg(test)]
 mod excision_scale_tests {
     use super::initial_excision_scales;
 
@@ -4039,10 +4052,7 @@ where
         // maximum signal speed fell and is not itself unsafe. asserting one diagnosis for all
         // sends every investigation down the same wrong path.
         let cause = crash_cause(c.dt_cfl, c.panic.as_deref(), c.halt.as_ref());
-        let summary = format!(
-            "crashed — {} steps, t = {:.4} — {cause} · state {crashed}",
-            c.iter, c.time,
-        );
+        let summary = halt_summary(segment_steps(start_iteration, c.iter), c.iter, c.time, &cause, &crashed);
         table.post_error(&summary);
         table.exit_frame(ExitKind::Crash, &summary);
         // every crash ends with a failing exit, so schedulers and chains read a failure signal: a
@@ -7294,12 +7304,7 @@ where
             reporter.fail(&msg);
             return Err(msg);
         }
-        let summary = format!(
-            "crashed — {} steps, t = {:.4} — {} · state {crashed}",
-            h.iter,
-            h.time,
-            crash_cause(h.dt_cfl, None, h.step.as_ref())
-        );
+        let summary = halt_summary(segment_steps(start_iteration, h.iter), h.iter, h.time, &crash_cause(h.dt_cfl, None, h.step.as_ref()), &crashed);
         reporter.fail(&summary);
         // a halted march ends with a failing exit, a timestep it could not take included
         return Err(summary);
@@ -7729,12 +7734,7 @@ where
     // the single grid does, and a halted step or a panic ends with a failing exit
     if let Some(c) = tiles.iter().find_map(|h| h.crash.as_ref()) {
         let crashed = checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Crashed));
-        let summary = format!(
-            "crashed — {} steps, t = {:.4} — {} · state {crashed}",
-            c.iter,
-            c.time,
-            crash_cause(c.dt_cfl, c.panic.as_deref(), c.halt.as_ref())
-        );
+        let summary = halt_summary(segment_steps(start_iteration, c.iter), c.iter, c.time, &crash_cause(c.dt_cfl, c.panic.as_deref(), c.halt.as_ref()), &crashed);
 
         if let Err(msg) = write_cp(&tiles, &crashed, cadence.index, Some(c.restartable())) {
             reporter.fail(&msg);
@@ -10612,7 +10612,7 @@ where
         let crashed = checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Crashed));
         write(&state, &crashed, &failure_checkpoint_metadata(cfg, cadence.index, Some(halt.restartable())))?;
         let cause = crash_cause(halt.dt_cfl, halt.panic.as_deref(), halt.step.as_ref());
-        let summary = format!("crashed — {} steps, t = {:.4} — {cause} · state {crashed}", halt.iter, halt.time);
+        let summary = halt_summary(segment_steps(start_iteration, halt.iter), halt.iter, halt.time, &cause, &crashed);
         table.post_error(&summary);
         table.exit_frame(ExitKind::Crash, &summary);
         return Err(summary);
@@ -16884,7 +16884,7 @@ fn end_launch<L: symbi_fabric::Link>(
     outcome: Result<(u64, f64, Option<String>), String>,
 ) -> Result<(), String> {
     match outcome {
-        Ok((iter, time, Some(cause))) => halted_launch(cfg, reporter, iter, time, &cause),
+        Ok((iter, time, Some(cause))) => halted_launch(cfg, reporter, start_iteration, iter, time, &cause),
         Ok((iter, time, None)) => {
             if let Some(r) = reporter {
                 let final_path = checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Completed));
@@ -16902,11 +16902,18 @@ fn end_launch<L: symbi_fabric::Link>(
     }
 }
 
+/// the line a halted run ends on, in every driver: the steps this run accepted since it
+/// started or resumed, the time it stopped at, the iteration of the whole series (the
+/// iteration the run entered at plus those steps), the cause, and the crashed snapshot
+fn halt_summary(steps: u64, iteration: u64, time: f64, cause: &str, crashed: &str) -> String {
+    format!("crashed — {steps} steps, t = {time:.4} — iteration {iteration} — {cause} · state {crashed}")
+}
+
 /// the failing end of a launch every worker agreed to halt: the session finished after the
 /// crashed snapshot of the step entry, so the halt is reported and the worker exits failing
-fn halted_launch(cfg: &Config, reporter: Option<DecomposedReporter>, iter: u64, time: f64, cause: &str) -> Result<(), String> {
+fn halted_launch(cfg: &Config, reporter: Option<DecomposedReporter>, start_iteration: u64, iter: u64, time: f64, cause: &str) -> Result<(), String> {
     let crashed = checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Crashed));
-    let summary = format!("crashed — {iter} steps, t = {time:.4} — {cause} · state {crashed}");
+    let summary = halt_summary(iter, start_iteration + iter, time, cause, &crashed);
     if let Some(r) = reporter {
         r.fail(&summary);
     }
