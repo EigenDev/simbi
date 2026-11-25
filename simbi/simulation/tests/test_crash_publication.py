@@ -169,6 +169,8 @@ def _assert_guard_halt(done: subprocess.CompletedProcess, out: Path, label: str,
         with h5py.File(crashed[0], "r") as f:
             clock = (int(f["level_0"].attrs["iteration"]), float(f["level_0"].attrs["time"]))
         assert clock == (0, 0.0), f"{label}: the crashed snapshot holds {clock}, past the refused step's entry"
+        # the summary names the steps this run accepted and the iteration of the series: the entry
+        assert "crashed — 0 steps, t = 0.0000 — iteration 0 —" in flat.replace("│", " "), f"{label}: the summary of the halt:\n{flat[-1500:]}"
 
 
 @pytest.mark.parametrize("refined", [True, False], ids=["refined", "flat"])
