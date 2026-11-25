@@ -22,6 +22,11 @@
 // - a march entered at a nonzero time that halts before accepting a step
 //   reports no accepted step and the clock it entered at, on the grid march
 //   in each precision and on `evolve_worker`
+// - a rejection forced on worker 1 in the predictor or the corrector replays
+//   the step on both workers from its entry: each counts the one rejection,
+//   the accepted timestep is halved, and cells and faces equal the run that
+//   takes the same timestep with no rejection, on the grid march in each
+//   precision and on `evolve_worker`
 //
 // run: cargo test -p symbi --test worker_grid_precision_processes
 // =============================================================================
@@ -60,6 +65,8 @@ const CUT: usize = 27;
 const GAMMA: f64 = 5.0 / 3.0;
 const STEPS: u64 = 8;
 const TROUBLE_STEP: u64 = 3;
+/// the step a rejection arm rejects, and a capped arm caps
+const REJECT_STEP: u64 = 5;
 const TRANSFER_DEADLINE: Duration = Duration::from_secs(8);
 const STARTUP_DEADLINE: Duration = Duration::from_secs(8);
 const WATCHDOG: Duration = Duration::from_secs(120);
@@ -226,6 +233,14 @@ macro_rules! precision {
                 if env_u64("W_BAD_CFL_ON") == Some(me.0 as u64) {
                     injection.invalid_cfl_at = Some(0);
                 }
+                // a rejection forced on this worker at a stage of the rejected step, and on every
+                // worker a cap of that step's timestep
+                if env_u64("W_REJECT_ON") == Some(me.0 as u64) {
+                    injection.reject_at = vec![(REJECT_STEP, env_u64("W_REJECT_STAGE").unwrap() as usize)];
+                }
+                if let Some(bits) = env_u64("W_CAP_BITS") {
+                    injection.cap_dt_at = Some((REJECT_STEP, bits));
+                }
                 let start_time: f64 = std::env::var("W_START").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
                 if let Some(stage) = env_u64("W_TROUBLE_STAGE") {
                     injection.trouble_at = Some((TROUBLE_STEP, stage as usize, [env_u64("W_TROUBLE_I").unwrap() as isize, env_u64("W_TROUBLE_J").unwrap() as isize, 0]));
@@ -252,7 +267,7 @@ macro_rules! precision {
                 std::fs::write(&out, dump(&built, &mine, &partition)).unwrap();
                 let div = built.iter().map(tile_div).fold(0.0, f64::max);
                 println!(
-                    "REPORT steps={} exchanges={} neighbor={} troubled={} frozen={} audits={} div={} audit_faces={} audit_bytes={} audit_us={} exchange_us={} halo_frames={} halo_bytes={} time={} halted={}",
+                    "REPORT steps={} exchanges={} neighbor={} troubled={} frozen={} audits={} div={} audit_faces={} audit_bytes={} audit_us={} exchange_us={} halo_frames={} halo_bytes={} time={} halted={} rejections={} dts={}",
                     report.steps,
                     report.troubled_exchanges,
                     report.neighbor_corrections,
@@ -267,7 +282,9 @@ macro_rules! precision {
                     stats.halo_frames_sent,
                     stats.halo_payload_bytes_sent,
                     report.time.to_bits(),
-                    u8::from(report.halt.is_some())
+                    u8::from(report.halt.is_some()),
+                    report.rejections,
+                    report.dt_sequence.iter().map(|dt| dt.to_bits().to_string()).collect::<Vec<_>>().join(",")
                 );
                 Ok(())
             }
@@ -347,6 +364,9 @@ struct Report {
     /// the physical time the march reports, and whether it halted
     time: f64,
     halted: bool,
+    /// the attempts the march rejected, and the bits of every accepted timestep in order
+    rejections: u64,
+    dts: Vec<u64>,
 }
 
 struct Outcome {
@@ -378,6 +398,8 @@ fn parse_report(stdout: &str) -> Option<Report> {
         halo_bytes: field("halo_bytes")?.parse().ok()?,
         time: f64::from_bits(field("time")?.parse().ok()?),
         halted: field("halted")? == "1",
+        rejections: field("rejections")?.parse().ok()?,
+        dts: field("dts")?.split(',').filter(|v| !v.is_empty()).map(|v| v.parse().ok()).collect::<Option<Vec<u64>>>()?,
     })
 }
 
@@ -660,4 +682,49 @@ fn a_march_halted_before_its_first_step_reports_its_entry_clock() {
     assert_all_ok(&clean, "clean");
     let r = clean[0].report.as_ref().expect("report");
     assert!(!r.halted && r.steps == STEPS && r.time > START, "the clean march from {START} reports {} steps to t = {}", r.steps, r.time);
+}
+
+/// worker 1 rejects a stage of step 5 and both workers replay the step from its entry. the run
+/// that takes the accepted timestep at that step with no rejection enters the step from a state
+/// no rollback touched, so equal cells and faces establish that the replay started from the entry
+#[test]
+fn a_rejection_on_one_worker_replays_both_from_the_step_entry_in_each_precision() {
+    if in_worker_role() {
+        worker_main();
+    }
+    let test = "a_rejection_on_one_worker_replays_both_from_the_step_entry_in_each_precision";
+    let at = REJECT_STEP as usize;
+    for (name, precision, reference) in [("grid f32", "f32", false), ("grid f64", "f64", false), ("worker march f64", "f64", true)] {
+        let arm = |tag: &str, extra: &[(&'static str, String)]| {
+            let mut env = with(precision, extra);
+            if reference {
+                env.push(("W_MARCH", "reference".to_string()));
+            }
+            let outcomes = run_arm(test, &format!("{}_{tag}", name.replace(' ', "_")), &two_workers(), &env);
+            assert_all_ok(&outcomes, &format!("{name}, {tag}"));
+            outcomes
+        };
+        let reports = |outcomes: &[Outcome]| -> Vec<Report> { outcomes.iter().map(|o| o.report.clone().expect("report")).collect() };
+        let clean = arm("clean", &[]);
+        let clean_reports = reports(&clean);
+        assert!(clean_reports.iter().all(|r| r.rejections == 0 && r.steps == STEPS), "{name}: the clean run rejected a step");
+        for stage in [0, 1] {
+            let label = format!("{name}, stage {stage}");
+            let rejecting = arm(&format!("rejecting_{stage}"), &[("W_REJECT_ON", "1".to_string()), ("W_REJECT_STAGE", stage.to_string())]);
+            let rejecting_reports = reports(&rejecting);
+            for (w, r) in rejecting_reports.iter().enumerate() {
+                assert_eq!((r.steps, r.rejections), (STEPS, 1), "{label}: worker {w} steps and rejections");
+                assert_eq!(r.dts, rejecting_reports[0].dts, "{label}: worker {w} took other timesteps than worker 0");
+            }
+            let accepted = rejecting_reports[0].dts[at];
+            assert!(f64::from_bits(accepted) < 0.75 * f64::from_bits(clean_reports[0].dts[at]), "{label}: the timestep of the rejected step was not halved; the replay is never exercised");
+            let got = assemble(&rejecting, &label);
+            assert!(differing(&got, &assemble(&clean, "clean")) > 0, "{label}: the rejection left the run unchanged; the gate is vacuous");
+            let capped = arm(&format!("capped_{stage}"), &[("W_CAP_BITS", accepted.to_string())]);
+            let capped_reports = reports(&capped);
+            assert!(capped_reports.iter().all(|r| r.rejections == 0), "{label}: the capped control rejected a step");
+            assert_eq!(capped_reports[0].dts, rejecting_reports[0].dts, "{label}: the capped control took other timesteps than the rejecting run");
+            assert_eq!(differing(&got, &assemble(&capped, "capped")), 0, "{label}: the replayed run differs from the run capped to its accepted timestep");
+        }
+    }
 }

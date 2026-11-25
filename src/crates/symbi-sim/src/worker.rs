@@ -1988,50 +1988,27 @@ where
                 crate::driver::set_stage_motion(&mut s.motion, law_value, dt, a_n[k], stage.entry);
             }
             let sh = shared!();
-            let args = StageArgs {
+            // the stage under the run's hook
+            let (retry, settled) = root_stage(
+                *stage,
                 dt,
-                a0: stage.a0,
-                ac: stage.ac,
-                stage: stage.index,
-                n_stages: stages.len(),
-                injection_weight: downstream_injection_weight(stages, stage.index),
-                allow_elision: false,
-                exit_fraction: crate::driver::stage_exit_fraction(stages, stage.index),
-            };
-            // the stage runs in two spans around the correction, every agreement one vote of this
-            // worker for all of its tiles, so workers holding different numbers of tiles issue the
-            // same collective sequence
-            let injected = cfg
-                .injection
-                .trouble_at
-                .filter(|&(at_step, at_stage, _)| attempt == 0 && (at_step, at_stage) == (iter, stage.index))
-                .map(|(_, _, cell)| std::array::from_fn(|ax| cell[ax]));
-            let mut level_stage = WorkerStage {
-                stores: &sh,
+                stages,
+                &sh,
                 kernels,
                 tiles,
                 devices,
                 exchange,
                 transport,
-                fabric: &mut *fabric,
-                timing: &mut *timing,
-                stage_hook: &mut *stage_hook,
-                args,
-                axis_rings: has_axis_rings,
-                n_cells,
-                ring_len,
-                deadline,
+                &mut *fabric,
+                &mut *timing,
+                &mut *report,
+                &mut *stage_hook,
+                cfg,
+                (has_axis_rings, n_cells, ring_len),
                 iter,
                 attempt,
-                injected,
-                forced: attempt == 0 && cfg.injection.reject_at.contains(&(iter, stage.index)),
-                run: &mut *tile_run,
-                fluxed_together: false,
-                updated_together: false,
-                after_update: Vec::new(),
-                recovered_together: false,
-            };
-            let agreed = crate::collective_stage::collective_stage(&mut level_stage)?;
+                &mut *tile_run,
+            )?;
             // a stage whose tiles share an axis ring folds in two spans around the ring's
             // reconciliation and chooses no schedule of its own
             let ring_plan = || {
@@ -2042,14 +2019,8 @@ where
                 };
                 crate::tile_schedule::TilePlan::tile_order(facts, "the tiles share an axis ring, reconciled between the stage's edge EMF and its curl")
             };
-            let settled = level_stage.run.as_ref().map(|run| run.plan);
             report.tile_plan.get_or_insert(settled.unwrap_or_else(ring_plan));
-            report.flux_stages_together += u64::from(level_stage.fluxed_together);
-            report.update_stages_together += u64::from(level_stage.updated_together);
-            report.recovery_stages_together += u64::from(level_stage.recovered_together);
-            report.troubled_exchanges += u64::from(agreed.exchanged);
-            report.neighbor_corrections += agreed.neighbor_corrections;
-            if agreed.retry {
+            if retry {
                 rejected = true;
                 break;
             }
@@ -2214,17 +2185,7 @@ where
             let entry = self.stores.iter().map(|s| crate::tracers::TileTracerSnapshot::of(&**s)).collect::<Result<Vec<_>, _>>();
             self.tracer_entry = Some(entry.map_err(|e| fail(self.fabric, WorkerError::Numerics(format!("tracer retry snapshot: {e}"))))?);
         }
-        let (tiles, devices) = (self.tiles, self.devices);
-        let dev = |k: usize| devices[tiles[k].0 as usize];
-        for k in 0..self.stores.len() {
-            let (store, kernel) = (&*self.stores[k], self.kernels[k]);
-            if restorable {
-                with_device(dev(k), || kernel.snapshot_retry(store));
-            }
-            if self.multistage {
-                with_device(dev(k), || kernel.snapshot(store));
-            }
-        }
+        capture_fields(self.tiles, &*self.stores, self.kernels, self.devices, restorable, self.multistage);
         for s in self.stores.iter_mut() {
             s.dt = dt;
             if self.has_tracers {
@@ -2247,18 +2208,12 @@ where
     }
 
     fn evidence(&mut self, rejections: u32) -> Vec<String> {
-        // every worker books the agreed rejection with the evidence its own tiles hold, so every
-        // worker reaches the guard's decision at the same attempt
-        let mut evidence = Vec::new();
-        for (k, store) in self.stores.iter().enumerate() {
-            let site = format!("worker {}, tile {}, level 0", self.fabric.me().0, self.tiles[k].0);
-            evidence.extend(crate::retry_guard::take_evidence(&**store, &site, rejections));
-        }
-        evidence
+        rejection_evidence(self.fabric.me(), self.tiles, &*self.stores, rejections)
     }
 
     fn restore(&mut self) -> Result<(), WorkerError> {
         assert!(self.restorable, "a root step restored from an incomplete capture");
+        // the mesh motion and the tracer populations of the step entry
         for (k, s) in self.stores.iter_mut().enumerate() {
             s.motion = self.motion_n[k];
             if let Some(entry) = self.tracer_entry.as_ref() {
@@ -2267,55 +2222,33 @@ where
                 }
             }
         }
-        let (tiles, devices, kernels) = (self.tiles, self.devices, self.kernels);
-        let dev = |k: usize| devices[tiles[k].0 as usize];
         let sh: Vec<&FieldStore<D, DOF, M, f64>> = self.stores.iter().map(|s| &**s).collect();
-        for k in 0..sh.len() {
-            // a replay from anything but the step entry is a different computation dressed as a
-            // retry: every worker ends the session instead. the attempt restores the tracers
-            // itself; the kernel set restores the fields. immersed bodies move, accrete and book
-            // their history at the accepted tail alone, so inside an attempt they change only by
-            // the feedback deltas it accumulated, which the reset below discards
-            if !kernels[k].field_rollback_is_complete(sh[k]) {
-                return Err(fail(
-                    self.fabric,
-                    WorkerError::Numerics(
-                        "a step was rejected on a kernel set without a complete rollback \
-                         snapshot; the replay cannot start from the step entry"
-                            .into(),
-                    ),
-                ));
-            }
-            with_device(dev(k), || kernels[k].restore_step(sh[k]));
-            // the tile stands at its step entry again, the clock its ghost refills read
-            sh[k].reset_state_clock();
-            if let Some(im) = sh[k].immersed.as_ref() {
+        // the fields and the state clocks of the step entry, which the kernel sets hold
+        restore_fields(self.tiles, &sh, self.kernels, self.devices).map_err(|e| fail(self.fabric, e))?;
+        // immersed bodies move, accrete and book their history at the accepted tail alone: inside
+        // an attempt they change by the feedback deltas it accumulated, which this reset discards
+        for store in &sh {
+            if let Some(im) = store.immersed.as_ref() {
                 im.diagnostics.reset();
             }
         }
-        let deadline = self.cfg.deadline;
-        exchange_point(
+        // the halos of the restored state, ahead of the replay
+        refresh_fields(
             self.exchange,
-            tiles,
+            self.tiles,
             &sh,
-            devices,
+            self.kernels,
+            self.devices,
             self.transport,
             self.fabric,
             ExchangePoint::Rollback,
+            AuditAt::Rollback,
             self.iter,
             self.attempt,
-            deadline,
-            &mut self.timing.exchange,
-        )
-        .map_err(|e| fail(self.fabric, e.into()))?;
-        flip_polar_bands(self.exchange, tiles, &sh, kernels, devices);
-        for k in 0..sh.len() {
-            with_device(dev(k), || kernels[k].ghost_fill(sh[k]));
-        }
-        if self.cfg.audit_every_point {
-            audit_point(self.exchange, tiles, &sh, devices, self.fabric, AuditAt::Rollback, self.iter, self.attempt, deadline, self.report)
-                .map_err(|e| fail(self.fabric, e))?;
-        }
+            self.cfg,
+            self.timing,
+            self.report,
+        )?;
         self.attempt += 1;
         Ok(())
     }
@@ -2378,6 +2311,194 @@ pub fn agree_worker_timestep<L: Link>(
         Err(TimestepFailure::Invalid(bad)) => Ok(AgreedStep::Halt(Some(bad))),
         Err(TimestepFailure::Collective(e)) => Err(e.into()),
     }
+}
+
+/// the snapshots a root attempt takes of every held tile's fields at its capture, each on the
+/// tile's device: the retry snapshot when a rejection can roll the step back, and the stage
+/// snapshot when the scheme's later stages read the step entry
+fn capture_fields<const D: usize, const DOF: usize, M, Sc, K>(
+    tiles: &[TileId],
+    stores: &[&mut FieldStore<D, DOF, M, Sc>],
+    kernels: &[&K],
+    devices: &[i32],
+    restorable: bool,
+    multistage: bool,
+) where
+    M: MemorySpace,
+    Sc: WorkerScalar,
+    K: KernelSet<D, DOF, M, Sc>,
+{
+    for k in 0..stores.len() {
+        let (store, kernel, dev) = (&*stores[k], kernels[k], devices[tiles[k].0 as usize]);
+        if restorable {
+            with_device(dev, || kernel.snapshot_retry(store));
+        }
+        if multistage {
+            with_device(dev, || kernel.snapshot(store));
+        }
+    }
+}
+
+/// the evidence this worker's tiles hold of an agreed rejection. every worker books the
+/// rejection with its own tiles' evidence, so every worker reaches the retry guard's decision at
+/// the same attempt
+fn rejection_evidence<const D: usize, const DOF: usize, M, Sc>(me: WorkerId, tiles: &[TileId], stores: &[&mut FieldStore<D, DOF, M, Sc>], rejections: u32) -> Vec<String>
+where
+    M: MemorySpace,
+    Sc: WorkerScalar,
+{
+    let mut evidence = Vec::new();
+    for (k, store) in stores.iter().enumerate() {
+        let site = format!("worker {}, tile {}, level 0", me.0, tiles[k].0);
+        evidence.extend(crate::retry_guard::take_evidence(&**store, &site, rejections));
+    }
+    evidence
+}
+
+/// every held tile's fields returned to the step entry on the tile's device, and with them the
+/// state clock the tile's ghost refills read. a replay starts from the step entry alone: a
+/// kernel set holding a partial rollback snapshot ends the restore with the error that ends the
+/// session on every worker
+fn restore_fields<const D: usize, const DOF: usize, M, Sc, K>(tiles: &[TileId], stores: &[&FieldStore<D, DOF, M, Sc>], kernels: &[&K], devices: &[i32]) -> Result<(), WorkerError>
+where
+    M: MemorySpace,
+    Sc: WorkerScalar,
+    K: KernelSet<D, DOF, M, Sc>,
+{
+    for k in 0..stores.len() {
+        let (store, kernel) = (stores[k], kernels[k]);
+        if !kernel.field_rollback_is_complete(store) {
+            return Err(WorkerError::Numerics(
+                "a step was rejected on a kernel set without a complete rollback snapshot; the replay cannot start from the step entry".into(),
+            ));
+        }
+        with_device(devices[tiles[k].0 as usize], || kernel.restore_step(store));
+        store.reset_state_clock();
+    }
+    Ok(())
+}
+
+/// the cut halos of every held tile at `point`, the polar bands signed, the physical ghosts at
+/// the cut corners, and the audit of every shared face `at` where the run audits every point
+#[allow(clippy::too_many_arguments)]
+fn refresh_fields<const D: usize, const DOF: usize, M, Sc, K, T, L>(
+    exchange: &PlanExchange<'_, D>,
+    tiles: &[TileId],
+    stores: &[&FieldStore<D, DOF, M, Sc>],
+    kernels: &[&K],
+    devices: &[i32],
+    transport: &T,
+    fabric: &mut Fabric<L>,
+    point: ExchangePoint,
+    at: AuditAt,
+    iter: u64,
+    attempt: u16,
+    cfg: &WorkerConfig,
+    timing: &mut WorkerTiming,
+    report: &mut WorkerReport,
+) -> Result<(), WorkerError>
+where
+    M: MemorySpace,
+    Sc: WorkerScalar,
+    K: KernelSet<D, DOF, M, Sc>,
+    T: HaloTransport<Sc>,
+    L: Link,
+{
+    exchange_point(exchange, tiles, stores, devices, transport, fabric, point, iter, attempt, cfg.deadline, &mut timing.exchange).map_err(|e| fail(fabric, e.into()))?;
+    flip_polar_bands(exchange, tiles, stores, kernels, devices);
+    for k in 0..stores.len() {
+        with_device(devices[tiles[k].0 as usize], || kernels[k].ghost_fill(stores[k]));
+    }
+    if cfg.audit_every_point {
+        audit_point(exchange, tiles, stores, devices, fabric, at, iter, attempt, cfg.deadline, report).map_err(|e| fail(fabric, e))?;
+    }
+    Ok(())
+}
+
+/// one stage of a root attempt on this worker's tiles: the stage's coefficients, the faults a
+/// test injects into the first attempt, and the collective stage under `stage_hook`, with the
+/// stage's counters folded into the report. `rings` holds whether any worker has an edge on a
+/// coordinate axis, the cells of the whole grid and the ring vector's length. returns whether
+/// the stage rejected the step and the tile schedule the stage ran under, where it settled one
+#[allow(clippy::too_many_arguments)]
+fn root_stage<const D: usize, const DOF: usize, M, Sc, K, T, L>(
+    stage: crate::driver::StageSpec,
+    dt: f64,
+    stages: &[(f64, f64)],
+    stores: &[&FieldStore<D, DOF, M, Sc>],
+    kernels: &[&K],
+    tiles: &[TileId],
+    devices: &[i32],
+    exchange: &PlanExchange<'_, D>,
+    transport: &T,
+    fabric: &mut Fabric<L>,
+    timing: &mut WorkerTiming,
+    report: &mut WorkerReport,
+    stage_hook: &mut crate::decomp::TileStageHook<'_, D, DOF, M, Sc>,
+    cfg: &WorkerConfig,
+    rings: (bool, [usize; D], u64),
+    iter: u64,
+    attempt: u16,
+    tile_run: &mut Option<TileRun<D, DOF, M, Sc>>,
+) -> Result<(bool, Option<crate::tile_schedule::TilePlan>), WorkerError>
+where
+    M: MemorySpace,
+    Sc: WorkerScalar,
+    K: KernelSet<D, DOF, M, Sc>,
+    T: HaloTransport<Sc>,
+    L: Link,
+{
+    let args = StageArgs {
+        dt,
+        a0: stage.a0,
+        ac: stage.ac,
+        stage: stage.index,
+        n_stages: stages.len(),
+        injection_weight: downstream_injection_weight(stages, stage.index),
+        allow_elision: false,
+        exit_fraction: crate::driver::stage_exit_fraction(stages, stage.index),
+    };
+    let injected = cfg
+        .injection
+        .trouble_at
+        .filter(|&(at_step, at_stage, _)| attempt == 0 && (at_step, at_stage) == (iter, stage.index))
+        .map(|(_, _, cell)| std::array::from_fn(|ax| cell[ax]));
+    // the stage runs in two spans around the correction, every agreement one vote of this worker
+    // for all of its tiles, so workers holding different numbers of tiles issue the same
+    // collective sequence
+    let mut level_stage = WorkerStage {
+        stores,
+        kernels,
+        tiles,
+        devices,
+        exchange,
+        transport,
+        fabric,
+        timing,
+        stage_hook,
+        args,
+        axis_rings: rings.0,
+        n_cells: rings.1,
+        ring_len: rings.2,
+        deadline: cfg.deadline,
+        iter,
+        attempt,
+        injected,
+        forced: attempt == 0 && cfg.injection.reject_at.contains(&(iter, stage.index)),
+        run: tile_run,
+        fluxed_together: false,
+        updated_together: false,
+        after_update: Vec::new(),
+        recovered_together: false,
+    };
+    let agreed = crate::collective_stage::collective_stage(&mut level_stage)?;
+    let settled = level_stage.run.as_ref().map(|run| run.plan);
+    report.flux_stages_together += u64::from(level_stage.fluxed_together);
+    report.update_stages_together += u64::from(level_stage.updated_together);
+    report.recovery_stages_together += u64::from(level_stage.recovered_together);
+    report.troubled_exchanges += u64::from(agreed.exchanged);
+    report.neighbor_corrections += agreed.neighbor_corrections;
+    Ok((agreed.retry, settled))
 }
 
 /// the timestep a worker's root step enters its attempt with, or the cause of the halt every
@@ -3148,80 +3269,58 @@ where
     /// the cut halos at `point`, the polar bands signed, the physical ghosts at the cut corners,
     /// and the audit of every shared face `at` where the run audits every point
     fn refresh(&mut self, point: ExchangePoint, at: AuditAt) -> Result<(), WorkerError> {
-        let (tiles, devices, kernels, deadline) = (self.tiles, self.devices, self.kernels, self.cfg.deadline);
         let sh: Vec<&FieldStore<D, DOF, M, Sc>> = self.stores.iter().map(|s| &**s).collect();
-        exchange_point(self.exchange, tiles, &sh, devices, self.transport, self.fabric, point, self.iter, self.attempt, deadline, &mut self.timing.exchange)
-            .map_err(|e| fail(self.fabric, e.into()))?;
-        flip_polar_bands(self.exchange, tiles, &sh, kernels, devices);
-        for k in 0..sh.len() {
-            with_device(devices[tiles[k].0 as usize], || kernels[k].ghost_fill(sh[k]));
-        }
-        if self.cfg.audit_every_point {
-            audit_point(self.exchange, tiles, &sh, devices, self.fabric, at, self.iter, self.attempt, deadline, self.report).map_err(|e| fail(self.fabric, e))?;
-        }
-        Ok(())
+        refresh_fields(
+            self.exchange,
+            self.tiles,
+            &sh,
+            self.kernels,
+            self.devices,
+            self.transport,
+            self.fabric,
+            point,
+            at,
+            self.iter,
+            self.attempt,
+            self.cfg,
+            self.timing,
+            self.report,
+        )
     }
 
     /// the stages of the root step across the workers. returns whether the step stands
     fn stages(&mut self, dt: f64) -> Result<bool, WorkerError> {
         let (stages, iter, attempt) = (self.stages, self.iter, self.attempt);
         for stage in stage_schedule(stages) {
-            let args = StageArgs {
-                dt,
-                a0: stage.a0,
-                ac: stage.ac,
-                stage: stage.index,
-                n_stages: stages.len(),
-                injection_weight: downstream_injection_weight(stages, stage.index),
-                allow_elision: false,
-                exit_fraction: crate::driver::stage_exit_fraction(stages, stage.index),
-            };
-            let agreed = {
+            let (retry, settled) = {
                 let sh: Vec<&FieldStore<D, DOF, M, Sc>> = self.stores.iter().map(|s| &**s).collect();
-                let injected = self
-                    .cfg
-                    .injection
-                    .trouble_at
-                    .filter(|&(at_step, at_stage, _)| attempt == 0 && (at_step, at_stage) == (iter, stage.index))
-                    .map(|(_, _, cell)| std::array::from_fn(|ax| cell[ax]));
-                let mut level_stage = WorkerStage {
-                    stores: &sh,
-                    kernels: self.kernels,
-                    tiles: self.tiles,
-                    devices: self.devices,
-                    exchange: self.exchange,
-                    transport: self.transport,
-                    fabric: &mut *self.fabric,
-                    timing: &mut *self.timing,
-                    stage_hook: &mut |_, _, _, _| {},
-                    args,
-                    axis_rings: self.has_axis_rings,
-                    n_cells: self.n_cells,
-                    ring_len: self.ring_len,
-                    deadline: self.cfg.deadline,
+                // the stage under an empty hook
+                root_stage(
+                    stage,
+                    dt,
+                    stages,
+                    &sh,
+                    self.kernels,
+                    self.tiles,
+                    self.devices,
+                    self.exchange,
+                    self.transport,
+                    &mut *self.fabric,
+                    &mut *self.timing,
+                    &mut *self.report,
+                    &mut |_, _, _, _| {},
+                    self.cfg,
+                    (self.has_axis_rings, self.n_cells, self.ring_len),
                     iter,
                     attempt,
-                    injected,
-                    forced: attempt == 0 && self.cfg.injection.reject_at.contains(&(iter, stage.index)),
-                    run: &mut *self.tile_run,
-                    fluxed_together: false,
-                    updated_together: false,
-                    after_update: Vec::new(),
-                    recovered_together: false,
-                };
-                let agreed = crate::collective_stage::collective_stage(&mut level_stage)?;
-                let settled = level_stage.run.as_ref().map(|run| run.plan);
-                self.report.flux_stages_together += u64::from(level_stage.fluxed_together);
-                self.report.update_stages_together += u64::from(level_stage.updated_together);
-                self.report.recovery_stages_together += u64::from(level_stage.recovered_together);
-                if let Some(plan) = settled {
-                    self.report.tile_plan.get_or_insert(plan);
-                }
-                agreed
+                    &mut *self.tile_run,
+                )?
             };
-            self.report.troubled_exchanges += u64::from(agreed.exchanged);
-            self.report.neighbor_corrections += agreed.neighbor_corrections;
-            if agreed.retry {
+            // the report names the tile schedule of the first stage that settled one
+            if let Some(plan) = settled {
+                self.report.tile_plan.get_or_insert(plan);
+            }
+            if retry {
                 self.report.rejections += 1;
                 return Ok(false);
             }
@@ -3247,16 +3346,7 @@ where
 
     fn capture(&mut self, dt: f64, restorable: bool) -> Result<(), WorkerError> {
         self.restorable = restorable;
-        let multistage = needs_step_snapshot(self.stages);
-        for k in 0..self.stores.len() {
-            let (store, kernel, dev) = (&*self.stores[k], self.kernels[k], self.devices[self.tiles[k].0 as usize]);
-            if restorable {
-                with_device(dev, || kernel.snapshot_retry(store));
-            }
-            if multistage {
-                with_device(dev, || kernel.snapshot(store));
-            }
-        }
+        capture_fields(self.tiles, &*self.stores, self.kernels, self.devices, restorable, needs_step_snapshot(self.stages));
         for s in self.stores.iter_mut() {
             s.dt = dt;
         }
@@ -3268,26 +3358,15 @@ where
     }
 
     fn evidence(&mut self, rejections: u32) -> Vec<String> {
-        // every worker books the agreed rejection with the evidence its own tiles hold
-        let mut evidence = Vec::new();
-        for (k, store) in self.stores.iter().enumerate() {
-            let site = format!("worker {}, tile {}, level 0", self.fabric.me().0, self.tiles[k].0);
-            evidence.extend(crate::retry_guard::take_evidence(&**store, &site, rejections));
-        }
-        evidence
+        rejection_evidence(self.fabric.me(), self.tiles, &*self.stores, rejections)
     }
 
     fn restore(&mut self) -> Result<(), WorkerError> {
         assert!(self.restorable, "a root step restored from an incomplete capture");
-        for k in 0..self.stores.len() {
-            let (store, kernel) = (&*self.stores[k], self.kernels[k]);
-            // a replay from anything but the step entry is another computation: every worker ends
-            // the session
-            if !kernel.field_rollback_is_complete(store) {
-                return Err(fail(self.fabric, WorkerError::Numerics("a step was rejected on a kernel set without a complete rollback snapshot; the replay cannot start from the step entry".into())));
-            }
-            with_device(self.devices[self.tiles[k].0 as usize], || kernel.restore_step(store));
-            store.reset_state_clock();
+        // the fields and the state clocks of the step entry, then the halos of the restored state
+        {
+            let sh: Vec<&FieldStore<D, DOF, M, Sc>> = self.stores.iter().map(|s| &**s).collect();
+            restore_fields(self.tiles, &sh, self.kernels, self.devices).map_err(|e| fail(self.fabric, e))?;
         }
         self.refresh(ExchangePoint::Rollback, AuditAt::Rollback)?;
         self.attempt += 1;
