@@ -1351,26 +1351,17 @@ where
         let max_dt = tiles[0].levels[0].state.max_dt;
         let agreed = symbi_sim::worker::agree_worker_timestep(candidates, max_dt, base.t_final - t, fabric, deadline, &mut timing.collectives)
             .map_err(|e| fail(fabric, e))?;
-        let mut dt = match agreed {
-            symbi_sim::worker::AgreedStep::Step(agreed) => agreed.dt,
-            symbi_sim::worker::AgreedStep::Halt(Some(bad)) => {
-                let (k, ll) = origin[bad.index];
-                report.halt = Some(format!(
-                    "invalid CFL candidate {:e} on level {ll} of tile {:?} at iter {iter} (time {t:.4e})",
-                    bad.value, held.root_ids[k]
-                ));
-                break;
-            }
-            symbi_sim::worker::AgreedStep::Halt(None) => {
-                report.halt = Some(format!("an invalid CFL candidate on another worker at iter {iter} (time {t:.4e})"));
+        let site = |index: usize| {
+            let (k, ll) = origin[index];
+            format!("level {ll} of tile {:?}", held.root_ids[k])
+        };
+        let dt = match symbi_sim::worker::entry_timestep(agreed, iter, t, &base.injection, site) {
+            Ok(dt) => dt,
+            Err(cause) => {
+                report.halt = Some(cause);
                 break;
             }
         };
-        if let Some((at, bits)) = base.injection.cap_dt_at {
-            if at == iter {
-                dt = dt.min(f64::from_bits(bits));
-            }
-        }
         // the root step from its candidate, the agreed timestep after its final-time clamp and
         // caps, through the shared step transaction; the attempt's mechanics answer it from this
         // scope, beside the plans and exchange points they drive

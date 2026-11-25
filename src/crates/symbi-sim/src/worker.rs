@@ -2380,6 +2380,21 @@ pub fn agree_worker_timestep<L: Link>(
     }
 }
 
+/// the timestep a worker's root step enters its attempt with, or the cause of the halt every
+/// worker takes at this step entry. an agreed timestep passes under the injected cap of its
+/// step; an invalid candidate is named with its value and the place `site` gives its index
+/// on the worker holding it, and as a peer's on every other worker
+pub fn entry_timestep(agreed: AgreedStep, iter: u64, time: f64, injection: &Injection, site: impl FnOnce(usize) -> String) -> Result<f64, String> {
+    match agreed {
+        AgreedStep::Step(agreed) => Ok(match injection.cap_dt_at {
+            Some((at, bits)) if at == iter => agreed.dt.min(f64::from_bits(bits)),
+            _ => agreed.dt,
+        }),
+        AgreedStep::Halt(Some(bad)) => Err(format!("invalid CFL candidate {:e} on {} at iter {iter} (time {time:.4e})", bad.value, site(bad.index))),
+        AgreedStep::Halt(None) => Err(format!("an invalid CFL candidate on another worker at iter {iter} (time {time:.4e})")),
+    }
+}
+
 /// the cause a halted root step leaves in the report of every worker's march. a step the retry
 /// guard ended waits for every worker to reach the guard's decision, a session with a worker
 /// gone ending through the abort path; a step whose timestep can no longer advance the clock
@@ -2855,25 +2870,13 @@ where
         };
         let agreed = agree_worker_timestep(candidates, max_dt, cfg.t_final - t, fabric, deadline, &mut timing.collectives)
             .map_err(|e| fail(fabric, e))?;
-        let mut dt = match agreed {
-            AgreedStep::Step(agreed) => agreed.dt,
-            AgreedStep::Halt(Some(bad)) => {
-                report.halt = Some(format!(
-                    "invalid CFL candidate {:e} on tile {:?} at iter {iter} (time {t:.4e})",
-                    bad.value, tiles[bad.index]
-                ));
-                break;
-            }
-            AgreedStep::Halt(None) => {
-                report.halt = Some(format!("an invalid CFL candidate on another worker at iter {iter} (time {t:.4e})"));
+        let dt = match entry_timestep(agreed, iter, t, &cfg.injection, |index| format!("tile {:?}", tiles[index])) {
+            Ok(dt) => dt,
+            Err(cause) => {
+                report.halt = Some(cause);
                 break;
             }
         };
-        if let Some((at, bits)) = cfg.injection.cap_dt_at {
-            if at == iter {
-                dt = dt.min(f64::from_bits(bits));
-            }
-        }
         // homologous mesh motion: each stage's dispatches bind the geometry and grid-velocity
         // scalars from the tile's motion state, which holds a(t) at the stage's entry; the step
         // entry is kept for a rollback and for the step-tail advance
@@ -3438,22 +3441,13 @@ where
             (candidates, sh[0].max_dt)
         };
         let agreed = agree_worker_timestep(candidates, max_dt, cfg.t_final - t, fabric, deadline, &mut timing.collectives).map_err(|e| fail(fabric, e))?;
-        let mut dt = match agreed {
-            AgreedStep::Step(agreed) => agreed.dt,
-            AgreedStep::Halt(Some(bad)) => {
-                report.halt = Some(format!("invalid CFL candidate {:e} on tile {:?} at iter {iter} (time {t:.4e})", bad.value, tiles[bad.index]));
-                break;
-            }
-            AgreedStep::Halt(None) => {
-                report.halt = Some(format!("an invalid CFL candidate on another worker at iter {iter} (time {t:.4e})"));
+        let dt = match entry_timestep(agreed, iter, t, &cfg.injection, |index| format!("tile {:?}", tiles[index])) {
+            Ok(dt) => dt,
+            Err(cause) => {
+                report.halt = Some(cause);
                 break;
             }
         };
-        if let Some((at, bits)) = cfg.injection.cap_dt_at {
-            if at == iter {
-                dt = dt.min(f64::from_bits(bits));
-            }
-        }
         let guard = stores[0].retry_guard;
         let mut root = GridWorkerAttempt {
             tiles,
