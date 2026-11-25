@@ -165,6 +165,9 @@ struct Config {
     horizon_ledger: bool,
     excision_rho_scale: f64,
     excision_pre_scale: f64,
+    /// the two scales the workers of a launch agreed on over their session, set once there:
+    /// the pair their kernels hold and their checkpoints record
+    agreed_excision_scales: std::sync::OnceLock<(f64, f64)>,
     x1_spacing: String,
     x1_spacing_ratio: f64,
     x2_spacing: String,
@@ -1525,6 +1528,7 @@ fn parse_config(dict: &Bound<'_, PyDict>) -> PyResult<Config> {
             .unwrap_or(false),
         excision_rho_scale: 1.0,
         excision_pre_scale: 1.0,
+        agreed_excision_scales: std::sync::OnceLock::new(),
         x1_spacing: enum_str_or(dict, "x1_spacing", "linear"),
         x1_spacing_ratio: get_f64_or(dict, "x1_spacing_ratio", 1.0),
         x2_spacing: enum_str_or(dict, "x2_spacing", "linear"),
@@ -2570,12 +2574,7 @@ impl AgreedSeed {
             if !rho.is_finite() || !pre.is_finite() {
                 return Err(NO_POSITIVE_ATMOSPHERE.to_string());
             }
-            say(format!(
-                "SIMBI initial excision: worker={}/{} source=owned-cells rho_scale={rho:e} pre_scale={pre:e} rows_reduced={}\n",
-                self.report.worker,
-                self.report.workers,
-                held.cells()
-            ));
+            report_excision_scales(self.report.worker, self.report.workers, "owned-cells", (rho, pre), held.cells());
             Some((rho, pre))
         } else {
             None
@@ -2824,6 +2823,24 @@ mod excision_scale_tests {
         let together = (lower.0.min(upper.0).min(unusable.0), lower.1.min(upper.1).min(unusable.1));
         assert_eq!(together, initial_excision_scales(&rows).unwrap());
         assert_eq!(together, (0.5, 0.25));
+    }
+
+    // a checkpoint's recorded pair is taken whole: both scales, each a positive finite number
+    #[test]
+    fn recorded_scales_are_taken_as_a_valid_pair_or_refused() {
+        use symbi_io::Attr;
+        let file = |entries: &[(&str, Attr)]| -> Vec<(String, Attr)> { entries.iter().map(|(key, value)| (key.to_string(), value.clone())).collect() };
+        let read = |entries: &[(&str, Attr)]| super::excision_scales_in("run.chkpt.h5", &file(entries));
+        assert_eq!(read(&[("solver", Attr::Str("hlle".into()))]), Ok(None));
+        assert_eq!(read(&[("excision_rho_scale", Attr::F64(1.5e-5)), ("excision_pre_scale", Attr::F64(4.0e-8))]), Ok(Some((1.5e-5, 4.0e-8))));
+        let lone = read(&[("excision_pre_scale", Attr::F64(4.0e-8))]).unwrap_err();
+        assert!(lone.contains("records excision_pre_scale without excision_rho_scale"), "{lone}");
+        let lone = read(&[("excision_rho_scale", Attr::F64(1.5e-5))]).unwrap_err();
+        assert!(lone.contains("records excision_rho_scale without excision_pre_scale"), "{lone}");
+        for bad in [Attr::F64(0.0), Attr::F64(-1.0), Attr::F64(f64::NAN), Attr::F64(f64::INFINITY), Attr::Str("1.0".into())] {
+            let refused = read(&[("excision_rho_scale", Attr::F64(1.5e-5)), ("excision_pre_scale", bad.clone())]).unwrap_err();
+            assert!(refused.contains("excision_pre_scale") && refused.contains("positive finite"), "{bad:?}: {refused}");
+        }
     }
 
     #[test]
@@ -11273,6 +11290,73 @@ fn checkpoint_metadata(cfg: &Config, checkpoint_index: u64) -> Metadata {
         // the walls that pass outflow and refuse inflow, one flag per face of the first two axes
         // (axis 0 low and high, then axis 1), so a reader names the boundary method the file evolved
         .with("outward_only_walls", outward_walls_text(cfg)))
+    .with_excision_scales(cfg)
+}
+
+/// the scales of the excision floors in a checkpoint's metadata
+trait ExcisionScales {
+    fn with_excision_scales(self, cfg: &Config) -> Self;
+}
+
+impl ExcisionScales for Metadata {
+    /// an excised run records the two scales its kernels hold: the floors follow the initial
+    /// state, which no field of the file carries, and a resumed run continues under them
+    fn with_excision_scales(self, cfg: &Config) -> Self {
+        if cfg.excision_radius > 0.0 {
+            let (rho, pre) = cfg.agreed_excision_scales.get().copied().unwrap_or((cfg.excision_rho_scale, cfg.excision_pre_scale));
+            self.with(EXCISION_SCALE_KEYS[0], rho).with(EXCISION_SCALE_KEYS[1], pre)
+        } else {
+            self
+        }
+    }
+}
+
+const EXCISION_SCALE_KEYS: [&str; 2] = ["excision_rho_scale", "excision_pre_scale"];
+
+/// the scales of the excision floors the metadata of checkpoint `path` carries: the pair a
+/// resumed run continues under, or `None` for a file written before the scales were recorded,
+/// whose run reduces them from its initial rows. a file that carries one of the two, or a
+/// value that is not a positive finite number, is refused
+fn excision_scales_in(path: &str, metadata: &[(String, symbi_io::Attr)]) -> Result<Option<(f64, f64)>, String> {
+    let held = |key: &str| metadata.iter().find(|(name, _)| name == key).map(|(_, value)| value);
+    let scale = |key: &str, value: &symbi_io::Attr| match value {
+        symbi_io::Attr::F64(scale) if scale.is_finite() && *scale > 0.0 => Ok(*scale),
+        other => Err(format!("checkpoint '{path}' records {key} = {other:?}; a scale of the excision floors is a positive finite number")),
+    };
+    match (held(EXCISION_SCALE_KEYS[0]), held(EXCISION_SCALE_KEYS[1])) {
+        (None, None) => Ok(None),
+        (Some(rho), Some(pre)) => Ok(Some((scale(EXCISION_SCALE_KEYS[0], rho)?, scale(EXCISION_SCALE_KEYS[1], pre)?))),
+        (rho, _) => {
+            let (present, absent) = if rho.is_some() { (0, 1) } else { (1, 0) };
+            Err(format!(
+                "checkpoint '{path}' records {} without {}; the excision floors continue under both scales of the run that wrote it",
+                EXCISION_SCALE_KEYS[present], EXCISION_SCALE_KEYS[absent]
+            ))
+        }
+    }
+}
+
+/// the scales of the excision floors an excised run resumes under, read from its checkpoint
+/// before any state is applied; `None` on a fresh run, a run without an excision, and a
+/// checkpoint written before the scales were recorded
+fn resumed_excision_scales(cfg: &Config) -> Result<Option<(f64, f64)>, String> {
+    match cfg.restart_path.as_deref().filter(|_| cfg.excision_radius > 0.0) {
+        Some(path) => {
+            let metadata = symbi_io::read_attrs(std::path::Path::new(path), "metadata").map_err(|e| format!("checkpoint '{path}': {e}"))?;
+            excision_scales_in(path, &metadata)
+        }
+        None => Ok(None),
+    }
+}
+
+/// one line, under SIMBI_EXPLAIN_PLAN=1, for the scales of the excision floors a worker holds
+/// and where they came from
+fn report_excision_scales(worker: usize, workers: usize, source: &str, scales: (f64, f64), rows: usize) {
+    use std::io::Write;
+    if std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1") {
+        let line = format!("SIMBI initial excision: worker={worker}/{workers} source={source} rho_scale={:e} pre_scale={:e} rows_reduced={rows}\n", scales.0, scales.1);
+        let _ = std::io::stderr().write_all(line.as_bytes());
+    }
 }
 
 /// the conservation receipts a restart continues: the accepted totals its checkpoint carried and
@@ -12289,10 +12373,15 @@ fn run_simulation(
     // mesh-motion model integrates `a` from the constant rate `a_dot` (linear /
     // free homologous expansion, a_ddot = 0), so a single sample at t0 suffices.
     sample_scale_factor(&mut cfg, Some(a), Some(adot))?;
+    // a resumed excised run continues under the scales its checkpoint records; a fresh one, and
+    // one resumed from a file written before they were recorded, reduces them from its rows
+    let stored = resumed_excision_scales(&cfg).map_err(PyValueError::new_err)?;
     let prims = drain_prims(prim_gen)?;
     if cfg.excision_radius > 0.0 {
-        (cfg.excision_rho_scale, cfg.excision_pre_scale) =
-            initial_excision_scales(&prims).map_err(PyValueError::new_err)?;
+        (cfg.excision_rho_scale, cfg.excision_pre_scale) = match stored {
+            Some(scales) => scales,
+            None => initial_excision_scales(&prims).map_err(PyValueError::new_err)?,
+        };
     }
     let bfields = drain_bfields(staggered_bfields)?;
 
@@ -16013,6 +16102,7 @@ where
         };
         if let Some((rho, pre)) = seeded.scales {
             tiles = tiles.into_iter().map(|(sim, kernels)| (sim, floors(kernels, rho, pre))).collect();
+            cfg.agreed_excision_scales.set((rho, pre)).map_err(|_| "the session agreed on the scales of the excision floors twice".to_string())?;
         }
         if let Some(held) = &seeded.held {
             for ((sim, _), &flat) in tiles.iter().zip(mine) {
@@ -17122,13 +17212,17 @@ fn launch_worker(
     let points = face_points.filter(|_| magnetized);
     let mut agreed = None;
     let excised = cfg.excision_radius > 0.0;
+    // the scales a resumed excised run's checkpoint records, read before any state is applied:
+    // with them a resumed worker needs no initial row
+    let stored = resumed_excision_scales(&cfg).map_err(PyValueError::new_err)?;
+    let reduce_scales = excised && stored.is_none();
     let (prims, owned, bufs) = match (reason, prim_cells, boxes) {
         // a run whose workers agree on values over the grid before they seed, the values a
         // config scales its state by or the scales of the excision floors: the tiles are built
         // over one standing row and a zero field, and seeded once the session has agreed. a
         // resumed run takes its fields from the checkpoint; without an excision it reduces
         // and evaluates nothing
-        (None, Some(cells), Ok(boxes)) if reductions.is_some() || excised => {
+        (None, Some(cells), Ok(boxes)) if reductions.is_some() || reduce_scales => {
             let (largest, stages) = match reductions {
                 Some(stages) => {
                     let item = |key: &str| stages.get_item(key);
@@ -17146,7 +17240,7 @@ fn launch_worker(
                 None => (Vec::new(), None),
             };
             let resumed = cfg.restart_path.is_some();
-            if resumed && !excised {
+            if resumed && !reduce_scales {
                 report.print(["checkpoint", "checkpoint"], 0, 0, "the checkpoint restores every field of the worker's tiles: no value is reduced and no cell evaluated");
             } else {
                 agreed = Some(AgreedSeed {
@@ -17156,7 +17250,7 @@ fn launch_worker(
                     points: points.map(|points| points.clone().unbind()),
                     boxes,
                     report: report.clone(),
-                    excised,
+                    excised: reduce_scales,
                     resumed,
                 });
             }
@@ -17205,20 +17299,12 @@ fn launch_worker(
     // workers that hold their own tiles' rows agree on the scales over their session, and their
     // kernels take them there
     if excised && agreed.is_none() {
-        (cfg.excision_rho_scale, cfg.excision_pre_scale) =
-            initial_excision_scales(&prims).map_err(PyValueError::new_err)?;
-        if std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1") {
-            use std::io::Write;
-            let line = format!(
-                "SIMBI initial excision: worker={}/{} source=whole-grid-iterator rho_scale={:e} pre_scale={:e} rows_reduced={}\n",
-                params.worker,
-                params.workers,
-                cfg.excision_rho_scale,
-                cfg.excision_pre_scale,
-                prims.len()
-            );
-            let _ = std::io::stderr().write_all(line.as_bytes());
-        }
+        let (source, scales) = match stored {
+            Some(scales) => ("checkpoint", scales),
+            None => ("whole-grid-iterator", initial_excision_scales(&prims).map_err(PyValueError::new_err)?),
+        };
+        (cfg.excision_rho_scale, cfg.excision_pre_scale) = scales;
+        report_excision_scales(params.worker, params.workers, source, scales, if stored.is_some() { 0 } else { prims.len() });
     }
     let drained = drain_clock.elapsed();
     py.detach(|| {

@@ -19,10 +19,18 @@
 # - the divergence of the opening faces, each weighted by the kerr-schild
 #   sqrt(det gamma) at its own position, is at rounding; the same faces under
 #   weights taken one cell along x are orders of magnitude from it
-# - a launch resumed from the workers' first scheduled checkpoint under other
-#   cuts and another owner map reports the same two scales, reduced again
-#   from the initial rows of each worker's tiles, evaluates no field point,
-#   and ends on the one grid's bits
+# - every checkpoint records the two excision scales. a launch resumed from the
+#   workers' first scheduled checkpoint under other cuts and another owner map
+#   takes the recorded pair, calls no reduction, no cell function and no face
+#   function of the config, and ends on the one grid's bits, as does the one
+#   grid resumed from the same file
+# - the same file with the two scales removed, a file written before they were
+#   recorded, resumes with the scales reduced again from the initial rows of
+#   each worker's tiles, one row per owned cell and no field point, and ends
+#   on the same bits
+# - a checkpoint that records one scale of the two, or a scale that is not a
+#   positive finite number, is refused by name on the workers and on the one
+#   grid before any state is applied, and the directory holds no checkpoint
 # - a worker whose second reduction raises, or whose face function raises
 #   under the agreed values, ends the launch: each peer ends within seconds
 #   on a reason naming that worker and what failed, and the directory holds
@@ -33,11 +41,13 @@
 import importlib.util
 import math
 import re
+import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+import h5py
 import numpy as np
 import pytest
 
@@ -66,11 +76,16 @@ FIELD = re.compile(r"SIMBI initial field: worker=(\d+)/\d+ source=(\S+) points_e
 REDUCED = re.compile(r"SIMBI initial reductions: worker=(\d+)/\d+ stages=(\d+) agreed=(\S+) collective_words=(\d+)")
 EXCISED = re.compile(r"SIMBI initial excision: worker=(\d+)/\d+ source=(\S+) rho_scale=(\S+) pre_scale=(\S+) rows_reduced=(\d+)")
 FACTORY = re.compile(r"SIMBI initial factory: worker=(\d+)/\d+")
+CALLS = re.compile(r"TORUS CALLS: worker=(\d+) stages=(\d+) states=(\d+) cells=(\d+) faces=(\d+)")
+SCALE_KEYS = ("excision_rho_scale", "excision_pre_scale")
 
 # the example's torus at the thick-torus pair of a = 0.9, on a box whose cells resolve the
-# excision surface at r_ks = 1.4 M. under SIMBI_TEST_SEED_FAULT = "stage:K" worker K's second
+# excision surface at r_ks = 1.4 M. every worker counts the calls of the config's reductions,
+# of the state under their agreed values, and of its cell and face functions, and reports
+# them as it exits. under SIMBI_TEST_SEED_FAULT = "stage:K" worker K's second
 # reduction raises; under "faces:K" its face function raises under the agreed values
 TORUS = '''
+import atexit
 import os
 import sys
 from typing import Annotated
@@ -81,6 +96,17 @@ from simbi_configs.examples.grmhd.gr_fishbone_moncrief_mhd_cartesian import GrFi
 
 WORKER = sys.argv[sys.argv.index("--worker") + 1] if "--worker" in sys.argv else None
 FAULT = os.environ.get("SIMBI_TEST_SEED_FAULT", "")
+CALLS = {"stages": 0, "states": 0, "cells": 0, "faces": 0}
+if WORKER is not None:
+    atexit.register(lambda: print(f"TORUS CALLS: worker={WORKER} " + " ".join(f"{name}={count}" for name, count in CALLS.items()), file=sys.stderr, flush=True))
+
+
+def counted(name, function):
+    def call(*args):
+        CALLS[name] += 1
+        return function(*args)
+
+    return call
 
 
 class Torus(GrFishboneMoncriefMhdCartesian):
@@ -92,7 +118,14 @@ class Torus(GrFishboneMoncriefMhdCartesian):
     excision_radius: Annotated[float, ProblemParam(1.4, cli=True, description="excision radius")]
 
     def initial_reduced_state(self):
-        reduced = super().initial_reduced_state()
+        stated = super().initial_reduced_state()
+
+        def counted_state(values):
+            CALLS["states"] += 1
+            cell, face = stated.state(values)
+            return counted("cells", cell), counted("faces", face)
+
+        reduced = ReducedState(stages=tuple(Reduction(stage.kind, counted("stages", stage.local)) for stage in stated.stages), state=counted_state)
         if WORKER is None or FAULT not in (f"stage:{WORKER}", f"faces:{WORKER}"):
             return reduced
 
@@ -174,6 +207,27 @@ def _expected(problem) -> tuple[list[float], tuple[float, float]]:
     return values, (least(0), least(width - 1))
 
 
+def _calls(text: str) -> dict[int, tuple[int, ...]]:
+    """per worker: the calls of the config's reductions, of its state under agreed values, of
+    its cell function and of its face function"""
+    return {int(found[0]): tuple(int(count) for count in found[1:]) for found in CALLS.findall(text)}
+
+
+def _recorded(path: Path) -> dict[str, float]:
+    """the excision scales a checkpoint's metadata records"""
+    with h5py.File(path, "r") as f:
+        return {key: float(f["metadata"].attrs[key]) for key in SCALE_KEYS if key in f["metadata"].attrs}
+
+
+def _edited(source: Path, into: Path, edit) -> Path:
+    """a copy of checkpoint `source` in directory `into` with its metadata attributes edited"""
+    into.mkdir(parents=True)
+    copy = Path(shutil.copy(source, into / source.name))
+    with h5py.File(copy, "r+") as f:
+        edit(f["metadata"].attrs)
+    return copy
+
+
 def _agreed(text: str, workers: list[int], values: list[float], scales: tuple[float, float], reduced_rows: dict[int, int]) -> None:
     """every worker reports the one grid's reduced values and excision scales, to the bit, the
     scales reduced from the rows of its own tiles"""
@@ -234,13 +288,73 @@ def test_three_workers_agree_on_the_torus_normalization_and_the_excision_scales(
     # measured 4.0e-16 against 5.3e-3 under the displaced weights
     assert seeded <= 4.0 * float(np.finfo(np.float64).eps), f"the weighted divergence of the opening checkpoint is {seeded:e}"
     assert off > 1.0e6 * seeded and off > 1.0e-6, f"weights one cell along x leave the divergence at {off:e}; the check cannot see a face's place"
-    # resumed from the workers' first checkpoint under other cuts and another owner map
+    # every worker called the config: its reductions, its state once, its cells and its faces
+    fresh = _calls(text)
+    assert sorted(fresh) == [0, 1, 2] and all(count > 0 for counts in fresh.values() for count in counts), f"the fresh workers called the config {fresh}"
+    # every checkpoint records the pair the kernels hold
+    for written in (launched, *handed, _only(tmp_path / "launched", "*final*.h5"), opening, whole):
+        assert _recorded(written) == dict(zip(SCALE_KEYS, scales)), f"{written.name} records {_recorded(written)}"
+    # resumed from the workers' first checkpoint under other cuts and another owner map: the
+    # recorded scales stand, and the config is asked for nothing
     done = _go("launch", script, tmp_path / "moved", "--layout", str(moved), "--checkpoint", str(handed[0]), "--explain-plan")
+    text = done.stdout + done.stderr
+    assert _calls(text) == {worker: (0, 0, 0, 0) for worker in range(3)}, f"the resumed workers called the config {_calls(text)}"
+    assert sorted((int(found[0]), found[1], int(found[2])) for found in STATE.findall(text)) == [(worker, "checkpoint", 0) for worker in range(3)], text[-3000:]
+    assert sorted((int(found[0]), found[1], int(found[2])) for found in FIELD.findall(text)) == [(worker, "checkpoint", 0) for worker in range(3)]
+    assert REDUCED.findall(text) == [] and FACTORY.findall(text) == []
+    assert sorted((int(found[0]), found[1], float(found[2]), float(found[3]), int(found[4])) for found in EXCISED.findall(text)) == [(worker, "checkpoint", *scales, 0) for worker in range(3)], text[-3000:]
+    _same(_only(tmp_path / "moved", "*final*.h5"), whole, "the workers' checkpoint resumed under another placement")
+    assert _recorded(_only(tmp_path / "moved", "*final*.h5")) == dict(zip(SCALE_KEYS, scales))
+    # the one grid resumed from the workers' file
+    _go("run", script, tmp_path / "rerun", "--checkpoint", str(handed[0]))
+    _same(_only(tmp_path / "rerun", "*final*.h5"), whole, "the one grid resumed from the workers' checkpoint")
+    # the file as written before the scales were recorded: the workers reduce them again from
+    # the initial rows of their own tiles
+    legacy = _edited(handed[0], tmp_path / "legacy_file", lambda attrs: [attrs.__delitem__(key) for key in SCALE_KEYS])
+    assert _recorded(legacy) == {}
+    done = _go("launch", script, tmp_path / "legacy", "--layout", str(moved), "--checkpoint", str(legacy), "--explain-plan")
     text = done.stdout + done.stderr
     _agreed(text, [0, 1, 2], values, scales, MOVED_CELLS)
     assert sorted((int(found[0]), found[1], int(found[2])) for found in STATE.findall(text)) == [(worker, "checkpoint", MOVED_CELLS[worker]) for worker in range(3)], text[-3000:]
     assert sorted((int(found[0]), found[1], int(found[2])) for found in FIELD.findall(text)) == [(worker, "checkpoint", 0) for worker in range(3)] and FACTORY.findall(text) == []
-    _same(_only(tmp_path / "moved", "*final*.h5"), whole, "the workers' checkpoint resumed under another placement")
+    assert {worker: (counts[2], counts[3]) for worker, counts in _calls(text).items()} == {worker: (MOVED_CELLS[worker], 0) for worker in range(3)}, f"the workers of the legacy resume called the config {_calls(text)}"
+    _same(_only(tmp_path / "legacy", "*final*.h5"), whole, "the legacy checkpoint resumed under another placement")
+    assert _recorded(_only(tmp_path / "legacy", "*final*.h5")) == dict(zip(SCALE_KEYS, scales)), "the resumed legacy run records the scales it reduced"
+
+
+def _drop_density(attrs) -> None:
+    del attrs[SCALE_KEYS[0]]
+
+
+def _zero_pressure(attrs) -> None:
+    attrs[SCALE_KEYS[1]] = 0.0
+
+
+def _unbounded_density(attrs) -> None:
+    attrs[SCALE_KEYS[0]] = float("inf")
+
+
+@pytest.mark.parametrize(
+    "edit, named",
+    [
+        (_drop_density, "records excision_pre_scale without excision_rho_scale"),
+        (_zero_pressure, "records excision_pre_scale = F64(0.0)"),
+        (_unbounded_density, "records excision_rho_scale = F64(inf)"),
+    ],
+)
+def test_a_checkpoint_with_half_a_pair_or_an_unusable_scale_is_refused_before_any_state(tmp_path: Path, torus, edit, named: str) -> None:
+    script, three, _, _ = torus
+    _go("run", script, tmp_path / "whole")
+    mark = _scheduled(tmp_path / "whole")[0]
+    assert sorted(_recorded(mark)) == sorted(SCALE_KEYS)
+    broken = _edited(mark, tmp_path / "broken_file", edit)
+    for kind, flags in (("launch", ("--layout", str(three))), ("run", ())):
+        out = tmp_path / f"refused_{kind}"
+        done = _go(kind, script, out, *flags, "--checkpoint", str(broken), check=False)
+        text = " ".join((done.stdout + done.stderr).replace("│", " ").split())
+        assert done.returncode != 0, f"{kind} resumed from the broken checkpoint:\n{text[-2000:]}"
+        assert named in text, f"{kind} did not name the refusal:\n{text[-3000:]}"
+        assert not sorted(out.glob("*.h5")), f"the refused {kind} published {sorted(p.name for p in out.glob('*.h5'))}"
 
 
 @pytest.mark.parametrize("fault, named", [("stage", "stage 1 of the initial reductions on worker 1"), ("faces", "the initial state of worker 1's tiles")])
