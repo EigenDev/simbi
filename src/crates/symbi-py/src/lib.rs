@@ -3599,15 +3599,14 @@ where
         hier.prime();
     }
 
-    // save the initial condition (t = 0) as the start-index checkpoint: a fresh
-    // run (clock at zero, or index 0) writes its IC so the first output is the
-    // un-evolved state. then render the opening frame.
+    // save the initial condition as the start-index checkpoint: a fresh run writes its IC so
+    // the first output is the un-evolved state. then render the opening frame.
     {
         let (i0, t0, d0) = {
             let r = &hier.levels[0].state;
             (r.iteration, r.time, r.dt)
         };
-        if t0 == 0.0 || cfg.checkpoint_index == 0 {
+        if publishes_opening_checkpoint(cfg) {
             let states: Vec<&_> = hier.levels.iter().map(|l| &l.state).collect();
             let ic = checkpoint_name(
                 cfg,
@@ -7152,7 +7151,7 @@ where
         symbi_sim::conservation_ledger::declare(symbi::sim::decomp::receipts_status(&stores, &kernels));
     }
     // t=start initial condition. every device finishes its seeding before the staging reads.
-    if cfg.checkpoint_index == 0 || cfg.start_time == 0.0 {
+    if publishes_opening_checkpoint(cfg) {
         // the initial checkpoint publishes the primitives the march starts from: recovered from the
         // seeded conserved state on a fresh tile, the stored ones on a tile its checkpoint loaded,
         // as the single grid's priming does
@@ -7637,7 +7636,7 @@ where
     // the run decides its conservation receipts before its first checkpoint, as its march will
     symbi_sim::conservation_ledger::declare(symbi::sim::refinement::hierarchy::receipts_status(tiles.len(), true, tiles[0].levels.len()));
     // t=start initial condition. every device finishes its seeding before the staging reads.
-    if cfg.checkpoint_index == 0 || cfg.start_time == 0.0 {
+    if publishes_opening_checkpoint(cfg) {
         symbi::sim::decomp::drain_devices::<Mem>(&devices);
         let tag = cadence.tag(cfg, cp_width, cfg.start_time, cfg.checkpoint_index);
         let path = checkpoint_name(cfg, &tag);
@@ -10532,7 +10531,7 @@ where
         let placed: Vec<_> = state.iter().copied().zip(offsets.iter().copied()).collect();
         write_tiled_checkpoint(&placed, &grid, path, meta).map_err(|e| checkpoint_write_error(path, e))
     };
-    let resumed = match cfg.restart_path.as_deref() {
+    match cfg.restart_path.as_deref() {
         Some(path) => {
             symbi_sim::checkpoint::require_restartable(path)?;
             // every tile is checked before any is loaded
@@ -10543,13 +10542,11 @@ where
             }
             let stores: Vec<_> = sims.iter().map(|sim| &sim.store).collect();
             refresh_halos(&stores, &kernels, schedule, &devices, &LocalCopy);
-            true
         }
         None => {
             prime_tiles(&sims, &kernels, schedule, &devices, &LocalCopy).map_err(|e| e.to_string())?;
-            false
         }
-    };
+    }
     let mut cadence = CheckpointCadence::of(cfg);
     let time_width = checkpoint_time_width(cfg);
     let mut table = Table::new(&if cfg.name.is_empty() { "SIMBI".to_string() } else { format!("SIMBI  -  {}", cfg.name) }, false);
@@ -10561,7 +10558,7 @@ where
         table.post_success(&format!("{} in-process tiles", sims.len()));
     }
     // the un-evolved state of a fresh run, under the run's start index
-    if !resumed && (sims[0].time == 0.0 || cfg.checkpoint_index == 0) {
+    if publishes_opening_checkpoint(cfg) {
         let initial = checkpoint_name(cfg, &checkpoint_tag(cfg, cadence.idx_width, time_width, sims[0].time, cfg.checkpoint_index));
         let state: Vec<&State<R, D, M, Sc>> = sims.iter().map(|sim| &**sim).collect();
         write(&state, &initial, &checkpoint_metadata(cfg, cfg.checkpoint_index))?;
@@ -11454,6 +11451,14 @@ fn with_conservation_ledger(meta: Metadata) -> Metadata {
         .with("conservation_receipts_from", symbi_sim::conservation_ledger::coverage().text())
         // the record above follows the stage-count rule: a later restart hands it on as written
         .with("conservation_receipts_verified", symbi_sim::conservation_ledger::COVERAGE_VERIFIED)
+}
+
+/// whether a run publishes the state it starts from as its opening checkpoint: a fresh run
+/// does, once, under its start index. a resumed run starts from a state its checkpoint
+/// already holds, whatever that checkpoint's index, and writes its first file at the next
+/// scheduled time
+fn publishes_opening_checkpoint(cfg: &Config) -> bool {
+    cfg.restart_path.is_none()
 }
 
 /// the metadata of a checkpoint, with a crash file's mark: `Some(true)` where a halted step
@@ -14900,7 +14905,7 @@ where
         };
         refined_checkpoint(tiles, &held, &plans, &grids, &identity, &req, fabric, accepted, audit)
     };
-    let write_initial = !restart && (cfg.checkpoint_index == 0 || cfg.start_time == 0.0);
+    let write_initial = publishes_opening_checkpoint(cfg);
     // the body diagnostics, written by the coordinator from its first tile's finest bodies, which
     // carry the cross-tile-summed reaction as every tile's do; one `<dir>diagnostics.dat` per run
     let diag_path = if me == WorkerId(0) && cfg.diagnostic_interval > 0.0 && carries_bodies(cfg) {
@@ -16351,7 +16356,7 @@ where
         // the primitives recovered and every halo filled, as the single grid's initial checkpoint
         // carries them. the prime audit certified the shared faces and nothing has touched a face
         // since
-        let opening = (cfg.checkpoint_index == 0 || cfg.start_time == 0.0)
+        let opening = publishes_opening_checkpoint(cfg)
             .then(|| checkpoint_name(cfg, &cadence.tag(cfg, cp_width, cfg.start_time, cfg.checkpoint_index)));
         let mut on_primed = |sh: &[&symbi_sim::state::FieldStore<D, DOF, DefaultMemory, f64>],
                              fabric: &mut Fabric<_>|
@@ -16760,9 +16765,9 @@ where
     }
     let outcome: Result<(u64, f64, Option<String>), String> = (|| {
         // a fresh start publishes the state the march starts from once the worker has primed it
-        let opening = (cfg.checkpoint_index == 0 || cfg.start_time == 0.0).then(|| checkpoint_name(cfg, &cadence.tag(cfg, cp_width, cfg.start_time, cfg.checkpoint_index)));
+        let opening = publishes_opening_checkpoint(cfg).then(|| checkpoint_name(cfg, &cadence.tag(cfg, cp_width, cfg.start_time, cfg.checkpoint_index)));
         let mut on_primed = |sh: &[&Store<D, Sc>], fabric: &mut Fabric<_>| -> Result<(), WorkerError> {
-            let Some(path) = opening.as_ref().filter(|_| cfg.restart_path.is_none()) else {
+            let Some(path) = opening.as_ref() else {
                 return Ok(());
             };
             let io = write(sh, fabric, path, cfg.checkpoint_index, AuditBasis::Primed).map_err(WorkerError::Checkpoint)?;
