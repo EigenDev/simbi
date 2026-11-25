@@ -583,6 +583,16 @@ def test_the_reduction_books_the_gathered_references_receipts(tmp_path: Path) ->
     last = read(reduced / names[-1])[2]
     accepted, attempted = torus_receipts.ledger(last), torus_receipts.ledger(last, "conservation_attempted")
     assert attempted.stages == accepted.stages + 1 and accepted.viscous_steps > 0, "the rejected stage is missing from the attempted totals or the run booked no viscous receipt"
+    # the accepted totals count one viscous receipt and the scheme's stages for every accepted
+    # step, the replayed one included; the stage rejected ahead of the viscous pass leaves the
+    # attempted viscous count at the accepted one
+    assert int(last["iteration"]) > 40, f"the run ended at iteration {last['iteration']}, short of the rejected step"
+    for name in names:
+        meta = read(reduced / name)[2]
+        steps, booked = int(meta["iteration"]), torus_receipts.ledger(meta)
+        per_step = torus_receipts.STAGES_PER_STEP[meta["timestepping"].decode() if isinstance(meta["timestepping"], bytes) else str(meta["timestepping"])]
+        assert (booked.viscous_steps, booked.stages) == (steps, steps * per_step), f"{name}: {booked.viscous_steps} viscous receipts and {booked.stages} stages accepted over {steps} steps of {per_step} stages"
+    assert attempted.viscous_steps == accepted.viscous_steps, f"{attempted.viscous_steps} viscous receipts attempted and {accepted.viscous_steps} accepted"
     _assert_closes(reduced, "four launched workers under the reduction")
     # the reduction's workers other than the coordinator receive one word per operation and hold
     # their own part alone; the gathered reference delivers every worker's part to each
