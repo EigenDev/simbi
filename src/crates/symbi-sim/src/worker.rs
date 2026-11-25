@@ -2501,6 +2501,130 @@ where
     Ok((agreed.retry, settled))
 }
 
+/// whether any worker holds an edge on a coordinate axis, agreed once so every worker issues the
+/// same collective sequence, beside the cell counts of the whole grid of the plan's tiles and the
+/// length of its ring vector
+fn agree_axis_rings<const D: usize, const DOF: usize, M, Sc, L>(
+    stores: &[&FieldStore<D, DOF, M, Sc>],
+    exchange: &PlanExchange<'_, D>,
+    fabric: &mut Fabric<L>,
+    deadline: Duration,
+) -> Result<(bool, [usize; D], u64), WorkerError>
+where
+    M: MemorySpace,
+    Sc: WorkerScalar,
+    L: Link,
+{
+    let n_cells: [usize; D] = std::array::from_fn(|ax| exchange.plan().tiles.iter().map(|t| (t.offset[ax] + t.interior[ax].size() as isize) as usize).max().unwrap_or(0));
+    let local_rings = stores.iter().any(|s| !crate::axis_ring::axis_rings(*s).is_empty());
+    let has_axis_rings = fabric.collective(OpKind::Any, u64::from(local_rings), deadline).map_err(|e| fail(fabric, e.into()))? != 0;
+    let ring_len = stores.first().map_or(0, |s| crate::axis_ring::ring_vector_len(n_cells, s.geom.coords));
+    Ok((has_axis_rings, n_cells, ring_len))
+}
+
+/// the entry state of a march on every held tile: the primitives recovered where the store holds
+/// none from a checkpoint, the physical ghosts, the cut halos at the prime point, the polar bands
+/// signed, the physical ghosts again at the cut corners, the audit of every shared face as the
+/// workers seeded it, then the check of the recovery on the initial state
+#[allow(clippy::too_many_arguments)]
+fn prime_fields<const D: usize, const DOF: usize, M, Sc, K, T, L>(
+    exchange: &PlanExchange<'_, D>,
+    tiles: &[TileId],
+    stores: &[&FieldStore<D, DOF, M, Sc>],
+    kernels: &[&K],
+    devices: &[i32],
+    transport: &T,
+    fabric: &mut Fabric<L>,
+    deadline: Duration,
+    timing: &mut WorkerTiming,
+    report: &mut WorkerReport,
+) -> Result<(), WorkerError>
+where
+    M: MemorySpace,
+    Sc: WorkerScalar,
+    K: KernelSet<D, DOF, M, Sc>,
+    T: HaloTransport<Sc>,
+    L: Link,
+{
+    let dev = |kk: usize| devices[tiles[kk].0 as usize];
+    for kk in 0..stores.len() {
+        with_device(dev(kk), || {
+            if !stores[kk].primitives_loaded {
+                kernels[kk].c2p(stores[kk]);
+            }
+            kernels[kk].ghost_fill(stores[kk]);
+        });
+    }
+    exchange_point(exchange, tiles, stores, devices, transport, fabric, ExchangePoint::Prime, 0, 0, deadline, &mut timing.exchange).map_err(|e| fail(fabric, e.into()))?;
+    flip_polar_bands(exchange, tiles, stores, kernels, devices);
+    for kk in 0..stores.len() {
+        with_device(dev(kk), || kernels[kk].ghost_fill(stores[kk]));
+    }
+    audit_point(exchange, tiles, stores, devices, fabric, AuditAt::Prime, 0, 0, deadline, report).map_err(|e| fail(fabric, e))?;
+    crate::decomp::drain_devices::<M>(devices);
+    for (kk, store) in stores.iter().enumerate() {
+        let err = crate::hydro_ops::scan_c2p_errors(store);
+        if err.is_err() {
+            return Err(fail(fabric, WorkerError::Numerics(format!("c2p failed on initial conditions (tile {:?}): {err}", tiles[kk]))));
+        }
+    }
+    Ok(())
+}
+
+/// the timestep the step at `iter` enters with, or the cause of the halt every worker takes
+/// there: each held tile's candidate, the first tile's replaced by the injected invalid one of
+/// its step, the minimum agreed across the workers under the stores' ceiling and the time left
+/// to `cfg.t_final`, then the injected cap of the step
+#[allow(clippy::too_many_arguments)]
+fn agree_entry_timestep<const D: usize, const DOF: usize, M, Sc, K, L>(
+    tiles: &[TileId],
+    stores: &[&FieldStore<D, DOF, M, Sc>],
+    kernels: &[&K],
+    devices: &[i32],
+    fabric: &mut Fabric<L>,
+    cfg: &WorkerConfig,
+    time: f64,
+    iter: u64,
+    collectives: &mut Duration,
+) -> Result<Result<f64, String>, WorkerError>
+where
+    M: MemorySpace,
+    Sc: WorkerScalar,
+    K: KernelSet<D, DOF, M, Sc>,
+    L: Link,
+{
+    let candidates: Vec<f64> = (0..stores.len())
+        .map(|kk| {
+            let candidate = with_device(devices[tiles[kk].0 as usize], || kernels[kk].cfl(stores[kk]));
+            if kk == 0 && cfg.injection.invalid_cfl_at == Some(iter) { f64::NAN } else { candidate }
+        })
+        .collect();
+    let agreed = agree_worker_timestep(candidates, stores[0].max_dt, cfg.t_final - time, fabric, cfg.deadline, collectives).map_err(|e| fail(fabric, e))?;
+    Ok(entry_timestep(agreed, iter, time, &cfg.injection, |index| format!("tile {:?}", tiles[index])))
+}
+
+/// the report of a finished march: its timing, with compute as the remainder of the march
+/// outside the fabric and the step callback, the grant high water toward every worker, and the
+/// troubled and frozen cells of the accepted steps
+fn close_report<const D: usize, L: Link>(
+    report: &mut WorkerReport,
+    mut timing: WorkerTiming,
+    march_start: Instant,
+    in_callback: Duration,
+    exchange: &PlanExchange<'_, D>,
+    fabric: &Fabric<L>,
+    guard_scope: &crate::guard_ledger::GuardScope,
+) {
+    timing.march = march_start.elapsed();
+    timing.callback = in_callback;
+    timing.compute = timing.march.saturating_sub(timing.collectives + timing.exchange + in_callback);
+    report.timing = timing;
+    report.grant_high_water = (0..exchange.placement().workers).map(|pp| fabric.grants().high_water(WorkerId(pp))).collect();
+    let accepted = guard_scope.accepted();
+    report.troubled_cells = accepted.troubled_cells.total;
+    report.frozen_cells = accepted.frozen_cells.total;
+}
+
 /// the timestep a worker's root step enters its attempt with, or the cause of the halt every
 /// worker takes at this step entry. an agreed timestep passes under the injected cap of its
 /// step; an invalid candidate is named with its value and the place `site` gives its index
@@ -2735,7 +2859,6 @@ where
     assert_eq!(n, tiles.len(), "tiles/stores length mismatch");
     assert_eq!(n, kernels.len(), "stores/kernels length mismatch");
     let n_tiles = devices.len();
-    let dev = |k: usize| devices[tiles[k].0 as usize];
     macro_rules! shared {
         () => {{
             let sh: Vec<&FieldStore<D, DOF, M, f64>> = stores.iter().map(|s| &**s).collect();
@@ -2781,28 +2904,10 @@ where
             )),
         ));
     }
-    // whether any worker holds an edge on a coordinate axis, agreed once so every worker issues
-    // the same collective sequence; the ring vector spans the whole grid of the plan's tiles
-    let n_cells: [usize; D] = std::array::from_fn(|ax| {
-        exchange
-            .plan()
-            .tiles
-            .iter()
-            .map(|t| (t.offset[ax] + t.interior[ax].size() as isize) as usize)
-            .max()
-            .unwrap_or(0)
-    });
-    let local_rings = {
+    // the axis rings of the whole grid, agreed once across the workers
+    let (has_axis_rings, n_cells, ring_len) = {
         let sh = shared!();
-        sh.iter().any(|s| !crate::axis_ring::axis_rings(*s).is_empty())
-    };
-    let has_axis_rings = fabric
-        .collective(OpKind::Any, u64::from(local_rings), deadline)
-        .map_err(|e| fail(fabric, e.into()))?
-        != 0;
-    let ring_len = {
-        let sh = shared!();
-        sh.first().map_or(0, |s| crate::axis_ring::ring_vector_len(n_cells, s.geom.coords))
+        agree_axis_rings(&sh, exchange, fabric, deadline)?
     };
     let multistage = needs_step_snapshot(stages);
     let schedule = stage_schedule(stages);
@@ -2853,55 +2958,11 @@ where
         crate::plan_exchange::profile_start(D);
     }
 
-    // prime: primitives and physical ghosts, the cut halos, the physical ghosts again at the
-    // cut corners, the audit of every shared interface face as the workers seeded it, then
-    // the initial-condition check. a resumed tile keeps the primitives its checkpoint stored,
-    // as the single grid's resume does
+    // prime: the primitives, the halos and the physical ghosts of the entry state, audited and
+    // checked. a resumed tile keeps the primitives its checkpoint stored
     {
         let sh = shared!();
-        for k in 0..n {
-            with_device(dev(k), || {
-                if !sh[k].primitives_loaded {
-                    kernels[k].c2p(sh[k]);
-                }
-                kernels[k].ghost_fill(sh[k]);
-            });
-        }
-        exchange_point(
-            exchange,
-            tiles,
-            &sh,
-            devices,
-            transport,
-            fabric,
-            ExchangePoint::Prime,
-            0,
-            0,
-            deadline,
-            &mut timing.exchange,
-        )
-        .map_err(|e| fail(fabric, e.into()))?;
-        flip_polar_bands(exchange, tiles, &sh, kernels, devices);
-        for k in 0..n {
-            with_device(dev(k), || kernels[k].ghost_fill(sh[k]));
-        }
-        audit_point(
-            exchange, tiles, &sh, devices, fabric, AuditAt::Prime, 0, 0, deadline, &mut report,
-        )
-        .map_err(|e| fail(fabric, e))?;
-        crate::decomp::drain_devices::<M>(devices);
-        for (k, store) in sh.iter().enumerate() {
-            let err = crate::hydro_ops::scan_c2p_errors(store);
-            if err.is_err() {
-                return Err(fail(
-                    fabric,
-                    WorkerError::Numerics(format!(
-                        "c2p failed on initial conditions (tile {:?}): {err}",
-                        tiles[k]
-                    )),
-                ));
-            }
-        }
+        prime_fields(exchange, tiles, &sh, kernels, devices, transport, fabric, deadline, &mut timing, &mut report)?;
     }
     // the conservation receipts' run scope, continuing the totals a restart checkpoint carried and
     // opened ahead of the primed-state hook, whose checkpoint says what the run books. every
@@ -2975,23 +3036,13 @@ where
     while report.time < cfg.t_final && (cfg.max_steps == 0 || stores[0].iteration < cfg.max_steps) {
         // the entry of this step: the time the march stands at and the steps this launch accepted
         let (t, iter) = (report.time, report.steps);
-        // the timestep: the exact minimum over owned cells, then the fabric minimum over
-        // workers, consumed as the coordinator's bits, then the final-time clamp.
-        // every tile's candidate is validated before the fold: a minimum over f64 prefers the
-        // finite operand, so one bad tile would vanish behind a good one.
-        let (candidates, max_dt) = {
+        // the timestep: every tile's candidate judged before the fold, the fabric minimum over
+        // the workers consumed as the coordinator's bits, then the final-time clamp and the cap
+        let entered = {
             let sh = shared!();
-            let candidates: Vec<f64> = (0..n)
-                .map(|k| {
-                    let candidate = with_device(dev(k), || kernels[k].cfl(sh[k]));
-                    if k == 0 && cfg.injection.invalid_cfl_at == Some(iter) { f64::NAN } else { candidate }
-                })
-                .collect();
-            (candidates, sh[0].max_dt)
+            agree_entry_timestep(tiles, &sh, kernels, devices, fabric, cfg, t, iter, &mut timing.collectives)?
         };
-        let agreed = agree_worker_timestep(candidates, max_dt, cfg.t_final - t, fabric, deadline, &mut timing.collectives)
-            .map_err(|e| fail(fabric, e))?;
-        let dt = match entry_timestep(agreed, iter, t, &cfg.injection, |index| format!("tile {:?}", tiles[index])) {
+        let dt = match entered {
             Ok(dt) => dt,
             Err(cause) => {
                 report.halt = Some(cause);
@@ -3209,20 +3260,9 @@ where
             Err(e) => return Err(fail(fabric, e)),
         }
     }
-    // compute is the remainder: every kernel call on owned tiles, outside the fabric and the
-    // step callback
-    timing.march = march_start.elapsed();
-    timing.callback = in_callback;
-    timing.compute = timing.march.saturating_sub(timing.collectives + timing.exchange + in_callback);
-    report.timing = timing;
+    close_report(&mut report, timing, march_start, in_callback, exchange, fabric, &guard_scope);
     report.receipts = RECEIPTS.with(|r| r.get().1);
     report.exchange_profile = crate::plan_exchange::profile_take();
-    report.grant_high_water = (0..exchange.placement().workers)
-        .map(|p| fabric.grants().high_water(WorkerId(p)))
-        .collect();
-    let accepted = guard_scope.accepted();
-    report.troubled_cells = accepted.troubled_cells.total;
-    report.frozen_cells = accepted.frozen_cells.total;
     Ok(report)
 }
 
@@ -3415,7 +3455,6 @@ where
 {
     let n = stores.len();
     assert!(n == tiles.len() && n == kernels.len(), "tiles, stores and kernel sets are parallel");
-    let dev = |k: usize| devices[tiles[k].0 as usize];
     macro_rules! shared {
         () => {{
             let sh: Vec<&FieldStore<D, DOF, M, Sc>> = stores.iter().map(|s| &**s).collect();
@@ -3450,45 +3489,17 @@ where
             WorkerError::Refused(format!("the phase table holds {} stages and {} substeps for a scheme of {} stages", exchange.table().stages(), exchange.table().substeps(), stages.len())),
         ));
     }
-    // whether any worker holds an edge on a coordinate axis, agreed once; the ring vector spans
-    // the whole grid of the plan's tiles
-    let n_cells: [usize; D] = std::array::from_fn(|ax| exchange.plan().tiles.iter().map(|t| (t.offset[ax] + t.interior[ax].size() as isize) as usize).max().unwrap_or(0));
-    let local_rings = {
+    // the axis rings of the whole grid, agreed once across the workers
+    let (has_axis_rings, n_cells, ring_len) = {
         let sh = shared!();
-        sh.iter().any(|s| !crate::axis_ring::axis_rings(*s).is_empty())
-    };
-    let has_axis_rings = fabric.collective(OpKind::Any, u64::from(local_rings), deadline).map_err(|e| fail(fabric, e.into()))? != 0;
-    let ring_len = {
-        let sh = shared!();
-        sh.first().map_or(0, |s| crate::axis_ring::ring_vector_len(n_cells, s.geom.coords))
+        agree_axis_rings(&sh, exchange, fabric, deadline)?
     };
     let mut report = WorkerReport::entering(cfg.start_time);
-    // prime: primitives and physical ghosts, the cut halos, the physical ghosts again at the cut
-    // corners, the audit of every shared face as the workers seeded it, then the
-    // initial-condition check. a resumed tile keeps the primitives its checkpoint stored
+    // prime: the primitives, the halos and the physical ghosts of the entry state, audited and
+    // checked. a resumed tile keeps the primitives its checkpoint stored
     {
         let sh = shared!();
-        for k in 0..n {
-            with_device(dev(k), || {
-                if !sh[k].primitives_loaded {
-                    kernels[k].c2p(sh[k]);
-                }
-                kernels[k].ghost_fill(sh[k]);
-            });
-        }
-        exchange_point(exchange, tiles, &sh, devices, transport, fabric, ExchangePoint::Prime, 0, 0, deadline, &mut timing.exchange).map_err(|e| fail(fabric, e.into()))?;
-        flip_polar_bands(exchange, tiles, &sh, kernels, devices);
-        for k in 0..n {
-            with_device(dev(k), || kernels[k].ghost_fill(sh[k]));
-        }
-        audit_point(exchange, tiles, &sh, devices, fabric, AuditAt::Prime, 0, 0, deadline, &mut report).map_err(|e| fail(fabric, e))?;
-        crate::decomp::drain_devices::<M>(devices);
-        for (k, store) in sh.iter().enumerate() {
-            let err = crate::hydro_ops::scan_c2p_errors(store);
-            if err.is_err() {
-                return Err(fail(fabric, WorkerError::Numerics(format!("c2p failed on initial conditions (tile {:?}): {err}", tiles[k]))));
-            }
-        }
+        prime_fields(exchange, tiles, &sh, kernels, devices, transport, fabric, deadline, &mut timing, &mut report)?;
     }
     {
         let sh = shared!();
@@ -3508,19 +3519,13 @@ where
     while report.time < cfg.t_final && (cfg.max_steps == 0 || stores[0].iteration < cfg.max_steps) {
         // the entry of this step: the time the march stands at and the steps this launch accepted
         let (t, iter) = (report.time, report.steps);
-        // every tile's candidate is judged before the fold, then the fabric minimum over the workers
-        let (candidates, max_dt) = {
+        // the timestep: every tile's candidate judged before the fold, the fabric minimum over
+        // the workers consumed as the coordinator's bits, then the final-time clamp and the cap
+        let entered = {
             let sh = shared!();
-            let candidates: Vec<f64> = (0..n)
-                .map(|k| {
-                    let candidate = with_device(dev(k), || kernels[k].cfl(sh[k]));
-                    if k == 0 && cfg.injection.invalid_cfl_at == Some(iter) { f64::NAN } else { candidate }
-                })
-                .collect();
-            (candidates, sh[0].max_dt)
+            agree_entry_timestep(tiles, &sh, kernels, devices, fabric, cfg, t, iter, &mut timing.collectives)?
         };
-        let agreed = agree_worker_timestep(candidates, max_dt, cfg.t_final - t, fabric, deadline, &mut timing.collectives).map_err(|e| fail(fabric, e))?;
-        let dt = match entry_timestep(agreed, iter, t, &cfg.injection, |index| format!("tile {:?}", tiles[index])) {
+        let dt = match entered {
             Ok(dt) => dt,
             Err(cause) => {
                 report.halt = Some(cause);
@@ -3575,13 +3580,6 @@ where
             Err(e) => return Err(fail(fabric, e)),
         }
     }
-    timing.march = march_start.elapsed();
-    timing.callback = in_callback;
-    timing.compute = timing.march.saturating_sub(timing.collectives + timing.exchange + in_callback);
-    report.timing = timing;
-    report.grant_high_water = (0..exchange.placement().workers).map(|p| fabric.grants().high_water(WorkerId(p))).collect();
-    let accepted = guard_scope.accepted();
-    report.troubled_cells = accepted.troubled_cells.total;
-    report.frozen_cells = accepted.frozen_cells.total;
+    close_report(&mut report, timing, march_start, in_callback, exchange, fabric, &guard_scope);
     Ok(report)
 }
