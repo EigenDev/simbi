@@ -24,7 +24,8 @@
 // usage:
 //   let rings = axis_rings(store);            // the rings this tile touches
 //   reconcile_whole_rings(store);             // a tile holding every copy of its rings
-//   reconcile_across(&stores);                // tiles sharing rings cut through the azimuth
+//   let reconciled = reconcile_across(&stores); // tiles sharing rings cut through the azimuth
+//   fold_stage_curl_through_mark(store, kernels, args, &reconciled, hook);
 //   restore_rings_from(store, &efield_ho);    // keep the reconciled ring through a redo
 // =============================================================================
 
@@ -56,6 +57,52 @@ pub struct AxisRing {
     pub along_cells: (isize, isize),
 }
 
+thread_local! {
+    // the scans of a store for its rings the thread has entered
+    static RING_OPERATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// the ring operations the calling thread has entered. every reconciliation, every assembly
+/// entry list and every ring query opens with one scan of its store, and each scan counts one;
+/// the stage of a store without a staggered field enters none
+pub fn ring_operations() -> u64 {
+    RING_OPERATIONS.with(std::cell::Cell::get)
+}
+
+/// the evidence a stage's curl consumes on stores that share an axis ring: every ring those
+/// stores touch holds one reconciled edge field on all its copies. a reconciliation across the
+/// stores returns it, and the stage that reconciled hands it to the curl of each store it names.
+/// the fields are private to this crate, so a caller outside it holds one only from a
+/// reconciliation:
+///
+/// ```compile_fail
+/// let forged = symbi_sim::axis_ring::RingsReconciled { stores: Vec::new() };
+/// ```
+#[derive(Debug)]
+pub struct RingsReconciled {
+    stores: Vec<usize>,
+}
+
+impl RingsReconciled {
+    /// the evidence for `stores`, whose rings the caller has just reconciled
+    pub(crate) fn of<const D: usize, const DOF: usize, Mem, Sc>(stores: &[&FieldStore<D, DOF, Mem, Sc>]) -> Self
+    where
+        Mem: symbi_xpu::MemoryStorage,
+        Sc: Scalar + OrderedNumeric,
+    {
+        Self { stores: stores.iter().map(|store| *store as *const FieldStore<D, DOF, Mem, Sc> as usize).collect() }
+    }
+
+    /// whether the reconciliation ran over `store`
+    pub fn covers<const D: usize, const DOF: usize, Mem, Sc>(&self, store: &FieldStore<D, DOF, Mem, Sc>) -> bool
+    where
+        Mem: symbi_xpu::MemoryStorage,
+        Sc: Scalar + OrderedNumeric,
+    {
+        self.stores.contains(&(store as *const FieldStore<D, DOF, Mem, Sc> as usize))
+    }
+}
+
 /// the rings of axis edges a tile touches: none unless the grid is a 3D spherical or cylindrical
 /// grid carrying a staggered field whose interior reaches a pole or the R = 0 line
 pub fn axis_rings<const D: usize, const DOF: usize, Mem, Sc>(store: &FieldStore<D, DOF, Mem, Sc>) -> Vec<AxisRing>
@@ -63,6 +110,7 @@ where
     Mem: symbi_xpu::MemoryStorage,
     Sc: Scalar + OrderedNumeric,
 {
+    RING_OPERATIONS.with(|count| count.set(count.get() + 1));
     let g = &store.geom;
     if D != 3 || store.fields.mhd.is_none() || (0..D).any(|ax| g.axes[ax] != ax) {
         return Vec::new();
@@ -214,15 +262,16 @@ fn position_key(x: f64) -> i64 {
 /// reconcile the rings the tiles share, each ring assembled from the copies its tiles own (a copy
 /// is owned by the tile owning the cell on its +phi side) in ascending azimuth and written to
 /// every tile's copies, so the result is the undivided grid's bit for bit. rings and copies are
-/// matched across tiles by position, which holds however a tile was placed on the grid
-pub fn reconcile_across<const D: usize, const DOF: usize, Mem, Sc>(stores: &[&FieldStore<D, DOF, Mem, Sc>])
+/// matched across tiles by position, which holds however a tile was placed on the grid. returns
+/// the evidence the curl of each of these stores consumes
+pub fn reconcile_across<const D: usize, const DOF: usize, Mem, Sc>(stores: &[&FieldStore<D, DOF, Mem, Sc>]) -> RingsReconciled
 where
     Mem: MemorySpace,
     Sc: Scalar + OrderedNumeric,
 {
     let per_tile: Vec<Vec<AxisRing>> = stores.iter().map(|s| axis_rings(*s)).collect();
     if per_tile.iter().all(Vec::is_empty) {
-        return;
+        return RingsReconciled::of(stores);
     }
     require_host::<Mem>();
     let along_key = |store: &FieldStore<D, DOF, Mem, Sc>, ring: &AxisRing, along: isize| {
@@ -273,6 +322,7 @@ where
             }
         }
     }
+    RingsReconciled::of(stores)
 }
 
 /// write every ring copy of `src` into the live edge EMF: a redo that recomputes the stage EMF
@@ -345,7 +395,7 @@ where
 /// write each of this tile's rings its reconciled EMF from the assembled global ring vector: the
 /// copies in ascending global azimuth with the widths of the whole grid's map, so every tile
 /// holding a copy computes the undivided grid's value bit for bit
-pub fn apply_assembled<const D: usize, const DOF: usize, Mem, Sc>(store: &FieldStore<D, DOF, Mem, Sc>, n_cells: [usize; D], assembled: &[u64], absent: u64)
+fn apply_assembled<const D: usize, const DOF: usize, Mem, Sc>(store: &FieldStore<D, DOF, Mem, Sc>, n_cells: [usize; D], assembled: &[u64], absent: u64)
 where
     Mem: MemorySpace,
     Sc: Scalar + OrderedNumeric,
@@ -376,4 +426,18 @@ where
             }
         }
     }
+}
+
+/// reconcile the rings of a worker's tiles from the assembled global ring vector, every tile
+/// writing each of its rings the undivided grid's value. returns the evidence the curl of each
+/// of these stores consumes
+pub fn reconcile_from_assembly<const D: usize, const DOF: usize, Mem, Sc>(stores: &[&FieldStore<D, DOF, Mem, Sc>], n_cells: [usize; D], assembled: &[u64], absent: u64) -> RingsReconciled
+where
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+{
+    for store in stores {
+        apply_assembled(store, n_cells, assembled, absent);
+    }
+    RingsReconciled::of(stores)
 }

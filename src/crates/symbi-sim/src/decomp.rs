@@ -2926,16 +2926,15 @@ where
         Ok(())
     }
 
-    fn reconcile_rings(&mut self) -> Result<(), Self::Error> {
+    fn reconcile_rings(&mut self) -> Result<crate::axis_ring::RingsReconciled, Self::Error> {
         drain_devices::<M>(self.devices);
-        crate::axis_ring::reconcile_across(self.stores);
-        Ok(())
+        Ok(crate::axis_ring::reconcile_across(self.stores))
     }
 
-    fn mark_from_curl(&mut self, k: usize) -> Result<u64, Self::Error> {
+    fn mark_from_curl(&mut self, k: usize, reconciled: &crate::axis_ring::RingsReconciled) -> Result<u64, Self::Error> {
         let (store, kernel, args, hook) = (self.stores[k], self.kernels[k], self.args, &mut *self.stage_hook);
         Ok(symbi_xpu::with_device(self.devices[k], || {
-            crate::stage::fold_stage_curl_through_mark(store, kernel, args, &mut |hp| hook(k, store, hp, args))
+            crate::stage::fold_stage_curl_through_mark(store, kernel, args, reconciled, &mut |hp| hook(k, store, hp, args))
         }))
     }
 

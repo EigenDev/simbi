@@ -1269,7 +1269,7 @@ impl<const D: usize, const DOF: usize, M: MemorySpace, Sc: WorkerScalar> TileRun
         let gates = |k: usize| crate::stage_readiness::gates_of(stores[k], kernels[k]);
         // the flux against the stage order alone, a tile's own facts taken as met: the stages
         // check those as they open
-        let met = StoreFacts { interior_recovered: true, halo_current: true, rings_reconciled: false };
+        let met = StoreFacts { interior_recovered: true, halo_current: true };
         let flux_inputs: Result<Vec<_>, Declined> = (0..stores.len())
             .map(|k| {
                 let inputs = kernels[k].flux_inputs(stores[k]).ok_or(Declined::Undeclared)?;
@@ -1443,7 +1443,7 @@ where
 
     // every worker supplies the ring copies its tiles own to one assembled vector and reconciles
     // the rings it holds from it
-    fn reconcile_rings(&mut self) -> Result<(), WorkerError> {
+    fn reconcile_rings(&mut self) -> Result<crate::axis_ring::RingsReconciled, WorkerError> {
         let entries: Vec<(u64, u64)> =
             self.stores.iter().flat_map(|s| crate::axis_ring::ring_entries(s, self.n_cells)).collect();
         let clock = Instant::now();
@@ -1453,15 +1453,12 @@ where
             .assemble_windowed(self.ring_len, &entries, deadline)
             .map_err(|e| fail(self.fabric, e.into()))?;
         self.timing.collectives += clock.elapsed();
-        for s in self.stores {
-            crate::axis_ring::apply_assembled(s, self.n_cells, &assembled, symbi_fabric::ABSENT);
-        }
-        Ok(())
+        Ok(crate::axis_ring::reconcile_from_assembly(self.stores, self.n_cells, &assembled, symbi_fabric::ABSENT))
     }
 
-    fn mark_from_curl(&mut self, k: usize) -> Result<u64, WorkerError> {
+    fn mark_from_curl(&mut self, k: usize, reconciled: &crate::axis_ring::RingsReconciled) -> Result<u64, WorkerError> {
         let (store, kernel, args, dev, hook) = (self.stores[k], self.kernels[k], self.args, self.dev(k), &mut *self.stage_hook);
-        Ok(with_device(dev, || fold_stage_curl_through_mark(store, kernel, args, &mut |hp| hook(k, store, hp, args))))
+        Ok(with_device(dev, || fold_stage_curl_through_mark(store, kernel, args, reconciled, &mut |hp| hook(k, store, hp, args))))
     }
 
     fn injected_trouble(&mut self, k: usize) -> u64 {

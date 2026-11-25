@@ -49,12 +49,14 @@ pub trait StageCollective {
     fn mark_through_emf(&mut self, _k: usize) -> Result<(), Self::Error> {
         unreachable!("a stage without axis rings folds through the mark in one span")
     }
-    /// reconcile the axis rings across every tile holding a copy
-    fn reconcile_rings(&mut self) -> Result<(), Self::Error> {
+    /// reconcile the axis rings across every tile holding a copy; the evidence each tile's curl
+    /// consumes in this stage
+    fn reconcile_rings(&mut self) -> Result<crate::axis_ring::RingsReconciled, Self::Error> {
         unreachable!("a stage without axis rings reconciles none")
     }
-    /// fold tile `k` from the curl through the troubled-cell mark; the troubled interior cells
-    fn mark_from_curl(&mut self, _k: usize) -> Result<u64, Self::Error> {
+    /// fold tile `k` from the curl of the edge field `reconciled` covers through the
+    /// troubled-cell mark; the troubled interior cells
+    fn mark_from_curl(&mut self, _k: usize, _reconciled: &crate::axis_ring::RingsReconciled) -> Result<u64, Self::Error> {
         unreachable!("a stage without axis rings folds through the mark in one span")
     }
     /// the cells a test fault raises troubled on tile `k` at this stage
@@ -107,9 +109,11 @@ pub fn collective_stage<C: StageCollective>(cx: &mut C) -> Result<StageAgreement
         for k in 0..n {
             cx.mark_through_emf(k)?;
         }
-        cx.reconcile_rings()?;
+        // the reconciliation's evidence lives for this stage of this attempt: every curl of
+        // the stage consumes it, and the stage ends with it
+        let reconciled = cx.reconcile_rings()?;
         for k in 0..n {
-            own[k] = cx.mark_from_curl(k)?;
+            own[k] = cx.mark_from_curl(k, &reconciled)?;
         }
     } else {
         cx.ahead_of_marks()?;

@@ -441,7 +441,7 @@ where
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    let outcome = fold_span(sim, kernels, args, StageSpan::Whole, 0, hook).0;
+    let outcome = fold_span(sim, kernels, args, StageSpan::Whole, 0, hook, None).0;
     // one store folded whole is the stage's only part
     if crate::conservation_ledger::scope_is_open() {
         crate::conservation_ledger::close_stage();
@@ -463,7 +463,7 @@ where
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    fold_span(sim, kernels, args, StageSpan::ThroughMark, 0, hook).1
+    fold_span(sim, kernels, args, StageSpan::ThroughMark, 0, hook, None).1
 }
 
 /// `fold_stage_through_mark` for a store whose conserved update was made apart: every phase
@@ -481,7 +481,7 @@ where
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
     assert_eq!(after.store, store_id(sim), "the store resumed is the store updated");
-    fold_span(sim, kernels, args, StageSpan::ThroughMark, after.resume, hook).1
+    fold_span(sim, kernels, args, StageSpan::ThroughMark, after.resume, hook, None).1
 }
 
 /// the first span of a stage folded in three: every phase through the stage's complete edge EMF.
@@ -497,16 +497,19 @@ pub fn fold_stage_through_emf<const D: usize, const DOF: usize, Mem, Sc, K>(
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    let _ = fold_span(sim, kernels, args, StageSpan::ThroughStageEmf, 0, hook);
+    let _ = fold_span(sim, kernels, args, StageSpan::ThroughStageEmf, 0, hook, None);
 }
 
 /// the second span of a stage folded in three: the curl of the reconciled EMF and every phase
-/// before the correction, then the troubled-cell mark. returns the number of troubled interior
-/// cells; `fold_stage_from_correction` must follow.
+/// before the correction, then the troubled-cell mark. `reconciled` is the evidence of the
+/// reconciliation the stage ran over this store after `fold_stage_through_emf`; a curl that
+/// consumes a ring's reconciled edge field is refused under evidence that names other stores.
+/// returns the number of troubled interior cells; `fold_stage_from_correction` must follow.
 pub fn fold_stage_curl_through_mark<const D: usize, const DOF: usize, Mem, Sc, K>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
     kernels: &K,
     args: StageArgs,
+    reconciled: &crate::axis_ring::RingsReconciled,
     hook: &mut impl FnMut(HookPoint),
 ) -> u64
 where
@@ -514,7 +517,7 @@ where
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    fold_span(sim, kernels, args, StageSpan::FromStageCurlThroughMark, 0, hook).1
+    fold_span(sim, kernels, args, StageSpan::FromStageCurlThroughMark, 0, hook, Some(reconciled)).1
 }
 
 /// the second span of a stage folded in two: the correction and every phase after it.
@@ -535,7 +538,7 @@ where
 {
     let mark = &sim.workspace.fofc_cut_trouble;
     mark.store(cut_trouble, std::sync::atomic::Ordering::Relaxed);
-    let outcome = fold_span(sim, kernels, args, StageSpan::FromCorrection, 0, hook).0;
+    let outcome = fold_span(sim, kernels, args, StageSpan::FromCorrection, 0, hook, None).0;
     mark.store(false, std::sync::atomic::Ordering::Relaxed);
     sim.workspace
         .fofc_marked
@@ -648,7 +651,7 @@ where
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    let _ = fold_span(sim, kernels, args, StageSpan::BeforeUpdate, 0, hook);
+    let _ = fold_span(sim, kernels, args, StageSpan::BeforeUpdate, 0, hook, None);
     UpdateDue { store: store_id(sim) }
 }
 
@@ -706,7 +709,7 @@ pub fn fold_stage_before_recovery<const D: usize, const DOF: usize, Mem, Sc, K>(
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
     assert_eq!(after.store, store_id(sim), "the store resumed is the store updated");
-    let _ = fold_span(sim, kernels, args, StageSpan::BeforeRecovery, after.resume, hook);
+    let _ = fold_span(sim, kernels, args, StageSpan::BeforeRecovery, after.resume, hook, None);
 }
 
 /// the recovery of one stage on every store, one store to a pool thread, after
@@ -846,6 +849,8 @@ fn fold_span<const D: usize, const DOF: usize, Mem, Sc, K>(
     // conserved update made apart
     from: usize,
     hook: &mut impl FnMut(HookPoint),
+    // the evidence of a ring reconciliation across the tiles, for the span that opens at the curl
+    given: Option<&crate::axis_ring::RingsReconciled>,
 ) -> (StageOutcome, u64)
 where
     Mem: MemoryStorage,
@@ -953,6 +958,7 @@ where
     }
     let mut reached_correction = false;
     let mut reached_curl = false;
+    let mut reconciled_here: Option<crate::axis_ring::RingsReconciled> = None;
     let mut before_update = true;
     let mut before_recovery = true;
     for (place, ph) in STAGE_PIPELINE.iter().enumerate() {
@@ -1066,8 +1072,23 @@ where
                 kernels.godunov_stage(sim, args.dt, args.a0, args.ac)
             }),
             PhaseKind::StageEmf => prof("stage_emf", || kernels.stage_emf(sim, args.dt, tag)),
-            PhaseKind::AxisEmf => prof("axis_emf", || kernels.axis_emf(sim)),
-            PhaseKind::StageCurl => prof("stage_curl", || kernels.stage_curl(sim, args.dt, tag)),
+            PhaseKind::AxisEmf => {
+                prof("axis_emf", || kernels.axis_emf(sim));
+                // the phase reconciles the rings of a store that holds each of them whole
+                reconciled_here = Some(crate::axis_ring::RingsReconciled::of(&[sim]));
+            }
+            PhaseKind::StageCurl => {
+                // a curl that consumes a ring's reconciled edge field takes the evidence of this
+                // stage's reconciliation over this store: the phase before it in this span, or
+                // the reconciliation across the tiles the caller hands in
+                if let Some(inputs) = kernels.curl_inputs(sim) {
+                    let evidence = given.or(reconciled_here.as_ref()).filter(|held| held.covers(sim));
+                    if let Err(declined) = crate::stage_readiness::holds_reconciled_rings(&inputs, evidence) {
+                        panic!("the stage's curl is refused: {}", declined.reason());
+                    }
+                }
+                prof("stage_curl", || kernels.stage_curl(sim, args.dt, tag))
+            }
             PhaseKind::SourceApply => prof("source_apply", || {
                 kernels.source_apply(sim, args.ac * args.dt)
             }),

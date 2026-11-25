@@ -604,6 +604,10 @@ where
     /// the edges on a coordinate axis reconciled to one EMF per ring, on a store holding every
     /// copy of its rings; a no-op on a grid with no axis edge.
     fn axis_emf(&self, store: &FieldStore<NDIM, DOF, Mem, Sc>) {
+        // the rings carry a staggered field
+        if store.fields.mhd.is_none() {
+            return;
+        }
         match store.host() {
             Some(host) => crate::axis_ring::reconcile_whole_rings(host),
             None => assert!(

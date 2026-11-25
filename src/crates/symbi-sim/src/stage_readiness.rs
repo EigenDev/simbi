@@ -159,10 +159,6 @@ pub struct StoreFacts {
     pub interior_recovered: bool,
     /// the primitive halo holds the neighbors' values exchanged after the last recovery
     pub halo_current: bool,
-    /// every axis ring the store touches holds one reconciled edge field on all its copies:
-    /// reconciled on the store itself where it holds its rings whole, across the tiles sharing
-    /// them otherwise
-    pub rings_reconciled: bool,
 }
 
 /// why an operator stays at its place in the pipeline
@@ -264,11 +260,13 @@ pub fn ready_at_its_place(pipeline: &[Phase], gates: Gates, kind: PhaseKind, inp
     Ok(())
 }
 
-/// whether a store holding `facts` holds the reconciled edge field `inputs` consume: an input
-/// of the version the ring reconciliation leaves waits for every ring the store touches
-pub fn holds_reconciled_rings(inputs: &[StageInput], facts: StoreFacts) -> Result<(), Declined> {
+/// whether a store holds the reconciled edge field `inputs` consume: an input of the version
+/// the ring reconciliation leaves waits for `reconciled`, the evidence of the stage's
+/// reconciliation over the store, on the store itself where it holds its rings whole and across
+/// the tiles sharing them otherwise
+pub fn holds_reconciled_rings(inputs: &[StageInput], reconciled: Option<&crate::axis_ring::RingsReconciled>) -> Result<(), Declined> {
     match inputs.iter().find(|input| input.field.meets(FieldSet::EMF) && input.version == Version::After(PhaseKind::AxisEmf)) {
-        Some(input) if !facts.rings_reconciled => Err(Declined::RingUnreconciled(*input)),
+        Some(input) if reconciled.is_none() => Err(Declined::RingUnreconciled(*input)),
         _ => Ok(()),
     }
 }
@@ -298,7 +296,7 @@ mod tests {
     use super::*;
     use crate::stage::{Gate, STAGE_PIPELINE};
 
-    const READY: StoreFacts = StoreFacts { interior_recovered: true, halo_current: true, rings_reconciled: false };
+    const READY: StoreFacts = StoreFacts { interior_recovered: true, halo_current: true };
     const INTERIOR: StageInput = StageInput { field: FieldSet::PRIM, part: Part::Interior, version: Version::StageEntry, reach: 0 };
     const HALO: StageInput = StageInput { field: FieldSet::PRIM, part: Part::Halo, version: Version::StageEntry, reach: 2 };
     const FLUX: [StageInput; 2] = [INTERIOR, HALO];
@@ -567,8 +565,10 @@ mod tests {
             );
         }
         // a ring shared with other tiles is reconciled across them: the curl waits for that fact
-        assert_eq!(holds_reconciled_rings(&[reconciled], READY), Err(Declined::RingUnreconciled(reconciled)));
-        assert_eq!(holds_reconciled_rings(&[reconciled], StoreFacts { rings_reconciled: true, ..READY }), Ok(()));
-        assert_eq!(holds_reconciled_rings(&[completed], READY), Ok(()));
+        let none: [&crate::state::FieldStore<3, 3, symbi_xpu::HostMemory, f64>; 0] = [];
+        let evidence = crate::axis_ring::reconcile_across(&none);
+        assert_eq!(holds_reconciled_rings(&[reconciled], None), Err(Declined::RingUnreconciled(reconciled)));
+        assert_eq!(holds_reconciled_rings(&[reconciled], Some(&evidence)), Ok(()));
+        assert_eq!(holds_reconciled_rings(&[completed], None), Ok(()));
     }
 }

@@ -18,7 +18,13 @@
 // the reconciled edge field, the readiness decision holds it until the ring is
 // reconciled across the tiles, the curl of the reconciled field reproduces the
 // undivided grid's faces bit for bit, and the curl of the unreconciled field
-// changes a pole cell's magnetic flux.
+// changes a pole cell's magnetic flux. the stage's own spans carry the same
+// law: the reconciliation across the tiles returns the evidence the span that
+// opens at the curl takes, the spans of a reconciled stage reproduce the
+// undivided grid's stage on every magnetic face, the curl is refused ahead of
+// its dispatch under the evidence of a reconciliation over other stores, and a
+// tile holding part of a ring is refused where it would fold its stage whole.
+// the stage of a gas store enters no ring operation.
 //
 // run: cargo test -p symbi --test magnetic_stage_dependencies
 // =============================================================================
@@ -38,8 +44,8 @@ use symbi_hydro::newtonian::Newtonian;
 use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::rmhd::Rmhd;
 use symbi_hydro::state::Prim;
-use symbi_sim::axis_ring::{axis_rings, holds_whole_rings, reconcile_across, reconcile_whole_rings};
-use symbi_sim::stage::{FieldSet, PhaseKind, STAGE_PIPELINE};
+use symbi_sim::axis_ring::{axis_rings, holds_whole_rings, reconcile_across, reconcile_whole_rings, ring_operations};
+use symbi_sim::stage::{FieldSet, PhaseKind, STAGE_PIPELINE, StageArgs, fold_stage, fold_stage_curl_through_mark, fold_stage_through_emf, fold_stage_through_mark};
 use symbi_sim::stage_readiness::{
     Declined, Gates, Part, StageInput, StoreFacts, Version, explain, gates_of, holds_reconciled_rings, performed_phases, producers, ready_at_its_place,
     ready_at_stage_open,
@@ -57,7 +63,7 @@ const GAMMA: f64 = 4.0 / 3.0;
 const CFL: f64 = 0.3;
 const B0: f64 = 0.1;
 const MAGNETIC: [&str; 5] = ["wave_speeds", "efield", "stage_emf", "axis_emf", "stage_curl"];
-const READY: StoreFacts = StoreFacts { interior_recovered: true, halo_current: true, rings_reconciled: false };
+const READY: StoreFacts = StoreFacts { interior_recovered: true, halo_current: true };
 const SPEEDS: StageInput = StageInput { field: FieldSet::WAVE_SPEEDS, part: Part::Interior, version: Version::After(PhaseKind::WaveSpeeds), reach: 0 };
 
 fn swirl(x: f64, y: f64, z: f64) -> MhdPrim<f64, 3> {
@@ -182,7 +188,7 @@ fn check_background(label: &str, build: &dyn Fn() -> Box<dyn std::ops::Deref<Tar
     for stage in 0..2 {
         assert_eq!(ready_at_its_place(STAGE_PIPELINE, gates, PhaseKind::StageCurl, &curl, stage), Ok(()), "{label}");
     }
-    assert_eq!(holds_reconciled_rings(&curl, READY), Ok(()), "{label}: a store with no ring waits for none");
+    assert_eq!(holds_reconciled_rings(&curl, None), Ok(()), "{label}: a store with no ring waits for none");
     assert_eq!(producers(STAGE_PIPELINE, gates, PhaseKind::StageCurl, FieldSet::EMF, Part::Interior), vec!["efield", "stage_emf"]);
     (declared, gates.speeds)
 }
@@ -338,6 +344,15 @@ fn pole_change(a: &[([isize; 3], f64)], b: &[([isize; 3], f64)]) -> f64 {
 /// the shell cut in azimuth at global cell 3, primed as a decomposed run primes it, and the
 /// stage of every tile folded through its complete edge field
 fn split_shell(dt: f64) -> Vec<(Box<PoleSim>, Kern)> {
+    let tiles = primed_shell();
+    for (sim, k) in &tiles {
+        through_emf(sim, k, dt);
+    }
+    tiles
+}
+
+/// the shell cut in azimuth at global cell 3, primed as a decomposed run primes it
+fn primed_shell() -> Vec<(Box<PoleSim>, Kern)> {
     let widths = [3usize, N[2] - 3];
     let cut = Boundaries::per_axis([
         [BoundaryType::Outflow, BoundaryType::Outflow],
@@ -358,7 +373,6 @@ fn split_shell(dt: f64) -> Vec<(Box<PoleSim>, Kern)> {
     }
     for (sim, k) in &tiles {
         k.ghost_fill(sim);
-        through_emf(sim, k, dt);
     }
     tiles
 }
@@ -396,8 +410,18 @@ fn a_tile_sharing_a_polar_ring_curls_the_field_reconciled_across_the_tiles() {
         assert_eq!(producers(STAGE_PIPELINE, gates, PhaseKind::StageCurl, FieldSet::EMF, Part::Interior), vec!["efield", "stage_emf", "axis_emf"]);
         assert!(explain(STAGE_PIPELINE, gates, PhaseKind::StageCurl, &curl).contains(&"stage_curl consumes the edge electric field after efield -> stage_emf -> axis_emf".to_string()));
         // the ring's copies lie on both tiles: the curl waits for the reconciliation across them
-        assert_eq!(holds_reconciled_rings(&curl, StoreFacts { rings_reconciled: false, ..READY }), Err(Declined::RingUnreconciled(reconciled)));
-        assert_eq!(holds_reconciled_rings(&curl, StoreFacts { rings_reconciled: true, ..READY }), Ok(()));
+        assert_eq!(holds_reconciled_rings(&curl, None), Err(Declined::RingUnreconciled(reconciled)));
+    }
+    // the reconciliation across the tiles is what answers the decision
+    {
+        let apart = split_shell(dt);
+        let stores: Vec<&Store> = apart.iter().map(|(sim, _)| -> &Store { sim }).collect();
+        let evidence = reconcile_across(&stores);
+        for (sim, k) in &apart {
+            assert!(evidence.covers::<3, 3, HostMemory, f64>(sim), "the reconciliation names every tile it ran over");
+            let curl = k.curl_inputs(sim).expect("the magnetized set declares its curl inputs");
+            assert_eq!(holds_reconciled_rings(&curl, Some(&evidence)), Ok(()));
+        }
     }
 
     // the curl taken before the reconciliation changes a pole cell's flux
@@ -434,4 +458,159 @@ fn a_tile_sharing_a_polar_ring_curls_the_field_reconciled_across_the_tiles() {
         }
     }
     assert!(compared > 0);
+}
+
+// ---- the stage's own spans ----
+
+/// one forward-euler stage
+fn one_stage(dt: f64) -> StageArgs {
+    StageArgs { dt, a0: 0.0, ac: 1.0, stage: 0, n_stages: 1, injection_weight: 1.0, allow_elision: false, exit_fraction: 1.0 }
+}
+
+/// the undivided shell primed, and the timestep the fixture's stages take
+fn undivided_shell() -> (Box<PoleSim>, Kern, f64) {
+    let whole = Boundaries::per_axis([
+        [BoundaryType::Outflow, BoundaryType::Outflow],
+        [BoundaryType::Axis, BoundaryType::Axis],
+        [BoundaryType::Periodic, BoundaryType::Periodic],
+    ]);
+    let (single, k) = tile(N, 0, whole);
+    k.c2p(&single);
+    k.ghost_fill(&single);
+    let dt = k.cfl(&single);
+    (single, k, dt)
+}
+
+fn face_bits(sim: &PoleSim) -> Vec<u64> {
+    let m = sim.fields.mhd.as_ref().expect("mhd fields");
+    let mut out = Vec::new();
+    for d in 0..3 {
+        bits(&m.bface[d], &mut out);
+    }
+    out
+}
+
+/// the panic message of `act`
+fn refusal(act: impl FnOnce() + std::panic::UnwindSafe) -> String {
+    let caught = std::panic::catch_unwind(act).expect_err("the act was admitted");
+    caught.downcast_ref::<String>().cloned().or_else(|| caught.downcast_ref::<&str>().map(|text| text.to_string())).unwrap_or_default()
+}
+
+#[test]
+fn the_spans_of_a_reconciled_stage_reproduce_the_undivided_grids_magnetic_faces() {
+    let (single, k, dt) = undivided_shell();
+    let args = one_stage(dt);
+    fold_stage_through_mark::<3, 3, HostMemory, f64, Kern>(&single, &k, args, &mut |_| {});
+    let reference = single.fields.mhd.as_ref().expect("mhd fields");
+
+    // the stage as the collective folds it: every tile through its complete edge field, the
+    // rings reconciled across the tiles, every tile from the curl on under that evidence
+    let tiles = primed_shell();
+    let entry: Vec<Vec<u64>> = tiles.iter().map(|(sim, _)| face_bits(sim)).collect();
+    for (sim, k) in &tiles {
+        assert!(!axis_rings::<3, 3, HostMemory, f64>(sim).is_empty() && !holds_whole_rings::<3, 3, HostMemory, f64>(sim), "the fixture's tiles each hold part of a ring");
+        fold_stage_through_emf::<3, 3, HostMemory, f64, Kern>(sim, k, args, &mut |_| {});
+    }
+    let stores: Vec<&Store> = tiles.iter().map(|(sim, _)| -> &Store { sim }).collect();
+    let reconciled = reconcile_across(&stores);
+    for (sim, k) in &tiles {
+        fold_stage_curl_through_mark::<3, 3, HostMemory, f64, Kern>(sim, k, args, &reconciled, &mut |_| {});
+    }
+    let mut compared = 0;
+    for ((sim, _), phi0) in tiles.iter().zip([0isize, 3]) {
+        let m = sim.fields.mhd.as_ref().expect("mhd fields");
+        for c in sim.geom.interior.iter() {
+            for d in 0..3 {
+                for step in 0..2 {
+                    let mut face = c;
+                    face[d] += step;
+                    let mut global = face;
+                    global[2] += phi0;
+                    assert_eq!(m.bface[d].view().at(face).to_bits(), reference.bface[d].view().at(global).to_bits(), "face {d} at {global:?}");
+                    compared += 1;
+                }
+            }
+        }
+    }
+    assert!(compared > 0);
+    assert!(tiles.iter().zip(&entry).all(|((sim, _), was)| face_bits(sim) != *was), "the stage left a tile's faces at their entry values");
+}
+
+#[test]
+fn the_curl_is_refused_ahead_of_its_dispatch_without_this_stages_reconciliation() {
+    let (_, _, dt) = undivided_shell();
+    let args = one_stage(dt);
+    // the evidence of a reconciliation over another shell's tiles
+    let other = split_shell(dt);
+    let others: Vec<&Store> = other.iter().map(|(sim, _)| -> &Store { sim }).collect();
+    let foreign = reconcile_across(&others);
+
+    let tiles = primed_shell();
+    for (sim, k) in &tiles {
+        fold_stage_through_emf::<3, 3, HostMemory, f64, Kern>(sim, k, args, &mut |_| {});
+    }
+    for (sim, k) in &tiles {
+        assert!(!foreign.covers::<3, 3, HostMemory, f64>(sim));
+        let before = face_bits(sim);
+        let said = refusal(std::panic::AssertUnwindSafe(|| {
+            fold_stage_curl_through_mark::<3, 3, HostMemory, f64, Kern>(sim, k, args, &foreign, &mut |_| {});
+        }));
+        assert!(said.contains("the stage's curl is refused") && said.contains(Declined::RingUnreconciled(StageInput { field: FieldSet::EMF, part: Part::Interior, version: Version::After(PhaseKind::AxisEmf), reach: 0 }).reason()), "the refusal reads {said:?}");
+        assert_eq!(face_bits(sim), before, "the refused curl wrote a magnetic face");
+    }
+
+    // a tile holding part of a ring, folded whole: refused at the ring phase, ahead of the curl
+    let tiles = primed_shell();
+    let (sim, k) = &tiles[0];
+    let before = face_bits(sim);
+    let said = refusal(std::panic::AssertUnwindSafe(|| {
+        fold_stage_through_mark::<3, 3, HostMemory, f64, Kern>(sim, k, args, &mut |_| {});
+    }));
+    assert!(said.contains("a tile holding part of an axis ring reconciles it only across tiles"), "the refusal reads {said:?}");
+    assert_eq!(face_bits(sim), before, "the refused stage wrote a magnetic face");
+}
+
+#[test]
+fn the_stage_of_a_gas_store_enters_no_ring_operation() {
+    let sim = GasSim::build(Newtonian, IdealGas { gamma: 5.0 / 3.0 }, Spherical)
+        .cells([6, 8, 8])
+        .spacing([1.0 / 6.0, PI / 8.0, 2.0 * PI / 8.0])
+        .origin([1.0, 0.0, 0.0])
+        .boundaries(Boundaries::per_axis([
+            [BoundaryType::Outflow, BoundaryType::Outflow],
+            [BoundaryType::Axis, BoundaryType::Axis],
+            [BoundaryType::Periodic, BoundaryType::Periodic],
+        ]))
+        .cfl(CFL)
+        .allocate()
+        .expect("spherical gas shell")
+        .set_initial(|[r, th, _]| Prim::adiabatic(Density(1.0 + 0.1 * r), Tensor::new([0.0, 0.01 * th.sin(), 0.0]), Pressure(1.0)))
+        .build();
+    let store: &Store = &sim;
+    let k = AdiabaticSubstrateKernelSet::<HostMemory, f64, 3>::new(5.0 / 3.0, CFL, &store.geom.allocated);
+    k.c2p(store);
+    k.ghost_fill(store);
+    let dt = k.cfl(store);
+    let entry: Vec<u64> = {
+        let mut out = Vec::new();
+        bits(&store.fields.cons.den, &mut out);
+        out
+    };
+    let before = ring_operations();
+    let outcome = fold_stage::<3, 3, HostMemory, f64, _>(store, &k, one_stage(dt), &mut |_| {});
+    assert!(matches!(outcome, symbi_sim::stage::StageOutcome::Accepted), "the gas stage was rejected");
+    assert_eq!(ring_operations() - before, 0, "the gas stage entered a ring operation");
+    let exit: Vec<u64> = {
+        let mut out = Vec::new();
+        bits(&store.fields.cons.den, &mut out);
+        out
+    };
+    assert!(exit != entry, "the gas stage left the conserved state at its entry values");
+
+    // the counter sees the magnetized shell's stage, which reconciles its rings
+    let (single, k, dt) = undivided_shell();
+    let before = ring_operations();
+    let outcome = fold_stage::<3, 3, HostMemory, f64, Kern>(&single, &k, one_stage(dt), &mut |_| {});
+    assert!(matches!(outcome, symbi_sim::stage::StageOutcome::Accepted), "the magnetized stage was rejected");
+    assert!(ring_operations() > before, "the magnetized stage entered no ring operation; the count is blind");
 }

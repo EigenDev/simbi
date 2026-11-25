@@ -2616,8 +2616,6 @@ impl<const NDIM: usize, const DOF: usize, Mem: MemoryStorage, Sc: Scalar + Order
         crate::stage_readiness::StoreFacts {
             interior_recovered: self.has_recovered_primitives(),
             halo_current: self.primitive_halo_current.load(std::sync::atomic::Ordering::Relaxed),
-            // a stage reconciles its axis rings after it opens
-            rings_reconciled: false,
         }
     }
 
