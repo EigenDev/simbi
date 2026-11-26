@@ -1,7 +1,7 @@
 # =============================================================================
 # test_field_precision_census.py
 #
-# registered censuses on single-precision fields, through `simbi run` and
+# registered censuses on single-precision fields, through the runner and
 # `simbi launch`. a census reads each stored f32 value widened exactly to f64
 # and evaluates its expressions, its bin edges and its accumulators in f64, so
 # its rows are the census of the stored values. the relativistic vortex carries
@@ -98,12 +98,19 @@ def _final(out: Path) -> Path:
 
 
 def _run(script: Path, out: Path, edges: list[float], steps: int = STEPS, tiles: int = 1, cuts=None, checkpoint: Path | None = None) -> Path:
-    """`simbi run` of the censused vortex in single precision, whole or on in-process tiles"""
-    cmd = ["-m", "simbi.cli", "run", str(script), "--data-directory", str(out), "--max-steps", str(steps), *COMMON]
-    if checkpoint is not None:
-        cmd += ["--checkpoint", str(checkpoint)]
-    done = subprocess.run([sys.executable, *cmd], capture_output=True, text=True, timeout=900, env=_environment(edges, tiles=tiles, cuts=cuts))
-    assert done.returncode == 0, f"{' '.join(cmd)} failed:\n{done.stdout[-1500:]}\n{done.stderr[-3000:]}"
+    """the censused vortex in single precision on the host in a fresh process, whole or on
+    in-process tiles, to `steps` accepted steps, from `checkpoint` when given"""
+    resume = "" if checkpoint is None else f", checkpoint_file={str(checkpoint)!r}"
+    snippet = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(script.parent)!r})\n"
+        "from simbi.simulation import runner\n"
+        f"from {script.stem} import CensusedVortex\n"
+        f"p = CensusedVortex(resolution=({NX}, {NY}, 1), field_precision='f32', data_directory=sys.argv[1], checkpoint_interval=1.0e9{resume})\n"
+        f"runner.run(p, compute_mode='cpu', max_steps={steps})\n"
+    )
+    done = subprocess.run([sys.executable, "-c", snippet, str(out)], capture_output=True, text=True, timeout=900, env=_environment(edges, tiles=tiles, cuts=cuts))
+    assert done.returncode == 0, f"the run to step {steps} failed:\n{done.stdout[-1500:]}\n{done.stderr[-3000:]}"
     return _final(out)
 
 

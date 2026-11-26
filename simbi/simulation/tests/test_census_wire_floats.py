@@ -67,12 +67,19 @@ class WireBlast(RefinedBlast):
 
 
 def _run(script: Path, out: Path, steps: int, checkpoint: Path | None = None) -> subprocess.CompletedProcess:
-    cmd = ["-m", "simbi.cli", "run", str(script), "--data-directory", str(out), "--max-steps", str(steps), "--checkpoint-interval", "1e9"]
-    if checkpoint is not None:
-        cmd += ["--checkpoint", str(checkpoint)]
+    """the blast of `script` on the host in a fresh process, to `steps` accepted steps, from `checkpoint` when given"""
+    resume = "" if checkpoint is None else f", checkpoint_file={str(checkpoint)!r}"
+    snippet = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(script.parent)!r})\n"
+        "from simbi.simulation import runner\n"
+        f"from {script.stem} import WireBlast\n"
+        f"p = WireBlast(data_directory=sys.argv[1], checkpoint_interval=1.0e9{resume})\n"
+        f"runner.run(p, compute_mode='cpu', max_steps={steps})\n"
+    )
     # json writes each float in python's shortest round-trip form
     env = dict(ph.environment(), CENSUS_EDGES=json.dumps(EDGES), CENSUS_CONSTANT=json.dumps(CONSTANT))
-    return subprocess.run([sys.executable, *cmd], capture_output=True, text=True, timeout=900, env=env)
+    return subprocess.run([sys.executable, "-c", snippet, str(out)], capture_output=True, text=True, timeout=900, env=env)
 
 
 def _final(done: subprocess.CompletedProcess, out: Path) -> Path:
