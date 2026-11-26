@@ -7,8 +7,10 @@
 # included, fresh and with the correction fired against a cut (the flag
 # asserted to change the run on one worker), and a run checkpointed halfway on
 # four workers resumes onto three unevenly owned tiles to the uninterrupted
-# single-grid state under the same edge EMF. every arm runs on the session's
-# backend and placement (parity_harness).
+# single-grid state under the same edge EMF. a stage rejected on one of three
+# uneven workers is replayed by all of them to the bits of one worker under
+# the same rejection. every arm runs on the session's backend and placement
+# (parity_harness).
 #
 # run: pytest -m simulation simbi/simulation/tests/test_launch_rmhd.py
 #      (SIMBI_PARITY_BACKEND / SIMBI_PARITY_PLACEMENT select the session, parity_harness.py)
@@ -63,3 +65,16 @@ def test_an_rmhd_launch_resumed_onto_three_uneven_workers_matches(tmp_path: Path
     # the cap is the absolute root iteration: the checkpoint's steps and the rest
     resumed = _launch(SCRIPT, RESOLUTION, tmp_path / "three", MHD_STEPS, 3, cuts=RESTART, checkpoint=partial, flags=flags)
     ph.same_checkpoint(resumed, reference, f"rmhd {ct}: resumed onto three uneven workers against the uninterrupted run")
+
+
+@pytest.mark.parametrize("ct", ["contact", "uct"])
+def test_an_rmhd_stage_rejected_on_one_worker_is_replayed_to_one_workers_bits(tmp_path: Path, ct: str) -> None:
+    flags = ["--ct-method", ct]
+    one = [[], []]
+    clean = _launch(SCRIPT, RESOLUTION, tmp_path / "clean", MHD_STEPS, 1, cuts=one, flags=flags)
+    rejected = _launch(SCRIPT, RESOLUTION, tmp_path / "rejected", MHD_STEPS, 1, cuts=one, env=ph.environment("reject:0:3:1"), flags=flags)
+    # the premise: the replay of the rejected step changed the run
+    _assert_flag_changed(clean, rejected)
+    three = _launch(SCRIPT, RESOLUTION, tmp_path / "three", MHD_STEPS, 3, cuts=RESTART, env=ph.environment("reject:1:3:1"), flags=flags)
+    ph.same_checkpoint(three, rejected, f"rmhd {ct}: a rejected stage on three uneven workers against one")
+
