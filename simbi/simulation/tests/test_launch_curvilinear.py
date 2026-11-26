@@ -9,6 +9,8 @@
 # equal the single-grid run on four workers, fresh and with the correction
 # fired against a cut; the spherical run also resumes onto three unevenly
 # owned tiles, so the log map is rebuilt from the problem on restart.
+# on each chart a stage rejected on one of three uneven workers is replayed
+# by all of them to the bits of one worker under the same rejection.
 # the single-grid references and the launches run on the session's backend
 # and placement (parity_harness).
 #
@@ -112,3 +114,31 @@ def test_a_magnetized_disk_plane_launch_matches_the_single_grid_run(tmp_path: Pa
     _assert_flag_changed(clean, flagged)
     corrected = _script_launch(ROTOR_SCRIPT, resolution, tmp_path / "corrected", at_the_edge, MHD_STEPS, workers=4, env=inject)
     ph.same_checkpoint(corrected, flagged, "four workers, the correction against the cut at the seam")
+
+
+# script, resolution, accepted steps, the audit of every exchange
+REJECTED = {
+    "spherical-pulse": (PULSE_SCRIPT, (32, 32), STEPS, {}),
+    "magnetized-disk-plane": (ROTOR_SCRIPT, (32, 32, 1), MHD_STEPS, {"SIMBI_FABRIC_AUDIT": "all"}),
+}
+
+
+@pytest.mark.parametrize("chart", list(REJECTED))
+def test_a_curvilinear_stage_rejected_on_one_worker_is_replayed_to_one_workers_bits(tmp_path: Path, chart: str) -> None:
+    script, resolution, steps, audit = REJECTED[chart]
+
+    def launched(name: str, workers: int, inject: str | None, **partition) -> ph.Launch:
+        args = ["--max-steps", str(steps), "--resolution", ",".join(str(r) for r in resolution), "--checkpoint-interval", "1e9"]
+        return ph.launch(script, tmp_path / name, workers, args=args, env=dict(ph.environment(inject), **audit), timeout=600, **partition)
+
+    clean = launched("clean", 1, None, shape=(1, 1))
+    assert clean.reports() == {0: (steps, 0)}, f"{chart}: (steps, rejections) per worker {clean.reports()}"
+    one = launched("one", 1, "reject:0:3:1", shape=(1, 1))
+    assert one.reports() == {0: (steps, 1)}, f"{chart}: (steps, rejections) per worker {one.reports()}"
+    # the premise: the replay of the rejected step changed the run
+    _assert_flag_changed(clean.final, one.final)
+    three = launched("three", 3, "reject:1:3:1", cuts=[[10, 21], []])
+    assert three.reports() == {w: (steps, 1) for w in range(3)}, f"{chart}: (steps, rejections) per worker {three.reports()}: a worker kept out of the rollback"
+    ph.same_checkpoint(three.final, one.final, f"{chart}: a rejected stage on three uneven workers against one")
+    ph.disagreement(_assert_same_mesh, three.final, one.final, f"{chart}: a rejected stage on three uneven workers against one")
+
