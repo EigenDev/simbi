@@ -1214,6 +1214,16 @@ fn census_pass(
         if registered.history.accumulate()
             && let Some(rows) = named("census", &name)
         {
+            // the stored row is a fold over the bins its edges cut; it continues on those bins alone
+            for (k, axis) in registered.evaluator.spec().axes().iter().enumerate() {
+                let stored = rows.find_dataset(&format!("axis{k}_edges")).and_then(|x| x.data.as_f64());
+                if let Some(why) = stored.and_then(|stored| edges_apart(stored, axis.edges())) {
+                    return Err(IoError::Backend(format!(
+                        "census '{name}' in '{path}': the accumulated row was binned on other edges of axis '{}' than this                          run registers ({why}); the accumulation continues on the stored bins alone. register the stored                          edges, or start the accumulation anew under another census name",
+                        axis.name()
+                    )));
+                }
+            }
             let f64s = |d: &str| rows.find_dataset(d).and_then(|x| x.data.as_f64().map(|v| v.to_vec()));
             let u64s = |d: &str| rows.find_dataset(d).and_then(|x| x.data.as_u64().map(|v| v.to_vec()));
             let (Some(time), Some(level), Some(values), Some(dropped), Some(n_samples), Some(t_start)) =
@@ -1232,6 +1242,20 @@ fn census_pass(
         }
     }
     Ok(warnings)
+}
+
+/// where the edges a checkpoint stores for a census axis part from the registration's, compared
+/// bit for bit: the count, or the first edge that differs with both values in round-trip form.
+/// `None` when the two lists are the same floats
+fn edges_apart(stored: &[f64], registered: &[f64]) -> Option<String> {
+    if stored.len() != registered.len() {
+        return Some(format!("{} stored edges, {} registered", stored.len(), registered.len()));
+    }
+    stored
+        .iter()
+        .zip(registered)
+        .position(|(s, r)| s.to_bits() != r.to_bits())
+        .map(|k| format!("edge {k}: stored {:?}, registered {:?}", stored[k], registered[k]))
 }
 
 /// how many refinement levels a checkpoint carries.
@@ -4619,5 +4643,23 @@ mod partitioned_restart_tests {
             matches!(err, IoError::LevelGridMismatch { level: 0, axis: 1, stored: 6, built: 4, .. }),
             "{err:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod census_edge_tests {
+    use super::edges_apart;
+
+    #[test]
+    fn stored_census_edges_compare_bit_for_bit_with_the_registered_ones() {
+        let registered = [0.01, 0.025118864315095794, 0.1];
+        assert_eq!(edges_apart(&registered, &registered), None);
+        // the neighboring float of one edge is another bin definition
+        let mut stored = registered;
+        stored[1] = f64::from_bits(registered[1].to_bits() + 1);
+        assert_ne!(stored[1], registered[1]);
+        let why = edges_apart(&stored, &registered).expect("an edge one representable value away passed");
+        assert_eq!(why, "edge 1: stored 0.025118864315095798, registered 0.025118864315095794");
+        assert_eq!(edges_apart(&registered[..2], &registered).as_deref(), Some("2 stored edges, 3 registered"));
     }
 }
