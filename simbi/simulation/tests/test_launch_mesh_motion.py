@@ -7,7 +7,10 @@
 # that expands it homologously, evaluated at every stage's entry time. two host
 # tiles, two launched workers and a launch resumed onto three uneven workers
 # publish the single grid's state and scale factor bit for bit; the motion
-# changes the run (the static mesh lands elsewhere). a moving mesh with
+# changes the run (the static mesh lands elsewhere). a stage rejected on one
+# worker is replayed from the step's entry mesh: the launch stopped after that
+# step equals the clean launch whose step is capped at the accepted timestep,
+# scale factor included, on one worker and on three uneven ones. a moving mesh with
 # refinement or on a magnetized grid is refused by name on one device and on
 # host tiles, given as callables or as an expression law alike.
 # the single-grid runs, the host tiles and the launches run on the session's
@@ -159,6 +162,14 @@ def _launch(variants: Path, problem: str, out: Path, steps: int, workers: int, c
     return ph.launch(script, out, workers, cuts=cuts, shape=shape, args=args, env=ph.environment()).final
 
 
+def _injected(variants: Path, problem: str, out: Path, steps: int, workers: int, inject: str | None, **partition) -> ph.Launch:
+    """`_launch` under an injected fault, the whole launch record returned"""
+    script = variants.parent / f"launched_{problem.lower()}.py"
+    script.write_text(f"from variants import {problem} as Base\n\n\nclass Launched{problem}(Base):\n    pass\n")
+    args = ["--max-steps", str(steps), "--resolution", ",".join(str(r) for r in RESOLUTION), "--checkpoint-interval", "1e9"]
+    return ph.launch(script, out, workers, args=args, env=ph.environment(inject), **partition)
+
+
 def _state(path: Path) -> dict[str, np.ndarray]:
     out = _all_levels(path)
     with h5py.File(path, "r") as f:
@@ -215,3 +226,36 @@ def test_an_unwired_moving_mesh_is_refused_by_name_on_every_in_process_driver(tm
     assert UNWIRED_ARMS[problem] in " ".join(done.stderr.split()), done.stderr[-2000:]
     assert "panicked" not in done.stderr, f"{problem}: refused by a panic, not by name:\n{done.stderr[-2000:]}"
     assert not list(out.glob("*.h5")), f"{problem}: a refused run published a checkpoint"
+
+
+REJECTED_STEP = 3
+
+
+@pytest.mark.parametrize("problem", ARMS)
+def test_a_rejected_stage_replays_the_moving_mesh_from_the_entry_of_its_step(tmp_path: Path, variants: Path, problem: str) -> None:
+    """the launch stops after the step whose last stage one worker rejects. every worker counts
+    the rejection, the replay runs on a reduced timestep, and the state with its scale factor
+    equals the clean launch whose step is capped at that timestep, which no rollback touched"""
+    steps = REJECTED_STEP + 1
+    uneven = {"cuts": [[10, 21], []]}
+    clean = _injected(variants, problem, tmp_path / "clean", steps, 1, None, shape=(1, 1))
+    assert clean.reports() == {0: (steps, 0)}, f"(steps, rejections) per worker {clean.reports()}"
+    one = _injected(variants, problem, tmp_path / "one", steps, 1, f"reject:0:{REJECTED_STEP}:1", shape=(1, 1))
+    assert one.reports() == {0: (steps, 1)}, f"(steps, rejections) per worker {one.reports()}"
+    with h5py.File(one.final, "r") as fr, h5py.File(clean.final, "r") as fc:
+        accepted = float(fr["level_0"].attrs["dt"])
+        assert accepted < float(fc["level_0"].attrs["dt"]), "the rejection left the timestep unreduced; the replay is never exercised"
+    moved, replayed = _state(clean.final), _state(one.final)
+    scales = [name for name in moved if name.startswith("attr/")]
+    assert scales, "the checkpoint records no scale factor; the mesh comparison is vacuous"
+    assert not np.array_equal(moved["level_0/conserved/den"], replayed["level_0/conserved/den"]), "the rejection left the run unchanged; the gate is vacuous"
+    if problem == "ExpandingBlast":
+        # the expansion's scale factor follows the clock; the translating mesh holds a = 1
+        assert any(not np.array_equal(moved[name], replayed[name]) for name in scales), "the replay left the scale factor of the clean run; the mesh comparison is vacuous"
+    capped = _injected(variants, problem, tmp_path / "capped", steps, 1, f"cap:{REJECTED_STEP}:{int(np.float64(accepted).view(np.uint64))}", shape=(1, 1))
+    assert capped.reports() == {0: (steps, 0)}, "the capped control rejected a step"
+    _same(one.final, capped.final, f"{problem}: one worker, a rejected stage against the capped clean launch")
+    three = _injected(variants, problem, tmp_path / "three", steps, 3, f"reject:1:{REJECTED_STEP}:1", **uneven)
+    assert three.reports() == {w: (steps, 1) for w in range(3)}, f"(steps, rejections) per worker {three.reports()}: a worker kept out of the rollback"
+    _same(three.final, capped.final, f"{problem}: three uneven workers, a rejected stage against the capped clean launch")
+
