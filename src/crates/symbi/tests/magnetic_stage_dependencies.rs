@@ -24,7 +24,10 @@
 // undivided grid's stage on every magnetic face, the curl is refused ahead of
 // its dispatch under the evidence of a reconciliation over other stores, and a
 // tile holding part of a ring is refused where it would fold its stage whole.
-// the stage of a gas store enters no ring operation.
+// the stage of a gas store enters no ring operation. the flat control: the
+// cartesian box holds no axis edge, its plan runs no ring phase, and its stage
+// divided at the curl under evidence that names other stores is the stage
+// folded whole on every magnetic face.
 //
 // run: cargo test -p symbi --test magnetic_stage_dependencies
 // =============================================================================
@@ -481,7 +484,7 @@ fn undivided_shell() -> (Box<PoleSim>, Kern, f64) {
     (single, k, dt)
 }
 
-fn face_bits(sim: &PoleSim) -> Vec<u64> {
+fn face_bits(sim: &Store) -> Vec<u64> {
     let m = sim.fields.mhd.as_ref().expect("mhd fields");
     let mut out = Vec::new();
     for d in 0..3 {
@@ -651,4 +654,45 @@ fn the_stage_of_a_gas_store_enters_no_ring_operation() {
     let outcome = fold_stage::<3, 3, HostMemory, f64, Kern>(&single, &k, one_stage(dt), &mut |_| {});
     assert!(matches!(outcome, symbi_sim::stage::StageOutcome::Accepted), "the magnetized stage was rejected");
     assert!(ring_operations() > before, "the magnetized stage entered no ring operation; the count is blind");
+}
+
+/// the flat control of the split ring: a magnetized cartesian box holds no axis edge, its plan
+/// runs no ring phase and its curl declares the edge field the stage completes. the evidence of
+/// a reconciliation over other stores, which the curl of a polar tile is refused under, leaves
+/// the box's curl as the whole fold makes it
+#[test]
+fn the_stage_of_a_flat_magnetized_store_divides_at_the_curl_under_evidence_naming_other_stores() {
+    let primed = || {
+        let sim = flat();
+        let k = kernels(&sim, Solver::Hlle, CtMethod::Contact);
+        k.c2p(&sim);
+        k.ghost_fill(&sim);
+        (sim, k)
+    };
+    let (whole, k) = primed();
+    let store: &Store = &whole;
+    let gates = gates_of(store, &k);
+    assert!(gates.magnetic && !gates.rings && axis_rings(store).is_empty(), "the box holds an axis edge: {gates:?}");
+    assert!(!performed_phases(STAGE_PIPELINE, gates).contains(&"axis_emf"), "the box's plan runs a ring phase");
+    let curl = k.curl_inputs(store).expect("the magnetized set declares its curl inputs");
+    assert!(curl.iter().all(|input| input.version != Version::After(PhaseKind::AxisEmf)), "the box's curl declares a reconciled ring field: {curl:?}");
+    let args = one_stage(k.cfl(store));
+    let entry = face_bits(store);
+    fold_stage_through_mark::<3, 3, HostMemory, f64, Kern>(store, &k, args, &mut |_| {});
+    let reference = face_bits(store);
+    assert!(reference != entry, "the stage left the box's faces at their entry values");
+
+    // the evidence of a reconciliation over a polar shell's tiles
+    let (_, _, shell_dt) = undivided_shell();
+    let shell = split_shell(shell_dt);
+    let others: Vec<&Store> = shell.iter().map(|(sim, _)| -> &Store { sim }).collect();
+    let foreign = reconcile_across(&others);
+
+    let (parted, k) = primed();
+    let store: &Store = &parted;
+    assert!(!foreign.covers::<3, 3, HostMemory, f64>(store));
+    assert_eq!(face_bits(store), entry, "the two boxes open on different faces");
+    fold_stage_through_emf::<3, 3, HostMemory, f64, Kern>(store, &k, args, &mut |_| {});
+    fold_stage_curl_through_mark::<3, 3, HostMemory, f64, Kern>(store, &k, args, &foreign, &mut |_| {});
+    assert_eq!(face_bits(store), reference, "the divided stage of the box differs from the stage folded whole");
 }
