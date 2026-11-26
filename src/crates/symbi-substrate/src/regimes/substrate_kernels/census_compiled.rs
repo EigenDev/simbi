@@ -156,6 +156,7 @@ where
     let (grid, dlo) = exec_layout(&sim.geom.interior);
     let shared = alloc_layout(&sim.geom.allocated);
     if Mem::IS_DEVICE_ACCESSIBLE {
+        MAP_RUNS.with(|runs| runs.set(runs.get() + 1));
         let layouts: smallvec::SmallVec<[([i32; D], [u32; D], usize); 16]> =
             std::iter::repeat(shared)
                 .take(input_fields.len() + output_fields.len())
@@ -187,6 +188,7 @@ where
     let Some(kernel) = host_kernel else {
         return false;
     };
+    MAP_RUNS.with(|runs| runs.set(runs.get() + 1));
     let in_bases: Vec<*const f64> = input_fields
         .iter()
         .map(|f| f.as_ptr() as *const f64)
@@ -210,6 +212,36 @@ where
         }
     }
     true
+}
+
+thread_local! {
+    /// the map kernels this thread has launched
+    static MAP_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// the count of census map kernels the calling thread has launched: one per registration per
+/// sample, whatever the count of accumulators the registration carries
+pub fn census_map_runs() -> u64 {
+    MAP_RUNS.with(|runs| runs.get())
+}
+
+/// the scalar form the host map of `ev` on `sim` is compiled from: one body of bindings shared by
+/// every write and one expression per write, the accumulators in registration order and, with
+/// `write_segment`, the bucket last
+pub fn census_map_lowered<const D: usize, const DOF: usize, Mem, Sc>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
+    ev: &CensusEvaluator,
+    write_segment: bool,
+) -> Option<symbi_ir::passes::scalarize::KernelScalarized>
+where
+    Mem: MemoryStorage,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric + 'static,
+{
+    let (coords, spacing, axes) = sim_gv_geom(sim);
+    let program = map_program(ev, coords, &spacing, &axes, D, DOF)?;
+    let writes = if write_segment { program.writes().len() } else { ev.spec().n_values() };
+    let nodes: Vec<symbi_ir::graph::NodeId> = program.writes()[..writes].iter().map(|write| write.value).collect();
+    Some(symbi_ir::passes::scalarize::scalarize_kernel(program.kernel().graph(), &nodes))
 }
 
 /// the stored fields as f64 fields, on a store whose scalar is f64
@@ -263,23 +295,7 @@ fn build_entry(
     dof: usize,
 ) -> Option<Entry> {
     let spec = ev.spec();
-    let built = ev.lower().ok()?;
-    let bin_axes: Vec<EdgeSet> = spec
-        .axes()
-        .iter()
-        .map(|a| EdgeSet(a.edges().to_vec()))
-        .collect();
-    let program = symbi_discretize::gv::census_map::census_map_gv(
-        coords,
-        spacing,
-        axes,
-        ndim as u8,
-        dof,
-        &built,
-        &bin_axes,
-        spec.n_values(),
-        spec.n_segments(),
-    );
+    let program = map_program(ev, coords, spacing, axes, ndim, dof)?;
     let host_kernel = symbi_jit::compile_gv_kernel(&program, ndim).ok();
     let (device_name, device_ir) = super::runtime_source::gv_kernel_to_ir(
         &program,
@@ -325,6 +341,36 @@ fn build_entry(
         values_device_name,
         values_device_ir,
     })
+}
+
+/// the traced map of `ev` on a grid of this geometry: the accumulator writes in registration
+/// order, then the bucket
+fn map_program(
+    ev: &CensusEvaluator,
+    coords: symbi_discretize::Coords,
+    spacing: &[symbi_discretize::Spacing],
+    axes: &[usize],
+    ndim: usize,
+    dof: usize,
+) -> Option<symbi_ir::KernelProgram> {
+    let spec = ev.spec();
+    let built = ev.lower().ok()?;
+    let bin_axes: Vec<EdgeSet> = spec
+        .axes()
+        .iter()
+        .map(|a| EdgeSet(a.edges().to_vec()))
+        .collect();
+    Some(symbi_discretize::gv::census_map::census_map_gv(
+        coords,
+        spacing,
+        axes,
+        ndim as u8,
+        dof,
+        &built,
+        &bin_axes,
+        spec.n_values(),
+        spec.n_segments(),
+    ))
 }
 
 /// the traced binning reads only a set of edges.
