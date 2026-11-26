@@ -8,7 +8,13 @@
 # schwarzschild hole and around a hole spinning at a = 0.5 M. each launches on
 # two workers and on three uneven workers cut along the radius and publishes
 # the single grid's state bit for bit; the gas moves in the steps compared and
-# the spin changes the run. the single grid and the launches run on the
+# the spin changes the run. on the equatorial plane and the spinning cylinder a
+# stage rejected on one of three uneven workers is replayed by all of them to
+# the bits of the clean launch whose step is capped at the replay's timestep;
+# on the meridional plane and the spinning cylinder a launch stopped at a
+# checkpoint on two workers cut across the last axis and resumed onto three
+# uneven workers cut along the radius reaches the uninterrupted single-grid
+# run. the single grid and the launches run on the
 # session's backend and placement (parity_harness).
 #
 # run: pytest -m simulation simbi/simulation/tests/test_launch_gr_cylinder.py
@@ -139,3 +145,62 @@ def test_the_cylindrical_kerr_schild_chart_launches_as_the_single_grid_runs(tmp_
         ("three uneven workers", 3, {"cuts": cuts}),
     ]:
         ph.same_checkpoint(_launch(fixtures, case, tmp_path / label.replace(" ", "_"), workers, **layout), want, f"{case}: {label}")
+
+
+def _launched(fixtures: Path, case: str, out: Path, steps: int, workers: int, inject: str | None = None, checkpoint: Path | None = None, **partition) -> ph.Launch:
+    """the case launched to `steps` accepted steps, from `checkpoint` when given, under the injected
+    fault when given"""
+    resolution, _ = CASES[case]
+    script = fixtures / f"{case.replace('-', '_')}.py"
+    args = ["--max-steps", str(steps), "--resolution", ",".join(str(r) for r in resolution), "--checkpoint-interval", "1e9"]
+    if checkpoint is not None:
+        args += ["--checkpoint", str(checkpoint)]
+    env = ph.environment(inject)
+    env["PYTHONPATH"] = os.pathsep.join([str(fixtures), str(Path.cwd()), env.get("PYTHONPATH", "")])
+    return ph.launch(script, out, workers, args=args, env=env, timeout=1800, **partition)
+
+
+def _root(path: Path) -> tuple[float, np.ndarray]:
+    """the timestep and the conserved density the root level records"""
+    with h5py.File(path, "r") as f:
+        return float(f["level_0"].attrs["dt"]), f["level_0/conserved/den"][()]
+
+
+REJECTED_STEP = 3
+
+
+@pytest.mark.parametrize("case", ["equatorial", "spinning-cylinder"])
+def test_a_rejected_stage_on_the_cylindrical_chart_is_replayed_to_the_capped_clean_launch(tmp_path: Path, fixtures: Path, case: str) -> None:
+    """the launch stops after the step whose last stage one worker rejects. every worker counts
+    the rejection, the replay runs on a reduced timestep, and the whole checkpoint equals the
+    clean launch whose step is capped at that timestep, which no rollback touched"""
+    _, cuts = CASES[case]
+    steps, alone = REJECTED_STEP + 1, (1,) * len(cuts)
+    clean = _launched(fixtures, case, tmp_path / "clean", steps, 1, shape=alone)
+    assert clean.reports() == {0: (steps, 0)}, f"{case}: (steps, rejections) per worker {clean.reports()}"
+    one = _launched(fixtures, case, tmp_path / "one", steps, 1, inject=f"reject:0:{REJECTED_STEP}:1", shape=alone)
+    assert one.reports() == {0: (steps, 1)}, f"{case}: (steps, rejections) per worker {one.reports()}"
+    (clean_dt, clean_den), (accepted, replayed) = _root(clean.final), _root(one.final)
+    assert accepted < clean_dt, f"{case}: the rejection left the timestep unreduced; the replay is never exercised"
+    assert not np.array_equal(clean_den, replayed), f"{case}: the rejection left the run unchanged; the gate is vacuous"
+    capped = _launched(fixtures, case, tmp_path / "capped", steps, 1, inject=f"cap:{REJECTED_STEP}:{int(np.float64(accepted).view(np.uint64))}", shape=alone)
+    assert capped.reports() == {0: (steps, 0)}, f"{case}: the capped control rejected a step"
+    ph.same_checkpoint(one.final, capped.final, f"{case}: one worker, a rejected stage against the capped clean launch")
+    three = _launched(fixtures, case, tmp_path / "three", steps, 3, inject=f"reject:1:{REJECTED_STEP}:1", cuts=cuts)
+    assert three.reports() == {w: (steps, 1) for w in range(3)}, f"{case}: (steps, rejections) per worker {three.reports()}: a worker kept out of the rollback"
+    ph.same_checkpoint(three.final, capped.final, f"{case}: three uneven workers, a rejected stage against the capped clean launch")
+
+
+# the cut of the first segment, across the last axis of each chart
+ACROSS = {"plane": [[], [16]], "spinning-cylinder": [[], [], [8]]}
+
+
+@pytest.mark.parametrize("case", list(ACROSS))
+def test_a_cylindrical_launch_resumed_onto_another_partition_reaches_the_single_grid_run(tmp_path: Path, fixtures: Path, case: str) -> None:
+    want = _single(fixtures, case, tmp_path / "single")
+    first = _launched(fixtures, case, tmp_path / "first", STEPS // 2, 2, cuts=ACROSS[case])
+    assert first.reports() == {w: (STEPS // 2, 0) for w in range(2)}, f"{case}: (steps, rejections) per worker {first.reports()}"
+    resumed = _launched(fixtures, case, tmp_path / "resumed", STEPS, 3, cuts=CASES[case][1], checkpoint=first.final)
+    assert not np.array_equal(_root(first.final)[1], _root(resumed.final)[1]), f"{case}: the resumed segment left the state as the checkpoint held it"
+    ph.same_checkpoint(resumed.final, want, f"{case}: two workers cut across the last axis resumed onto three uneven workers")
+
