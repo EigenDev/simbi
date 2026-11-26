@@ -154,3 +154,69 @@ fn the_traced_map_reproduces_the_host_evaluation_cell_for_cell() {
          comparison exercises only one branch of the marker"
     );
 }
+
+/// a census binned on the density itself, so a test places a coordinate at any value
+fn density_census(edges: &[f64]) -> CensusConfig {
+    let listed: Vec<String> = edges.iter().map(|edge| format!("{edge:e}")).collect();
+    CensusConfig::from_json(&format!(
+        r#"{{
+            "name": "by_density",
+            "axes": [{{"name": "rho", "expr": 0, "edges": [{}]}}],
+            "values": [1],
+            "value_names": ["volume"],
+            "op": "add",
+            "params": [],
+            "nodes": [{{"op": "VARIABLE_RHO"}}, {{"op": "VARIABLE_DV"}}]
+        }}"#,
+        listed.join(", ")
+    ))
+    .expect("census config parses")
+}
+
+/// `x` moved `ulps` representable values up, or down for a negative count
+fn stepped(x: f64, ulps: i32) -> f64 {
+    (0..ulps.abs()).fold(x, |at, _| if ulps > 0 { at.next_up() } else { at.next_down() })
+}
+
+/// the bins are `[e_k, e_k+1)` on the declared edges: a coordinate within a few representable
+/// values of an interior edge lies in the bin the comparison against that edge gives, on evenly
+/// spaced edges, on logarithmically spaced edges and on irregular ones
+#[test]
+fn a_coordinate_beside_a_declared_edge_lies_in_the_bin_the_edge_comparison_gives() {
+    let linear: Vec<f64> = (0..=10).map(|kk| 0.1 * kk as f64).collect();
+    let log: Vec<f64> = (0..=20).map(|kk| 10.0_f64.powf(-2.0 + 0.2 * kk as f64)).collect();
+    let irregular = vec![0.5, 1.0, 1.5, 3.0, 9.0];
+    for (label, listed) in [("linear", linear), ("log", log), ("irregular", irregular)] {
+        // the declared edges are the ones the census holds once its wire text is read
+        let cfg = density_census(&listed);
+        let edges = cfg.axes[0].edges.clone();
+        let n_segments = edges.len() - 1;
+        // every interior edge with the three representable values on either side of it
+        let placed: Vec<f64> = (1..n_segments).flat_map(|kk| (-3..=3).map(move |ulps| (kk, ulps))).map(|(kk, ulps)| stepped(edges[kk], ulps)).collect();
+        let built = symbi_source_compile::expr_bridge::build_census_expressions(&cfg).expect("census lowers");
+        let bin_axes = vec![Axis(edges.clone())];
+        let values = placed.clone();
+        let out = KernelRun::new(census_map_gv(Coords::Spherical, &[Spacing::Uniform], &[0], 1, 1, &built, &bin_axes, 1, n_segments))
+            .grid([placed.len()])
+            .compute_window([0], [placed.len()])
+            .field_with("rho", move |c| values[c[0]])
+            .field_with("pre", |_| 1.0)
+            .field_with("vel_0", |_| 0.0)
+            .scalars(&[("t", 0.0), ("x_lo_0", R_LO), ("dx_0", DR), ("map_kind_0", 0.0)])
+            .run();
+        let mut beside = 0;
+        let wrong: Vec<String> = placed
+            .iter()
+            .enumerate()
+            .filter_map(|(ii, &x)| {
+                let want = (edges.partition_point(|&edge| edge <= x) - 1).min(n_segments - 1) as f64;
+                beside += usize::from(edges.iter().all(|&edge| edge != x));
+                let got = out.get([ii], "census_segment");
+                (got != want).then(|| format!("{x:e} (edge {} {:+} ulp): bin {got} against {want}", ii / 7 + 1, ii as i32 % 7 - 3))
+            })
+            .collect();
+        // the premise: the sweep holds coordinates off every edge
+        assert_eq!(beside, 6 * (n_segments - 1), "{label}: the placed coordinates coincide with edges");
+        assert!(wrong.is_empty(), "{label}: {} of {} coordinates beside an edge lie in another bin: {wrong:?}", wrong.len(), placed.len());
+    }
+}
