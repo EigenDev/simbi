@@ -12,7 +12,10 @@
 # cut and a corner of an uneven 2x2 launch land as on the single grid, and the
 # traced kelvin-helmholtz example (ito-3, cohorts, periodic) launches as it
 # runs on one grid. a troubled cell flagged against a cut corrects alike on one
-# worker and on three. tracers in the cells an accreting sink drains cross into
+# worker and on three. a stage rejected after tracers crossed a cut replays as
+# the clean launch capped at the accepted timestep: every id once, the count,
+# the id counter, the injection remainder and the noise counters as if the
+# rejected attempt never ran. tracers in the cells an accreting sink drains cross into
 # its reservoir on host tiles and launched workers as on one grid, discrete
 # and ito alike. the newtonian, relativistic and isothermal magnetized
 # orszag-tang vortices carry the discrete population, and the newtonian one
@@ -392,3 +395,58 @@ def test_a_rejection_with_tracers_rolls_every_worker_back(tmp_path: Path, varian
     counts = {(int(m), int(c)) for m, c in MIGRATIONS.findall(done.stderr)}
     assert counts and all(m > 0 for m, _ in counts), f"{problem}: no tracer crossed a cut; the restore arm is vacuous ({counts})"
     ph.disagreement(_assert_same, done.final, want, group, f"{problem}: three uneven workers under the rejection")
+
+
+REPLAYED_STEP = 3
+REPLAYED_CUTS = [[10, 21], []]
+
+
+def _owning_worker(path: Path, group: str) -> dict[int, int]:
+    """the worker of `REPLAYED_CUTS` that owns each tracer's cell, by id"""
+    with h5py.File(path, "r") as f:
+        ids, column = f[group]["id"][:], f[group]["owner"][:] % RESOLUTION[0]
+    worker = sum((column >= cut).astype(int) for cut in REPLAYED_CUTS[0])
+    return dict(zip(ids.tolist(), worker.tolist()))
+
+
+@pytest.mark.parametrize("problem", ["DiscreteDrift", "Ito3Drift"])
+def test_a_stage_rejected_after_tracers_crossed_a_cut_replays_as_the_capped_run(tmp_path: Path, variants: Path, problem: str) -> None:
+    """the launch stops after the step whose corrector worker 1 rejects. the clean launch takes
+    the same step from the same state on the same timestep, so the tracers it carries across a
+    cut and the tracers it injects in that step are the ones the rejected attempt carried and
+    injected ahead of the rollback. the replayed run equals the clean launch capped at the
+    accepted timestep in the gas and in every tracer record"""
+    group, steps = GROUP[problem], REPLAYED_STEP + 1
+
+    def launch(name: str, workers: int, count: int, inject: str | None) -> ph.Launch:
+        layout = {"cuts": REPLAYED_CUTS} if workers == 3 else {"shape": (1, 1)}
+        return _launch_run(variants, problem, tmp_path / name, workers, count, inject=inject, **layout)
+
+    entry = launch("entry", 3, REPLAYED_STEP, None)
+    clean = launch("clean", 3, steps, None)
+    assert clean.reports() == {w: (steps, 0) for w in range(3)}, f"(steps, rejections) per worker {clean.reports()}"
+    before, after = _owning_worker(entry.final, group), _owning_worker(clean.final, group)
+    crossed = [tracer for tracer, worker in before.items() if after.get(tracer, worker) != worker]
+    born = sorted(set(after) - set(before))
+    assert crossed, f"{problem}: no tracer changed its owning worker in the step the rejection discards; the restore arm is vacuous"
+    assert born, f"{problem}: the step the rejection discards injected no tracer; the id counter arm is vacuous"
+
+    rejected = launch("rejected", 3, steps, f"reject:1:{REPLAYED_STEP}:1")
+    assert rejected.reports() == {w: (steps, 1) for w in range(3)}, f"(steps, rejections) per worker {rejected.reports()}: a worker kept out of the rollback"
+    with h5py.File(rejected.final, "r") as fr, h5py.File(clean.final, "r") as fc:
+        accepted = float(fr["level_0"].attrs["dt"])
+        assert accepted < float(fc["level_0"].attrs["dt"]), f"{problem}: the rejection left the timestep unreduced; the replay is never exercised"
+        ids, counted, next_id = fr[group]["id"][:], int(fr[group].attrs["n_tracers"]), int(fr[group].attrs["next_id"])
+    # every tracer once, and the id counter one past the largest id handed out
+    assert len(np.unique(ids)) == len(ids) == counted, f"{problem}: {len(ids)} records, {len(np.unique(ids))} ids, {counted} counted"
+    assert next_id == int(ids.max()) + 1, f"{problem}: the id counter stands at {next_id} above the largest id {int(ids.max())}"
+    a, b = _population(clean.final, group), _population(rejected.final, group)
+    assert a.keys() != b.keys() or any(not np.array_equal(x, b[n]) for n, x in a.items()), f"{problem}: the rejection left the population unchanged; the gate is vacuous"
+
+    capped = launch("capped", 1, steps, f"cap:{REPLAYED_STEP}:{int(np.float64(accepted).view(np.uint64))}")
+    assert capped.reports() == {0: (steps, 0)}, f"{problem}: the capped control rejected a step"
+    ph.disagreement(_assert_same, rejected.final, capped.final, group, f"{problem}: three uneven workers, a rejected stage against the capped clean launch")
+    one = launch("one", 1, steps, f"reject:0:{REPLAYED_STEP}:1")
+    assert one.reports() == {0: (steps, 1)}, f"(steps, rejections) per worker {one.reports()}"
+    ph.disagreement(_assert_same, one.final, capped.final, group, f"{problem}: one worker, a rejected stage against the capped clean launch")
+
