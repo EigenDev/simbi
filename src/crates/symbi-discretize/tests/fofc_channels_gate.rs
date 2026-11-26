@@ -24,8 +24,13 @@
 //     FreezeApplied (`.freeze_applied`) — the orchestrator, which hands it to
 //                                     the correcting selects;
 // - the three channels are three distinct field allocations.
-// two narrow access categories, each a list of (file, function) pairs and a law the gate checks
+// four narrow access categories, each a list of (file, function) pairs and a law the gate checks
 // on every line of the pair's body:
+//   status reduction      — the stage recovery's largest status code over the store's decision
+//                           regions, reduced where the status lives; the status enters one
+//                           `field_reduce` as a shared borrow;
+//   ledger inspection     — the host read of the troubled flags the conservation ledger lists by
+//                           whole-grid index; reads only (`.view()`);
 //   checkpoint inspection — the checkpoint writer's read of the recovery status to decide which
 //                           covered cells it publishes without primitives; reads only (`.view()`);
 //   byte-preserving transfer — the device-local mirror and state transfers, which copy whole
@@ -140,6 +145,17 @@ fn reads_only(code: &str) -> bool {
     })
 }
 
+/// every channel spelling on the line is the shared-borrow operand of a field reduction
+fn reduces_only(code: &str) -> bool {
+    CHANNELS.iter().all(|rule| {
+        code.match_indices(rule.spelling).all(|(at, _)| {
+            let operand_opens = code[..at].rfind("field_reduce(&");
+            let borrowed_whole = operand_opens.is_some_and(|open| code[open + "field_reduce(&".len()..at].chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.'));
+            borrowed_whole && code[at + rule.spelling.len()..].starts_with(',')
+        })
+    })
+}
+
 /// the line moves or measures whole buffers: no element read or write on any field
 fn whole_buffers_only(code: &str) -> bool {
     [".set(", ".view(", ".view_mut(", ".at(", ".add_assign_checked("].iter().all(|op| !code.contains(op))
@@ -147,6 +163,8 @@ fn whole_buffers_only(code: &str) -> bool {
 
 /// the scoped grants, by function within one file
 const SCOPED: &[ScopedAccess] = &[
+    ScopedAccess { category: "status reduction", file: "symbi-substrate/src/regimes/substrate_kernels/dispatch.rs", function: "recovery_status", law: reduces_only },
+    ScopedAccess { category: "ledger inspection", file: "symbi-sim/src/hydro_ops.rs", function: "flagged_cells", law: reads_only },
     ScopedAccess { category: "checkpoint inspection", file: "symbi-sim/src/state.rs", function: "withhold_unrecovered_primitives", law: reads_only },
     ScopedAccess { category: "checkpoint inspection", file: "symbi-sim/src/state.rs", function: "has_unrecovered_excluded", law: reads_only },
     ScopedAccess { category: "byte-preserving transfer", file: "symbi-sim/src/device_local.rs", function: "mirror_store", law: whole_buffers_only },
@@ -420,6 +438,36 @@ fn the_inspection_law_admits_reads_alone() {
     assert!(!reads_only("let status = self.fields.c2p_error.view_mut();"), "a mutable view passed as a read");
     assert!(!reads_only("self.fields.c2p_error.set(c, Sc::from_f64(0.0));"), "a write passed as a read");
     assert!(!reads_only("let flag = &self.workspace.fofc_flag;"), "a bare borrow passed as a read");
+}
+
+#[test]
+fn the_reduction_law_admits_the_reduced_borrow_alone() {
+    assert!(reduces_only(".map(|region| symbi_exec::engine::field_reduce(&sim.fields.c2p_error, region, symbi_ir::emit::ReductionOp::Max))"));
+    assert!(!reduces_only("let status = sim.fields.c2p_error.view();"), "an element read passed as a reduction");
+    assert!(!reduces_only("sim.fields.c2p_error.set(c, Sc::from_f64(0.0));"), "a write passed as a reduction");
+    assert!(!reduces_only("dispatch(sim, Some(&sim.fields.c2p_error));"), "a kernel output binding passed as a reduction");
+    assert!(!reduces_only("field_reduce(&scratch, region, op); let e = &sim.fields.c2p_error;"), "a bare borrow beside a reduction passed");
+    assert!(!reduces_only("field_reduce(&write_into(&sim.fields.c2p_error), region, op)"), "a nested call's operand passed as the reduced field");
+}
+
+#[test]
+fn a_granted_reader_reaching_another_access_is_flagged() {
+    // a write, or the flag channel, inside the status reduction's function breaks its law
+    for rogue in ["sim.fields.c2p_error.set(c, Sc::from_f64(0.0));", "let flag = &sim.workspace.fofc_flag;", "let flags = sim.workspace.fofc_flag.view();"] {
+        let text = format!("fn recovery_status() {{\n    {rogue}\n}}\n");
+        let hits = channel_violations(&text);
+        assert_eq!(hits.len(), 1, "the scanner missed `{rogue}`");
+        assert!(!reduces_only(&hits[0].2), "`{rogue}` passed the reduction law");
+    }
+    // a write of the flags inside the ledger's reader breaks its law
+    for rogue in ["host.workspace.fofc_flag.set(c, Sc::from_f64(1.0));", "let flag = host.workspace.fofc_flag.view_mut();", "let status = host.fields.c2p_error.view_mut();"] {
+        let text = format!("fn flagged_cells() {{\n    {rogue}\n}}\n");
+        let hits = channel_violations(&text);
+        assert_eq!(hits.len(), 1, "the scanner missed `{rogue}`");
+        assert!(!reads_only(&hits[0].2), "`{rogue}` passed the inspection law");
+    }
+    // the same accesses from a function without a grant stay violations
+    assert_eq!(channel_violations("fn unrelated_reader() {\n    let flags = host.workspace.fofc_flag.view();\n}\n").len(), 1);
 }
 
 #[test]
