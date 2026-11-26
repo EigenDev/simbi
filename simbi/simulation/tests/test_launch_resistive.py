@@ -8,6 +8,10 @@
 # exchange, equals the single-grid run fresh and with the correction fired
 # against the cut; the launched run with the resistivity switched off differs
 # from the resistive one, so the launch carries eta rather than dropping it.
+# a stage rejected on one of three uneven workers is replayed by all of them
+# to the bits of one worker under the same rejection, the replay changing the
+# run; and a launch stopped at a checkpoint and resumed onto another partition
+# reaches the uninterrupted single-grid run.
 # every arm runs on the session's backend and placement (parity_harness).
 #
 # run: pytest -m simulation simbi/simulation/tests/test_launch_resistive.py
@@ -60,3 +64,29 @@ def test_a_resistive_correction_against_the_cut_matches_one_worker(tmp_path: Pat
     corrected = _launch(SCRIPT, RESOLUTION, tmp_path / "corrected", MHD_STEPS, 2, shape=(2, 1), env=_audited(trouble))
     ph.same_checkpoint(corrected, flagged, "two workers, the correction against the cut in the resistive vortex")
     assert _max_div_b(corrected) < 1e-10
+
+
+# the vortex cut in three uneven strips along x, and in two along y
+UNEVEN = [[9, 21], []]
+ACROSS = [[], [14]]
+
+
+def test_a_resistive_stage_rejected_on_one_worker_is_replayed_to_one_workers_bits(tmp_path: Path) -> None:
+    clean = _launch(SCRIPT, RESOLUTION, tmp_path / "clean", MHD_STEPS, 1, shape=(1, 1), env=_audited())
+    rejected = _launch(SCRIPT, RESOLUTION, tmp_path / "rejected", MHD_STEPS, 1, shape=(1, 1), env=_audited("reject:0:3:1"))
+    # the premise: the replay of the rejected step changed the run
+    _assert_flag_changed(clean, rejected)
+    three = _launch(SCRIPT, RESOLUTION, tmp_path / "three", MHD_STEPS, 3, cuts=UNEVEN, env=_audited("reject:1:3:1"))
+    ph.same_checkpoint(three, rejected, "three uneven workers, a rejected stage in the resistive vortex")
+    assert _max_div_b(three) < 1e-10
+
+
+def test_a_resistive_launch_resumed_onto_another_partition_reaches_the_single_grid_run(tmp_path: Path) -> None:
+    reference = _reference(ResistiveOrszagTang.__module__, "ResistiveOrszagTang", RESOLUTION, tmp_path / "single", MHD_STEPS)
+    first = _launch(SCRIPT, RESOLUTION, tmp_path / "first", MHD_STEPS // 2, 2, cuts=ACROSS, env=_audited())
+    resumed = _launch(SCRIPT, RESOLUTION, tmp_path / "resumed", MHD_STEPS, 3, cuts=UNEVEN, checkpoint=first, env=_audited())
+    ph.same_checkpoint(resumed, reference, "a resistive launch resumed from two workers onto three uneven ones")
+    assert _max_div_b(resumed) < 1e-10
+    # the premise: the first segment stopped short of the run
+    _assert_flag_changed(first, resumed)
+
