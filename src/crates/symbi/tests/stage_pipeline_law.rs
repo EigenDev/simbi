@@ -56,6 +56,8 @@ struct Recorder {
     /// whether the acts a stage adds around its kernel phases are logged with the phases: the
     /// dye flux, the extrema of the stage output, the troubled-cell mark and the wall receipt
     acts: bool,
+    /// the recovery status the set reports where it is set, in place of the store's
+    recovery_code: Option<u8>,
 }
 
 /// the fill passes the recorded excision region needs; more than one, so the
@@ -72,7 +74,13 @@ impl Recorder {
             viscous: false,
             excise_passes: 0,
             acts: false,
+            recovery_code: None,
         }
+    }
+    /// the recovery reporting `code` on every store
+    fn with_recovery_code(mut self, code: u8) -> Self {
+        self.recovery_code = Some(code);
+        self
     }
     /// the stage's acts logged beside its phases
     fn with_acts(mut self) -> Self {
@@ -119,6 +127,9 @@ impl KernelSet<2, 2, HostMemory, f64> for Recorder {
     }
     fn chi_flux(&self, _s: &Store) {
         self.push_act("chi_flux");
+    }
+    fn recovery_status(&self, s: &Store) -> u8 {
+        self.recovery_code.unwrap_or_else(|| symbi_sim::hydro_ops::scan_c2p_errors(s).0)
     }
     fn stage_extremes(&self, _s: &Store) -> Option<(symbi_sim::conservation_ledger::Extreme, symbi_sim::conservation_ledger::Extreme)> {
         self.push_act("stage_extremes");
@@ -804,6 +815,48 @@ fn the_acts_of_a_stage_hold_their_places_however_its_operators_are_made() {
         for made in [Made::Flux, Made::Update, Made::Recovery] {
             assert_eq!(fold(made), ahead, "fofc={fofc} {made:?}");
         }
+    }
+}
+
+/// a stage whose recovery fails on a set without the first-order correction asks for a retry at
+/// the correction's place and books no wall transport, although the fluxes the transport would
+/// read stand from the flux phase on: the rejected attempt's ledger holds the extrema booked
+/// ahead of the recovery and no wall contribution
+#[test]
+fn a_stage_rejected_at_its_recovery_books_no_wall_transport() {
+    use symbi_sim::stage::{HookPoint, StageArgs, StageOutcome, fold_stage, fold_stage_from_correction, fold_stage_through_mark};
+    let _scope = symbi_sim::conservation_ledger::open_scope();
+    let args = StageArgs { dt: 1.0e-3, a0: 0.5, ac: 0.5, stage: 1, n_stages: 2, injection_weight: 1.0, allow_elision: true, exit_fraction: 1.0 };
+    let fold = |code: Option<u8>, whole: bool| -> (StageOutcome, Vec<String>) {
+        let sim = tiny_sim(false);
+        let store: &Store = &sim;
+        let set = Recorder::new(false, false).with_acts();
+        let set = match code {
+            Some(code) => set.with_recovery_code(code),
+            None => set,
+        };
+        let outcome = if whole {
+            fold_stage(store, &set, args, &mut |_: HookPoint| {})
+        } else {
+            let _ = fold_stage_through_mark(store, &set, args, &mut |_: HookPoint| {});
+            fold_stage_from_correction(store, &set, args, false, &mut |_: HookPoint| {})
+        };
+        (outcome, set.take())
+    };
+    for whole in [true, false] {
+        // the premise: the accepted stage books its wall transport past the recovery
+        let (outcome, log) = fold(None, whole);
+        assert_eq!(outcome, StageOutcome::Accepted, "whole={whole}");
+        let recovered = log.iter().position(|call| call == "c2p").expect("the stage recovers");
+        assert_eq!(log[recovered + 1], "wall_receipt", "whole={whole}: the accepted stage ran {log:?}");
+
+        let (outcome, log) = fold(Some(1), whole);
+        assert_eq!(outcome, StageOutcome::RetryStep, "whole={whole}: a failed recovery was accepted");
+        assert!(!log.contains(&"wall_receipt".to_string()), "whole={whole}: the rejected stage booked its wall transport: {log:?}");
+        // the fluxes the transport reads stood, and the extrema were booked ahead of the recovery
+        assert!(log.contains(&"flux0".to_string()) && log.contains(&"flux1".to_string()));
+        assert_eq!(log.last().map(String::as_str), Some("c2p"), "whole={whole}: the rejected stage ran {log:?}");
+        assert_eq!(log[log.len() - 2], "stage_extremes", "whole={whole}: the rejected stage ran {log:?}");
     }
 }
 

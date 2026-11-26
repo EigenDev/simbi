@@ -28,10 +28,13 @@
 // - a ring whose copies lie on several tiles is reconciled across them, between the tiles'
 //   complete edge fields and their curls: the curl of such a tile waits for that fact
 // - an observation the stage books beside its phases (the wall transport, the extrema of the
-//   stage output) declares what it measures in the same terms, and may stand wherever the
-//   store holds that version of every quantity: the wall transport reads the face fluxes the
-//   accepted update used, the corrected ones where the correction runs; the extrema read the
-//   conserved state the recovery's hook leaves
+//   stage output) declares what it measures in the same terms: the wall transport reads the
+//   face fluxes the accepted update used, the corrected ones where the correction runs; the
+//   extrema read the conserved state the recovery's hook leaves. the operands of an
+//   observation are available wherever the store holds that version of each. where the stage
+//   books it also fixes which attempts book it: the wall transport is booked past the
+//   correction's decision, so a stage rejected there books none, whether or not its fluxes
+//   already stood
 // an operator that declares nothing is held in the span.
 //
 // usage:
@@ -297,10 +300,13 @@ impl Observation {
     }
 }
 
-/// whether an observation measuring `inputs` may be booked ahead of the phase of kind `kind` in
-/// `pipeline` on a store under `gates`: the store holds there the declared version of every
-/// quantity it measures. ahead of a phase means past that phase's hook
-pub fn observable_ahead_of(pipeline: &[Phase], gates: Gates, kind: PhaseKind, inputs: &[StageInput]) -> Result<(), Declined> {
+/// whether the operands of an observation measuring `inputs` are available ahead of the phase
+/// of kind `kind` in `pipeline` on a store under `gates`: the store holds there the declared
+/// version of every quantity it measures. ahead of a phase means past that phase's hook. this
+/// is the availability of the operands alone. a place is one the observation may be booked at
+/// when, besides, the same attempts reach it: a stage that asks for a retry at the correction's
+/// place has booked what stands ahead of that place and nothing past it
+pub fn operands_available_ahead_of(pipeline: &[Phase], gates: Gates, kind: PhaseKind, inputs: &[StageInput]) -> Result<(), Declined> {
     for input in inputs {
         let held = held_before(pipeline, gates, kind, input.field, input.part);
         if held != input.version {
@@ -500,29 +506,31 @@ mod tests {
     }
 
     #[test]
-    fn an_observation_stands_where_the_store_holds_the_version_of_what_it_measures() {
+    fn the_operands_of_an_observation_are_available_where_the_store_holds_their_versions() {
         for gates in every_gate() {
             let walls = Observation::WallTransport.inputs(gates);
             let extremes = Observation::StageExtremes.inputs(gates);
             // each at the place the stage books it
-            assert_eq!(observable_ahead_of(STAGE_PIPELINE, gates, Observation::WallTransport.booked_ahead_of(), &walls), Ok(()), "{gates:?}");
-            assert_eq!(observable_ahead_of(STAGE_PIPELINE, gates, Observation::StageExtremes.booked_ahead_of(), &extremes), Ok(()), "{gates:?}");
+            assert_eq!(operands_available_ahead_of(STAGE_PIPELINE, gates, Observation::WallTransport.booked_ahead_of(), &walls), Ok(()), "{gates:?}");
+            assert_eq!(operands_available_ahead_of(STAGE_PIPELINE, gates, Observation::StageExtremes.booked_ahead_of(), &extremes), Ok(()), "{gates:?}");
             // no phase past the correction writes a face flux: the wall transport may move to the
             // stage's end
-            assert_eq!(observable_ahead_of(STAGE_PIPELINE, gates, PhaseKind::GhostFill, &walls), Ok(()), "{gates:?}");
+            assert_eq!(operands_available_ahead_of(STAGE_PIPELINE, gates, PhaseKind::GhostFill, &walls), Ok(()), "{gates:?}");
             // ahead of the correction the store holds the high-order fluxes, which are the ones
-            // measured only where no correction runs
-            let early = observable_ahead_of(STAGE_PIPELINE, gates, PhaseKind::Fofc, &walls);
+            // measured only where no correction runs. their availability there leaves the
+            // booking where it is: the stage decides its retry at the correction's place, and a
+            // rejected stage books no wall transport
+            let early = operands_available_ahead_of(STAGE_PIPELINE, gates, PhaseKind::Fofc, &walls);
             let expected = if gates.fofc { Err(Declined::HoldsOtherVersion(walls[0], Version::After(PhaseKind::Flux))) } else { Ok(()) };
             assert_eq!(early, expected, "{gates:?}");
             // the recovery leaves the conserved state as its hook left it: the extrema may move
             // past it, up to the phase that next writes the conserved state
-            assert_eq!(observable_ahead_of(STAGE_PIPELINE, gates, PhaseKind::Fofc, &extremes), Ok(()), "{gates:?}");
-            let past_correction = observable_ahead_of(STAGE_PIPELINE, gates, PhaseKind::ChiUpdate, &extremes);
+            assert_eq!(operands_available_ahead_of(STAGE_PIPELINE, gates, PhaseKind::Fofc, &extremes), Ok(()), "{gates:?}");
+            let past_correction = operands_available_ahead_of(STAGE_PIPELINE, gates, PhaseKind::ChiUpdate, &extremes);
             let expected = if gates.fofc { Err(Declined::HoldsOtherVersion(extremes[0], Version::After(PhaseKind::Fofc))) } else { Ok(()) };
             assert_eq!(past_correction, expected, "{gates:?}");
             // ahead of the last source the hook has yet to fire
-            let ahead_of_hook = observable_ahead_of(STAGE_PIPELINE, gates, PhaseKind::BodySource, &extremes);
+            let ahead_of_hook = operands_available_ahead_of(STAGE_PIPELINE, gates, PhaseKind::BodySource, &extremes);
             assert!(matches!(ahead_of_hook, Err(Declined::HoldsOtherVersion(input, held)) if input == extremes[0] && held != extremes[0].version), "{gates:?}: {ahead_of_hook:?}");
             // the extrema measure no face flux
             assert!(extremes.iter().all(|input| !input.field.meets(FieldSet::FLUX)));
