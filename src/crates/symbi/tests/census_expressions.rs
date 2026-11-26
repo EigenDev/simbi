@@ -536,7 +536,7 @@ fn a_census_of_signs_and_remainders_compiles_to_the_interpreters_values() {
     let interpreted = sim.census_fields(&ev, None).expect("host-resident sim");
     let compiled = sim.store.census_scratch(&ev).expect("host-resident sim");
     assert!(
-        symbi::regimes::substrate_kernels::census_compiled::census_map_compiled(&sim.store, &ev, &compiled.values, &compiled.segment, true),
+        symbi::regimes::substrate_kernels::census_compiled::census_map_compiled(&sim.store, &ev, &compiled.values, &compiled.segment, &compiled.widened_inputs, true),
         "the compiled map declined the census"
     );
     let (mut negative, mut positive, mut zero) = (0, 0, 0);
@@ -620,7 +620,7 @@ fn every_expression_op_compiles_into_the_census_map_as_the_interpreter_evaluates
     let interpreted = sim.census_fields(&ev, None).expect("host-resident sim");
     let compiled = sim.store.census_scratch(&ev).expect("host-resident sim");
     assert!(
-        symbi::regimes::substrate_kernels::census_compiled::census_map_compiled(&sim.store, &ev, &compiled.values, &compiled.segment, true),
+        symbi::regimes::substrate_kernels::census_compiled::census_map_compiled(&sim.store, &ev, &compiled.values, &compiled.segment, &compiled.widened_inputs, true),
         "the compiled map declined a census of every op"
     );
     for c in sim.geom.interior.iter() {

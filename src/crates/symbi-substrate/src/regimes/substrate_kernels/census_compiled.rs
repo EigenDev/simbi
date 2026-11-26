@@ -14,7 +14,7 @@
 // segment last.
 //
 // usage:
-//   if census_map_compiled(sim, &ev, &values, &segment, true) {
+//   if census_map_compiled(sim, &ev, &scratch.values, &scratch.segment, &scratch.widened_inputs, true) {
 //       /* compiled */
 //   } else {
 //       /* interpret */
@@ -44,13 +44,15 @@ use symbi_exec::policy::{ExecPolicy, policy_for};
 /// the kernel computes in f64 on every store: the expressions, the comparisons against the bin
 /// edges and the accumulators it writes. a store of f64 fields binds its own buffers; a store of
 /// narrower fields on host memory binds, for each field the map reads, its values widened exactly
-/// to f64 for the length of the sample, so a census of single-precision fields is the census of
-/// those stored values. narrower fields on device memory decline.
+/// to f64 into the buffers of `widened`, so a census of single-precision fields is the census of
+/// those stored values. the buffers are allocated at the first sample and rewritten by every
+/// later one. narrower fields on device memory decline.
 pub fn census_map_compiled<const D: usize, const DOF: usize, Mem, Sc>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
     ev: &CensusEvaluator,
     values: &[Field<f64, D, Mem>],
     segment: &Field<f64, D, Mem>,
+    widened: &Mutex<Vec<Field<f64, D, Mem>>>,
     write_segment: bool,
 ) -> bool
 where
@@ -96,14 +98,14 @@ where
         .iter()
         .map(|&f| resolve_path(sim, pre, None, 0, f))
         .collect();
-    let widened: Vec<Field<f64, D, Mem>>;
+    // the widened buffers stay held through the kernel that reads them
+    let mut widened = widened.lock().unwrap();
     let input_fields: Vec<&Field<f64, D, Mem>> = match as_double_fields(&stored_fields) {
         Some(own) => own,
         None => {
-            let Some(copies) = widened_fields(&stored_fields) else {
+            if widen_into(&stored_fields, &mut widened).is_none() {
                 return false;
-            };
-            widened = copies;
+            }
             widened.iter().collect()
         }
     };
@@ -215,26 +217,27 @@ fn as_double_fields<'a, const D: usize, Mem: MemoryStorage, Sc: 'static>(stored:
     stored.iter().map(|field| (*field as &dyn std::any::Any).downcast_ref::<Field<f64, D, Mem>>()).collect()
 }
 
-/// each stored field as a new f64 field over the same allocated layout, every element the stored
-/// value widened exactly; `None` on device memory, where a host walk of the buffers has no place
-fn widened_fields<const D: usize, Mem: MemoryStorage, Sc: symbi_carrier::Scalar + 'static>(stored: &[&Field<Sc, D, Mem>]) -> Option<Vec<Field<f64, D, Mem>>> {
+/// every stored field's values widened exactly to f64 into the buffer of `wide` at its position,
+/// the buffers allocated over the stored fields' layout where `wide` holds another count; `None`
+/// on device memory, where a host walk of the buffers has no place
+fn widen_into<const D: usize, Mem: MemoryStorage, Sc: symbi_carrier::Scalar + 'static>(stored: &[&Field<Sc, D, Mem>], wide: &mut Vec<Field<f64, D, Mem>>) -> Option<()> {
     if Mem::IS_DEVICE_ACCESSIBLE || !Mem::IS_HOST_ACCESSIBLE {
         return None;
     }
-    stored
-        .iter()
-        .map(|field| {
-            let wide = Field::<f64, D, Mem>::zeros(field.domain()).ok()?;
-            let cells = field.domain().volume();
-            // safety: both buffers are host allocations of `cells` elements over one domain; the
-            // new field is owned here and aliases nothing
-            let (from, into) = unsafe { (std::slice::from_raw_parts(field.as_ptr(), cells), std::slice::from_raw_parts_mut(wide.as_mut_ptr(), cells)) };
-            for (wide_value, value) in into.iter_mut().zip(from) {
-                *wide_value = value.to_f64();
-            }
-            Some(wide)
-        })
-        .collect()
+    if wide.len() != stored.len() {
+        *wide = stored.iter().map(|field| Field::<f64, D, Mem>::zeros(field.domain()).ok()).collect::<Option<_>>()?;
+    }
+    for (field, buffer) in stored.iter().zip(wide.iter()) {
+        let cells = field.domain().volume();
+        assert_eq!(buffer.domain().volume(), cells, "a widened census input spans another layout than the field it mirrors");
+        // safety: both buffers are host allocations of `cells` elements; the widened buffer
+        // belongs to the census scratch, held under its lock, and aliases no stored field
+        let (from, into) = unsafe { (std::slice::from_raw_parts(field.as_ptr(), cells), std::slice::from_raw_parts_mut(buffer.as_mut_ptr(), cells)) };
+        for (wide_value, value) in into.iter_mut().zip(from) {
+            *wide_value = value.to_f64();
+        }
+    }
+    Some(())
 }
 
 /// one compiled census map plus the bindings its manifest declares.

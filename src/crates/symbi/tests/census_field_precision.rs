@@ -16,6 +16,9 @@
 //   f32 product of the stored values equals
 // - a census whose axis lies outside the stored values counts every cell
 //   dropped on both stores
+// - the widened copies of the fields the census reads are allocated at the
+//   first sample and rewritten in place by every later one; a store of f64
+//   fields holds none
 //
 // run: cargo test -p symbi --test census_field_precision
 // =============================================================================
@@ -190,4 +193,35 @@ fn a_census_axis_outside_the_stored_values_drops_every_cell_in_each_precision() 
     let got = sampled(&narrow.store, &narrow.substrate(), &registrations);
     assert_eq!(got, sampled(&wide.store, &wide.substrate(), &registrations));
     assert_eq!(got[0].1, (N[0] * N[1]) as u64, "the cells outside the edges are counted dropped");
+}
+
+
+#[test]
+fn the_widened_inputs_are_allocated_once_and_rewritten_by_every_sample() {
+    let registrations = censuses(&edges());
+    let narrow = single();
+    let kernels = narrow.substrate();
+    let addresses = |sim: &Single| -> Vec<Vec<usize>> {
+        (0..registrations.len())
+            .map(|index| {
+                let scratch = sim.store.census_scratch_pooled(&registrations, index).expect("a host store pools its census scratch");
+                scratch.widened_inputs.lock().unwrap().iter().map(|field| field.as_ptr() as usize).collect()
+            })
+            .collect()
+    };
+    let first = sampled(&narrow.store, &kernels, &registrations);
+    let held = addresses(&narrow);
+    // one buffer per field the map binds: the density, the three velocities and the pressure
+    assert!(held.iter().all(|inputs| inputs.len() == 5), "the widened inputs per registration: {held:?}");
+    // a later sample of another state rewrites the same buffers
+    let low = [narrow.geom.interior.spaces[0].lo, narrow.geom.interior.spaces[1].lo];
+    narrow.fields.prim.rho.set(low, 3.5);
+    let second = sampled(&narrow.store, &kernels, &registrations);
+    assert_ne!(first, second, "the second sample read the first sample's values");
+    assert_eq!(addresses(&narrow), held, "a later sample allocated its widened inputs anew");
+
+    let wide = double();
+    sampled(&wide.store, &wide.substrate(), &registrations);
+    let scratch = wide.store.census_scratch_pooled(&registrations, 0).expect("a host store pools its census scratch");
+    assert!(scratch.widened_inputs.lock().unwrap().is_empty(), "a store of f64 fields holds widened copies");
 }

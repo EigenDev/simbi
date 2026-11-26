@@ -168,7 +168,7 @@ fn the_census_interpreter_and_the_compiled_map_read_the_centroid() {
     let interpreted = s.census_fields(&ev, None).expect("host sim");
     let compiled = s.store.census_scratch(&ev).expect("host sim");
     assert!(
-        symbi::regimes::substrate_kernels::census_compiled::census_map_compiled(&s.store, &ev, &compiled.values, &compiled.segment, true),
+        symbi::regimes::substrate_kernels::census_compiled::census_map_compiled(&s.store, &ev, &compiled.values, &compiled.segment, &compiled.widened_inputs, true),
         "the compiled map declined the census"
     );
     for c in s.geom.interior.iter() {

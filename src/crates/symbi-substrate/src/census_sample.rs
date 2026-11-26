@@ -230,6 +230,7 @@ pub fn census_map_fields<'a, const D: usize, const DOF: usize, Mem: MemorySpace,
         ev,
         &scratch.values,
         &scratch.segment,
+        &scratch.widened_inputs,
         !segment_is_cached,
     );
     if !compiled {

@@ -1019,6 +1019,10 @@ pub struct CensusFields<const D: usize, Mem: symbi_xpu::MemoryStorage> {
     /// geometry/coverage stamp of a reusable, geometry-only segment field. `None` means the next
     /// sample must produce the segment along with its values.
     pub segment_stamp: std::sync::Mutex<Option<u64>>,
+    /// the fields the census map reads on a store of narrower fields, widened to f64: one buffer
+    /// per read field, allocated at the first sample and rewritten by every later one. empty on a
+    /// store of f64 fields, whose own buffers the map binds
+    pub widened_inputs: std::sync::Mutex<Vec<symbi_grid::Field<f64, D, Mem>>>,
 }
 
 impl<const D: usize, const DOF: usize, Mem: symbi_xpu::MemorySpace, Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric> crate::state::FieldStore<D, DOF, Mem, Sc> {
@@ -1094,6 +1098,7 @@ impl<const D: usize, const DOF: usize, Mem: symbi_xpu::MemorySpace, Sc: symbi_ca
             values,
             segment,
             segment_stamp: std::sync::Mutex::new(None),
+            widened_inputs: std::sync::Mutex::new(Vec::new()),
         })
     }
 }
