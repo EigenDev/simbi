@@ -10,7 +10,11 @@
 # changes the run (the static mesh lands elsewhere). a stage rejected on one
 # worker is replayed from the step's entry mesh: the launch stopped after that
 # step equals the clean launch whose step is capped at the accepted timestep,
-# scale factor included, on one worker and on three uneven ones. a moving mesh with
+# scale factor included, on one worker and on three uneven ones. a mesh carried
+# at the rate its callable gives at the start of the run keeps that rate
+# through a repartitioned resume, although the callable gives another at the
+# checkpoint's clock, so every face stands where the uninterrupted run puts it.
+# a moving mesh with
 # refinement or on a magnetized grid is refused by name on one device and on
 # host tiles, given as callables or as an expression law alike.
 # the single-grid runs, the host tiles and the launches run on the session's
@@ -62,6 +66,20 @@ class TranslatingBlast(FlatBlast):
     @property
     def scale_factor_derivative(self) -> Optional[Callable[[float], float]]:
         return lambda _t: 0.5
+
+
+class AcceleratingCarry(FlatBlast):
+    """a cartesian mesh carried at the rate of a(t) = 1 + 0.5 t + 20 t^2 at the start of the run"""
+
+    @computed_field
+    @property
+    def scale_factor(self) -> Optional[Callable[[float], float]]:
+        return lambda t: 1.0 + 0.5 * t + 20.0 * t * t
+
+    @computed_field
+    @property
+    def scale_factor_derivative(self) -> Optional[Callable[[float], float]]:
+        return lambda t: 0.5 + 40.0 * t
 
 
 class ExpandingBlast(FlatBlast):
@@ -258,4 +276,31 @@ def test_a_rejected_stage_replays_the_moving_mesh_from_the_entry_of_its_step(tmp
     three = _injected(variants, problem, tmp_path / "three", steps, 3, f"reject:1:{REJECTED_STEP}:1", **uneven)
     assert three.reports() == {w: (steps, 1) for w in range(3)}, f"(steps, rejections) per worker {three.reports()}: a worker kept out of the rollback"
     _same(three.final, capped.final, f"{problem}: three uneven workers, a rejected stage against the capped clean launch")
+
+
+def _carried(path: Path) -> tuple[float, float, float]:
+    """the clock, the scale factor and the rate a checkpoint records"""
+    with h5py.File(path, "r") as f:
+        attrs = f["metadata"].attrs
+        return float(attrs["time"]), float(attrs["scale_factor"]), float(attrs["scale_factor_dot"])
+
+
+def test_a_carried_mesh_resumed_onto_another_partition_keeps_the_rate_of_its_start(tmp_path: Path, variants: Path) -> None:
+    """the mesh is carried at the constant rate its callable gives at the start of the run, so a
+    face that starts at x stands at x + rate * t. the callable's rate at the checkpoint's clock is
+    another one: a resume that sampled it there would carry the faces elsewhere"""
+    problem, start_rate = "AcceleratingCarry", 0.5
+    want = _single(problem, tmp_path / "single")
+    first = _launch(variants, problem, tmp_path / "first", STEPS // 2, 2, cuts=[[], [16]])
+    resumed = _launch(variants, problem, tmp_path / "resumed", STEPS, 3, cuts=[[10, 21], []], checkpoint=first)
+    (t_end, a_end, rate_end), (t_mid, _, rate_mid) = _carried(want), _carried(first)
+    assert (a_end, rate_end, rate_mid) == (1.0, start_rate, start_rate), f"the uninterrupted run and the checkpoint record the scale factor {a_end} and the rates {rate_end}, {rate_mid}"
+    # the premise: the callable gives a rate at the checkpoint's clock that moves a face by more
+    # than rounding over the resumed segment
+    callable_rate = 0.5 + 40.0 * t_mid
+    assert 0.0 < t_mid < t_end and (callable_rate - start_rate) * (t_end - t_mid) > 1.0e-6, f"the callable's rate {callable_rate} at t = {t_mid} against {start_rate}"
+    t_got, a_got, rate_got = _carried(resumed)
+    # every face stands where the uninterrupted run puts it: x + rate * t at the same clock
+    assert (t_got, a_got, rate_got) == (t_end, a_end, rate_end), f"the resumed run ends at t = {t_got} with scale factor {a_got} and rate {rate_got}; the uninterrupted one at {t_end}, {a_end}, {rate_end}"
+    _same(resumed, want, f"{problem}: two workers cut across y resumed onto three uneven workers")
 
