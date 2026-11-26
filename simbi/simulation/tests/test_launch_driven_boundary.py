@@ -9,7 +9,10 @@
 # grid's state bit for bit. the prescription changes the run: the same problem
 # with an outflow face lands elsewhere. a magnetized face prescribing in-plane
 # vectors alone on the 2.5d grid, whose kernels fill three components, is
-# refused by name. the single-grid runs and the launches run on the session's
+# refused by name. a stage rejected on one of three uneven workers cut across
+# the face is replayed by all of them from the entry of its step, the face
+# prescribed at the replayed stage times: the state equals the clean launch
+# whose step is capped at the replay's timestep. the single-grid runs and the launches run on the session's
 # backend and placement (parity_harness).
 #
 # run: pytest -m simulation simbi/simulation/tests/test_launch_driven_boundary.py
@@ -19,6 +22,7 @@
 import os
 from pathlib import Path
 
+import h5py
 import numpy as np
 import pytest
 
@@ -189,3 +193,42 @@ def test_a_magnetized_face_prescribing_planar_vectors_is_refused(tmp_path: Path,
     assert done.returncode != 0
     assert "three-component velocity and field" in done.stderr.replace("\n", " "), done.stderr[-1500:]
     assert not list((tmp_path / "out").glob("*.h5")), "output was written before the refusal"
+
+
+REJECTED_STEP = 3
+
+
+def _injected(variants: Path, problem: str, resolution: tuple, out: Path, steps: int, workers: int, inject: str | None, **partition) -> ph.Launch:
+    """the launch of `problem` to `steps` accepted steps under the injected fault when given"""
+    script = variants.parent / f"launched_{problem.lower()}.py"
+    script.write_text(f"from variants import {problem} as Base\n\n\nclass Launched{problem}(Base):\n    pass\n")
+    args = ["--max-steps", str(steps), "--resolution", ",".join(str(r) for r in resolution), "--checkpoint-interval", "1e9"]
+    return ph.launch(script, out, workers, args=args, env=ph.environment(inject), timeout=900, **partition)
+
+
+@pytest.mark.parametrize("arm", list(ARMS))
+def test_a_rejected_stage_replays_the_driven_face_from_the_entry_of_its_step(tmp_path: Path, variants: Path, arm: str) -> None:
+    """the face's density follows the clock, so a replay on a reduced timestep prescribes it at
+    other stage times than the rejected attempt. the launch stops after the step whose last stage
+    one worker rejects; every level equals the clean launch whose step is capped at the replay's
+    timestep, which no rollback touched"""
+    problem, resolution = ARMS[arm]
+    steps = REJECTED_STEP + 1
+    clean = _injected(variants, problem, resolution, tmp_path / "clean", steps, 1, None, shape=(1, 1))
+    assert clean.reports() == {0: (steps, 0)}, f"{arm}: (steps, rejections) per worker {clean.reports()}"
+    one = _injected(variants, problem, resolution, tmp_path / "one", steps, 1, f"reject:0:{REJECTED_STEP}:1", shape=(1, 1))
+    assert one.reports() == {0: (steps, 1)}, f"{arm}: (steps, rejections) per worker {one.reports()}"
+    with h5py.File(one.final, "r") as fr, h5py.File(clean.final, "r") as fc:
+        accepted = float(fr["level_0"].attrs["dt"])
+        assert accepted < float(fc["level_0"].attrs["dt"]), f"{arm}: the rejection left the timestep unreduced; the replay is never exercised"
+    assert not np.array_equal(_all_levels(clean.final)["level_0/conserved/den"], _all_levels(one.final)["level_0/conserved/den"]), (
+        f"{arm}: the rejection left the run unchanged; the gate is vacuous"
+    )
+    capped = _injected(variants, problem, resolution, tmp_path / "capped", steps, 1, f"cap:{REJECTED_STEP}:{int(np.float64(accepted).view(np.uint64))}", shape=(1, 1))
+    assert capped.reports() == {0: (steps, 0)}, f"{arm}: the capped control rejected a step"
+    _assert_same(one.final, capped.final, f"{arm}: one worker, a rejected stage against the capped clean launch")
+    # three uneven workers cut across the driven face, the middle one rejecting
+    three = _injected(variants, problem, resolution, tmp_path / "three", steps, 3, f"reject:1:{REJECTED_STEP}:1", cuts=[[], [10, 21]])
+    assert three.reports() == {w: (steps, 1) for w in range(3)}, f"{arm}: (steps, rejections) per worker {three.reports()}: a worker kept out of the rollback"
+    _assert_same(three.final, capped.final, f"{arm}: three uneven workers, a rejected stage against the capped clean launch")
+
