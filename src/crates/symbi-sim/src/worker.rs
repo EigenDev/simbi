@@ -1344,9 +1344,9 @@ where
     fluxed_together: bool,
     /// whether this stage's conserved updates were made one tile to a pool thread
     updated_together: bool,
-    /// tile by tile, where the tile's stage resumes after its conserved update was made with
-    /// the tiles together: taken by the span that folds the tile on from it
-    after_update: Vec<Option<crate::stage::AfterUpdate>>,
+    /// tile by tile, the operator of this stage made with the tiles together that the tile's
+    /// stage resumes from: taken by the span that folds the tile through its mark
+    made_apart: Vec<Option<crate::stage::MadeApart>>,
     /// whether this stage's primitives were recovered one tile to a pool thread
     recovered_together: bool,
 }
@@ -1392,41 +1392,53 @@ where
         if !holds {
             return Ok(());
         }
-        crate::stage::fold_fluxes_ahead(stores, &run.fluxes);
+        use crate::stage::MadeApart;
+        let fluxed = crate::stage::fold_fluxes_ahead(stores, &run.fluxes);
         self.fluxed_together = true;
+        if !run.plan.update {
+            assert!(!run.plan.recovery, "a recovery made with the tiles together follows an update made with them");
+            self.made_apart = fluxed.into_iter().map(|flux| Some(MadeApart::Flux(flux))).collect();
+            return Ok(());
+        }
         // each tile in order through every phase before its update, the updates together, and
         // the marks then fold each tile from the phase after its update
-        if run.plan.update {
-            let due = (0..stores.len())
-                .map(|k| {
-                    let (store, kernel, args, hook) = (stores[k], kernels[k], self.args, &mut *self.stage_hook);
-                    crate::stage::fold_stage_before_update(store, kernel, args, &mut |hp| hook(k, store, hp, args))
-                })
-                .collect();
-            self.after_update = crate::stage::fold_updates_ahead(stores, &run.updates, self.args, due).into_iter().map(Some).collect();
-            self.updated_together = true;
+        let due = fluxed
+            .into_iter()
+            .enumerate()
+            .map(|(k, flux)| {
+                let (store, kernel, args, hook) = (stores[k], kernels[k], self.args, &mut *self.stage_hook);
+                crate::stage::fold_stage_before_update(store, kernel, args, Some(flux), &mut |hp| hook(k, store, hp, args))
+            })
+            .collect();
+        let updated = crate::stage::fold_updates_ahead(stores, &run.updates, self.args, due);
+        self.updated_together = true;
+        if !run.plan.recovery {
+            self.made_apart = updated.into_iter().map(|after| Some(MadeApart::Update(after))).collect();
+            return Ok(());
         }
         // each tile in order from the phase after its update through its sources, its stage
         // hook and its extrema, the recoveries together, and the marks then read each tile's
         // recovery status in tile order
-        if run.plan.recovery {
-            for k in 0..stores.len() {
+        let due = updated
+            .into_iter()
+            .enumerate()
+            .map(|(k, after)| {
                 let (store, kernel, args, hook) = (stores[k], kernels[k], self.args, &mut *self.stage_hook);
-                let after = self.after_update[k].take().expect("a recovery made with the tiles together follows an update made with them");
-                crate::stage::fold_stage_before_recovery(store, kernel, args, after, &mut |hp| hook(k, store, hp, args));
-            }
-            crate::stage::fold_recoveries_ahead(stores, &run.recoveries);
-            self.recovered_together = true;
-        }
+                crate::stage::fold_stage_before_recovery(store, kernel, args, after, &mut |hp| hook(k, store, hp, args))
+            })
+            .collect();
+        let recovered = crate::stage::fold_recoveries_ahead(stores, &run.recoveries, due);
+        self.recovered_together = true;
+        self.made_apart = recovered.into_iter().map(|done| Some(MadeApart::Recovery(done))).collect();
         Ok(())
     }
 
     fn mark(&mut self, k: usize) -> Result<u64, WorkerError> {
         let (store, kernel, args, dev, hook) = (self.stores[k], self.kernels[k], self.args, self.dev(k), &mut *self.stage_hook);
-        // a tile updated with the tiles together resumes at the phase after its update
-        let after = self.after_update.get_mut(k).and_then(Option::take);
-        Ok(with_device(dev, || match after {
-            Some(after) => crate::stage::fold_stage_after_update_through_mark(store, kernel, args, after, &mut |hp| hook(k, store, hp, args)),
+        // a tile with an operator made with the tiles together resumes past it
+        let made = self.made_apart.get_mut(k).and_then(Option::take);
+        Ok(with_device(dev, || match made {
+            Some(made) => crate::stage::fold_stage_through_mark_from(store, kernel, args, made, &mut |hp| hook(k, store, hp, args)),
             None => fold_stage_through_mark(store, kernel, args, &mut |hp| hook(k, store, hp, args)),
         }))
     }
@@ -2485,7 +2497,7 @@ where
         run: tile_run,
         fluxed_together: false,
         updated_together: false,
-        after_update: Vec::new(),
+        made_apart: Vec::new(),
         recovered_together: false,
     };
     let agreed = crate::collective_stage::collective_stage(&mut level_stage)?;

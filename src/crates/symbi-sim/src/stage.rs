@@ -410,14 +410,63 @@ pub struct UpdateDue {
 }
 
 /// a store whose conserved update was made apart (`fold_updates_ahead`): its stage resumes at
-/// the phase after the update, once. `fold_stage_after_update_through_mark` or
+/// the phase after the update, once. `fold_stage_through_mark_from` or
 /// `fold_stage_before_recovery` takes it.
 #[must_use = "a store updated apart is owed the rest of its stage"]
 #[derive(Debug)]
 pub struct AfterUpdate {
     store: usize,
-    /// the place in the stage order where the store's fold resumes
-    resume: usize,
+}
+
+/// a store whose face fluxes of one stage were computed apart (`fold_fluxes_ahead`): the span
+/// that opens its stage takes the fluxes as they stand, once, and runs the flux phase's remaining
+/// acts at the flux phase's place. `fold_stage_before_update` or `fold_stage_through_mark_from`
+/// takes it.
+#[must_use = "a store fluxed apart is owed the rest of its stage"]
+#[derive(Debug)]
+pub struct FluxAhead {
+    store: usize,
+}
+
+/// a store folded up to its recovery (`fold_stage_before_recovery`), the recovery phase's hook
+/// and extrema behind it: the recovery is due on it, once. `fold_recoveries_ahead` takes it.
+#[must_use = "a store folded up to its recovery is owed the recovery"]
+#[derive(Debug)]
+pub struct RecoveryDue {
+    store: usize,
+}
+
+/// a store whose recovery was made apart (`fold_recoveries_ahead`): its stage resumes at the
+/// phase after the recovery, once. `fold_stage_through_mark_from` takes it.
+#[must_use = "a store recovered apart is owed the rest of its stage"]
+#[derive(Debug)]
+pub struct Recovered {
+    store: usize,
+}
+
+/// the operator of a store's stage that was made apart, ahead of the span that folds the store
+/// through its mark
+#[must_use = "a store with an operator made apart is owed the rest of its stage"]
+#[derive(Debug)]
+pub enum MadeApart {
+    Flux(FluxAhead),
+    Update(AfterUpdate),
+    Recovery(Recovered),
+}
+
+/// what a span finds made on its store when it opens
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Held {
+    /// the stage opens with the span
+    Nothing,
+    /// the face fluxes of the stage, computed apart
+    Flux,
+    /// every phase through the conserved update, the update made apart
+    Update,
+    /// every phase through the recovery, the recovery made apart
+    Recovery,
+    /// the spans of the stage folded ahead of this one
+    Spans,
 }
 
 /// the identity a token carries of the store it was issued for
@@ -441,7 +490,7 @@ where
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    let outcome = fold_span(sim, kernels, args, StageSpan::Whole, 0, hook, None).0;
+    let outcome = fold_span(sim, kernels, args, StageSpan::Whole, Held::Nothing, hook, None).0;
     // one store folded whole is the stage's only part
     if crate::conservation_ledger::scope_is_open() {
         crate::conservation_ledger::close_stage();
@@ -463,16 +512,18 @@ where
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    fold_span(sim, kernels, args, StageSpan::ThroughMark, 0, hook, None).1
+    fold_span(sim, kernels, args, StageSpan::ThroughMark, Held::Nothing, hook, None).1
 }
 
-/// `fold_stage_through_mark` for a store whose conserved update was made apart: every phase
-/// from the one after the update up to the recovery, then the troubled-cell mark
-pub fn fold_stage_after_update_through_mark<const D: usize, const DOF: usize, Mem, Sc, K>(
+/// `fold_stage_through_mark` for a store with an operator of this stage made apart: the flux
+/// phase's remaining acts and every phase after it for fluxes computed apart, every phase from
+/// the one after the update for an update made apart, every phase after the recovery for a
+/// recovery made apart; then the troubled-cell mark
+pub fn fold_stage_through_mark_from<const D: usize, const DOF: usize, Mem, Sc, K>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
     kernels: &K,
     args: StageArgs,
-    after: AfterUpdate,
+    made: MadeApart,
     hook: &mut impl FnMut(HookPoint),
 ) -> u64
 where
@@ -480,8 +531,13 @@ where
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    assert_eq!(after.store, store_id(sim), "the store resumed is the store updated");
-    fold_span(sim, kernels, args, StageSpan::ThroughMark, after.resume, hook, None).1
+    let (store, held) = match made {
+        MadeApart::Flux(flux) => (flux.store, Held::Flux),
+        MadeApart::Update(after) => (after.store, Held::Update),
+        MadeApart::Recovery(recovered) => (recovered.store, Held::Recovery),
+    };
+    assert_eq!(store, store_id(sim), "the store resumed is the store the operator was made on");
+    fold_span(sim, kernels, args, StageSpan::ThroughMark, held, hook, None).1
 }
 
 /// the first span of a stage folded in three: every phase through the stage's complete edge EMF.
@@ -497,7 +553,7 @@ pub fn fold_stage_through_emf<const D: usize, const DOF: usize, Mem, Sc, K>(
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    let _ = fold_span(sim, kernels, args, StageSpan::ThroughStageEmf, 0, hook, None);
+    let _ = fold_span(sim, kernels, args, StageSpan::ThroughStageEmf, Held::Nothing, hook, None);
 }
 
 /// the second span of a stage folded in three: the curl of the reconciled EMF and every phase
@@ -517,7 +573,7 @@ where
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    fold_span(sim, kernels, args, StageSpan::FromStageCurlThroughMark, 0, hook, Some(reconciled)).1
+    fold_span(sim, kernels, args, StageSpan::FromStageCurlThroughMark, Held::Spans, hook, Some(reconciled)).1
 }
 
 /// the second span of a stage folded in two: the correction and every phase after it.
@@ -538,7 +594,7 @@ where
 {
     let mark = &sim.workspace.fofc_cut_trouble;
     mark.store(cut_trouble, std::sync::atomic::Ordering::Relaxed);
-    let outcome = fold_span(sim, kernels, args, StageSpan::FromCorrection, 0, hook, None).0;
+    let outcome = fold_span(sim, kernels, args, StageSpan::FromCorrection, Held::Spans, hook, None).0;
     mark.store(false, std::sync::atomic::Ordering::Relaxed);
     sim.workspace
         .fofc_marked
@@ -607,15 +663,16 @@ where
 
 /// the face flux of one stage along every axis on every store, one store to a pool thread,
 /// ahead of the spans that fold the rest of the stage in store order. `fluxes[k]` is store `k`'s
-/// kernel set's flux (`KernelSet::flux_apart`). each store is left marked, and the span that
-/// opens its stage takes the fluxes as they stand: the flux phase's remaining acts (the dye
-/// flux, a scheduled fault, the stage hook) run there, at the flux phase's place. the fluxes
+/// kernel set's flux (`KernelSet::flux_apart`). returns, store by store, what the span that
+/// opens the store's stage takes: it leaves the fluxes as they stand and runs the flux phase's
+/// remaining acts (the dye flux, a scheduled fault, the stage hook) at the flux phase's place. the fluxes
 /// are the bits the span would compute, since the flux reads the primitives alone and the
 /// phases before it write none of them.
 pub fn fold_fluxes_ahead<const D: usize, const DOF: usize, Mem, Sc>(
     stores: &[&FieldStore<D, DOF, Mem, Sc>],
     fluxes: &[crate::substrate_seam::FluxApart<D, DOF, Mem, Sc>],
-) where
+) -> Vec<FluxAhead>
+where
     Mem: MemoryStorage,
     Sc: Scalar + OrderedNumeric,
     FieldStore<D, DOF, Mem, Sc>: Sync,
@@ -632,18 +689,20 @@ pub fn fold_fluxes_ahead<const D: usize, const DOF: usize, Mem, Sc>(
             for dd in 0..D {
                 fluxes[kk](sim, dd);
             }
-            sim.workspace.flux_ahead.store(true, std::sync::atomic::Ordering::Relaxed);
         })
     });
+    stores.iter().map(|sim| FluxAhead { store: store_id(*sim) }).collect()
 }
 
 /// the first span of a stage whose conserved update is made apart: every phase before the
-/// update, the flux phase's hook and scheduled fault included. the store is then owed its
-/// update, which `fold_updates_ahead` makes.
+/// update, the flux phase's hook and scheduled fault included. `flux` is what
+/// `fold_fluxes_ahead` left for a store fluxed apart, and the span then takes the fluxes as
+/// they stand. the store is then owed its update, which `fold_updates_ahead` makes.
 pub fn fold_stage_before_update<const D: usize, const DOF: usize, Mem, Sc, K>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
     kernels: &K,
     args: StageArgs,
+    flux: Option<FluxAhead>,
     hook: &mut impl FnMut(HookPoint),
 ) -> UpdateDue
 where
@@ -651,15 +710,22 @@ where
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    let _ = fold_span(sim, kernels, args, StageSpan::BeforeUpdate, 0, hook, None);
+    let held = match flux {
+        Some(flux) => {
+            assert_eq!(flux.store, store_id(sim), "the store opened is the store fluxed");
+            Held::Flux
+        }
+        None => Held::Nothing,
+    };
+    let _ = fold_span(sim, kernels, args, StageSpan::BeforeUpdate, held, hook, None);
     UpdateDue { store: store_id(sim) }
 }
 
 /// the conserved update of one stage on every store, one store to a pool thread, after
 /// `fold_stage_before_update` has folded each store up to it. `updates[k]` is store `k`'s
 /// kernel set's update (`KernelSet::godunov_apart`) and `due[k]` what its first span left owed.
-/// returns, store by store, where each store's stage resumes: the phase after the update,
-/// which `fold_stage_after_update_through_mark` or `fold_stage_before_recovery` folds on from.
+/// returns, store by store, what the span that resumes the store's stage at the phase after the
+/// update takes: `fold_stage_through_mark_from` or `fold_stage_before_recovery`.
 /// each store's own phases keep their order; the update reads and writes its own store alone.
 pub fn fold_updates_ahead<const D: usize, const DOF: usize, Mem, Sc>(
     stores: &[&FieldStore<D, DOF, Mem, Sc>],
@@ -678,16 +744,10 @@ where
         due.len() == stores.len() && due.iter().zip(stores).all(|(owed, sim)| owed.store == store_id(*sim)),
         "every store is folded up to its update, in store order, before the updates"
     );
-    let resume = update_place() + 1;
-    let after = stores.iter().map(|sim| AfterUpdate { store: store_id(*sim), resume }).collect();
+    let after = stores.iter().map(|sim| AfterUpdate { store: store_id(*sim) }).collect();
     prof("godunov_stage", || {
         symbi_exec::policy::tasks_together(stores.len(), |kk| {
-            let sim = stores[kk];
-            assert!(
-                !sim.workspace.flux_ahead.load(std::sync::atomic::Ordering::Relaxed),
-                "the store was folded up to its update before the update"
-            );
-            updates[kk](sim, args.dt, args.a0, args.ac);
+            updates[kk](stores[kk], args.dt, args.a0, args.ac);
         })
     });
     after
@@ -696,49 +756,49 @@ where
 /// the second span of a stage whose recovery is made apart, after `fold_updates_ahead`: every
 /// phase from the one after the update up to the recovery, then the recovery phase's own acts
 /// ahead of its dispatch (a scheduled fault, the stage hook, the extrema of the stage output).
-/// `fold_recoveries_ahead` must follow.
+/// the store is then owed its recovery, which `fold_recoveries_ahead` makes.
 pub fn fold_stage_before_recovery<const D: usize, const DOF: usize, Mem, Sc, K>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
     kernels: &K,
     args: StageArgs,
     after: AfterUpdate,
     hook: &mut impl FnMut(HookPoint),
-) where
+) -> RecoveryDue
+where
     Mem: MemoryStorage,
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
     assert_eq!(after.store, store_id(sim), "the store resumed is the store updated");
-    let _ = fold_span(sim, kernels, args, StageSpan::BeforeRecovery, after.resume, hook, None);
+    let _ = fold_span(sim, kernels, args, StageSpan::BeforeRecovery, Held::Update, hook, None);
+    RecoveryDue { store: store_id(sim) }
 }
 
 /// the recovery of one stage on every store, one store to a pool thread, after
 /// `fold_stage_before_recovery` has folded each store up to it. `recoveries[k]` is store `k`'s
-/// kernel set's recovery (`KernelSet::c2p_apart`). every recovery has returned when this does,
-/// each store holding its own primitives and recovery status, and each store is left marked:
-/// `fold_stage_through_mark` then folds it from the phase after the recovery, so the status is
-/// read in store order whatever order the recoveries finished in.
+/// kernel set's recovery (`KernelSet::c2p_apart`) and `due[k]` what its span up to the recovery
+/// left owed. every recovery has returned when this does, each store holding its own primitives
+/// and recovery status. returns, store by store, what `fold_stage_through_mark_from` takes to
+/// fold the store from the phase after the recovery, so the status is read in store order
+/// whatever order the recoveries finished in.
 pub fn fold_recoveries_ahead<const D: usize, const DOF: usize, Mem, Sc>(
     stores: &[&FieldStore<D, DOF, Mem, Sc>],
     recoveries: &[crate::substrate_seam::RecoveryApart<D, DOF, Mem, Sc>],
-) where
+    due: Vec<RecoveryDue>,
+) -> Vec<Recovered>
+where
     Mem: MemoryStorage,
     Sc: Scalar + OrderedNumeric,
     FieldStore<D, DOF, Mem, Sc>: Sync,
 {
     assert_eq!(stores.len(), recoveries.len());
     assert!(Mem::IS_HOST_RESIDENT && !Mem::IS_DEVICE_ACCESSIBLE, "the stores are host stores");
-    prof("c2p", || {
-        symbi_exec::policy::tasks_together(stores.len(), |kk| {
-            let sim = stores[kk];
-            assert!(
-                !sim.workspace.recovery_ahead.load(std::sync::atomic::Ordering::Relaxed),
-                "the store was folded up to its recovery, once, before the recovery"
-            );
-            recoveries[kk](sim);
-            sim.workspace.recovery_ahead.store(true, std::sync::atomic::Ordering::Relaxed);
-        })
-    });
+    assert!(
+        due.len() == stores.len() && due.iter().zip(stores).all(|(owed, sim)| owed.store == store_id(*sim)),
+        "every store is folded up to its recovery, in store order, before the recoveries"
+    );
+    prof("c2p", || symbi_exec::policy::tasks_together(stores.len(), |kk| recoveries[kk](stores[kk])));
+    stores.iter().map(|sim| Recovered { store: store_id(*sim) }).collect()
 }
 
 /// the store's one-shot troubled cell: at the mark of the stage it names, on the interior, the
@@ -845,9 +905,8 @@ fn fold_span<const D: usize, const DOF: usize, Mem, Sc, K>(
     kernels: &K,
     args: StageArgs,
     span: StageSpan,
-    // the place in the stage order where the span's range opens: zero, or the phase after a
-    // conserved update made apart
-    from: usize,
+    // what the span finds made on the store as it opens
+    held: Held,
     hook: &mut impl FnMut(HookPoint),
     // the evidence of a ring reconciliation across the tiles, for the span that opens at the curl
     given: Option<&crate::axis_ring::RingsReconciled>,
@@ -902,15 +961,21 @@ where
     // captures in its first span.
     // a span that resumes past the conserved update follows an update made apart: the stage
     // opened in the span that folded the store up to it
-    let update_ahead = from > update_place();
-    assert!(from == 0 || from == update_place() + 1, "a span starts where the stage opens or at the phase after the conserved update");
+    let update_ahead = held == Held::Update;
+    // the place in the stage order where the span's range opens
+    let from = if update_ahead { update_place() + 1 } else { 0 };
+    assert_eq!(
+        held == Held::Spans,
+        matches!(span, StageSpan::FromCorrection | StageSpan::FromStageCurlThroughMark),
+        "a span that continues a stage folded in spans is the curl's or the correction's"
+    );
     assert!(
         !update_ahead || matches!(span, StageSpan::ThroughMark | StageSpan::BeforeRecovery),
         "a conserved update made apart is followed by the span that folds on from it"
     );
     assert!(update_ahead || span != StageSpan::BeforeRecovery, "the span up to the recovery follows an update made apart");
     // a stage folded up to its recovery and recovered ahead of this span opened there
-    let recovery_ahead = sim.workspace.recovery_ahead.swap(false, std::sync::atomic::Ordering::Relaxed);
+    let recovery_ahead = held == Held::Recovery;
     assert!(
         !recovery_ahead || (!update_ahead && span == StageSpan::ThroughMark),
         "a recovery made ahead belongs to the span that folds through the mark"
@@ -922,9 +987,9 @@ where
     // a stage folded in two keeps one ledger: the first span leaves it armed and the second
     // takes it over, so the correction's flux reads are checked against the first span's writes.
     // the stage's face flux computed ahead of this span opened the stage's write audit
-    let flux_ahead = sim.workspace.flux_ahead.swap(false, std::sync::atomic::Ordering::Relaxed);
+    let flux_ahead = held == Held::Flux;
     assert!(
-        !flux_ahead || (!update_ahead && !recovery_ahead && matches!(span, StageSpan::Whole | StageSpan::ThroughMark | StageSpan::BeforeUpdate)),
+        !flux_ahead || matches!(span, StageSpan::ThroughMark | StageSpan::BeforeUpdate),
         "a face flux computed ahead belongs to the span that opens the stage"
     );
     #[cfg(debug_assertions)]

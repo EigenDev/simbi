@@ -53,6 +53,9 @@ struct Recorder {
     fofc: bool,
     viscous: bool,
     excise_passes: usize,
+    /// whether the acts a stage adds around its kernel phases are logged with the phases: the
+    /// dye flux, the extrema of the stage output, the troubled-cell mark and the wall receipt
+    acts: bool,
 }
 
 /// the fill passes the recorded excision region needs; more than one, so the
@@ -68,6 +71,17 @@ impl Recorder {
             fofc,
             viscous: false,
             excise_passes: 0,
+            acts: false,
+        }
+    }
+    /// the stage's acts logged beside its phases
+    fn with_acts(mut self) -> Self {
+        self.acts = true;
+        self
+    }
+    fn push_act(&self, s: &str) {
+        if self.acts {
+            self.push(s);
         }
     }
     /// the post-step operators gated on: the viscous transport and the excision passes
@@ -102,6 +116,21 @@ impl KernelSet<2, 2, HostMemory, f64> for Recorder {
     }
     fn c2p(&self, _s: &Store) {
         self.push("c2p");
+    }
+    fn chi_flux(&self, _s: &Store) {
+        self.push_act("chi_flux");
+    }
+    fn stage_extremes(&self, _s: &Store) -> Option<(symbi_sim::conservation_ledger::Extreme, symbi_sim::conservation_ledger::Extreme)> {
+        self.push_act("stage_extremes");
+        None
+    }
+    fn fofc_mark(&self, _s: &Store) -> u64 {
+        self.push_act("fofc_mark");
+        0
+    }
+    fn wall_sums(&self, _s: &Store) -> Option<Vec<(usize, usize, symbi_sim::conservation_ledger::WallSums)>> {
+        self.push_act("wall_receipt");
+        None
     }
     fn snapshot_stage_faces(&self, _s: &Store) {
         *self.face_snapshots.lock().unwrap() += 1;
@@ -579,7 +608,7 @@ fn with_exchange_refills(log: &[String]) -> Vec<String> {
 /// stage keeps one write audit from the span that opens it to the span that closes it
 #[test]
 fn fluxes_and_updates_made_ahead_keep_each_stores_stage_sequence() {
-    use symbi_sim::stage::{HookPoint, StageArgs, fold_fluxes_ahead, fold_recoveries_ahead, fold_stage_before_recovery, fold_stage_before_update, fold_stage_after_update_through_mark, fold_stage_from_correction, fold_stage_through_mark, fold_updates_ahead};
+    use symbi_sim::stage::{HookPoint, MadeApart, StageArgs, fold_fluxes_ahead, fold_recoveries_ahead, fold_stage_before_recovery, fold_stage_before_update, fold_stage_from_correction, fold_stage_through_mark, fold_stage_through_mark_from, fold_updates_ahead};
     let label = |point: HookPoint| {
         [(HookPoint::AfterFlux, "AfterFlux"), (HookPoint::BeforeC2p, "BeforeC2p"), (HookPoint::BeforeGhostFill, "BeforeGhostFill"), (HookPoint::AfterGhostFill, "AfterGhostFill")]
             .into_iter()
@@ -593,10 +622,12 @@ fn fluxes_and_updates_made_ahead_keep_each_stores_stage_sequence() {
                 let sims = [tiny_sim(false), tiny_sim(false), tiny_sim(false)];
                 let sets: Vec<Recorder> = sims.iter().map(|_| Recorder::new(false, fofc)).collect();
                 let stores: Vec<&Store> = sims.iter().map(|sim| &**sim).collect();
+                // store by store, the operator made apart that the store's stage resumes from
+                let mut made: Vec<Option<MadeApart>> = (0..3).map(|_| None).collect();
                 if ahead {
                     let fluxes: Vec<_> = sets.iter().map(|set| set.flux_apart().expect("the recorder hands its flux over")).collect();
-                    fold_fluxes_ahead(&stores, &fluxes);
-                    assert!(stores.iter().all(|store| store.workspace.flux_ahead.load(std::sync::atomic::Ordering::Relaxed)), "every store is marked");
+                    made = fold_fluxes_ahead(&stores, &fluxes).into_iter().map(|flux| Some(MadeApart::Flux(flux))).collect();
+                    assert_eq!(made.len(), 3, "every store is fluxed");
                 }
                 let mut hooks = Vec::new();
                 let updates_of = |sets: &[Recorder]| sets.iter().map(|set| set.log.lock().unwrap().iter().filter(|call| *call == "godunov_stage").count()).collect::<Vec<_>>();
@@ -605,35 +636,49 @@ fn fluxes_and_updates_made_ahead_keep_each_stores_stage_sequence() {
                 let audited = |stores: &[&Store]| stores.iter().map(|store| store.workspace.stage_writes.lock().unwrap().is_some()).collect::<Vec<_>>();
                 let mut after_update = Vec::new();
                 if updates_ahead {
-                    let due: Vec<_> = stores.iter().zip(&sets).enumerate().map(|(kk, (store, set))| fold_stage_before_update(*store, set, args, &mut |point: HookPoint| hooks.push((kk, label(point))))).collect();
-                    assert!(stores.iter().all(|store| !store.workspace.flux_ahead.load(std::sync::atomic::Ordering::Relaxed)), "a store kept its flux mark past its first span");
+                    let due: Vec<_> = stores
+                        .iter()
+                        .zip(&sets)
+                        .zip(std::mem::take(&mut made))
+                        .enumerate()
+                        .map(|(kk, ((store, set), fluxed))| {
+                            let Some(MadeApart::Flux(flux)) = fluxed else { panic!("the updates made apart follow the fluxes made apart") };
+                            fold_stage_before_update(*store, set, args, Some(flux), &mut |point: HookPoint| hooks.push((kk, label(point))))
+                        })
+                        .collect();
                     // folded up to the update: the face input captured, the update still owed
                     assert_eq!(updates_of(&sets), vec![0; 3], "a span before the update made the update");
                     assert_eq!(face_snapshots_of(&sets), vec![usize::from(fofc); 3], "the first span captures the correction's face input once");
                     assert!(hooks.iter().all(|&(_, point)| point == "AfterFlux") && hooks.iter().map(|&(kk, _)| kk).collect::<Vec<_>>() == vec![0, 1, 2], "the spans before the update fired {hooks:?}");
                     let updates: Vec<_> = sets.iter().map(|set| set.godunov_apart().expect("the recorder hands its update over")).collect();
                     after_update = fold_updates_ahead(&stores, &updates, args, due);
+                    assert_eq!(after_update.len(), 3, "every store is updated");
                     assert_eq!(updates_of(&sets), vec![1; 3], "each store is updated once");
                     assert!(sets.iter().all(|set| set.log.lock().unwrap().last().is_some_and(|call| call == "godunov_stage")), "a phase past the update ran with the updates");
                     assert_eq!(audited(&stores), vec![cfg!(debug_assertions); 3], "the stage's write audit stands across the update");
                 }
                 if recoveries_ahead {
-                    for (kk, ((store, set), after)) in stores.iter().zip(&sets).zip(std::mem::take(&mut after_update)).enumerate() {
-                        fold_stage_before_recovery(*store, set, args, after, &mut |point: HookPoint| hooks.push((kk, label(point))));
-                    }
+                    let due: Vec<_> = stores
+                        .iter()
+                        .zip(&sets)
+                        .zip(std::mem::take(&mut after_update))
+                        .enumerate()
+                        .map(|(kk, ((store, set), after))| fold_stage_before_recovery(*store, set, args, after, &mut |point: HookPoint| hooks.push((kk, label(point)))))
+                        .collect();
                     assert_eq!(updates_of(&sets), vec![1; 3], "a span past the update made it again");
                     assert!(sets.iter().all(|set| !set.log.lock().unwrap().contains(&"c2p".to_string())), "a span up to the recovery made the recovery");
                     let recoveries: Vec<_> = sets.iter().map(|set| set.c2p_apart().expect("the recorder hands its recovery over")).collect();
-                    fold_recoveries_ahead(&stores, &recoveries);
-                    assert!(stores.iter().all(|store| store.workspace.recovery_ahead.load(std::sync::atomic::Ordering::Relaxed)), "every store is marked recovered");
+                    made = fold_recoveries_ahead(&stores, &recoveries, due).into_iter().map(|done| Some(MadeApart::Recovery(done))).collect();
+                    assert_eq!(made.len(), 3, "every store is recovered");
+                } else if updates_ahead {
+                    made = after_update.into_iter().map(|after| Some(MadeApart::Update(after))).collect();
                 }
-                // a store updated apart resumes at the phase after its update; any other folds
-                // through its mark from where its stage stands
-                let mut resume: Vec<_> = after_update.into_iter().map(Some).collect();
-                resume.resize_with(3, || None);
-                for (kk, ((store, set), after)) in stores.iter().zip(&sets).zip(resume).enumerate() {
-                    match after {
-                        Some(after) => fold_stage_after_update_through_mark(*store, set, args, after, &mut |point: HookPoint| hooks.push((kk, label(point)))),
+                // a store with an operator made apart resumes past it; any other folds through
+                // its mark from the opening of its stage
+                assert_eq!(made.iter().filter(|held| held.is_some()).count(), if ahead { 3 } else { 0 }, "each store fluxed apart resumes from the last operator made apart on it");
+                for (kk, ((store, set), held)) in stores.iter().zip(&sets).zip(made).enumerate() {
+                    match held {
+                        Some(held) => fold_stage_through_mark_from(*store, set, args, held, &mut |point: HookPoint| hooks.push((kk, label(point)))),
                         None => fold_stage_through_mark(*store, set, args, &mut |point: HookPoint| hooks.push((kk, label(point)))),
                     };
                 }
@@ -644,8 +689,6 @@ fn fluxes_and_updates_made_ahead_keep_each_stores_stage_sequence() {
                 assert_eq!(audited(&stores), vec![false; 3], "the stage's write audit closes with the stage");
                 assert_eq!(updates_of(&sets), vec![1; 3], "each store is updated once over the stage");
                 assert_eq!(face_snapshots_of(&sets), vec![usize::from(fofc); 3], "each store captures the correction's face input once over the stage");
-                assert!(stores.iter().all(|store| !store.workspace.flux_ahead.load(std::sync::atomic::Ordering::Relaxed)), "a store kept its mark past its span");
-                assert!(stores.iter().all(|store| !store.workspace.recovery_ahead.load(std::sync::atomic::Ordering::Relaxed)), "a store kept its recovery mark past its span");
                 (sets.iter().map(Recorder::take).collect::<Vec<_>>(), hooks)
             };
             let (plain, plain_hooks) = fold(false, false, false);
@@ -681,6 +724,89 @@ fn fluxes_and_updates_made_ahead_keep_each_stores_stage_sequence() {
     }
 }
 
+/// the acts a stage adds around its kernel phases each hold one place in the stage order,
+/// whichever operators are made apart: the dye flux follows the last flux sweep and precedes the
+/// hook after the flux; the hook before the recovery and then the extrema of the stage output
+/// precede the recovery; the troubled-cell mark of a stage folded in spans follows the recovery;
+/// the wall receipt follows the correction, or the recovery where no correction runs, so it reads
+/// the fluxes the accepted update used
+#[test]
+fn the_acts_of_a_stage_hold_their_places_however_its_operators_are_made() {
+    use symbi_sim::stage::{HookPoint, MadeApart, StageArgs, fold_fluxes_ahead, fold_recoveries_ahead, fold_stage, fold_stage_before_recovery, fold_stage_before_update, fold_stage_from_correction, fold_stage_through_mark, fold_stage_through_mark_from, fold_updates_ahead};
+    // the extrema and the wall receipt are booked under an open ledger scope
+    let _scope = symbi_sim::conservation_ledger::open_scope();
+    let label = |point: HookPoint| {
+        [(HookPoint::AfterFlux, "hook:AfterFlux"), (HookPoint::BeforeC2p, "hook:BeforeC2p"), (HookPoint::BeforeGhostFill, "hook:BeforeGhostFill"), (HookPoint::AfterGhostFill, "hook:AfterGhostFill")]
+            .into_iter()
+            .find_map(|(known, name)| (known == point).then_some(name))
+            .expect("a known hook point")
+    };
+    // the second stage of a two-stage scheme: the stage takes its own input snapshot
+    let args = StageArgs { dt: 1.0e-3, a0: 0.5, ac: 0.5, stage: 1, n_stages: 2, injection_weight: 1.0, allow_elision: true, exit_fraction: 1.0 };
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Made {
+        Whole,
+        Spans,
+        Flux,
+        Update,
+        Recovery,
+    }
+    for fofc in [false, true] {
+        let fold = |made: Made| -> Vec<String> {
+            let sim = tiny_sim(false);
+            let store: &Store = &sim;
+            let set = Recorder::new(false, fofc).with_acts();
+            let log = set.log.clone();
+            let mut hook = |point: HookPoint| log.lock().unwrap().push(label(point).to_string());
+            if made == Made::Whole {
+                let _ = fold_stage(store, &set, args, &mut hook);
+                return set.take();
+            }
+            let mut held = None;
+            if made != Made::Spans {
+                let flux = fold_fluxes_ahead(&[store], &[set.flux_apart().expect("the flux")]).pop().expect("one store, one flux");
+                held = Some(MadeApart::Flux(flux));
+            }
+            if matches!(made, Made::Update | Made::Recovery) {
+                let Some(MadeApart::Flux(flux)) = held.take() else { panic!("the store is fluxed apart") };
+                let due = vec![fold_stage_before_update(store, &set, args, Some(flux), &mut hook)];
+                let after = fold_updates_ahead(&[store], &[set.godunov_apart().expect("the update")], args, due).pop().expect("one store, one update");
+                held = Some(MadeApart::Update(after));
+            }
+            if made == Made::Recovery {
+                let Some(MadeApart::Update(after)) = held.take() else { panic!("the store is updated apart") };
+                let due = vec![fold_stage_before_recovery(store, &set, args, after, &mut hook)];
+                let done = fold_recoveries_ahead(&[store], &[set.c2p_apart().expect("the recovery")], due).pop().expect("one store, one recovery");
+                held = Some(MadeApart::Recovery(done));
+            }
+            let _ = match held {
+                Some(held) => fold_stage_through_mark_from(store, &set, args, held, &mut hook),
+                None => fold_stage_through_mark(store, &set, args, &mut hook),
+            };
+            let _ = fold_stage_from_correction(store, &set, args, false, &mut hook);
+            set.take()
+        };
+        // the stage folded in spans, with every act at its place
+        let corrected = [
+            "snapshot_stage", "wave_speeds", "flux0", "flux1", "chi_flux", "hook:AfterFlux", "efield", "godunov_stage", "stage_emf", "axis_emf", "stage_curl",
+            "hook:BeforeC2p", "stage_extremes", "c2p", "fofc_mark", "fofc", "wall_receipt", "hook:BeforeGhostFill", "ghost_fill", "hook:AfterGhostFill",
+        ];
+        // a set without the correction takes no input snapshot and casts no vote
+        let spans: Vec<String> = corrected.iter().filter(|call| fofc || !["snapshot_stage", "fofc_mark", "fofc"].contains(call)).map(|call| call.to_string()).collect();
+        assert_eq!(fold(Made::Spans), spans, "fofc={fofc}");
+        // one store folded whole leaves the mark to its correction
+        let whole: Vec<String> = spans.iter().filter(|call| *call != "fofc_mark").cloned().collect();
+        assert_eq!(fold(Made::Whole), whole, "fofc={fofc}");
+        // an operator made apart moves the two flux sweeps to the front and leaves every act
+        // where the spans hold it
+        let mut ahead = vec!["flux0".to_string(), "flux1".to_string()];
+        ahead.extend(spans.iter().filter(|call| !call.starts_with("flux")).cloned());
+        for made in [Made::Flux, Made::Update, Made::Recovery] {
+            assert_eq!(fold(made), ahead, "fofc={fofc} {made:?}");
+        }
+    }
+}
+
 /// a sheared layer with a transverse ripple, its phase set by the tile index
 fn flow_tile(kk: usize) -> Sim {
     let (nx, ny) = (32usize, 16usize);
@@ -706,7 +832,7 @@ fn flow_tile(kk: usize) -> Sim {
 #[test]
 fn a_store_updated_apart_resumes_under_the_audit_its_stage_opened() {
     use symbi::regimes::substrate_newton::AdiabaticSubstrateKernelSet;
-    use symbi_sim::stage::{HookPoint, StageArgs, fold_stage_after_update_through_mark, fold_stage_before_update, fold_stage_from_correction, fold_stage_through_mark, fold_updates_ahead};
+    use symbi_sim::stage::{HookPoint, MadeApart, StageArgs, fold_stage_before_update, fold_stage_from_correction, fold_stage_through_mark, fold_stage_through_mark_from, fold_updates_ahead};
     let args = StageArgs { dt: 5.0e-4, a0: 0.0, ac: 1.0, stage: 0, n_stages: 1, injection_weight: 1.0, allow_elision: true, exit_fraction: 1.0 };
     let primed = || {
         let tile = flow_tile(1);
@@ -730,11 +856,11 @@ fn a_store_updated_apart_resumes_under_the_audit_its_stage_opened() {
     let store: &Store = &tile;
     let written = || store.workspace.stage_writes.lock().unwrap().clone();
     let mut points = Vec::new();
-    let due = vec![fold_stage_before_update(store, &set, args, &mut |point: HookPoint| points.push(point == HookPoint::AfterFlux))];
+    let due = vec![fold_stage_before_update(store, &set, args, None, &mut |point: HookPoint| points.push(point == HookPoint::AfterFlux))];
     let early = written();
     let update = KernelSet::<2, 2, HostMemory, f64>::godunov_apart(&set).expect("the adiabatic set hands its update over");
     let after = fold_updates_ahead(&[store], &[update], args, due).pop().expect("one store, one resume");
-    let _ = fold_stage_after_update_through_mark(store, &set, args, after, &mut |point: HookPoint| points.push(point == HookPoint::AfterFlux));
+    let _ = fold_stage_through_mark_from(store, &set, args, MadeApart::Update(after), &mut |point: HookPoint| points.push(point == HookPoint::AfterFlux));
     let late = written();
     let _ = fold_stage_from_correction(store, &set, args, false, &mut |_: HookPoint| {});
     // the hook fired after the flux in the first span and at its later points past the update
@@ -758,7 +884,7 @@ fn a_store_updated_apart_resumes_under_the_audit_its_stage_opened() {
 fn recoveries_finishing_out_of_order_report_each_stores_failure_in_store_order() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use symbi::regimes::substrate_newton::AdiabaticSubstrateKernelSet;
-    use symbi_sim::stage::{HookPoint, StageArgs, fold_fluxes_ahead, fold_recoveries_ahead, fold_stage_before_recovery, fold_stage_before_update, fold_stage_from_correction, fold_stage_through_mark, fold_updates_ahead};
+    use symbi_sim::stage::{HookPoint, MadeApart, StageArgs, fold_fluxes_ahead, fold_recoveries_ahead, fold_stage_before_recovery, fold_stage_before_update, fold_stage_from_correction, fold_stage_through_mark, fold_stage_through_mark_from, fold_updates_ahead};
     type Kernels = AdiabaticSubstrateKernelSet<HostMemory, f64, 2>;
     // the refused cell of each store
     const BAD: [Option<[isize; 2]>; 3] = [Some([21, 9]), None, Some([5, 3])];
@@ -810,18 +936,21 @@ fn recoveries_finishing_out_of_order_report_each_stores_failure_in_store_order()
             }
         };
         let mut marked = Vec::new();
+        let mut recovered: Vec<Option<MadeApart>> = (0..3).map(|_| None).collect();
         if together {
             let fluxes: Vec<_> = sets.iter().map(|set| KernelSet::<2, 2, HostMemory, f64>::flux_apart(set).expect("the flux")).collect();
-            fold_fluxes_ahead(&stores, &fluxes);
-            let due: Vec<_> = (0..3).map(|kk| fold_stage_before_update(stores[kk], &sets[kk], args, &mut |point| plant(kk, point))).collect();
+            let fluxed = fold_fluxes_ahead(&stores, &fluxes);
+            let due: Vec<_> = fluxed.into_iter().enumerate().map(|(kk, flux)| fold_stage_before_update(stores[kk], &sets[kk], args, Some(flux), &mut |point| plant(kk, point))).collect();
             // the buffers each store's stage has written so far, as its write audit holds them
             // in a debug build
             let written = |kk: usize| stores[kk].workspace.stage_writes.lock().unwrap().clone();
             let before_update: Vec<_> = (0..3).map(written).collect();
             let updates: Vec<_> = sets.iter().map(|set| KernelSet::<2, 2, HostMemory, f64>::godunov_apart(set).expect("the update")).collect();
-            for (kk, after) in fold_updates_ahead(&stores, &updates, args, due).into_iter().enumerate() {
-                fold_stage_before_recovery(stores[kk], &sets[kk], args, after, &mut |point| plant(kk, point));
-            }
+            let owed: Vec<_> = fold_updates_ahead(&stores, &updates, args, due)
+                .into_iter()
+                .enumerate()
+                .map(|(kk, after)| fold_stage_before_recovery(stores[kk], &sets[kk], args, after, &mut |point| plant(kk, point)))
+                .collect();
             // one audit spans the update: the span past it still holds what the span before it wrote
             if cfg!(debug_assertions) {
                 for kk in 0..3 {
@@ -853,7 +982,7 @@ fn recoveries_finishing_out_of_order_report_each_stores_failure_in_store_order()
                     }) as symbi::sim::substrate_seam::RecoveryApart<2, 2, HostMemory, f64>
                 })
                 .collect();
-            fold_recoveries_ahead(&stores, &recoveries);
+            recovered = fold_recoveries_ahead(&stores, &recoveries, owed).into_iter().map(|done| Some(MadeApart::Recovery(done))).collect();
             let finished = finished.lock().unwrap().clone();
             assert_eq!(finished.len(), 3, "every recovery returned before the statuses are read");
             assert!(
@@ -861,8 +990,11 @@ fn recoveries_finishing_out_of_order_report_each_stores_failure_in_store_order()
                 "store 0's recovery returned ahead of store 2's ({finished:?}); the order under test never occurred"
             );
         }
-        for kk in 0..3 {
-            marked.push(fold_stage_through_mark(stores[kk], &sets[kk], args, &mut |point| plant(kk, point)));
+        for (kk, held) in recovered.into_iter().enumerate() {
+            marked.push(match held {
+                Some(held) => fold_stage_through_mark_from(stores[kk], &sets[kk], args, held, &mut |point| plant(kk, point)),
+                None => fold_stage_through_mark(stores[kk], &sets[kk], args, &mut |point| plant(kk, point)),
+            });
         }
         assert_eq!(planted.get(), 2, "the hook wrote each refused cell once");
         let status: Vec<Vec<([isize; 2], u64)>> = stores
