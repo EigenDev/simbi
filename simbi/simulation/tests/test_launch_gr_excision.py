@@ -17,6 +17,11 @@
 # launches on two workers and on four uneven workers that leave the workers
 # around the core without the slab, and resumes onto them, publishing every
 # level of the single hierarchy bit for bit; the excision changes the run.
+# a stage of the excised line rejected on the worker that lies wholly inside the
+# excised radius, and a stage of the excised box rejected on one of four
+# workers that share the core, is replayed by every worker from the entry of its step,
+# to the bits of the clean launch whose step is capped at the replay's
+# timestep.
 # every run is a fresh process on the session's backend and placement
 # (parity_harness); the host tiles involve no launch and run under the local
 # placement.
@@ -357,3 +362,52 @@ def test_a_refined_excised_box_launches_as_the_single_hierarchy(tmp_path: Path, 
     assert 0 < written_at < STEPS
     resumed = _script_launch(str(script), BOX_RESOLUTION, tmp_path / "resumed", STEPS, **many, checkpoint=first, flags=_flags(REFINED_FIELDS))
     _assert_same(resumed, want, f"{cls}: resumed onto four uneven workers")
+
+
+REJECTED_STEP = 3
+# name: (case, resolution, launch fields, uneven cuts, the worker whose stage is rejected)
+REJECTED = {
+    # worker 0 of the line owns cells 0..4, every one inside the excised radius
+    "line": (LINE, LINE_RESOLUTION, LINE_FIELDS, [[4, 64]], 0),
+    # the cuts at x cell 11 and y cell 13 of 24 pass through the excised core, so each of the
+    # four workers owns a part of it
+    "box": (BOX, BOX_RESOLUTION, BOX_FIELDS, [[11], [13], []], 3),
+}
+
+
+def _injected(case, resolution, fields, out: Path, steps: int, workers: int, inject: str | None, cuts=None, shape=None) -> ph.Launch:
+    """the excised case launched to `steps` accepted steps under the injected fault when given"""
+    args = ["--max-steps", str(steps), "--resolution", ",".join(str(r) for r in resolution), "--checkpoint-interval", "1e9", *_flags(fields)]
+    return ph.launch(_script(case[0]), out, workers, cuts=cuts, shape=shape, args=args, env=ph.environment(inject), timeout=600)
+
+
+@pytest.mark.parametrize("name", list(REJECTED))
+def test_an_excised_stage_rejected_on_one_worker_replays_from_the_entry_of_its_step(tmp_path: Path, name: str) -> None:
+    """the launch stops after the step whose last stage one worker rejects. every worker counts
+    the rejection, the replay runs on a reduced timestep, and every level equals the clean launch
+    whose step is capped at that timestep, which no rollback touched"""
+    case, resolution, fields, uneven, rejected = REJECTED[name]
+    steps, alone = REJECTED_STEP + 1, (1,) * len(resolution)
+    clean = _injected(case, resolution, fields, tmp_path / "clean", steps, 1, None, shape=alone)
+    assert clean.reports() == {0: (steps, 0)}, f"{name}: (steps, rejections) per worker {clean.reports()}"
+    one = _injected(case, resolution, fields, tmp_path / "one", steps, 1, f"reject:0:{REJECTED_STEP}:1", shape=alone)
+    assert one.reports() == {0: (steps, 1)}, f"{name}: (steps, rejections) per worker {one.reports()}"
+    with h5py.File(one.final, "r") as fr, h5py.File(clean.final, "r") as fc:
+        accepted = float(fr["level_0"].attrs["dt"])
+        assert accepted < float(fc["level_0"].attrs["dt"]), f"{name}: the rejection left the timestep unreduced; the replay is never exercised"
+        dim = fr["level_0/mesh/geometry/dim_0"].attrs
+        start, end = float(dim["start"]), float(dim["end"])
+    den, replayed = _all_levels(clean.final)["level_0/conserved/den"], _all_levels(one.final)["level_0/conserved/den"]
+    assert not np.array_equal(den, replayed), f"{name}: the rejection left the run unchanged; the gate is vacuous"
+    if name == "line":
+        # the premise: the rejected worker's outer face lies inside the excised radius
+        outer = start * (end / start) ** (uneven[0][0] / resolution[0])
+        assert outer < float(fields["excision_radius"]), f"the rejected worker reaches r = {outer:.3f}, outside the excised region"
+    capped = _injected(case, resolution, fields, tmp_path / "capped", steps, 1, f"cap:{REJECTED_STEP}:{int(np.float64(accepted).view(np.uint64))}", shape=alone)
+    assert capped.reports() == {0: (steps, 0)}, f"{name}: the capped control rejected a step"
+    _assert_same(one.final, capped.final, f"{name}: one worker, a rejected stage against the capped clean launch")
+    workers = int(np.prod([len(cuts) + 1 for cuts in uneven]))
+    many = _injected(case, resolution, fields, tmp_path / "many", steps, workers, f"reject:{rejected}:{REJECTED_STEP}:1", cuts=uneven)
+    assert many.reports() == {w: (steps, 1) for w in range(workers)}, f"{name}: (steps, rejections) per worker {many.reports()}: a worker kept out of the rollback"
+    _assert_same(many.final, capped.final, f"{name}: a rejected stage on {workers} uneven workers against the capped clean launch")
+
