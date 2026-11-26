@@ -26,9 +26,9 @@
 #   of them holding level 1 without level 2, and on host tiles cut at the same
 #   cells, each against the single hierarchy bit for bit;
 # - on an unrefined grid, a stage rejected on one worker with an accreting
-#   sink and with a wall cut by the workers replays as the run capped at the
-#   accepted timestep: grid, bodies, history and diagnostics carry nothing of
-#   the rejected attempt.
+#   sink and with a wall cut by the workers, each on the hydro and on the
+#   magnetized grid, replays as the run capped at the accepted timestep: grid,
+#   bodies, history and diagnostics carry nothing of the rejected attempt.
 # a magnetized wall takes its shape (a box and a sphere leave different flows),
 # and a bonded fragment assembly with mesh refinement is refused on launch by
 # name.
@@ -191,6 +191,16 @@ class MagnetizedBallWall(NewtonianOrszagTang):
 
 class MagnetizedSink(MagnetizedBondiSink):
     resolution: Annotated[tuple[int, int, int], ProblemParam((24, 24, 24), description="grid")]
+
+
+class LoggedMagnetizedSink(MagnetizedSink):
+    """the magnetized sink writing a body diagnostics row at every step"""
+    diagnostic_interval: Annotated[float, ProblemParam(1.0e-9, description="body diagnostics cadence")]
+
+
+class LoggedMagnetizedWall(MagnetizedBoxWall):
+    """the magnetized box wall writing a body diagnostics row at every step"""
+    diagnostic_interval: Annotated[float, ProblemParam(1.0e-9, description="body diagnostics cadence")]
 '''
 # (problem, resolution passed to the run, layout cuts or shape)
 ARMS = {
@@ -501,8 +511,13 @@ def test_a_late_fine_rejection_publishes_no_body_contribution_of_the_rejected_at
 
 
 FLAT_REJECTION_STEP = 2
-# the cut runs through the wall; the 3d sink splits along x
-FLAT_REJECTING = {"sink": ("Bondi", None, None), "wall": ("WindTunnel", (64, 32), [[16], []])}
+# the cut runs through each wall; the 3d sinks split along x
+FLAT_REJECTING = {
+    "sink": ("Bondi", None, None),
+    "wall": ("WindTunnel", (64, 32), [[16], []]),
+    "magnetized-sink": ("LoggedMagnetizedSink", None, None),
+    "magnetized-wall": ("LoggedMagnetizedWall", (32, 32, 1), [[16], []]),
+}
 
 
 @pytest.mark.parametrize("arm", list(FLAT_REJECTING))

@@ -17,6 +17,13 @@
 #   cut along x and z: the halo edges where two cuts meet, the source read at
 #   each cell's global position and the staggered faces
 # - the newtonian, isothermal and relativistic shock tubes on the line
+# - the constant-nu viscous pass on four uneven workers: the newtonian
+#   spherical shell spanning both poles, the magnetized disk plane, the
+#   isothermal cylindrical annulus in three dimensions and the isothermal
+#   magnetized spherical shell
+# - the inviscid spherical shell over both poles with the polar axis and the
+#   periodic azimuth cut unevenly: the ghost band beyond a pole, filled from
+#   the tiles half a turn away
 # every launch runs on the session's backend and placement (parity_harness).
 #
 # run: pytest -m simulation simbi/simulation/tests/test_launch_rejected_replay.py
@@ -49,6 +56,11 @@ CASES = {
     "newtonian-line": ("simbi_configs.examples.newtonian.sod", (128,), [], [[64, 100]], 1),
     "isothermal-line": ("simbi_configs.examples.isothermal.isothermal_sod", (128,), [], [[64, 100]], 1),
     "relativistic-line": ("simbi_configs.examples.srhd.marti_muller", (128,), [], [[64, 100]], 2),
+    "viscous-sphere": ("simbi_configs.examples.newtonian.viscous_spherical_pulse", (32, 32), [], [[13], [20]], 3),
+    "viscous-magnetized-disk": ("simbi_configs.examples.newtonian.viscous_nmhd_rotor_cyl", (32, 32, 1), [], [[7], [20]], 1),
+    "viscous-annulus": ("simbi_configs.examples.isothermal.viscous_isothermal_cylindrical_pulse_3d", (16, 16, 16), [], [[7], [], [9]], 2),
+    "viscous-magnetized-shell": ("simbi_configs.examples.isothermal.viscous_imhd_spherical_field", (32, 32, 1), [], [[13], [20]], 0),
+    "polar-shell": ("simbi_configs.examples.newtonian.spherical_pulse_3d", (16, 16, 16), [], [[], [7], [9]], 3),
 }
 
 
