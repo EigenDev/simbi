@@ -13,6 +13,11 @@
 // - the list of producing phases is read from the pipeline: a pipeline with
 //   a second producer ahead of its flux names both, and the fold refuses the
 //   one it has no dispatch for by its name and its product
+// - a producer that reads the product of an earlier phase the flux leaves
+//   unread is a chain the direct selection cuts: the fold refuses it, naming
+//   both phases
+// - each refusal comes ahead of every dispatch: the store's wave speeds stand
+//   as they were
 //
 // run: cargo test -p symbi --test flux_apart_from_a_stage
 // =============================================================================
@@ -28,8 +33,8 @@ use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::rmhd::Rmhd;
 use symbi_hydro::state::Prim;
 use symbi_sim::stage::{
-    FieldSet, Gate, HookPoint, Phase, PhaseKind, STAGE_PIPELINE, StageArgs, flux_operand_phases, fold_flux_with_its_operands, fold_flux_with_its_operands_of,
-    fold_stage,
+    FieldSet, Gate, HookPoint, Phase, PhaseKind, STAGE_PIPELINE, StageArgs, flux_operand_phases, flux_operand_unmet, fold_flux_with_its_operands,
+    fold_flux_with_its_operands_of, fold_stage,
 };
 use symbi_xpu::{CpuSpace, HostMemory};
 
@@ -91,6 +96,22 @@ fn overwrite_speeds(sim: &Sim, value: f64) {
     }
 }
 
+/// every per-cell wave speed the store holds, ghosts included, as bits
+fn speed_bits(sim: &Sim) -> Vec<u64> {
+    let mhd = sim.fields.mhd.as_ref().expect("a magnetized store");
+    mhd.wave_speed_l
+        .iter()
+        .chain(mhd.wave_speed_r.iter())
+        .flat_map(|held| sim.geom.allocated.iter().map(|cc| held.view().at(cc).to_bits()).collect::<Vec<_>>())
+        .collect()
+}
+
+/// the words of the refusal `act` ends in
+fn refusal(act: impl FnOnce()) -> String {
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(act));
+    refused.expect_err("the fold ran").downcast_ref::<String>().cloned().unwrap_or_default()
+}
+
 /// the fluxes the flux phase of a stage opened on the primed state holds as its hook fires
 fn the_stages_fluxes() -> Vec<u64> {
     let (sim, kernels) = primed();
@@ -148,8 +169,46 @@ fn the_producers_of_a_flux_operand_are_read_from_the_pipeline_and_an_unknown_one
     assert_eq!(names(&behind), vec!["wave_speeds"]);
 
     let (sim, kernels) = primed();
-    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fold_flux_with_its_operands_of(&longer, &*sim, &kernels)));
-    let said = refused.expect_err("the fold ran a pipeline with a producer it has no dispatch for");
-    let said = said.downcast_ref::<String>().cloned().unwrap_or_default();
+    overwrite_speeds(&sim, SENTINEL);
+    let held = speed_bits(&sim);
+    let said = refusal(|| fold_flux_with_its_operands_of(&longer, &*sim, &kernels));
     assert!(said.contains("'field_average'") && said.contains("the magnetic field"), "the refusal names neither the phase nor its product: {said:?}");
+    // the speed pass, listed ahead of the refused producer, was left undispatched
+    assert_eq!(speed_bits(&sim), held, "a producer ran ahead of the refusal");
+    // the premise of that comparison: the canonical fold rewrites the speeds
+    fold_flux_with_its_operands(&*sim, &kernels);
+    assert_ne!(speed_bits(&sim), held, "the speed pass leaves the sentinel speeds; the comparison is empty");
+}
+
+/// a wave speed no state of the fixture produces
+const SENTINEL: f64 = 7.0;
+
+#[test]
+fn a_producer_that_needs_an_earlier_producer_the_flux_leaves_unread_is_refused_by_name_ahead_of_dispatch() {
+    // the canonical order holds no such chain: its one producer reads the recovered state
+    assert!(flux_operand_unmet(STAGE_PIPELINE).is_none());
+
+    // a speed pass that reads a recovery status, and a pass ahead of it that writes the status:
+    // the flux reads the speeds and leaves the status unread
+    let mut chained: Vec<Phase> = STAGE_PIPELINE.iter().map(|ph| Phase { name: ph.name, kind: ph.kind, reads: ph.reads, writes: ph.writes, gate: ph.gate }).collect();
+    let speeds = chained.iter().position(|ph| ph.kind == PhaseKind::WaveSpeeds).unwrap();
+    chained[speeds].reads = chained[speeds].reads.or(FieldSet::STATUS);
+    chained.insert(speeds, Phase { name: "status_pass", kind: PhaseKind::AxisEmf, reads: FieldSet::PRIM, writes: FieldSet::STATUS, gate: Gate::Always });
+    // the direct rule lists the speed pass alone, and the chain is named beside it
+    assert_eq!(flux_operand_phases(&chained).iter().map(|ph| ph.name).collect::<Vec<_>>(), vec!["wave_speeds"]);
+    let (producer, earlier) = flux_operand_unmet(&chained).expect("the speed pass reads what the status pass writes");
+    assert_eq!((producer.name, earlier.name), ("wave_speeds", "status_pass"));
+
+    let (sim, kernels) = primed();
+    overwrite_speeds(&sim, SENTINEL);
+    let held = speed_bits(&sim);
+    let said = refusal(|| fold_flux_with_its_operands_of(&chained, &*sim, &kernels));
+    assert!(said.contains("'wave_speeds'") && said.contains("'status_pass'"), "the refusal names the chain's two phases: {said:?}");
+    assert_eq!(speed_bits(&sim), held, "the speed pass ran over a status its producer never wrote");
+
+    // the status pass placed behind the speed pass is no producer of it
+    let mut behind: Vec<Phase> = STAGE_PIPELINE.iter().map(|ph| Phase { name: ph.name, kind: ph.kind, reads: ph.reads, writes: ph.writes, gate: ph.gate }).collect();
+    behind[speeds].reads = behind[speeds].reads.or(FieldSet::STATUS);
+    behind.insert(speeds + 1, Phase { name: "status_pass", kind: PhaseKind::AxisEmf, reads: FieldSet::PRIM, writes: FieldSet::STATUS, gate: Gate::Always });
+    assert!(flux_operand_unmet(&behind).is_none());
 }

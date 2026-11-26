@@ -615,7 +615,8 @@ pub(crate) fn flux_leads_the_stage() -> bool {
 /// the phases of `pipeline` that produce an operand of its flux phase: each phase placed ahead
 /// of the flux whose writes meet the flux phase's reads, in pipeline order. the selection is one
 /// level deep and reads the table alone: a phase whose product only another producer reads is
-/// left out, and a producer is listed whatever its gate, its kernel set deciding on the store
+/// left out (`flux_operand_unmet` names such a chain, and the fold of a flux apart from a stage
+/// refuses it), and a producer is listed whatever its gate, its kernel set deciding on the store
 /// whether it has work (`KernelSet::wave_speeds` returns at once where no operator reads the
 /// speeds). the canonical order holds one producer, the speed pass, which reads the primitives
 /// and the magnetic field a recovered store already holds
@@ -624,12 +625,26 @@ pub fn flux_operand_phases(pipeline: &[Phase]) -> Vec<&Phase> {
     pipeline[..at].iter().filter(|ph| ph.writes.meets(pipeline[at].reads)).collect()
 }
 
+/// the first producer of a flux operand, in pipeline order, that reads the product of a phase
+/// placed ahead of it and left out of the direct selection, with that earlier phase: the direct
+/// selection would run the producer over a value its own producer never wrote. `None` on a
+/// pipeline whose producers read the state a recovered store already holds, which the
+/// canonical order is
+pub fn flux_operand_unmet(pipeline: &[Phase]) -> Option<(&Phase, &Phase)> {
+    let at = pipeline.iter().position(|ph| ph.kind == PhaseKind::Flux).expect("the pipeline has a flux phase");
+    let direct = |ph: &Phase| ph.writes.meets(pipeline[at].reads);
+    pipeline[..at].iter().enumerate().filter(|(_, ph)| direct(ph)).find_map(|(place, ph)| {
+        pipeline[..place].iter().find(|earlier| !direct(earlier) && earlier.writes.meets(ph.reads)).map(|earlier| (ph, earlier))
+    })
+}
+
 /// the face fluxes of the state a store holds, along every axis, apart from a stage: the flux
 /// calculation with the operands the canonical order produces for it. each phase
 /// `flux_operand_phases` names runs first, in pipeline order, so the fluxes are the ones the
 /// flux phase of a stage opened on this state computes. the acts a stage adds at the flux
 /// phase's place (the dye flux, a scheduled fault, the stage hook) belong to the stage. a
-/// producing phase this fold has no dispatch for is refused by name
+/// producing phase this fold has no dispatch for, and a producer whose own operand a phase
+/// outside the selection writes, are each refused by name ahead of every dispatch
 pub fn fold_flux_with_its_operands<const D: usize, const DOF: usize, Mem, Sc, K>(sim: &FieldStore<D, DOF, Mem, Sc>, kernels: &K)
 where
     Mem: MemoryStorage,
@@ -646,15 +661,25 @@ where
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    for ph in flux_operand_phases(pipeline) {
-        match ph.kind {
-            PhaseKind::WaveSpeeds => kernels.wave_speeds(sim),
-            _ => panic!(
-                "a face flux apart from a stage: the phase '{}' produces {} for the flux, and the fold has no dispatch for it",
-                ph.name,
-                ph.writes.name()
-            ),
-        }
+    let producers = flux_operand_phases(pipeline);
+    if let Some((producer, earlier)) = flux_operand_unmet(pipeline) {
+        panic!(
+            "a face flux apart from a stage: the phase '{}' produces {} for the flux from {}, which the phase '{}' writes ahead of it, and the fold runs the direct producers of the flux alone",
+            producer.name,
+            producer.writes.name(),
+            earlier.writes.name(),
+            earlier.name
+        );
+    }
+    if let Some(ph) = producers.iter().find(|ph| ph.kind != PhaseKind::WaveSpeeds) {
+        panic!(
+            "a face flux apart from a stage: the phase '{}' produces {} for the flux, and the fold has no dispatch for it",
+            ph.name,
+            ph.writes.name()
+        );
+    }
+    for _speed_pass in producers {
+        kernels.wave_speeds(sim);
     }
     for dd in 0..D {
         kernels.flux(sim, dd);
