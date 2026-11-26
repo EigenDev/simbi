@@ -3237,20 +3237,7 @@ where
         // the registered censuses at the tail of the accepted step, at the state's new clock as on
         // the single grid: every worker merges its tiles' exact partials, the workers' partials
         // merge into the whole grid's sample, and every tile records it
-        if stores.first().is_some_and(|s| !s.censuses.is_empty()) {
-            let local = {
-                let sh = shared!();
-                let tile_devices: Vec<i32> = tiles.iter().map(|t| devices[t.0 as usize]).collect();
-                crate::census::tile_census_partials(&sh, &sh[0].censuses, kernels, &tile_devices, 0, None, |_| None, sh[0].time)
-                    .expect("the tiles register a census")
-            };
-            let workers = exchange.placement().workers as usize;
-            let total = combine_census_partials(fabric, workers, &stores[0].censuses, &local, deadline)?;
-            let now = stores[0].time;
-            for s in stores.iter_mut() {
-                s.record_census(now, 0, &total);
-            }
-        }
+        sample_worker_censuses(tiles, &mut *stores, kernels, devices, exchange.placement().workers as usize, fabric, deadline)?;
         if has_tracers {
             for (k, s) in stores.iter_mut().enumerate() {
                 let geometry = s.geom.block_geometry(symbi_geometry::Cartesian);
@@ -3433,10 +3420,46 @@ where
     }
 }
 
+/// the registered censuses of this worker's tiles at the tail of an accepted step, at the clock
+/// the stores then hold: the worker merges its tiles' exact partials, the workers' partials merge
+/// into the whole grid's sample, and every tile records it. a run without a census passes through
+#[allow(clippy::too_many_arguments)]
+fn sample_worker_censuses<const D: usize, const DOF: usize, M, Sc, K, L>(
+    tiles: &[TileId],
+    stores: &mut [&mut FieldStore<D, DOF, M, Sc>],
+    kernels: &[&K],
+    devices: &[i32],
+    workers: usize,
+    fabric: &mut Fabric<L>,
+    deadline: Duration,
+) -> Result<(), WorkerError>
+where
+    M: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+    K: KernelSet<D, DOF, M, Sc>,
+    L: Link,
+{
+    if stores.first().is_none_or(|s| s.censuses.is_empty()) {
+        return Ok(());
+    }
+    let now = stores[0].time;
+    let local = {
+        let shared: Vec<&FieldStore<D, DOF, M, Sc>> = stores.iter().map(|s| &**s).collect();
+        let tile_devices: Vec<i32> = tiles.iter().map(|t| devices[t.0 as usize]).collect();
+        crate::census::tile_census_partials(&shared, &shared[0].censuses, kernels, &tile_devices, 0, None, |_| None, now).expect("the tiles register a census")
+    };
+    let total = combine_census_partials(fabric, workers, &stores[0].censuses, &local, deadline)?;
+    for store in stores.iter_mut() {
+        store.record_census(now, 0, &total);
+    }
+    Ok(())
+}
+
 /// evolve the gas and the staggered field of this worker's tiles, in the fields' own precision,
 /// from `cfg.start_time` until `cfg.t_final` or `cfg.max_steps`: the march of `evolve_worker` for
-/// stores that carry no tracers, bodies, mesh motion, excision or registered reductions, whose
-/// side-cars are double precision. the timestep, the stages' agreements, the troubled flags and
+/// stores that carry no tracers, bodies, mesh motion or excision, whose side-cars are double
+/// precision. the registered censuses are sampled at the tail of every accepted step, each
+/// stored value widened to f64 where the census reads it. the timestep, the stages' agreements, the troubled flags and
 /// every halo cross the workers as `evolve_worker` carries them, a halo's values in the element of
 /// its field. `on_primed` sees the primed state before the first step and `on_step` the state
 /// after every accepted step, each with the fabric, so a checkpoint runs there. the session stays
@@ -3470,7 +3493,7 @@ where
             sh
         }};
     }
-    // the stores this march carries hold the gas and the staggered field alone
+    // the stores this march carries hold the gas, the staggered field and the registered censuses
     for store in stores.iter() {
         let carried = if store.tracers.is_some() || store.continuous_tracers.is_some() {
             Some("a tracer population")
@@ -3478,13 +3501,11 @@ where
             Some("immersed bodies")
         } else if store.motion.a != 1.0 || store.motion.a_dot != 0.0 || store.motion_law.is_some() {
             Some("a moving mesh")
-        } else if !store.censuses.is_empty() {
-            Some("a registered reduction")
         } else {
             None
         };
         if let Some(carried) = carried {
-            return Err(fail(fabric, WorkerError::Refused(format!("the grid worker march carries the gas and the staggered field alone; a store holds {carried}"))));
+            return Err(fail(fabric, WorkerError::Refused(format!("the grid worker march carries the gas, the staggered field and the registered censuses alone; a store holds {carried}"))));
         }
     }
     let deadline = cfg.deadline;
@@ -3577,6 +3598,8 @@ where
         for s in stores.iter_mut() {
             (s.time, s.iteration) = advance_clock(s.time, s.iteration, dt);
         }
+        // the registered censuses at the tail of the accepted step, at the state's new clock
+        sample_worker_censuses(tiles, &mut *stores, kernels, devices, exchange.placement().workers as usize, fabric, deadline)?;
         report.accept(dt);
         let (t, iter) = (report.time, report.steps);
         let sh = shared!();

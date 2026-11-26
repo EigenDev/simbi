@@ -1021,7 +1021,7 @@ pub struct CensusFields<const D: usize, Mem: symbi_xpu::MemoryStorage> {
     pub segment_stamp: std::sync::Mutex<Option<u64>>,
 }
 
-impl<const D: usize, const DOF: usize, Mem: symbi_xpu::MemorySpace> crate::state::FieldStore<D, DOF, Mem, f64> {
+impl<const D: usize, const DOF: usize, Mem: symbi_xpu::MemorySpace, Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric> crate::state::FieldStore<D, DOF, Mem, Sc> {
     /// commit one sample per registration, tagged with the level that produced it: each partial
     /// rounded once; a registration whose partial is `None` was not due and records nothing
     pub fn record_census(&mut self, time: f64, level: usize, partials: &[CensusPartial]) {
@@ -1272,8 +1272,8 @@ where
 /// run's `registrations` and the exact partials merged; `None` when the run registers no census.
 /// `covered(tile)` is the tile's cells a finer level resolves
 #[allow(clippy::too_many_arguments)]
-pub fn tile_census_partials<'c, const D: usize, const DOF: usize, Mem, K>(
-    stores: &[&crate::state::FieldStore<D, DOF, Mem, f64>],
+pub fn tile_census_partials<'c, const D: usize, const DOF: usize, Mem, Sc, K>(
+    stores: &[&crate::state::FieldStore<D, DOF, Mem, Sc>],
     registrations: &[RegisteredCensus],
     kernels: &[&K],
     devices: &[i32],
@@ -1284,7 +1284,8 @@ pub fn tile_census_partials<'c, const D: usize, const DOF: usize, Mem, K>(
 ) -> Option<Vec<CensusPartial>>
 where
     Mem: symbi_xpu::MemorySpace,
-    K: crate::substrate_seam::KernelSet<D, DOF, Mem, f64> + ?Sized,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+    K: crate::substrate_seam::KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
     if registrations.is_empty() {
         return None;
@@ -1301,6 +1302,27 @@ where
         }
     }
     Some(total)
+}
+
+/// the registered censuses of an unrefined grid cut into tiles, at the tail of an accepted step
+/// and at the clock the tiles then hold: the tiles' exact partials merged into the whole grid's
+/// sample, which every tile records
+pub fn sample_tile_censuses<const D: usize, const DOF: usize, Mem, Sc, K>(stores: &mut [&mut crate::state::FieldStore<D, DOF, Mem, Sc>], kernels: &[&K], devices: &[i32])
+where
+    Mem: symbi_xpu::MemorySpace,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+    K: crate::substrate_seam::KernelSet<D, DOF, Mem, Sc> + ?Sized,
+{
+    let now = stores[0].time;
+    let partials = {
+        let shared: Vec<&crate::state::FieldStore<D, DOF, Mem, Sc>> = stores.iter().map(|s| &**s).collect();
+        crate::driver::prof("census", || tile_census_partials(&shared, &shared[0].censuses, kernels, devices, 0, None, |_| None, now))
+    };
+    if let Some(partials) = partials {
+        for store in stores.iter_mut() {
+            store.record_census(now, 0, &partials);
+        }
+    }
 }
 
 #[cfg(test)]

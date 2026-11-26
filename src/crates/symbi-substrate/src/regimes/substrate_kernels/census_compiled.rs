@@ -39,10 +39,15 @@ use symbi_exec::policy::{ExecPolicy, policy_for};
 
 /// evaluate the census map with the compiled kernel, writing the accumulators and the bucket
 /// assignment. returns `false` when the compiled path does not apply, leaving the caller to
-/// interpret — the JIT reads and writes raw f64 buffers, so a non-f64 carrier declines here rather
-/// than silently reinterpreting them.
-pub fn census_map_compiled<const D: usize, const DOF: usize, Mem>(
-    sim: &FieldStore<D, DOF, Mem, f64>,
+/// interpret.
+///
+/// the kernel computes in f64 on every store: the expressions, the comparisons against the bin
+/// edges and the accumulators it writes. a store of f64 fields binds its own buffers; a store of
+/// narrower fields on host memory binds, for each field the map reads, its values widened exactly
+/// to f64 for the length of the sample, so a census of single-precision fields is the census of
+/// those stored values. narrower fields on device memory decline.
+pub fn census_map_compiled<const D: usize, const DOF: usize, Mem, Sc>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
     ev: &CensusEvaluator,
     values: &[Field<f64, D, Mem>],
     segment: &Field<f64, D, Mem>,
@@ -50,6 +55,7 @@ pub fn census_map_compiled<const D: usize, const DOF: usize, Mem>(
 ) -> bool
 where
     Mem: MemoryStorage,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric + 'static,
 {
     // the compiled kernel is cached across samples. tracing the graph and running the jit costs
     // orders of magnitude more than the sweep it produces — measured at 4.3 ms per sample over
@@ -85,11 +91,22 @@ where
     }
 
     let pre = sim.fields.prim.pre_field();
-    let input_fields: Vec<&Field<f64, D, Mem>> = entry
+    let stored_fields: Vec<&Field<Sc, D, Mem>> = entry
         .in_refs
         .iter()
         .map(|&f| resolve_path(sim, pre, None, 0, f))
         .collect();
+    let widened: Vec<Field<f64, D, Mem>>;
+    let input_fields: Vec<&Field<f64, D, Mem>> = match as_double_fields(&stored_fields) {
+        Some(own) => own,
+        None => {
+            let Some(copies) = widened_fields(&stored_fields) else {
+                return false;
+            };
+            widened = copies;
+            widened.iter().collect()
+        }
+    };
     // values in registration order, then the segment — the order `census_map_gv` declares.
     let output_fields: Vec<&Field<f64, D, Mem>> = if write_segment {
         values.iter().chain(std::iter::once(segment)).collect()
@@ -191,6 +208,33 @@ where
         }
     }
     true
+}
+
+/// the stored fields as f64 fields, on a store whose scalar is f64
+fn as_double_fields<'a, const D: usize, Mem: MemoryStorage, Sc: 'static>(stored: &[&'a Field<Sc, D, Mem>]) -> Option<Vec<&'a Field<f64, D, Mem>>> {
+    stored.iter().map(|field| (*field as &dyn std::any::Any).downcast_ref::<Field<f64, D, Mem>>()).collect()
+}
+
+/// each stored field as a new f64 field over the same allocated layout, every element the stored
+/// value widened exactly; `None` on device memory, where a host walk of the buffers has no place
+fn widened_fields<const D: usize, Mem: MemoryStorage, Sc: symbi_carrier::Scalar + 'static>(stored: &[&Field<Sc, D, Mem>]) -> Option<Vec<Field<f64, D, Mem>>> {
+    if Mem::IS_DEVICE_ACCESSIBLE || !Mem::IS_HOST_ACCESSIBLE {
+        return None;
+    }
+    stored
+        .iter()
+        .map(|field| {
+            let wide = Field::<f64, D, Mem>::zeros(field.domain()).ok()?;
+            let cells = field.domain().volume();
+            // safety: both buffers are host allocations of `cells` elements over one domain; the
+            // new field is owned here and aliases nothing
+            let (from, into) = unsafe { (std::slice::from_raw_parts(field.as_ptr(), cells), std::slice::from_raw_parts_mut(wide.as_mut_ptr(), cells)) };
+            for (wide_value, value) in into.iter_mut().zip(from) {
+                *wide_value = value.to_f64();
+            }
+            Some(wide)
+        })
+        .collect()
 }
 
 /// one compiled census map plus the bindings its manifest declares.

@@ -933,7 +933,7 @@ where
 {
     fn census_partials(
         &self,
-        store: &FieldStore<D, 3, Mem, f64>,
+        store: &FieldStore<D, 3, Mem, Sc>,
         censuses: &[symbi_sim::census::RegisteredCensus],
         level: usize,
         cadence: Option<symbi_sim::census::Cadence>,

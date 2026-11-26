@@ -3788,16 +3788,7 @@ where
         // the registered censuses at the tail of the accepted step, at the state's new clock as on
         // the single grid: the tiles' exact partials merge into the whole grid's sample, which
         // every tile records
-        let census = {
-            let sh = shared!();
-            crate::driver::prof("census", || crate::census::tile_census_partials(&sh, &sh[0].censuses, kernels, devices, 0, None, |_| None, sh[0].time))
-        };
-        if let Some(partials) = census {
-            let now = stores[0].time;
-            for s in stores.iter_mut() {
-                s.record_census(now, 0, &partials);
-            }
-        }
+        crate::census::sample_tile_censuses(&mut *stores, kernels, devices);
         if has_discrete_tracers {
             let partition = {
                 let sh: Vec<&FieldStore<D, DOF, M, f64>> = stores.iter().map(|s| &**s).collect();

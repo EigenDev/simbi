@@ -622,7 +622,7 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
 {
     fn census_partials(
         &self,
-        store: &FieldStore<D, DOF, Mem, f64>,
+        store: &FieldStore<D, DOF, Mem, Sc>,
         censuses: &[symbi_sim::census::RegisteredCensus],
         level: usize,
         cadence: Option<symbi_sim::census::Cadence>,

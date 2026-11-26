@@ -693,7 +693,7 @@ where
     /// `level` or of another cadence. `None` on a kernel set without census sampling
     fn census_partials(
         &self,
-        _store: &FieldStore<NDIM, DOF, Mem, f64>,
+        _store: &FieldStore<NDIM, DOF, Mem, Sc>,
         _censuses: &[crate::census::RegisteredCensus],
         _level: usize,
         _cadence: Option<crate::census::Cadence>,

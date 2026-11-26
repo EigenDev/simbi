@@ -14,11 +14,13 @@
 //   (`decomp::tile_stage`) and followed by the halo exchange the schedule
 //   plans, replayed at a reduced timestep when a stage asks for a retry
 // - every tile's clock advanced by the accepted timestep
+// - the registered censuses sampled at the new clock, the tiles' exact partials
+//   merged into one sample every tile records
 // one store is the one-tile case: its schedule plans no exchange and its stage
 // is the one fold of the whole stage.
-// the march carries the gas and the staggered field alone: a state holding
-// tracers, immersed bodies, a moving mesh or registered reductions is marched
-// by the hierarchy driver, whose side-cars are double precision.
+// the march carries the gas, the staggered field and the registered censuses:
+// a state holding tracers, immersed bodies or a moving mesh is marched by the
+// hierarchy driver, whose side-cars are double precision.
 //
 // usage:
 //  prime(&mut sim, &kernels)?;
@@ -61,9 +63,6 @@ where
     }
     if sim.motion.a != 1.0 || sim.motion.a_dot != 0.0 || sim.motion_law.is_some() {
         return Some("a moving mesh");
-    }
-    if !sim.censuses.is_empty() {
-        return Some("a registered reduction");
     }
     None
 }
@@ -346,7 +345,7 @@ where
     assert!(n == schedule.n_tiles() && n == kernels.len() && n == devices.len(), "{n} tiles, {} kernel sets and {} devices under a schedule of {} tiles", kernels.len(), devices.len(), schedule.n_tiles());
     for sim in sims.iter() {
         if let Some(carried) = outside_the_march(sim) {
-            panic!("the grid march carries the gas and the staggered field alone; this state holds {carried}");
+            panic!("the grid march carries the gas, the staggered field and the registered censuses alone; this state holds {carried}");
         }
     }
     symbi_sim::retry_guard::assert_one_retry_exclusion(sims.iter().map(|sim| &sim.retry_exclusion));
@@ -413,6 +412,11 @@ where
         }
         for sim in sims.iter_mut() {
             (sim.time, sim.iteration) = symbi_sim::driver::advance_clock(sim.time, sim.iteration, sim.dt);
+        }
+        // the registered censuses at the tail of the accepted step, at the state's new clock
+        {
+            let mut stores: Vec<&mut symbi_sim::state::FieldStore<D, DOF, Mem, Sc>> = sims.iter_mut().map(|sim| &mut sim.store).collect();
+            symbi_sim::census::sample_tile_censuses(&mut stores, kernels, devices);
         }
         if sims[0].iteration.saturating_sub(last_observed) >= interval {
             last_observed = sims[0].iteration;

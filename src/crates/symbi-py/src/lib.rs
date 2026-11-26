@@ -3191,6 +3191,33 @@ fn seed_tile_dye<const D: usize, const DOF: usize, Mem: symbi::symbi_xpu::Memory
     }
 }
 
+/// one pass of a tile's census restart from the checkpoint at `path`: the check reads and
+/// validates the sampling schedule and the accumulated rows with no write to the registrations,
+/// the apply takes them up at the clock the tile's loaded fields carry. `announce` prints the
+/// warnings of the apply once per run
+fn restore_tile_censuses(
+    path: &str,
+    censuses: &mut [symbi_sim::census::RegisteredCensus],
+    loaded_time: f64,
+    pass: symbi_sim::checkpoint::RestorePass,
+    tile: usize,
+    announce: bool,
+) -> Result<(), String> {
+    let named = |e: symbi_io::IoError| format!("census restart of tile {tile} from '{path}': {e}");
+    match pass {
+        symbi_sim::checkpoint::RestorePass::Check => symbi_sim::checkpoint::check_census_state(path, censuses, 1, 0.0).map_err(named),
+        symbi_sim::checkpoint::RestorePass::Apply => {
+            let warnings = symbi_sim::checkpoint::restore_census_state(path, censuses, 1, loaded_time).map_err(named)?;
+            if announce {
+                for warning in warnings {
+                    eprintln!("warning: {warning}");
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 /// install the configured censuses onto a store. lowering already happened at preflight, where
 /// a malformed registration is rejected before any grid is allocated; this is the step that makes
 /// the run actually carry them. omitting it leaves a census that validates, reports no error, and
@@ -3200,8 +3227,9 @@ fn attach_configured_censuses<
     const D: usize,
     const DOF: usize,
     Mem: symbi::symbi_xpu::MemorySpace,
+    Sc: symbi_sim::checkpoint::FieldScalar,
 >(
-    store: &mut symbi_sim::state::FieldStore<D, DOF, Mem, f64>,
+    store: &mut symbi_sim::state::FieldStore<D, DOF, Mem, Sc>,
     cfg: &Config,
 ) -> Result<(), String> {
     for evaluator in lower_configured_censuses(&cfg.census_jsons)? {
@@ -10370,6 +10398,10 @@ fn single_precision_refusal(cfg: &Config) -> Option<String> {
         if let Some(refusal) = device_precision_refusal(&cfg.regime, cfg.dims, &cfg.spacetime, cfg.n_gpus, opted) {
             return Some(refusal);
         }
+        // a census reads single-precision fields widened to f64 on host memory
+        if !cfg.census_jsons.is_empty() {
+            return named("a registered reduction on a device build");
+        }
     }
     if !matches!(cfg.regime.as_str(), "rmhd" | "nmhd") {
         return named(&format!("the {} regime", cfg.regime));
@@ -10409,8 +10441,8 @@ fn single_precision_refusal(cfg: &Config) -> Option<String> {
     if !cfg.source_jsons.is_empty() || !cfg.driven_exprs.is_empty() || !cfg.gradient_bcs.is_empty() {
         return named("a user source or a driven boundary");
     }
-    if !cfg.census_jsons.is_empty() || cfg.equilibrium_json.is_some() || cfg.perturbation_json.is_some() {
-        return named("a registered reduction, a declared equilibrium or a seeded perturbation");
+    if cfg.equilibrium_json.is_some() || cfg.perturbation_json.is_some() {
+        return named("a declared equilibrium or a seeded perturbation");
     }
     if cfg.wb_reconstruction || cfg.azimuthal_shear.is_some() {
         return named("well-balanced reconstruction or an azimuthal shear");
@@ -10525,6 +10557,8 @@ where
         sim.max_dt = cfg.max_dt;
         sim.retry_guard = retry_guard_of(cfg);
         sim.retry_exclusion = retry_exclusion_of(cfg);
+        // every tile carries the registrations and records the whole grid's samples
+        attach_configured_censuses(&mut sim.store, cfg)?;
     }
     // the tiles of one state with their places on the grid, as the checkpoint writer takes them
     let write = |state: &[&State<R, D, M, Sc>], path: &str, meta: &Metadata| {
@@ -10534,10 +10568,12 @@ where
     match cfg.restart_path.as_deref() {
         Some(path) => {
             symbi_sim::checkpoint::require_restartable(path)?;
-            // every tile is checked before any is loaded
+            // every tile and census is checked before any is loaded; the censuses continue the
+            // file's sampling schedule and accumulations on every tile
             for pass in [RestorePass::Check, RestorePass::Apply] {
                 for (tile, sim) in sims.iter_mut().enumerate() {
                     partitioned_fields_pass(sim, path, 0, offsets[tile], &grid, pass).map_err(|e| format!("checkpoint '{path}': {e}"))?;
+                    restore_tile_censuses(path, &mut sim.store.censuses, sim.store.time, pass, tile, tile == 0)?;
                 }
             }
             let stores: Vec<_> = sims.iter().map(|sim| &sim.store).collect();
@@ -16705,13 +16741,17 @@ where
     for (sim, _) in tiles.iter_mut() {
         sim.time = cfg.start_time;
         sim.max_dt = cfg.max_dt;
+        // every tile carries the registrations and records the whole grid's samples
+        attach_configured_censuses(&mut sim.store, cfg)?;
     }
-    // the restart from a partitioned checkpoint: every held tile is checked before any is loaded
+    // the restart from a partitioned checkpoint: every held tile and census is checked before any
+    // is loaded; the censuses continue the file's sampling schedule and accumulations
     if let Some(path) = cfg.restart_path.as_deref() {
         symbi_sim::checkpoint::require_restartable(path)?;
         for pass in [RestorePass::Check, RestorePass::Apply] {
-            for (&flat, (sim, _)) in mine.iter().zip(tiles.iter_mut()) {
+            for (k, (&flat, (sim, _))) in mine.iter().zip(tiles.iter_mut()).enumerate() {
                 partitioned_fields_pass(sim, path, 0, offsets[flat], &grid, pass).map_err(|e| format!("restart of tile {flat} from '{path}': {e}"))?;
+                restore_tile_censuses(path, &mut sim.store.censuses, sim.store.time, pass, flat, k == 0 && me == WorkerId(0))?;
             }
         }
     }

@@ -30,8 +30,8 @@ use symbi_xpu::{ExecutionSpace, MemorySpace};
 /// registrations contributes nothing in their place, so the total is short by exactly the refined
 /// region and is otherwise smooth, positive and of the right order.
 #[allow(clippy::too_many_arguments)]
-pub fn store_partials_exact<const D: usize, const DOF: usize, Mem: MemorySpace>(
-    sim: &FieldStore<D, DOF, Mem, f64>,
+pub fn store_partials_exact<const D: usize, const DOF: usize, Mem: MemorySpace, Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric + 'static>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
     censuses: &[symbi_sim::census::RegisteredCensus],
     level: usize,
     cadence: Option<symbi_sim::census::Cadence>,
@@ -95,8 +95,8 @@ pub fn store_partials_exact<const D: usize, const DOF: usize, Mem: MemorySpace>(
 /// `store_partials_exact` on a tile, which carries no typed metric: the compiled map evaluates
 /// every census a tiled run admits
 #[allow(clippy::too_many_arguments)]
-pub fn tile_partials_exact<const D: usize, const DOF: usize, Mem: MemorySpace>(
-    store: &FieldStore<D, DOF, Mem, f64>,
+pub fn tile_partials_exact<const D: usize, const DOF: usize, Mem: MemorySpace, Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric + 'static>(
+    store: &FieldStore<D, DOF, Mem, Sc>,
     censuses: &[symbi_sim::census::RegisteredCensus],
     level: usize,
     cadence: Option<symbi_sim::census::Cadence>,
@@ -199,8 +199,8 @@ pub fn sample_censuses<R, const D: usize, const DOF: usize, M, E, S, Mem>(
 /// cells are marked excluded afterwards, uniformly. that ordering is what makes the scratch
 /// reusable: a fill that skipped covered cells would leave the previous sample's bucket standing in
 /// a cell that is no longer this level's to count.
-pub fn census_map_fields<'a, const D: usize, const DOF: usize, Mem: MemorySpace>(
-    sim: &'a FieldStore<D, DOF, Mem, f64>,
+pub fn census_map_fields<'a, const D: usize, const DOF: usize, Mem: MemorySpace, Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric + 'static>(
+    sim: &'a FieldStore<D, DOF, Mem, Sc>,
     censuses: &[symbi_sim::census::RegisteredCensus],
     index: usize,
     ev: &symbi_sim::census::CensusEvaluator,
@@ -318,8 +318,8 @@ struct NonphysicalMasks {
 /// the excised core and the interiors of the bodies whose surface acts on the gas (an accretor's
 /// drain, a porous or rigid wall), each at the position and orientation it holds now. a body that
 /// only gravitates masks nothing: the gas it pulls on is gas
-fn nonphysical_masks<const D: usize, const DOF: usize, Mem: MemorySpace>(
-    sim: &FieldStore<D, DOF, Mem, f64>,
+fn nonphysical_masks<const D: usize, const DOF: usize, Mem: MemorySpace, Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
     nonphysical: NonphysicalCells,
 ) -> NonphysicalMasks
 {
@@ -365,8 +365,8 @@ fn nonphysical_masks<const D: usize, const DOF: usize, Mem: MemorySpace>(
 /// chart its radial face midpoint lies inside the excision radius, the fill's sampling point), and
 /// masked when the cartesian image of its volume centroid lies strictly inside a body (negative
 /// signed distance). a whole-cell rule: a cell is gas or it is not
-fn exclude_nonphysical<const D: usize, const DOF: usize, Mem: MemorySpace>(
-    sim: &FieldStore<D, DOF, Mem, f64>,
+fn exclude_nonphysical<const D: usize, const DOF: usize, Mem: MemorySpace, Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
     ev: &symbi_sim::census::CensusEvaluator,
     segment: &symbi_grid::Field<f64, D, Mem>,
     masks: &NonphysicalMasks,
