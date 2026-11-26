@@ -19,6 +19,8 @@
 #   face stored in another precision, and a precision asked against the
 #   checkpoint's are each refused by name with nothing written
 # - a run outside the single-precision scope is refused by name
+# - a registered census, recorded by the double-precision run, is refused by
+#   name on a single-precision run and launch ahead of any output
 # - a run that stops short marks its `.crashed` file the same way in each
 #   precision: a step the retry guard refuses is restored, the file holds the
 #   checkpoint the run resumed from bit for bit and a restart of it reaches the
@@ -402,3 +404,47 @@ def test_the_curved_box_runs_in_both_precisions_and_resumes_in_its_checkpoints(t
     assert 0 < _clock(part)[0] < steps
     _curved(script, tmp_path / "resumed", "--checkpoint", str(part))
     _same_bits(_final(tmp_path / "resumed"), narrow, "the curved box resumed in single precision")
+
+
+CENSUSED = '''
+import simbi.expression as expr
+from simbi_configs.examples.srmhd.rmhd_orszag_tang import OrszagTang as Base
+
+
+class CensusedVortex(Base):
+    @property
+    def census_expressions(self):
+        g = expr.ExprGraph()
+        return [expr.Census(name="mass", axes=[], values={"mass": expr.density(g) * expr.cell_volume(g)}).serialize()]
+'''
+
+
+def test_a_census_on_single_precision_fields_is_refused_by_name_on_a_run_and_on_a_launch(tmp_path: Path) -> None:
+    """the vortex with a registered census: the double-precision run records it, and the
+    single-precision run and launch are refused by the name of the census ahead of any output"""
+    script = tmp_path / "censused_vortex.py"
+    script.write_text(CENSUSED)
+    common = ["--resolution", f"{RESOLUTION[0]},{RESOLUTION[1]},1", "--end-time", "0.02", "--checkpoint-interval", "1e9"]
+
+    def run(out: Path, *flags: str) -> subprocess.CompletedProcess:
+        cmd = ["-m", "simbi.cli", "run", str(script), "--data-directory", str(out), *common, *flags]
+        return subprocess.run([sys.executable, *cmd], capture_output=True, text=True, timeout=900, env=ph.environment())
+
+    # the premise: the same problem runs in double precision and records the census
+    admitted = run(tmp_path / "f64")
+    assert admitted.returncode == 0, f"{admitted.stdout[-1500:]}\n{admitted.stderr[-3000:]}"
+    with h5py.File(_final(tmp_path / "f64"), "r") as f:
+        assert len(f["census/mass/time"]) > 0, "the double-precision run recorded no census row"
+
+    refusal = "field_precision = f32 with a registered reduction"
+    refused = run(tmp_path / "f32", "--field-precision", "f32")
+    said = " ".join((refused.stdout + refused.stderr).replace("│", " ").split())
+    assert refused.returncode != 0 and refusal in said and "runs in f64" in said, said[-1500:]
+    assert not (tmp_path / "f32").exists() or not list((tmp_path / "f32").glob("*.h5")), "the refused run wrote a checkpoint"
+
+    launched = ph.launch(script, tmp_path / "launched", workers=2, shape=(2, 1), args=[*common, "--field-precision", "f32"], env=ph.environment(), expect_ok=False,
+                         label="a census on single-precision workers")
+    said = " ".join((launched.stdout + launched.stderr).replace("│", " ").split())
+    assert launched.returncode != 0 and refusal in said and "runs in f64" in said, said[-1500:]
+    assert not launched.files, f"the refused launch wrote {sorted(launched.files)}"
+

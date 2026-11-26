@@ -32,6 +32,12 @@
 #   of the census: the counted cells equal an independent count of the cells
 #   whose centroid lies outside the excision sphere, by the excision kernels'
 #   own predicate.
+# - a stage rejected on one launched worker leaves one row per accepted step:
+#   the replayed attempt adds none, the interval census follows the schedule
+#   of the accepted steps, and three uneven workers record one worker's rows;
+# - an accumulating census folds one sample per due step into its row, counts
+#   them, and a run resumed onto another partition continues the row the
+#   checkpoint holds to the uninterrupted run's bits.
 # the censuses vary over the run and the sampling interval skips steps, so the
 # comparisons exercise the merge and the schedule. every arm runs on the
 # session's backend and placement (parity_harness), its single-device
@@ -92,10 +98,24 @@ def _peak(cadence=expr.Cadence.ROOT_STEP):
     ).serialize()
 
 
+def _swept():
+    """the shells' mass folded over the samples the interval takes into one row, which counts the
+    samples it holds"""
+    g = expr.ExprGraph()
+    x, y = expr.variable("x", g), expr.variable("y", g)
+    return expr.Census(
+        name="swept",
+        axes=[expr.BinAxis("r", expr.sqrt(x * x + y * y), [0.0, 0.05, 0.1, 0.2, 0.3, 0.45, 0.8])],
+        values={"mass": expr.density(g) * expr.cell_volume(g)},
+        sample_interval=INTERVAL,
+        accumulate=True,
+    ).serialize()
+
+
 class CensusedBlast(RefinedBlast):
     @property
     def census_expressions(self):
-        return [_shells(), _peak()]
+        return [_shells(), _peak(), _swept()]
 
 
 def _undefined_extrema():
@@ -211,17 +231,24 @@ def _run(out: Path, gpus: int, refined: bool, steps: int = STEPS, cls=None, **kw
 
 def _launch(tmp_path: Path, refined: bool, out: Path, workers: int, cuts: list, steps: int = STEPS, checkpoint: Path | None = None,
             arms: dict = ARMS) -> Path:
-    """the blast `arms[refined]` launched on `workers` workers cut at `cuts` on the session's
-    backend and placement, with no experimental opt-in; its final checkpoint"""
+    """the final checkpoint of `_launched`"""
+    return _launched(tmp_path, refined, out, workers, cuts, steps=steps, checkpoint=checkpoint, arms=arms).final
+
+
+def _launched(tmp_path: Path, refined: bool, out: Path, workers: int, cuts: list | None, steps: int = STEPS, checkpoint: Path | None = None,
+              arms: dict = ARMS, inject: str | None = None, shape: tuple | None = None) -> ph.Launch:
+    """the blast `arms[refined]` launched on `workers` workers cut at `cuts`, or in the even
+    `shape`, on the session's backend and placement, with no experimental opt-in and the fault
+    `inject` names"""
     problem = arms[refined]
     script = tmp_path / f"launched_{problem.lower()}.py"
     script.write_text(f"from simbi.simulation.tests.test_tiled_census import {problem} as Base\n\n\nclass Launched{problem}(Base):\n    pass\n")
     args = ["--max-steps", str(steps), "--resolution", ",".join(str(r) for r in RESOLUTION), "--checkpoint-interval", "1e9"]
     if checkpoint is not None:
         args += ["--checkpoint", str(checkpoint)]
-    env = ph.environment()
+    env = ph.environment(inject)
     env["PYTHONPATH"] = os.pathsep.join([os.getcwd(), os.environ.get("PYTHONPATH", "")])
-    return ph.launch(script, out, workers=workers, cuts=cuts, args=args, env=env).final
+    return ph.launch(script, out, workers=workers, cuts=cuts, shape=shape, args=args, env=env)
 
 
 def _census_groups(path: Path) -> dict[str, np.ndarray]:
@@ -253,6 +280,11 @@ def _assert_exercised(path: Path) -> None:
     assert len(shells.time) == STEPS, f"the per-step census holds {len(shells.time)} rows"
     assert 1 < len(peak.time) < STEPS, f"the interval census holds {len(peak.time)} rows; the interval skips nothing"
     assert not np.array_equal(shells.values[0], shells.values[-1]), "the census never changed; the comparison is vacuous"
+    swept = read_census(str(path), "swept")
+    assert swept.accumulated and len(swept.time) == 1, f"the accumulating census holds {len(swept.time)} rows"
+    # one fold per sample the interval takes: the accumulating row counts the interval census's rows
+    assert swept.n_samples[0] == len(peak.time) and swept.t_start[0] == peak.time[0] and swept.time[0] == peak.time[-1], (
+        f"the accumulating row folds {swept.n_samples[0]} samples over [{swept.t_start[0]}, {swept.time[0]}]; the interval census holds {peak.time}")
 
 
 def _assert_continues(whole: Path, first: Path, resumed: Path, label: str) -> None:
@@ -261,6 +293,12 @@ def _assert_continues(whole: Path, first: Path, resumed: Path, label: str) -> No
         assert len(head.time) > 0 and len(tail.time) > 0, f"{label} {name}: a segment recorded nothing"
         np.testing.assert_array_equal(np.concatenate([head.time, tail.time]), want.time, err_msg=f"{label} {name}: sample times")
         np.testing.assert_array_equal(np.concatenate([head.values, tail.values]), want.values, err_msg=f"{label} {name}: samples")
+    # the accumulating row continues from the rows the checkpoint holds: the resumed run ends on
+    # the uninterrupted run's row, its count of folded samples and its first sample time included
+    want, head, tail = (read_census(str(p), "swept") for p in (whole, first, resumed))
+    assert 0 < head.n_samples[0] < want.n_samples[0], f"{label} swept: the first segment folded {head.n_samples[0]} of {want.n_samples[0]} samples; the resume folds none"
+    for field in ("time", "values", "n_samples", "t_start", "dropped"):
+        np.testing.assert_array_equal(getattr(tail, field), getattr(want, field), err_msg=f"{label} swept: {field}")
 
 
 @ph.local_only
@@ -294,6 +332,52 @@ def test_a_tiled_census_resumed_onto_another_partition_continues_the_schedule(tm
     launched_first = _launch(tmp_path, refined, tmp_path / "launched_first", 2, [[12], []], steps=STEPS // 2 + 1)
     launched_resumed = _launch(tmp_path, refined, tmp_path / "launched_resumed", 3, [[8, 15], []], checkpoint=launched_first)
     ph.disagreement(_assert_continues, whole, launched_first, launched_resumed, "launched workers")
+
+
+REJECTED_STEP = 4
+
+
+def _due(times: np.ndarray, interval: float) -> np.ndarray:
+    """the samples an interval census takes of the accepted steps ending at `times`: the first
+    step, then every step at least `interval` past the last sample taken"""
+    kept = [times[0]]
+    for t in times[1:]:
+        if t - kept[-1] >= interval:
+            kept.append(t)
+    return np.asarray(kept)
+
+
+def _assert_one_row_per_accepted_step(path: Path, clean: Path, label: str) -> None:
+    shells, peak, unrejected = read_census(str(path), "shells"), read_census(str(path), "peak"), read_census(str(clean), "shells")
+    assert len(shells.time) == STEPS, f"{label}: the per-step census holds {len(shells.time)} rows over {STEPS} accepted steps"
+    assert np.all(np.diff(shells.time) > 0.0), f"{label}: the per-step census repeats a time: {shells.time}"
+    # the premise: the rejection changed the accepted steps, so the rejected attempt was replayed
+    assert not np.array_equal(shells.time, unrejected.time), f"{label}: the accepted steps are the unrejected run's; the rejection replayed nothing"
+    np.testing.assert_array_equal(shells.time[:REJECTED_STEP - 1], unrejected.time[:REJECTED_STEP - 1], err_msg=f"{label}: steps ahead of the rejection")
+    np.testing.assert_array_equal(shells.values[:REJECTED_STEP - 1], unrejected.values[:REJECTED_STEP - 1], err_msg=f"{label}: samples ahead of the rejection")
+    with h5py.File(path, "r") as f:
+        assert shells.time[-1] == float(f["level_0"].attrs["time"]), f"{label}: the last row is apart from the checkpoint's clock"
+    want = _due(shells.time, INTERVAL)
+    assert 1 < len(want) < STEPS, f"{label}: the interval census is due at {len(want)} of {STEPS} steps; the interval skips nothing"
+    np.testing.assert_array_equal(peak.time, want, err_msg=f"{label}: the interval census against the schedule of the accepted steps")
+    swept = read_census(str(path), "swept")
+    assert swept.n_samples[0] == len(want), f"{label}: the accumulating row folds {swept.n_samples[0]} samples over {len(want)} due steps"
+
+
+def test_a_stage_rejected_on_one_worker_leaves_one_census_row_per_accepted_step(tmp_path: Path) -> None:
+    """the flat blast with a stage of one root step rejected on one worker: every worker replays
+    the step, the per-step census holds one row per accepted step with strictly increasing times,
+    the interval census holds exactly the rows the schedule gives over those accepted steps, and
+    three uneven workers record the single worker's rows bit for bit"""
+    clean = _launched(tmp_path, False, tmp_path / "clean", 1, None, shape=(1, 1))
+    assert clean.reports() == {0: (STEPS, 0)}, f"(steps, rejections) per worker {clean.reports()}"
+    one = _launched(tmp_path, False, tmp_path / "one", 1, None, shape=(1, 1), inject=f"reject:0:{REJECTED_STEP}:1")
+    assert one.reports() == {0: (STEPS, 1)}, f"(steps, rejections) per worker {one.reports()}"
+    three = _launched(tmp_path, False, tmp_path / "three", 3, [[6, 15], []], inject=f"reject:1:{REJECTED_STEP}:1")
+    assert three.reports() == {w: (STEPS, 1) for w in range(3)}, f"(steps, rejections) per worker {three.reports()}: a worker kept out of the rollback"
+    for run, label in ((one, "one worker"), (three, "three workers")):
+        _assert_one_row_per_accepted_step(run.final, clean.final, label)
+    ph.disagreement(_assert_same_census, three.final, one.final, "a rejected stage on three workers against one")
 
 
 def _assert_per_level_exercised(path: Path) -> None:
