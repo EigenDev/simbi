@@ -1046,6 +1046,13 @@ where
     if recovery_ahead || span == StageSpan::FromCorrection {
         have = have.or(FieldSet::STATUS);
     }
+    let magnetized = sim.fields.mhd.is_some();
+    // a magnetized store's edge field written by a phase of this span is a new one
+    let produced_edge_field = || {
+        if magnetized {
+            sim.workspace.edge_fields_produced.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    };
     let mut reached_correction = false;
     let mut reached_curl = false;
     let mut reconciled_here: Option<crate::axis_ring::RingsReconciled> = None;
@@ -1157,15 +1164,24 @@ where
                 apply_unrecoverable(sim, args.stage, HookPoint::AfterFlux);
                 hook(HookPoint::AfterFlux);
             }
-            PhaseKind::Efield => prof("efield", || kernels.efield(sim)),
+            PhaseKind::Efield => {
+                prof("efield", || kernels.efield(sim));
+                produced_edge_field();
+            }
             PhaseKind::Godunov => prof("godunov_stage", || {
                 kernels.godunov_stage(sim, args.dt, args.a0, args.ac)
             }),
-            PhaseKind::StageEmf => prof("stage_emf", || kernels.stage_emf(sim, args.dt, tag)),
+            PhaseKind::StageEmf => {
+                prof("stage_emf", || kernels.stage_emf(sim, args.dt, tag));
+                produced_edge_field();
+            }
             PhaseKind::AxisEmf => {
                 prof("axis_emf", || kernels.axis_emf(sim));
-                // the phase reconciles the rings of a store that holds each of them whole
-                reconciled_here = Some(crate::axis_ring::RingsReconciled::of(&[sim]));
+                // the phase reconciles the rings of a magnetized store that holds each of them
+                // whole; a store without a staggered field has no ring and takes no evidence
+                if magnetized {
+                    reconciled_here = Some(crate::axis_ring::RingsReconciled::of(&[sim]));
+                }
             }
             PhaseKind::StageCurl => {
                 // a curl that consumes a ring's reconciled edge field takes the evidence of this

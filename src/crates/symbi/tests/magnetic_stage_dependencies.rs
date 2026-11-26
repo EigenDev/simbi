@@ -570,6 +570,44 @@ fn the_curl_is_refused_ahead_of_its_dispatch_without_this_stages_reconciliation(
     assert_eq!(face_bits(sim), before, "the refused stage wrote a magnetic face");
 }
 
+/// a reconciliation's evidence names the edge field it reconciled on each tile: once the tiles
+/// produce a new edge field, as the replay of a stage does, the earlier evidence authorizes no
+/// curl of theirs, and the reconciliation of the new field does
+#[test]
+fn the_evidence_of_an_earlier_edge_field_authorizes_no_curl_of_a_new_one_on_the_same_tiles() {
+    let (_, _, dt) = undivided_shell();
+    let args = one_stage(dt);
+    let tiles = primed_shell();
+    let stores: Vec<&Store> = tiles.iter().map(|(sim, _)| -> &Store { sim }).collect();
+    for (sim, k) in &tiles {
+        fold_stage_through_emf::<3, 3, HostMemory, f64, Kern>(sim, k, args, &mut |_| {});
+    }
+    let earlier = reconcile_across(&stores);
+    assert!(stores.iter().all(|store| earlier.covers::<3, 3, HostMemory, f64>(store)), "the evidence covers the tiles it reconciled");
+
+    // the same tiles produce a new edge field
+    for (sim, k) in &tiles {
+        fold_stage_through_emf::<3, 3, HostMemory, f64, Kern>(sim, k, args, &mut |_| {});
+    }
+    for (sim, k) in &tiles {
+        assert!(!earlier.covers::<3, 3, HostMemory, f64>(sim), "the earlier evidence still covers a tile holding a new edge field");
+        let before = face_bits(sim);
+        let said = refusal(std::panic::AssertUnwindSafe(|| {
+            fold_stage_curl_through_mark::<3, 3, HostMemory, f64, Kern>(sim, k, args, &earlier, &mut |_| {});
+        }));
+        assert!(said.contains("the stage's curl is refused"), "the refusal reads {said:?}");
+        assert_eq!(face_bits(sim), before, "the refused curl wrote a magnetic face");
+    }
+
+    // the reconciliation of the new field authorizes its curl
+    let current = reconcile_across(&stores);
+    for (sim, k) in &tiles {
+        let before = face_bits(sim);
+        fold_stage_curl_through_mark::<3, 3, HostMemory, f64, Kern>(sim, k, args, &current, &mut |_| {});
+        assert!(face_bits(sim) != before, "the admitted curl left the tile's faces as they were");
+    }
+}
+
 #[test]
 fn the_stage_of_a_gas_store_enters_no_ring_operation() {
     let sim = GasSim::build(Newtonian, IdealGas { gamma: 5.0 / 3.0 }, Spherical)

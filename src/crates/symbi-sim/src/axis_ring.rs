@@ -58,13 +58,15 @@ pub struct AxisRing {
 }
 
 thread_local! {
-    // the scans of a store for its rings the thread has entered
+    // the scans of a store for its rings, and the issues of a reconciliation's evidence, the
+    // thread has entered
     static RING_OPERATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// the ring operations the calling thread has entered. every reconciliation, every assembly
-/// entry list and every ring query opens with one scan of its store, and each scan counts one;
-/// the stage of a store without a staggered field enters none
+/// entry list and every ring query opens with one scan of its store, and each scan counts one,
+/// as does each issue of a reconciliation's evidence; the stage of a store without a staggered
+/// field enters none
 pub fn ring_operations() -> u64 {
     RING_OPERATIONS.with(std::cell::Cell::get)
 }
@@ -72,15 +74,19 @@ pub fn ring_operations() -> u64 {
 /// the evidence a stage's curl consumes on stores that share an axis ring: every ring those
 /// stores touch holds one reconciled edge field on all its copies. a reconciliation across the
 /// stores returns it, and the stage that reconciled hands it to the curl of each store it names.
-/// the fields are private to this crate, so a caller outside it holds one only from a
-/// reconciliation:
+/// it names each store with the edge field it reconciled there, by the count of edge fields the
+/// store's stages have produced: a stage that produces a new edge field on a store leaves the
+/// evidence of an earlier one behind. the fields are private to this crate, so a caller outside
+/// it holds one only from a reconciliation:
 ///
 /// ```compile_fail
 /// let forged = symbi_sim::axis_ring::RingsReconciled { stores: Vec::new() };
 /// ```
 #[derive(Debug)]
 pub struct RingsReconciled {
-    stores: Vec<usize>,
+    /// each store by its address, with its count of edge fields produced as the rings were
+    /// reconciled
+    stores: Vec<(usize, u64)>,
 }
 
 impl RingsReconciled {
@@ -90,17 +96,27 @@ impl RingsReconciled {
         Mem: symbi_xpu::MemoryStorage,
         Sc: Scalar + OrderedNumeric,
     {
-        Self { stores: stores.iter().map(|store| *store as *const FieldStore<D, DOF, Mem, Sc> as usize).collect() }
+        RING_OPERATIONS.with(|count| count.set(count.get() + 1));
+        Self { stores: stores.iter().map(|store| (*store as *const FieldStore<D, DOF, Mem, Sc> as usize, edge_fields_produced(store))).collect() }
     }
 
-    /// whether the reconciliation ran over `store`
+    /// whether the reconciliation ran over `store` on the edge field it holds
     pub fn covers<const D: usize, const DOF: usize, Mem, Sc>(&self, store: &FieldStore<D, DOF, Mem, Sc>) -> bool
     where
         Mem: symbi_xpu::MemoryStorage,
         Sc: Scalar + OrderedNumeric,
     {
-        self.stores.contains(&(store as *const FieldStore<D, DOF, Mem, Sc> as usize))
+        self.stores.contains(&(store as *const FieldStore<D, DOF, Mem, Sc> as usize, edge_fields_produced(store)))
     }
+}
+
+/// the count of edge electric fields the stages folded over `store` have produced
+fn edge_fields_produced<const D: usize, const DOF: usize, Mem, Sc>(store: &FieldStore<D, DOF, Mem, Sc>) -> u64
+where
+    Mem: symbi_xpu::MemoryStorage,
+    Sc: Scalar + OrderedNumeric,
+{
+    store.workspace.edge_fields_produced.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// the rings of axis edges a tile touches: none unless the grid is a 3D spherical or cylindrical

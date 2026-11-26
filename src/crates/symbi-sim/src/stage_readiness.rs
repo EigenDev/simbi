@@ -27,6 +27,11 @@
 //   gas store's plan holds no magnetic phase
 // - a ring whose copies lie on several tiles is reconciled across them, between the tiles'
 //   complete edge fields and their curls: the curl of such a tile waits for that fact
+// - an observation the stage books beside its phases (the wall transport, the extrema of the
+//   stage output) declares what it measures in the same terms, and may stand wherever the
+//   store holds that version of every quantity: the wall transport reads the face fluxes the
+//   accepted update used, the corrected ones where the correction runs; the extrema read the
+//   conserved state the recovery's hook leaves
 // an operator that declares nothing is held in the span.
 //
 // usage:
@@ -260,6 +265,51 @@ pub fn ready_at_its_place(pipeline: &[Phase], gates: Gates, kind: PhaseKind, inp
     Ok(())
 }
 
+/// an observation a stage books beside its phases
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Observation {
+    /// the transport through the domain walls, from the face fluxes
+    WallTransport,
+    /// the lowest density and specific internal energy of the stage output, from the interior
+    /// conserved density, momentum and energy
+    StageExtremes,
+}
+
+impl Observation {
+    /// what the observation measures on a store under `gates`: the wall transport the face
+    /// fluxes the correction leaves, or the flux phase's where no correction runs; the extrema
+    /// the conserved state the recovery's hook leaves, ahead of the recovery
+    pub fn inputs(self, gates: Gates) -> Vec<StageInput> {
+        let own = |field, version| StageInput { field, part: Part::Interior, version, reach: 0 };
+        match self {
+            Observation::WallTransport => vec![own(FieldSet::FLUX, Version::After(if gates.fofc { PhaseKind::Fofc } else { PhaseKind::Flux }))],
+            Observation::StageExtremes => vec![own(FieldSet::CONS, Version::AfterHook(PhaseKind::C2p))],
+        }
+    }
+
+    /// the phase the stage books the observation ahead of: the wall transport once the
+    /// correction's place is passed, the extrema between the recovery's hook and its dispatch
+    pub fn booked_ahead_of(self) -> PhaseKind {
+        match self {
+            Observation::WallTransport => PhaseKind::ChiUpdate,
+            Observation::StageExtremes => PhaseKind::C2p,
+        }
+    }
+}
+
+/// whether an observation measuring `inputs` may be booked ahead of the phase of kind `kind` in
+/// `pipeline` on a store under `gates`: the store holds there the declared version of every
+/// quantity it measures. ahead of a phase means past that phase's hook
+pub fn observable_ahead_of(pipeline: &[Phase], gates: Gates, kind: PhaseKind, inputs: &[StageInput]) -> Result<(), Declined> {
+    for input in inputs {
+        let held = held_before(pipeline, gates, kind, input.field, input.part);
+        if held != input.version {
+            return Err(Declined::HoldsOtherVersion(*input, held));
+        }
+    }
+    Ok(())
+}
+
 /// whether a store holds the reconciled edge field `inputs` consume: an input of the version
 /// the ring reconciliation leaves waits for `reconciled`, the evidence of the stage's
 /// reconciliation over the store, on the store itself where it holds its rings whole and across
@@ -446,6 +496,36 @@ mod tests {
             // a source ahead of the recovery holds what the last active writer left
             let ahead = if gates.additive { Version::After(PhaseKind::SourceApply) } else { Version::After(PhaseKind::Godunov) };
             assert_eq!(held_before(STAGE_PIPELINE, gates, PhaseKind::BodySource, FieldSet::CONS, Part::Interior), ahead);
+        }
+    }
+
+    #[test]
+    fn an_observation_stands_where_the_store_holds_the_version_of_what_it_measures() {
+        for gates in every_gate() {
+            let walls = Observation::WallTransport.inputs(gates);
+            let extremes = Observation::StageExtremes.inputs(gates);
+            // each at the place the stage books it
+            assert_eq!(observable_ahead_of(STAGE_PIPELINE, gates, Observation::WallTransport.booked_ahead_of(), &walls), Ok(()), "{gates:?}");
+            assert_eq!(observable_ahead_of(STAGE_PIPELINE, gates, Observation::StageExtremes.booked_ahead_of(), &extremes), Ok(()), "{gates:?}");
+            // no phase past the correction writes a face flux: the wall transport may move to the
+            // stage's end
+            assert_eq!(observable_ahead_of(STAGE_PIPELINE, gates, PhaseKind::GhostFill, &walls), Ok(()), "{gates:?}");
+            // ahead of the correction the store holds the high-order fluxes, which are the ones
+            // measured only where no correction runs
+            let early = observable_ahead_of(STAGE_PIPELINE, gates, PhaseKind::Fofc, &walls);
+            let expected = if gates.fofc { Err(Declined::HoldsOtherVersion(walls[0], Version::After(PhaseKind::Flux))) } else { Ok(()) };
+            assert_eq!(early, expected, "{gates:?}");
+            // the recovery leaves the conserved state as its hook left it: the extrema may move
+            // past it, up to the phase that next writes the conserved state
+            assert_eq!(observable_ahead_of(STAGE_PIPELINE, gates, PhaseKind::Fofc, &extremes), Ok(()), "{gates:?}");
+            let past_correction = observable_ahead_of(STAGE_PIPELINE, gates, PhaseKind::ChiUpdate, &extremes);
+            let expected = if gates.fofc { Err(Declined::HoldsOtherVersion(extremes[0], Version::After(PhaseKind::Fofc))) } else { Ok(()) };
+            assert_eq!(past_correction, expected, "{gates:?}");
+            // ahead of the last source the hook has yet to fire
+            let ahead_of_hook = observable_ahead_of(STAGE_PIPELINE, gates, PhaseKind::BodySource, &extremes);
+            assert!(matches!(ahead_of_hook, Err(Declined::HoldsOtherVersion(input, held)) if input == extremes[0] && held != extremes[0].version), "{gates:?}: {ahead_of_hook:?}");
+            // the extrema measure no face flux
+            assert!(extremes.iter().all(|input| !input.field.meets(FieldSet::FLUX)));
         }
     }
 

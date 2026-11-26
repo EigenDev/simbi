@@ -193,6 +193,7 @@ pub fn mirror_store<Src: MemorySpace, Dst: MemoryStorage, const D: usize, const 
         fofc_cut_trouble: copy_flag(&w.fofc_cut_trouble),
         flux_reads_stage_faces: copy_flag(&w.flux_reads_stage_faces),
         fofc_marked: copy_flag(&w.fofc_marked),
+        edge_fields_produced: std::sync::atomic::AtomicU64::new(w.edge_fields_produced.load(Ordering::Relaxed)),
         flux_ho: mirror_cons_array(&w.flux_ho)?,
         fofc_flag: mirror_field(&w.fofc_flag)?,
         freeze_applied: mirror_field(&w.freeze_applied)?,

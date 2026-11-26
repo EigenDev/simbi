@@ -1101,6 +1101,10 @@ pub struct RkWorkspaceGeneric<
     /// troubled-cell flag: the correction then counts the flag as it stands, cut ghosts and all,
     /// and leaves the decode to the mark that ran before the flags crossed the cuts.
     pub fofc_marked: std::sync::atomic::AtomicBool,
+    /// the count of edge electric fields the stages folded over this store have produced: each
+    /// ideal edge field and each completion of one advances it. the evidence of an axis-ring
+    /// reconciliation names the count it reconciled at
+    pub edge_fields_produced: std::sync::atomic::AtomicU64,
     /// first-order flux-correction scratch: the high-order per-direction conserved fluxes, saved
     /// before FOFC redoes the substage at first order (which overwrites `fields.flux`). the
     /// face-based splice reads HO here and FO from the live `fields.flux`, choosing per face by the
@@ -3510,6 +3514,7 @@ where
             fofc_cut_trouble: std::sync::atomic::AtomicBool::new(false),
             flux_reads_stage_faces: std::sync::atomic::AtomicBool::new(false),
             fofc_marked: std::sync::atomic::AtomicBool::new(false),
+            edge_fields_produced: std::sync::atomic::AtomicU64::new(0),
             flux_ho: array_cons_zeros_with_energy(&allocated, has_energy)?,
             fofc_flag: Field::zeros(&allocated)?,
             freeze_applied: Field::zeros(&allocated)?,
