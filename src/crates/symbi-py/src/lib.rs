@@ -16964,10 +16964,10 @@ where
     let plan = ExchangePlan::compile_with_seam(partition, topology, &schema, ng, None).map_err(|e| e.to_string())?;
     let table = PhaseTable::flat(cfg.timestepping.stages().len() as u8).map_err(|e| e.to_string())?;
     let exchange = PlanExchange::new(&plan, &placement, me, table.clone());
-    // a locally isothermal run's stored closure crosses the cuts once through its own plan, its
-    // fabric ids after the state plan's
+    // a locally isothermal run's stored closure crosses the cuts once through its own plan, held
+    // in the run's field element, its fabric ids after the state plan's
     let closure_plan = if cfg.locally_isothermal {
-        let schema = symbi_sim::atlas::FieldSchema::new().cell("iso_cs2");
+        let schema = symbi_sim::atlas::FieldSchema::new().cell("iso_cs2").held_in(<Sc as HaloValue>::ELEMENT);
         Some(ExchangePlan::compile_with_seam(partition, topology, &schema, ng, None).map_err(|e| e.to_string())?)
     } else {
         None
