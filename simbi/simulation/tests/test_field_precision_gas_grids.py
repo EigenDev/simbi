@@ -133,10 +133,10 @@ class Case:
 CASES = {
     # three uneven workers of 28, 32 and 36 cells; four uneven tiles
     "line": Case(LINE, (96,), [[28, 60]], [28, 32, 36], {"first": [[19, 40, 70]], "second": [[30, 50, 81]]}, 1),
-    # four uneven workers cut along the first and the third axis, the first axis fastest in the
+    # four uneven workers cut along the first and the third axis, the last axis fastest in the
     # worker order: 10 or 14 columns by 16 rows by 7 or 5 layers. four uneven tiles cut the same
     # way at other cells, and the resumed placement cut along the second and the third
-    "box": Case(BOX, (24, 16, 12), [[10], [], [7]], [10 * 16 * 7, 14 * 16 * 7, 10 * 16 * 5, 14 * 16 * 5], {"first": [[9], [], [5]], "second": [[], [11], [8]]}, 2),
+    "box": Case(BOX, (24, 16, 12), [[10], [], [7]], [10 * 16 * 7, 10 * 16 * 5, 14 * 16 * 7, 14 * 16 * 5], {"first": [[9], [], [5]], "second": [[], [11], [8]]}, 2),
 }
 PRECISIONS = ("f64", "f32")
 EACH = [(name, precision) for name in CASES for precision in PRECISIONS]
