@@ -10408,7 +10408,7 @@ fn field_precision_of(cfg: &Config) -> Result<FieldPrecision, String> {
 /// MHD) on one host grid of a flat cartesian box or the cartesian kerr-schild box, or the
 /// newtonian ideal gas on the flat cartesian plane, with no side-car held in double precision.
 fn single_precision_refusal(cfg: &Config) -> Option<String> {
-    let named = |what: &str| Some(format!("field_precision = f32 with {what}: single-precision fields run on an unrefined host grid of a magnetized ideal gas or of the flat plane of a newtonian, special-relativistic or isothermal gas, whole, cut into in-process tiles or held by launched workers; this combination runs in f64"));
+    let named = |what: &str| Some(format!("field_precision = f32 with {what}: single-precision fields run on an unrefined host grid of a magnetized ideal gas or of the flat plane of a newtonian, special-relativistic or isothermal gas or of the flat line of a newtonian gas, whole, cut into in-process tiles or held by launched workers; this combination runs in f64"));
     if cfg!(feature = "gpu") {
         let opted = std::env::var(SINGLE_PRECISION_DEVICE_SWITCH).is_ok_and(|v| v == "1");
         if let Some(refusal) = device_precision_refusal(&cfg.regime, cfg.dims, &cfg.spacetime, cfg.n_gpus, opted) {
@@ -10424,6 +10424,8 @@ fn single_precision_refusal(cfg: &Config) -> Option<String> {
         // the gas the march carries beside the magnetized states: the flat plane of a newtonian,
         // of a special-relativistic or of an isothermal gas
         "newtonian" | "rhd" if cfg.dims == 2 && cfg.spacetime == "minkowski" => {}
+        // the newtonian gas on the flat line
+        "newtonian" if cfg.dims == 1 && cfg.spacetime == "minkowski" => {}
         // the flat plane of an isothermal gas under one sound speed
         "isothermal" if cfg.dims == 2 && cfg.spacetime == "minkowski" && !cfg.locally_isothermal => {}
         "isothermal" if cfg.locally_isothermal => return named("a locally isothermal closure"),
@@ -10689,33 +10691,35 @@ where
     Ok(diagnostics)
 }
 
-/// one tile of the flat cartesian plane of the gas regime `$regime` with its fields in `$sc`: an ideal gas of two
-/// momentum components, each cell's row (rho, v1, v2, pre) narrowed once from the double
-/// precision the config states it in, and the kernel set of a gas run under the configured
-/// limiter, reconstruction and solver. `$owned` holds the rows a worker evaluated for its own
-/// tiles, the tile's under the whole-grid tile number `$flat`; without it the tile reads its
-/// part of the whole grid's rows
-macro_rules! gas_plane_tile {
-    ($cfg:expr, $prims:expr, $regime:ident, $sc:ty, $whole:expr, $tile:expr, $owned:expr, $flat:expr) => {{
+/// one tile of the flat cartesian grid of `$d` dimensions of the gas regime `$regime` with its
+/// fields in `$sc`: an ideal gas of one momentum component an axis, each cell's row
+/// (rho, v1..v`$d`, pre) narrowed once from the double precision the config states it in, and
+/// the kernel set of a gas run under the configured limiter, reconstruction and solver. `$owned`
+/// holds the rows a worker evaluated for its own tiles, the tile's under the whole-grid tile
+/// number `$flat`; without it the tile reads its part of the whole grid's rows
+macro_rules! gas_tile {
+    ($cfg:expr, $prims:expr, $regime:ident, $d:literal, $sc:ty, $whole:expr, $tile:expr, $owned:expr, $flat:expr) => {{
         let cfg: &Config = $cfg;
         let prims: &[Vec<f64>] = $prims;
         let owned: Option<&OwnedRows> = $owned;
         let flat: usize = $flat;
-        let whole: &WholeGrid<2> = $whole;
-        let tile: &symbi_sim::placement::PlacedTile<2> = $tile;
-        type State = symbi::sim::state::SimStateGeneric<$regime, 2, 2, Cartesian, EosSelect<$sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, $sc>;
-        let n: [usize; 2] = whole.cells;
+        let whole: &WholeGrid<$d> = $whole;
+        let tile: &symbi_sim::placement::PlacedTile<$d> = $tile;
+        type State = symbi::sim::state::SimStateGeneric<$regime, $d, $d, Cartesian, EosSelect<$sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, $sc>;
+        let n: [usize; $d] = whole.cells;
         let total: usize = n.iter().product();
         if owned.is_none() && prims.len() != total {
             return Err(format!("prim_gen yielded {} cells, expected {total}", prims.len()));
         }
         let width = match owned {
-            Some(held) => held.row::<2>(flat, &[0; 2]).len(),
+            Some(held) => held.row::<$d>(flat, &[0; $d]).len(),
             None => prims.first().map_or(0, |row| row.len()),
         };
-        if width != 4 {
+        if width != $d + 2 {
             return Err(format!(
-                "field_precision = f32 with a gas plane of {width} primitive columns: single-precision gas fields hold the four columns (rho, v1, v2, pre) of two momentum components; this combination runs in f64"
+                "field_precision = f32 with a gas row of {width} primitive columns on a grid of {} dimensions: single-precision gas fields hold the density, one velocity component an axis and the pressure, {} columns; this combination runs in f64",
+                $d,
+                $d + 2
             ));
         }
         let tile_lo = tile.offset;
@@ -10728,13 +10732,13 @@ macro_rules! gas_plane_tile {
             .map_err(|e| format!("allocate failed: {e:?}"))?
             .set_initial_indexed(|idx, _x| {
                 let row: &[f64] = match owned {
-                    Some(held) => held.row::<2>(flat, &idx),
+                    Some(held) => held.row::<$d>(flat, &idx),
                     None => &prims[global_lin(&tile_lo, &idx, &n)],
                 };
-                Prim::adiabatic(Density(row[0] as $sc), Tensor::new([row[1] as $sc, row[2] as $sc]), Pressure(row[3] as $sc))
+                Prim::adiabatic(Density(row[0] as $sc), Tensor::new(std::array::from_fn(|comp| row[1 + comp] as $sc)), Pressure(row[1 + $d] as $sc))
             })
             .build();
-        let settings = KernelSettings::of(cfg, <$regime as Regime<$sc, 2>>::SPEC);
+        let settings = KernelSettings::of(cfg, <$regime as Regime<$sc, $d>>::SPEC);
         let kernels = gas_kernels(sim.substrate(), &settings, LevelRole::Root)?;
         (sim, kernels)
     }};
@@ -10744,7 +10748,7 @@ macro_rules! gas_plane_tile {
 /// momentum components under one sound speed, each cell's row (rho, v1, v2) narrowed once from
 /// the double precision the config states it in, and the isothermal kernel set under the
 /// configured limiter, its pressure cs^2 rho derived by the recovery. `$owned` and `$flat` are
-/// those of `gas_plane_tile`
+/// those of `gas_tile`
 macro_rules! isothermal_plane_tile {
     ($cfg:expr, $prims:expr, $sc:ty, $whole:expr, $tile:expr, $owned:expr, $flat:expr) => {{
         let cfg: &Config = $cfg;
@@ -10833,11 +10837,11 @@ fn single_precision_run(cfg: &Config, prims: &[Vec<f64>], bufs: &[Vec<f64>]) -> 
         };
     }
     macro_rules! gas_plane {
-        ($regime:ident) => {
-            gas_plane!(@tiles |whole, place| gas_plane_tile!(cfg, prims, $regime, f32, whole, place, None, 0))
+        ($regime:ident, $d:literal) => {
+            gas_plane!(@tiles $d, |whole, place| gas_tile!(cfg, prims, $regime, $d, f32, whole, place, None, 0))
         };
-        (@tiles |$whole:ident, $place:ident| $tile:expr) => {{
-            let whole = whole_grid::<2>(cfg);
+        (@tiles $d:literal, |$whole:ident, $place:ident| $tile:expr) => {{
+            let whole = whole_grid::<$d>(cfg);
             let partition = tile_partition(whole.cells, cfg)?;
             let counts = partition.counts();
             let mut tiles = Vec::with_capacity(partition.n_tiles());
@@ -10848,7 +10852,7 @@ fn single_precision_run(cfg: &Config, prims: &[Vec<f64>], bufs: &[Vec<f64>]) -> 
             }
             let ng = tiles[0].0.geom.ng;
             let schedule = symbi::sim::decomp::Schedule::derive(counts, ng, &chart_topology(cfg, &whole, counts));
-            run_grid_loop(tiles, tile_offsets(&partition), decomposed_grid::<2>(cfg, ng), &schedule, cfg)
+            run_grid_loop(tiles, tile_offsets(&partition), decomposed_grid::<$d>(cfg, ng), &schedule, cfg)
         }};
     }
     match (cfg.regime.as_str(), cfg.spacetime.as_str()) {
@@ -10858,10 +10862,12 @@ fn single_precision_run(cfg: &Config, prims: &[Vec<f64>], bufs: &[Vec<f64>]) -> 
         ("nmhd", _) => of_regime!(NewtonianMhd, NewtonianMhd),
         // the flat plane of a gas, newtonian or special-relativistic: two momentum components
         // and no staggered field on the march the magnetized states take
-        ("newtonian", "minkowski") if cfg.dims == 2 => gas_plane!(Newtonian),
-        ("rhd", "minkowski") if cfg.dims == 2 => gas_plane!(Rhd),
+        // the newtonian gas on the flat line, with one momentum component
+        ("newtonian", "minkowski") if cfg.dims == 1 => gas_plane!(Newtonian, 1),
+        ("newtonian", "minkowski") if cfg.dims == 2 => gas_plane!(Newtonian, 2),
+        ("rhd", "minkowski") if cfg.dims == 2 => gas_plane!(Rhd, 2),
         // the flat plane of an isothermal gas, its pressure derived by the kernels
-        ("isothermal", "minkowski") if cfg.dims == 2 => gas_plane!(@tiles |whole, place| isothermal_plane_tile!(cfg, prims, f32, whole, place, None, 0)),
+        ("isothermal", "minkowski") if cfg.dims == 2 => gas_plane!(@tiles 2, |whole, place| isothermal_plane_tile!(cfg, prims, f32, whole, place, None, 0)),
         (other, _) => Err(format!("field_precision = f32 with the {other} regime runs in f64")),
     }
 }
@@ -15972,13 +15978,19 @@ fn run_worker_process(
                 Err(format!("field_precision = f32 on launched workers on the {} spacetime in {} dimensions runs in f64", cfg.spacetime, $other))
             };
         }
-        // the flat plane of a gas: each tile from the gas builder the one-host run uses
+        // the flat grid of a gas: each tile from the gas builder the one-host run uses
         macro_rules! narrow_plane {
-            ($regime:ident, 2) => {{
+            (Newtonian, 1) => {
+                narrow_plane!(@tiles Newtonian, 1)
+            };
+            ($regime:ident, 2) => {
+                narrow_plane!(@tiles $regime, 2)
+            };
+            (@tiles $regime:ident, $n:literal) => {{
                 let mut tiles = Vec::with_capacity(mine.len());
                 for &flat in &mine {
                     let place = whole.place(&partition, unflatten(flat, counts));
-                    tiles.push(gas_plane_tile!(cfg, prims, $regime, f32, &whole, &place, owned, flat));
+                    tiles.push(gas_tile!(cfg, prims, $regime, $n, f32, &whole, &place, owned, flat));
                 }
                 let built = build_clock.elapsed();
                 grid_worker_session(cfg, launch, fault, drained, built, &partition, placement, &topology, me, &mine, &offsets, tiles)
