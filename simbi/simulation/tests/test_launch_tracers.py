@@ -50,6 +50,7 @@ pytestmark = pytest.mark.simulation
 
 LAUNCHED = ["DiscreteDrift", "IsoDrift", "SparseDrift", "Ito2Drift", "Ito3Drift", "SparseIto2Drift", "GradedDrift", "GradedIto2Drift"]
 EXTRA = '''
+import simbi.expression as expr
 from simbi_configs.examples.isothermal.imhd_orszag_tang import IsothermalOrszagTang
 from simbi_configs.examples.newtonian.nmhd_orszag_tang import NewtonianOrszagTang
 from simbi_configs.examples.srmhd.rmhd_orszag_tang import OrszagTang as RmhdOrszagTang
@@ -199,7 +200,19 @@ class DiagonalIto3Drift(Ito3Drift):
                     yield (1.0 + 0.3 * math.sin(2.0 * math.pi * y), 1.0, 1.0, 1.0)
 
         return gas
+
+
+class ExpandingIto3Drift(Ito3Drift):
+    """the ito-3 population on a homologous mesh expanding as a(t) = 1 + 2 t + 30 t^2"""
+
+    @computed_field
+    @property
+    def scale_factor_expressions(self) -> dict:
+        t = expr.variable("t", expr.ExprGraph())
+        a = 1.0 + 2.0 * t + 30.0 * t * t
+        return t._graph.compile([a, a.diff(t)]).serialize_motion()
 '''
+GROUP = {**GROUP, "ExpandingIto3Drift": "continuous_tracers"}
 
 
 @pytest.fixture
@@ -409,13 +422,16 @@ def _owning_worker(path: Path, group: str) -> dict[int, int]:
     return dict(zip(ids.tolist(), worker.tolist()))
 
 
-@pytest.mark.parametrize("problem", ["DiscreteDrift", "Ito3Drift"])
+@pytest.mark.parametrize("problem", ["DiscreteDrift", "Ito3Drift", "ExpandingIto3Drift"])
 def test_a_stage_rejected_after_tracers_crossed_a_cut_replays_as_the_capped_run(tmp_path: Path, variants: Path, problem: str) -> None:
     """the launch stops after the step whose corrector worker 1 rejects. the clean launch takes
     the same step from the same state on the same timestep, so the tracers it carries across a
     cut and the tracers it injects in that step are the ones the rejected attempt carried and
     injected ahead of the rollback. the replayed run equals the clean launch capped at the
-    accepted timestep in the gas and in every tracer record"""
+    accepted timestep in the gas and in every tracer record. the discrete population moves with
+    every stage, so the rollback returns each record to the worker that held it; the ito
+    populations move at the accepted tail from the face masses the stages fold, and on the
+    expanding mesh the replay folds them at the scale factor of the step's entry"""
     group, steps = GROUP[problem], REPLAYED_STEP + 1
 
     def launch(name: str, workers: int, count: int, inject: str | None) -> ph.Launch:
