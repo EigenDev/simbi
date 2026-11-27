@@ -10389,10 +10389,10 @@ fn field_precision_of(cfg: &Config) -> Result<FieldPrecision, String> {
 
 /// the first property of this run that a single-precision march leaves to double precision, or
 /// `None` for a run it carries: an unrefined magnetized ideal gas (relativistic or newtonian
-/// MHD) on one host grid of a flat cartesian box or the cartesian kerr-schild box, with no
-/// side-car held in double precision.
+/// MHD) on one host grid of a flat cartesian box or the cartesian kerr-schild box, or the
+/// newtonian ideal gas on the flat cartesian plane, with no side-car held in double precision.
 fn single_precision_refusal(cfg: &Config) -> Option<String> {
-    let named = |what: &str| Some(format!("field_precision = f32 with {what}: single-precision fields run on an unrefined host grid of a magnetized ideal gas, whole, cut into in-process tiles or held by launched workers; this combination runs in f64"));
+    let named = |what: &str| Some(format!("field_precision = f32 with {what}: single-precision fields run on an unrefined host grid of a magnetized ideal gas or of the flat newtonian plane, whole, cut into in-process tiles or held by launched workers; this combination runs in f64"));
     if cfg!(feature = "gpu") {
         let opted = std::env::var(SINGLE_PRECISION_DEVICE_SWITCH).is_ok_and(|v| v == "1");
         if let Some(refusal) = device_precision_refusal(&cfg.regime, cfg.dims, &cfg.spacetime, cfg.n_gpus, opted) {
@@ -10403,8 +10403,12 @@ fn single_precision_refusal(cfg: &Config) -> Option<String> {
             return named("a registered reduction on a device build");
         }
     }
-    if !matches!(cfg.regime.as_str(), "rmhd" | "nmhd") {
-        return named(&format!("the {} regime", cfg.regime));
+    match cfg.regime.as_str() {
+        "rmhd" | "nmhd" => {}
+        // the gas the march carries beside the magnetized states: the flat newtonian plane
+        "newtonian" if cfg.dims == 2 && cfg.spacetime == "minkowski" => {}
+        "newtonian" => return named(&format!("the newtonian regime on the {} spacetime in {} dimensions", cfg.spacetime, cfg.dims)),
+        other => return named(&format!("the {other} regime")),
     }
     if cfg.coord_system != "cartesian" {
         return named(&format!("the {} chart", cfg.coord_system));
@@ -10528,30 +10532,30 @@ fn device_identity() -> String {
 /// interrupt or a halted step leaves, and the final state. `tiles` are in the schedule's flat
 /// order, `offsets` the index of each tile's first cell on `grid`. the schedule, the names and
 /// the metadata are the ones every run writes.
-fn run_grid_loop<R, const D: usize, M, K, Sc>(
-    mut tiles: Vec<(symbi::sim::state::SimStateGeneric<R, D, 3, M, EosSelect<Sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, Sc>, K)>,
+fn run_grid_loop<R, const D: usize, const DOF: usize, M, K, Sc>(
+    mut tiles: Vec<(symbi::sim::state::SimStateGeneric<R, D, DOF, M, EosSelect<Sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, Sc>, K)>,
     offsets: Vec<[isize; D]>,
     grid: symbi_sim::checkpoint::GlobalGrid<D>,
     schedule: &symbi::sim::decomp::Schedule<D>,
     cfg: &Config,
 ) -> Result<symbi_sim::run_diagnostics::RunDiagnostics, String>
 where
-    R: Regime<Sc, D, Energy = <R as Regime<Sc, 3>>::Energy> + Regime<Sc, 3>,
-    M: symbi_geometry::Metric<Sc, D> + symbi_geometry::Metric<Sc, 3> + Copy,
+    R: Regime<Sc, D, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF>,
+    M: symbi_geometry::Metric<Sc, D> + symbi_geometry::Metric<Sc, DOF> + Copy,
     EosSelect<Sc>: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy>,
-    K: KernelSet<D, 3, DefaultMemory, Sc>,
+    K: KernelSet<D, DOF, DefaultMemory, Sc>,
     Sc: symbi_sim::checkpoint::FieldScalar + 'static,
-    <R as Regime<Sc, 3>>::Cons: symbi_hydro::state::SeedableCons<Sc, 3>,
-    <R as Regime<Sc, 3>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, 3>,
+    <R as Regime<Sc, DOF>>::Cons: symbi_hydro::state::SeedableCons<Sc, DOF>,
+    <R as Regime<Sc, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, DOF>,
 {
     use symbi::sim::decomp::{LocalCopy, refresh_halos};
     use symbi::sim::grid_march::{march_tiles, prime_tiles};
     use symbi_sim::checkpoint::{RestorePass, partitioned_fields_pass, write_tiled_checkpoint};
-    type State<R, const D: usize, M, Sc> = symbi::sim::state::SimStateGeneric<R, D, 3, M, EosSelect<Sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, Sc>;
+    type State<R, const D: usize, const DOF: usize, M, Sc> = symbi::sim::state::SimStateGeneric<R, D, DOF, M, EosSelect<Sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, Sc>;
     // the conservation receipts are booked from double-precision fields
     symbi_sim::conservation_ledger::declare_absent("a single-precision run; these receipts are booked on double-precision fields");
     let devices: Vec<i32> = (0..tiles.len() as i32).collect();
-    let (mut sims, kernels): (Vec<&mut State<R, D, M, Sc>>, Vec<&K>) = tiles.iter_mut().map(|(sim, kernels)| (sim, &*kernels)).unzip();
+    let (mut sims, kernels): (Vec<&mut State<R, D, DOF, M, Sc>>, Vec<&K>) = tiles.iter_mut().map(|(sim, kernels)| (sim, &*kernels)).unzip();
     for sim in sims.iter_mut() {
         sim.time = cfg.start_time;
         sim.max_dt = cfg.max_dt;
@@ -10561,7 +10565,7 @@ where
         attach_configured_censuses(&mut sim.store, cfg)?;
     }
     // the tiles of one state with their places on the grid, as the checkpoint writer takes them
-    let write = |state: &[&State<R, D, M, Sc>], path: &str, meta: &Metadata| {
+    let write = |state: &[&State<R, D, DOF, M, Sc>], path: &str, meta: &Metadata| {
         let placed: Vec<_> = state.iter().copied().zip(offsets.iter().copied()).collect();
         write_tiled_checkpoint(&placed, &grid, path, meta).map_err(|e| checkpoint_write_error(path, e))
     };
@@ -10596,7 +10600,7 @@ where
     // the un-evolved state of a fresh run, under the run's start index
     if publishes_opening_checkpoint(cfg) {
         let initial = checkpoint_name(cfg, &checkpoint_tag(cfg, cadence.idx_width, time_width, sims[0].time, cfg.checkpoint_index));
-        let state: Vec<&State<R, D, M, Sc>> = sims.iter().map(|sim| &**sim).collect();
+        let state: Vec<&State<R, D, DOF, M, Sc>> = sims.iter().map(|sim| &**sim).collect();
         write(&state, &initial, &checkpoint_metadata(cfg, cfg.checkpoint_index))?;
         table.post_success(&format!("checkpoint {initial}  ({}, initial condition)", fmt_time_msg(cfg, sims[0].time)));
     }
@@ -10634,7 +10638,7 @@ where
     if let Some(failure) = failed_write {
         return Err(failure);
     }
-    let state: Vec<&State<R, D, M, Sc>> = sims.iter().map(|sim| &**sim).collect();
+    let state: Vec<&State<R, D, DOF, M, Sc>> = sims.iter().map(|sim| &**sim).collect();
     let (iteration, time) = (state[0].iteration, state[0].time);
     if guard.stop_requested() {
         let summary = format!("interrupted — {iteration} steps, t = {time:.4} · restart {}", checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Interrupted)));
@@ -10663,6 +10667,57 @@ where
     table.post_success(&summary);
     table.exit_frame(ExitKind::Success, &summary);
     Ok(diagnostics)
+}
+
+/// one tile of the flat cartesian newtonian plane with its fields in `$sc`: an ideal gas of two
+/// momentum components, each cell's row (rho, v1, v2, pre) narrowed once from the double
+/// precision the config states it in, and the kernel set of a gas run under the configured
+/// limiter, reconstruction and solver. `$owned` holds the rows a worker evaluated for its own
+/// tiles, the tile's under the whole-grid tile number `$flat`; without it the tile reads its
+/// part of the whole grid's rows
+macro_rules! gas_plane_tile {
+    ($cfg:expr, $prims:expr, $sc:ty, $whole:expr, $tile:expr, $owned:expr, $flat:expr) => {{
+        let cfg: &Config = $cfg;
+        let prims: &[Vec<f64>] = $prims;
+        let owned: Option<&OwnedRows> = $owned;
+        let flat: usize = $flat;
+        let whole: &WholeGrid<2> = $whole;
+        let tile: &symbi_sim::placement::PlacedTile<2> = $tile;
+        type State = symbi::sim::state::SimStateGeneric<Newtonian, 2, 2, Cartesian, EosSelect<$sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, $sc>;
+        let n: [usize; 2] = whole.cells;
+        let total: usize = n.iter().product();
+        if owned.is_none() && prims.len() != total {
+            return Err(format!("prim_gen yielded {} cells, expected {total}", prims.len()));
+        }
+        let width = match owned {
+            Some(held) => held.row::<2>(flat, &[0; 2]).len(),
+            None => prims.first().map_or(0, |row| row.len()),
+        };
+        if width != 4 {
+            return Err(format!(
+                "field_precision = f32 with a newtonian plane of {width} primitive columns: single-precision gas fields hold the four columns (rho, v1, v2, pre) of two momentum components; this combination runs in f64"
+            ));
+        }
+        let tile_lo = tile.offset;
+        let sim = State::build(Newtonian, host_eos_in::<$sc>(cfg), Cartesian)
+            .placed(whole, tile)
+            .ghosts(ghost_width(cfg))
+            .cfl(cfg.cfl)
+            .timestepping(cfg.timestepping)
+            .allocate()
+            .map_err(|e| format!("allocate failed: {e:?}"))?
+            .set_initial_indexed(|idx, _x| {
+                let row: &[f64] = match owned {
+                    Some(held) => held.row::<2>(flat, &idx),
+                    None => &prims[global_lin(&tile_lo, &idx, &n)],
+                };
+                Prim::adiabatic(Density(row[0] as $sc), Tensor::new([row[1] as $sc, row[2] as $sc]), Pressure(row[3] as $sc))
+            })
+            .build();
+        let settings = KernelSettings::of(cfg, <Newtonian as Regime<$sc, 2>>::SPEC);
+        let kernels = gas_kernels(sim.substrate(), &settings, LevelRole::Root)?;
+        (sim, kernels)
+    }};
 }
 
 /// one single-precision magnetized run: every tile's state from the builder every magnetized
@@ -10713,6 +10768,21 @@ fn single_precision_run(cfg: &Config, prims: &[Vec<f64>], bufs: &[Vec<f64>]) -> 
         ("rmhd", "kerr_ks") => single_precision_mhd!(cfg, prims, bufs, Rmhd, Rmhd, 3, KerrKSCartesian { mass, spin }, KerrKSCartesian<f32>),
         ("rmhd", _) => of_regime!(Rmhd, Rmhd),
         ("nmhd", _) => of_regime!(NewtonianMhd, NewtonianMhd),
+        // the flat newtonian plane: a gas of two momentum components and no staggered field
+        // on the march the magnetized states take
+        ("newtonian", "minkowski") if cfg.dims == 2 => {
+            let whole = whole_grid::<2>(cfg);
+            let partition = tile_partition(whole.cells, cfg)?;
+            let counts = partition.counts();
+            let mut tiles = Vec::with_capacity(partition.n_tiles());
+            for flat in 0..partition.n_tiles() {
+                let place = whole.place(&partition, symbi::sim::decomp::unflatten(flat, counts));
+                tiles.push(gas_plane_tile!(cfg, prims, f32, &whole, &place, None, 0));
+            }
+            let ng = tiles[0].0.geom.ng;
+            let schedule = symbi::sim::decomp::Schedule::derive(counts, ng, &chart_topology(cfg, &whole, counts));
+            run_grid_loop(tiles, tile_offsets(&partition), decomposed_grid::<2>(cfg, ng), &schedule, cfg)
+        }
         (other, _) => Err(format!("field_precision = f32 with the {other} regime runs in f64")),
     }
 }
@@ -15819,10 +15889,26 @@ fn run_worker_process(
                 Err(format!("field_precision = f32 on launched workers on the {} spacetime in {} dimensions runs in f64", cfg.spacetime, $other))
             };
         }
+        // the flat newtonian plane: each tile from the gas builder the one-host run uses
+        macro_rules! narrow_plane {
+            (2) => {{
+                let mut tiles = Vec::with_capacity(mine.len());
+                for &flat in &mine {
+                    let place = whole.place(&partition, unflatten(flat, counts));
+                    tiles.push(gas_plane_tile!(cfg, prims, f32, &whole, &place, owned, flat));
+                }
+                let built = build_clock.elapsed();
+                grid_worker_session(cfg, launch, fault, drained, built, &partition, placement, &topology, me, &mine, &offsets, tiles)
+            }};
+            ($other:tt) => {
+                Err(format!("field_precision = f32 on launched workers with the newtonian regime in {} dimensions runs in f64", $other))
+            };
+        }
         return match (cfg.regime.as_str(), cfg.spacetime.as_str()) {
             ("rmhd", "minkowski") => narrow_tiles!(Rmhd, Rmhd, Cartesian, Cartesian),
             ("nmhd", "minkowski") => narrow_tiles!(NewtonianMhd, NewtonianMhd, Cartesian, Cartesian),
             ("rmhd", "schwarzschild_ks") => narrow_box!($d),
+            ("newtonian", "minkowski") => narrow_plane!($d),
             (regime, spacetime) => Err(format!("field_precision = f32 on launched workers with the {regime} regime on the {spacetime} spacetime runs in f64")),
         };
     }
@@ -16637,7 +16723,7 @@ where
 /// run's checkpoints written through the coordinator in the fields' precision, and the state a
 /// halted march leaves published as crashed
 #[allow(clippy::too_many_arguments)]
-fn grid_worker_session<R, G, K, Sc, const D: usize>(
+fn grid_worker_session<R, G, K, Sc, const D: usize, const DOF: usize>(
     cfg: &Config,
     launch: &WorkerLaunch,
     fault: LaunchFault,
@@ -16649,16 +16735,16 @@ fn grid_worker_session<R, G, K, Sc, const D: usize>(
     me: symbi_fabric::WorkerId,
     mine: &[usize],
     offsets: &[[isize; D]],
-    mut tiles: Vec<(symbi::sim::state::SimStateGeneric<R, D, 3, G, EosSelect<Sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, Sc>, K)>,
+    mut tiles: Vec<(symbi::sim::state::SimStateGeneric<R, D, DOF, G, EosSelect<Sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, Sc>, K)>,
 ) -> Result<(), String>
 where
-    R: Regime<Sc, D, Energy = <R as Regime<Sc, 3>>::Energy> + Regime<Sc, 3> + Copy,
-    G: symbi_geometry::Metric<Sc, D> + symbi_geometry::Metric<Sc, 3> + Copy,
+    R: Regime<Sc, D, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF> + Copy,
+    G: symbi_geometry::Metric<Sc, D> + symbi_geometry::Metric<Sc, DOF> + Copy,
     EosSelect<Sc>: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy,
-    K: KernelSet<D, 3, DefaultMemory, Sc>,
+    K: KernelSet<D, DOF, DefaultMemory, Sc>,
     Sc: symbi_sim::distributed_checkpoint::BlockScalar,
-    <R as Regime<Sc, 3>>::Cons: symbi_hydro::state::SeedableCons<Sc, 3>,
-    <R as Regime<Sc, 3>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, 3>,
+    <R as Regime<Sc, DOF>>::Cons: symbi_hydro::state::SeedableCons<Sc, DOF>,
+    <R as Regime<Sc, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, DOF>,
 {
     use symbi::sim::decomp::{LocalCopy, plan_schema};
     use symbi_fabric::rendezvous::{Identity, Rendezvous, connect};
@@ -16670,7 +16756,7 @@ where
     use symbi_sim::plan_exchange::PlanExchange;
     use symbi_sim::substrate_seam::RegimeKind;
     use symbi_sim::worker::{WorkerConfig, WorkerError};
-    type Store<const D: usize, Sc> = symbi_sim::state::FieldStore<D, 3, DefaultMemory, Sc>;
+    type Store<const D: usize, const DOF: usize, Sc> = symbi_sim::state::FieldStore<D, DOF, DefaultMemory, Sc>;
 
     // the conservation receipts are booked from double-precision fields
     symbi_sim::conservation_ledger::declare_absent("a launched run of the grid worker march; these receipts are booked on double-precision fields");
@@ -16774,7 +16860,7 @@ where
     // one checkpoint through the coordinator from this worker's tiles as they stand: every held
     // tile's conserved halo published as the conserved state of its halo primitives and restored
     // once the file is written, the shared faces audited first when the plan has any
-    let write = |sh: &[&Store<D, Sc>], fabric: &mut Fabric<_>, path: &str, cp_index: u64, basis: AuditBasis| -> Result<f64, String> {
+    let write = |sh: &[&Store<D, DOF, Sc>], fabric: &mut Fabric<_>, path: &str, cp_index: u64, basis: AuditBasis| -> Result<f64, String> {
         let basis = match basis {
             AuditBasis::AfterStep(step) if certified.get() == Some(step) => AuditBasis::Certified(step),
             AuditBasis::AfterStep(step) => {
@@ -16789,7 +16875,7 @@ where
         let level = LevelTiles { tiles: sh.iter().zip(&my_offsets).map(|(s, &offset)| TileView { state: *s, offset }).collect(), grid: grid.clone(), header: None };
         let extras = failure_checkpoint_metadata(cfg, cp_index, crash_mark.get());
         let req = CheckpointRequest { path, extras: &extras, budget, deadline, drop_block: None, duplicate_first_block: false, vote_no: false };
-        let written = audited_checkpoint::<R, D, 3, _, Sc, _>(fabric, &exchange, &identity, &level, &tile_ids, &req, basis)
+        let written = audited_checkpoint::<R, D, DOF, _, Sc, _>(fabric, &exchange, &identity, &level, &tile_ids, &req, basis)
             .map(|cost| cost.checkpoint.as_secs_f64())
             .map_err(|e| checkpoint_write_error(path, symbi_io::IoError::Backend(e.to_string())));
         for (s, halo) in sh.iter().zip(&halos) {
@@ -16797,7 +16883,7 @@ where
         }
         written
     };
-    let mut stores: Vec<&mut Store<D, Sc>> = Vec::new();
+    let mut stores: Vec<&mut Store<D, DOF, Sc>> = Vec::new();
     let mut kernels = Vec::new();
     for (s, k) in tiles.iter_mut() {
         stores.push(&mut s.store);
@@ -16806,7 +16892,7 @@ where
     let outcome: Result<(u64, f64, Option<String>), String> = (|| {
         // a fresh start publishes the state the march starts from once the worker has primed it
         let opening = publishes_opening_checkpoint(cfg).then(|| checkpoint_name(cfg, &cadence.tag(cfg, cp_width, cfg.start_time, cfg.checkpoint_index)));
-        let mut on_primed = |sh: &[&Store<D, Sc>], fabric: &mut Fabric<_>| -> Result<(), WorkerError> {
+        let mut on_primed = |sh: &[&Store<D, DOF, Sc>], fabric: &mut Fabric<_>| -> Result<(), WorkerError> {
             let Some(path) = opening.as_ref() else {
                 return Ok(());
             };
@@ -16857,7 +16943,7 @@ where
             Ok(std::ops::ControlFlow::Continue(()))
         })
         .map_err(|e| e.to_string())?;
-        let sh: Vec<&Store<D, Sc>> = stores.iter().map(|s| &**s).collect();
+        let sh: Vec<&Store<D, DOF, Sc>> = stores.iter().map(|s| &**s).collect();
         // a march every worker agreed to halt publishes its last accepted state as crashed in
         // place of the final snapshot, restartable where a halted step restored its entry
         let final_path = closing_snapshot(cfg, &report, &crash_mark);
