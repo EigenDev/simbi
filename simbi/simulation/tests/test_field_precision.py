@@ -238,10 +238,10 @@ def test_a_face_stored_in_another_precision_is_refused_by_its_path(runs, tmp_pat
 
 
 def test_a_run_outside_the_single_precision_scope_is_refused_by_name(tmp_path: Path) -> None:
-    cmd = ["-m", "simbi.cli", "run", "simbi_configs/examples/newtonian/sod.py", "--resolution", "128", "--data-directory", str(tmp_path / "kh"), "--end-time", "0.01", "--field-precision", "f32"]
+    cmd = ["-m", "simbi.cli", "run", "simbi_configs/examples/srhd/isentropic_rel.py", "--resolution", "128", "--data-directory", str(tmp_path / "kh"), "--end-time", "0.01", "--field-precision", "f32"]
     done = subprocess.run([sys.executable, *cmd], capture_output=True, text=True, timeout=600, env=ph.environment())
     said = " ".join((done.stdout + done.stderr).replace("│", " ").split())
-    assert done.returncode != 0 and "field_precision = f32 with the newtonian regime on the minkowski spacetime in 1 dimensions" in said and "runs in f64" in said, said[-1500:]
+    assert done.returncode != 0 and "field_precision = f32 with the rhd regime on the minkowski spacetime in 1 dimensions" in said and "runs in f64" in said, said[-1500:]
     assert not list((tmp_path / "kh").glob("*.h5")) if (tmp_path / "kh").exists() else True
 
 
