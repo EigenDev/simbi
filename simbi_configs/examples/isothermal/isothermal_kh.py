@@ -4,7 +4,9 @@
 # a kelvin-helmholtz shear layer in isothermal newtonian hydro on a periodic
 # cartesian plane: a dense band moving right between light gas moving left,
 # with a smooth, deterministic transverse perturbation seeded on the two
-# interfaces, so every process that builds the state builds the same numbers.
+# interfaces. the state is a function of one cell's global index, so one
+# grid, in-process tiles and launched workers build the same numbers, each
+# worker from its own cells.
 #
 # usage:
 #   simbi run simbi_configs/examples/isothermal/isothermal_kh.py --resolution 64,64
@@ -14,8 +16,9 @@ import math
 from typing import Annotated
 
 from simbi import ProblemParam, SimbiProblem
+from simbi.simulation.cellwise import gas_state_from_cells
 from simbi.types import BoundaryCondition, CoordSystem, Regime
-from simbi.types.typing import GasStateGenerator, InitialStateType
+from simbi.types.typing import InitialStateType
 
 
 class IsothermalKelvinHelmholtz(SimbiProblem):
@@ -55,28 +58,29 @@ class IsothermalKelvinHelmholtz(SimbiProblem):
         float, ProblemParam(0.5, cli=True, description="half the velocity jump")
     ]
 
+    def cell_state(self, ii: int, jj: int) -> tuple[float, float, float]:
+        """the primitive (rho, vx, vy) of the cell at global index (ii, jj): a band of
+        density 2 moving right between density 1 moving left, the transverse velocity
+        perturbed on both interfaces by a smooth bump times a sinusoid."""
+        nx, ny = self.resolution
+        (xmin, xmax), (ymin, ymax) = self.bounds
+        dx = (xmax - xmin) / nx
+        dy = (ymax - ymin) / ny
+        u = self.shear_speed
+        y = ymin + (jj + 0.5) * dy
+        inside = 0.25 <= y < 0.75
+        rho = 2.0 if inside else 1.0
+        vx = u if inside else -u
+        bump = math.exp(-((y - 0.25) ** 2) / 0.005) + math.exp(
+            -((y - 0.75) ** 2) / 0.005
+        )
+        x = xmin + (ii + 0.5) * dx
+        vy = 0.01 * bump * math.sin(4.0 * math.pi * x)
+        return (rho, vx, vy)
+
+    def initial_primitive_cell(self):
+        return self.cell_state
+
     def initial_primitive_state(self) -> InitialStateType:
-        """a band of density 2 moving right between density 1 moving left, the
-        transverse velocity perturbed on both interfaces by a smooth bump times
-        a sinusoid. the primitive is (rho, vx, vy)."""
-
-        def gas_state() -> GasStateGenerator:
-            nx, ny = self.resolution
-            (xmin, xmax), (ymin, ymax) = self.bounds
-            dx = (xmax - xmin) / nx
-            dy = (ymax - ymin) / ny
-            u = self.shear_speed
-            for jj in range(ny):
-                y = ymin + (jj + 0.5) * dy
-                inside = 0.25 <= y < 0.75
-                rho = 2.0 if inside else 1.0
-                vx = u if inside else -u
-                bump = math.exp(-((y - 0.25) ** 2) / 0.005) + math.exp(
-                    -((y - 0.75) ** 2) / 0.005
-                )
-                for ii in range(nx):
-                    x = xmin + (ii + 0.5) * dx
-                    vy = 0.01 * bump * math.sin(4.0 * math.pi * x)
-                    yield (rho, vx, vy)
-
-        return gas_state
+        """every cell's state in the generator order, the first index fastest"""
+        return gas_state_from_cells(self.resolution, self.cell_state)

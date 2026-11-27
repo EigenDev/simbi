@@ -11,21 +11,28 @@
 #   energy or pressure dataset, and holds the plane's total mass, summed in
 #   f64 from the stored cells, to the rounding of its precision
 # - a fresh launch on three uneven workers opens and ends on the bits of the
-#   whole grid; the config states its rows as an iterator over the whole grid,
-#   and each worker reports that source
+#   whole grid, each worker reporting that it evaluated and kept the rows of
+#   its own cells (448, 512 and 576 of 1536) and no worker calling the
+#   whole-grid generator
 # - four uneven in-process tiles cut along both axes open and end on the bits
 #   of the whole grid, and their scheduled checkpoint resumes on four tiles
-#   cut at other cells and on the three workers to the uninterrupted run
+#   cut at other cells and on the three workers to the uninterrupted run,
+#   each resumed worker evaluating one row and restoring its fields from the
+#   checkpoint
 # - a stage rejected on one worker is replayed by every worker to the bits of
 #   the clean launch whose step is capped at the replay's timestep
 # the single-precision density stands beside the double-precision one at the
 # same clock within a provisional tolerance of this fixture.
+# the example's cell function yields, on a grid of 7 by 5 cells, the rows of
+# the nested-loop generator it replaced, bit for bit, three columns each.
 # a single-precision isothermal gas on a line is refused by name before any
 # output.
 #
 # run: pytest -m simulation simbi/simulation/tests/test_field_precision_isothermal.py
 # =============================================================================
 import json
+import math
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -35,7 +42,7 @@ import numpy as np
 import pytest
 
 from simbi.simulation.tests import parity_harness as ph
-from simbi.simulation.tests.test_field_precision_gas import CELLS, CUTS, END_TIME, INTERVAL, OWNED, REJECTED_STEP, RESOLUTION, STATE, TILES, _layout, _own
+from simbi.simulation.tests.test_field_precision_gas import CELLS, CUTS, END_TIME, FACTORY, INTERVAL, OWNED, REJECTED_STEP, RESOLUTION, STATE, TILES, _layout, _own
 from simbi.simulation.tests.test_field_precision_launch import DTYPE, FLAGS, _clock, _only, _scheduled
 from simbi.simulation.tests.test_launch import bounded_processes  # noqa: F401  the autouse process guard
 
@@ -161,8 +168,9 @@ def test_three_uneven_workers_hold_the_isothermal_plane(tmp_path: Path, script: 
     out, layout = wholes[precision], _layout(tmp_path / "three.toml")
     done = _go("launch", script, tmp_path / "launched", "--layout", str(layout), *FLAGS[precision])
     said = done.stdout + done.stderr
-    state = {int(worker): (source, int(owned), int(total)) for worker, source, _, _, owned, total in STATE.findall(said)}
-    assert state == {worker: ("whole-grid-iterator", cells, 48 * 32) for worker, cells in enumerate(OWNED)}, f"{precision}: the workers' seed reports {state}\n{done.stderr[-2000:]}"
+    state = {int(worker): (source, int(evaluated), int(retained), int(owned), int(total)) for worker, source, evaluated, retained, owned, total in STATE.findall(said)}
+    assert state == {worker: ("owned-cells", cells, cells, cells, 48 * 32) for worker, cells in enumerate(OWNED)}, f"{precision}: the workers' seed reports {state}\n{done.stderr[-2000:]}"
+    assert FACTORY.findall(said) == [], f"{precision}: a worker that evaluated its own cells called the whole-grid generator"
     _same(_opening(tmp_path / "launched"), _opening(out), f"{precision}: the opening state of three uneven workers against the whole grid's")
     _same(_only(tmp_path / "launched", "*final*.h5"), _only(out, "*final*.h5"), f"{precision}: three uneven workers against the whole grid")
 
@@ -182,7 +190,11 @@ def test_uneven_tiles_hold_the_isothermal_plane_and_their_checkpoint_resumes_und
     assert not np.array_equal(_density(handed[0]), _density(whole)), f"{precision}: the run stood still past the tiles' checkpoint"
     _go("run", script, tmp_path / "moved", "--checkpoint", str(handed[0]), tiles="second")
     _same(_only(tmp_path / "moved", "*final*.h5"), whole, f"{precision}: the tiles' checkpoint resumed on tiles cut at other cells")
-    _go("launch", script, tmp_path / "onto-workers", "--layout", str(_layout(tmp_path / "three.toml")), "--checkpoint", str(handed[0]))
+    done = _go("launch", script, tmp_path / "onto-workers", "--layout", str(_layout(tmp_path / "three.toml")), "--checkpoint", str(handed[0]))
+    said = done.stdout + done.stderr
+    state = {int(worker): (source, int(evaluated), int(retained), int(owned)) for worker, source, evaluated, retained, owned, _ in STATE.findall(said)}
+    assert state == {worker: ("checkpoint", 1, 1, cells) for worker, cells in enumerate(OWNED)}, f"{precision}: the resumed workers' seed reports {state}\n{done.stderr[-2000:]}"
+    assert FACTORY.findall(said) == [], f"{precision}: a resumed worker called the whole-grid generator"
     _same(_only(tmp_path / "onto-workers", "*final*.h5"), whole, f"{precision}: the tiles' checkpoint resumed on three uneven workers")
 
 
@@ -209,6 +221,34 @@ def test_a_rejected_stage_of_the_isothermal_plane_is_replayed_to_the_capped_clea
     three = _injected(script, tmp_path / "three", precision, 3, f"reject:1:{REJECTED_STEP}:1", cuts=CUTS)
     assert three.reports() == {w: (steps, 1) for w in range(3)}, f"{precision}: (steps, rejections) per worker {three.reports()}: a worker kept out of the rollback"
     _same(three.final, capped.final, f"{precision}: three uneven workers, a rejected stage against the capped clean launch")
+
+
+def test_the_cell_function_yields_the_rows_of_the_nested_loop_generator_bit_for_bit() -> None:
+    from simbi_configs.examples.isothermal.isothermal_kh import IsothermalKelvinHelmholtz
+
+    nx, ny = 7, 5
+    problem = IsothermalKelvinHelmholtz(resolution=(nx, ny))
+    (xmin, xmax), (ymin, ymax) = problem.bounds
+    dx, dy, u = (xmax - xmin) / nx, (ymax - ymin) / ny, problem.shear_speed
+    # the generator the example shipped: the row loop outside, the column loop inside
+    want = []
+    for jj in range(ny):
+        y = ymin + (jj + 0.5) * dy
+        inside = 0.25 <= y < 0.75
+        rho = 2.0 if inside else 1.0
+        vx = u if inside else -u
+        bump = math.exp(-((y - 0.25) ** 2) / 0.005) + math.exp(-((y - 0.75) ** 2) / 0.005)
+        for ii in range(nx):
+            x = xmin + (ii + 0.5) * dx
+            want.append((rho, vx, 0.01 * bump * math.sin(4.0 * math.pi * x)))
+    got = [tuple(row) for row in problem.initial_primitive_state()()]
+    assert len(got) == nx * ny and all(len(row) == 3 for row in got), f"{len(got)} rows of widths {sorted({len(row) for row in got})}"
+    assert len({row[2] for row in got}) > nx, "the perturbation is the same in every cell; the comparison says nothing of the order"
+    bits = lambda rows: [struct.pack("<3d", *row) for row in rows]
+    differ = [flat for flat, (a, b) in enumerate(zip(bits(got), bits(want))) if a != b]
+    assert not differ, f"{len(differ)} rows leave the generator's, the first at {differ[0]}: {got[differ[0]]} against {want[differ[0]]}"
+    cell = problem.initial_primitive_cell()
+    assert cell is not None and bits([cell(ii, jj) for jj in range(ny) for ii in range(nx)]) == bits(want), "the cell function leaves the generator's rows"
 
 
 def test_a_single_precision_isothermal_line_is_refused_by_name(tmp_path: Path) -> None:
