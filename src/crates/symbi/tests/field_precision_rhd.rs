@@ -26,6 +26,16 @@
 //   reported
 // - a step the retry guard refuses is restored to its entry in each precision,
 //   and a store restored from that state reaches the uninterrupted run's bits
+// - the host scalar newton iteration on the pressure, run on the conserved
+//   state every accepted step of the march stores: in double precision every
+//   recovery meets the stopping predicate short of the iteration cap; in
+//   single precision the recoveries whose iterates keep moving by the
+//   rounding of the precision spend the cap, are counted, end with pressures
+//   a few spacings of the precision apart and rebuild their conserved state
+//   within the bound of
+//   the stored fields. the counts are the host loop's, which ends at the
+//   first pair of iterates the predicate accepts; a traced kernel runs its
+//   fixed count and holds a converged value from that iteration on
 //
 // run: cargo test -p symbi --test field_precision_rhd
 // =============================================================================
@@ -40,10 +50,12 @@ use symbi::sim::refinement::Hierarchy;
 use symbi::sim::state::*;
 use symbi_algebra::Tensor;
 use symbi_geometry::Cartesian;
-use symbi_hydro::eos::IdealGas;
-use symbi_hydro::rhd::Rhd;
-use symbi_hydro::quantity::{Density, Pressure};
-use symbi_hydro::state::Prim;
+use symbi_hydro::c2p_result::C2P_MAX_ITER;
+use symbi_hydro::eos::{Eos, IdealGas};
+use symbi_hydro::rhd::{Rhd, rhd_recover};
+use symbi_hydro::spatial_metric::SpatialMetric;
+use symbi_hydro::quantity::{Density, EnergyDensity, Pressure, SpecificInternalEnergy, VelocitySquared};
+use symbi_hydro::state::{Cons, Prim};
 use symbi_io::{DType, IoError, Metadata};
 use symbi_sim::checkpoint::{FIELD_PRECISION_ATTR, GlobalGrid, checkpoint_field_precision, restore_partitioned_fields, write_checkpoint};
 use symbi_sim::retry_guard::RetryGuard;
@@ -126,6 +138,96 @@ macro_rules! precision {
             /// the stored density of every interior cell, widened exactly
             pub fn densities(sim: &Sim) -> Vec<f64> {
                 sim.geom.interior.iter().map(|c| f64::from(*sim.fields.cons.den.view().at(c))).collect()
+            }
+
+            /// the ideal gas with every pressure it evaluates recorded: the recovery asks for
+            /// one pressure per newton iterate
+            #[derive(Clone, Copy)]
+            pub struct Recorded<'a>(IdealGas<$s>, &'a std::cell::RefCell<Vec<$s>>);
+
+            impl Eos<$s> for Recorded<'_> {
+                type ClosureKind = <IdealGas<$s> as Eos<$s>>::ClosureKind;
+                type RecoveryQuantity = <IdealGas<$s> as Eos<$s>>::RecoveryQuantity;
+                fn sound_speed(&self, rho: Density<$s>, pre: Pressure<$s>) -> $s {
+                    self.0.sound_speed(rho, pre)
+                }
+                fn sound_speed_sq(&self, rho: Density<$s>, pre: Pressure<$s>) -> $s {
+                    self.0.sound_speed_sq(rho, pre)
+                }
+                fn internal_energy(&self, rho: Density<$s>, pre: Pressure<$s>) -> $s {
+                    self.0.internal_energy(rho, pre)
+                }
+                fn pressure(&self, rho: Density<$s>, e_int: SpecificInternalEnergy<$s>) -> $s {
+                    let pre = self.0.pressure(rho, e_int);
+                    self.1.borrow_mut().push(pre);
+                    pre
+                }
+                fn recovery_quantity(&self, rho: Density<$s>, v_sq: VelocitySquared<$s>, pre: Pressure<$s>) -> Self::RecoveryQuantity {
+                    self.0.recovery_quantity(rho, v_sq, pre)
+                }
+                fn recover_pressure(&self, rho: Density<$s>, v_sq: VelocitySquared<$s>, stored: Self::RecoveryQuantity) -> $s {
+                    self.0.recover_pressure(rho, v_sq, stored)
+                }
+                fn gamma(&self) -> $s {
+                    self.0.gamma()
+                }
+            }
+
+            /// the host newton iteration run on the conserved state of every cell at every
+            /// accepted step of the march. returns the states recovered, the largest count of
+            /// iterates among the recoveries that met the stopping predicate, the recoveries
+            /// that spent the cap, the widest spread of their last four pressures in units of
+            /// the spacing of this precision at that pressure, and the largest distance of
+            /// the conserved state rebuilt in f64 from their primitives from the stored one,
+            /// over the cell's D + tau. the first recovery at the cap is printed whole
+            pub fn newton_counts(name: &str) -> (usize, usize, usize, f64, f64) {
+                let mut sim = seeded();
+                let k = kernels(&sim);
+                prime(&mut sim, &k).expect("the seed recovers");
+                let eos = IdealGas { gamma: GAMMA as $s };
+                let (mut largest, mut recovered, mut capped, mut spread, mut residual) = (0usize, 0usize, 0usize, 0.0f64, 0.0f64);
+                let mut histogram = std::collections::BTreeMap::<usize, usize>::new();
+                let observe = |state: &Sim| {
+                    let at = |field: &symbi_grid::Field<$s, 2, HostMemory>, c| *field.view().at(c);
+                    let stored = &state.fields.cons;
+                    for (flat, c) in state.geom.interior.iter().enumerate() {
+                        let (den, mom, nrg) = (at(&stored.den, c), [at(&stored.mom[0], c), at(&stored.mom[1], c)], at(stored.nrg_field().expect("an energy regime"), c));
+                        let cons = Cons::adiabatic(Density(den), Tensor::new(mom), EnergyDensity(nrg));
+                        let asked = std::cell::RefCell::new(Vec::new());
+                        let prim = rhd_recover(&Recorded(eos, &asked), &cons, &SpatialMetric::flat(), C2P_MAX_ITER);
+                        let asked = asked.into_inner();
+                        let (rho, v1, v2, pre) = (f64::from(prim.rho()), f64::from(prim.vel()[0]), f64::from(prim.vel()[1]), f64::from(prim.pre()));
+                        assert!(rho.is_finite() && rho > 0.0 && pre.is_finite() && pre > 0.0 && v1 * v1 + v2 * v2 < 1.0, "{name}: step {} cell {flat} recovers rho {rho}, p {pre}, v ({v1}, {v2})", state.iteration);
+                        *histogram.entry(asked.len()).or_default() += 1;
+                        recovered += 1;
+                        if asked.len() < C2P_MAX_ITER {
+                            largest = largest.max(asked.len());
+                            continue;
+                        }
+                        // the iteration spent the cap: the spread of its last pressures and
+                        // the distance of its primitives from the conserved state it inverts
+                        let tail = &asked[asked.len() - 4..];
+                        let (low, high) = tail.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), p| (low.min(f64::from(*p)), high.max(f64::from(*p))));
+                        let wide = (high - low) / (high * f64::from(<$s>::EPSILON));
+                        let ww = 1.0 / (1.0 - v1 * v1 - v2 * v2).sqrt();
+                        let rho_h_ww = (rho + GAMMA / (GAMMA - 1.0) * pre) * ww * ww;
+                        let rebuilt = [rho * ww, rho_h_ww * v1, rho_h_ww * v2, rho_h_ww - pre - rho * ww];
+                        let held = [f64::from(den), f64::from(mom[0]), f64::from(mom[1]), f64::from(nrg)];
+                        let apart = (0..4).map(|comp| ((rebuilt[comp] - held[comp]) / (held[0] + held[3])).abs()).fold(0.0f64, f64::max);
+                        assert!(wide.is_finite() && apart.is_finite(), "{name}: step {} cell {flat}: last pressures {tail:?}, rebuilt {rebuilt:?} against {held:?}", state.iteration);
+                        if capped == 0 {
+                            println!("RHD PRECISION {name}: first recovery at the cap, step {} cell {flat}: D {den:e} S ({:e}, {:e}) tau {nrg:e}; last pressures {tail:?}, returned {pre:e}, rebuilt conserved state {apart:e} off", state.iteration, mom[0], mom[1]);
+                        }
+                        capped += 1;
+                        spread = spread.max(wide);
+                        residual = residual.max(apart);
+                    }
+                    ControlFlow::Continue(())
+                };
+                let halt = march(&mut sim, &k, T_END, 1, observe).halt;
+                assert!(halt.is_none(), "{name}: {halt:?}");
+                println!("RHD PRECISION {name}: newton iterates per recovery {histogram:?} over {recovered} states; {capped} at the cap, last pressures within {spread} spacings, rebuilt conserved state within {residual:e}");
+                (recovered, largest, capped, spread, residual)
             }
 
             /// every interior cell's stored (rho, v1, v2, p) and (D, S1, S2, tau), widened exactly
@@ -261,6 +363,27 @@ fn the_grid_march_of_a_relativistic_gas_reproduces_the_hierarchy_march_in_double
     hier.evolve_with_callback(T_END, 1, |_| ControlFlow::Continue(())).expect("the hierarchy marches");
     assert!(through_grid.iteration >= 4, "the fixture took {} steps", through_grid.iteration);
     assert_eq!(double::bits(&through_grid), double::bits(&hier.levels[0].state), "the grid march and the hierarchy march part ways in double precision");
+}
+
+#[test]
+fn the_host_newton_iteration_ends_within_the_spacing_of_each_precision() {
+    // double precision resolves the stopping predicate, two iterates within 1e-12 of their
+    // size: every recovery meets it in a few iterates
+    let (recovered, largest, capped, _, _) = double::newton_counts("double");
+    assert!(recovered >= 10 * N[0] * N[1] && largest >= 2, "double: {recovered} states, {largest} iterates at most; the record misses the iteration");
+    assert_eq!(capped, 0, "double: {capped} recoveries spend the iteration cap");
+    // single precision meets the predicate only where two iterates are equal. the pressure
+    // is the small remainder of the total energy, so the rounding of each iterate moves it by
+    // several spacings and a recovery whose iterates keep moving spends the cap and returns
+    // its last one. measured on this fixture: 957 of 4032 recoveries at the cap, their last
+    // four pressures within 6.9 spacings, their primitives rebuilding the conserved state
+    // within 5.8e-7. the bounds are provisional and specific to this fixture: sixteen spacings
+    // and sixteen f32 epsilon, the bound of the stored fields
+    let (recovered, largest, capped, spread, residual) = single::newton_counts("single");
+    assert!(recovered >= 10 * N[0] * N[1] && largest >= 2, "single: {recovered} states, {largest} iterates at most");
+    assert!(capped > 0, "single: no recovery spends the cap; the bound on such a recovery is unexercised");
+    assert!(spread <= 16.0, "single: a recovery at the cap ends with pressures {spread} spacings apart");
+    assert!(residual <= 16.0 * f64::from(f32::EPSILON), "single: a recovery at the cap rebuilds its conserved state {residual:e} off");
 }
 
 #[test]
