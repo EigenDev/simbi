@@ -18,8 +18,8 @@
 #   the workers to the uninterrupted run
 # - a stage rejected on one worker is replayed by every worker to the bits of
 #   the clean launch whose step is capped at the replay's timestep
-# - the total mass, summed in f64 from the stored cells, is reported against
-#   the seed's
+# - the total mass of the periodic plane, summed in f64 from the stored cells,
+#   is held to the rounding of the precision
 # the single-precision density stands beside the double-precision one at the
 # same clock within a provisional tolerance of this fixture.
 #
@@ -167,6 +167,16 @@ def test_the_locally_isothermal_plane_runs_in_its_precision_on_the_stated_closur
     at = np.unravel_index(int(bad.argmax()), bad.shape)
     assert not bad.any(), f"{precision}: {int(bad.sum())} cells hold an inadmissible density, the first at {at}: {den[at]}"
     assert not np.array_equal(den, _density(initial)), f"{precision}: the run left the seed as it was"
+
+
+@pytest.mark.parametrize("precision", ["f64", "f32"])
+def test_the_periodic_locally_isothermal_plane_holds_its_mass(wholes, precision: str) -> None:
+    out = wholes[precision]
+    whole, initial = _only(out, "*final*.h5"), _opening(out)
+    steps, den = _clock(whole)[0], _density(whole)
+    # the flux of a face leaves one cell and enters its neighbor, the face on the periodic seam
+    # among them, so the stored sum moves by the rounding of each cell's update alone: an
+    # epsilon of the precision a step
     drift = abs(den.sum() / _density(initial).sum() - 1.0)
     print(f"LOCALLY ISOTHERMAL PLANE {precision}: steps {steps}, relative mass drift {drift:e}, in epsilon a step {drift / steps / float(np.finfo(DTYPE[precision]).eps):.3f}")
     assert drift <= steps * float(np.finfo(DTYPE[precision]).eps), f"{precision}: the mass drifts by {drift:e} over {steps} steps"
