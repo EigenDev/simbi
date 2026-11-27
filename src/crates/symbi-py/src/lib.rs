@@ -10403,7 +10403,7 @@ fn field_precision_of(cfg: &Config) -> Result<FieldPrecision, String> {
 /// MHD) on one host grid of a flat cartesian box or the cartesian kerr-schild box, or the
 /// newtonian ideal gas on the flat cartesian plane, with no side-car held in double precision.
 fn single_precision_refusal(cfg: &Config) -> Option<String> {
-    let named = |what: &str| Some(format!("field_precision = f32 with {what}: single-precision fields run on an unrefined host grid of a magnetized ideal gas or of the flat plane of a newtonian or special-relativistic gas, whole, cut into in-process tiles or held by launched workers; this combination runs in f64"));
+    let named = |what: &str| Some(format!("field_precision = f32 with {what}: single-precision fields run on an unrefined host grid of a magnetized ideal gas or of the flat plane of a newtonian, special-relativistic or isothermal gas, whole, cut into in-process tiles or held by launched workers; this combination runs in f64"));
     if cfg!(feature = "gpu") {
         let opted = std::env::var(SINGLE_PRECISION_DEVICE_SWITCH).is_ok_and(|v| v == "1");
         if let Some(refusal) = device_precision_refusal(&cfg.regime, cfg.dims, &cfg.spacetime, cfg.n_gpus, opted) {
@@ -10416,10 +10416,13 @@ fn single_precision_refusal(cfg: &Config) -> Option<String> {
     }
     match cfg.regime.as_str() {
         "rmhd" | "nmhd" => {}
-        // the gas the march carries beside the magnetized states: the flat plane of a newtonian
-        // or of a special-relativistic gas
+        // the gas the march carries beside the magnetized states: the flat plane of a newtonian,
+        // of a special-relativistic or of an isothermal gas
         "newtonian" | "rhd" if cfg.dims == 2 && cfg.spacetime == "minkowski" => {}
-        gas @ ("newtonian" | "rhd") => return named(&format!("the {gas} regime on the {} spacetime in {} dimensions", cfg.spacetime, cfg.dims)),
+        // the flat plane of an isothermal gas under one sound speed
+        "isothermal" if cfg.dims == 2 && cfg.spacetime == "minkowski" && !cfg.locally_isothermal => {}
+        "isothermal" if cfg.locally_isothermal => return named("a locally isothermal closure"),
+        gas @ ("newtonian" | "rhd" | "isothermal") => return named(&format!("the {gas} regime on the {} spacetime in {} dimensions", cfg.spacetime, cfg.dims)),
         other => return named(&format!("the {other} regime")),
     }
     if cfg.coord_system != "cartesian" {
@@ -10544,8 +10547,8 @@ fn device_identity() -> String {
 /// interrupt or a halted step leaves, and the final state. `tiles` are in the schedule's flat
 /// order, `offsets` the index of each tile's first cell on `grid`. the schedule, the names and
 /// the metadata are the ones every run writes.
-fn run_grid_loop<R, const D: usize, const DOF: usize, M, K, Sc>(
-    mut tiles: Vec<(symbi::sim::state::SimStateGeneric<R, D, DOF, M, EosSelect<Sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, Sc>, K)>,
+fn run_grid_loop<R, const D: usize, const DOF: usize, M, E, K, Sc>(
+    mut tiles: Vec<(symbi::sim::state::SimStateGeneric<R, D, DOF, M, E, symbi::symbi_xpu::DefaultSpace, DefaultMemory, Sc>, K)>,
     offsets: Vec<[isize; D]>,
     grid: symbi_sim::checkpoint::GlobalGrid<D>,
     schedule: &symbi::sim::decomp::Schedule<D>,
@@ -10554,7 +10557,7 @@ fn run_grid_loop<R, const D: usize, const DOF: usize, M, K, Sc>(
 where
     R: Regime<Sc, D, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF>,
     M: symbi_geometry::Metric<Sc, D> + symbi_geometry::Metric<Sc, DOF> + Copy,
-    EosSelect<Sc>: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy>,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy>,
     K: KernelSet<D, DOF, DefaultMemory, Sc>,
     Sc: symbi_sim::checkpoint::FieldScalar + 'static,
     <R as Regime<Sc, DOF>>::Cons: symbi_hydro::state::SeedableCons<Sc, DOF>,
@@ -10563,11 +10566,11 @@ where
     use symbi::sim::decomp::{LocalCopy, refresh_halos};
     use symbi::sim::grid_march::{march_tiles, prime_tiles};
     use symbi_sim::checkpoint::{RestorePass, partitioned_fields_pass, write_tiled_checkpoint};
-    type State<R, const D: usize, const DOF: usize, M, Sc> = symbi::sim::state::SimStateGeneric<R, D, DOF, M, EosSelect<Sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, Sc>;
+    type State<R, const D: usize, const DOF: usize, M, E, Sc> = symbi::sim::state::SimStateGeneric<R, D, DOF, M, E, symbi::symbi_xpu::DefaultSpace, DefaultMemory, Sc>;
     // the conservation receipts are booked from double-precision fields
     symbi_sim::conservation_ledger::declare_absent("a single-precision run; these receipts are booked on double-precision fields");
     let devices: Vec<i32> = (0..tiles.len() as i32).collect();
-    let (mut sims, kernels): (Vec<&mut State<R, D, DOF, M, Sc>>, Vec<&K>) = tiles.iter_mut().map(|(sim, kernels)| (sim, &*kernels)).unzip();
+    let (mut sims, kernels): (Vec<&mut State<R, D, DOF, M, E, Sc>>, Vec<&K>) = tiles.iter_mut().map(|(sim, kernels)| (sim, &*kernels)).unzip();
     for sim in sims.iter_mut() {
         sim.time = cfg.start_time;
         sim.max_dt = cfg.max_dt;
@@ -10577,7 +10580,7 @@ where
         attach_configured_censuses(&mut sim.store, cfg)?;
     }
     // the tiles of one state with their places on the grid, as the checkpoint writer takes them
-    let write = |state: &[&State<R, D, DOF, M, Sc>], path: &str, meta: &Metadata| {
+    let write = |state: &[&State<R, D, DOF, M, E, Sc>], path: &str, meta: &Metadata| {
         let placed: Vec<_> = state.iter().copied().zip(offsets.iter().copied()).collect();
         write_tiled_checkpoint(&placed, &grid, path, meta).map_err(|e| checkpoint_write_error(path, e))
     };
@@ -10612,7 +10615,7 @@ where
     // the un-evolved state of a fresh run, under the run's start index
     if publishes_opening_checkpoint(cfg) {
         let initial = checkpoint_name(cfg, &checkpoint_tag(cfg, cadence.idx_width, time_width, sims[0].time, cfg.checkpoint_index));
-        let state: Vec<&State<R, D, DOF, M, Sc>> = sims.iter().map(|sim| &**sim).collect();
+        let state: Vec<&State<R, D, DOF, M, E, Sc>> = sims.iter().map(|sim| &**sim).collect();
         write(&state, &initial, &checkpoint_metadata(cfg, cfg.checkpoint_index))?;
         table.post_success(&format!("checkpoint {initial}  ({}, initial condition)", fmt_time_msg(cfg, sims[0].time)));
     }
@@ -10650,7 +10653,7 @@ where
     if let Some(failure) = failed_write {
         return Err(failure);
     }
-    let state: Vec<&State<R, D, DOF, M, Sc>> = sims.iter().map(|sim| &**sim).collect();
+    let state: Vec<&State<R, D, DOF, M, E, Sc>> = sims.iter().map(|sim| &**sim).collect();
     let (iteration, time) = (state[0].iteration, state[0].time);
     if guard.stop_requested() {
         let summary = format!("interrupted — {iteration} steps, t = {time:.4} · restart {}", checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Interrupted)));
@@ -10732,6 +10735,55 @@ macro_rules! gas_plane_tile {
     }};
 }
 
+/// one tile of the flat cartesian plane of an isothermal gas with its fields in `$sc`: two
+/// momentum components under one sound speed, each cell's row (rho, v1, v2) narrowed once from
+/// the double precision the config states it in, and the isothermal kernel set under the
+/// configured limiter, its pressure cs^2 rho derived by the recovery. `$owned` and `$flat` are
+/// those of `gas_plane_tile`
+macro_rules! isothermal_plane_tile {
+    ($cfg:expr, $prims:expr, $sc:ty, $whole:expr, $tile:expr, $owned:expr, $flat:expr) => {{
+        let cfg: &Config = $cfg;
+        let prims: &[Vec<f64>] = $prims;
+        let owned: Option<&OwnedRows> = $owned;
+        let flat: usize = $flat;
+        let whole: &WholeGrid<2> = $whole;
+        let tile: &symbi_sim::placement::PlacedTile<2> = $tile;
+        type State = symbi::sim::state::SimStateGeneric<IsoNewtonian, 2, 2, Cartesian, Isothermal<$sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, $sc>;
+        let n: [usize; 2] = whole.cells;
+        let total: usize = n.iter().product();
+        if owned.is_none() && prims.len() != total {
+            return Err(format!("prim_gen yielded {} cells, expected {total}", prims.len()));
+        }
+        let width = match owned {
+            Some(held) => held.row::<2>(flat, &[0; 2]).len(),
+            None => prims.first().map_or(0, |row| row.len()),
+        };
+        if width != 3 {
+            return Err(format!(
+                "field_precision = f32 with an isothermal plane of {width} primitive columns: single-precision isothermal fields hold the three columns (rho, v1, v2) of two momentum components; this combination runs in f64"
+            ));
+        }
+        let tile_lo = tile.offset;
+        let sim = State::build(IsoNewtonian, Isothermal { cs: cfg.cs as $sc }, Cartesian)
+            .placed(whole, tile)
+            .ghosts(ghost_width(cfg))
+            .cfl(cfg.cfl)
+            .timestepping(cfg.timestepping)
+            .allocate()
+            .map_err(|e| format!("allocate failed: {e:?}"))?
+            .set_initial_indexed(|idx, _x| {
+                let row: &[f64] = match owned {
+                    Some(held) => held.row::<2>(flat, &idx),
+                    None => &prims[global_lin(&tile_lo, &idx, &n)],
+                };
+                PrimG::<$sc, 2, IsoModel>::isothermal(Density(row[0] as $sc), Tensor::new([row[1] as $sc, row[2] as $sc]))
+            })
+            .build();
+        let kernels = sim.substrate().theta(build_theta(cfg));
+        (sim, kernels)
+    }};
+}
+
 /// one single-precision magnetized run: every tile's state from the builder every magnetized
 /// run uses, each with the kernel set of its regime under the configured limiter, solver and CT
 /// method, and the grid march over the tiles with the run's checkpoints. one device is one tile
@@ -10776,14 +10828,18 @@ fn single_precision_run(cfg: &Config, prims: &[Vec<f64>], bufs: &[Vec<f64>]) -> 
         };
     }
     macro_rules! gas_plane {
-        ($regime:ident) => {{
+        ($regime:ident) => {
+            gas_plane!(@tiles |whole, place| gas_plane_tile!(cfg, prims, $regime, f32, whole, place, None, 0))
+        };
+        (@tiles |$whole:ident, $place:ident| $tile:expr) => {{
             let whole = whole_grid::<2>(cfg);
             let partition = tile_partition(whole.cells, cfg)?;
             let counts = partition.counts();
             let mut tiles = Vec::with_capacity(partition.n_tiles());
             for flat in 0..partition.n_tiles() {
                 let place = whole.place(&partition, symbi::sim::decomp::unflatten(flat, counts));
-                tiles.push(gas_plane_tile!(cfg, prims, $regime, f32, &whole, &place, None, 0));
+                let ($whole, $place) = (&whole, &place);
+                tiles.push($tile);
             }
             let ng = tiles[0].0.geom.ng;
             let schedule = symbi::sim::decomp::Schedule::derive(counts, ng, &chart_topology(cfg, &whole, counts));
@@ -10799,6 +10855,8 @@ fn single_precision_run(cfg: &Config, prims: &[Vec<f64>], bufs: &[Vec<f64>]) -> 
         // and no staggered field on the march the magnetized states take
         ("newtonian", "minkowski") if cfg.dims == 2 => gas_plane!(Newtonian),
         ("rhd", "minkowski") if cfg.dims == 2 => gas_plane!(Rhd),
+        // the flat plane of an isothermal gas, its pressure derived by the kernels
+        ("isothermal", "minkowski") if cfg.dims == 2 => gas_plane!(@tiles |whole, place| isothermal_plane_tile!(cfg, prims, f32, whole, place, None, 0)),
         (other, _) => Err(format!("field_precision = f32 with the {other} regime runs in f64")),
     }
 }
@@ -15920,12 +15978,28 @@ fn run_worker_process(
                 Err(format!("field_precision = f32 on launched workers with the {} regime in {} dimensions runs in f64", cfg.regime, $other))
             };
         }
+        // the flat plane of an isothermal gas: each tile from the builder the one-host run uses
+        macro_rules! narrow_isothermal_plane {
+            (2) => {{
+                let mut tiles = Vec::with_capacity(mine.len());
+                for &flat in &mine {
+                    let place = whole.place(&partition, unflatten(flat, counts));
+                    tiles.push(isothermal_plane_tile!(cfg, prims, f32, &whole, &place, owned, flat));
+                }
+                let built = build_clock.elapsed();
+                grid_worker_session(cfg, launch, fault, drained, built, &partition, placement, &topology, me, &mine, &offsets, tiles)
+            }};
+            ($other:tt) => {
+                Err(format!("field_precision = f32 on launched workers with the isothermal regime in {} dimensions runs in f64", $other))
+            };
+        }
         return match (cfg.regime.as_str(), cfg.spacetime.as_str()) {
             ("rmhd", "minkowski") => narrow_tiles!(Rmhd, Rmhd, Cartesian, Cartesian),
             ("nmhd", "minkowski") => narrow_tiles!(NewtonianMhd, NewtonianMhd, Cartesian, Cartesian),
             ("rmhd", "schwarzschild_ks") => narrow_box!($d),
             ("newtonian", "minkowski") => narrow_plane!(Newtonian, $d),
             ("rhd", "minkowski") => narrow_plane!(Rhd, $d),
+            ("isothermal", "minkowski") => narrow_isothermal_plane!($d),
             (regime, spacetime) => Err(format!("field_precision = f32 on launched workers with the {regime} regime on the {spacetime} spacetime runs in f64")),
         };
     }
@@ -16740,7 +16814,7 @@ where
 /// run's checkpoints written through the coordinator in the fields' precision, and the state a
 /// halted march leaves published as crashed
 #[allow(clippy::too_many_arguments)]
-fn grid_worker_session<R, G, K, Sc, const D: usize, const DOF: usize>(
+fn grid_worker_session<R, G, E, K, Sc, const D: usize, const DOF: usize>(
     cfg: &Config,
     launch: &WorkerLaunch,
     fault: LaunchFault,
@@ -16752,12 +16826,12 @@ fn grid_worker_session<R, G, K, Sc, const D: usize, const DOF: usize>(
     me: symbi_fabric::WorkerId,
     mine: &[usize],
     offsets: &[[isize; D]],
-    mut tiles: Vec<(symbi::sim::state::SimStateGeneric<R, D, DOF, G, EosSelect<Sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, Sc>, K)>,
+    mut tiles: Vec<(symbi::sim::state::SimStateGeneric<R, D, DOF, G, E, symbi::symbi_xpu::DefaultSpace, DefaultMemory, Sc>, K)>,
 ) -> Result<(), String>
 where
     R: Regime<Sc, D, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF> + Copy,
     G: symbi_geometry::Metric<Sc, D> + symbi_geometry::Metric<Sc, DOF> + Copy,
-    EosSelect<Sc>: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy,
     K: KernelSet<D, DOF, DefaultMemory, Sc>,
     Sc: symbi_sim::distributed_checkpoint::BlockScalar,
     <R as Regime<Sc, DOF>>::Cons: symbi_hydro::state::SeedableCons<Sc, DOF>,
