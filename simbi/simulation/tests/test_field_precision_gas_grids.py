@@ -6,9 +6,10 @@
 # line, one momentum component, 96 cells, stated as a function of one cell's
 # global index.
 # in each precision
-# - the opening file of the run on the whole grid stores, in every cell and
-#   every primitive column, the cell function's value at the cell's global
-#   index narrowed once to the precision
+# - the opening file of the run on the whole grid stores, in every cell, the
+#   cell function's density at the cell's global index narrowed once to the
+#   precision, and its velocity and pressure as the recovery returns them
+#   from that row, within a few roundings of the precision
 # - the run reaches its end time, stores every field dataset in its precision
 #   with a finite positive density and pressure in every cell, moves every
 #   momentum component, and holds the total mass, summed in f64 from the
@@ -222,18 +223,27 @@ def _stated(name: str, script: Path) -> np.ndarray:
 
 
 @pytest.mark.parametrize("name,precision", EACH)
-def test_the_opening_file_stores_the_cell_function_narrowed_once(scripts, wholes, name: str, precision: str) -> None:
+def test_the_opening_file_stores_the_cell_function_in_every_column(scripts, wholes, name: str, precision: str) -> None:
     stated, initial = _stated(name, scripts[name]), _opening(wholes[name, precision])
     _, primitive = _columns(name)
     assert stated.shape[0] == len(primitive), f"{name}: the cell function states {stated.shape[0]} columns"
+    eps = float(np.finfo(DTYPE[precision]).eps)
     for column, want in zip(primitive, stated):
         assert np.ptp(want) > 0.05, f"{name}: the stated {column} is uniform; a dropped column would pass"
         if len(CASES[name].cells) == 3:
             assert np.ptp(want, axis=0).max() > 0.05 or column in ("v1",), f"{name}: the stated {column} is uniform along the third axis"
         got = _column(name, initial, column)
         narrowed = want.astype(DTYPE[precision]).astype(np.float64)
-        at = np.unravel_index(int(np.abs(got - narrowed).argmax()), got.shape)
-        assert np.array_equal(got, narrowed), f"{name} {precision}: the stored {column} leaves the cell function at {at}: {got[at]} against {narrowed[at]}"
+        apart = np.abs(got - narrowed) / np.abs(narrowed).max()
+        at = np.unravel_index(int(apart.argmax()), got.shape)
+        print(f"GAS GRID {name} {precision}: the stored {column} stands {apart[at] / eps:.2f} epsilon from the cell function at {at}")
+        # the density is stored as stated. the file's velocity and pressure are the ones the
+        # recovery returns from the conserved state built of the row, m / rho and
+        # (gamma - 1)(e - m^2 / 2 rho): a few roundings of the precision, 0.83 epsilon of the
+        # column's scale at most on the line. 8 epsilon bounds them, where a dropped or misplaced
+        # column stands 0.05 away
+        bound = 0.0 if column == "rho" else 8.0 * eps
+        assert apart[at] <= bound, f"{name} {precision}: the stored {column} leaves the cell function at {at}: {got[at]} against {narrowed[at]}"
 
 
 @pytest.mark.parametrize("name,precision", EACH)
