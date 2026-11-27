@@ -22,6 +22,9 @@
 # upper tile's faces, the weights of a tile evaluated at the grid's origin,
 # leaves roundoff by orders of magnitude. on the flat spacetime every weight
 # is one and that check is blind, which is why the massive arm carries it.
+# a stage of the massive box rejected on one of two workers is replayed by both,
+# in each precision, to the bits of the clean launch whose step is capped at
+# the replay's timestep.
 # a spinning hole on single-precision workers is refused by name.
 #
 # run: pytest -m simulation simbi/simulation/tests/test_field_precision_curved_launch.py
@@ -36,7 +39,7 @@ import pytest
 
 from simbi.simulation.tests import parity_harness as ph
 from simbi.simulation.tests.test_field_precision import CURVED
-from simbi.simulation.tests.test_field_precision_launch import DTYPE, FLAGS, _clock, _fields, _only, _reports, _same, _scheduled
+from simbi.simulation.tests.test_field_precision_launch import DTYPE, FLAGS, REJECTED_STEP, _clock, _fields, _injected, _only, _reports, _same, _scheduled
 from simbi.simulation.tests.test_launch import bounded_processes  # noqa: F401  the autouse process guard
 
 pytestmark = [pytest.mark.simulation, ph.cpu_only]
@@ -162,3 +165,28 @@ def test_single_precision_workers_refuse_the_spinning_hole_by_name(tmp_path: Pat
     assert done.returncode != 0, f"the launch was admitted:\n{said[-1500:]}"
     assert "the kerr_ks spacetime" in said and "runs in f64" in said, said[-2000:]
     assert not list(out.glob("*.h5")) if out.exists() else True, f"a refused launch wrote {sorted(p.name for p in out.glob('*.h5'))}"
+
+
+@pytest.mark.parametrize("precision", ["f64", "f32"])
+def test_a_rejected_stage_of_the_schwarzschild_box_is_replayed_to_the_capped_clean_launch(tmp_path: Path, curved, precision: str) -> None:
+    """the launch stops after the step whose last stage one worker rejects. both workers count the
+    rejection, the replay runs on a reduced timestep, and the fields, the staggered faces and the
+    clock equal the clean launch whose step is capped at that timestep, which no rollback touched"""
+    script, steps, alone = curved[0]["hole"], REJECTED_STEP + 1, (1, 1, 1)
+    clean = _injected(script, tmp_path / "clean", precision, 1, None, shape=alone)
+    assert clean.reports() == {0: (steps, 0)}, f"{precision}: (steps, rejections) per worker {clean.reports()}"
+    one = _injected(script, tmp_path / "one", precision, 1, f"reject:0:{REJECTED_STEP}:1", shape=alone)
+    assert one.reports() == {0: (steps, 1)}, f"{precision}: (steps, rejections) per worker {one.reports()}"
+    assert all(data.dtype == DTYPE[precision] for data in _fields(one.final).values()), f"{precision}: the replayed run stores another precision"
+    with h5py.File(one.final, "r") as fr, h5py.File(clean.final, "r") as fc:
+        accepted = float(fr["level_0"].attrs["dt"])
+        assert accepted < float(fc["level_0"].attrs["dt"]), f"{precision}: the rejection left the timestep unreduced; the replay is never exercised"
+    a, b = _fields(clean.final), _fields(one.final)
+    assert any(a[name].tobytes() != b[name].tobytes() for name in a), f"{precision}: the rejection left the run unchanged; the gate is vacuous"
+    capped = _injected(script, tmp_path / "capped", precision, 1, f"cap:{REJECTED_STEP}:{int(np.float64(accepted).view(np.uint64))}", shape=alone)
+    assert capped.reports() == {0: (steps, 0)}, f"{precision}: the capped control rejected a step"
+    _same(one.final, capped.final, f"{precision}: one worker, a rejected stage against the capped clean launch")
+    two = _injected(script, tmp_path / "two", precision, 2, f"reject:1:{REJECTED_STEP}:1", cuts=[[CUT], [], []])
+    assert two.reports() == {w: (steps, 1) for w in range(2)}, f"{precision}: (steps, rejections) per worker {two.reports()}: a worker kept out of the rollback"
+    _same(two.final, capped.final, f"{precision}: two workers, a rejected stage against the capped clean launch")
+

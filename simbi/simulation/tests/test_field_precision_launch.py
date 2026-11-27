@@ -29,6 +29,10 @@
 # cut at column 70 lies inside one worker, and resumed under another, where
 # those two tiles share a worker and the cut at column 70 crosses the link; the
 # chain whole grid -> first map -> second map ends on the whole grid's bits.
+# a stage rejected on one worker is replayed by every worker, in each precision,
+# to the bits of the clean launch whose step is capped at the replay's
+# timestep, on one worker and on three uneven ones; the files of the
+# single-precision arm hold f32 fields and staggered faces.
 #
 # run: pytest -m simulation simbi/simulation/tests/test_field_precision_launch.py
 # =============================================================================
@@ -304,3 +308,39 @@ def test_a_worker_holding_another_precision_is_refused_at_the_handshake(tmp_path
     assert sorted(exits) == [0, 1] and all(code != 0 for code in exits.values()), f"the workers exited {exits}:\n{said[-2000:]}"
     assert not list(out.glob("*.h5")) if out.exists() else True, f"mismatched workers wrote {sorted(p.name for p in out.glob('*.h5'))}"
     assert "SIMBI launch fields" not in said, "a worker of the mismatched pair marched"
+
+
+REJECTED_STEP = 3
+
+
+def _injected(script: Path, out: Path, precision: str, workers: int, inject: str | None, cuts=None, shape=None) -> ph.Launch:
+    """the streams launched to the step after the rejected one under the injected fault when given"""
+    args = ["--max-steps", str(REJECTED_STEP + 1), "--checkpoint-interval", "1e9", *FLAGS[precision]]
+    return ph.launch(script, out, workers, cuts=cuts, shape=shape, args=args, env=ph.environment(inject), timeout=900)
+
+
+@pytest.mark.parametrize("precision", ["f64", "f32"])
+def test_a_rejected_stage_is_replayed_in_each_precision_to_the_capped_clean_launch(tmp_path: Path, shock, precision: str) -> None:
+    """the launch stops after the step whose last stage one worker rejects. every worker counts
+    the rejection, the replay runs on a reduced timestep, and the fields, the staggered faces and
+    the clock equal the clean launch whose step is capped at that timestep, which no rollback
+    touched"""
+    script, _ = shock
+    steps = REJECTED_STEP + 1
+    clean = _injected(script, tmp_path / "clean", precision, 1, None, shape=(1, 1))
+    assert clean.reports() == {0: (steps, 0)}, f"{precision}: (steps, rejections) per worker {clean.reports()}"
+    one = _injected(script, tmp_path / "one", precision, 1, f"reject:0:{REJECTED_STEP}:1", shape=(1, 1))
+    assert one.reports() == {0: (steps, 1)}, f"{precision}: (steps, rejections) per worker {one.reports()}"
+    assert all(data.dtype == DTYPE[precision] for data in _fields(one.final).values()), f"{precision}: the replayed run stores another precision"
+    with h5py.File(one.final, "r") as fr, h5py.File(clean.final, "r") as fc:
+        accepted = float(fr["level_0"].attrs["dt"])
+        assert accepted < float(fc["level_0"].attrs["dt"]), f"{precision}: the rejection left the timestep unreduced; the replay is never exercised"
+    a, b = _fields(clean.final), _fields(one.final)
+    assert any(a[name].tobytes() != b[name].tobytes() for name in a), f"{precision}: the rejection left the run unchanged; the gate is vacuous"
+    capped = _injected(script, tmp_path / "capped", precision, 1, f"cap:{REJECTED_STEP}:{int(np.float64(accepted).view(np.uint64))}", shape=(1, 1))
+    assert capped.reports() == {0: (steps, 0)}, f"{precision}: the capped control rejected a step"
+    _same(one.final, capped.final, f"{precision}: one worker, a rejected stage against the capped clean launch")
+    three = _injected(script, tmp_path / "three", precision, 3, f"reject:1:{REJECTED_STEP}:1", cuts=[[70, CUT], []])
+    assert three.reports() == {w: (steps, 1) for w in range(3)}, f"{precision}: (steps, rejections) per worker {three.reports()}: a worker kept out of the rollback"
+    _same(three.final, capped.final, f"{precision}: three uneven workers, a rejected stage against the capped clean launch")
+
