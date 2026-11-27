@@ -10426,9 +10426,9 @@ fn single_precision_refusal(cfg: &Config) -> Option<String> {
         "newtonian" | "rhd" if cfg.dims == 2 && cfg.spacetime == "minkowski" => {}
         // the newtonian gas on the flat line and in the flat box
         "newtonian" if matches!(cfg.dims, 1 | 3) && cfg.spacetime == "minkowski" => {}
-        // the flat plane of an isothermal gas under one sound speed
-        "isothermal" if cfg.dims == 2 && cfg.spacetime == "minkowski" && !cfg.locally_isothermal => {}
-        "isothermal" if cfg.locally_isothermal => return named("a locally isothermal closure"),
+        // the flat plane of an isothermal gas, under one sound speed or under the sound speed
+        // its rows state cell by cell
+        "isothermal" if cfg.dims == 2 && cfg.spacetime == "minkowski" => {}
         gas @ ("newtonian" | "rhd" | "isothermal") => return named(&format!("the {gas} regime on the {} spacetime in {} dimensions", cfg.spacetime, cfg.dims)),
         other => return named(&format!("the {other} regime")),
     }
@@ -10745,9 +10745,10 @@ macro_rules! gas_tile {
 }
 
 /// one tile of the flat cartesian plane of an isothermal gas with its fields in `$sc`: two
-/// momentum components under one sound speed, each cell's row (rho, v1, v2) narrowed once from
-/// the double precision the config states it in, and the isothermal kernel set under the
-/// configured limiter, its pressure cs^2 rho derived by the recovery. `$owned` and `$flat` are
+/// momentum components, each cell's row (rho, v1, v2) narrowed once from the double precision
+/// the config states it in, and the isothermal kernel set under the configured limiter, its
+/// pressure cs^2 rho derived by the recovery. the sound speed is the configured one, or under a
+/// locally isothermal closure the one each row's fourth column, the cell's pressure, states. `$owned` and `$flat` are
 /// those of `gas_tile`
 macro_rules! isothermal_plane_tile {
     ($cfg:expr, $prims:expr, $sc:ty, $whole:expr, $tile:expr, $owned:expr, $flat:expr) => {{
@@ -10767,10 +10768,15 @@ macro_rules! isothermal_plane_tile {
             Some(held) => held.row::<2>(flat, &[0; 2]).len(),
             None => prims.first().map_or(0, |row| row.len()),
         };
-        if width != 3 {
+        // a locally isothermal row closes with the cell's pressure, the source of its sound speed
+        let want = if cfg.locally_isothermal { 4 } else { 3 };
+        if width != want {
             return Err(format!(
-                "field_precision = f32 with an isothermal plane of {width} primitive columns: single-precision isothermal fields hold the three columns (rho, v1, v2) of two momentum components; this combination runs in f64"
+                "field_precision = f32 with an isothermal plane of {width} primitive columns: single-precision isothermal fields hold the columns (rho, v1, v2) of two momentum components, and the local pressure after them under a locally isothermal closure, {want} here; this combination runs in f64"
             ));
+        }
+        if cfg.locally_isothermal && owned.is_some() {
+            return Err("a locally isothermal tile continues its sound speed into the halo from the whole grid's rows; this worker holds the rows of its own cells alone".to_string());
         }
         let tile_lo = tile.offset;
         let sim = State::build(IsoNewtonian, Isothermal { cs: cfg.cs as $sc }, Cartesian)
@@ -10789,6 +10795,22 @@ macro_rules! isothermal_plane_tile {
             })
             .build();
         let kernels = sim.substrate().theta(build_theta(cfg));
+        if cfg.locally_isothermal {
+            // the closure cs^2 = p / rho of every allocated cell, from the whole grid's row at the
+            // cell's global index, a halo cell beyond the grid taking the nearest cell of the
+            // grid: the quotient formed in the rows' double precision and narrowed once. the
+            // field is fixed over the run, so the kernels and the stored closure hold it from here
+            let ilo: [isize; 2] = std::array::from_fn(|ax| sim.geom.interior.spaces[ax].lo);
+            for c in sim.geom.allocated.iter() {
+                let g: [isize; 2] = std::array::from_fn(|ax| (c[ax] - ilo[ax] + tile_lo[ax] as isize).clamp(0, n[ax] as isize - 1));
+                let row = &prims[global_lin::<2>(&[0; 2], &g, &n)];
+                let cs2 = (row[3] / row[0]) as $sc;
+                kernels.cs2.set(c, cs2);
+                if let Some(held) = sim.fields.cs2.as_ref() {
+                    held.set(c, cs2);
+                }
+            }
+        }
         (sim, kernels)
     }};
 }
