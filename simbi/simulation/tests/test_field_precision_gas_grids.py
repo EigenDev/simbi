@@ -2,9 +2,13 @@
 # test_field_precision_gas_grids.py
 #
 # single-precision fields on a newtonian ideal gas off the plane, through
-# `simbi run` and `simbi launch`: a smooth periodic state on the flat cartesian
-# line, one momentum component, 96 cells, stated as a function of one cell's
-# global index.
+# `simbi run` and `simbi launch`, each state smooth, periodic and stated as a
+# function of one cell's global index on the flat cartesian grid:
+# - the line: one momentum component, 96 cells
+# - the box: 24 by 16 by 12 cells, three momentum components, every one
+#   nonzero, every column but the first velocity varying along the third axis
+#   and the first across it; its workers and its tiles are cut across the
+#   third axis
 # in each precision
 # - the opening file of the run on the whole grid stores, in every cell, the
 #   cell function's density at the cell's global index narrowed once to the
@@ -87,6 +91,19 @@ LINE = HEAD + '''
         x = (ii + 0.5) / self.resolution
         return (1.0 + 0.3 * math.sin(TAU * x), 0.4 * math.cos(TAU * x) + 0.1, 1.0 + 0.2 * math.cos(2.0 * TAU * x))
 '''
+BOX = HEAD + '''
+    resolution: Annotated[tuple[int, int, int], ProblemParam((24, 16, 12), cli=True, description="grid resolution")]
+    bounds: Annotated[list[tuple[float, float]], ProblemParam([(0.0, 1.0), (0.0, 1.0), (0.0, 1.0)], description="domain boundaries")]
+
+    def cell_state(self, ii: int, jj: int, kk: int) -> tuple[float, float, float, float, float]:
+        x, y, z = ((index + 0.5) / cells for index, cells in zip((ii, jj, kk), self.resolution))
+        rho = 1.0 + 0.2 * math.sin(TAU * x) * math.cos(TAU * y) + 0.15 * math.sin(TAU * z)
+        vx = 0.3 * math.cos(TAU * y) + 0.1
+        vy = 0.3 * math.sin(TAU * z) - 0.05
+        vz = 0.35 * math.sin(TAU * x) + 0.2 * math.cos(TAU * z) + 0.15
+        pre = 1.0 + 0.1 * math.sin(TAU * (y + z))
+        return (rho, vx, vy, vz, pre)
+'''
 
 
 @dataclass(frozen=True)
@@ -116,6 +133,10 @@ class Case:
 CASES = {
     # three uneven workers of 28, 32 and 36 cells; four uneven tiles
     "line": Case(LINE, (96,), [[28, 60]], [28, 32, 36], {"first": [[19, 40, 70]], "second": [[30, 50, 81]]}, 1),
+    # four uneven workers cut along the first and the third axis, the first axis fastest in the
+    # worker order: 10 or 14 columns by 16 rows by 7 or 5 layers. four uneven tiles cut the same
+    # way at other cells, and the resumed placement cut along the second and the third
+    "box": Case(BOX, (24, 16, 12), [[10], [], [7]], [10 * 16 * 7, 14 * 16 * 7, 10 * 16 * 5, 14 * 16 * 5], {"first": [[9], [], [5]], "second": [[], [11], [8]]}, 2),
 }
 PRECISIONS = ("f64", "f32")
 EACH = [(name, precision) for name in CASES for precision in PRECISIONS]
@@ -231,7 +252,9 @@ def test_the_opening_file_stores_the_cell_function_in_every_column(scripts, whol
     for column, want in zip(primitive, stated):
         assert np.ptp(want) > 0.05, f"{name}: the stated {column} is uniform; a dropped column would pass"
         if len(CASES[name].cells) == 3:
-            assert np.ptp(want, axis=0).max() > 0.05 or column in ("v1",), f"{name}: the stated {column} is uniform along the third axis"
+            # storage order: the third axis first
+            assert np.ptp(want, axis=0).max() > 0.05 or column == "v1", f"{name}: the stated {column} is uniform along the third axis"
+            assert np.abs(want).min() > 0.0 or column not in ("v1", "v2", "v3"), f"{name}: the stated {column} vanishes somewhere"
         got = _column(name, initial, column)
         narrowed = want.astype(DTYPE[precision]).astype(np.float64)
         apart = np.abs(got - narrowed) / np.abs(narrowed).max()
