@@ -2663,6 +2663,11 @@ fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool, reduced: 
         // newtonian gas is built from
         "rhd" if cfg.coord_system == "cartesian" && cfg.spacetime == "minkowski" => {}
         "rhd" => return Some("a relativistic gas on this chart and spacetime seeds from the whole grid's rows"),
+        // the isothermal gas under one sound speed on the flat cartesian plane: the closure
+        // reads the equation of state alone, so a tile's rows (rho, v1, v2) state its whole seed
+        "isothermal" if cfg.coord_system == "cartesian" && cfg.spacetime == "minkowski" && cfg.dims == 2 && !cfg.locally_isothermal => {}
+        "isothermal" if cfg.locally_isothermal => return Some("a locally isothermal closure continues its sound speed into the halo from the whole grid's rows"),
+        "isothermal" => return Some("an isothermal gas on this chart, spacetime and dimension seeds from the whole grid's rows"),
         "nmhd" | "rmhd" => {
             if !facewise {
                 return Some("the config states its magnetic field as iterators over the whole grid");
@@ -2673,7 +2678,7 @@ fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool, reduced: 
                 _ => return Some("a magnetized run on this chart and spacetime seeds from the whole grid's faces"),
             }
         }
-        _ => return Some("a regime beyond newtonian and flat relativistic hydro and adiabatic mhd"),
+        _ => return Some("a regime beyond newtonian, flat relativistic and flat isothermal hydro and adiabatic mhd"),
     }
     if cfg.refinement_enabled {
         return Some("a refined run: its levels seed from the whole grid's rows");
@@ -15616,8 +15621,12 @@ fn run_worker_process(
                     .allocate()
                     .map_err(|e| format!("tile {flat} allocate: {e:?}"))?
                     .set_initial_indexed(|idx, _x| {
-                        let lin = global_lin::<$d>(&tile_lo, &idx, &n);
-                        let row = &prims[lin];
+                        // the cell's row: from the rows of this tile's own cells, or from the
+                        // whole grid's rows at the cell's global index
+                        let row: &[f64] = match owned {
+                            Some(held) => held.row::<$d>(flat, &idx),
+                            None => &prims[global_lin::<$d>(&tile_lo, &idx, &n)],
+                        };
                         PrimG::<f64, $dof, IsoModel>::isothermal(Density(row[0]), Tensor::new(std::array::from_fn(|k| row[1 + k])))
                     })
                     .build();
