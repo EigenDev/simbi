@@ -10398,7 +10398,7 @@ fn field_precision_of(cfg: &Config) -> Result<FieldPrecision, String> {
 /// MHD) on one host grid of a flat cartesian box or the cartesian kerr-schild box, or the
 /// newtonian ideal gas on the flat cartesian plane, with no side-car held in double precision.
 fn single_precision_refusal(cfg: &Config) -> Option<String> {
-    let named = |what: &str| Some(format!("field_precision = f32 with {what}: single-precision fields run on an unrefined host grid of a magnetized ideal gas or of the flat newtonian plane, whole, cut into in-process tiles or held by launched workers; this combination runs in f64"));
+    let named = |what: &str| Some(format!("field_precision = f32 with {what}: single-precision fields run on an unrefined host grid of a magnetized ideal gas or of the flat plane of a newtonian or special-relativistic gas, whole, cut into in-process tiles or held by launched workers; this combination runs in f64"));
     if cfg!(feature = "gpu") {
         let opted = std::env::var(SINGLE_PRECISION_DEVICE_SWITCH).is_ok_and(|v| v == "1");
         if let Some(refusal) = device_precision_refusal(&cfg.regime, cfg.dims, &cfg.spacetime, cfg.n_gpus, opted) {
@@ -10411,9 +10411,10 @@ fn single_precision_refusal(cfg: &Config) -> Option<String> {
     }
     match cfg.regime.as_str() {
         "rmhd" | "nmhd" => {}
-        // the gas the march carries beside the magnetized states: the flat newtonian plane
-        "newtonian" if cfg.dims == 2 && cfg.spacetime == "minkowski" => {}
-        "newtonian" => return named(&format!("the newtonian regime on the {} spacetime in {} dimensions", cfg.spacetime, cfg.dims)),
+        // the gas the march carries beside the magnetized states: the flat plane of a newtonian
+        // or of a special-relativistic gas
+        "newtonian" | "rhd" if cfg.dims == 2 && cfg.spacetime == "minkowski" => {}
+        gas @ ("newtonian" | "rhd") => return named(&format!("the {gas} regime on the {} spacetime in {} dimensions", cfg.spacetime, cfg.dims)),
         other => return named(&format!("the {other} regime")),
     }
     if cfg.coord_system != "cartesian" {
@@ -10675,21 +10676,21 @@ where
     Ok(diagnostics)
 }
 
-/// one tile of the flat cartesian newtonian plane with its fields in `$sc`: an ideal gas of two
+/// one tile of the flat cartesian plane of the gas regime `$regime` with its fields in `$sc`: an ideal gas of two
 /// momentum components, each cell's row (rho, v1, v2, pre) narrowed once from the double
 /// precision the config states it in, and the kernel set of a gas run under the configured
 /// limiter, reconstruction and solver. `$owned` holds the rows a worker evaluated for its own
 /// tiles, the tile's under the whole-grid tile number `$flat`; without it the tile reads its
 /// part of the whole grid's rows
 macro_rules! gas_plane_tile {
-    ($cfg:expr, $prims:expr, $sc:ty, $whole:expr, $tile:expr, $owned:expr, $flat:expr) => {{
+    ($cfg:expr, $prims:expr, $regime:ident, $sc:ty, $whole:expr, $tile:expr, $owned:expr, $flat:expr) => {{
         let cfg: &Config = $cfg;
         let prims: &[Vec<f64>] = $prims;
         let owned: Option<&OwnedRows> = $owned;
         let flat: usize = $flat;
         let whole: &WholeGrid<2> = $whole;
         let tile: &symbi_sim::placement::PlacedTile<2> = $tile;
-        type State = symbi::sim::state::SimStateGeneric<Newtonian, 2, 2, Cartesian, EosSelect<$sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, $sc>;
+        type State = symbi::sim::state::SimStateGeneric<$regime, 2, 2, Cartesian, EosSelect<$sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, $sc>;
         let n: [usize; 2] = whole.cells;
         let total: usize = n.iter().product();
         if owned.is_none() && prims.len() != total {
@@ -10701,11 +10702,11 @@ macro_rules! gas_plane_tile {
         };
         if width != 4 {
             return Err(format!(
-                "field_precision = f32 with a newtonian plane of {width} primitive columns: single-precision gas fields hold the four columns (rho, v1, v2, pre) of two momentum components; this combination runs in f64"
+                "field_precision = f32 with a gas plane of {width} primitive columns: single-precision gas fields hold the four columns (rho, v1, v2, pre) of two momentum components; this combination runs in f64"
             ));
         }
         let tile_lo = tile.offset;
-        let sim = State::build(Newtonian, host_eos_in::<$sc>(cfg), Cartesian)
+        let sim = State::build($regime, host_eos_in::<$sc>(cfg), Cartesian)
             .placed(whole, tile)
             .ghosts(ghost_width(cfg))
             .cfl(cfg.cfl)
@@ -10720,7 +10721,7 @@ macro_rules! gas_plane_tile {
                 Prim::adiabatic(Density(row[0] as $sc), Tensor::new([row[1] as $sc, row[2] as $sc]), Pressure(row[3] as $sc))
             })
             .build();
-        let settings = KernelSettings::of(cfg, <Newtonian as Regime<$sc, 2>>::SPEC);
+        let settings = KernelSettings::of(cfg, <$regime as Regime<$sc, 2>>::SPEC);
         let kernels = gas_kernels(sim.substrate(), &settings, LevelRole::Root)?;
         (sim, kernels)
     }};
@@ -10769,26 +10770,30 @@ fn single_precision_run(cfg: &Config, prims: &[Vec<f64>], bufs: &[Vec<f64>]) -> 
             }
         };
     }
-    match (cfg.regime.as_str(), cfg.spacetime.as_str()) {
-        ("rmhd", "schwarzschild_ks") => single_precision_mhd!(cfg, prims, bufs, Rmhd, Rmhd, 3, SchwarzschildKSCartesian { mass }, SchwarzschildKSCartesian<f32>),
-        ("rmhd", "kerr_ks") => single_precision_mhd!(cfg, prims, bufs, Rmhd, Rmhd, 3, KerrKSCartesian { mass, spin }, KerrKSCartesian<f32>),
-        ("rmhd", _) => of_regime!(Rmhd, Rmhd),
-        ("nmhd", _) => of_regime!(NewtonianMhd, NewtonianMhd),
-        // the flat newtonian plane: a gas of two momentum components and no staggered field
-        // on the march the magnetized states take
-        ("newtonian", "minkowski") if cfg.dims == 2 => {
+    macro_rules! gas_plane {
+        ($regime:ident) => {{
             let whole = whole_grid::<2>(cfg);
             let partition = tile_partition(whole.cells, cfg)?;
             let counts = partition.counts();
             let mut tiles = Vec::with_capacity(partition.n_tiles());
             for flat in 0..partition.n_tiles() {
                 let place = whole.place(&partition, symbi::sim::decomp::unflatten(flat, counts));
-                tiles.push(gas_plane_tile!(cfg, prims, f32, &whole, &place, None, 0));
+                tiles.push(gas_plane_tile!(cfg, prims, $regime, f32, &whole, &place, None, 0));
             }
             let ng = tiles[0].0.geom.ng;
             let schedule = symbi::sim::decomp::Schedule::derive(counts, ng, &chart_topology(cfg, &whole, counts));
             run_grid_loop(tiles, tile_offsets(&partition), decomposed_grid::<2>(cfg, ng), &schedule, cfg)
-        }
+        }};
+    }
+    match (cfg.regime.as_str(), cfg.spacetime.as_str()) {
+        ("rmhd", "schwarzschild_ks") => single_precision_mhd!(cfg, prims, bufs, Rmhd, Rmhd, 3, SchwarzschildKSCartesian { mass }, SchwarzschildKSCartesian<f32>),
+        ("rmhd", "kerr_ks") => single_precision_mhd!(cfg, prims, bufs, Rmhd, Rmhd, 3, KerrKSCartesian { mass, spin }, KerrKSCartesian<f32>),
+        ("rmhd", _) => of_regime!(Rmhd, Rmhd),
+        ("nmhd", _) => of_regime!(NewtonianMhd, NewtonianMhd),
+        // the flat plane of a gas, newtonian or special-relativistic: two momentum components
+        // and no staggered field on the march the magnetized states take
+        ("newtonian", "minkowski") if cfg.dims == 2 => gas_plane!(Newtonian),
+        ("rhd", "minkowski") if cfg.dims == 2 => gas_plane!(Rhd),
         (other, _) => Err(format!("field_precision = f32 with the {other} regime runs in f64")),
     }
 }
@@ -15895,26 +15900,27 @@ fn run_worker_process(
                 Err(format!("field_precision = f32 on launched workers on the {} spacetime in {} dimensions runs in f64", cfg.spacetime, $other))
             };
         }
-        // the flat newtonian plane: each tile from the gas builder the one-host run uses
+        // the flat plane of a gas: each tile from the gas builder the one-host run uses
         macro_rules! narrow_plane {
-            (2) => {{
+            ($regime:ident, 2) => {{
                 let mut tiles = Vec::with_capacity(mine.len());
                 for &flat in &mine {
                     let place = whole.place(&partition, unflatten(flat, counts));
-                    tiles.push(gas_plane_tile!(cfg, prims, f32, &whole, &place, owned, flat));
+                    tiles.push(gas_plane_tile!(cfg, prims, $regime, f32, &whole, &place, owned, flat));
                 }
                 let built = build_clock.elapsed();
                 grid_worker_session(cfg, launch, fault, drained, built, &partition, placement, &topology, me, &mine, &offsets, tiles)
             }};
-            ($other:tt) => {
-                Err(format!("field_precision = f32 on launched workers with the newtonian regime in {} dimensions runs in f64", $other))
+            ($regime:ident, $other:tt) => {
+                Err(format!("field_precision = f32 on launched workers with the {} regime in {} dimensions runs in f64", cfg.regime, $other))
             };
         }
         return match (cfg.regime.as_str(), cfg.spacetime.as_str()) {
             ("rmhd", "minkowski") => narrow_tiles!(Rmhd, Rmhd, Cartesian, Cartesian),
             ("nmhd", "minkowski") => narrow_tiles!(NewtonianMhd, NewtonianMhd, Cartesian, Cartesian),
             ("rmhd", "schwarzschild_ks") => narrow_box!($d),
-            ("newtonian", "minkowski") => narrow_plane!($d),
+            ("newtonian", "minkowski") => narrow_plane!(Newtonian, $d),
+            ("rhd", "minkowski") => narrow_plane!(Rhd, $d),
             (regime, spacetime) => Err(format!("field_precision = f32 on launched workers with the {regime} regime on the {spacetime} spacetime runs in f64")),
         };
     }
