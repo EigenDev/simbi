@@ -233,7 +233,7 @@ fn each_precision_reaches_the_end_time_admissible_and_holds_the_mass_of_the_plan
     }
     println!("GAS PRECISION: single {} steps, double {} steps, largest relative density difference {worst:e} at cell {at}", narrow.iteration, wide.iteration);
     // provisional and specific to this fixture: sixteen f32 epsilon a step. one measurement
-    // stands behind it, 3.1e-7 after 37 steps, a twelfth of the bound; it is a regression
+    // stands behind it, 3.1e-7 after 37 steps against a bound of 7.1e-5; it is a regression
     // margin on this smooth plane and carries no general error estimate
     let bound = 16.0 * wide.iteration as f64 * f64::from(f32::EPSILON);
     assert!(worst <= bound, "the densities differ by {worst:e} at cell {at} against the provisional bound {bound:e}");
