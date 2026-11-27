@@ -2730,7 +2730,7 @@ where
 {
     evolve_scheduled_hooked(
         stores, kernels, schedule, devices, ts, start_time, t_final, interval, transport,
-        &mut |_, _, _, _| {}, on_checkpoint,
+        &mut |_, _, _, _| {}, &mut |_| ControlFlow::Continue(()), on_checkpoint,
     )
 }
 
@@ -3488,7 +3488,10 @@ where
     Err(format!("{} tiles whose wall sums round separately; these receipts are booked on one grid", stores.len()))
 }
 
-/// `evolve_scheduled` with a per-tile stage hook: the hook a stationary target's residual rides
+/// `evolve_scheduled` with a per-tile stage hook, the hook a stationary target's residual rides,
+/// and `on_primed`, called once with the tiles as the first step meets them: primitives
+/// recovered, physical ghosts filled and cut halos exchanged, every device drained. a `Break`
+/// from it ends the run before its first step
 #[allow(clippy::too_many_arguments)]
 pub fn evolve_scheduled_hooked<const D: usize, const DOF: usize, M, K, T, F>(
     stores: &mut [&mut FieldStore<D, DOF, M, f64>],
@@ -3501,6 +3504,7 @@ pub fn evolve_scheduled_hooked<const D: usize, const DOF: usize, M, K, T, F>(
     interval: u64,
     transport: &T,
     stage_hook: &mut TileStageHook<'_, D, DOF, M>,
+    on_primed: &mut dyn FnMut(&[&FieldStore<D, DOF, M, f64>]) -> ControlFlow<()>,
     mut on_checkpoint: F,
 ) -> crate::run_diagnostics::RunDiagnostics
 where
@@ -3614,6 +3618,11 @@ where
                 !err.is_err(),
                 "decomposed c2p failed on initial conditions (tile {i}): {err}"
             );
+        }
+        // the primed state is the one a host reader of the tiles sees
+        drain_devices::<M>(devices);
+        if on_primed(&sh).is_break() {
+            return crate::run_diagnostics::RunDiagnostics::default();
         }
     }
 

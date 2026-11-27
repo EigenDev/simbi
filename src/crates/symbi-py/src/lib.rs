@@ -7188,28 +7188,12 @@ where
         let kernels: Vec<_> = tiles.iter().map(|(_, k)| k).collect();
         symbi_sim::conservation_ledger::declare(symbi::sim::decomp::receipts_status(&stores, &kernels));
     }
-    // t=start initial condition. every device finishes its seeding before the staging reads.
-    if publishes_opening_checkpoint(cfg) {
-        // the initial checkpoint publishes the primitives the march starts from: recovered from the
-        // seeded conserved state on a fresh tile, the stored ones on a tile its checkpoint loaded,
-        // as the single grid's priming does
-        for (k, (s, kern)) in tiles.iter().enumerate() {
-            if !s.primitives_loaded {
-                symbi::symbi_xpu::with_device(devices[k], || kern.c2p(&**s));
-            }
-        }
-        symbi::sim::decomp::drain_devices::<Mem>(&devices);
-        let sh: Vec<_> = tiles.iter().map(|(s, _)| &**s).collect();
-        let tag = cadence.tag(cfg, cp_width, cfg.start_time, cfg.checkpoint_index);
-        let path = checkpoint_name(cfg, &tag);
-        match write_tiles(&sh, &path, cfg.checkpoint_index) {
-            Ok(io) => reporter.checkpoint_written(cfg, &path, cfg.start_time, io),
-            Err(msg) => {
-                reporter.fail(&msg);
-                return Err(msg);
-            }
-        }
-    }
+    // a fresh run publishes the state its first step meets, once the march has primed it:
+    // primitives recovered, physical ghosts filled and cut halos exchanged, as the single
+    // grid's opening checkpoint carries them
+    let opening = publishes_opening_checkpoint(cfg)
+        .then(|| checkpoint_name(cfg, &cadence.tag(cfg, cp_width, cfg.start_time, cfg.checkpoint_index)));
+    let opened: std::cell::Cell<Option<f64>> = std::cell::Cell::new(None);
 
     // the seam sample rides the plan, independent of the checkpoint guard above: a
     // fresh file (or a tail behind the resume clock) records the resume-clock sample
@@ -7281,7 +7265,25 @@ where
             1,
             &transport,
             &mut stage_hook,
+            &mut |sh| {
+                let Some(path) = opening.as_ref() else {
+                    return std::ops::ControlFlow::Continue(());
+                };
+                match write_tiles(sh, path, cfg.checkpoint_index) {
+                    Ok(io) => {
+                        opened.set(Some(io));
+                        std::ops::ControlFlow::Continue(())
+                    }
+                    Err(msg) => {
+                        *cp_error.borrow_mut() = Some(msg);
+                        std::ops::ControlFlow::Break(())
+                    }
+                }
+            },
             |iter, time, sh| {
+                if let (Some(path), Some(io)) = (opening.as_ref(), opened.take()) {
+                    reporter.checkpoint_written(cfg, path, cfg.start_time, io);
+                }
                 reporter.progress(iter, time);
                 // bounded march: stop at the `max_steps` root iteration (0 = unbounded), ahead of
                 // the cadence and the diagnostics as on the single grid; the final snapshot
@@ -7315,6 +7317,10 @@ where
         )
     };
 
+    // a march that ended before its first callback still reports the opening file it wrote
+    if let (Some(path), Some(io)) = (opening.as_ref(), opened.take()) {
+        reporter.checkpoint_written(cfg, path, cfg.start_time, io);
+    }
     if let Some(msg) = cp_error.into_inner() {
         reporter.fail(&msg);
         return Err(msg);

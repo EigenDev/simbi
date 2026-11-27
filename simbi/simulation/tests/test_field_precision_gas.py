@@ -17,8 +17,7 @@
 # - the whole grid's scheduled checkpoint resumes on three uneven workers and
 #   ends on the uninterrupted run's accepted step, clock and fields
 # - four uneven in-process tiles cut along both axes open and end on the bits
-#   of the whole grid (the opening file of the double-precision tiles over the
-#   plane's own cells, its stored halo being written ahead of the first fill), and their scheduled checkpoint resumes on four tiles
+#   of the whole grid, the stored halo of the opening file included, and their scheduled checkpoint resumes on four tiles
 #   cut at other cells and on the three workers to the uninterrupted run
 # - a stage rejected on one worker is replayed by every worker to the bits of
 #   the clean launch whose step is capped at the replay's timestep
@@ -107,12 +106,9 @@ def _fields(path: Path) -> dict[str, np.ndarray]:
     return {name: data for name, data in out.items() if name.startswith("conserved/") or "/primitives/" in name}
 
 
-def _same(got: Path, want: Path, label: str, own: bool = False) -> None:
-    """every field dataset and the clock, bit for bit; `own` compares the plane's own cells, the
-    stored rows less the halo around them"""
+def _same(got: Path, want: Path, label: str) -> None:
+    """every field dataset, the halo its rows store included, and the clock, bit for bit"""
     a, b = _fields(got), _fields(want)
-    if own:
-        a, b = ({name: _own(data) for name, data in side.items()} for side in (a, b))
     assert sorted(a) == sorted(b) and {"conserved/den", "conserved/m1", "conserved/m2", "conserved/nrg"} <= set(a), f"{label}: datasets {sorted(a)} against {sorted(b)}"
     for name in a:
         assert a[name].dtype == b[name].dtype and a[name].shape == b[name].shape, f"{label}: {name} is {a[name].dtype}{a[name].shape} against {b[name].dtype}{b[name].shape}"
@@ -209,9 +205,10 @@ def test_uneven_tiles_hold_the_gas_plane_and_their_checkpoint_resumes_under_anot
     whole, marks = _only(out, "*final*.h5"), _scheduled(out)
     done = _go("run", script, tmp_path / "tiles", *FLAGS[precision], tiles="first")
     assert "running 4 host tiles" in done.stderr, f"{precision}: the run names no tiles:\n{done.stderr[-1500:]}"
-    # the double-precision tiles publish their opening file ahead of their first halo fill, so
-    # its comparison covers the plane's own cells; every other file is compared halo and all
-    _same(_opening(tmp_path / "tiles"), _opening(out), f"{precision}: the opening state of four uneven tiles against the whole grid's", own=precision == "f64")
+    # the opening file holds the state the first step meets: the halo around the plane filled
+    opening = _fields(_opening(tmp_path / "tiles"))
+    assert all(np.isfinite(data).all() for data in opening.values()), f"{precision}: the tiles' opening file stores values that are not finite in {[n for n, d in opening.items() if not np.isfinite(d).all()]}"
+    _same(_opening(tmp_path / "tiles"), _opening(out), f"{precision}: the opening state of four uneven tiles against the whole grid's")
     _same(_only(tmp_path / "tiles", "*final*.h5"), whole, f"{precision}: four uneven tiles against the whole grid")
     handed = _scheduled(tmp_path / "tiles")
     assert len(handed) == 2, f"the tiles wrote {[p.name for p in handed]}"
