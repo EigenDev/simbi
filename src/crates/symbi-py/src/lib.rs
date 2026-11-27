@@ -2663,10 +2663,11 @@ fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool, reduced: 
         // newtonian gas is built from
         "rhd" if cfg.coord_system == "cartesian" && cfg.spacetime == "minkowski" => {}
         "rhd" => return Some("a relativistic gas on this chart and spacetime seeds from the whole grid's rows"),
-        // the isothermal gas under one sound speed on the flat cartesian plane: the closure
-        // reads the equation of state alone, so a tile's rows (rho, v1, v2) state its whole seed
-        "isothermal" if cfg.coord_system == "cartesian" && cfg.spacetime == "minkowski" && cfg.dims == 2 && !cfg.locally_isothermal => {}
-        "isothermal" if cfg.locally_isothermal => return Some("a locally isothermal closure continues its sound speed into the halo from the whole grid's rows"),
+        // the isothermal gas on the flat cartesian plane: a tile's rows (rho, v1, v2) state its
+        // whole seed under one sound speed, and under a locally isothermal closure the fourth
+        // column states each own cell's sound speed, whose halo the closure refresh carries
+        // across the cuts once
+        "isothermal" if cfg.coord_system == "cartesian" && cfg.spacetime == "minkowski" && cfg.dims == 2 => {}
         "isothermal" => return Some("an isothermal gas on this chart, spacetime and dimension seeds from the whole grid's rows"),
         "nmhd" | "rmhd" => {
             if !facewise {
@@ -3104,21 +3105,36 @@ macro_rules! lay_perturbation {
     }};
 }
 
-/// a locally isothermal tile's closure cs^2 = p / rho on every allocated cell, read from the whole
-/// grid's initial rows at the nearest whole-grid interior cell: the interior and the cut ghosts
-/// take their own cells' values and the physical ghosts the clamped continuation, the values the
-/// single grid holds at the same cells. the closure is fixed in time, so no exchange carries it.
+/// the whole-grid cell whose row closes the tile cell `c`: the cell itself inside the grid, and
+/// beyond a face of the grid the cell the single grid continues the closure from, the periodic
+/// image on an axis the domain closes into a ring and the nearest cell of the grid on any other.
+/// a halo cell across a cut lies inside the grid and takes its own row
+fn closure_row_cell<const D: usize>(c: [isize; D], interior_lo: [isize; D], tile_lo: [usize; D], whole: &WholeGrid<D>) -> [isize; D] {
+    std::array::from_fn(|ax| {
+        symbi_sim::state::closure_image(c[ax] - interior_lo[ax] + tile_lo[ax] as isize, 0, whole.cells[ax] as isize, whole.periodic(ax))
+    })
+}
+
+/// a locally isothermal tile's closure cs^2 = p / rho, the quotient of the last and first entries
+/// of a cell's row, handed to the kernels and to the stored closure. from the whole grid's rows
+/// every allocated cell takes the row of the cell `closure_row_cell` names, the values the single
+/// grid holds at the same cells; from the rows of the tile's own cells (`$owned`) each interior
+/// cell takes its own row and the closure refresh fills the halo before the first kernel
 macro_rules! seed_local_cs2 {
-    ($sim:expr, $sub:expr, $cfg:expr, $prims:expr, $tile_lo:expr, $n:expr, $d:literal) => {{
+    ($sim:expr, $sub:expr, $cfg:expr, $prims:expr, $owned:expr, $flat:expr, $tile_lo:expr, $n:expr, $grid:expr, $d:literal) => {{
         let cfg: &Config = $cfg;
         if cfg.locally_isothermal {
+            let owned: Option<&OwnedRows> = $owned;
             let ilo: [isize; $d] = std::array::from_fn(|ax| $sim.geom.interior.spaces[ax].lo);
-            for c in $sim.geom.allocated.iter() {
-                let g: [isize; $d] = std::array::from_fn(|ax| {
-                    (c[ax] - ilo[ax] + $tile_lo[ax] as isize).clamp(0, $n[ax] as isize - 1)
-                });
-                let row = &$prims[global_lin::<$d>(&[0; $d], &g, &$n)];
-                // the closure pressure is the row's last entry, after every velocity component
+            let cells = match owned {
+                Some(_) => $sim.geom.interior.clone(),
+                None => $sim.geom.allocated.clone(),
+            };
+            for c in cells.iter() {
+                let row: &[f64] = match owned {
+                    Some(held) => held.row::<$d>($flat, &std::array::from_fn(|ax| c[ax] - ilo[ax])),
+                    None => &$prims[global_lin::<$d>(&[0; $d], &closure_row_cell::<$d>(c, ilo, $tile_lo, $grid), &$n)],
+                };
                 let cs2 = row[row.len() - 1] / row[0];
                 $sub.cs2.set(c, cs2);
                 if let Some(dst) = $sim.fields.cs2.as_ref() {
@@ -3130,9 +3146,8 @@ macro_rules! seed_local_cs2 {
 }
 
 /// an isothermal MHD tile's closure cs^2 = p / rho on every allocated cell, read from the whole
-/// grid's initial rows (pressure in the fifth column) at the cell the single grid continues it
-/// from: the periodic image on an axis the domain closes into a ring, the nearest whole-grid
-/// interior cell otherwise. the closure is fixed in time, so no exchange carries it.
+/// grid's initial rows (pressure in the fifth column) at the cell `closure_row_cell` names. the
+/// closure is fixed in time, so no exchange carries it.
 macro_rules! seed_mhd_local_cs2 {
     ($sim:expr, $cfg:expr, $prims:expr, $tile_lo:expr, $n:expr, $grid:expr, $d:literal) => {{
         let cfg: &Config = $cfg;
@@ -3143,15 +3158,10 @@ macro_rules! seed_mhd_local_cs2 {
                     $prims[0].len()
                 ));
             }
-            let wraps: [bool; $d] = std::array::from_fn(|ax| $grid.periodic(ax));
             let ilo: [isize; $d] = std::array::from_fn(|ax| $sim.geom.interior.spaces[ax].lo);
             let cs2 = $sim.fields.cs2.as_ref().expect("the isothermal closure field exists on an energy-free regime");
             for c in $sim.geom.allocated.iter() {
-                let g: [isize; $d] = std::array::from_fn(|ax| {
-                    let whole = c[ax] - ilo[ax] + $tile_lo[ax] as isize;
-                    let cells = $n[ax] as isize;
-                    if wraps[ax] { whole.rem_euclid(cells) } else { whole.clamp(0, cells - 1) }
-                });
+                let g = closure_row_cell::<$d>(c, ilo, $tile_lo, $grid);
                 let row = &$prims[global_lin::<$d>(&[0; $d], &g, &$n)];
                 cs2.set(c, row[4] / row[0]);
             }
@@ -3516,6 +3526,13 @@ where
             level.state.continuous_tracers = None;
         }
         hier.restore_from_checkpoint(path)?;
+        // an unrefined locally isothermal grid's closure halo, rebuilt from the interior the file
+        // stores and taken by the kernels before their first pass
+        if cfg.locally_isothermal && hier.levels.len() == 1 {
+            let level = &hier.levels[0];
+            level.state.store.continue_isothermal_cs2_beyond_grid();
+            level.kernels.adopt_closure(&level.state.store);
+        }
         if hier.levels.len() > 1
             && hier.levels.iter().any(|level| {
                 level.state.tracers.is_some() || level.state.continuous_tracers.is_some()
@@ -5062,18 +5079,17 @@ const CLOSURE_ROOT_NG: usize = 2;
 
 /// a locally isothermal run's whole levels and its root's whole closure field, built as the single
 /// hierarchy builds them: cs^2 = p / rho over the root interior from the initial rows (pressure in
-/// column `pressure`), continued into the root's ghosts by `rule`'s own continuation. refused by
+/// column `pressure`), continued into the root's ghosts by `extend_closure_into_ghosts`. refused by
 /// name when the levels down to `deepest` need more temporary storage than `workers` sharing this
 /// host leave the run's budget
 fn whole_closure_root<const D: usize>(
     cfg: &Config,
     prims: &[Vec<f64>],
     pressure: usize,
-    rule: symbi::sim::refinement::closure_patch::ClosureRule,
     deepest: usize,
     workers: usize,
 ) -> Result<(Vec<symbi::sim::refinement::closure_patch::WholeLevel<D>>, Field<f64, D, DefaultMemory>), String> {
-    use symbi::sim::refinement::closure_patch::{ClosureRule, clamp_into_ghosts, closure_peak_bytes, whole_levels};
+    use symbi::sim::refinement::closure_patch::{closure_peak_bytes, whole_levels};
     let n: [usize; D] = std::array::from_fn(|ax| cfg.n_cells[ax]);
     let regions = refinement_regions_nd::<D>(&cfg.refinement_regions)?;
     let levels = whole_levels(
@@ -5101,10 +5117,7 @@ fn whole_closure_root<const D: usize>(
         let row = &prims[global_lin::<D>(&[0; D], &g, &n)];
         root.set(g, row[pressure] / row[0]);
     }
-    match rule {
-        ClosureRule::Clamp => clamp_into_ghosts(&root, &levels[0].allocated, &levels[0].interior),
-        ClosureRule::Extend => symbi_sim::state::extend_closure_into_ghosts(&root, &levels[0].allocated, &levels[0].interior, &levels[0].boundaries),
-    }
+    symbi_sim::state::extend_closure_into_ghosts(&root, &levels[0].allocated, &levels[0].interior, &levels[0].boundaries);
     Ok((levels, root))
 }
 
@@ -5116,7 +5129,7 @@ macro_rules! install_refined_closure {
     ($tiles:expr, $cfg:expr, $prims:expr, $d:literal, $pressure:expr, $rule:expr, $workers:expr, set = |$level:ident, $cell:ident, $value:ident| $set:expr) => {{
         use symbi::sim::refinement::closure_patch::build_whole_patch_closure;
         let deepest = $tiles.iter().map(|t| t.levels.len()).max().unwrap_or(1) - 1;
-        let (levels, root) = whole_closure_root::<$d>($cfg, $prims, $pressure, $rule, deepest, $workers)?;
+        let (levels, root) = whole_closure_root::<$d>($cfg, $prims, $pressure, deepest, $workers)?;
         let slice = |l: usize, whole: &Field<f64, $d, DefaultMemory>| -> Result<(), String> {
             for tile in $tiles.iter().filter(|t| t.levels.len() > l) {
                 let $level = &tile.levels[l];
@@ -7232,6 +7245,12 @@ where
             kernels.push(&*k);
         }
         let schedule = tiled_schedule(cfg, counts, &mut stores);
+        // a locally isothermal run's closure halo, rebuilt once from the cells the tiles hold
+        // inside the grid, as seeded or as the checkpoint restored them
+        if cfg.locally_isothermal {
+            let held: Vec<&symbi_sim::state::FieldStore<D, DOF, Mem, f64>> = stores.iter().map(|s| &**s).collect();
+            symbi::sim::decomp::refresh_closure_halo(&held, &kernels, &schedule, &devices, &transport);
+        }
         reporter.milestone(&format!(
             "halo schedule: {} legs{}; priming primitives, halos and the first exchange",
             schedule.legs().len(),
@@ -9568,7 +9587,7 @@ macro_rules! build_and_run_iso_decomposed {
                 kernels = |s, _role| iso_kernels(s.substrate(), &settings).expect("tile kernel set"),
                 closure = |tiles| if cfg.locally_isothermal {
                     install_refined_closure!(
-                        tiles, cfg, prims, $d, 1 + $d, symbi::sim::refinement::closure_patch::ClosureRule::Clamp, 1,
+                        tiles, cfg, prims, $d, 1 + $d, symbi::sim::refinement::closure_patch::ClosureRule::Interior, 1,
                         set = |level, cell, value| {
                             level.kernels.cs2.set(cell, value);
                             if let Some(dst) = level.state.fields.cs2.as_ref() {
@@ -9653,7 +9672,7 @@ macro_rules! build_and_run_iso_decomposed {
                 // the limiter, viscosity, sources, driven boundaries and gradient walls the single
                 // grid installs, each tile evaluating them at the whole grid's coordinates
                 let sub = iso_kernels(sim.substrate(), &settings).map_err(|e| format!("tile {flat}: {e}"))?;
-                seed_local_cs2!(sim, sub, cfg, prims, tile_lo, n, $d);
+                seed_local_cs2!(sim, sub, cfg, prims, None, flat, tile_lo, n, &whole, $d);
                 Ok((sim, sub))
             })?;
             tiles.push(built);
@@ -9833,11 +9852,10 @@ macro_rules! build_and_run_iso {
                 }
             }
             sub.compute_isothermal_cs2(&sim.fields.cons.den, &pre_ic, &interior);
-            // the temperature field is held fixed, so its ghost values are set once here:
-            // clamped zero-gradient continuation into every ghost cell. without it the
-            // ghosts keep the constructor's uniform cs^2 and the ghost-pressure pass
-            // books an alien temperature into every boundary flux.
-            sub.extend_cs2_into_ghosts(&sim.geom.allocated, &interior);
+            // the temperature field is held fixed, so its ghost values are set once here: the
+            // periodic image on a periodic axis, the nearest interior cell on any other. the
+            // ghost-pressure pass books p = cs^2 rho from these values into every boundary flux
+            symbi_sim::state::extend_closure_into_ghosts(&sub.cs2, &sim.geom.allocated, &interior, &sim.boundaries);
             // the closure field the shared isothermal kernels (drains, viscosity, the godunov
             // parachute) read: the substrate's cs^2, copied once.
             if let Some(dst) = sim.fields.cs2.as_ref() {
@@ -9880,9 +9898,7 @@ macro_rules! build_and_run_iso {
                 // the prolongation covers the fine interior only; extend the fixed
                 // temperature into the fine ghosts (incl. coarse-fine bands) the same
                 // way the base level does, else they keep the uniform constructor cs^2.
-                hi[0]
-                    .kernels
-                    .extend_cs2_into_ghosts(&hi[0].state.geom.allocated, &region);
+                symbi_sim::state::extend_closure_into_ghosts(&hi[0].kernels.cs2, &hi[0].state.geom.allocated, &region, &hi[0].state.boundaries);
                 if let Some(dst) = hi[0].state.fields.cs2.as_ref() {
                     for c in hi[0].state.geom.allocated.iter() {
                         dst.set(c, *hi[0].kernels.cs2.at(c));
@@ -10603,9 +10619,18 @@ where
                 }
             }
             let stores: Vec<_> = sims.iter().map(|sim| &sim.store).collect();
+            // a locally isothermal run's closure halo, rebuilt from the interiors the file stores
+            if cfg.locally_isothermal {
+                symbi::sim::decomp::refresh_closure_halo(&stores, &kernels, schedule, &devices, &LocalCopy);
+            }
             refresh_halos(&stores, &kernels, schedule, &devices, &LocalCopy);
         }
         None => {
+            // a locally isothermal run's closure halo, rebuilt once from the seeded interiors
+            if cfg.locally_isothermal {
+                let stores: Vec<_> = sims.iter().map(|sim| &sim.store).collect();
+                symbi::sim::decomp::refresh_closure_halo(&stores, &kernels, schedule, &devices, &LocalCopy);
+            }
             prime_tiles(&sims, &kernels, schedule, &devices, &LocalCopy).map_err(|e| e.to_string())?;
         }
     }
@@ -10775,9 +10800,6 @@ macro_rules! isothermal_plane_tile {
                 "field_precision = f32 with an isothermal plane of {width} primitive columns: single-precision isothermal fields hold the columns (rho, v1, v2) of two momentum components, and the local pressure after them under a locally isothermal closure, {want} here; this combination runs in f64"
             ));
         }
-        if cfg.locally_isothermal && owned.is_some() {
-            return Err("a locally isothermal tile continues its sound speed into the halo from the whole grid's rows; this worker holds the rows of its own cells alone".to_string());
-        }
         let tile_lo = tile.offset;
         let sim = State::build(IsoNewtonian, Isothermal { cs: cfg.cs as $sc }, Cartesian)
             .placed(whole, tile)
@@ -10796,14 +10818,21 @@ macro_rules! isothermal_plane_tile {
             .build();
         let kernels = sim.substrate().theta(build_theta(cfg));
         if cfg.locally_isothermal {
-            // the closure cs^2 = p / rho of every allocated cell, from the whole grid's row at the
-            // cell's global index, a halo cell beyond the grid taking the nearest cell of the
-            // grid: the quotient formed in the rows' double precision and narrowed once. the
-            // field is fixed over the run, so the kernels and the stored closure hold it from here
+            // the closure cs^2 = p / rho of a cell's row, the quotient formed in the rows' double
+            // precision and narrowed once, handed to the kernels and to the stored closure. from
+            // the whole grid's rows every allocated cell takes the row of the cell
+            // `closure_row_cell` names; from the rows of the tile's own cells each interior cell
+            // takes its own row and the closure refresh fills the halo before the first kernel
             let ilo: [isize; 2] = std::array::from_fn(|ax| sim.geom.interior.spaces[ax].lo);
-            for c in sim.geom.allocated.iter() {
-                let g: [isize; 2] = std::array::from_fn(|ax| (c[ax] - ilo[ax] + tile_lo[ax] as isize).clamp(0, n[ax] as isize - 1));
-                let row = &prims[global_lin::<2>(&[0; 2], &g, &n)];
+            let cells = match owned {
+                Some(_) => sim.geom.interior.clone(),
+                None => sim.geom.allocated.clone(),
+            };
+            for c in cells.iter() {
+                let row: &[f64] = match owned {
+                    Some(held) => held.row::<2>(flat, &[c[0] - ilo[0], c[1] - ilo[1]]),
+                    None => &prims[global_lin::<2>(&[0; 2], &closure_row_cell::<2>(c, ilo, tile_lo, whole), &n)],
+                };
                 let cs2 = (row[3] / row[0]) as $sc;
                 kernels.cs2.set(c, cs2);
                 if let Some(held) = sim.fields.cs2.as_ref() {
@@ -14311,7 +14340,7 @@ fn run_refined_worker_process(
                     // in the kernel set and the state alike, every worker of the host holding one
                     if cfg.locally_isothermal {
                         install_refined_closure!(
-                            tiles, cfg, prims, $d, 1 + $d, symbi::sim::refinement::closure_patch::ClosureRule::Clamp, launch.workers,
+                            tiles, cfg, prims, $d, 1 + $d, symbi::sim::refinement::closure_patch::ClosureRule::Interior, launch.workers,
                             set = |level, cell, value| {
                                 level.kernels.cs2.set(cell, value);
                                 if let Some(dst) = level.state.fields.cs2.as_ref() {
@@ -15681,7 +15710,7 @@ fn run_worker_process(
                 // installs, each tile evaluating them at the whole grid's coordinates of its cells
                 let settings = KernelSettings::of(cfg, <IsoNewtonian as Regime<f64, $d>>::SPEC);
                 let sub = iso_kernels(sim.substrate(), &settings).map_err(|e| format!("tile {flat}: {e}"))?;
-                seed_local_cs2!(sim, sub, cfg, prims, tile_lo, n, $d);
+                seed_local_cs2!(sim, sub, cfg, prims, owned, flat, tile_lo, n, &whole, $d);
                 tiles.push((sim, sub));
             }
             // the tracer population seeds once from the whole-grid density, as the single grid's,
@@ -16235,6 +16264,18 @@ where
         let offset = slip_offset + slip_shared.as_ref().map_or(0, |p| p.lens().len());
         PlanExchange::new(cells, &placement, me, table.clone()).with_role(symbi_sim::plan_exchange::PlanRole::SlipCells, offset as u32)
     });
+    // a locally isothermal run's stored closure crosses the cuts once through its own plan, its
+    // fabric ids after every other plan's; a pole's seam carries none of it
+    let closure_plan = if cfg.locally_isothermal {
+        let schema = symbi_sim::atlas::FieldSchema::new().cell("iso_cs2");
+        Some(ExchangePlan::compile_with_seam(partition, topology, &schema, ng, None).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let closure = closure_plan.as_ref().map(|p| {
+        let offset = slip_offset + slip_shared.as_ref().map_or(0, |p| p.lens().len()) + slip_cells.as_ref().map_or(0, |p| p.lens().len());
+        PlanExchange::new(p, &placement, me, table.clone()).with_role(symbi_sim::plan_exchange::PlanRole::Closure, offset as u32)
+    });
     let budget = launch.staging_cells.max(1);
     let credit = block_credit_for(budget, D);
     let bind: std::net::IpAddr = launch
@@ -16266,7 +16307,7 @@ where
     if let Some(c) = coefficients.as_ref() {
         lens.extend(c.lens().iter().copied());
     }
-    for p in slip_shared.iter().chain(slip_cells.iter()) {
+    for p in slip_shared.iter().chain(slip_cells.iter()).chain(closure.iter()) {
         lens.extend(p.lens().iter().copied());
     }
     let max_payload = (lens.iter().max().copied().unwrap_or(0) * 8).max(credit as usize);
@@ -16307,6 +16348,7 @@ where
         plans.extend(coefficients.iter());
         plans.extend(slip_shared.iter());
         plans.extend(slip_cells.iter());
+        plans.extend(closure.iter());
         symbi_sim::plan_exchange::fabric_for(&plans, link, session)
     }
     .with_block_credit(credit);
@@ -16378,6 +16420,13 @@ where
     let devices = vec![0i32; partition.n_tiles()];
     let ng_session = tiles[0].0.geom.ng;
     let restart_grid = decomposed_grid::<D>(cfg, ng_session);
+    // a locally isothermal run's closure halo, rebuilt once from the cells the held tiles and
+    // their neighbors hold inside the grid: a fresh run's as seeded, before the first kernel
+    if let (Some(closure), None) = (closure.as_ref(), cfg.restart_path.as_deref()) {
+        let stores: Vec<&symbi_sim::state::FieldStore<D, DOF, DefaultMemory, f64>> = tiles.iter().map(|(sim, _)| &**sim).collect();
+        let kernels: Vec<&K> = tiles.iter().map(|(_, k)| k).collect();
+        symbi_sim::worker::refresh_closure_halo(closure, &tile_ids, &stores, &kernels, &devices, &LocalCopy, &mut fabric, deadline).map_err(|e| e.to_string())?;
+    }
     // a declared stationary target's imbalance, read off one probe stage of the launched pipeline
     // before the restart restores the state, as the single hierarchy reads its level's: the
     // tiles hold the target, the probe primes and advances it at the smallest cfl step of any
@@ -16492,6 +16541,12 @@ where
                     eprintln!("warning: {warning}");
                 }
             }
+        }
+        // a resumed run's closure halo, rebuilt from the interiors the file stores
+        if let Some(closure) = closure.as_ref() {
+            let stores: Vec<&symbi_sim::state::FieldStore<D, DOF, DefaultMemory, f64>> = tiles.iter().map(|(sim, _)| &**sim).collect();
+            let kernels: Vec<&K> = tiles.iter().map(|(_, k)| k).collect();
+            symbi_sim::worker::refresh_closure_halo(closure, &tile_ids, &stores, &kernels, &devices, &LocalCopy, &mut fabric, deadline).map_err(|e| e.to_string())?;
         }
     }
 
@@ -16908,7 +16963,16 @@ where
     let schema = plan_schema(&tiles[0].0.store);
     let plan = ExchangePlan::compile_with_seam(partition, topology, &schema, ng, None).map_err(|e| e.to_string())?;
     let table = PhaseTable::flat(cfg.timestepping.stages().len() as u8).map_err(|e| e.to_string())?;
-    let exchange = PlanExchange::new(&plan, &placement, me, table);
+    let exchange = PlanExchange::new(&plan, &placement, me, table.clone());
+    // a locally isothermal run's stored closure crosses the cuts once through its own plan, its
+    // fabric ids after the state plan's
+    let closure_plan = if cfg.locally_isothermal {
+        let schema = symbi_sim::atlas::FieldSchema::new().cell("iso_cs2");
+        Some(ExchangePlan::compile_with_seam(partition, topology, &schema, ng, None).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let closure = closure_plan.as_ref().map(|p| PlanExchange::new(p, &placement, me, table.clone()).with_role(symbi_sim::plan_exchange::PlanRole::Closure, exchange.lens().len() as u32));
     let budget = launch.staging_cells.max(1);
     let credit = block_credit_for(budget, D);
     let bind: std::net::IpAddr = launch.bind.parse().map_err(|e| format!("bind address '{}': {e}", launch.bind))?;
@@ -16933,7 +16997,7 @@ where
         startup: std::time::Duration::from_secs(120),
     };
     let deadline = std::time::Duration::from_secs(600);
-    let max_payload = (exchange.lens().iter().max().copied().unwrap_or(0) * 8).max(credit as usize);
+    let max_payload = (exchange.lens().into_iter().chain(closure.iter().flat_map(|c| c.lens())).max().unwrap_or(0) * 8).max(credit as usize);
     let connect_clock = std::time::Instant::now();
     let (link, session) = connect(&rendezvous, max_payload).map_err(|e| e.to_string())?;
     {
@@ -16957,7 +17021,12 @@ where
         );
         let _ = std::io::stderr().write_all(lines.as_bytes());
     }
-    let mut fabric = exchange.fabric(link, session).with_block_credit(credit);
+    let mut fabric = {
+        let mut plans: Vec<&PlanExchange<'_, D>> = vec![&exchange];
+        plans.extend(closure.iter());
+        symbi_sim::plan_exchange::fabric_for(&plans, link, session)
+    }
+    .with_block_credit(credit);
     // the session compares the workers' device bindings before any state moves
     let binding = session_device_binding(launch.worker, &fault);
     symbi_sim::device_identity::agree_device_bindings(&mut fabric, launch.worker, launch.workers, &binding, deadline).map_err(|e| e.to_string())?;
@@ -16978,6 +17047,13 @@ where
                 restore_tile_censuses(path, &mut sim.store.censuses, sim.store.time, pass, flat, k == 0 && me == WorkerId(0))?;
             }
         }
+    }
+    // a locally isothermal run's closure halo, rebuilt once from the cells the held tiles and
+    // their neighbors hold inside the grid, as seeded or as the checkpoint restored them
+    if let Some(closure) = closure.as_ref() {
+        let stores: Vec<&Store<D, DOF, Sc>> = tiles.iter().map(|(sim, _)| &sim.store).collect();
+        let kernels: Vec<&K> = tiles.iter().map(|(_, k)| k).collect();
+        symbi_sim::worker::refresh_closure_halo(closure, &tile_ids, &stores, &kernels, &devices, &LocalCopy, &mut fabric, deadline).map_err(|e| e.to_string())?;
     }
     let slabs: Vec<Vec<usize>> = (0..D).map(|ax| (0..counts[ax]).map(|i| partition.tile_range(ax, i).1).collect()).collect();
     // the root iteration this segment starts from: the checkpoint's on a restart

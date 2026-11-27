@@ -65,6 +65,7 @@ fn moving(point: ExchangePoint) -> Vec<(TransferId, WorkerId, WorkerId)> {
         | ExchangePoint::Seed { .. }
         | ExchangePoint::PrimedLevel { .. }
         | ExchangePoint::TracerCoefficients
+        | ExchangePoint::Closure
         | ExchangePoint::EquilibriumLevel { .. }
         | ExchangePoint::RootCoefficients
         | ExchangePoint::BandSeam { .. }

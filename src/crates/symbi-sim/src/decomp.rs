@@ -2018,9 +2018,9 @@ pub fn exchange_grid_cons<const D: usize, const DOF: usize, M: MemorySpace, T: H
 
 /// carry one cell field of every tile into its neighbors' cut ghosts: `fields[k]` is tile k's
 /// field over its cell lattice, the field a cut-adjacent stencil on the neighbor reads
-pub fn exchange_cell_field<const D: usize, const DOF: usize, M: MemorySpace, T: HaloTransport>(
-    tiles: &[&FieldStore<D, DOF, M>],
-    fields: &[&Field<f64, D, M>],
+pub fn exchange_cell_field<const D: usize, const DOF: usize, M: MemorySpace, Sc: Scalar + OrderedNumeric, T: HaloTransport<Sc>>(
+    tiles: &[&FieldStore<D, DOF, M, Sc>],
+    fields: &[&Field<Sc, D, M>],
     schedule: &Schedule<D>,
     devices: &[i32],
     transport: &T,
@@ -2041,6 +2041,34 @@ pub fn exchange_cell_field<const D: usize, const DOF: usize, M: MemorySpace, T: 
             transport.copy_region(fl, &lo_src, fr, &hi_ghost, devices[leg.lo], devices[leg.hi]);
         }
         transport.complete();
+    }
+}
+
+/// the one refresh of a fixed isothermal closure's halo, after the tiles' interiors hold it (from
+/// the initial state or from a checkpoint) and before its first reader: every cut ghost takes
+/// its neighbor's stored cell, a periodic face of the grid among them where the axis is cut,
+/// every cell beyond another face of the grid is continued by `closure_image`, and each kernel
+/// set takes the result. the closure is fixed in time, so the march carries it no further
+pub fn refresh_closure_halo<const D: usize, const DOF: usize, M, Sc, K, T>(
+    tiles: &[&FieldStore<D, DOF, M, Sc>],
+    kernels: &[&K],
+    schedule: &Schedule<D>,
+    devices: &[i32],
+    transport: &T,
+) where
+    M: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+    K: KernelSet<D, DOF, M, Sc>,
+    T: HaloTransport<Sc>,
+{
+    let Some(fields) = tiles.iter().map(|tile| tile.fields.cs2.as_ref()).collect::<Option<Vec<_>>>() else {
+        return;
+    };
+    exchange_cell_field(tiles, &fields, schedule, devices, transport);
+    drain_devices::<M>(devices);
+    for (k, tile) in tiles.iter().enumerate() {
+        tile.continue_isothermal_cs2_beyond_grid();
+        kernels[k].adopt_closure(tile);
     }
 }
 

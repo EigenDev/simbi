@@ -2537,6 +2537,25 @@ impl<const NDIM: usize, const DOF: usize, Mem: MemoryStorage, Sc: Scalar + Order
         }
     }
 
+    /// rebuild the isothermal closure's values beyond the faces of the grid from the cells this
+    /// store holds inside it: the periodic image on an axis the store spans as a ring, the
+    /// nearest held cell beyond any other face of the grid. a cut face's halo holds its
+    /// neighbor's cells and stands as it is, a source like the interior.
+    pub fn continue_isothermal_cs2_beyond_grid(&self) where Mem: MemorySpace {
+        let Some(cs2) = self.fields.cs2.as_ref() else {
+            return;
+        };
+        let cut = |side: BoundaryType| side == BoundaryType::CoarseFine;
+        let mut held = self.geom.allocated.clone();
+        for ax in 0..NDIM {
+            let (interior, allocated) = (&self.geom.interior.spaces[ax], &self.geom.allocated.spaces[ax]);
+            let lo = if cut(self.boundaries.lo(ax)) { allocated.lo } else { interior.lo };
+            let hi = if cut(self.boundaries.hi(ax)) { allocated.hi } else { interior.hi };
+            held = held.slab(ax, (lo, hi));
+        }
+        extend_closure_into_ghosts(cs2, &self.geom.allocated, &held, &self.boundaries);
+    }
+
     /// the stage-input conserved set — the state an SSP stage's sources and its FOFC fallback
     /// evaluate against. it is `u_n` at the first stage of a multi-stage scheme (where `snapshot`
     /// has already captured it and the driver elides the redundant `cons -> u_stage` copy), and the
@@ -4855,9 +4874,17 @@ mod tests {
     }
 }
 
+/// the index along one axis a prescribed closure continues from into `index`, given the cells
+/// `lo..hi` that hold it: the image a whole number of periods away on a periodic axis, the nearest
+/// holding cell on any other. an index inside `lo..hi` is its own source. every continuation of a
+/// closure into a halo, on a single grid, a tile or a refined patch, takes its source from here
+pub fn closure_image(index: isize, lo: isize, hi: isize, periodic: bool) -> isize {
+    if periodic { (index - lo).rem_euclid(hi - lo) + lo } else { index.clamp(lo, hi - 1) }
+}
+
 /// continue a prescribed cell field from `filled` into every other cell of `allocated`: on a
 /// periodic axis the image inside `filled` (wrapping by the interior extent), on any other axis the
-/// nearest cell of `filled`. a value outside `filled` is never read.
+/// nearest cell of `filled`. the values read all lie inside `filled`.
 pub fn extend_closure_into_ghosts<const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
     field: &Field<Sc, D, Mem>,
     allocated: &Domain<D>,
@@ -4872,14 +4899,8 @@ pub fn extend_closure_into_ghosts<const D: usize, Mem: MemorySpace, Sc: Scalar +
         }
         let mut src = c;
         for ax in 0..D {
-            let (lo, hi) = (filled.spaces[ax].lo, filled.spaces[ax].hi);
-            let n = hi - lo;
             let periodic = boundaries.lo(ax) == BoundaryType::Periodic && boundaries.hi(ax) == BoundaryType::Periodic;
-            src[ax] = if periodic {
-                (c[ax] - lo).rem_euclid(n) + lo
-            } else {
-                c[ax].clamp(lo, hi - 1)
-            };
+            src[ax] = closure_image(c[ax], filled.spaces[ax].lo, filled.spaces[ax].hi, periodic);
         }
         let v = *field.at(src);
         field.set(c, v);

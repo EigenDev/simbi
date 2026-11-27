@@ -168,7 +168,7 @@ fn locally_isothermal_ghost_temperature_is_the_clamped_interior_value() {
     }
     let sub = IsoSubstrateKernelSet::<HostMemory, f64, 2>::new(CS, 0.4, &sim.geom.allocated);
     sub.compute_isothermal_cs2(&sim.fields.cons.den, &pre_ic, &sim.geom.interior);
-    sub.extend_cs2_into_ghosts(&sim.geom.allocated, &sim.geom.interior);
+    symbi::sim::state::extend_closure_into_ghosts(&sub.cs2, &sim.geom.allocated, &sim.geom.interior, &sim.boundaries);
 
     // every ghost cell (faces, edges, corners) holds the per-axis-clamped interior value.
     let (mut ghosts, mut corners) = (0usize, 0usize);
@@ -222,4 +222,82 @@ fn locally_isothermal_ghost_temperature_is_the_clamped_interior_value() {
             cs2 * rho
         );
     }
+}
+
+/// a 12 by 8 isothermal grid periodic along x and open along y, its stored closure a function of
+/// both indices on the interior and `marker` on every other allocated cell
+fn mixed_closure_grid(marker: f64) -> (SimState<IsoNewtonian, 2, Cartesian, Isothermal<f64>, CpuSpace, HostMemory>, impl Fn([isize; 2]) -> f64) {
+    type Sim2 = SimState<IsoNewtonian, 2, Cartesian, Isothermal<f64>, CpuSpace, HostMemory>;
+    let sim = Sim2::build(IsoNewtonian, Isothermal { cs: CS }, Cartesian)
+        .cells([12, 8])
+        .spacing([1.0 / 12.0, 1.0 / 8.0])
+        .boundaries(Boundaries::per_axis([[BoundaryType::Periodic; 2], [BoundaryType::Outflow; 2]]))
+        .allocate()
+        .unwrap()
+        .set_initial(|_| PrimG::<f64, 2, IsoModel>::isothermal(Density(1.0), Tensor::new([0.0, 0.0])))
+        .build();
+    let ilo = [sim.geom.interior.spaces[0].lo, sim.geom.interior.spaces[1].lo];
+    let stated = move |c: [isize; 2]| 0.5 + 0.01 * (c[0] - ilo[0]) as f64 + 0.1 * (c[1] - ilo[1]) as f64;
+    let cs2 = sim.fields.cs2.as_ref().expect("an isothermal store holds its closure");
+    for c in sim.geom.allocated.iter() {
+        cs2.set(c, if sim.geom.interior.contains(c) { stated(c) } else { marker });
+    }
+    (sim, stated)
+}
+
+#[test]
+fn the_closure_beyond_a_periodic_face_is_the_image_and_beyond_an_open_face_the_nearest_cell() {
+    use symbi::sim::evolve::KernelSet;
+    let (sim, stated) = mixed_closure_grid(-1.0);
+    sim.store.continue_isothermal_cs2_beyond_grid();
+    let cs2 = sim.fields.cs2.as_ref().unwrap();
+    let (x, y) = (&sim.geom.interior.spaces[0], &sim.geom.interior.spaces[1]);
+    let (mut wrapped, mut clamped, mut corners) = (0usize, 0usize, 0usize);
+    for c in sim.geom.allocated.iter() {
+        let image = [(c[0] - x.lo).rem_euclid(x.hi - x.lo) + x.lo, c[1].clamp(y.lo, y.hi - 1)];
+        assert_eq!(cs2.at(c).to_bits(), stated(image).to_bits(), "the closure at {c:?} is the stored cell {image:?}");
+        let (beyond_x, beyond_y) = (image[0] != c[0], image[1] != c[1]);
+        wrapped += usize::from(beyond_x);
+        clamped += usize::from(beyond_y);
+        corners += usize::from(beyond_x && beyond_y);
+        // the image along x differs from the nearest cell along x: a clamp there is seen
+        if beyond_x {
+            let nearest = [c[0].clamp(x.lo, x.hi - 1), image[1]];
+            assert_ne!(stated(nearest).to_bits(), stated(image).to_bits(), "the fixture tells the image from the nearest cell at {c:?}");
+        }
+    }
+    assert!(wrapped > 0 && clamped > 0 && corners > 0, "the grid has halo cells beyond each face and each corner");
+    // the kernel set takes the store's closure on every allocated cell
+    let sub = IsoSubstrateKernelSet::<HostMemory, f64, 2>::new(CS, 0.4, &sim.geom.allocated);
+    sub.adopt_closure(&sim.store);
+    for c in sim.geom.allocated.iter() {
+        assert_eq!(sub.cs2.at(c).to_bits(), cs2.at(c).to_bits(), "the kernels' closure at {c:?}");
+    }
+}
+
+#[test]
+fn the_closure_in_a_cut_halo_stands_and_feeds_the_continuation_beside_it() {
+    // the grid as the low tile of a cut along x: the halo beyond its upper x face holds the
+    // neighbor's cells, marked here, and its lower x face is an open face of the grid
+    let marker = 7.25;
+    let (mut sim, stated) = mixed_closure_grid(marker);
+    sim.store.boundaries.0[0] = [BoundaryType::Outflow, BoundaryType::CoarseFine];
+    sim.store.continue_isothermal_cs2_beyond_grid();
+    let cs2 = sim.fields.cs2.as_ref().unwrap();
+    let (x, y) = (&sim.geom.interior.spaces[0], &sim.geom.interior.spaces[1]);
+    let (mut cut, mut cut_corners) = (0usize, 0usize);
+    for c in sim.geom.allocated.iter() {
+        let got = *cs2.at(c);
+        if c[0] >= x.hi {
+            // a cut halo cell inside the grid stands; beyond the open y face it takes the cut
+            // halo cell nearest along y
+            assert_eq!(got, marker, "the cut halo at {c:?}");
+            cut += 1;
+            cut_corners += usize::from(c[1] < y.lo || c[1] >= y.hi);
+        } else {
+            let nearest = [c[0].max(x.lo), c[1].clamp(y.lo, y.hi - 1)];
+            assert_eq!(got.to_bits(), stated(nearest).to_bits(), "the closure at {c:?} is the nearest stored cell {nearest:?}");
+        }
+    }
+    assert!(cut > 0 && cut_corners > 0, "the tile has a cut halo and corners beside it");
 }

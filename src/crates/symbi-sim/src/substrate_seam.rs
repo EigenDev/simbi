@@ -564,6 +564,10 @@ where
         false
     }
 
+    /// take the store's closure field as the closure this kernel set's own passes read, on every
+    /// allocated cell. a kernel set reading the store's field directly holds nothing to take.
+    fn adopt_closure(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>) {}
+
     /// whether `snapshot_retry` and `restore_step` together carry every input a fresh attempt
     /// of a step needs on this store, so a rejected step replays from its entry. false where
     /// the store carries state the snapshot leaves out, in which case a driver refuses a forced

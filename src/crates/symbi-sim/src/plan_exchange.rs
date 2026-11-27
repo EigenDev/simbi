@@ -81,6 +81,8 @@ pub enum PlanRole {
     SlipSharedFaces,
     /// one cell field of the slip level at the slip points
     SlipCells,
+    /// the fixed isothermal closure field: every transfer moves at the closure point
+    Closure,
 }
 
 /// a fault injected into one plan's staging at one point, for the gates of the
@@ -445,6 +447,7 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
             PlanRole::TracerCoefficients => {
                 point == ExchangePoint::TracerCoefficients && self.plan.moves_at(t, ExchangePoint::Stage(0))
             }
+            PlanRole::Closure => point == ExchangePoint::Closure && self.plan.moves_at(t, ExchangePoint::Stage(0)),
             PlanRole::RootSeed => point == ExchangePoint::Prime && self.plan.moves_at(t, point),
             PlanRole::Fine => match point {
                 ExchangePoint::Fine { point: fine, .. } => {

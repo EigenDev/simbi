@@ -18,7 +18,7 @@
 //
 // usage:
 //  let levels = whole_levels(cells, root_ng, root_boundaries, x_lo, dx, &regions);
-//  let peak = build_whole_patch_closure(&levels, root_cs2, order, ClosureRule::Clamp, deepest,
+//  let peak = build_whole_patch_closure(&levels, root_cs2, order, ClosureRule::Interior, deepest,
 //      |level, cs2| { slice into the tiles of `level` })?;
 // =============================================================================
 
@@ -38,10 +38,12 @@ pub struct WholeLevel<const D: usize> {
     pub boundaries: Boundaries<D>,
 }
 
-/// how each level continues its cs^2 past the cells it prolongs
+/// the cells a fine level prolongs its cs^2 over before continuing it into the rest of its
+/// allocation by `extend_closure_into_ghosts`: its interior, or its interior grown by two cells
+/// where the parent holds them
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClosureRule {
-    Clamp,
+    Interior,
     Extend,
 }
 
@@ -114,9 +116,9 @@ pub fn build_whole_patch_closure<const D: usize, Mem: MemorySpace>(
         let field = Field::zeros(&level.allocated).map_err(|e| format!("level {l} closure: {e:?}"))?;
         peak = peak.max(8 * (2 * parent.domain().volume() + level.allocated.volume()));
         match rule {
-            ClosureRule::Clamp => {
+            ClosureRule::Interior => {
                 prolong_field(&parent, &zero, &field, &level.interior, order, 0.0);
-                clamp_into_ghosts(&field, &level.allocated, &level.interior);
+                extend_closure_into_ghosts(&field, &level.allocated, &level.interior, &level.boundaries);
             }
             ClosureRule::Extend => {
                 let mut band = level.interior.clone();
@@ -142,19 +144,6 @@ pub fn build_whole_patch_closure<const D: usize, Mem: MemorySpace>(
         parent = field;
     }
     Ok(peak)
-}
-
-/// every ghost of `field` takes the interior cell its coordinates clamp to. the interior may come
-/// from a device prolongation, which finishes before the host reads it
-pub fn clamp_into_ghosts<const D: usize, Mem: MemorySpace>(field: &Field<f64, D, Mem>, allocated: &Domain<D>, interior: &Domain<D>) {
-    symbi_substrate::regimes::substrate_gpu::device_sync::<Mem>();
-    for c in allocated.iter() {
-        if interior.contains(c) {
-            continue;
-        }
-        let clamped: [isize; D] = std::array::from_fn(|ax| c[ax].clamp(interior.spaces[ax].lo, interior.spaces[ax].hi - 1));
-        field.set(c, *field.at(clamped));
-    }
 }
 
 fn uniform<const D: usize, Mem: MemorySpace>(field: &Field<f64, D, Mem>) -> bool {

@@ -123,9 +123,11 @@ impl PhaseTable {
         }
         let mandatory = |point| Phase { point, skippable: false, init_only: false };
         let skippable = |point| Phase { point, skippable: true, init_only: false };
-        // a declared stationary target's probe, before the prime: its seeded halos, then its
-        // troubled flags; a run without a target passes both
+        // a fixed isothermal closure field across the cuts, once and first; a run without one
+        // passes it. then a declared stationary target's probe, before the prime: its seeded
+        // halos, then its troubled flags; a run without a target passes both
         let mut phases = vec![
+            Phase { point: ExchangePoint::Closure, skippable: true, init_only: true },
             Phase { point: ExchangePoint::EquilibriumPrime, skippable: true, init_only: true },
             Phase { point: ExchangePoint::EquilibriumTroubled, skippable: true, init_only: true },
             Phase { point: ExchangePoint::Prime, skippable: false, init_only: true },
@@ -440,6 +442,7 @@ mod tests {
         assert_eq!(
             order,
             vec![
+                ExchangePoint::Closure,
                 ExchangePoint::EquilibriumPrime,
                 ExchangePoint::EquilibriumTroubled,
                 ExchangePoint::Prime,
@@ -520,9 +523,11 @@ mod tests {
             assert!(coefficients < bytes(ExchangePoint::Fine { substep: s, point: FinePoint::PostTail }));
             assert!(r.skippable[coefficients as usize]);
         }
-        // 5 + 2 * 2 + 3 * 2 + 1 + 1 + 2 * (1 + 3 * 2 + 1 + 2) + 3 + 6: the primed root, then the
-        // primed fine level
-        assert_eq!(t.len(), 46);
+        // 1 + 5 + 2 * 2 + 3 * 2 + 1 + 1 + 2 * (1 + 3 * 2 + 1 + 2) + 3 + 6: the closure point first,
+        // the primed root, then the primed fine level
+        assert_eq!(t.len(), 47);
+        assert_eq!(bytes(ExchangePoint::Closure), 0, "the closure crosses the cuts before every other point");
+        assert!(r.init_only[0] && r.skippable[0], "a run without a closure field passes its point");
         let flat = PhaseTable::flat(2).unwrap();
         assert_ne!(flat.digest(), t.digest());
         assert_eq!(PhaseTable::flat(2).unwrap().digest(), flat.digest());

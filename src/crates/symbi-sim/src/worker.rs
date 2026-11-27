@@ -854,6 +854,45 @@ where
     Ok(())
 }
 
+/// the one refresh of a fixed isothermal closure's halo on the tiles a worker holds, after their
+/// interiors hold it (from the initial state or from a checkpoint) and before its first reader:
+/// every cut ghost takes its neighbor's stored cell through `exchange` at the closure point, a
+/// periodic face of the grid among them where the axis is cut, every cell beyond another face of
+/// the grid is continued by `closure_image`, and each kernel set takes the result. the closure
+/// is fixed in time, so the march carries it no further
+#[allow(clippy::too_many_arguments)]
+pub fn refresh_closure_halo<const D: usize, const DOF: usize, M, Sc, K, T, L>(
+    exchange: &PlanExchange<'_, D>,
+    tiles: &[TileId],
+    stores: &[&FieldStore<D, DOF, M, Sc>],
+    kernels: &[&K],
+    devices: &[i32],
+    transport: &T,
+    fabric: &mut Fabric<L>,
+    deadline: Duration,
+) -> Result<(), FabricError>
+where
+    M: MemorySpace,
+    Sc: WorkerScalar,
+    K: KernelSet<D, DOF, M, Sc>,
+    T: HaloTransport<Sc>,
+    L: Link,
+{
+    let mut fields = HeldFields::new(exchange.held_tiles());
+    for (tile, store) in tiles.iter().zip(stores) {
+        let cs2 = store.fields.cs2.as_ref().expect("a run under a closure field stores it on every tile");
+        fields.set(*tile, vec![cs2]);
+    }
+    let mut spent = Duration::ZERO;
+    exchange_point_fields(exchange, &fields, devices, transport, fabric, ExchangePoint::Closure, 0, 0, deadline, &mut spent)?;
+    crate::decomp::drain_devices::<M>(devices);
+    for (store, kernels) in stores.iter().zip(kernels) {
+        store.continue_isothermal_cs2_beyond_grid();
+        kernels.adopt_closure(store);
+    }
+    Ok(())
+}
+
 /// one forward-euler stage of length `dt` over the held tiles, before the prime of a run that
 /// declares a stationary target: the seeded target's halos cross the cuts at the
 /// equilibrium-prime point, every tile marks its troubled cells, the workers agree whether any

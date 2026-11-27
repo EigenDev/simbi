@@ -286,27 +286,6 @@ impl<Mem: MemorySpace, Sc: Scalar + OrderedNumeric, const D: usize>
             .push(RuntimeSource::prescription(built, params, false));
         (self, id)
     }
-
-    /// extend the per-cell `cs2` into every ghost cell by clamping each axis into the
-    /// interior — the zero-gradient continuation of the fixed temperature field, covering
-    /// faces, edges, and corners in one pass. without this a locally isothermal run keeps
-    /// the constructor's uniform `cs^2` in the ghosts (the interior-only derive never
-    /// touches them), and the `p = cs2 * rho` ghost-pressure pass then books that alien
-    /// temperature into every boundary flux — for a cold disk edge (`cs2 ~ 1e-3`) against
-    /// the default `cs = 1`, a ~1000x spurious boundary pressure.
-    pub fn extend_cs2_into_ghosts(&self, allocated: &Domain<D>, interior: &Domain<D>) {
-        // the interior may come from a device prolongation: it finishes before the host reads it
-        symbi_exec::engine::device_sync::<Mem>();
-        for coord in allocated.iter() {
-            if interior.contains(coord) {
-                continue;
-            }
-            let clamped: [isize; D] = std::array::from_fn(|ax| {
-                coord[ax].clamp(interior.spaces[ax].lo, interior.spaces[ax].hi - 1)
-            });
-            self.cs2.set(coord, *self.cs2.at(clamped));
-        }
-    }
 }
 
 impl<Mem: MemorySpace + Sync, Sc: Scalar + OrderedNumeric, const D: usize>
@@ -708,6 +687,17 @@ impl<Mem: MemorySpace + Sync, Sc: Scalar + OrderedNumeric, const D: usize, const
         let mut cells = sim.geom.allocated.iter();
         let first = cells.next().map(|c| *cs2.at(c));
         first.is_some_and(|value| cells.any(|c| *cs2.at(c) != value))
+    }
+
+    fn adopt_closure(&self, sim: &FieldStore<D, DOF, Mem, Sc>) {
+        let Some(stored) = sim.fields.cs2.as_ref() else {
+            return;
+        };
+        // the stored closure may come from a device copy: it finishes before the host reads it
+        symbi_exec::engine::device_sync::<Mem>();
+        for c in sim.geom.allocated.iter() {
+            self.cs2.set(c, *stored.at(c));
+        }
     }
 
     fn rollback_snapshot_is_complete(&self, sim: &FieldStore<D, DOF, Mem, Sc>) -> bool {

@@ -330,6 +330,10 @@ pub enum ExchangePoint {
     /// physical ghosts filled: the cut ghosts carry the neighbors' coefficients before the
     /// tracers interpolate them
     TracerCoefficients,
+    /// before every other point of a run under a fixed isothermal closure field: each tile's
+    /// stored closure crosses the cuts once, so every cut ghost holds its neighbor's cell before
+    /// the first kernel reads it
+    Closure,
     /// before the prime of a run that declares a stationary target: the target seeded on every
     /// tile crosses the cuts, so the probe stage that reads its imbalance off sees whole stencils
     EquilibriumPrime,
@@ -551,6 +555,7 @@ impl ExchangePoint {
             }
             ExchangePoint::BandStart { level, path } => (43, (level as u32) << 24 | path, 0),
             ExchangePoint::PrimedLevel { level } => (44, level as u32, 0),
+            ExchangePoint::Closure => (45, 0, 0),
         };
         kind << 56 | (a as u64) << 16 | (b as u64 & 0xffff)
     }
@@ -1640,6 +1645,7 @@ impl<const D: usize> ExchangePlan<D> {
             | ExchangePoint::PrimedLevel { .. }
             | ExchangePoint::TracerCoefficients
             | ExchangePoint::RootCoefficients
+            | ExchangePoint::Closure
             | ExchangePoint::BandSeam { .. } => false,
             // a slip point moves what the plan's role names there
             ExchangePoint::SlipDrain { .. }
