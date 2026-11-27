@@ -10408,7 +10408,7 @@ fn field_precision_of(cfg: &Config) -> Result<FieldPrecision, String> {
 /// MHD) on one host grid of a flat cartesian box or the cartesian kerr-schild box, or the
 /// newtonian ideal gas on the flat cartesian plane, with no side-car held in double precision.
 fn single_precision_refusal(cfg: &Config) -> Option<String> {
-    let named = |what: &str| Some(format!("field_precision = f32 with {what}: single-precision fields run on an unrefined host grid of a magnetized ideal gas or of the flat plane of a newtonian, special-relativistic or isothermal gas or of the flat line of a newtonian gas, whole, cut into in-process tiles or held by launched workers; this combination runs in f64"));
+    let named = |what: &str| Some(format!("field_precision = f32 with {what}: single-precision fields run on an unrefined host grid of a magnetized ideal gas or of the flat plane of a newtonian, special-relativistic or isothermal gas or of the flat line or box of a newtonian gas, whole, cut into in-process tiles or held by launched workers; this combination runs in f64"));
     if cfg!(feature = "gpu") {
         let opted = std::env::var(SINGLE_PRECISION_DEVICE_SWITCH).is_ok_and(|v| v == "1");
         if let Some(refusal) = device_precision_refusal(&cfg.regime, cfg.dims, &cfg.spacetime, cfg.n_gpus, opted) {
@@ -10424,8 +10424,8 @@ fn single_precision_refusal(cfg: &Config) -> Option<String> {
         // the gas the march carries beside the magnetized states: the flat plane of a newtonian,
         // of a special-relativistic or of an isothermal gas
         "newtonian" | "rhd" if cfg.dims == 2 && cfg.spacetime == "minkowski" => {}
-        // the newtonian gas on the flat line
-        "newtonian" if cfg.dims == 1 && cfg.spacetime == "minkowski" => {}
+        // the newtonian gas on the flat line and in the flat box
+        "newtonian" if matches!(cfg.dims, 1 | 3) && cfg.spacetime == "minkowski" => {}
         // the flat plane of an isothermal gas under one sound speed
         "isothermal" if cfg.dims == 2 && cfg.spacetime == "minkowski" && !cfg.locally_isothermal => {}
         "isothermal" if cfg.locally_isothermal => return named("a locally isothermal closure"),
@@ -10862,9 +10862,10 @@ fn single_precision_run(cfg: &Config, prims: &[Vec<f64>], bufs: &[Vec<f64>]) -> 
         ("nmhd", _) => of_regime!(NewtonianMhd, NewtonianMhd),
         // the flat plane of a gas, newtonian or special-relativistic: two momentum components
         // and no staggered field on the march the magnetized states take
-        // the newtonian gas on the flat line, with one momentum component
+        // the newtonian gas on the flat line and in the flat box, one momentum component an axis
         ("newtonian", "minkowski") if cfg.dims == 1 => gas_plane!(Newtonian, 1),
         ("newtonian", "minkowski") if cfg.dims == 2 => gas_plane!(Newtonian, 2),
+        ("newtonian", "minkowski") if cfg.dims == 3 => gas_plane!(Newtonian, 3),
         ("rhd", "minkowski") if cfg.dims == 2 => gas_plane!(Rhd, 2),
         // the flat plane of an isothermal gas, its pressure derived by the kernels
         ("isothermal", "minkowski") if cfg.dims == 2 => gas_plane!(@tiles 2, |whole, place| isothermal_plane_tile!(cfg, prims, f32, whole, place, None, 0)),
@@ -15982,6 +15983,9 @@ fn run_worker_process(
         macro_rules! narrow_plane {
             (Newtonian, 1) => {
                 narrow_plane!(@tiles Newtonian, 1)
+            };
+            (Newtonian, 3) => {
+                narrow_plane!(@tiles Newtonian, 3)
             };
             ($regime:ident, 2) => {
                 narrow_plane!(@tiles $regime, 2)
