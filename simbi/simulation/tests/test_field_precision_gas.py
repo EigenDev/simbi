@@ -23,8 +23,8 @@
 #   the clean launch whose step is capped at the replay's timestep
 # the single-precision density stands beside the double-precision one at the
 # same clock within a provisional tolerance of this fixture.
-# a single-precision newtonian gas on a line, and an isothermal gas, are
-# refused by name before any output.
+# a single-precision newtonian gas on a line, and an isothermal magnetized
+# gas, are refused by name before any output.
 #
 # run: pytest -m simulation simbi/simulation/tests/test_field_precision_gas.py
 # =============================================================================
@@ -248,7 +248,7 @@ def test_a_rejected_stage_of_the_gas_plane_is_replayed_to_the_capped_clean_launc
 
 REFUSED = {
     "a newtonian line": ("simbi_configs/examples/newtonian/sod.py", "128", "the newtonian regime on the minkowski spacetime in 1 dimensions"),
-    "an isothermal plane": ("simbi_configs/examples/isothermal/isothermal_kh.py", "32,32", "the isothermal regime"),
+    "an imhd plane": ("simbi_configs/examples/isothermal/imhd_orszag_tang.py", "32,32,1", "the imhd regime"),
 }
 
 
