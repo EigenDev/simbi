@@ -73,8 +73,16 @@ def _same(got: Path, want: Path, label: str) -> None:
     assert _clock(got) == _clock(want), f"{label}: clocks {_clock(got)} against {_clock(want)}"
 
 
+CELLS = (32, 48)
+
+
 def _density(path: Path) -> np.ndarray:
-    return np.asarray(_fields(path)["conserved/den"], dtype=np.float64)
+    """the stored density of the plane's own cells, widened: the stored rows carry the halo
+    around them, in storage order (y, x)"""
+    stored = np.asarray(_fields(path)["conserved/den"], dtype=np.float64)
+    halo = (stored.shape[0] - CELLS[0]) // 2
+    assert halo > 0 and stored.shape == (CELLS[0] + 2 * halo, CELLS[1] + 2 * halo), f"the stored density is {stored.shape}"
+    return stored[halo:-halo, halo:-halo]
 
 
 @pytest.fixture(scope="module")
@@ -95,7 +103,7 @@ def test_the_gas_plane_runs_in_its_precision_and_holds_its_mass(wholes, precisio
     fields = _fields(whole)
     assert all(data.dtype == DTYPE[precision] for data in fields.values()), f"{precision}: {[(n, d.dtype) for n, d in fields.items()]}"
     den = _density(whole)
-    assert den.shape == (32, 48) and np.isfinite(den).all() and (den > 0.0).all(), f"{precision}: the density holds {int((~np.isfinite(den)).sum())} values that are not finite and a least value {np.nanmin(den)}"
+    assert den.shape == CELLS and np.isfinite(den).all() and (den > 0.0).all(), f"{precision}: the density holds {int((~np.isfinite(den)).sum())} values that are not finite and a least value {np.nanmin(den)}"
     assert not np.array_equal(den, _density(initial)), f"{precision}: the run left the seed as it was"
     # the flux of a face leaves one cell and enters its neighbor, so the stored sum moves by the
     # rounding of each cell's update alone: an epsilon of the precision a step
