@@ -2631,7 +2631,8 @@ fn owned_tile_boxes(cfg: &Config, launch: &WorkerLaunch) -> Result<Vec<(usize, V
 }
 
 /// why a worker of this run walks the config's whole-grid iterators, or `None` where it asks
-/// the config for the cells and faces of its own tiles: a newtonian hydro run whose config
+/// the config for the cells and faces of its own tiles: a newtonian hydro run, or a
+/// relativistic hydro run on the flat cartesian grid, whose config
 /// states its initial state cell by cell, or a newtonian or relativistic mhd run whose config
 /// also states its field point by point (`facewise`), on the flat cartesian grid or the
 /// three-dimensional kerr-schild box of a schwarzschild hole, with no consumer of the whole
@@ -2658,6 +2659,10 @@ fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool, reduced: 
     }
     match cfg.regime.as_str() {
         "newtonian" => {}
+        // the special-relativistic gas on the flat cartesian grid, built from the rows the
+        // newtonian gas is built from
+        "rhd" if cfg.coord_system == "cartesian" && cfg.spacetime == "minkowski" => {}
+        "rhd" => return Some("a relativistic gas on this chart and spacetime seeds from the whole grid's rows"),
         "nmhd" | "rmhd" => {
             if !facewise {
                 return Some("the config states its magnetic field as iterators over the whole grid");
@@ -2668,7 +2673,7 @@ fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool, reduced: 
                 _ => return Some("a magnetized run on this chart and spacetime seeds from the whole grid's faces"),
             }
         }
-        _ => return Some("a regime beyond newtonian hydro and adiabatic mhd"),
+        _ => return Some("a regime beyond newtonian and flat relativistic hydro and adiabatic mhd"),
     }
     if cfg.refinement_enabled {
         return Some("a refined run: its levels seed from the whole grid's rows");
