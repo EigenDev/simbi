@@ -11,7 +11,9 @@
 #   R0 = 10 with rows of two velocity components (v_r, v_z), in double and in
 #   single precision, and with rows of three (v_r, v_phi, v_z): its density
 #   equals the cartesian plane's of the same precision within rounding at the
-#   same clock and step count
+#   same clock and step count. in single precision the cells at the wave's
+#   extrema differ by a fraction of its second difference, the slope limiter
+#   choosing its branch on rounding there, and each column keeps its sum
 # - on the (r, phi) disk the second axis is an angle: the same rows of two
 #   components under the same seed turn through c t / r, less in each column
 #   outward, in fewer steps
@@ -151,17 +153,35 @@ def test_an_axial_wave_travels_as_on_the_cartesian_plane_at_any_radius(tmp_path:
     assert done.returncode == 0, done.stderr[-3000:]
     rho, step, time = _density(tmp_path / "out")
     moved = _displacement(rho)
-    spread, apart = float(np.abs(rho - rho[:, :1]).max()), float(np.abs(rho - want).max())
-    print(f"AXIAL WAVE {rows} components {precision} R0 = {r0}: steps {step} (cartesian {want_step}), displacement {moved.min():.6f}..{moved.max():.6f}, spread across r {spread:e}, against cartesian {apart:e}")
+    across, against = np.abs(rho - rho[:, :1]), np.abs(rho - want)
+    # the cells within four of the crest or the trough of the wave, where the slope limiter
+    # chooses between its branches on differences of rounding size
+    reference = want[:, 0]
+    turning = np.zeros(CELLS[1], dtype=bool)
+    for extremum in (int(reference.argmax()), int(reference.argmin())):
+        turning[(extremum + np.arange(-4, 5)) % CELLS[1]] = True
+    smooth = {"across r": float(across[~turning].max()), "against cartesian": float(against[~turning].max())}
+    turned = {"across r": float(across[turning].max()), "against cartesian": float(against[turning].max())}
+    print(f"AXIAL WAVE {rows} components {precision} R0 = {r0}: steps {step} (cartesian {want_step}), displacement {moved.min():.6f}..{moved.max():.6f}, off the extrema {smooth}, at the extrema {turned}")
     assert time == want_time == END_TIME, f"R0 = {r0}: the wave ends at t = {time}"
-    # the axial sweep of a state uniform in radius is the cartesian sweep, and the radial sweep
-    # balances the uniform pressure on its faces against the hoop term, so the plane keeps the
-    # cartesian density to the rounding of the radial balance over the run's steps: 64 epsilon
-    # of the precision bounds the 6e-15 measured in double precision
-    bound = 64.0 * float(np.finfo(np.float64 if precision == "f64" else np.float32).eps)
-    assert spread <= bound, f"R0 = {r0}: the density varies across r by {spread:e}"
-    assert apart <= bound, f"R0 = {r0}: the density leaves the cartesian plane's by {apart:e}"
     assert step == want_step, f"R0 = {r0}: {step} steps against the cartesian plane's {want_step}; the timestep reads a radius"
+    # the axial sweep of a state uniform in radius is the cartesian sweep, and the radial sweep
+    # balances the uniform pressure on its faces against the hoop term, so off the extrema the
+    # plane keeps the cartesian density to the rounding of the radial balance over the run:
+    # 64 epsilon of the precision, against 6e-15 measured in double and 4e-6 in single
+    eps = float(np.finfo(np.float64 if precision == "f64" else np.float32).eps)
+    for name, worst in smooth.items():
+        assert worst <= 64.0 * eps, f"R0 = {r0}: off the extrema the density differs {name} by {worst:e}"
+    # at an extremum the limited slope is a choice between branches, and in single precision
+    # the rounding of a column's areas flips it in some columns: the density moves between
+    # neighboring cells there by up to 2.2e-5, a fraction of the wave's second difference
+    # A (2 pi / nz)^2 = 9.6e-5, which bounds what one branch can add to a face value. the column
+    # keeps its sum. double precision takes one branch in every column and stays at rounding
+    at_extrema = 64.0 * eps if precision == "f64" else AMPLITUDE * (2.0 * math.pi / CELLS[1]) ** 2
+    for name, worst in turned.items():
+        assert worst <= at_extrema, f"R0 = {r0}: at the extrema the density differs {name} by {worst:e}"
+    sums = np.abs(rho.sum(axis=0) - want.sum(axis=0)).max()
+    assert sums <= CELLS[1] * step * eps, f"R0 = {r0}: a column's density sum leaves the cartesian plane's by {sums:e}"
 
 
 @pytest.mark.parametrize("r0", [2.0, 10.0])
