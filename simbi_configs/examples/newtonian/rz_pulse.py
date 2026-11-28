@@ -5,7 +5,8 @@
 # symmetry axis on the grid: the coordinate axis at r = 0, outflow at r = 1 and
 # at both z ends. the pulse sits off the axis at (r, z) = (0.4, 0.5) and a
 # radial flow v_r = 0.05 sin(pi r), zero on the axis, stirs the plane so the
-# axis fill matters from the first step.
+# axis fill matters from the first step. the state is a function of one cell's
+# global index, so a launched worker evaluates the cells of its own tiles.
 #
 # usage:
 #   simbi run simbi_configs/examples/newtonian/rz_pulse.py --resolution 64,64
@@ -14,8 +15,9 @@ import math
 from typing import Annotated
 
 from simbi import ProblemParam, SimbiProblem
+from simbi.simulation.cellwise import gas_state_from_cells
 from simbi.types import BoundaryCondition, CoordSystem, Regime
-from simbi.types.typing import GasStateGenerator, InitialStateType
+from simbi.types.typing import InitialStateType
 
 
 class RzPulse(SimbiProblem):
@@ -37,18 +39,20 @@ class RzPulse(SimbiProblem):
     ]
     end_time: Annotated[float, ProblemParam(0.5, cli=True, checkpoint_safe=True, description="simulation end time")]
 
+    def cell_state(self, ii: int, jj: int) -> tuple[float, float, float, float]:
+        """the row (rho, v_r, v_z, p) = (1 + 0.5 b, 0.05 sin(pi r), 0, 1 + b) of the cell at global
+        index (ii, jj), b = exp(-|x - (0.4, 0.5)|^2 / 0.01) at the cell center of the uniform grid"""
+        nr, nz = self.resolution
+        (r_lo, r_hi), (z_lo, z_hi) = self.bounds
+        dr, dz = (r_hi - r_lo) / nr, (z_hi - z_lo) / nz
+        z = z_lo + (jj + 0.5) * dz
+        r = r_lo + (ii + 0.5) * dr
+        b = math.exp(-((r - 0.4) ** 2 + (z - 0.5) ** 2) / 0.01)
+        return (1.0 + 0.5 * b, 0.05 * math.sin(math.pi * r), 0.0, 1.0 + b)
+
+    def initial_primitive_cell(self):
+        return self.cell_state
+
     def initial_primitive_state(self) -> InitialStateType:
-        """(rho, v_r, v_z, p) = (1 + 0.5 b, 0.05 sin(pi r), 0, 1 + b), b = exp(-|x - (0.4, 0.5)|^2 / 0.01)"""
-
-        def gas_state() -> GasStateGenerator:
-            nr, nz = self.resolution
-            (r_lo, r_hi), (z_lo, z_hi) = self.bounds
-            dr, dz = (r_hi - r_lo) / nr, (z_hi - z_lo) / nz
-            for jj in range(nz):
-                z = z_lo + (jj + 0.5) * dz
-                for ii in range(nr):
-                    r = r_lo + (ii + 0.5) * dr
-                    b = math.exp(-((r - 0.4) ** 2 + (z - 0.5) ** 2) / 0.01)
-                    yield (1.0 + 0.5 * b, 0.05 * math.sin(math.pi * r), 0.0, 1.0 + b)
-
-        return gas_state
+        """the whole plane's rows, the radial index fastest"""
+        return gas_state_from_cells(self.resolution, self.cell_state)
