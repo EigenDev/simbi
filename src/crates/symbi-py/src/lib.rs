@@ -11074,25 +11074,49 @@ fn lifted_newtonian_refusal(cfg: &Config) -> Option<String> {
 }
 
 /// why a gas run on the cylindrical (r, z) plane with rows of two velocity components (v_r, v_z)
-/// is refused, or `None` for every other run. the kernels a cylindrical plane of two momentum
-/// components dispatches evolve the (r, phi) plane: its second sweep crosses the arc r dphi and
-/// its second momentum feels the centrifugal and coriolis terms, so an axial wave on this plane
-/// would travel as an azimuthal one. the single grid, the host tiles, the launched workers and
-/// a resume all read the row width here
+/// is refused, or `None` for a run its kernels carry. the plane the grid declares selects the
+/// geometry: the (r, z) kernels of a two-component gas cross the length dz in their second sweep
+/// and add the hoop pressure alone, where the (r, phi) kernels cross the arc r dphi. the
+/// newtonian ideal gas runs under the (r, z) godunov stage and wave-speed map; every operator
+/// whose two-component cylindrical kernels are the (r, phi) ones, or are absent, is refused here
+/// by the feature that asks for it. the single grid, the host tiles, the launched workers and a
+/// resume all read the row width here
 fn compact_axial_plane_refusal(cfg: &Config, dof: usize) -> Option<String> {
     let axial_plane = cfg.coord_system == "cylindrical" && cfg.dims == 2 && cfg.cyl_plane == symbi_sim::state::CylPlane::Rz;
     if !axial_plane || dof != 2 {
         return None;
     }
-    // the layout whose (r, z) kernels are verified for this regime
-    let admitted = match (cfg.regime.as_str(), cfg.spacetime.as_str()) {
-        ("newtonian", "minkowski") => "; the newtonian gas runs on this plane with rows of three velocity components (v_r, v_phi, v_z), velocity_components = 3",
-        _ => "",
-    };
-    Some(format!(
-        "rows of two velocity components (v_r, v_z) on the cylindrical (r, z) plane with the {} regime: the two-component cylindrical kernels evolve the (r, phi) plane, where the second axis is an arc r dphi, so this run and a resume of its checkpoints are refused{admitted}",
-        cfg.regime
-    ))
+    let layout = "rows of two velocity components (v_r, v_z) on the cylindrical (r, z) plane";
+    if !(cfg.regime == "newtonian" && cfg.spacetime == "minkowski") {
+        return Some(format!(
+            "{layout} with the {} regime: the two-component (r, z) kernels of this regime are unverified, and the two-component cylindrical kernels it ran before evolve the (r, phi) plane, where the second axis is an arc r dphi",
+            cfg.regime
+        ));
+    }
+    // a checkpoint of this layout records its plane and no trace of the kernels that evolved
+    // it: one written under the (r, phi) kernels holds a state of other equations
+    if cfg.restart_path.is_some() {
+        return Some(format!(
+            "{layout}, resumed from a checkpoint: a file of this layout records `cyl_plane = rz` whether the (r, z) kernels or the earlier (r, phi) kernels evolved its state, so the resume is refused; the file stays readable"
+        ));
+    }
+    let asked: [(bool, &str); 12] = [
+        (carries_bodies(cfg) || cfg.binary.is_some() || cfg.bonded_assembly.is_some(), "immersed bodies"),
+        (cfg.wb_reconstruction, "the well-balanced reconstruction"),
+        (cfg.viscosity != 0.0 || cfg.alpha != 0.0, "viscosity"),
+        (!cfg.source_jsons.is_empty(), "a user source"),
+        (!cfg.driven_exprs.is_empty() || !cfg.gradient_bcs.is_empty(), "a driven or gradient boundary"),
+        (cfg.outward_only_walls.iter().flatten().any(|wall| *wall), "an outward-only wall"),
+        (!cfg.census_jsons.is_empty(), "a registered reduction"),
+        (cfg.n_tracers > 0 || !cfg.cohort_ic.is_empty(), "tracers"),
+        (cfg.mesh_motion || cfg.motion_json.is_some(), "a moving mesh"),
+        (cfg.refinement_enabled, "mesh refinement"),
+        (cfg.equilibrium_json.is_some() || cfg.perturbation_json.is_some(), "a declared equilibrium or a seeded perturbation"),
+        (cfg.eos_name != "ideal", "an equation of state other than the ideal gas"),
+    ];
+    asked.into_iter().find(|(asked, _)| *asked).map(|(_, feature)| {
+        format!("{feature} with {layout}: the (r, z) kernels of a two-component gas are the godunov stage and the wave-speed map of the inviscid ideal gas; this operator has no verified two-component (r, z) kernel")
+    })
 }
 
 /// every primitive row has one width the configuration's layout accepts; a flat newtonian

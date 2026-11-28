@@ -7,14 +7,18 @@
 # radial walls and a periodic second axis of unit length:
 # - on the (r, z) plane the second axis is a length: the wave travels c t in
 #   every radial column, at any R0, as on the cartesian plane, and the state
-#   stays uniform in radius
-# - the newtonian gas with rows of three velocity components (v_r, v_phi, v_z)
-#   obeys that law at R0 = 2 and R0 = 10: its density equals the cartesian
-#   plane's within rounding at the same clock and step count
+#   stays uniform in radius. the newtonian gas obeys that law at R0 = 2 and
+#   R0 = 10 with rows of two velocity components (v_r, v_z), in double and in
+#   single precision, and with rows of three (v_r, v_phi, v_z): its density
+#   equals the cartesian plane's of the same precision within rounding at the
+#   same clock and step count
+# - on the (r, phi) disk the second axis is an angle: the same rows of two
+#   components under the same seed turn through c t / r, less in each column
+#   outward, in fewer steps
 # rows of two velocity components (v_r, v_z) on the (r, z) plane are refused by
 # name before any output, on one grid and on launched workers, for the
-# newtonian, the isothermal and the special-relativistic gas: the kernels of a
-# two-component cylindrical plane evolve the (r, phi) plane.
+# isothermal and the special-relativistic gas and for a viscous newtonian gas:
+# no two-component (r, z) kernel of those operators is verified.
 #
 # run: pytest -m simulation simbi/simulation/tests/test_launch_cylindrical_plane.py
 # =============================================================================
@@ -83,10 +87,13 @@ def script(tmp_path_factory) -> Path:
     return path
 
 
-def _run(script: Path, out: Path, chart: str, r0: float, rows: str) -> subprocess.CompletedProcess:
+FLAGS = {"f64": (), "f32": ("--field-precision", "f32")}
+
+
+def _run(script: Path, out: Path, chart: str, r0: float, rows: str, precision: str = "f64") -> subprocess.CompletedProcess:
     env = ph.environment()
     env.update(WAVE_CHART=chart, WAVE_R0=repr(r0), WAVE_ROWS=rows)
-    cmd = [sys.executable, "-m", "simbi.cli", "run", str(script), "--data-directory", str(out), "--checkpoint-interval", "1e9"]
+    cmd = [sys.executable, "-m", "simbi.cli", "run", str(script), "--data-directory", str(out), "--checkpoint-interval", "1e9", *FLAGS[precision]]
     return subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=env)
 
 
@@ -111,50 +118,79 @@ def _displacement(rho: np.ndarray) -> np.ndarray:
     return -(np.angle(mode) / (2.0 * np.pi) + 0.25)
 
 
+TRAVEL = math.sqrt(GAMMA) * END_TIME
+
+
 @pytest.fixture(scope="module")
-def cartesian(tmp_path_factory, script: Path) -> tuple[np.ndarray, int, float]:
-    out = tmp_path_factory.mktemp("cartesian-wave")
-    done = _run(script, out, "cartesian", 1.0, "two")
-    assert done.returncode == 0, done.stderr[-3000:]
-    rho, step, time = _density(out)
-    moved = _displacement(rho)
-    travel = math.sqrt(GAMMA) * END_TIME
-    # the reference itself: the wave has gone c t along the periodic axis, in every column alike
-    assert time == END_TIME and step > 50, f"the cartesian wave ends at step {step}, t = {time}"
-    assert np.ptp(moved) == 0.0 and abs(moved[0] - travel) < 2.0e-3, f"the cartesian wave moved {moved} against c t = {travel}"
-    assert rho.max() - 1.0 > 0.9 * AMPLITUDE, f"the wave has decayed to {rho.max() - 1.0}"
-    return rho, step, time
+def cartesian(tmp_path_factory, script: Path) -> dict[str, tuple[np.ndarray, int, float]]:
+    """the wave on the cartesian plane in each precision"""
+    found = {}
+    for precision in ("f64", "f32"):
+        out = tmp_path_factory.mktemp(f"cartesian-wave-{precision}")
+        done = _run(script, out, "cartesian", 1.0, "two", precision)
+        assert done.returncode == 0, done.stderr[-3000:]
+        rho, step, time = _density(out)
+        moved = _displacement(rho)
+        # the reference itself: the wave has gone c t along the periodic axis, in every column alike
+        assert time == END_TIME and step > 50, f"{precision}: the cartesian wave ends at step {step}, t = {time}"
+        assert np.ptp(moved) == 0.0 and abs(moved[0] - TRAVEL) < 2.0e-3, f"{precision}: the cartesian wave moved {moved} against c t = {TRAVEL}"
+        assert rho.max() - 1.0 > 0.9 * AMPLITUDE, f"{precision}: the wave has decayed to {rho.max() - 1.0}"
+        found[precision] = (rho, step, time)
+    return found
+
+
+# rows, precision: the layouts and precisions whose (r, z) kernels carry the newtonian gas
+AXIAL = [("two", "f64"), ("two", "f32"), ("three", "f64")]
 
 
 @pytest.mark.parametrize("r0", [2.0, 10.0])
-def test_an_axial_wave_of_the_three_component_gas_travels_as_on_the_cartesian_plane(tmp_path: Path, script: Path, cartesian, r0: float) -> None:
-    want, want_step, want_time = cartesian
-    done = _run(script, tmp_path / "out", "cylindrical", r0, "three")
+@pytest.mark.parametrize("rows, precision", AXIAL)
+def test_an_axial_wave_travels_as_on_the_cartesian_plane_at_any_radius(tmp_path: Path, script: Path, cartesian, rows: str, precision: str, r0: float) -> None:
+    want, want_step, want_time = cartesian[precision]
+    done = _run(script, tmp_path / "out", "cylindrical", r0, rows, precision)
     assert done.returncode == 0, done.stderr[-3000:]
     rho, step, time = _density(tmp_path / "out")
     moved = _displacement(rho)
     spread, apart = float(np.abs(rho - rho[:, :1]).max()), float(np.abs(rho - want).max())
-    print(f"AXIAL WAVE three components R0 = {r0}: steps {step} (cartesian {want_step}), displacement {moved.min():.6f}..{moved.max():.6f}, spread across r {spread:e}, against cartesian {apart:e}")
+    print(f"AXIAL WAVE {rows} components {precision} R0 = {r0}: steps {step} (cartesian {want_step}), displacement {moved.min():.6f}..{moved.max():.6f}, spread across r {spread:e}, against cartesian {apart:e}")
     assert time == want_time == END_TIME, f"R0 = {r0}: the wave ends at t = {time}"
     # the axial sweep of a state uniform in radius is the cartesian sweep, and the radial sweep
     # balances the uniform pressure on its faces against the hoop term, so the plane keeps the
-    # cartesian density to the rounding of the radial balance: 1e-12 bounds the 5e-15 measured
-    assert spread <= 1.0e-12, f"R0 = {r0}: the density varies across r by {spread:e}"
-    assert apart <= 1.0e-12, f"R0 = {r0}: the density leaves the cartesian plane's by {apart:e}"
+    # cartesian density to the rounding of the radial balance over the run's steps: 64 epsilon
+    # of the precision bounds the 6e-15 measured in double precision
+    bound = 64.0 * float(np.finfo(np.float64 if precision == "f64" else np.float32).eps)
+    assert spread <= bound, f"R0 = {r0}: the density varies across r by {spread:e}"
+    assert apart <= bound, f"R0 = {r0}: the density leaves the cartesian plane's by {apart:e}"
     assert step == want_step, f"R0 = {r0}: {step} steps against the cartesian plane's {want_step}; the timestep reads a radius"
 
 
+@pytest.mark.parametrize("r0", [2.0, 10.0])
+def test_the_same_rows_on_the_disk_turn_through_an_angle_that_falls_with_radius(tmp_path: Path, script: Path, cartesian, r0: float) -> None:
+    _, want_step, _ = cartesian["f64"]
+    done = _run(script, tmp_path / "out", "planar_cylindrical", r0, "two")
+    assert done.returncode == 0, done.stderr[-3000:]
+    rho, step, time = _density(tmp_path / "out")
+    turned = _displacement(rho)
+    print(f"AZIMUTHAL WAVE two components R0 = {r0}: steps {step} (cartesian {want_step}), angle turned by column {np.array2string(turned, precision=5)}")
+    assert time == END_TIME, f"R0 = {r0}: the wave ends at t = {time}"
+    # the disturbance crosses the arc r dphi: each column turns less than the one inside it, the
+    # innermost well short of the axial c t, and the wider arcs take fewer steps
+    assert (np.diff(turned) < 0.0).all(), f"R0 = {r0}: the angle turned grows outward: {turned}"
+    assert turned[0] < 0.6 * TRAVEL and step < want_step, f"R0 = {r0}: the disk turned {turned[0]} of c t = {TRAVEL} in {step} steps"
+    if r0 == 10.0:
+        # far from the axis the columns shear slowly and each turns its own c t / r
+        r = r0 + (np.arange(CELLS[0]) + 0.5) / CELLS[0]
+        assert np.abs(turned * r / TRAVEL - 1.0).max() < 0.02, f"the columns turned {turned} against c t / r = {TRAVEL / r}"
+
+
+LAYOUT = "rows of two velocity components (v_r, v_z) on the cylindrical (r, z) plane"
+# the shipped (r, z) pulses the driver refuses, and the words that name each refusal
 REFUSED = {
-    "newtonian": "simbi_configs/examples/newtonian/rz_pulse.py",
-    "isothermal": "simbi_configs/examples/isothermal/isothermal_rz_pulse.py",
-    "rhd": "simbi_configs/examples/srhd/rhd_rz_pulse.py",
-    "newtonian, viscous": "simbi_configs/examples/newtonian/viscous_rz_pulse.py",
-    "isothermal, viscous": "simbi_configs/examples/isothermal/viscous_isothermal_rz_pulse.py",
+    "isothermal": ("simbi_configs/examples/isothermal/isothermal_rz_pulse.py", f"{LAYOUT} with the isothermal regime"),
+    "rhd": ("simbi_configs/examples/srhd/rhd_rz_pulse.py", f"{LAYOUT} with the rhd regime"),
+    "newtonian, viscous": ("simbi_configs/examples/newtonian/viscous_rz_pulse.py", f"viscosity with {LAYOUT}"),
+    "isothermal, viscous": ("simbi_configs/examples/isothermal/viscous_isothermal_rz_pulse.py", f"{LAYOUT} with the isothermal regime"),
 }
-
-
-def _refusal(regime: str) -> str:
-    return f"rows of two velocity components (v_r, v_z) on the cylindrical (r, z) plane with the {regime.split(',')[0]} regime"
 
 
 def _said(*streams: str) -> str:
@@ -162,19 +198,19 @@ def _said(*streams: str) -> str:
 
 
 @pytest.mark.parametrize("name", list(REFUSED))
-def test_two_component_rows_on_the_axial_plane_are_refused_by_name_on_one_grid(tmp_path: Path, name: str) -> None:
-    cmd = [sys.executable, "-m", "simbi.cli", "run", REFUSED[name], "--resolution", "32,32", "--data-directory", str(tmp_path / "out"), "--end-time", "0.01"]
+def test_an_unverified_operator_on_the_two_component_axial_plane_is_refused_by_name_on_one_grid(tmp_path: Path, name: str) -> None:
+    config, named = REFUSED[name]
+    cmd = [sys.executable, "-m", "simbi.cli", "run", config, "--resolution", "32,32", "--data-directory", str(tmp_path / "out"), "--end-time", "0.01"]
     done = subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=ph.environment())
     said = _said(done.stdout, done.stderr)
-    assert done.returncode != 0 and _refusal(name) in said and "evolve the (r, phi) plane" in said, said[-1500:]
-    # the three-component layout is named for the regime whose (r, z) kernels are verified
-    assert ("velocity_components = 3" in said) == name.startswith("newtonian"), said[-1500:]
+    assert done.returncode != 0 and named in said, said[-1500:]
     assert not list((tmp_path / "out").glob("*.h5")) if (tmp_path / "out").exists() else True
 
 
-@pytest.mark.parametrize("name", ["newtonian", "isothermal", "rhd"])
-def test_two_component_rows_on_the_axial_plane_are_refused_by_name_on_launched_workers(tmp_path: Path, name: str) -> None:
-    launch = ph.launch(REFUSED[name], tmp_path / "out", 2, shape=(2, 1), args=["--resolution", "32,32", "--max-steps", "4"], env=ph.environment(), expect_ok=False)
+@pytest.mark.parametrize("name", list(REFUSED))
+def test_an_unverified_operator_on_the_two_component_axial_plane_is_refused_by_name_on_launched_workers(tmp_path: Path, name: str) -> None:
+    config, named = REFUSED[name]
+    launch = ph.launch(config, tmp_path / "out", 2, shape=(2, 1), args=["--resolution", "32,32", "--max-steps", "4"], env=ph.environment(), expect_ok=False)
     said = _said(launch.stdout, launch.stderr)
-    assert launch.returncode != 0 and _refusal(name) in said, said[-1500:]
+    assert launch.returncode != 0 and named in said, said[-1500:]
     assert not launch.files, f"the refused launch wrote {sorted(launch.files)}"
