@@ -26,6 +26,10 @@
 #   the periodic image resumes, on the whole grid, on tiles and on the
 #   workers, to the uninterrupted run with the halo rebuilt, and is left as
 #   it was
+# - a checkpoint of the shifted plane resumed under the rows of the unshifted
+#   one, whose stated closure leaves the stored one in most cells, ends on the
+#   bits of the shifted plane's uninterrupted run: the resumed run marches on
+#   the stored closure from its first step
 # - a stage rejected on one worker is replayed by every worker to the bits of
 #   the clean launch whose step is capped at the replay's timestep
 # the plane's closure is even about y = 0, so its first halo layer across y
@@ -418,6 +422,34 @@ def test_a_checkpoint_with_the_nearest_cell_in_its_closure_halo_resumes_with_the
         # the uninterrupted run is the restart from the same own cells under the periodic halo
         _same(resumed, whole, f"{precision}: the old checkpoint resumed on the {placement} against the uninterrupted run")
     assert _digest(old) == before, f"{precision}: the resumed runs wrote into the checkpoint they read"
+
+
+@pytest.mark.parametrize("precision", ["f64", "f32"])
+def test_a_resumed_run_marches_on_the_closure_its_checkpoint_stores(tmp_path: Path, script: Path, wholes, shifted, precision: str) -> None:
+    # the two planes state one density and one velocity and differ in the closure alone, so a
+    # checkpoint of the shifted plane resumed under the rows of the unshifted one holds own
+    # cells whose stored closure leaves the closure its rows state
+    out = shifted[("periodic", precision)]
+    whole, mark = _only(out, "*final*.h5"), _scheduled(out)[0]
+    assert _clock(whole)[0] - _clock(mark)[0] > 10, f"{precision}: the resumed leg runs {_clock(whole)[0] - _clock(mark)[0]} steps"
+    stored, rows = _own(np.asarray(_stored_closure(mark), dtype=np.float64)), _stated_closure().astype(DTYPE[precision]).astype(np.float64)
+    assert int((stored != rows).sum()) > stored.size // 2 and np.abs(stored - rows).max() > 0.05, (
+        f"{precision}: the stored closure leaves the resuming rows' in {int((stored != rows).sum())} of {stored.size} cells, by {np.abs(stored - rows).max():e} at most"
+    )
+    # a run marching on the resuming rows' closure ends where the unshifted plane does
+    assert not np.array_equal(_density(whole), _density(_only(wholes[precision], "*final*.h5"))), f"{precision}: the two closures end on one density; the comparison is blind"
+    before = _digest(mark)
+    _go("run", script, tmp_path / "whole", "--checkpoint", str(mark))
+    _go("run", script, tmp_path / "tiles", "--checkpoint", str(mark), tiles="second")
+    done = _go("launch", script, tmp_path / "workers", "--layout", str(_layout(tmp_path / "three.toml")), "--checkpoint", str(mark))
+    assert {worker: report[:2] for worker, report in _reports(done).items()} == {worker: ("checkpoint", 1) for worker in range(3)}, f"{precision}: the resumed workers' seed reports {_reports(done)}"
+    for placement in ("whole", "tiles", "workers"):
+        resumed = _only(tmp_path / placement, "*final*.h5")
+        _closure_is_the_stated_one(resumed, precision, f"{precision}: the shifted checkpoint resumed on the {placement} under the unshifted rows", shift=SHIFT)
+        _halo_is_the_continuation(resumed, f"{precision}: the shifted checkpoint resumed on the {placement}", every_layer=True)
+        # the shifted plane's uninterrupted run marched on the stored closure from its first step
+        _same(resumed, whole, f"{precision}: the shifted checkpoint resumed on the {placement} under the unshifted rows against the shifted plane's uninterrupted run")
+    assert _digest(mark) == before, f"{precision}: the resumed runs wrote into the checkpoint they read"
 
 
 @pytest.mark.parametrize("precision", ["f64", "f32"])
