@@ -10423,10 +10423,10 @@ fn field_precision_of(cfg: &Config) -> Result<FieldPrecision, String> {
 /// the first property of this run that a single-precision march leaves to double precision, or
 /// `None` for a run it carries: an unrefined magnetized ideal gas (relativistic or newtonian
 /// MHD) on one host grid of a flat cartesian box or the cartesian kerr-schild box, or the
-/// gas on a flat cartesian grid, or the newtonian ideal gas on the spherical (r, theta) shell,
-/// with no side-car held in double precision.
+/// gas on a flat cartesian grid, or the newtonian ideal gas on the spherical (r, theta) shell or
+/// on the axisymmetric cylindrical (r, z) plane, with no side-car held in double precision.
 fn single_precision_refusal(cfg: &Config) -> Option<String> {
-    let named = |what: &str| Some(format!("field_precision = f32 with {what}: single-precision fields run on an unrefined host grid of a magnetized ideal gas or of the flat plane of a newtonian, special-relativistic or isothermal gas or of the flat line or box or the spherical (r, theta) shell of a newtonian gas, whole, cut into in-process tiles or held by launched workers, the flat newtonian plane with a passive scalar among them; this combination runs in f64"));
+    let named = |what: &str| Some(format!("field_precision = f32 with {what}: single-precision fields run on an unrefined host grid of a magnetized ideal gas or of the flat plane of a newtonian, special-relativistic or isothermal gas or of the flat line or box or the spherical (r, theta) shell or the cylindrical (r, z) plane of a newtonian gas, whole, cut into in-process tiles or held by launched workers, the flat newtonian plane with a passive scalar among them; this combination runs in f64"));
     if cfg!(feature = "gpu") {
         let opted = std::env::var(SINGLE_PRECISION_DEVICE_SWITCH).is_ok_and(|v| v == "1");
         if let Some(refusal) = device_precision_refusal(&cfg.regime, cfg.dims, &cfg.spacetime, cfg.n_gpus, opted) {
@@ -10450,9 +10450,15 @@ fn single_precision_refusal(cfg: &Config) -> Option<String> {
         gas @ ("newtonian" | "rhd" | "isothermal") => return named(&format!("the {gas} regime on the {} spacetime in {} dimensions", cfg.spacetime, cfg.dims)),
         other => return named(&format!("the {other} regime")),
     }
-    // the spherical (r, theta) shell of the newtonian gas beside the cartesian grids
-    let shell = cfg.regime == "newtonian" && cfg.dims == 2 && cfg.spacetime == "minkowski" && cfg.coord_system == "spherical";
-    if cfg.coord_system != "cartesian" && !shell {
+    // the spherical (r, theta) shell and the axisymmetric cylindrical (r, z) plane of the
+    // newtonian gas beside the cartesian grids
+    let curved_plane = cfg.regime == "newtonian" && cfg.dims == 2 && cfg.spacetime == "minkowski";
+    let shell = curved_plane && cfg.coord_system == "spherical";
+    let rz_plane = curved_plane && cfg.coord_system == "cylindrical" && cfg.cyl_plane == symbi_sim::state::CylPlane::Rz;
+    if cfg.coord_system == "cylindrical" && curved_plane && !rz_plane {
+        return named("the cylindrical (r, phi) plane with the newtonian regime");
+    }
+    if cfg.coord_system != "cartesian" && !shell && !rz_plane {
         return named(&format!("the {} chart in {} dimensions with the {} regime", cfg.coord_system, cfg.dims, cfg.regime));
     }
     let flat = cfg.spacetime == "minkowski";
@@ -10763,6 +10769,7 @@ macro_rules! gas_tile {
             .ghosts(ghost_width(cfg))
             .cfl(cfg.cfl)
             .timestepping(cfg.timestepping)
+            .cyl_plane(cfg.cyl_plane)
             .allocate()
             .map_err(|e| format!("allocate failed: {e:?}"))?
             .set_initial_indexed(|idx, _x| {
@@ -10936,6 +10943,9 @@ fn single_precision_run(cfg: &Config, prims: &[Vec<f64>], bufs: &[Vec<f64>]) -> 
         // the newtonian gas on the spherical (r, theta) shell, its two momentum components the
         // radial and the polar one
         ("newtonian", "minkowski") if cfg.dims == 2 && cfg.coord_system == "spherical" => gas_plane!(Newtonian, 2, Spherical, Spherical),
+        // the newtonian gas on the axisymmetric cylindrical (r, z) plane, its two momentum
+        // components the radial and the axial one
+        ("newtonian", "minkowski") if cfg.dims == 2 && cfg.coord_system == "cylindrical" => gas_plane!(Newtonian, 2, Cylindrical, Cylindrical),
         ("newtonian", "minkowski") if cfg.dims == 2 => gas_plane!(Newtonian, 2),
         ("newtonian", "minkowski") if cfg.dims == 3 => gas_plane!(Newtonian, 3),
         ("rhd", "minkowski") if cfg.dims == 2 => gas_plane!(Rhd, 2),
@@ -16072,6 +16082,13 @@ fn run_worker_process(
             (@shell $other:tt) => {
                 Err(format!("field_precision = f32 on launched workers on the spherical chart in {} dimensions runs in f64", $other))
             };
+            // the axisymmetric cylindrical (r, z) plane of the newtonian gas
+            (@rz 2) => {
+                narrow_plane!(@tiles Newtonian, 2, Cylindrical, Cylindrical)
+            };
+            (@rz $other:tt) => {
+                Err(format!("field_precision = f32 on launched workers on the cylindrical chart in {} dimensions runs in f64", $other))
+            };
             (@tiles $regime:ident, $n:literal, $geom:expr, $geom_ty:ty) => {{
                 let mut tiles = Vec::with_capacity(mine.len());
                 for &flat in &mine {
@@ -16105,6 +16122,7 @@ fn run_worker_process(
             ("nmhd", "minkowski") => narrow_tiles!(NewtonianMhd, NewtonianMhd, Cartesian, Cartesian),
             ("rmhd", "schwarzschild_ks") => narrow_box!($d),
             ("newtonian", "minkowski") if cfg.coord_system == "spherical" => narrow_plane!(@shell $d),
+            ("newtonian", "minkowski") if cfg.coord_system == "cylindrical" => narrow_plane!(@rz $d),
             ("newtonian", "minkowski") => narrow_plane!(Newtonian, $d),
             ("rhd", "minkowski") => narrow_plane!(Rhd, $d),
             ("isothermal", "minkowski") => narrow_isothermal_plane!($d),
