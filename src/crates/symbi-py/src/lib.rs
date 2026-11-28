@@ -11077,7 +11077,8 @@ fn lifted_newtonian_refusal(cfg: &Config) -> Option<String> {
 /// is refused, or `None` for a run its kernels carry. the plane the grid declares selects the
 /// geometry: the (r, z) kernels of a two-component gas cross the length dz in their second sweep
 /// and add the hoop pressure alone, where the (r, phi) kernels cross the arc r dphi. the
-/// newtonian ideal gas runs under the (r, z) godunov stage and wave-speed map; every operator
+/// inviscid newtonian, isothermal and special-relativistic gas run under the (r, z) godunov stage
+/// and wave-speed map of their closure; every operator
 /// whose two-component cylindrical kernels are the (r, phi) ones, or are absent, is refused here
 /// by the feature that asks for it. the single grid, the host tiles, the launched workers and a
 /// resume all read the row width here
@@ -11087,7 +11088,7 @@ fn compact_axial_plane_refusal(cfg: &Config, dof: usize) -> Option<String> {
         return None;
     }
     let layout = "rows of two velocity components (v_r, v_z) on the cylindrical (r, z) plane";
-    if !(cfg.regime == "newtonian" && cfg.spacetime == "minkowski") {
+    if !(matches!(cfg.regime.as_str(), "newtonian" | "isothermal" | "rhd") && cfg.spacetime == "minkowski") {
         return Some(format!(
             "{layout} with the {} regime: the two-component (r, z) kernels of this regime are unverified, and the two-component cylindrical kernels it ran before evolve the (r, phi) plane, where the second axis is an arc r dphi",
             cfg.regime
@@ -11115,7 +11116,7 @@ fn compact_axial_plane_refusal(cfg: &Config, dof: usize) -> Option<String> {
         (cfg.eos_name != "ideal", "an equation of state other than the ideal gas"),
     ];
     asked.into_iter().find(|(asked, _)| *asked).map(|(_, feature)| {
-        format!("{feature} with {layout}: the (r, z) kernels of a two-component gas are the godunov stage and the wave-speed map of the inviscid ideal gas; this operator has no verified two-component (r, z) kernel")
+        format!("{feature} with {layout}: the (r, z) kernels of a two-component gas are the godunov stage and the wave-speed map of the inviscid newtonian, isothermal and special-relativistic gas; this operator has no verified two-component (r, z) kernel")
     })
 }
 

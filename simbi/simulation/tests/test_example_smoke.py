@@ -32,12 +32,10 @@ from simbi.simulation.tests.test_arity_example_sweep import (
 _MAX_STEPS = 5
 
 # the example problems the driver refuses by name before it builds anything, and the words of
-# the refusal: rows of (v_r, v_z) on the cylindrical (r, z) plane under a regime or an operator
-# with no verified two-component (r, z) kernel
+# the refusal: rows of (v_r, v_z) on the cylindrical (r, z) plane under an operator with no
+# verified two-component (r, z) kernel
 _AXIAL_PLANE = r"rows of two velocity components \(v_r, v_z\) on the cylindrical \(r, z\) plane"
 _REFUSED = {
-    "RhdRzPulse": _AXIAL_PLANE,
-    "IsothermalRzPulse": _AXIAL_PLANE,
     "ViscousRzPulse": _AXIAL_PLANE,
     "ViscousIsothermalRzPulse": _AXIAL_PLANE,
 }
