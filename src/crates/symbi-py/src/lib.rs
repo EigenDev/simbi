@@ -3187,9 +3187,10 @@ macro_rules! with_tile_dye {
 }
 
 /// seed a tile's passive scalar from the global initial dye: cell by cell, the tile's local cell
-/// maps to its global cell (`tile_lo` + local offset) and the conserved dye is rho * chi.
-fn seed_tile_dye<const D: usize, const DOF: usize, Mem: symbi::symbi_xpu::MemorySpace>(
-    store: &symbi_sim::state::FieldStore<D, DOF, Mem, f64>,
+/// maps to its global cell (`tile_lo` + local offset) and the conserved dye is rho * chi, the
+/// concentration narrowed once to the field element.
+fn seed_tile_dye<const D: usize, const DOF: usize, Mem: symbi::symbi_xpu::MemorySpace, Sc: symbi_sim::checkpoint::FieldScalar>(
+    store: &symbi_sim::state::FieldStore<D, DOF, Mem, Sc>,
     chi_ic: &[f64],
     tile_lo: [usize; D],
     n: [usize; D],
@@ -3204,7 +3205,7 @@ fn seed_tile_dye<const D: usize, const DOF: usize, Mem: symbi::symbi_xpu::Memory
             lin += (tile_lo[ax] + (c[ax] - ilo[ax]) as usize) * stride;
             stride *= n[ax];
         }
-        let chi = chi_ic[lin];
+        let chi = Sc::from_f64(chi_ic[lin]);
         let rho = *store.fields.cons.den.view().at(c);
         cons_chi.view_mut().set(c, rho * chi);
         prim_chi.view_mut().set(c, chi);
@@ -10425,7 +10426,7 @@ fn field_precision_of(cfg: &Config) -> Result<FieldPrecision, String> {
 /// gas on a flat cartesian grid, or the newtonian ideal gas on the spherical (r, theta) shell,
 /// with no side-car held in double precision.
 fn single_precision_refusal(cfg: &Config) -> Option<String> {
-    let named = |what: &str| Some(format!("field_precision = f32 with {what}: single-precision fields run on an unrefined host grid of a magnetized ideal gas or of the flat plane of a newtonian, special-relativistic or isothermal gas or of the flat line or box or the spherical (r, theta) shell of a newtonian gas, whole, cut into in-process tiles or held by launched workers; this combination runs in f64"));
+    let named = |what: &str| Some(format!("field_precision = f32 with {what}: single-precision fields run on an unrefined host grid of a magnetized ideal gas or of the flat plane of a newtonian, special-relativistic or isothermal gas or of the flat line or box or the spherical (r, theta) shell of a newtonian gas, whole, cut into in-process tiles or held by launched workers, the flat newtonian plane with a passive scalar among them; this combination runs in f64"));
     if cfg!(feature = "gpu") {
         let opted = std::env::var(SINGLE_PRECISION_DEVICE_SWITCH).is_ok_and(|v| v == "1");
         if let Some(refusal) = device_precision_refusal(&cfg.regime, cfg.dims, &cfg.spacetime, cfg.n_gpus, opted) {
@@ -10471,8 +10472,10 @@ fn single_precision_refusal(cfg: &Config) -> Option<String> {
     if cfg.n_tracers > 0 || !cfg.cohort_ic.is_empty() {
         return named("tracers");
     }
-    if !cfg.chi_ic.is_empty() {
-        return named("a passive scalar");
+    // the dye rides the flat cartesian plane of the newtonian gas
+    let dyed_plane = cfg.regime == "newtonian" && cfg.dims == 2 && cfg.coord_system == "cartesian" && flat;
+    if !cfg.chi_ic.is_empty() && !dyed_plane {
+        return named(&format!("a passive scalar on the {} chart in {} dimensions with the {} regime", cfg.coord_system, cfg.dims, cfg.regime));
     }
     if cfg.mesh_motion || cfg.motion_json.is_some() {
         return named("a moving mesh");
@@ -10724,7 +10727,8 @@ where
 /// (rho, v1..v`$d`, pre) narrowed once from the double precision the config states it in, and
 /// the kernel set of a gas run under the configured limiter, reconstruction and solver. `$owned`
 /// holds the rows a worker evaluated for its own tiles, the tile's under the whole-grid tile
-/// number `$flat`; without it the tile reads its part of the whole grid's rows
+/// number `$flat`; without it the tile reads its part of the whole grid's rows. a configured
+/// passive scalar is allocated and seeded from the whole grid's concentrations at the tile's cells
 macro_rules! gas_tile {
     ($cfg:expr, $prims:expr, $regime:ident, $d:literal, $sc:ty, $whole:expr, $tile:expr, $owned:expr, $flat:expr) => {
         gas_tile!($cfg, $prims, $regime, $d, $sc, Cartesian, Cartesian, $whole, $tile, $owned, $flat)
@@ -10769,6 +10773,11 @@ macro_rules! gas_tile {
                 Prim::adiabatic(Density(row[0] as $sc), Tensor::new(std::array::from_fn(|comp| row[1 + comp] as $sc)), Pressure(row[1 + $d] as $sc))
             })
             .build();
+        // the dye of a dyed run, each cell's concentration read at its global index
+        if !cfg.chi_ic.is_empty() && cfg.chi_ic.len() != total {
+            return Err(format!("passive_scalar yielded {} values for {total} interior cells", cfg.chi_ic.len()));
+        }
+        let sim = with_tile_dye!(sim, cfg, tile_lo, n, flat);
         let settings = KernelSettings::of(cfg, <$regime as Regime<$sc, $d>>::SPEC);
         let kernels = gas_kernels(sim.substrate(), &settings, LevelRole::Root)?;
         (sim, kernels)
