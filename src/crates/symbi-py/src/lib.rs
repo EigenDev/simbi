@@ -10422,9 +10422,10 @@ fn field_precision_of(cfg: &Config) -> Result<FieldPrecision, String> {
 /// the first property of this run that a single-precision march leaves to double precision, or
 /// `None` for a run it carries: an unrefined magnetized ideal gas (relativistic or newtonian
 /// MHD) on one host grid of a flat cartesian box or the cartesian kerr-schild box, or the
-/// newtonian ideal gas on the flat cartesian plane, with no side-car held in double precision.
+/// gas on a flat cartesian grid, or the newtonian ideal gas on the spherical (r, theta) shell,
+/// with no side-car held in double precision.
 fn single_precision_refusal(cfg: &Config) -> Option<String> {
-    let named = |what: &str| Some(format!("field_precision = f32 with {what}: single-precision fields run on an unrefined host grid of a magnetized ideal gas or of the flat plane of a newtonian, special-relativistic or isothermal gas or of the flat line or box of a newtonian gas, whole, cut into in-process tiles or held by launched workers; this combination runs in f64"));
+    let named = |what: &str| Some(format!("field_precision = f32 with {what}: single-precision fields run on an unrefined host grid of a magnetized ideal gas or of the flat plane of a newtonian, special-relativistic or isothermal gas or of the flat line or box or the spherical (r, theta) shell of a newtonian gas, whole, cut into in-process tiles or held by launched workers; this combination runs in f64"));
     if cfg!(feature = "gpu") {
         let opted = std::env::var(SINGLE_PRECISION_DEVICE_SWITCH).is_ok_and(|v| v == "1");
         if let Some(refusal) = device_precision_refusal(&cfg.regime, cfg.dims, &cfg.spacetime, cfg.n_gpus, opted) {
@@ -10448,8 +10449,10 @@ fn single_precision_refusal(cfg: &Config) -> Option<String> {
         gas @ ("newtonian" | "rhd" | "isothermal") => return named(&format!("the {gas} regime on the {} spacetime in {} dimensions", cfg.spacetime, cfg.dims)),
         other => return named(&format!("the {other} regime")),
     }
-    if cfg.coord_system != "cartesian" {
-        return named(&format!("the {} chart", cfg.coord_system));
+    // the spherical (r, theta) shell of the newtonian gas beside the cartesian grids
+    let shell = cfg.regime == "newtonian" && cfg.dims == 2 && cfg.spacetime == "minkowski" && cfg.coord_system == "spherical";
+    if cfg.coord_system != "cartesian" && !shell {
+        return named(&format!("the {} chart in {} dimensions with the {} regime", cfg.coord_system, cfg.dims, cfg.regime));
     }
     let flat = cfg.spacetime == "minkowski";
     let curved_box = cfg.regime == "rmhd" && cfg.dims == 3 && matches!(cfg.spacetime.as_str(), "schwarzschild_ks" | "kerr_ks");
@@ -10716,21 +10719,24 @@ where
     Ok(diagnostics)
 }
 
-/// one tile of the flat cartesian grid of `$d` dimensions of the gas regime `$regime` with its
-/// fields in `$sc`: an ideal gas of one momentum component an axis, each cell's row
+/// one tile of the flat grid of `$d` dimensions of the gas regime `$regime` on the chart `$geom`
+/// with its fields in `$sc`: an ideal gas of one momentum component an axis, each cell's row
 /// (rho, v1..v`$d`, pre) narrowed once from the double precision the config states it in, and
 /// the kernel set of a gas run under the configured limiter, reconstruction and solver. `$owned`
 /// holds the rows a worker evaluated for its own tiles, the tile's under the whole-grid tile
 /// number `$flat`; without it the tile reads its part of the whole grid's rows
 macro_rules! gas_tile {
-    ($cfg:expr, $prims:expr, $regime:ident, $d:literal, $sc:ty, $whole:expr, $tile:expr, $owned:expr, $flat:expr) => {{
+    ($cfg:expr, $prims:expr, $regime:ident, $d:literal, $sc:ty, $whole:expr, $tile:expr, $owned:expr, $flat:expr) => {
+        gas_tile!($cfg, $prims, $regime, $d, $sc, Cartesian, Cartesian, $whole, $tile, $owned, $flat)
+    };
+    ($cfg:expr, $prims:expr, $regime:ident, $d:literal, $sc:ty, $geom:expr, $geom_ty:ty, $whole:expr, $tile:expr, $owned:expr, $flat:expr) => {{
         let cfg: &Config = $cfg;
         let prims: &[Vec<f64>] = $prims;
         let owned: Option<&OwnedRows> = $owned;
         let flat: usize = $flat;
         let whole: &WholeGrid<$d> = $whole;
         let tile: &symbi_sim::placement::PlacedTile<$d> = $tile;
-        type State = symbi::sim::state::SimStateGeneric<$regime, $d, $d, Cartesian, EosSelect<$sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, $sc>;
+        type State = symbi::sim::state::SimStateGeneric<$regime, $d, $d, $geom_ty, EosSelect<$sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, $sc>;
         let n: [usize; $d] = whole.cells;
         let total: usize = n.iter().product();
         if owned.is_none() && prims.len() != total {
@@ -10748,7 +10754,7 @@ macro_rules! gas_tile {
             ));
         }
         let tile_lo = tile.offset;
-        let sim = State::build($regime, host_eos_in::<$sc>(cfg), Cartesian)
+        let sim = State::build($regime, host_eos_in::<$sc>(cfg), $geom)
             .placed(whole, tile)
             .ghosts(ghost_width(cfg))
             .cfl(cfg.cfl)
@@ -10891,6 +10897,9 @@ fn single_precision_run(cfg: &Config, prims: &[Vec<f64>], bufs: &[Vec<f64>]) -> 
         ($regime:ident, $d:literal) => {
             gas_plane!(@tiles $d, |whole, place| gas_tile!(cfg, prims, $regime, $d, f32, whole, place, None, 0))
         };
+        ($regime:ident, $d:literal, $geom:expr, $geom_ty:ty) => {
+            gas_plane!(@tiles $d, |whole, place| gas_tile!(cfg, prims, $regime, $d, f32, $geom, $geom_ty, whole, place, None, 0))
+        };
         (@tiles $d:literal, |$whole:ident, $place:ident| $tile:expr) => {{
             let whole = whole_grid::<$d>(cfg);
             let partition = tile_partition(whole.cells, cfg)?;
@@ -10915,6 +10924,9 @@ fn single_precision_run(cfg: &Config, prims: &[Vec<f64>], bufs: &[Vec<f64>]) -> 
         // and no staggered field on the march the magnetized states take
         // the newtonian gas on the flat line and in the flat box, one momentum component an axis
         ("newtonian", "minkowski") if cfg.dims == 1 => gas_plane!(Newtonian, 1),
+        // the newtonian gas on the spherical (r, theta) shell, its two momentum components the
+        // radial and the polar one
+        ("newtonian", "minkowski") if cfg.dims == 2 && cfg.coord_system == "spherical" => gas_plane!(Newtonian, 2, Spherical, Spherical),
         ("newtonian", "minkowski") if cfg.dims == 2 => gas_plane!(Newtonian, 2),
         ("newtonian", "minkowski") if cfg.dims == 3 => gas_plane!(Newtonian, 3),
         ("rhd", "minkowski") if cfg.dims == 2 => gas_plane!(Rhd, 2),
@@ -16041,11 +16053,21 @@ fn run_worker_process(
             ($regime:ident, 2) => {
                 narrow_plane!(@tiles $regime, 2)
             };
-            (@tiles $regime:ident, $n:literal) => {{
+            (@tiles $regime:ident, $n:literal) => {
+                narrow_plane!(@tiles $regime, $n, Cartesian, Cartesian)
+            };
+            // the spherical (r, theta) shell of the newtonian gas
+            (@shell 2) => {
+                narrow_plane!(@tiles Newtonian, 2, Spherical, Spherical)
+            };
+            (@shell $other:tt) => {
+                Err(format!("field_precision = f32 on launched workers on the spherical chart in {} dimensions runs in f64", $other))
+            };
+            (@tiles $regime:ident, $n:literal, $geom:expr, $geom_ty:ty) => {{
                 let mut tiles = Vec::with_capacity(mine.len());
                 for &flat in &mine {
                     let place = whole.place(&partition, unflatten(flat, counts));
-                    tiles.push(gas_tile!(cfg, prims, $regime, $n, f32, &whole, &place, owned, flat));
+                    tiles.push(gas_tile!(cfg, prims, $regime, $n, f32, $geom, $geom_ty, &whole, &place, owned, flat));
                 }
                 let built = build_clock.elapsed();
                 grid_worker_session(cfg, launch, fault, drained, built, &partition, placement, &topology, me, &mine, &offsets, tiles)
@@ -16073,6 +16095,7 @@ fn run_worker_process(
             ("rmhd", "minkowski") => narrow_tiles!(Rmhd, Rmhd, Cartesian, Cartesian),
             ("nmhd", "minkowski") => narrow_tiles!(NewtonianMhd, NewtonianMhd, Cartesian, Cartesian),
             ("rmhd", "schwarzschild_ks") => narrow_box!($d),
+            ("newtonian", "minkowski") if cfg.coord_system == "spherical" => narrow_plane!(@shell $d),
             ("newtonian", "minkowski") => narrow_plane!(Newtonian, $d),
             ("rhd", "minkowski") => narrow_plane!(Rhd, $d),
             ("isothermal", "minkowski") => narrow_isothermal_plane!($d),
