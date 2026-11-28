@@ -18,6 +18,10 @@
 #   the 2 pi of the azimuth. the unweighted sum of the same cells moves by
 #   more than a hundred times that bound, and through the open radial faces of the shipped shell
 #   the weighted mass itself moves
+# - the state is a function of one cell's global index, and its rows are those
+#   of the nested-loop generator the shell was first stated by, bit for bit;
+#   each launched worker evaluates the rows of its own cells and no others, and
+#   a resumed worker one row
 # - four uneven in-process tiles and six uneven tiles on three workers, one
 #   cut inside a worker, a tile of each placement starting at a nonzero index
 #   along both axes, open and end on the bits of the whole grid, the stored
@@ -36,8 +40,10 @@
 #
 # run: pytest -m simulation simbi/simulation/tests/test_field_precision_shell.py
 # =============================================================================
+import importlib.util
 import json
 import math
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -47,7 +53,7 @@ import numpy as np
 import pytest
 
 from simbi.simulation.tests import parity_harness as ph
-from simbi.simulation.tests.test_field_precision_gas import CELLS, END_TIME, INTERVAL, REJECTED_STEP, RESOLUTION, TILES, _density, _fields, _opening, _own, _same
+from simbi.simulation.tests.test_field_precision_gas import CELLS, END_TIME, FACTORY, INTERVAL, REJECTED_STEP, RESOLUTION, STATE, TILES, _density, _fields, _opening, _own, _same
 from simbi.simulation.tests.test_field_precision_launch import DTYPE, FLAGS, _clock, _only, _scheduled
 from simbi.simulation.tests.test_launch import bounded_processes  # noqa: F401  the autouse process guard
 
@@ -59,6 +65,7 @@ pytestmark = [pytest.mark.simulation, ph.cpu_only]
 # six tiles start at a nonzero index along both axes
 LAUNCH_CUTS = [[14, 30], [13]]
 OWNER = [0, 0, 1, 2, 2, 1]
+OWNED = [14 * 32, 16 * 13 + 18 * 19, 16 * 19 + 18 * 13]
 BOUNDS = ((1.0, 2.0), (0.0, math.pi))
 SHELL = '''
 import json
@@ -79,12 +86,10 @@ class Shell(SphericalPulse):
     gpus: Annotated[int, ProblemParam(int(os.environ.get("SHELL_TILES", "1")), ge=1, checkpoint_safe=True, description="in-process tiles")]
     decompose: Annotated[list[list[int]], ProblemParam(json.loads(os.environ.get("SHELL_CUTS", "[]")), checkpoint_safe=True, description="the cell each axis is cut at")]
 
-    def initial_primitive_state(self):
-        rows = super().initial_primitive_state()
-        if os.environ.get("SHELL_SWIRL") != "1":
-            return rows
+    def cell_state(self, ii, jj):
+        row = super().cell_state(ii, jj)
         # each row with an azimuthal velocity after the polar one
-        return lambda: ((rho, v_r, v_theta, 0.01, pre) for rho, v_r, v_theta, pre in rows())
+        return (*row[:3], 0.01, row[3]) if os.environ.get("SHELL_SWIRL") == "1" else row
 '''
 
 
@@ -129,6 +134,40 @@ def wholes(tmp_path_factory, script: Path) -> dict[tuple[str, str, str], Path]:
     for spacing, r_faces, precision in cases:
         _go("run", script, root / spacing / r_faces / precision, *FLAGS[precision], r_faces=r_faces, spacing=spacing)
     return {case: root / case[0] / case[1] / case[2] for case in cases}
+
+
+def _reports(done: subprocess.CompletedProcess) -> dict[int, tuple[str, int, int, int, int]]:
+    """each worker's (source, rows evaluated, rows retained, own cells, grid cells)"""
+    return {int(worker): (source, int(evaluated), int(retained), int(owned), int(total)) for worker, source, evaluated, retained, owned, total in STATE.findall(done.stdout + done.stderr)}
+
+
+@pytest.mark.parametrize("spacing", ["log", "linear"])
+def test_the_cell_function_yields_the_rows_of_the_nested_loop_generator_bit_for_bit(script: Path, spacing: str) -> None:
+    from simbi.types import CellSpacing
+
+    spec = importlib.util.spec_from_file_location("spherical_shell", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    nr, nt = 7, 5
+    problem = module.Shell(resolution=(nr, nt), x1_spacing=CellSpacing(spacing))
+    (r_lo, r_hi), (t_lo, t_hi) = BOUNDS
+    # the generator the shell was first stated by: the polar loop outside, the radial loop inside
+    slope, dr, dt = math.log10(r_hi / r_lo) / nr, (r_hi - r_lo) / nr, (t_hi - t_lo) / nt
+    want = []
+    for jj in range(nt):
+        theta = t_lo + (jj + 0.5) * dt
+        for ii in range(nr):
+            r = math.sqrt(r_lo * 10.0 ** (ii * slope) * r_lo * 10.0 ** ((ii + 1) * slope)) if spacing == "log" else r_lo + (ii + 0.5) * dr
+            b = 0.2 * math.exp(-(((r - 1.5) / 0.08) ** 2))
+            want.append((1.0 + b * (1.0 + 0.5 * math.cos(theta)), 0.0, 0.05 * math.sin(2.0 * theta), 1.0 + b))
+    got = [tuple(row) for row in problem.initial_primitive_state()()]
+    assert len(got) == nr * nt and all(len(row) == 4 for row in got), f"{len(got)} rows of widths {sorted({len(row) for row in got})}"
+    assert len({row[0] for row in got}) > nr and len({row[2] for row in got}) > 2, "the rows repeat from cell to cell; the comparison says nothing of the order"
+    bits = lambda rows: [struct.pack("<4d", *row) for row in rows]
+    differ = [flat for flat, (a, b) in enumerate(zip(bits(got), bits(want))) if a != b]
+    assert not differ, f"{spacing}: {len(differ)} rows leave the generator's, the first at {differ[0]}: {got[differ[0]]} against {want[differ[0]]}"
+    cell = problem.initial_primitive_cell()
+    assert bits([cell(ii, jj) for jj in range(nt) for ii in range(nr)]) == bits(want), f"{spacing}: the cell function leaves the generator's rows"
 
 
 def _volumes(spacing: str) -> np.ndarray:
@@ -236,11 +275,17 @@ def test_three_workers_of_six_uneven_tiles_hold_the_shell_fresh_and_resumed(tmp_
     out, layout = wholes[("log", "outflow", precision)], _layout(tmp_path / "three.toml")
     whole, marks = _only(out, "*final*.h5"), _scheduled(out)
     assert len(marks) == 2 and 2 < _clock(marks[0])[0] < _clock(marks[1])[0] < _clock(whole)[0], f"checkpoints at {[_clock(p) for p in marks]} of {_clock(whole)}"
-    _go("launch", script, tmp_path / "launched", "--layout", str(layout), *FLAGS[precision])
+    done = _go("launch", script, tmp_path / "launched", "--layout", str(layout), *FLAGS[precision])
+    # each worker evaluated and kept the rows of its own cells, and none walked the whole shell
+    total = CELLS[0] * CELLS[1]
+    assert sum(OWNED) == total and _reports(done) == {worker: ("owned-cells", cells, cells, cells, total) for worker, cells in enumerate(OWNED)}, f"{precision}: the workers' seed reports {_reports(done)}\n{done.stderr[-2000:]}"
+    assert FACTORY.findall(done.stdout + done.stderr) == [], f"{precision}: a worker that evaluated its own cells called the whole-grid generator"
     _same(_opening(tmp_path / "launched"), _opening(out), f"{precision}: the opening state of the workers against the whole shell's")
     _same(_only(tmp_path / "launched", "*final*.h5"), whole, f"{precision}: three workers of six uneven tiles against the whole shell")
     # the whole shell's checkpoint resumed on the workers, in the precision of its datasets
-    _go("launch", script, tmp_path / "resumed", "--layout", str(layout), "--checkpoint", str(marks[0]))
+    again = _go("launch", script, tmp_path / "resumed", "--layout", str(layout), "--checkpoint", str(marks[0]))
+    assert {worker: report[:2] for worker, report in _reports(again).items()} == {worker: ("checkpoint", 1) for worker in range(3)}, f"{precision}: the resumed workers' seed reports {_reports(again)}"
+    assert FACTORY.findall(again.stdout + again.stderr) == [], f"{precision}: a resumed worker called the whole-grid generator"
     handed = _scheduled(tmp_path / "resumed")
     assert len(handed) == 1, f"the workers wrote {[p.name for p in handed]}"
     _same(handed[0], marks[1], f"{precision}: the workers' checkpoint against the whole shell's of the same step")
