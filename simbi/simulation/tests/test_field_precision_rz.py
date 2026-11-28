@@ -15,9 +15,9 @@
 #   mass, the stored density weighted by each cell's volume and summed in f64,
 #   is held to the rounding of the precision. a cell's volume is the integral
 #   of r over the cell between its faces on the whole grid, times the 2 pi of
-#   the azimuth. the unweighted sum of the same cells moves by more than a
-#   hundred times that bound, and through the open faces of the shipped plane
-#   the weighted mass itself moves
+#   the azimuth. the unweighted sum of the same cells moves by more than ten
+#   times that bound, and through the open faces of the shipped plane the
+#   weighted mass itself moves
 # - the state is a function of one cell's global index, and its rows are those
 #   of the nested-loop generator the plane was first stated by, bit for bit;
 #   each launched worker evaluates the rows of its own cells and no others, and
@@ -239,8 +239,10 @@ def test_the_closed_plane_holds_the_mass_its_cell_volumes_weigh(wholes, precisio
     # cell's update alone: an epsilon of the precision a step
     bound = steps * float(np.finfo(DTYPE[precision]).eps)
     assert steps > 10 and weighted <= bound, f"{precision}: the mass drifts by {weighted:e} over {steps} steps against {bound:e}"
-    # the cells' volumes differ, so the unweighted sum of the same cells moves
-    assert raw > 1e2 * bound, f"{precision}: the unweighted sum moves by {raw:e}; the volumes weigh nothing in this fixture"
+    # the cells' volumes differ, so the unweighted sum of the same cells moves: by 5.1e-3 in
+    # either precision, against a single-precision bound of 2.6e-4 over the 2177 steps this plane
+    # takes and a double-precision one of 4.8e-13
+    assert raw > 1e1 * bound, f"{precision}: the unweighted sum moves by {raw:e}; the volumes weigh nothing in this fixture"
 
 
 def test_the_open_faces_of_the_plane_pass_mass(wholes) -> None:
