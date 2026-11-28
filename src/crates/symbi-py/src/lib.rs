@@ -11073,6 +11073,28 @@ fn lifted_newtonian_refusal(cfg: &Config) -> Option<String> {
     checks.into_iter().find(|(outside, _)| *outside).map(|(_, property)| property.to_string())
 }
 
+/// why a gas run on the cylindrical (r, z) plane with rows of two velocity components (v_r, v_z)
+/// is refused, or `None` for every other run. the kernels a cylindrical plane of two momentum
+/// components dispatches evolve the (r, phi) plane: its second sweep crosses the arc r dphi and
+/// its second momentum feels the centrifugal and coriolis terms, so an axial wave on this plane
+/// would travel as an azimuthal one. the single grid, the host tiles, the launched workers and
+/// a resume all read the row width here
+fn compact_axial_plane_refusal(cfg: &Config, dof: usize) -> Option<String> {
+    let axial_plane = cfg.coord_system == "cylindrical" && cfg.dims == 2 && cfg.cyl_plane == symbi_sim::state::CylPlane::Rz;
+    if !axial_plane || dof != 2 {
+        return None;
+    }
+    // the layout whose (r, z) kernels are verified for this regime
+    let admitted = match (cfg.regime.as_str(), cfg.spacetime.as_str()) {
+        ("newtonian", "minkowski") => "; the newtonian gas runs on this plane with rows of three velocity components (v_r, v_phi, v_z), velocity_components = 3",
+        _ => "",
+    };
+    Some(format!(
+        "rows of two velocity components (v_r, v_z) on the cylindrical (r, z) plane with the {} regime: the two-component cylindrical kernels evolve the (r, phi) plane, where the second axis is an arc r dphi, so this run and a resume of its checkpoints are refused{admitted}",
+        cfg.regime
+    ))
+}
+
 /// every primitive row has one width the configuration's layout accepts; a flat newtonian
 /// rotating plane also keeps to the verified scope
 fn validate_primitive_rows(cfg: &Config, prims: &[Vec<f64>]) -> Result<usize, String> {
@@ -11081,6 +11103,9 @@ fn validate_primitive_rows(cfg: &Config, prims: &[Vec<f64>]) -> Result<usize, St
         return Err(format!("primitive row {ii} has {} entries where row 0 has {width}", row.len()));
     }
     let dof = primitive_row_dof(cfg, width)?;
+    if let Some(refusal) = compact_axial_plane_refusal(cfg, dof) {
+        return Err(refusal);
+    }
     if cfg.azimuthal_shear.is_some() && dof <= cfg.dims {
         return Err(format!(
             "the azimuthal shear on the {} with {dof} velocity components: the model acts on an azimuthal velocity, carried with velocity_components = 3",

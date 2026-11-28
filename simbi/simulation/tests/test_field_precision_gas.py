@@ -23,7 +23,7 @@
 #   the clean launch whose step is capped at the replay's timestep
 # the single-precision density stands beside the double-precision one at the
 # same clock within a provisional tolerance of this fixture.
-# a single-precision relativistic gas on the cylindrical (r, z) plane, a
+# a single-precision relativistic gas on the spherical (r, theta) shell, a
 # newtonian gas on the cylindrical (r, phi) plane, and an isothermal magnetized
 # gas, are refused by name before any output.
 #
@@ -248,7 +248,7 @@ def test_a_rejected_stage_of_the_gas_plane_is_replayed_to_the_capped_clean_launc
 
 
 REFUSED = {
-    "a relativistic cylindrical plane": ("simbi_configs/examples/srhd/rhd_rz_pulse.py", "32,32", "the cylindrical chart in 2 dimensions with the rhd regime"),
+    "a relativistic spherical shell": ("simbi_configs/examples/srhd/rhd_spherical_pulse.py", "32,32", "the spherical chart in 2 dimensions with the rhd regime"),
     "a newtonian (r, phi) plane": ("simbi_configs/examples/newtonian/viscous_disk_cyl.py", "32,32", "the cylindrical (r, phi) plane with the newtonian regime"),
     "an imhd plane": ("simbi_configs/examples/isothermal/imhd_orszag_tang.py", "32,32,1", "the imhd regime"),
 }

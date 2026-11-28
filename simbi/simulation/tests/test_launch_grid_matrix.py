@@ -51,6 +51,8 @@ ISO = "simbi_configs.examples.isothermal"
 # edge at r = 0.3 falls in radial cell 7 of the 32 spanning [0.1, 1.0], cut there; on the annulus
 # the pulse at r = 0.5 is radial cell 7 of 16, cut at 8; on the shells the flags follow the
 # newtonian spherical gates
+# the layout of a gas on the (r, z) plane. rows of two velocity components on that plane are
+# refused by name (test_launch_cylindrical_plane.py), so no case below takes it
 RZ = dict(resolution=(32, 32), cuts=[[16], [16]], trouble="trouble:3:0:15:15", restart=[[10, 21], []], steps=STEPS)
 DISK = dict(resolution=(32, 32), cuts=[[7], [16]], trouble="trouble:3:0:6:0", restart=[[10, 21], []], steps=STEPS)
 ANNULUS = dict(resolution=(16, 16, 16), cuts=[[8], [], [8]], trouble="trouble:3:0:7:3:7", restart=[[5, 11], [], []], steps=STEPS)
@@ -63,12 +65,10 @@ UCT = dict(flags=["--ct-method", "uct"], fields="ct_method='uct'")
 # two tiles; the flag sits on the north pole row against the azimuth cut at 8
 POLAR_SHELL = dict(resolution=(8, 8, 16), cuts=[[], [4], [8]], trouble="trouble:3:0:3:0:7", restart=[[], [], [5, 11]], steps=MHD_STEPS)
 CASES = {
-    "newtonian_rz": (f"{N}.rz_pulse", "RzPulse", RZ),
     "newtonian_disk": (f"{N}.viscous_disk_cyl", "ViscousDiskCyl", dict(DISK, flags=["--nu", "0.0"], fields="nu=0.0")),
     "newtonian_annulus": (f"{N}.cylindrical_pulse_3d", "CylindricalPulse3D", ANNULUS),
     "rhd_shell": (f"{R}.rhd_spherical_pulse", "RhdSphericalPulse", SHELL),
     "rhd_shell_3d": (f"{R}.rhd_spherical_pulse_3d", "RhdSphericalPulse3D", SHELL_3D),
-    "rhd_rz": (f"{R}.rhd_rz_pulse", "RhdRzPulse", RZ),
     "rhd_disk": (f"{R}.rhd_disk_cyl", "RhdDiskCyl", DISK),
     "rhd_annulus": (f"{R}.rhd_cylindrical_pulse_3d", "RhdCylindricalPulse3D", ANNULUS),
     "nmhd_rz": (f"{N}.nmhd_jet_rz", "NewtonianJetRz", JET),
@@ -79,7 +79,6 @@ CASES = {
     "nmhd_shell_3d_uct": (f"{N}.nmhd_polar_shell_3d", "NewtonianPolarShell3D", dict(POLAR_SHELL, **UCT)),
     "imhd_shell_3d": (f"{ISO}.imhd_polar_shell_3d", "IsothermalPolarShell3D", POLAR_SHELL),
     "imhd_shell_3d_uct": (f"{ISO}.imhd_polar_shell_3d", "IsothermalPolarShell3D", dict(POLAR_SHELL, **UCT)),
-    "isothermal_rz": (f"{ISO}.isothermal_rz_pulse", "IsothermalRzPulse", RZ),
     "isothermal_shell_3d": (f"{ISO}.isothermal_spherical_pulse_3d", "IsothermalSphericalPulse3D", SHELL_3D),
     "isothermal_annulus": (f"{ISO}.isothermal_cylindrical_pulse_3d", "IsothermalCylindricalPulse3D", ANNULUS),
     "imhd_rz": (f"{ISO}.imhd_jet_rz", "IsothermalJetRz", JET),
