@@ -697,6 +697,12 @@ impl Geom {
     fn cyl_rz() -> Self {
         Self::make(Coords::Cylindrical, 3, vec![0, 2])
     }
+    // cylindrical r-z axisymmetric without swirl: 2-axis grid (r,z) -> coords [0,2], 2-component
+    // velocity (v_r, v_z) in slots (0, 1). the declared plane selects the geometry ->
+    // "_cyl_rz_compact".
+    fn cyl_rz_compact() -> Self {
+        Self::make(Coords::Cylindrical, 2, vec![0, 2])
+    }
     // cylindrical r-phi disk: 2-axis grid (r,phi) -> coords [0,1], 2-component velocity
     // (the natural cylindrical 2D plane). ncomp == naxes -> "_cyl".
     fn cyl_rphi() -> Self {
@@ -736,10 +742,10 @@ impl Geom {
                 self.axes.len(),
             );
         }
-        symbi_discretize::kernel_slug::geom_suffix(
+        symbi_discretize::kernel_slug::plane_suffix(
             self.coords.to_geometry(),
             self.ncomp as usize,
-            self.axes.len(),
+            &self.axes,
         )
     }
 }
@@ -1011,7 +1017,7 @@ fn gen_iso_pre(out_dir: &str, ndim: u8) {
 // a uniform inv_dx; the iso map is shared by the adiabatic/Newton CFL too.
 fn gen_iso_wave_speed_map(out_dir: &str, ndim: u8, geom: Geom) {
     let name = format!("iso_wave_speed_map{}_{ndim}d", geom.suffix());
-    let program = iso_wave_speed_map_gv(geom.coords, &geom.spacing, &geom.axes, ndim as usize);
+    let program = iso_wave_speed_map_gv(geom.coords, &geom.spacing, &geom.axes, ndim as usize, geom.ncomp as usize);
     emit_gv(out_dir, &name, ndim, &program);
 }
 
@@ -2433,6 +2439,7 @@ fn gen_rhd_wave_speed_map_eos(out_dir: &str, ndim: u8, geom: Geom, eos: EosArm) 
             &geom.spacing,
             &geom.axes,
             ndim as usize,
+            geom.ncomp as usize,
             eos,
         )
     };
@@ -2548,7 +2555,7 @@ fn gen_inertial_momentum_probe_sph_2d(out_dir: &str) {
 // the single uniform inv_dx. proves the metric-correct per-cell CFL length.
 fn gen_iso_wave_speed_map_sph_log_1d(out_dir: &str) {
     let geom = Geom::sph(1).with_spacing(vec![Spacing::Log]);
-    let program = iso_wave_speed_map_gv(geom.coords, &geom.spacing, &geom.axes, 1);
+    let program = iso_wave_speed_map_gv(geom.coords, &geom.spacing, &geom.axes, 1, 1);
     emit_gv(out_dir, "iso_wave_speed_map_sph_log_1d", 1, &program);
 }
 
@@ -3691,6 +3698,9 @@ fn main() {
     // above) is the separate DOF-lifted family (newton only).
     gen_curvilinear_hydro(&out_dir, 1, Geom::cyl_1d());
     gen_curvilinear_hydro(&out_dir, 2, Geom::cyl_rphi());
+    // the (r, z) plane of a gas storing (v_r, v_z): the godunov stage and the wave-speed map of
+    // each closure under the axial geometry
+    gen_curvilinear_hydro(&out_dir, 2, Geom::cyl_rz_compact());
     gen_curvilinear_hydro(&out_dir, 3, Geom::cyl_3d());
     // immersed-body forward source (gravity + accretion): the cons->cons
     // kernel, emitted per grid dimension (regime-agnostic) + the curvilinear variants (generic

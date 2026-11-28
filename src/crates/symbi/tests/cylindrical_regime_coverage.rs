@@ -209,6 +209,7 @@ fn cyl_iso_runs_all_dims() {
         let (nr, nphi, r_lo, dr) = (24usize, 24usize, 0.6_f64, 0.8 / 24.0);
         let dphi = TWO_PI / nphi as f64;
         let mut sim = Sim::build(IsoNewtonian, Isothermal { cs }, Cylindrical)
+            .cyl_plane(symbi_sim::state::CylPlane::RPhi)
             .cells([nr, nphi])
             .origin([r_lo, 0.0])
             .spacing([dr, dphi])
@@ -287,6 +288,7 @@ fn cyl_rhd_runs_all_dims() {
         let dphi = TWO_PI / nphi as f64;
         // rest frame: p=1 (cnrg=p/(gamma-1)=1/(gamma-1)), v=0.
         let mut sim = Sim::build(Rhd, IdealGas { gamma: GAMMA }, Cylindrical)
+            .cyl_plane(symbi_sim::state::CylPlane::RPhi)
             .cells([nr, nphi])
             .origin([r_lo, 0.0])
             .spacing([dr, dphi])

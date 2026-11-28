@@ -596,6 +596,7 @@ fn iso_wave_speed_map_matches_native_physics() {
         &CART_1D,
         &AXES_1D,
         1,
+        1,
     ))
     .grid([N])
     .fields(&[("prim_rho", rho), ("prim_v0", v0), ("prim_pre", pre)])
@@ -627,6 +628,7 @@ fn rhd_wave_speed_map_matches_native_physics() {
         Spacetime::Minkowski,
         &CART_1D,
         &AXES_1D,
+        1,
         1,
         EosArm::IdealGamma,
     ))

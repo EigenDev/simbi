@@ -169,6 +169,7 @@ fn cyl_tile(arm: &Arm, flat: usize) -> CylSim {
     let ext = extents(arm, flat);
     let domain = [[BoundaryType::Axis, BoundaryType::Outflow], [BoundaryType::Reflect, BoundaryType::Reflect]];
     CylSim::build(Newtonian, IdealGas { gamma: GAMMA }, Cylindrical)
+        .cyl_plane(symbi_sim::state::CylPlane::Rz)
         .cells([ext[0].1, ext[1].1])
         .origin([0.0, 0.0])
         .spacing([DRC, DZ])

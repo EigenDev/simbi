@@ -56,13 +56,15 @@ pub enum GeoSource {
 /// `-Gamma(b, b)` (caller passes `mom = vel = b`). `centroid` is coordinate-indexed (r at [0],
 /// theta/phi at [1]). dispatch is on the number of provided momentum components `mom.len()` (the
 /// Hydro branch supplies the gridded `ndim`; the MHD branches supply the full `ncomp`); the
-/// momentum slot order is coordinate order, so cylindrical 2-component is the (r,phi) disk plane
-/// (e.g. an (r,z) grid with swirl carries [r, phi]) -> `CylindricalRPhi` (the (r,z)
-/// `Cylindrical<2>` axisymmetric reduction would zero the swirl). the result is padded to
-/// the full `ncomp` DOF — suppressed trailing components (e.g. z) carry zero inertial.
+/// momentum slot order is coordinate order, so two cylindrical components (r, phi) take
+/// `CylindricalRPhi`: the disk plane, and the leading pair of an (r, z) grid with swirl. a
+/// compact (r, z) state (`ncomp == 2` on `axes == [0, 2]`) stores (v_r, v_z) and takes the
+/// axisymmetric `Cylindrical<2>` reduction at (r, z), whose connection vanishes. the result is
+/// padded to the full `ncomp` DOF — suppressed trailing components (e.g. z) carry zero inertial.
 fn inertial_momentum_sources_gv<'t>(
     ncomp: usize,
     coords: Coords,
+    axes: &[usize],
     mom: &[Gv<'t>],
     vel: &[Gv<'t>],
     centroid: &[Gv<'t>],
@@ -85,8 +87,12 @@ fn inertial_momentum_sources_gv<'t>(
         );
         (0..D).map(|i| s[i]).collect()
     }
+    let compact_axial = coords == Coords::Cylindrical && ncomp == 2 && axes == [0, 2];
     let mut s = match (coords, mom.len()) {
         (Coords::Cartesian, _) => Vec::new(), // flat space: the connection vanishes.
+        (Coords::Cylindrical, 2) if compact_axial => {
+            run::<_, 2>(Cylindrical, mom, vel, &[centroid[0], centroid[2]])
+        }
         (Coords::Spherical, 1) => run::<_, 1>(Spherical, mom, vel, centroid),
         (Coords::Spherical, 2) => run::<_, 2>(Spherical, mom, vel, centroid),
         (Coords::Spherical, 3) => run::<_, 3>(Spherical, mom, vel, centroid),
@@ -128,11 +134,13 @@ fn geometric_momentum_sources_gv<'t>(
         coord_centroid[axes[d]] = geo.centroid[d];
     }
     let inertial = (!gas_mom.is_empty())
-        .then(|| inertial_momentum_sources_gv(ncomp, coords, gas_mom, vel, &coord_centroid));
+        .then(|| inertial_momentum_sources_gv(ncomp, coords, axes, gas_mom, vel, &coord_centroid));
     // the magnetic tension is the same christoffel on the four-vector, negated.
-    let mag = bmu.map(|b| inertial_momentum_sources_gv(ncomp, coords, b, b, &coord_centroid));
+    let mag = bmu.map(|b| inertial_momentum_sources_gv(ncomp, coords, axes, b, b, &coord_centroid));
     (0..ncomp)
-        .map(|coord| {
+        .map(|slot| {
+            // the source of a slot is the source of the coordinate its component runs along
+            let coord = crate::velocity_layout::slot_coordinate(axes, ncomp, slot);
             // pressure: a gridded coordinate is the one carrying a pressure gradient;
             // written in the divergence's (ptot*A_hi - ptot*A_lo)*inv_V form so a v=0
             // uniform-ptot state cancels the pressure flux divergence bit-exactly
@@ -143,10 +151,10 @@ fn geometric_momentum_sources_gv<'t>(
                 Gv::ZERO
             };
             if let Some(ref inert) = inertial {
-                s = s + inert[coord];
+                s = s + inert[slot];
             }
             if let Some(ref m) = mag {
-                s = s - m[coord]; // - magnetic tension (= +Gamma bmu bmu)
+                s = s - m[slot]; // - magnetic tension (= +Gamma bmu bmu)
             }
             s
         })
@@ -403,7 +411,7 @@ pub fn inertial_momentum_probe_gv(
             .map(|d| cx.field(&format!("prim_v{d}"), FieldRef::PrimVel(d as u8)))
             .collect();
         let geo = cell_geometry_gv(cx, coords, spacing, &axes, ndim);
-        let s = inertial_momentum_sources_gv(ndim, coords, &mom, &vel, &geo.centroid);
+        let s = inertial_momentum_sources_gv(ndim, coords, &axes, &mom, &vel, &geo.centroid);
         let writes = (0..ndim)
             .map(|d| KernelWrite::new(format!("s_{d}"), format!("s_{d}"), s[d].node()))
             .collect();

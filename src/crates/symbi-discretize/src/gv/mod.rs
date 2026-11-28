@@ -1665,6 +1665,7 @@ mod tests {
             &[Spacing::Uniform; 2],
             &[0, 1],
             2,
+            2,
             EosArm::IdealGamma,
         );
         let k = program.kernel();
@@ -1989,6 +1990,7 @@ mod tests {
             &[Spacing::Uniform],
             &[0],
             1,
+            1,
             EosArm::IdealGamma,
         );
         let k_gr = program_gr.kernel();
@@ -2004,6 +2006,7 @@ mod tests {
             Spacetime::Minkowski,
             &[Spacing::Uniform],
             &[0],
+            1,
             1,
             EosArm::IdealGamma,
         );

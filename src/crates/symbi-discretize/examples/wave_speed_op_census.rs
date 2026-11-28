@@ -104,7 +104,7 @@ fn main() {
 
     println!("=== per-cell expensive-op census (rendered CPU kernel, post-CSE) ===\n");
 
-    let k = iso_wave_speed_map_gv(Coords::Cartesian, &cart1, &ax1, 1);
+    let k = iso_wave_speed_map_gv(Coords::Cartesian, &cart1, &ax1, 1, 1);
     census("iso  (Newtonian) 1D", &render_rust("iso_ws", 1, k));
 
     let k = rhd_wave_speed_map_gv(
@@ -112,6 +112,7 @@ fn main() {
         Spacetime::Minkowski,
         &cart1,
         &ax1,
+        1,
         1,
         EosArm::IdealGamma,
     );

@@ -80,7 +80,7 @@ fn main() {
 
     // cfl wave-speed map: per-cell sqrt(gamma*p/rho) + the max fold — the fully-gv timestep
     // kernel (Newtonian::wave_speeds_axis at S=Gv + the in-kernel cartesian-uniform width).
-    let iso_ws = iso_wave_speed_map_gv(Coords::Cartesian, &[Spacing::Uniform], &[0], 1);
+    let iso_ws = iso_wave_speed_map_gv(Coords::Cartesian, &[Spacing::Uniform], &[0], 1, 1);
     emit_gv(&out, "iso_wave_speed_map_1d", 1, iso_ws);
 
     // rhd c2p: the first iterative kernel — a 20-step newton (Op::IterateInline, body

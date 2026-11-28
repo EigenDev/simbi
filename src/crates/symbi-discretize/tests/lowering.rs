@@ -129,6 +129,7 @@ fn wave_speed_kernels_lower() {
         &[Spacing::Uniform],
         &[0],
         1,
+        1,
     ))
     .grid([8])
     .assert_lowers();
@@ -136,6 +137,7 @@ fn wave_speed_kernels_lower() {
         Coords::Spherical,
         &[Spacing::Log],
         &[0],
+        1,
         1,
     ))
     .grid([8])
@@ -145,6 +147,7 @@ fn wave_speed_kernels_lower() {
         Coords::Spherical,
         &[Spacing::Uniform; 3],
         &[0, 1, 2],
+        3,
         3,
     ))
     .grid([8, 8, 8])
@@ -156,6 +159,7 @@ fn wave_speed_kernels_lower() {
         &[Spacing::Uniform],
         &[0],
         1,
+        1,
         EosArm::IdealGamma,
     ))
     .grid([8])
@@ -165,6 +169,7 @@ fn wave_speed_kernels_lower() {
         Spacetime::Minkowski,
         &[Spacing::Uniform; 3],
         &[0, 1, 2],
+        3,
         3,
         EosArm::IdealGamma,
     ))

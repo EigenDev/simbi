@@ -790,6 +790,7 @@ fn curvilinear_central_gravity_is_radial() {
     let (phi_lo, dphi) = (0.2_f64, 1.0 / 8.0);
     // fluid at rest; only gravity acts. (den=1, mom=0, nrg=1/(gamma-1) <=> rho=1, vel=0, pre=1.0.)
     let sim = CylSim::build(Newtonian, IdealGas { gamma: GAMMA }, Cylindrical)
+        .cyl_plane(symbi_sim::state::CylPlane::RPhi)
         .cells([nr, nphi])
         .origin([r_lo, phi_lo])
         .spacing([dr, dphi])
@@ -858,6 +859,7 @@ fn curvilinear_body_source_gpu_matches_cpu() {
             IdealGas { gamma: GAMMA },
             Cylindrical,
         )
+        .cyl_plane(symbi_sim::state::CylPlane::RPhi)
         .cells([nr, nphi])
         .origin([1.0, 0.2])
         .spacing([1.0 / 16.0, 1.0 / 8.0])

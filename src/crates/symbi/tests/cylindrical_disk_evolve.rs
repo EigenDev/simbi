@@ -5,7 +5,8 @@
 // a 2-component velocity (v_r, v_phi) — DOF == NDIM == 2,
 // the natural cylindrical plane. distinct from the r-z axisymmetric family
 // (cylindrical_swirl_evolve.rs, DOF=3 > NDIM=2): r-phi -> "_cyl" kernels, r-z ->
-// "_cyl_rz", discriminated by DOF-vs-ndim at dispatch (geom_suffix).
+// "_cyl_rz". the disk declares its plane, `CylPlane::RPhi`: two components on the (r, z) plane
+// are (v_r, v_z) under the "_cyl_rz_compact" kernels.
 //
 // because DOF == NDIM the flux / c2p / snapshot / ghost reuse the cartesian ncomp=2
 // instances; only the godunov (area-weighted r-phi divergence + centrifugal/coriolis
@@ -53,6 +54,7 @@ fn disk_sim(nr: usize, nphi: usize, r_lo: f64, r_hi: f64) -> (DiskSim, f64, f64)
     // unseeded sim; each test seeds its own IC (uniform swirl / keplerian / orbiting blob),
     // some after chaining `.with_bodies`. `.finish()` is the fluent unseeded ctor.
     let sim = DiskSim::build(Newtonian, IdealGas { gamma: GAMMA }, Cylindrical)
+        .cyl_plane(CylPlane::RPhi)
         .cells([nr, nphi])
         .origin([r_lo, 0.0])
         .spacing([dr, dphi])

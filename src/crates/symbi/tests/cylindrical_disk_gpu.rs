@@ -69,6 +69,7 @@ fn build_disk<S: ExecutionSpace, Mem: MemorySpace>()
         IdealGas { gamma: GAMMA },
         Cylindrical,
     )
+    .cyl_plane(symbi_sim::state::CylPlane::RPhi)
     .cells([NR, NPHI])
     .origin([r_lo, 0.0])
     .spacing([dr, dphi])

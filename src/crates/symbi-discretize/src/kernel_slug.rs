@@ -18,7 +18,8 @@
 // codegen mirror via `Coords::to_geometry` / `Spacetime::to_spacetime`.
 //
 // usage:
-//   let sfx = kernel_slug::geom_suffix(coords, dof, ndim);      // hydro / GR
+//   let sfx = kernel_slug::plane_suffix(coords, dof, &axes);    // hydro / GR on a declared plane
+//   let sfx = kernel_slug::geom_suffix(coords, dof, ndim);      // hydro / GR, the chart alone
 //   let sfx = kernel_slug::mhd_geom_suffix(coords, &axes);      // MHD
 //   let st  = kernel_slug::spacetime_slug(spacetime);
 // =============================================================================
@@ -61,6 +62,19 @@ pub fn geom_suffix(coords: Geometry, dof: usize, ndim: usize) -> &'static str {
             }
         }
     }
+}
+
+/// the chart segment of a gas kernel name for a grid that declares its plane: the plane the
+/// grid axes run along selects the geometry, the component count the layout. the cylindrical
+/// (r, z) plane (`axes == [0, 2]`) with one velocity component a grid axis is `_cyl_rz_compact`:
+/// its second sweep crosses the length dz and its source is the hoop pressure alone. every
+/// other grid takes `geom_suffix`, where two cylindrical components on two axes are the
+/// (r, phi) disk `_cyl`.
+pub fn plane_suffix(coords: Geometry, dof: usize, axes: &[usize]) -> &'static str {
+    if coords == Geometry::Cylindrical && dof == 2 && axes == [0, 2] {
+        return "_cyl_rz_compact";
+    }
+    geom_suffix(coords, dof, axes.len())
 }
 
 /// the suffix for a momentum DOF exceeding the axis count (the out-of-plane

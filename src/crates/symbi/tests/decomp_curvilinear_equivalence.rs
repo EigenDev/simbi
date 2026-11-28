@@ -134,6 +134,8 @@ macro_rules! curvilinear_harness {
             fn make(tile: &PlacedTile<2>, ts: Timestepping) -> (Sim, Kern) {
                 let sim = Sim::build(Newtonian, IdealGas { gamma: GAMMA }, $chart_val)
                     .placed(&whole(), tile)
+                    // the cylindrical grid is the (r, z) plane; the selection is inert on a sphere
+                    .cyl_plane(symbi_sim::state::CylPlane::Rz)
                     .timestepping(ts)
                     .allocate()
                     .expect("curvilinear sim construction failed")

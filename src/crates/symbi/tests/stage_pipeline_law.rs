@@ -1261,6 +1261,7 @@ fn the_curvilinear_update_declares_the_primitives_its_geometric_source_binds() {
     use symbi_sim::stage_readiness::{Gates, Part, StageInput, Version, ready_at_its_place};
     type Disk = SimStateGeneric<Newtonian, 2, 2, Cylindrical, IdealGas<f64>, CpuSpace, HostMemory>;
     let disk = Disk::build(Newtonian, IdealGas { gamma: GAMMA }, Cylindrical)
+        .cyl_plane(symbi_sim::state::CylPlane::RPhi)
         .cells([16, 24])
         .origin([1.0, 0.0])
         .spacing([1.0 / 16.0, std::f64::consts::TAU / 24.0])

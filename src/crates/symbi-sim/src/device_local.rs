@@ -220,6 +220,7 @@ pub fn mirror_store<Src: MemorySpace, Dst: MemoryStorage, const D: usize, const 
         spacetime: g.spacetime,
         spacetime_scalars: g.spacetime_scalars.clone(),
         axes: g.axes,
+        plane_declared: g.plane_declared,
         maps: None,
         index_offset: g.index_offset,
         whole_span: None,

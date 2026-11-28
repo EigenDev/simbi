@@ -185,6 +185,7 @@ pub fn euler_wave_speed_map_gv<R>(
     spacing: &[Spacing],
     axes: &[usize],
     ndim: usize,
+    ncomp: usize,
     eos_arm: EosArm,
 ) -> KernelProgram
 where
@@ -212,7 +213,11 @@ where
         let mut vel = [Gv::ZERO; 3];
         for d in 0..ndim {
             let c = axes[d];
-            let raw = cx.field(&format!("prim_v{c}"), FieldRef::PrimVel(c as u8));
+            // the sweep's coordinate indexes the physical velocity; the state's layout names the
+            // slot that stores it
+            let slot = crate::velocity_layout::velocity_slot(axes, ncomp, c)
+                .expect("a gridded axis stores its normal velocity");
+            let raw = cx.field(&format!("prim_v{slot}"), FieldRef::PrimVel(slot as u8));
             // valencia storage: `prim.vel` is the contravariant v^i; the SR characteristic speed is a
             // function of the physical velocity V^c = h_c v^c, with the metric scale factor h_c =
             // sqrt(gamma_cc). spherical GR: h_r = sqrt(gamma_rr) = 1/alpha (det-g-flat), h_theta = r,
@@ -542,6 +547,7 @@ pub fn iso_wave_speed_map_gv(
     spacing: &[Spacing],
     axes: &[usize],
     ndim: usize,
+    ncomp: usize,
 ) -> KernelProgram {
     // newtonian / isothermal are non-relativistic -> always flat spacetime + gamma-law.
     euler_wave_speed_map_gv(
@@ -551,6 +557,7 @@ pub fn iso_wave_speed_map_gv(
         spacing,
         axes,
         ndim,
+        ncomp,
         EosArm::IdealGamma,
     )
 }
@@ -563,9 +570,10 @@ pub fn rhd_wave_speed_map_gv(
     spacing: &[Spacing],
     axes: &[usize],
     ndim: usize,
+    ncomp: usize,
     eos_arm: EosArm,
 ) -> KernelProgram {
-    euler_wave_speed_map_gv(&Rhd, coords, spacetime, spacing, axes, ndim, eos_arm)
+    euler_wave_speed_map_gv(&Rhd, coords, spacetime, spacing, axes, ndim, ncomp, eos_arm)
 }
 
 /// trace the RMHD CFL wave-speed map at `S = Gv` — the magnetosonic upper bound

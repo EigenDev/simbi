@@ -27,7 +27,7 @@ use super::binding::{
     resolve_feedback_slot, resolve_path, resolve_penalize_slot,
 };
 use super::exec::{dispatch_fields, dispatch_fields_runtime_ir};
-use super::layout::{geom_suffix, gr_chart_dof_tag, penalize_name, spacetime_slug};
+use super::layout::{gr_chart_dof_tag, penalize_name, plane_suffix, spacetime_slug};
 use super::params::{
     ScalarBind, body_scalar, faces_stationary, geom_scalar, kernel_geom, motion_scalar, resolve_body_scalars,
     scalars_for,
@@ -188,6 +188,29 @@ mod body_gravity_cfl_tests {
     }
 }
 
+/// the chart segment of a gas kernel name on `geom` for a state of `dof` velocity components:
+/// the plane the grid declares selects the geometry, the component count the layout. two
+/// components on a cylindrical 2D grid are (v_r, v_z) on the (r, z) plane and (v_r, v_phi) on
+/// the (r, phi) disk, two different sets of equations, so such a grid names its plane
+fn gas_plane_suffix<const D: usize>(geom: &symbi_sim::state::PartitionGeometry<D>, dof: usize) -> &'static str {
+    assert!(
+        !(geom.coords == symbi_geometry::Geometry::Cylindrical && D == 2 && dof == 2) || geom.plane_declared,
+        "a cylindrical 2D grid of two velocity components declares no plane: its kernels evolve (v_r, v_z) on the (r, z) plane          or (v_r, v_phi) on the (r, phi) disk. declare it at construction with `.cyl_plane(CylPlane::Rz)` or `.cyl_plane(CylPlane::RPhi)`;          a grid built before this rule evolved the (r, phi) disk"
+    );
+    plane_suffix(geom.coords, dof, &geom.axes)
+}
+
+/// the baked wave-speed map `cfl_wave_speed` launches on `sim` for the regime `prefix`: the
+/// chart segment follows the plane the grid declares and the velocity layout it stores
+pub fn wave_speed_kernel_name<const D: usize, const DOF: usize, Mem, Sc>(sim: &FieldStore<D, DOF, Mem, Sc>, prefix: &str, eos: symbi_discretize::EosArm) -> String
+where
+    Mem: MemoryStorage,
+    Sc: Scalar + OrderedNumeric,
+{
+    let geom = &sim.geom;
+    format!("{prefix}_wave_speed_map{}{}{}_{D}d", eos.suffix(), gas_plane_suffix(geom, DOF), spacetime_slug(geom.spacetime))
+}
+
 /// the single CFL dispatch every hydro regime shares: run `{prefix}_wave_speed_map{sfx}` over
 /// the per-cell wave speeds (the regime's only contribution is which map — i.e., its wave
 /// speed), reduce by max, form `dt = cfl / lambda_max`. the scalar tail is the shared
@@ -221,9 +244,6 @@ where
     Sc: Scalar + OrderedNumeric,
 {
     let geom = &sim.geom;
-    let sfx = geom_suffix(geom.coords, DOF, D);
-    // the spacetime tag: Schwarzschild -> "_schw" (the GR coordinate-speed map). orthogonal to sfx.
-    let st_sfx = spacetime_slug(geom.spacetime);
     if eos == symbi_discretize::EosArm::TaubMathews {
         // the tm wave-speed maps are baked for every flat DOF == D chart
         // (cartesian + the curvilinear cells); the tm twins span that family,
@@ -234,7 +254,7 @@ where
              (minkowski, ncomp == ndim) only"
         );
     }
-    let name = format!("{prefix}_wave_speed_map{}{sfx}{st_sfx}_{D}d", eos.suffix());
+    let name = wave_speed_kernel_name(sim, prefix, eos);
     // scalars by name: gamma + the per-axis CFL widths. the kernel's declared set drives it
     // (cartesian declares `inv_dx_d`, curvilinear `x_lo_d`/`dx_d`), which keeps the geometry
     // branch inside the manifest. mesh motion: physical geometry scalars (widths and centroids
@@ -1011,7 +1031,7 @@ pub fn dispatch_body_source<const D: usize, const DOF: usize, Mem, Sc>(
     Mem: MemoryStorage + Sync,
     Sc: Scalar + OrderedNumeric,
 {
-    let sfx = geom_suffix(sim.geom.coords, DOF, D);
+    let sfx = gas_plane_suffix(&sim.geom, DOF);
     // the dyed twin drains `cons.chi` by the same factor it drains `cons.den`, so a sink swallows
     // gas and its dye together and the surviving concentration is unchanged.
     let dye = if sim.has_passive_scalar() {
@@ -1052,7 +1072,7 @@ where
     let mut plane = g.interior.clone();
     plane.spaces[axis].lo = face;
     plane.spaces[axis].hi = face + 1;
-    let name = format!("outward_wall_{axis}_{}{}_{D}d", if high { "high" } else { "low" }, geom_suffix(g.coords, DOF, D));
+    let name = format!("outward_wall_{axis}_{}{}_{D}d", if high { "high" } else { "low" }, gas_plane_suffix(g, DOF));
     let pre = sim.fields.prim.pre_field().expect("the outward-only wall reads the adiabatic pressure");
     dispatch_named(sim, pre, None, axis, &name, &plane, &[], &[]);
 }
@@ -1098,7 +1118,7 @@ where
     Sc: Scalar + OrderedNumeric,
 {
     use symbi_discretize::LedgerChannel as C;
-    let name = format!("{}{}_{D}d", channel.stem(), geom_suffix(sim.geom.coords, DOF, D));
+    let name = format!("{}{}_{D}d", channel.stem(), gas_plane_suffix(&sim.geom, DOF));
     let g = &sim.geom;
     let (x_lo, dx) = kernel_geom(&g.x_lo, &g.dx, &g.maps, g.coords, 1.0);
     let bodies = sim.immersed.as_ref().map(|im| &im.bodies);
@@ -1144,7 +1164,7 @@ pub fn ledger_batch_dispatch<const D: usize, const DOF: usize, Mem, Sc>(
     Sc: Scalar + OrderedNumeric,
 {
     use symbi_discretize::LedgerBatch as B;
-    let name = format!("{}{}_{D}d", batch.stem(), geom_suffix(sim.geom.coords, DOF, D));
+    let name = format!("{}{}_{D}d", batch.stem(), gas_plane_suffix(&sim.geom, DOF));
     let g = &sim.geom;
     let (x_lo, dx) = kernel_geom(&g.x_lo, &g.dx, &g.maps, g.coords, 1.0);
     let bodies = sim.immersed.as_ref().map(|im| &im.bodies);
@@ -1192,7 +1212,7 @@ pub fn dispatch_body_source_face_work<const D: usize, const DOF: usize, Mem, Sc>
     Mem: MemoryStorage + Sync,
     Sc: Scalar + OrderedNumeric,
 {
-    let name = format!("body_source_face_work{}_{D}d", geom_suffix(sim.geom.coords, DOF, D));
+    let name = format!("body_source_face_work{}_{D}d", gas_plane_suffix(&sim.geom, DOF));
     let scalars = resolve_body_scalars(sim, dt, gamma, &name);
     dispatch_named(sim, &sim.fields.cons.den, None, 0, &name, &sim.geom.interior, &[], &scalars);
 }
@@ -1808,7 +1828,7 @@ pub fn dispatch_viscous_azimuthal<const D: usize, const DOF: usize, Mem, Sc>(
     Mem: MemoryStorage,
     Sc: Scalar + OrderedNumeric,
 {
-    let sfx = geom_suffix(sim.geom.coords, DOF, D);
+    let sfx = gas_plane_suffix(&sim.geom, DOF);
     let closure = if sim.fields.cons.nrg_field().is_some() { "adiabatic" } else { "iso" };
     let name = format!("viscous_azimuthal_{closure}{sfx}_{D}d");
     let (ints, scalars) = azimuthal_params(sim, &name, model, dt);
@@ -1826,7 +1846,7 @@ where
     Mem: MemoryStorage,
     Sc: Scalar + OrderedNumeric,
 {
-    let name = format!("viscous_azimuthal_rate{}_{D}d", geom_suffix(sim.geom.coords, DOF, D));
+    let name = format!("viscous_azimuthal_rate{}_{D}d", gas_plane_suffix(&sim.geom, DOF));
     let (ints, scalars) = azimuthal_params(sim, &name, model, 0.0);
     dispatch_named(sim, &sim.fields.cons.den, Some(scratch), 0, &name, &sim.geom.interior, &ints, &scalars);
     composite_max_reduce(sim, scratch)
@@ -1845,7 +1865,7 @@ where
     Mem: MemoryStorage,
     Sc: Scalar + OrderedNumeric,
 {
-    let sfx = geom_suffix(sim.geom.coords, DOF, D);
+    let sfx = gas_plane_suffix(&sim.geom, DOF);
     let channel = |which: &str| {
         let name = format!("viscous_azimuthal_{which}{sfx}_{D}d");
         let (ints, scalars) = azimuthal_params(sim, &name, model, 0.0);
@@ -2120,7 +2140,7 @@ pub fn dispatch_body_feedback<const D: usize, const DOF: usize, Mem, Sc>(
         return;
     }
     let geom = &sim.geom;
-    let sfx = geom_suffix(geom.coords, DOF, D);
+    let sfx = gas_plane_suffix(geom, DOF);
     let name = format!("body_feedback{sfx}_{D}d");
     let scalars = resolve_body_scalars(sim, dt, gamma, &name);
     // per body: force[ndim], torque[3], mass, energy (the adiabatic kernel carries the energy slot).
@@ -2224,7 +2244,7 @@ fn dispatch_body_feedback_split<const D: usize, const DOF: usize, Mem, Sc>(
         return;
     };
     let geom = &sim.geom;
-    let sfx = geom_suffix(geom.coords, DOF, D);
+    let sfx = gas_plane_suffix(geom, DOF);
     let grav_name = format!("body_feedback_grav{sfx}_{D}d");
     let drain_name = format!("body_feedback_drain{sfx}_{D}d");
     let per_drain = D + 5;
@@ -3132,7 +3152,7 @@ pub fn dispatch_body_source_iso<const D: usize, const DOF: usize, Mem, Sc>(
     Mem: MemoryStorage + Sync,
     Sc: Scalar + OrderedNumeric,
 {
-    let sfx = geom_suffix(sim.geom.coords, DOF, D);
+    let sfx = gas_plane_suffix(&sim.geom, DOF);
     let name = format!("body_source_iso{sfx}_{D}d");
     // the iso kernel declares dt + grid + per-body scalars only (cs comes from the
     // prim.pre field, so gamma stays out of the manifest); `resolve_body_scalars`
@@ -3176,7 +3196,7 @@ pub fn dispatch_body_feedback_iso<const D: usize, const DOF: usize, Mem, Sc>(
         return;
     }
     let geom = &sim.geom;
-    let sfx = geom_suffix(geom.coords, DOF, D);
+    let sfx = gas_plane_suffix(geom, DOF);
     let name = format!("body_feedback_iso{sfx}_{D}d");
     let scalars = resolve_body_scalars(sim, dt, 0.0, &name);
     let per_body = D + 4;
@@ -3237,7 +3257,7 @@ pub fn dispatch_godunov_with_body_source<const D: usize, const DOF: usize, Mem, 
     Sc: Scalar + OrderedNumeric,
 {
     let geom = &sim.geom;
-    let sfx = geom_suffix(geom.coords, DOF, D);
+    let sfx = gas_plane_suffix(geom, DOF);
     let name = format!("{prefix}_godunov_stage_with_body_source{sfx}_{D}d");
     let (x_lo_phys, dx_phys) =
         kernel_geom(&geom.x_lo, &geom.dx, &geom.maps, geom.coords, sim.motion.a);
@@ -3710,7 +3730,7 @@ pub fn dispatch_source_apply<const D: usize, const DOF: usize, Mem, Sc>(
     Sc: Scalar + OrderedNumeric,
 {
     let geom = &sim.geom;
-    let sfx = geom_suffix(geom.coords, DOF, D);
+    let sfx = gas_plane_suffix(geom, DOF);
     let name = format!("{prefix}_source_with_{}{sfx}_{D}d", binding.source_id);
     // the centroid reads face positions through the runtime axis map: the map's face-0 start and
     // its decade slope or first width, the binding the fused source stage reads
@@ -3824,11 +3844,11 @@ where
     let geom = &sim.geom;
     let sfx = if matches!(prefix, "adiabatic" | "iso") {
         match symbi_discretize::kernel_slug::newtonian_lift_suffix(geom.coords, DOF, D) {
-            "" => geom_suffix(geom.coords, DOF, D),
+            "" => gas_plane_suffix(geom, DOF),
             lift => lift,
         }
     } else {
-        geom_suffix(geom.coords, DOF, D)
+        gas_plane_suffix(geom, DOF)
     };
     // the spacetime tag: flat -> "", Schwarzschild -> "_schw" (the lapse-densitized GR kernel).
     // orthogonal to the spatial `sfx`.
@@ -3842,7 +3862,7 @@ where
     Mem: MemoryStorage,
     Sc: Scalar + OrderedNumeric,
 {
-    let sfx = geom_suffix(sim.geom.coords, DOF, D);
+    let sfx = gas_plane_suffix(&sim.geom, DOF);
     format!("{prefix}_godunov_stage_with_{source_id}{sfx}_{D}d")
 }
 

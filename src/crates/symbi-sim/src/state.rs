@@ -1242,8 +1242,14 @@ pub struct PartitionGeometry<const D: usize> {
     /// disk (`[0, 1]`, out-of-plane z). this records which plane, set at construction (default
     /// r-z for back-compat) and overridable via [`SimStateGeneric::with_cyl_plane`]. the MHD
     /// constrained-transport seam (`StaggerComplex` edges, the metric curl, the kernel-name
-    /// suffix) reads it; for hydro, DOF == ndim already fixes the cyl plane.
+    /// suffix) reads it. a gas storing one velocity component a grid axis reads it too: the plane
+    /// selects the geometry of its second sweep, a length dz on r-z and an arc r dphi on r-phi.
     pub axes: [usize; D],
+
+    /// whether the plane of a cylindrical 2D grid was declared at construction
+    /// ([`SimStateGeneric::with_cyl_plane`]). a gas of two velocity components on such a grid
+    /// has two meanings, (v_r, v_z) and (v_r, v_phi), and its kernels run for a declared plane.
+    pub plane_declared: bool,
 
     /// per-axis coordinate maps. when Some, overrides dx/x_lo for
     /// non-uniform grids (logarithmic radial spacing, etc.).
@@ -3465,6 +3471,7 @@ where
                 .map(|(n, v)| (n.to_string(), v.to_f64()))
                 .collect(),
             axes: default_grid_axes::<D>(metric.geometry()),
+            plane_declared: false,
             maps: None,
             whole_span: None,
         };
@@ -3668,6 +3675,7 @@ where
                 CylPlane::Rz => std::array::from_fn(|d| if d == 0 { 0 } else { 2 }),
                 CylPlane::RPhi => std::array::from_fn(|d| d), // [0, 1]
             };
+            self.geom.plane_declared = true;
         }
         self
     }
