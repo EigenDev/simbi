@@ -13903,7 +13903,19 @@ fn axis_maps_any(cfg: &Config) -> bool {
     }
 }
 
+/// the launch scope of a configuration, announcing a combination that runs as experimental under
+/// the operator's opt-in
 fn validate_launch_scope(cfg: &Config, workers: usize) -> Result<(), String> {
+    if let Some(property) = launch_scope(cfg, workers)? {
+        eprintln!("SIMBI launch: experimental combination without a distributed gate: {property}");
+    }
+    Ok(())
+}
+
+/// the launch scope of a configuration: a refusal by name, or the property of a combination
+/// admitted as experimental under the operator's opt-in. reads the configuration alone, so it
+/// holds before and after the initial state is seeded
+fn launch_scope(cfg: &Config, workers: usize) -> Result<Option<String>, String> {
     let refused = |what: &str| Err(format!("{what} is outside the distributed first release"));
     // single-precision workers hold the grids the single-precision run holds, on a flat spacetime
     // or around a schwarzschild hole
@@ -14001,10 +14013,7 @@ fn validate_launch_scope(cfg: &Config, workers: usize) -> Result<(), String> {
     // gate has validated: refused by name, or run as experimental under an explicit opt-in.
     // successful construction is no evidence of validated support
     validate_tiled_balance(cfg)?;
-    if let Some(property) = authorize_launch(ungated_launch_combination(cfg, workers), launch_experimental_opt_in())? {
-        eprintln!("SIMBI launch: experimental combination without a distributed gate: {property}");
-    }
-    Ok(())
+    authorize_launch(ungated_launch_combination(cfg, workers), launch_experimental_opt_in())
 }
 
 /// the refined launch's gated scope: newtonian, relativistic or isothermal hydro or MHD on a 2D
@@ -17729,6 +17738,13 @@ fn launch_worker(
     cfg.decompose = cuts;
     // the layout, not the config's device count, sets the tiles; each worker runs on the host
     validate_config_checks(&cfg).map_err(PyValueError::new_err)?;
+    // a run outside the scope of the run, of the tiled march or of the launch is refused here,
+    // under the name those checks give it after the seed, with no row of the initial state
+    // asked of the config
+    validate_run(&cfg)
+        .and_then(|()| validate_tiled_march(&cfg))
+        .and_then(|()| launch_scope(&cfg, params.workers).map(|_| ()))
+        .map_err(PyRuntimeError::new_err)?;
     // one write, so the lines of concurrent workers sharing a stream stay whole
     {
         use std::io::Write;
