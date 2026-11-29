@@ -17759,7 +17759,9 @@ fn launch_worker(
     // asked of the config
     validate_run(&cfg).map_err(PyRuntimeError::new_err)?;
     if checkpoint_writers().map_err(PyRuntimeError::new_err)? == symbi_sim::distributed_checkpoint::CheckpointWriters::Owners {
-        eprintln!("SIMBI launch: worker={}/{} checkpoint_writers=owners", params.worker, params.workers);
+        // one write of the whole line, so the lines of workers sharing a stream stay whole
+        use std::io::Write;
+        let _ = std::io::stderr().write_all(format!("SIMBI launch: worker={}/{} checkpoint_writers=owners\n", params.worker, params.workers).as_bytes());
     }
     if let Err(refusal) = validate_tiled_march(&cfg).and_then(|()| launch_scope(&cfg, params.workers).map(|_| ())) {
         // a refusal the row's width decides comes first, as it does after the seed. the one row
