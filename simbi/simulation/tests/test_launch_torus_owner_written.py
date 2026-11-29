@@ -15,6 +15,10 @@
 #   declaration, where the control's are allocated at the first write
 # - each file equals the control's in every dataset, every attribute and its
 #   clock, bit for bit, and no shared temporary remains
+# - each worker closes with the positional writes it issued and the field bytes they
+#   carried; over the workers the bytes equal the file space of the field datasets of
+#   every file written, and the tiles cut along x, the last file axis, take smaller
+#   writes than the halves cut along z
 # - the frontend reader reads the owner-written end state
 # - the first scheduled file resumed by two workers cut at z = 12, each
 #   writing its own half, ends on the bits of the control's end state
@@ -38,6 +42,7 @@ from simbi.simulation.tests.test_launch_initial_torus import HALVES, THREE, TORU
 pytestmark = [pytest.mark.simulation, ph.cpu_only]
 
 ANNOUNCED = re.compile(r"SIMBI launch: worker=(\d+)/(\d+) checkpoint_writers=owners")
+WROTE = re.compile(r"SIMBI launch checkpoint writers: worker=(\d+)/(\d+) mode=owners positional_writes=(\d+) payload_bytes=(\d+)")
 FACE = "level_0/partition_0/hydro/magnetic/B1/data"
 CELL = "level_0/partition_0/hydro/primitives/rho"
 
@@ -59,6 +64,28 @@ def _allocated_at_declaration(path: Path, name: str) -> bool:
         dataset = f[name]
         assert dataset.chunks is None and dataset.compression is None, f"{name} of {path.name} is stored in chunks"
         return dataset.id.get_create_plist().get_alloc_time() == h5py.h5d.ALLOC_TIME_EARLY
+
+
+def _field_bytes(path: Path) -> int:
+    """the file space of the datasets allocated at declaration: the ones the owners fill"""
+    total = 0
+
+    def gather(name: str, node) -> None:
+        nonlocal total
+        if isinstance(node, h5py.Dataset) and node.id.get_create_plist().get_alloc_time() == h5py.h5d.ALLOC_TIME_EARLY:
+            total += node.id.get_storage_size()
+
+    with h5py.File(path, "r") as f:
+        f.visititems(gather)
+    return total
+
+
+def _writes(text: str, workers: int) -> tuple[int, int]:
+    """the positional writes and the payload bytes of a launch, summed over its workers"""
+    found = WROTE.findall(text)
+    assert sorted((worker, of) for worker, of, _, _ in found) == [(str(worker), str(workers)) for worker in range(workers)], text[-3000:]
+    assert all(int(writes) > 0 and int(payload) > 0 for _, _, writes, payload in found), found
+    return sum(int(writes) for _, _, writes, _ in found), sum(int(payload) for _, _, _, payload in found)
 
 
 def _attributes(path: Path) -> dict[str, object]:
@@ -86,6 +113,8 @@ def test_three_workers_of_uneven_tiles_each_write_their_own_boxes_of_the_one_fil
     owned = _go("launch", script, tmp_path / "owned", "--layout", str(three), env=_environment("owners"))
     assert sorted(ANNOUNCED.findall(owned.stdout + owned.stderr)) == [(str(worker), "3") for worker in range(3)], (owned.stdout + owned.stderr)[-3000:]
 
+    assert WROTE.findall(sent.stdout + sent.stderr) == [], "the control reported owner writes"
+
     control, written = _files(tmp_path / "sent"), _files(tmp_path / "owned")
     assert len(control) == 4 and [p.name for p in written] == [p.name for p in control], f"{[p.name for p in written]} against {[p.name for p in control]}"
     assert 0 == _clock(control[0])[0] < _clock(control[1])[0] < _clock(control[2])[0] < _clock(control[3])[0], [_clock(p) for p in control]
@@ -101,6 +130,10 @@ def test_three_workers_of_uneven_tiles_each_write_their_own_boxes_of_the_one_fil
     assert leftovers == [], f"the owner-written launch left {leftovers}"
     assert sorted(p.name for p in (tmp_path / "owned").glob("*.h5")) == sorted(p.name for p in control)
 
+    # every field byte of the four files left one of the three writers once
+    writes, payload = _writes(owned.stdout + owned.stderr, 3)
+    assert payload == sum(_field_bytes(p) for p in written) > 0, f"{payload} bytes written against {[_field_bytes(p) for p in written]} of field space"
+
     # the frontend reader on the owner-written end state
     read = read_checkpoint(str(written[-1]))
     assert read.is_ok(), read.error
@@ -111,7 +144,15 @@ def test_three_workers_of_uneven_tiles_each_write_their_own_boxes_of_the_one_fil
     end = _only(tmp_path / "turned", "*final*.h5")
     assert _allocated_at_declaration(end, FACE)
     _same(end, control[-1], "the owner-written checkpoint resumed under the cut along z against the control's end state")
-    print(f"TORUS OWNER WRITTEN: {[p.name for p in written]} at {[_clock(p) for p in written]}, {os.path.getsize(written[-1])} bytes each end state")
+    resumed = sorted((tmp_path / "turned").glob("*.h5"))
+    turned_writes, turned_payload = _writes(turned.stdout + turned.stderr, 2)
+    assert turned_payload == sum(_field_bytes(p) for p in resumed), f"{turned_payload} bytes written against {[p.name for p in resumed]}"
+    # a box of a half cut along z spans x whole and is one write or a few; a tile cut at x = 9 takes one write per row
+    assert payload / writes < 24 * 8 < turned_payload / turned_writes, f"{payload / writes:.0f} bytes a write on the x cut, {turned_payload / turned_writes:.0f} on the z cut"
+    print(
+        f"TORUS OWNER WRITTEN: {[p.name for p in written]} at {[_clock(p) for p in written]}, {os.path.getsize(written[-1])} bytes each end state; "
+        f"{writes} writes of {payload} bytes on the x cut, {turned_writes} of {turned_payload} on the z cut"
+    )
 
 
 def test_an_unknown_writer_name_is_refused_before_the_launch_starts(tmp_path: Path) -> None:
