@@ -207,11 +207,22 @@ def test_an_axial_wave_travels_as_on_the_cartesian_plane_at_any_radius(tmp_path:
     # the rounding of a column's areas flips it in some columns: the density moves between
     # neighboring cells there by up to 2.2e-5, a fraction of the wave's second difference
     # A (2 pi / nz)^2 = 9.6e-5, which bounds what one branch can add to a face value. the column
-    # keeps its sum. double precision takes one branch in every column, and the rounding of the
-    # radial balance, which a smooth slope averages away, stays where a slope vanishes: an
-    # epsilon a step, against 6.2e-15 over the newtonian gas's 154 steps, 2.2e-14 over the
-    # isothermal gas's 130 and 4.1e-15 over the relativistic gas's 72
-    at_extrema = step * eps if precision == "f64" else AMPLITUDE * (2.0 * math.pi / CELLS[1]) ** 2
+    # keeps its sum. double precision takes one branch in every column and keeps 64 epsilon of
+    # unit density at this end time for the newtonian gas (28 epsilon at its step 154) and the
+    # relativistic gas (17 at its step 72).
+    # the scheme amplifies rounding at the extrema while the limiter first clips the crest: the
+    # cartesian wave seeded one ulp of density away, in a pattern across both axes, leaves the
+    # exact seed's run at the extrema by a transient that peaks near step 120 in every gas (130
+    # epsilon newtonian, 175 isothermal, 156 relativistic) and relaxes to 10 to 30. the (r, z)
+    # plane, whose radial sweep rounds where the cartesian one cancels exactly, follows the same
+    # curve under it: 74, 110 and 178 epsilon at the peak. the isothermal wave ends at step 130,
+    # on the peak, where the plane measures 96 epsilon and the one-ulp cartesian seed 138; its
+    # extrema keep 256 epsilon of unit density, 5.7e-14, under twice that seed's response and
+    # 6e-10 of the second difference a branch of the limiter carries
+    if precision == "f32":
+        at_extrema = AMPLITUDE * (2.0 * math.pi / CELLS[1]) ** 2
+    else:
+        at_extrema = (256.0 if regime == "isothermal" else 64.0) * eps
     for name, worst in turned.items():
         assert worst <= at_extrema, f"R0 = {r0}: at the extrema the density differs {name} by {worst:e}"
     sums = np.abs(rho.sum(axis=0) - want.sum(axis=0)).max()
@@ -263,15 +274,19 @@ def test_a_damped_axial_wave_travels_as_on_the_cartesian_plane_at_any_radius(tmp
         print(f"DAMPED WAVE {regime} (r, z) R0 = {r0}: steps {step}, across r {across:e}, against cartesian {against:e}")
         assert time == want_time == END_TIME and step == want_step, f"R0 = {r0}: {step} steps to t = {time} against the cartesian plane's {want_step}; the viscous timestep reads a radius"
         # the stress of a flow along z, uniform in radius, is the cartesian axial normal stress,
-        # and the radial sweep balances to rounding: an epsilon a step
-        assert max(across, against) <= step * eps, f"R0 = {r0}: the damped wave differs across r by {across:e} and against the cartesian plane by {against:e}"
+        # and the radial sweep balances to rounding: 64 epsilon of unit density, against 4 measured
+        assert max(across, against) <= 64.0 * eps, f"R0 = {r0}: the damped wave differs across r by {across:e} and against the cartesian plane by {against:e}"
 
 
 LAYOUT = "rows of two velocity components (v_r, v_z) on the cylindrical (r, z) plane"
-# a feature asked of the shipped (r, z) pulse that its layout has no verified kernel for, and
-# the words that name the refusal
+# a feature asked of a shipped (r, z) pulse, otherwise valid, that its layout has no verified
+# kernel for: the case, the words that name the refusal, and the config. the alpha viscosity, a
+# relativistic viscosity, an outward-only wall, tracers and refinement meet a refusal of their
+# own on any cylindrical plane before the layout is read
 FEATURES = {
-    "the well-balanced reconstruction": """
+    "wb": (
+        "the well-balanced reconstruction",
+        """
 from typing import Annotated
 from simbi import ProblemParam
 from simbi_configs.examples.newtonian.rz_pulse import RzPulse
@@ -279,14 +294,201 @@ from simbi_configs.examples.newtonian.rz_pulse import RzPulse
 class Refused(RzPulse):
     wb_reconstruction: Annotated[bool, ProblemParam(True, description="the well-balanced reconstruction")]
 """,
+    ),
+    "bodies": (
+        "immersed bodies",
+        """
+from typing import Annotated
+from pydantic import computed_field
+import simbi.expression as expr
+from simbi import ProblemParam
+from simbi_configs.examples.newtonian.rz_pulse import RzPulse
+
+from simbi.types.bodies import BodyCapability, ImmersedBodyConfig, RigidProperties
+
+
+class Refused(RzPulse):
+    @computed_field
+    @property
+    def immersed_bodies(self) -> list[ImmersedBodyConfig]:
+        return [
+            ImmersedBodyConfig(
+                capability=BodyCapability.RIGID,
+                mass=0.0,
+                radius=0.1,
+                position=(0.5, 0.5),
+                velocity=(0.0, 0.0),
+                rigid=RigidProperties(inertia=1.0, apply_no_slip=True, k_eta_n=50.0, k_eta_t=50.0),
+            )
+        ]
+""",
+    ),
+    "source": (
+        "a user source",
+        """
+from typing import Annotated
+from pydantic import computed_field
+import simbi.expression as expr
+from simbi import ProblemParam
+from simbi_configs.examples.newtonian.rz_pulse import RzPulse
+
+
+class Refused(RzPulse):
+    @computed_field
+    @property
+    def source_expressions(self) -> list:
+        x, y = expr.coords(2)
+        return [expr.raw([0.02 + 0.0 * x], dim=2, target=expr.ConservedField.DENSITY)]
+""",
+    ),
+    "driven": (
+        "a driven or gradient boundary",
+        """
+from typing import Annotated
+from pydantic import computed_field
+import simbi.expression as expr
+from simbi import ProblemParam
+from simbi_configs.examples.newtonian.rz_pulse import RzPulse
+
+from simbi.types import BoundaryCondition
+
+
+class Refused(RzPulse):
+    boundary_conditions: Annotated[
+        list[BoundaryCondition],
+        ProblemParam(
+            [BoundaryCondition.AXIS, BoundaryCondition.DYNAMIC, BoundaryCondition.OUTFLOW, BoundaryCondition.OUTFLOW],
+            description="boundary conditions [r_lo, r_hi, z_lo, z_hi]",
+        ),
+    ]
+
+    @computed_field
+    @property
+    def bx1_outer_expressions(self) -> dict:
+        return expr.boundary([1.0, 0.0, 0.0, 1.0], dim=2)
+""",
+    ),
+    "gradient": (
+        "a driven or gradient boundary",
+        """
+from typing import Annotated
+from pydantic import computed_field
+import simbi.expression as expr
+from simbi import ProblemParam
+from simbi_configs.examples.newtonian.rz_pulse import RzPulse
+
+from simbi import Neumann
+from simbi.types import BoundaryCondition
+
+
+class Refused(RzPulse):
+    boundary_conditions: Annotated[
+        list,
+        ProblemParam(
+            [BoundaryCondition.AXIS, Neumann(rho=0.2, velocity=(0.0, 0.1), pressure=-0.3), BoundaryCondition.OUTFLOW, BoundaryCondition.OUTFLOW],
+            description="boundary conditions [r_lo, r_hi, z_lo, z_hi]",
+        ),
+    ]
+""",
+    ),
+    "census": (
+        "a registered reduction",
+        """
+from typing import Annotated
+from pydantic import computed_field
+import simbi.expression as expr
+from simbi import ProblemParam
+from simbi_configs.examples.newtonian.rz_pulse import RzPulse
+
+
+class Refused(RzPulse):
+    @computed_field
+    @property
+    def census_expressions(self) -> list:
+        g = expr.ExprGraph()
+        mass = expr.density(g) * expr.cell_volume(g)
+        return [expr.Census(name="total", axes=[], values={"mass": mass}).serialize()]
+""",
+    ),
+    "moving_mesh": (
+        "a moving mesh",
+        """
+from typing import Annotated
+from pydantic import computed_field
+import simbi.expression as expr
+from simbi import ProblemParam
+from simbi_configs.examples.newtonian.rz_pulse import RzPulse
+
+
+class Refused(RzPulse):
+    @property
+    def scale_factor(self):
+        return lambda t: 1.0 + 0.5 * t
+
+    @property
+    def scale_factor_derivative(self):
+        return lambda _t: 0.5
+""",
+    ),
+    "equilibrium": (
+        "a declared equilibrium or a seeded perturbation",
+        """
+from typing import Annotated
+from pydantic import computed_field
+import simbi.expression as expr
+from simbi import ProblemParam
+from simbi_configs.examples.newtonian.rz_pulse import RzPulse
+
+
+class Refused(RzPulse):
+    @computed_field
+    @property
+    def equilibrium_expressions(self) -> dict:
+        return expr.equilibrium([1.0, 0.0, 0.0, 1.0], dim=2)
+""",
+    ),
+    "perturbation": (
+        "a declared equilibrium or a seeded perturbation",
+        """
+from typing import Annotated
+from pydantic import computed_field
+import simbi.expression as expr
+from simbi import ProblemParam
+from simbi_configs.examples.newtonian.rz_pulse import RzPulse
+
+
+class Refused(RzPulse):
+    @computed_field
+    @property
+    def perturbation_expressions(self) -> dict:
+        g = expr.ExprGraph()
+        x = expr.variable("x", g)
+        return g.compile([0.01 * x, 0.0 * x, 0.0 * x, 0.0 * x]).serialize_equilibrium(dim=2)
+""",
+    ),
+    "eos": (
+        "an equation of state other than the ideal gas",
+        """
+from typing import Annotated
+from simbi import ProblemParam
+from simbi.types import Eos
+from simbi_configs.examples.srhd.rhd_rz_pulse import RhdRzPulse
+
+
+class Refused(RhdRzPulse):
+    eos: Annotated[Eos, ProblemParam(Eos.SYNGE, description="equation of state")]
+    adiabatic_index: Annotated[float | None, ProblemParam(None, description="parameter-free closure")]
+""",
+    ),
 }
 
 
 @pytest.fixture(params=list(FEATURES))
 def refused(request, tmp_path: Path) -> tuple[Path, str]:
+    feature, config = FEATURES[request.param]
     path = tmp_path / "refused.py"
-    path.write_text(FEATURES[request.param])
-    return path, f"{request.param} with {LAYOUT}"
+    path.write_text(config)
+    return path, f"{feature} with {LAYOUT}"
 
 
 def _said(*streams: str) -> str:
