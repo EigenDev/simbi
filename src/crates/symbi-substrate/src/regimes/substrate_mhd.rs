@@ -1086,6 +1086,12 @@ where
         self.entropy_fresh.store(false, std::sync::atomic::Ordering::Relaxed);
         crate::regimes::mhd_substrate::restore_step(sim);
         self.c2p(sim);
+        // the step opened with the excised cells at the floor primitives its predecessor's
+        // excision wrote; the recovery of their restored conserved state lands a rounding away,
+        // and the rim's reconstruction reads them. the fill is pointwise and idempotent, so it
+        // puts back the opening primitives and the conserved state they rebuild
+        <Self as KernelSet<D, 3, Mem, Sc>>::excise_sweep(self, sim);
+        <Self as KernelSet<D, 3, Mem, Sc>>::excise_finalize(self, sim);
         self.ghost_fill(sim);
     }
 
