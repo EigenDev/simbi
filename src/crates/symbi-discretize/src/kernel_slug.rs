@@ -71,7 +71,7 @@ pub fn geom_suffix(coords: Geometry, dof: usize, ndim: usize) -> &'static str {
 /// other grid takes `geom_suffix`, where two cylindrical components on two axes are the
 /// (r, phi) disk `_cyl`.
 pub fn plane_suffix(coords: Geometry, dof: usize, axes: &[usize]) -> &'static str {
-    if coords == Geometry::Cylindrical && dof == 2 && axes == [0, 2] {
+    if symbi_geometry::is_compact_axial_plane(coords, dof, axes) {
         return "_cyl_rz_compact";
     }
     geom_suffix(coords, dof, axes.len())

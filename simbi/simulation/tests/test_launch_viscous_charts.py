@@ -49,8 +49,7 @@ SPHERE = dict(resolution=(32, 32), cuts=[[16], [16]], trouble="trouble:3:1:15:31
 DISK = dict(resolution=(32, 32), cuts=[[7], [16]], trouble="trouble:3:0:6:0", restart=[[10, 21], []])
 ROTOR = dict(DISK, resolution=(32, 32, 1))
 BOX = dict(resolution=(16, 16, 16), cuts=[[8], [], [8]], trouble="trouble:3:0:7:3:7", restart=[[5, 11], [], []])
-# the layout of a gas on the (r, z) plane. rows of two velocity components on that plane are
-# refused by name (test_launch_cylindrical_plane.py), so no case below takes it
+# the layout of a gas on the (r, z) plane with rows of two velocity components (v_r, v_z)
 RZ = dict(resolution=(32, 32), cuts=[[16], [16]], trouble="trouble:3:0:15:15", restart=[[10, 21], []])
 SHELL_3D = dict(resolution=(16, 16, 16), cuts=[[], [8], [8]], trouble="trouble:3:0:5:0:7", restart=[[], [], [6, 10]])
 ANNULUS = BOX
@@ -71,6 +70,8 @@ CASES = {
     "isothermal_shell_3d": (f"{ISO}.viscous_isothermal_spherical_pulse_3d", "ViscousIsothermalSphericalPulse3D", SHELL_3D),
     "newtonian_annulus": (f"{N}.viscous_cylindrical_pulse_3d", "ViscousCylindricalPulse3D", ANNULUS),
     "isothermal_annulus": (f"{ISO}.viscous_isothermal_cylindrical_pulse_3d", "ViscousIsothermalCylindricalPulse3D", ANNULUS),
+    "newtonian_rz": (f"{N}.viscous_rz_pulse", "ViscousRzPulse", RZ),
+    "isothermal_rz": (f"{ISO}.viscous_isothermal_rz_pulse", "ViscousIsothermalRzPulse", RZ),
     "nmhd_rz": (f"{N}.viscous_nmhd_jet_rz", "ViscousNewtonianJetRz", JET),
     "imhd_rz": (f"{ISO}.viscous_imhd_jet_rz", "ViscousIsothermalJetRz", JET),
     "nmhd_shell": (f"{N}.viscous_nmhd_spherical_field", "ViscousNewtonianSphericalField", MHD_SHELL),

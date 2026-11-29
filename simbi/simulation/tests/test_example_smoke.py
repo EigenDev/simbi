@@ -31,15 +31,6 @@ from simbi.simulation.tests.test_arity_example_sweep import (
 # keeps the cost per config to a few grid sweeps.
 _MAX_STEPS = 5
 
-# the example problems the driver refuses by name before it builds anything, and the words of
-# the refusal: rows of (v_r, v_z) on the cylindrical (r, z) plane under an operator with no
-# verified two-component (r, z) kernel
-_AXIAL_PLANE = r"rows of two velocity components \(v_r, v_z\) on the cylindrical \(r, z\) plane"
-_REFUSED = {
-    "ViscousRzPulse": _AXIAL_PLANE,
-    "ViscousIsothermalRzPulse": _AXIAL_PLANE,
-}
-
 
 def _assert_final_state_finite(data_dir: str, name: str) -> None:
     assert not glob.glob(os.path.join(data_dir, "*crashed*")), (
@@ -71,10 +62,5 @@ def test_example_config_steps_without_nan(module_name: str) -> None:
         d = tempfile.mkdtemp() + "/"
         problem.data_directory = d
         problem.checkpoint_interval = 1.0e30
-        if cls.__name__ in _REFUSED:
-            with pytest.raises(Exception, match=_REFUSED[cls.__name__]):
-                runner.run(problem, compute_mode="cpu", max_steps=_MAX_STEPS)
-            assert not glob.glob(os.path.join(d, "*.h5")), f"{cls.__name__}: the refused run wrote a checkpoint"
-            continue
         runner.run(problem, compute_mode="cpu", max_steps=_MAX_STEPS)
         _assert_final_state_finite(d, cls.__name__)

@@ -20,6 +20,7 @@ pub mod embedding;
 pub mod grhd_source;
 pub mod metric;
 pub mod motion;
+pub mod plane;
 
 pub use block::{AxisMap, BlockGeometry};
 pub use centroid::volume_weighted_centroid;
@@ -31,3 +32,4 @@ pub use metric::{
     SchwarzschildKSCylindrical, SchwarzschildKSCylindricalRz, Spacetime, Spherical,
 };
 pub use motion::MotionState;
+pub use plane::{COMPACT_AXIAL_PLANE_OPERATOR, is_compact_axial_plane, plane_operator};

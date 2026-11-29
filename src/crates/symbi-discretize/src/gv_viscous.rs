@@ -30,6 +30,7 @@ use symbi_ir::{FieldRef, Gv, KernelProgram, TraceCx, trace_kernel};
 
 use crate::coords::{Coords, Spacing};
 use crate::gv::cell_geometry_gv;
+use crate::velocity_layout::velocity_slot;
 
 fn alpha_viscosity<'t>(alpha: Gv<'t>, cs2: Gv<'t>, mass: Gv<'t>, radius: Gv<'t>) -> Gv<'t> {
     let radius = radius.abs();
@@ -779,33 +780,45 @@ fn ortho_25_orbital_radius<'t>(plane: OrthoPlane25, x0: Gv<'t>, x1: Gv<'t>) -> G
 /// Omega_K(R_cyl) (local cs^2 = gamma p / rho when adiabatic, the global `cs`
 /// scalar otherwise), Omega_K about body 0's mass on the symmetry axis.
 pub fn viscous_ortho_2p5d_gv(plane: OrthoPlane25, adiabatic: bool, alpha: bool) -> KernelProgram {
+    viscous_ortho_plane_impl(plane, 3, adiabatic, alpha)
+}
+
+/// trace the orthogonal viscous operator of a gas storing (v_r, v_z) on the axisymmetric
+/// cylindrical (r, z) section: the scale-factor stress of the 2.5D section, h = (1, 1, r), with
+/// a vanishing azimuthal velocity, onto the two stored momenta, and the heating onto the total
+/// energy when `adiabatic`. the azimuthal force of such a flow is zero identically
+pub fn viscous_ortho_rz_compact_gv(adiabatic: bool, alpha: bool) -> KernelProgram {
+    viscous_ortho_plane_impl(OrthoPlane25::CylRz, 2, adiabatic, alpha)
+}
+
+/// the orthogonal viscous operator on `plane` for a state of `ncomp` velocity components
+fn viscous_ortho_plane_impl(plane: OrthoPlane25, ncomp: usize, adiabatic: bool, alpha: bool) -> KernelProgram {
     const NDIM: u8 = 2;
     let (coords, axes): (Coords, [usize; 2]) = match plane {
         OrthoPlane25::CylRPhi => (Coords::Cylindrical, [0, 1]),
         OrthoPlane25::CylRz => (Coords::Cylindrical, [0, 2]),
         OrthoPlane25::Sph => (Coords::Spherical, [0, 1]),
     };
-    // the carrier orders components (in-plane-1, in-plane-2, out-of-plane);
-    // storage is coordinate-indexed (r, phi, z) / (r, theta, phi). the (r, z)
-    // section permutes (storage phi = slot 1 is the out-of-plane component);
-    // the disk and the meridian line up with storage already.
-    let perm: [usize; 3] = match plane {
-        OrthoPlane25::CylRz => [0, 2, 1],
-        _ => [0, 1, 2],
-    };
+    // the carrier orders components (in-plane-1, in-plane-2, out-of-plane): the coordinates of
+    // the two grid axes, then the frozen one. the velocity layout gives the slot storing each,
+    // or none for a component the state leaves out, which the carrier reads as zero. a full
+    // (r, z) state permutes (slot 1, phi, is the out-of-plane component); the disk and the
+    // meridian line up with storage already.
+    let frozen = (0..3).find(|coord| !axes.contains(coord)).expect("a plane leaves one coordinate out");
+    let slots: [Option<usize>; 3] = [axes[0], axes[1], frozen].map(|coord| velocity_slot(&axes, ncomp, coord));
     trace_kernel(|cx| {
         let dt = cx.scalar("dt");
         let dx1 = cx.scalar("dx_0");
         let dx2 = cx.scalar("dx_1");
-        let (vst_raw, rst) = prim_stencil_2p5d(cx);
+        let (vst_raw, rst): ([[Vec<Gv>; 3]; 3], _) = if ncomp == 3 {
+            let (v, rho) = prim_stencil_2p5d(cx);
+            (v.map(|row| row.map(|cell| (0..3).map(|c| cell[c]).collect())), rho)
+        } else {
+            let (v, rho) = prim_stencil(cx);
+            (v.map(|row| row.map(|cell| (0..2).map(|c| cell[c]).collect())), rho)
+        };
         let vst: [[Tensor<Gv, 3>; 3]; 3] = std::array::from_fn(|j| {
-            std::array::from_fn(|i| {
-                Tensor::new([
-                    vst_raw[j][i][perm[0]],
-                    vst_raw[j][i][perm[1]],
-                    vst_raw[j][i][perm[2]],
-                ])
-            })
+            std::array::from_fn(|i| Tensor::new(slots.map(|slot| slot.map_or(Gv::ZERO, |s| vst_raw[j][i][s]))))
         });
         let geo = cell_geometry_gv(
             cx,
@@ -854,12 +867,12 @@ pub fn viscous_ortho_2p5d_gv(plane: OrthoPlane25, adiabatic: bool, alpha: bool) 
         );
         let mut writes = KernelWrites::new();
         for c in 0..3 {
-            // carrier component c lands on its storage slot perm[c].
-            let slot = perm[c] as u8;
-            let mom_c = cx.field(&format!("mom{}", perm[c]), FieldRef::cons_mom(slot));
+            // carrier component c lands on the slot storing it
+            let Some(slot) = slots[c] else { continue };
+            let mom_c = cx.field(&format!("mom{slot}"), FieldRef::cons_mom(slot as u8));
             writes.push(KernelWrite::new(
-                format!("mom_out_{}", perm[c]),
-                FieldRef::cons_mom(slot),
+                format!("mom_out_{slot}"),
+                FieldRef::cons_mom(slot as u8),
                 (mom_c + dmom[c]).node(),
             ));
         }

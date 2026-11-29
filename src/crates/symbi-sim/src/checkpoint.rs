@@ -150,6 +150,50 @@ impl<T: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric + symbi_io::FieldE
 /// the metadata attribute naming the element type of a checkpoint's field datasets
 pub const FIELD_PRECISION_ATTR: &str = "field_precision";
 
+/// the metadata attribute naming the plane operator that evolved a checkpoint's state
+pub const PLANE_OPERATOR_ATTR: &str = "plane_operator";
+
+/// what a checkpoint records of the layout a plane operator belongs to
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredPlane {
+    /// the recorded plane operator, absent on a file written without one
+    pub operator: Option<String>,
+    pub regime: String,
+    pub coord_system: String,
+    /// the plane of a two-dimensional cylindrical grid, "rz" or "rphi"
+    pub cyl_plane: Option<String>,
+    pub dimensions: u64,
+    /// the momentum components the coarse level stores
+    pub components: usize,
+    /// the source revision of the build that wrote the file, where recorded
+    pub build: Option<String>,
+}
+
+/// read the plane operator a checkpoint records and the layout it stores, from the metadata
+/// attributes and the coarse level's momentum datasets
+pub fn stored_plane(path: &str) -> std::result::Result<StoredPlane, String> {
+    let file = Path::new(path);
+    let attrs = read_attrs(file, "metadata").map_err(|e| format!("checkpoint '{path}': {e}"))?;
+    let text = |name: &str| match attr_of(&attrs, name) {
+        Some(Attr::Str(value)) => Some(value.clone()),
+        _ => None,
+    };
+    let required = |name: &str| text(name).ok_or_else(|| format!("checkpoint '{path}': metadata/{name} is absent"));
+    let dimensions = match attr_of(&attrs, "dimensions") {
+        Some(Attr::U64(value)) => *value,
+        _ => return Err(format!("checkpoint '{path}': metadata/dimensions is absent")),
+    };
+    Ok(StoredPlane {
+        operator: text(PLANE_OPERATOR_ATTR),
+        regime: required("regime")?,
+        coord_system: required("coord_system")?,
+        cyl_plane: text("cyl_plane"),
+        dimensions,
+        components: (1..=3).filter(|k| symbi_io::dataset_dtype(file, &format!("level_0/conserved/m{k}")).is_ok()).count(),
+        build: text("build_git_sha"),
+    })
+}
+
 /// the global `/metadata` group — time/physics/scheme attrs (same across an AMR
 /// hierarchy, so authored from the coarse level) + the coarse mesh datasets for
 /// single-level readers.
@@ -168,6 +212,9 @@ pub struct PhysicsIdentity {
     /// the plane of a two-dimensional cylindrical grid: "rz" (axisymmetric) or "rphi" (the
     /// disk), read from the grid-axis map; the chart family alone cannot tell them apart
     pub cyl_plane: Option<&'static str>,
+    /// the tag of the plane operator the state evolves under, on a layout whose chart and
+    /// plane labels leave its equations open: the predicate that selects the kernels gives it
+    pub plane_operator: Option<&'static str>,
 }
 
 impl PhysicsIdentity {
@@ -200,6 +247,7 @@ impl PhysicsIdentity {
             cyl_plane: (sim.physics.metric.geometry() == symbi_geometry::Geometry::Cylindrical
                 && D == 2)
                 .then(|| if sim.geom.axes[1] == 1 { "rphi" } else { "rz" }),
+            plane_operator: symbi_geometry::plane_operator(sim.physics.metric.geometry(), DOF, &sim.geom.axes),
         }
     }
 }
@@ -261,6 +309,9 @@ fn build_metadata_group<'a, const D: usize, const DOF: usize, Mem: MemorySpace, 
     }
     if let Some(plane) = identity.cyl_plane {
         builtins.push(("cyl_plane", Attr::Str(plane.into())));
+    }
+    if let Some(operator) = identity.plane_operator {
+        builtins.push((PLANE_OPERATOR_ATTR, Attr::Str(operator.into())));
     }
     // the retry guard's thresholds and the consecutive severely reduced root steps, so a resumed
     // run continues the streak instead of restarting it

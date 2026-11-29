@@ -454,7 +454,10 @@ impl<Mem: MemorySpace + Sync, Sc: Scalar + OrderedNumeric, const D: usize, const
             // physical.
             let curvilinear =
                 sim.geom.coords == Geometry::Cylindrical || sim.geom.coords == Geometry::Spherical;
-            let min_dx = if curvilinear {
+            let min_dx = if symbi_geometry::is_compact_axial_plane(sim.geom.coords, DOF, &sim.geom.axes) {
+                // both widths of the (r, z) plane are lengths
+                sim.geom.dx[0].min(sim.geom.dx[1])
+            } else if curvilinear {
                 // h2 = the radial coordinate on both curvilinear charts, so the x2
                 // physical width is r*dx2, smallest at the inner edge.
                 let dr = sim.geom.dx[0];

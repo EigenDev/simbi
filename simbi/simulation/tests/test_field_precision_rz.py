@@ -23,15 +23,16 @@
 #   the weighted mass itself moves
 # - the state is a function of one cell's global index, and its rows are those
 #   of the nested-loop generator the plane was first stated by, bit for bit;
-#   each launched worker evaluates the rows of its own cells and no others
+#   each launched worker evaluates the rows of its own cells and no others, and
+#   a resumed worker one row
 # - four uneven in-process tiles and six uneven tiles on three workers, one
 #   cut inside a worker, a tile of each placement starting at a nonzero index
 #   along both axes, open and end on the bits of the whole grid, the stored
 #   halo included
-# - the tiles write the whole grid's scheduled checkpoint bit for bit
-# - a resume from a checkpoint of this layout is refused by name on one grid
-#   and on the workers: the file records its plane and no trace of the kernels
-#   that evolved it
+# - the whole grid's scheduled checkpoint resumes on the workers, and the
+#   tiles' on tiles cut at other cells and on the workers, to the
+#   uninterrupted run. every checkpoint names the plane operator that evolved
+#   it, which a resume requires (test_plane_operator_provenance.py)
 # - a stage rejected on one worker is replayed by every worker to the bits of
 #   the clean launch whose step is capped at the replay's timestep
 # the single-precision density stands beside the double-precision one at the
@@ -267,7 +268,7 @@ def test_the_single_precision_plane_stands_beside_the_double_precision_one(whole
 
 
 @pytest.mark.parametrize("precision", ["f64", "f32"])
-def test_three_workers_of_six_uneven_tiles_hold_the_plane(tmp_path: Path, script: Path, wholes, precision: str) -> None:
+def test_three_workers_of_six_uneven_tiles_hold_the_plane_fresh_and_resumed(tmp_path: Path, script: Path, wholes, precision: str) -> None:
     out, layout = wholes[("outflow", precision)], _layout(tmp_path / "three.toml")
     whole, marks = _only(out, "*final*.h5"), _scheduled(out)
     assert len(marks) == 2 and 2 < _clock(marks[0])[0] < _clock(marks[1])[0] < _clock(whole)[0], f"checkpoints at {[_clock(p) for p in marks]} of {_clock(whole)}"
@@ -278,10 +279,22 @@ def test_three_workers_of_six_uneven_tiles_hold_the_plane(tmp_path: Path, script
     assert FACTORY.findall(done.stdout + done.stderr) == [], f"{precision}: a worker that evaluated its own cells called the whole-grid generator"
     _same(_opening(tmp_path / "launched"), _opening(out), f"{precision}: the opening state of the workers against the whole plane's")
     _same(_only(tmp_path / "launched", "*final*.h5"), whole, f"{precision}: three workers of six uneven tiles against the whole plane")
+    # the whole plane's checkpoint resumed on the workers, in the precision of its datasets
+    again = _go("launch", script, tmp_path / "resumed", "--layout", str(layout), "--checkpoint", str(marks[0]))
+    assert {worker: report[:2] for worker, report in _reports(again).items()} == {worker: ("checkpoint", 1) for worker in range(3)}, f"{precision}: the resumed workers' seed reports {_reports(again)}"
+    assert FACTORY.findall(again.stdout + again.stderr) == [], f"{precision}: a resumed worker called the whole-grid generator"
+    handed = _scheduled(tmp_path / "resumed")
+    assert len(handed) == 1, f"the workers wrote {[p.name for p in handed]}"
+    _same(handed[0], marks[1], f"{precision}: the workers' checkpoint against the whole plane's of the same step")
+    resumed = _only(tmp_path / "resumed", "*final*.h5")
+    assert not np.array_equal(_density(resumed), _density(marks[0])), f"{precision}: the resumed segment left the state as the checkpoint held it"
+    _same(resumed, whole, f"{precision}: the whole plane's checkpoint resumed on three workers")
+    for path in sorted((tmp_path / "launched").glob("*.h5")) + sorted((tmp_path / "resumed").glob("*.h5")):
+        assert _operator(path) == "cyl_rz_compact_v1", f"{precision}: the workers' {path.name} records the operator {_operator(path)!r}"
 
 
 @pytest.mark.parametrize("precision", ["f64", "f32"])
-def test_uneven_tiles_hold_the_plane_and_write_the_whole_grids_checkpoint(tmp_path: Path, script: Path, wholes, precision: str) -> None:
+def test_uneven_tiles_hold_the_plane_and_their_checkpoint_resumes_under_another_placement(tmp_path: Path, script: Path, wholes, precision: str) -> None:
     out = wholes[("outflow", precision)]
     whole, marks = _only(out, "*final*.h5"), _scheduled(out)
     done = _go("run", script, tmp_path / "tiles", *FLAGS[precision], tiles="first")
@@ -292,6 +305,20 @@ def test_uneven_tiles_hold_the_plane_and_write_the_whole_grids_checkpoint(tmp_pa
     assert len(handed) == 2, f"the tiles wrote {[p.name for p in handed]}"
     _same(handed[0], marks[0], f"{precision}: the tiles' checkpoint against the whole plane's of the same step")
     assert not np.array_equal(_density(handed[0]), _density(whole)), f"{precision}: the run stood still past the tiles' checkpoint"
+    # the tiles' checkpoint resumed on tiles cut at other cells, and on the three workers
+    _go("run", script, tmp_path / "moved", "--checkpoint", str(handed[0]), tiles="second")
+    _same(_only(tmp_path / "moved", "*final*.h5"), whole, f"{precision}: the tiles' checkpoint resumed on tiles cut at other cells")
+    _go("launch", script, tmp_path / "onto-workers", "--layout", str(_layout(tmp_path / "three.toml")), "--checkpoint", str(handed[0]))
+    _same(_only(tmp_path / "onto-workers", "*final*.h5"), whole, f"{precision}: the tiles' checkpoint resumed on three workers")
+    for path in sorted((tmp_path / "tiles").glob("*.h5")) + sorted((tmp_path / "moved").glob("*.h5")):
+        assert _operator(path) == "cyl_rz_compact_v1", f"{precision}: the tiles' {path.name} records the operator {_operator(path)!r}"
+
+
+def _operator(path: Path) -> str | None:
+    """the plane operator a checkpoint records"""
+    with h5py.File(path, "r") as f:
+        value = f["metadata"].attrs.get("plane_operator")
+    return value.decode() if isinstance(value, bytes) else value
 
 
 def _injected(script: Path, out: Path, precision: str, workers: int, inject: str | None, cuts=None, shape=None, owner=None) -> ph.Launch:
@@ -326,19 +353,3 @@ def test_a_single_precision_plane_with_an_azimuthal_velocity_is_refused_by_name(
     said = " ".join((done.stdout + done.stderr).replace("│", " ").split())
     assert done.returncode != 0 and "field_precision = f32 with a gas row of 5 primitive columns" in said and "runs in f64" in said, said[-1500:]
     assert not list((tmp_path / "out").glob("*.h5")) if (tmp_path / "out").exists() else True
-
-
-@pytest.mark.parametrize("precision", ["f64", "f32"])
-def test_a_resume_of_the_two_component_plane_is_refused_by_name(tmp_path: Path, script: Path, wholes, precision: str) -> None:
-    mark = _scheduled(wholes[("outflow", precision)])[0]
-    named = "rows of two velocity components (v_r, v_z) on the cylindrical (r, z) plane, resumed from a checkpoint"
-    one = subprocess.run(_command("run", script, tmp_path / "one", "--checkpoint", str(mark)), capture_output=True, text=True, timeout=600, env=_environment(None, "outflow"))
-    said = " ".join((one.stdout + one.stderr).replace("│", " ").split())
-    assert one.returncode != 0 and named in said and "stays readable" in said, said[-1500:]
-    launched = subprocess.run(_command("launch", script, tmp_path / "three", "--layout", str(_layout(tmp_path / "three.toml")), "--checkpoint", str(mark)), capture_output=True, text=True, timeout=600, env=_environment(None, "outflow"))
-    said = " ".join((launched.stdout + launched.stderr).replace("│", " ").split())
-    assert launched.returncode != 0 and named in said, said[-1500:]
-    for out in (tmp_path / "one", tmp_path / "three"):
-        assert not list(out.glob("*.h5")) if out.exists() else True
-    # the file stays readable
-    assert np.isfinite(_density(mark)).all()

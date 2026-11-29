@@ -67,6 +67,7 @@ fn rigid_null_residual(nr: usize) -> f64 {
             CylindricalRPhi,
         )
         .cells([nr, NP])
+        .cyl_plane(symbi_sim::state::CylPlane::RPhi)
         .origin([R_LO, 0.0])
         .spacing([dr, DP])
         .boundaries(Boundaries(std::array::from_fn(|a| {
@@ -126,6 +127,7 @@ type Kern = AdiabaticSubstrateKernelSet<HostMemory, f64, 2>;
 fn build(vphi: impl Fn(f64) -> f64, with_body: bool) -> Sim {
     let sim = Sim::build(Newtonian, IdealGas { gamma: GAMMA }, CylindricalRPhi)
         .cells([NR, NP])
+        .cyl_plane(symbi_sim::state::CylPlane::RPhi)
         .origin([R_LO, 0.0])
         .spacing([DR, DP])
         .boundaries(Boundaries(std::array::from_fn(|a| {
@@ -257,6 +259,7 @@ fn isolation_probe_rigid_null_with_hand_set_prims() {
             CylindricalRPhi,
         )
         .cells([NR, NP])
+        .cyl_plane(symbi_sim::state::CylPlane::RPhi)
         .origin([R_LO, 0.0])
         .spacing([DR, DP])
         .boundaries(Boundaries(std::array::from_fn(|a| {

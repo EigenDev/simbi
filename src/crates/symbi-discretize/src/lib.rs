@@ -103,7 +103,7 @@ pub use gv_viscous::{
     viscous_adiabatic_alpha_gv_3d, viscous_adiabatic_alpha_ortho_gv, viscous_adiabatic_gv,
     viscous_adiabatic_gv_2p5d, viscous_adiabatic_gv_3d, viscous_adiabatic_ortho_gv,
     viscous_iso_alpha_gv, viscous_iso_alpha_gv_3d, viscous_iso_alpha_ortho_gv, viscous_iso_gv,
-    viscous_iso_gv_2p5d, viscous_iso_gv_3d, viscous_iso_ortho_gv, viscous_ortho_2p5d_gv,
+    viscous_iso_gv_2p5d, viscous_iso_gv_3d, viscous_iso_ortho_gv, viscous_ortho_2p5d_gv, viscous_ortho_rz_compact_gv,
     viscous_ortho_3d_gv,
 };
 pub use lattice::LatticeMap;

@@ -14,9 +14,7 @@
 # workers equals the single-grid run bit for bit, every staggered face included,
 # fresh and with the correction fired against a cut (the flag asserted to change
 # the run on one worker), and a run checkpointed halfway on four workers resumes
-# onto three unevenly owned tiles to the uninterrupted single-grid state; the
-# gas with rows of two velocity components on the (r, z) plane runs fresh and
-# corrected, its resume being refused by name. the
+# onto three unevenly owned tiles to the uninterrupted single-grid state. the
 # annulus wraps its radius: the first and last radial faces are two different
 # faces the curl gives different values, which the interface audit leaves to
 # their own tiles while it audits the interior cut.
@@ -66,6 +64,9 @@ UCT = dict(flags=["--ct-method", "uct"], fields="ct_method='uct'")
 # two tiles; the flag sits on the north pole row against the azimuth cut at 8
 POLAR_SHELL = dict(resolution=(8, 8, 16), cuts=[[], [4], [8]], trouble="trouble:3:0:3:0:7", restart=[[], [], [5, 11]], steps=MHD_STEPS)
 CASES = {
+    "newtonian_rz": (f"{N}.rz_pulse", "RzPulse", RZ),
+    "rhd_rz": (f"{R}.rhd_rz_pulse", "RhdRzPulse", RZ),
+    "isothermal_rz": (f"{ISO}.isothermal_rz_pulse", "IsothermalRzPulse", RZ),
     "newtonian_disk": (f"{N}.viscous_disk_cyl", "ViscousDiskCyl", dict(DISK, flags=["--nu", "0.0"], fields="nu=0.0")),
     "newtonian_annulus": (f"{N}.cylindrical_pulse_3d", "CylindricalPulse3D", ANNULUS),
     "rhd_shell": (f"{R}.rhd_spherical_pulse", "RhdSphericalPulse", SHELL),
@@ -87,21 +88,12 @@ CASES = {
     "imhd_shell": (f"{ISO}.imhd_spherical_field", "IsothermalSphericalField", MHD_SHELL),
     "imhd_shell_uct": (f"{ISO}.imhd_spherical_field", "IsothermalSphericalField", dict(MHD_SHELL, **UCT)),
 }
-# the inviscid gas on the (r, z) plane with rows of two velocity components. a resume of this
-# layout is refused by name (test_field_precision_rz.py), so these cases run fresh and corrected
-AXIAL = {
-    "newtonian_rz": (f"{N}.rz_pulse", "RzPulse", RZ),
-    "rhd_rz": (f"{R}.rhd_rz_pulse", "RhdRzPulse", RZ),
-    "isothermal_rz": (f"{ISO}.isothermal_rz_pulse", "IsothermalRzPulse", RZ),
-}
-
-
 def _case(name: str) -> tuple[str, str, str, dict]:
-    module, cls, case = (CASES | AXIAL)[name]
+    module, cls, case = CASES[name]
     return module, cls, module.replace(".", "/") + ".py", case
 
 
-@pytest.mark.parametrize("name", list(CASES | AXIAL))
+@pytest.mark.parametrize("name", list(CASES))
 def test_a_launch_matches_the_single_grid_run_fresh_and_corrected(tmp_path: Path, name: str) -> None:
     module, cls, script, case = _case(name)
     resolution, steps, flags = case["resolution"], case["steps"], case.get("flags", [])

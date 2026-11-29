@@ -19,15 +19,20 @@
 # - on the (r, phi) disk the second axis is an angle: the same rows of two
 #   components of each gas under the same seed turn through c t / r, less in
 #   each column outward, in fewer steps
+# - under a constant viscosity the damped axial wave of the newtonian and of
+#   the isothermal gas equals the cartesian plane's at both radii in the same
+#   steps, the viscous cap on the timestep reading dz
 # rows of two velocity components (v_r, v_z) on the (r, z) plane are refused by
-# name before any output, on one grid and on launched workers, for a viscous
-# newtonian and a viscous isothermal gas: the viscous operator has no verified
-# two-component (r, z) kernel. the isothermal and the special-relativistic gas
-# on this plane in single precision are refused by name.
+# name before any output, on one grid and on launched workers, under the
+# well-balanced reconstruction and under the alpha viscosity: neither operator
+# has a verified two-component (r, z) kernel. the isothermal and the
+# special-relativistic gas on this plane in single precision are refused by
+# name.
 #
 # run: pytest -m simulation simbi/simulation/tests/test_launch_cylindrical_plane.py
 # =============================================================================
 import math
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -57,6 +62,8 @@ import math
 import os
 from typing import Annotated
 
+from pydantic import computed_field
+
 from simbi import ProblemParam, SimbiProblem
 from simbi.types import BoundaryCondition, CoordSystem, Regime
 from simbi.types.typing import InitialStateType
@@ -72,6 +79,7 @@ class Wave(SimbiProblem):
     bounds: Annotated[list[tuple[float, float]], ProblemParam([(R0, R0 + 1.0), (0.0, 1.0)], description="bounds")]
     coord_system: Annotated[CoordSystem, ProblemParam(CoordSystem(os.environ.get("WAVE_CHART", "cylindrical")), description="chart")]
     regime: Annotated[Regime, ProblemParam(Regime(REGIME), description="regime")]
+    nu: Annotated[float, ProblemParam(float(os.environ.get("WAVE_NU", "0.0")), description="constant kinematic viscosity")]
     if REGIME == "isothermal":
         sound_speed: Annotated[float, ProblemParam({CS_ISOTHERMAL!r}, description="isothermal sound speed")]
     boundary_conditions: Annotated[
@@ -79,6 +87,11 @@ class Wave(SimbiProblem):
         ProblemParam([BoundaryCondition.REFLECTING] * 2 + [BoundaryCondition.PERIODIC] * 2, description="walls in r, periodic along the second axis"),
     ]
     end_time: Annotated[float, ProblemParam({END_TIME!r}, cli=True, checkpoint_safe=True, description="end time")]
+
+    @computed_field
+    @property
+    def viscosity(self) -> float:
+        return self.nu
 
     def initial_primitive_state(self) -> InitialStateType:
         def gas():
@@ -109,9 +122,9 @@ def script(tmp_path_factory) -> Path:
 FLAGS = {"f64": (), "f32": ("--field-precision", "f32")}
 
 
-def _run(script: Path, out: Path, chart: str, r0: float, rows: str, precision: str = "f64", regime: str = "newtonian") -> subprocess.CompletedProcess:
+def _run(script: Path, out: Path, chart: str, r0: float, rows: str, precision: str = "f64", regime: str = "newtonian", nu: float = 0.0) -> subprocess.CompletedProcess:
     env = ph.environment()
-    env.update(WAVE_CHART=chart, WAVE_R0=repr(r0), WAVE_ROWS=rows, WAVE_REGIME=regime)
+    env.update(WAVE_CHART=chart, WAVE_R0=repr(r0), WAVE_ROWS=rows, WAVE_REGIME=regime, WAVE_NU=repr(nu))
     cmd = [sys.executable, "-m", "simbi.cli", "run", str(script), "--data-directory", str(out), "--checkpoint-interval", "1e9", *FLAGS[precision]]
     return subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=env)
 
@@ -195,8 +208,11 @@ def test_an_axial_wave_travels_as_on_the_cartesian_plane_at_any_radius(tmp_path:
     # the rounding of a column's areas flips it in some columns: the density moves between
     # neighboring cells there by up to 2.2e-5, a fraction of the wave's second difference
     # A (2 pi / nz)^2 = 9.6e-5, which bounds what one branch can add to a face value. the column
-    # keeps its sum. double precision takes one branch in every column and stays at rounding
-    at_extrema = 64.0 * eps if precision == "f64" else AMPLITUDE * (2.0 * math.pi / CELLS[1]) ** 2
+    # keeps its sum. double precision takes one branch in every column, and the rounding of the
+    # radial balance, which a smooth slope averages away, stays where a slope vanishes: an
+    # epsilon a step, against 6.2e-15 over the newtonian gas's 154 steps, 2.2e-14 over the
+    # isothermal gas's 130 and 4.1e-15 over the relativistic gas's 72
+    at_extrema = step * eps if precision == "f64" else AMPLITUDE * (2.0 * math.pi / CELLS[1]) ** 2
     for name, worst in turned.items():
         assert worst <= at_extrema, f"R0 = {r0}: at the extrema the density differs {name} by {worst:e}"
     sums = np.abs(rho.sum(axis=0) - want.sum(axis=0)).max()
@@ -224,32 +240,87 @@ def test_the_same_rows_on_the_disk_turn_through_an_angle_that_falls_with_radius(
         assert np.abs(turned * r / travel - 1.0).max() < 0.02, f"the columns turned {turned} against c t / r = {travel / r}"
 
 
+NU = 0.01
+
+
+@pytest.mark.parametrize("regime", ["newtonian", "isothermal"])
+def test_a_damped_axial_wave_travels_as_on_the_cartesian_plane_at_any_radius(tmp_path: Path, script: Path, cartesian, regime: str) -> None:
+    ideal, ideal_step, _ = cartesian[(regime, "f64")]
+    flat = _run(script, tmp_path / "cartesian", "cartesian", 1.0, "two", regime=regime, nu=NU)
+    assert flat.returncode == 0, flat.stderr[-3000:]
+    want, want_step, want_time = _density(tmp_path / "cartesian")
+    damped = float(np.abs(want - ideal).max())
+    print(f"DAMPED WAVE {regime} cartesian: steps {want_step} (inviscid {ideal_step}), against the inviscid wave {damped:e}")
+    # the premises: the stress damps the wave, exp(-(2/3) nu k^2 t) = 0.95 of its amplitude
+    # remaining at the end, and the viscous cap sets the step
+    assert damped > 0.02 * AMPLITUDE and want_step > ideal_step, f"{regime}: the viscous wave leaves the inviscid one by {damped:e} in {want_step} steps against {ideal_step}"
+    eps = float(np.finfo(np.float64).eps)
+    for r0 in (2.0, 10.0):
+        done = _run(script, tmp_path / f"axial-{r0}", "cylindrical", r0, "two", regime=regime, nu=NU)
+        assert done.returncode == 0, done.stderr[-3000:]
+        rho, step, time = _density(tmp_path / f"axial-{r0}")
+        across, against = float(np.abs(rho - rho[:, :1]).max()), float(np.abs(rho - want).max())
+        print(f"DAMPED WAVE {regime} (r, z) R0 = {r0}: steps {step}, across r {across:e}, against cartesian {against:e}")
+        assert time == want_time == END_TIME and step == want_step, f"R0 = {r0}: {step} steps to t = {time} against the cartesian plane's {want_step}; the viscous timestep reads a radius"
+        # the stress of a flow along z, uniform in radius, is the cartesian axial normal stress,
+        # and the radial sweep balances to rounding: an epsilon a step
+        assert max(across, against) <= step * eps, f"R0 = {r0}: the damped wave differs across r by {across:e} and against the cartesian plane by {against:e}"
+
+
 LAYOUT = "rows of two velocity components (v_r, v_z) on the cylindrical (r, z) plane"
-# the shipped (r, z) pulses the driver refuses, and the words that name each refusal
-REFUSED = {
-    "newtonian, viscous": ("simbi_configs/examples/newtonian/viscous_rz_pulse.py", f"viscosity with {LAYOUT}"),
-    "isothermal, viscous": ("simbi_configs/examples/isothermal/viscous_isothermal_rz_pulse.py", f"viscosity with {LAYOUT}"),
+# a feature asked of the shipped (r, z) pulse that its layout has no verified kernel for, and
+# the words that name the refusal
+FEATURES = {
+    "the well-balanced reconstruction": """
+from typing import Annotated
+from simbi import ProblemParam
+from simbi_configs.examples.newtonian.rz_pulse import RzPulse
+
+class Refused(RzPulse):
+    wb_reconstruction: Annotated[bool, ProblemParam(True, description="the well-balanced reconstruction")]
+""",
+    "the alpha viscosity": """
+from pydantic import computed_field
+from simbi_configs.examples.newtonian.rz_pulse import RzPulse
+
+class Refused(RzPulse):
+    @computed_field
+    @property
+    def viscosity_alpha(self) -> float:
+        return 0.1
+""",
 }
+
+
+@pytest.fixture(params=list(FEATURES))
+def refused(request, tmp_path: Path) -> tuple[Path, str]:
+    path = tmp_path / "refused.py"
+    path.write_text(FEATURES[request.param])
+    return path, f"{request.param} with {LAYOUT}"
 
 
 def _said(*streams: str) -> str:
     return " ".join("".join(streams).replace("│", " ").split())
 
 
-@pytest.mark.parametrize("name", list(REFUSED))
-def test_an_unverified_operator_on_the_two_component_axial_plane_is_refused_by_name_on_one_grid(tmp_path: Path, name: str) -> None:
-    config, named = REFUSED[name]
-    cmd = [sys.executable, "-m", "simbi.cli", "run", config, "--resolution", "32,32", "--data-directory", str(tmp_path / "out"), "--end-time", "0.01"]
-    done = subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=ph.environment())
+def _environment() -> dict[str, str]:
+    env = ph.environment()
+    env["PYTHONPATH"] = os.pathsep.join([str(Path.cwd()), env.get("PYTHONPATH", "")])
+    return env
+
+
+def test_an_unverified_operator_on_the_two_component_axial_plane_is_refused_by_name_on_one_grid(tmp_path: Path, refused) -> None:
+    config, named = refused
+    cmd = [sys.executable, "-m", "simbi.cli", "run", str(config), "--resolution", "32,32", "--data-directory", str(tmp_path / "out"), "--end-time", "0.01"]
+    done = subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=_environment())
     said = _said(done.stdout, done.stderr)
     assert done.returncode != 0 and named in said, said[-1500:]
     assert not list((tmp_path / "out").glob("*.h5")) if (tmp_path / "out").exists() else True
 
 
-@pytest.mark.parametrize("name", list(REFUSED))
-def test_an_unverified_operator_on_the_two_component_axial_plane_is_refused_by_name_on_launched_workers(tmp_path: Path, name: str) -> None:
-    config, named = REFUSED[name]
-    launch = ph.launch(config, tmp_path / "out", 2, shape=(2, 1), args=["--resolution", "32,32", "--max-steps", "4"], env=ph.environment(), expect_ok=False)
+def test_an_unverified_operator_on_the_two_component_axial_plane_is_refused_by_name_on_launched_workers(tmp_path: Path, refused) -> None:
+    config, named = refused
+    launch = ph.launch(config, tmp_path / "out", 2, shape=(2, 1), args=["--resolution", "32,32", "--max-steps", "4"], env=_environment(), expect_ok=False)
     said = _said(launch.stdout, launch.stderr)
     assert launch.returncode != 0 and named in said, said[-1500:]
     assert not launch.files, f"the refused launch wrote {sorted(launch.files)}"

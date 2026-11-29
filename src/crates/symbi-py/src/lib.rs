@@ -11077,11 +11077,13 @@ fn lifted_newtonian_refusal(cfg: &Config) -> Option<String> {
 /// is refused, or `None` for a run its kernels carry. the plane the grid declares selects the
 /// geometry: the (r, z) kernels of a two-component gas cross the length dz in their second sweep
 /// and add the hoop pressure alone, where the (r, phi) kernels cross the arc r dphi. the
-/// inviscid newtonian, isothermal and special-relativistic gas run under the (r, z) godunov stage
-/// and wave-speed map of their closure; every operator
+/// newtonian, isothermal and special-relativistic gas run under the (r, z) godunov stage and
+/// wave-speed map of their closure, the first two also under the constant-nu viscous transport of
+/// the axisymmetric section; every operator
 /// whose two-component cylindrical kernels are the (r, phi) ones, or are absent, is refused here
 /// by the feature that asks for it. the single grid, the host tiles, the launched workers and a
-/// resume all read the row width here
+/// resume all read the row width here; a resume also checks the plane operator its checkpoint
+/// records (`plane_operator_refusal`)
 fn compact_axial_plane_refusal(cfg: &Config, dof: usize) -> Option<String> {
     let axial_plane = cfg.coord_system == "cylindrical" && cfg.dims == 2 && cfg.cyl_plane == symbi_sim::state::CylPlane::Rz;
     if !axial_plane || dof != 2 {
@@ -11094,17 +11096,11 @@ fn compact_axial_plane_refusal(cfg: &Config, dof: usize) -> Option<String> {
             cfg.regime
         ));
     }
-    // a checkpoint of this layout records its plane and no trace of the kernels that evolved
-    // it: one written under the (r, phi) kernels holds a state of other equations
-    if cfg.restart_path.is_some() {
-        return Some(format!(
-            "{layout}, resumed from a checkpoint: a file of this layout records `cyl_plane = rz` whether the (r, z) kernels or the earlier (r, phi) kernels evolved its state, so the resume is refused; the file stays readable"
-        ));
-    }
-    let asked: [(bool, &str); 12] = [
+    let asked: [(bool, &str); 13] = [
         (carries_bodies(cfg) || cfg.binary.is_some() || cfg.bonded_assembly.is_some(), "immersed bodies"),
         (cfg.wb_reconstruction, "the well-balanced reconstruction"),
-        (cfg.viscosity != 0.0 || cfg.alpha != 0.0, "viscosity"),
+        (cfg.viscosity != 0.0 && cfg.regime == "rhd", "viscosity"),
+        (cfg.alpha != 0.0, "the alpha viscosity"),
         (!cfg.source_jsons.is_empty(), "a user source"),
         (!cfg.driven_exprs.is_empty() || !cfg.gradient_bcs.is_empty(), "a driven or gradient boundary"),
         (cfg.outward_only_walls.iter().flatten().any(|wall| *wall), "an outward-only wall"),
@@ -11116,8 +11112,66 @@ fn compact_axial_plane_refusal(cfg: &Config, dof: usize) -> Option<String> {
         (cfg.eos_name != "ideal", "an equation of state other than the ideal gas"),
     ];
     asked.into_iter().find(|(asked, _)| *asked).map(|(_, feature)| {
-        format!("{feature} with {layout}: the (r, z) kernels of a two-component gas are the godunov stage and the wave-speed map of the inviscid newtonian, isothermal and special-relativistic gas; this operator has no verified two-component (r, z) kernel")
+        format!("{feature} with {layout}: the (r, z) kernels of a two-component gas are the godunov stage and the wave-speed map of the newtonian, isothermal and special-relativistic gas and the constant-nu viscous transport of the first two; this operator has no verified two-component (r, z) kernel")
     })
+}
+
+/// why the checkpoint a run of `dof` velocity components resumes cannot continue under the
+/// run's plane operator, or `None` for a file that can. a checkpoint of (v_r, v_z) on the
+/// cylindrical (r, z) plane records `cyl_plane = rz` whether the (r, z) kernels or the earlier
+/// (r, phi) kernels evolved its state, so the file names its operator in `plane_operator`, and
+/// such a run continues a file that names the operator it runs under beside the layout that
+/// operator evolves. a file that names no operator, an unknown one, or one its stored layout
+/// contradicts is refused, and so is a file naming an operator on any other layout; a file
+/// without the attribute on any other layout resumes as its chart and plane say
+fn plane_operator_refusal(cfg: &Config, dof: usize, path: &str) -> Option<String> {
+    let stored = match symbi_sim::checkpoint::stored_plane(path) {
+        Ok(stored) => stored,
+        Err(refusal) => return Some(refusal),
+    };
+    let known = symbi_geometry::COMPACT_AXIAL_PLANE_OPERATOR;
+    let coords = match cfg.coord_system.as_str() {
+        "cylindrical" => symbi_geometry::Geometry::Cylindrical,
+        "spherical" => symbi_geometry::Geometry::Spherical,
+        _ => symbi_geometry::Geometry::Cartesian,
+    };
+    let axes: &[usize] = match (cfg.dims, cfg.cyl_plane) {
+        (2, symbi_sim::state::CylPlane::Rz) if cfg.coord_system == "cylindrical" => &[0, 2],
+        (1, _) => &[0],
+        (2, _) => &[0, 1],
+        _ => &[0, 1, 2],
+    };
+    let run = symbi_geometry::plane_operator(coords, dof, axes);
+    let layout = "rows of two velocity components (v_r, v_z) on the cylindrical (r, z) plane";
+    let build = stored.build.as_deref().map_or(String::new(), |sha| format!(" (written by build {sha})"));
+    let file_layout = format!(
+        "the {} regime on the {} chart{} in {} dimensions with {} stored momentum components",
+        stored.regime,
+        stored.coord_system,
+        stored.cyl_plane.as_deref().map_or(String::new(), |plane| format!(", plane {plane},")),
+        stored.dimensions,
+        stored.components
+    );
+    match (run, stored.operator.as_deref()) {
+        (None, None) => None,
+        (Some(_), None) => Some(format!(
+            "{layout}, resumed from the checkpoint '{path}'{build}: the file records no `plane_operator`. a file of this layout records `cyl_plane = rz` whether the (r, z) kernels or the earlier (r, phi) kernels, which cross an arc r dphi along the second axis, evolved its state, and nothing in this file tells which, so the resume is refused; the file stays readable"
+        )),
+        (_, Some(named)) if named != known => Some(format!(
+            "the checkpoint '{path}'{build} records `plane_operator = {named}`, an operator this build does not know (it knows `{known}`), so the equations that evolved its state are unidentified and the resume is refused; the file stays readable"
+        )),
+        (Some(_), Some(_)) => {
+            let agrees = stored.regime == cfg.regime && stored.coord_system == "cylindrical" && stored.cyl_plane.as_deref() == Some("rz") && stored.dimensions == 2 && stored.components == 2;
+            (!agrees).then(|| format!(
+                "{layout} with the {} regime, resumed from the checkpoint '{path}'{build}: the file records `plane_operator = {known}` beside {file_layout}, a layout that operator does not evolve, so the resume is refused; the file stays readable",
+                cfg.regime
+            ))
+        }
+        (None, Some(_)) => Some(format!(
+            "the checkpoint '{path}'{build} records `plane_operator = {known}`, the equations of {layout}, beside {file_layout}, and this run is the {} with {dof} velocity components: the tag contradicts the layout, so the resume is refused; the file stays readable",
+            grid_name(cfg)
+        )),
+    }
 }
 
 /// every primitive row has one width the configuration's layout accepts; a flat newtonian
@@ -11129,6 +11183,9 @@ fn validate_primitive_rows(cfg: &Config, prims: &[Vec<f64>]) -> Result<usize, St
     }
     let dof = primitive_row_dof(cfg, width)?;
     if let Some(refusal) = compact_axial_plane_refusal(cfg, dof) {
+        return Err(refusal);
+    }
+    if let Some(refusal) = cfg.restart_path.as_deref().and_then(|path| plane_operator_refusal(cfg, dof, path)) {
         return Err(refusal);
     }
     if cfg.azimuthal_shear.is_some() && dof <= cfg.dims {

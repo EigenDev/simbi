@@ -3090,6 +3090,17 @@ fn main() {
                 }
             }
         }
+        // the (r, z) axisymmetric section of a gas storing (v_r, v_z): the section's stress
+        // with a vanishing azimuthal velocity onto the two stored momenta, under a constant nu
+        for (adiab, base) in [(false, "iso"), (true, "adiabatic")] {
+            let program = symbi_discretize::viscous_ortho_rz_compact_gv(adiab, false);
+            emit_gv(
+                &out_dir,
+                &format!("viscous_{base}_ortho_cyl_rz_compact_2d"),
+                2,
+                &program,
+            );
+        }
         // the full-3D orthogonal family per chart.
         for (coords, sfx) in [(Coords::Cylindrical, "_cyl"), (Coords::Spherical, "_sph")] {
             for (adiab, base) in [(false, "iso"), (true, "adiabatic")] {

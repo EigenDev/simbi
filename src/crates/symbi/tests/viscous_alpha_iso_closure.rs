@@ -266,6 +266,7 @@ fn a_raised_closure_reaches_the_face_neighbor_on_the_cylindrical_chart() {
     let build = || -> SimRPhi {
         SimRPhi::build(IsoNewtonian, Isothermal { cs: CS0 }, CylindricalRPhi)
             .cells([nr, np])
+            .cyl_plane(symbi_sim::state::CylPlane::RPhi)
             .origin([r_lo, 0.0])
             .spacing([dr, dp])
             .boundaries(Boundaries(std::array::from_fn(|a| {

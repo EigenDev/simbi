@@ -1696,11 +1696,9 @@ pub fn dispatch_viscous<const D: usize, const DOF: usize, Mem, Sc>(
             // three physical momenta. D == 3: the full 3D chart operator.
             let base = if has_energy { "adiabatic" } else { "iso" };
             match (D, DOF) {
-                (2, 2) => super::layout::viscous_ortho_name(
-                    &format!("viscous_{base}_ortho"),
-                    geom.coords,
-                    D,
-                ),
+                // the plane the grid declares: the disk, the meridian, or the (r, z) section
+                // of a state storing (v_r, v_z)
+                (2, 2) => format!("viscous_{base}_ortho{}_2d", gas_plane_suffix(geom, DOF)),
                 (2, 3) => format!(
                     "viscous_{base}_ortho{}_2d_dof3",
                     super::layout::mhd_geom_suffix(geom.coords, &geom.axes)
@@ -2057,11 +2055,7 @@ pub fn dispatch_viscous_alpha<const D: usize, const DOF: usize, Mem, Sc>(
         symbi_geometry::Geometry::Cylindrical | symbi_geometry::Geometry::Spherical => {
             let base = if has_energy { "adiabatic" } else { "iso" };
             match (D, DOF) {
-                (2, 2) => super::layout::viscous_ortho_name(
-                    &format!("viscous_{base}_alpha_ortho"),
-                    geom.coords,
-                    D,
-                ),
+                (2, 2) => format!("viscous_{base}_alpha_ortho{}_2d", gas_plane_suffix(geom, DOF)),
                 (2, 3) => format!(
                     "viscous_{base}_alpha_ortho{}_2d_dof3",
                     super::layout::mhd_geom_suffix(geom.coords, &geom.axes)
