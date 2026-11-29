@@ -2632,7 +2632,8 @@ fn owned_tile_boxes(cfg: &Config, launch: &WorkerLaunch) -> Result<Vec<(usize, V
 
 /// why a worker of this run walks the config's whole-grid iterators, or `None` where it asks
 /// the config for the cells and faces of its own tiles: a newtonian hydro run, or a
-/// relativistic hydro run on the flat cartesian grid, whose config
+/// relativistic or isothermal hydro run on the flat cartesian grid or on the flat cylindrical
+/// (r, z) plane, whose config
 /// states its initial state cell by cell, or a newtonian or relativistic mhd run whose config
 /// also states its field point by point (`facewise`), on the flat cartesian grid or the
 /// three-dimensional kerr-schild box of a schwarzschild hole, with no consumer of the whole
@@ -2657,17 +2658,23 @@ fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool, reduced: 
     if reduced && !magnetized {
         return Some("values reduced over the grid are agreed by magnetized workers; this regime seeds from the whole grid");
     }
+    // the flat cylindrical (r, z) plane: the builders of the relativistic and the isothermal
+    // gas read each own cell's row there, of two velocity components or of three
+    let axial_plane = cfg.coord_system == "cylindrical" && cfg.spacetime == "minkowski" && cfg.dims == 2 && cfg.cyl_plane == symbi_sim::state::CylPlane::Rz;
     match cfg.regime.as_str() {
         "newtonian" => {}
         // the special-relativistic gas on the flat cartesian grid, built from the rows the
         // newtonian gas is built from
         "rhd" if cfg.coord_system == "cartesian" && cfg.spacetime == "minkowski" => {}
+        "rhd" if axial_plane => {}
         "rhd" => return Some("a relativistic gas on this chart and spacetime seeds from the whole grid's rows"),
         // the isothermal gas on the flat cartesian plane: a tile's rows (rho, v1, v2) state its
         // whole seed under one sound speed, and under a locally isothermal closure the fourth
         // column states each own cell's sound speed, whose halo the closure refresh carries
         // across the cuts once
         "isothermal" if cfg.coord_system == "cartesian" && cfg.spacetime == "minkowski" && cfg.dims == 2 => {}
+        // the isothermal gas under one sound speed on the (r, z) plane
+        "isothermal" if axial_plane && !cfg.locally_isothermal => {}
         "isothermal" => return Some("an isothermal gas on this chart, spacetime and dimension seeds from the whole grid's rows"),
         "nmhd" | "rmhd" => {
             if !facewise {

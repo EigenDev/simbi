@@ -39,10 +39,14 @@
 # same clock within a provisional tolerance of this fixture.
 # the isothermal and the special-relativistic pulse on the same plane in single
 # precision: each runs in its precision beside its double-precision run and
-# holds the mass of the closed plane, three workers of six uneven tiles open
-# and end on the bits of the whole grid and resume its checkpoint to them, and
-# a stage rejected on one of the three workers is replayed to the capped clean
-# launch.
+# holds the mass of the closed plane. in either precision three workers of six
+# uneven tiles, each evaluating the rows of its own cells and no others, open
+# and end on the bits of the whole grid and resume its checkpoint to them from
+# one row each, and a stage rejected on one of the three workers is replayed to
+# the capped clean launch. with rows of three velocity components, the
+# azimuthal and the axial one distinct in every cell, the workers of each gas
+# seed from their own cells in double precision and the opening file holds each
+# component in the slot of its coordinate.
 # a single-precision plane whose rows carry an azimuthal velocity is refused
 # by name before any output.
 #
@@ -100,6 +104,11 @@ class Plane(GAS):
 
     def cell_state(self, ii, jj):
         row = super().cell_state(ii, jj)
+        if os.environ.get("RZ_ROWS") == "three":
+            # the azimuthal velocity after the radial one and the axial one after it, each its
+            # own function of the cell; the pressure, where the gas states one, last
+            nr, nz = self.resolution
+            return (row[0], row[1], 0.04 * (ii + 0.5) / nr, -0.01 - 0.03 * (jj + 0.5) / nz, *row[3:])
         # each row with an azimuthal velocity after the axial one
         return (*row[:3], 0.01, row[3]) if os.environ.get("RZ_SWIRL") == "1" else row
 '''
@@ -116,19 +125,20 @@ def _command(kind: str, script: Path, out: Path, *flags: str) -> list[str]:
     return [sys.executable, "-m", "simbi.cli", kind, str(script), "--resolution", RESOLUTION, "--data-directory", str(out), "--end-time", END_TIME, "--checkpoint-interval", INTERVAL, *flags]
 
 
-def _environment(tiles: str | None, faces: str, gas: str = "newtonian") -> dict[str, str]:
+def _environment(tiles: str | None, faces: str, gas: str = "newtonian", rows: str = "two") -> dict[str, str]:
     env = ph.environment()
     # each launched worker reports the source and the counts of its initial state
-    env.update(SIMBI_EXPLAIN_PLAN="1", RZ_FACES=faces, RZ_GAS=gas)
+    env.update(SIMBI_EXPLAIN_PLAN="1", RZ_FACES=faces, RZ_GAS=gas, RZ_ROWS=rows)
     if tiles is not None:
         env.update(RZ_TILES="4", RZ_CUTS=json.dumps(TILES[tiles]), SYMBI_GPU_OVERSUBSCRIBE="1")
     return env
 
 
-def _go(kind: str, script: Path, out: Path, *flags: str, tiles: str | None = None, faces: str = "outflow", gas: str = "newtonian") -> subprocess.CompletedProcess:
+def _go(kind: str, script: Path, out: Path, *flags: str, tiles: str | None = None, faces: str = "outflow", gas: str = "newtonian", rows: str = "two") -> subprocess.CompletedProcess:
     """`simbi run` or `simbi launch` of the plane; `tiles` names the in-process cuts of `TILES`,
-    `faces` the condition on the outer radial face and on both z faces, `gas` the regime"""
-    done = subprocess.run(_command(kind, script, out, *flags), capture_output=True, text=True, timeout=900, env=_environment(tiles, faces, gas))
+    `faces` the condition on the outer radial face and on both z faces, `gas` the regime, `rows`
+    the velocity components a row states"""
+    done = subprocess.run(_command(kind, script, out, *flags), capture_output=True, text=True, timeout=900, env=_environment(tiles, faces, gas, rows))
     assert done.returncode == 0, f"{kind} {' '.join(flags)} failed:\n{done.stdout[-1500:]}\n{done.stderr[-4000:]}"
     return done
 
@@ -370,11 +380,12 @@ def test_a_single_precision_plane_with_an_azimuthal_velocity_is_refused_by_name(
 GASES = ["isothermal", "rhd"]
 
 
-def _same_gas(got: Path, want: Path, gas: str, label: str) -> None:
+def _same_gas(got: Path, want: Path, gas: str, label: str, rows: str = "two") -> None:
     """every field dataset of a gas, the stored halo included, and the clock, bit for bit. the
-    isothermal gas stores the density and two momenta, the relativistic gas the energy beside them"""
+    isothermal gas stores the density and a momentum for each velocity component of its rows,
+    the relativistic gas the energy beside them"""
     a, b = _fields(got), _fields(want)
-    stored = {"conserved/den", "conserved/m1", "conserved/m2"} | ({"conserved/nrg"} if gas == "rhd" else set())
+    stored = {"conserved/den", "conserved/m1", "conserved/m2"} | ({"conserved/nrg"} if gas == "rhd" else set()) | ({"conserved/m3"} if rows == "three" else set())
     assert sorted(a) == sorted(b) and stored <= set(a), f"{label}: datasets {sorted(a)} against {sorted(b)}"
     for name in a:
         assert a[name].dtype == b[name].dtype and a[name].shape == b[name].shape, f"{label}: {name} is {a[name].dtype}{a[name].shape} against {b[name].dtype}{b[name].shape}"
@@ -418,38 +429,75 @@ def test_a_single_precision_plane_of_each_gas_runs_beside_its_double_precision_r
     assert raw > 1e2 * closed_steps * eps, f"{gas}: the unweighted sum moves by {raw:e}; the volumes weigh nothing in this fixture"
 
 
+@pytest.mark.parametrize("precision", ["f64", "f32"])
 @pytest.mark.parametrize("gas", GASES)
-def test_three_workers_hold_the_single_precision_plane_of_each_gas_fresh_and_resumed(tmp_path: Path, script: Path, gas_wholes, gas: str) -> None:
-    out, layout = gas_wholes[(gas, "outflow", "f32")], _layout(tmp_path / "three.toml")
+def test_three_workers_hold_the_plane_of_each_gas_from_their_own_rows_fresh_and_resumed(tmp_path: Path, script: Path, gas_wholes, gas: str, precision: str) -> None:
+    out, layout = gas_wholes[(gas, "outflow", precision)], _layout(tmp_path / "three.toml")
     whole, marks = _only(out, "*final*.h5"), _scheduled(out)
     assert len(marks) == 2 and 2 < _clock(marks[0])[0] < _clock(marks[1])[0] < _clock(whole)[0], f"checkpoints at {[_clock(p) for p in marks]} of {_clock(whole)}"
-    done = _go("launch", script, tmp_path / "launched", "--layout", str(layout), *FLAGS["f32"], gas=gas)
+    done = _go("launch", script, tmp_path / "launched", "--layout", str(layout), *FLAGS[precision], gas=gas)
     total = CELLS[0] * CELLS[1]
-    # a worker of these gases on this chart walks the whole grid's rows and keeps its own cells'
-    assert _reports(done) == {worker: ("whole-grid-iterator", total, total, cells, total) for worker, cells in enumerate(OWNED)}, f"{gas}: the workers' seed reports {_reports(done)}\n{done.stderr[-2000:]}"
-    _same_gas(_opening(tmp_path / "launched"), _opening(out), gas, f"{gas}: the opening state of the workers against the whole plane's")
-    _same_gas(_only(tmp_path / "launched", "*final*.h5"), whole, gas, f"{gas}: three workers of six uneven tiles against the whole plane")
-    # the whole plane's checkpoint resumed on the workers, in the precision of its datasets
-    _go("launch", script, tmp_path / "resumed", "--layout", str(layout), "--checkpoint", str(marks[0]), gas=gas)
+    # each worker evaluated and kept the rows of its own cells, and none walked the whole plane
+    assert sum(OWNED) == total and _reports(done) == {worker: ("owned-cells", cells, cells, cells, total) for worker, cells in enumerate(OWNED)}, f"{gas} {precision}: the workers' seed reports {_reports(done)}\n{done.stderr[-2000:]}"
+    assert FACTORY.findall(done.stdout + done.stderr) == [], f"{gas} {precision}: a worker that evaluated its own cells called the whole-grid generator"
+    _same_gas(_opening(tmp_path / "launched"), _opening(out), gas, f"{gas} {precision}: the opening state of the workers against the whole plane's")
+    _same_gas(_only(tmp_path / "launched", "*final*.h5"), whole, gas, f"{gas} {precision}: three workers of six uneven tiles against the whole plane")
+    # the whole plane's checkpoint resumed on the workers, in the precision of its datasets, each
+    # worker asking the config for one row
+    again = _go("launch", script, tmp_path / "resumed", "--layout", str(layout), "--checkpoint", str(marks[0]), gas=gas)
+    assert {worker: report[:2] for worker, report in _reports(again).items()} == {worker: ("checkpoint", 1) for worker in range(3)}, f"{gas} {precision}: the resumed workers' seed reports {_reports(again)}"
+    assert FACTORY.findall(again.stdout + again.stderr) == [], f"{gas} {precision}: a resumed worker called the whole-grid generator"
     resumed = _only(tmp_path / "resumed", "*final*.h5")
-    assert all(data.dtype == np.float32 for data in _fields(resumed).values())
+    assert all(data.dtype == DTYPE[precision] for data in _fields(resumed).values())
     assert not np.array_equal(_density(resumed), _density(marks[0])), f"{gas}: the resumed segment left the state as the checkpoint held it"
     _same_gas(resumed, whole, gas, f"{gas}: the whole plane's checkpoint resumed on three workers")
     for path in sorted((tmp_path / "launched").glob("*.h5")) + sorted((tmp_path / "resumed").glob("*.h5")):
         assert _operator(path) == "cyl_rz_compact_v1", f"{gas}: the workers' {path.name} records the operator {_operator(path)!r}"
 
 
+@pytest.mark.parametrize("precision", ["f64", "f32"])
 @pytest.mark.parametrize("gas", GASES)
-def test_a_rejected_stage_of_the_single_precision_plane_of_each_gas_is_replayed_by_three_workers(tmp_path: Path, script: Path, gas: str) -> None:
+def test_a_rejected_stage_of_the_plane_of_each_gas_is_replayed_by_three_workers(tmp_path: Path, script: Path, gas: str, precision: str) -> None:
     steps = REJECTED_STEP + 1
-    clean = _injected(script, tmp_path / "clean", "f32", 1, None, shape=(1, 1), gas=gas)
-    three = _injected(script, tmp_path / "three", "f32", 3, f"reject:1:{REJECTED_STEP}:1", cuts=LAUNCH_CUTS, owner=OWNER, gas=gas)
+    clean = _injected(script, tmp_path / "clean", precision, 1, None, shape=(1, 1), gas=gas)
+    three = _injected(script, tmp_path / "three", precision, 3, f"reject:1:{REJECTED_STEP}:1", cuts=LAUNCH_CUTS, owner=OWNER, gas=gas)
     assert three.reports() == {w: (steps, 1) for w in range(3)}, f"{gas}: (steps, rejections) per worker {three.reports()}: a worker kept out of the rollback"
-    assert all(data.dtype == np.float32 for data in _fields(three.final).values())
+    assert all(data.dtype == DTYPE[precision] for data in _fields(three.final).values())
     with h5py.File(three.final, "r") as fr, h5py.File(clean.final, "r") as fc:
         accepted = float(fr["level_0"].attrs["dt"])
         assert accepted < float(fc["level_0"].attrs["dt"]), f"{gas}: the rejection left the timestep unreduced; the replay is never exercised"
     assert not np.array_equal(_density(clean.final), _density(three.final)), f"{gas}: the rejection left the run unchanged; the gate is vacuous"
-    capped = _injected(script, tmp_path / "capped", "f32", 1, f"cap:{REJECTED_STEP}:{int(np.float64(accepted).view(np.uint64))}", shape=(1, 1), gas=gas)
+    capped = _injected(script, tmp_path / "capped", precision, 1, f"cap:{REJECTED_STEP}:{int(np.float64(accepted).view(np.uint64))}", shape=(1, 1), gas=gas)
     assert capped.reports() == {0: (steps, 0)}, f"{gas}: the capped control rejected a step"
     _same_gas(three.final, capped.final, gas, f"{gas}: three workers of six uneven tiles, a rejected stage against the capped clean launch")
+
+
+@pytest.mark.parametrize("gas", GASES)
+def test_workers_seed_rows_of_three_velocity_components_from_their_own_cells(tmp_path: Path, script: Path, gas: str) -> None:
+    layout = _layout(tmp_path / "three.toml")
+    _go("run", script, tmp_path / "whole", gas=gas, rows="three")
+    whole, marks = _only(tmp_path / "whole", "*final*.h5"), _scheduled(tmp_path / "whole")
+    assert len(marks) == 2 and _clock(whole)[0] > 10, f"{gas}: checkpoints at {[_clock(p) for p in marks]} of {_clock(whole)}"
+    done = _go("launch", script, tmp_path / "launched", "--layout", str(layout), gas=gas, rows="three")
+    total = CELLS[0] * CELLS[1]
+    assert _reports(done) == {worker: ("owned-cells", cells, cells, cells, total) for worker, cells in enumerate(OWNED)}, f"{gas}: the workers' seed reports {_reports(done)}\n{done.stderr[-2000:]}"
+    assert FACTORY.findall(done.stdout + done.stderr) == [], f"{gas}: a worker that evaluated its own cells called the whole-grid generator"
+    # the opening file holds each velocity in the slot of its coordinate, (r, phi, z): the
+    # azimuthal and the axial component are distinct functions of the cell, nonzero everywhere,
+    # so either one in the other's slot differs in every cell
+    nz, nr = CELLS
+    azimuthal = np.array([[0.04 * (ii + 0.5) / nr for ii in range(nr)] for _ in range(nz)])
+    axial = np.array([[-0.01 - 0.03 * (jj + 0.5) / nz for _ in range(nr)] for jj in range(nz)])
+    assert (azimuthal != 0.0).all() and (axial != 0.0).all() and (azimuthal != axial).all()
+    opening = _opening(tmp_path / "launched")
+    prims = _primitives(opening)
+    assert {"v1", "v2", "v3"} <= set(prims), f"{gas}: the opening file stores the primitives {sorted(prims)}"
+    halo = (prims["v2"].shape[0] - nz) // 2
+    own = lambda stored: stored[halo : halo + nz, halo : halo + nr]
+    assert np.array_equal(own(prims["v2"]), azimuthal), f"{gas}: the azimuthal slot leaves the rows' azimuthal velocity in {int((own(prims['v2']) != azimuthal).sum())} cells"
+    assert np.array_equal(own(prims["v3"]), axial), f"{gas}: the axial slot leaves the rows' axial velocity in {int((own(prims['v3']) != axial).sum())} cells"
+    _same_gas(opening, _opening(tmp_path / "whole"), gas, f"{gas}: the opening state of the workers against the whole plane's", rows="three")
+    _same_gas(_only(tmp_path / "launched", "*final*.h5"), whole, gas, f"{gas}: three workers against the whole plane, three components", rows="three")
+    again = _go("launch", script, tmp_path / "resumed", "--layout", str(layout), "--checkpoint", str(marks[0]), gas=gas, rows="three")
+    assert {worker: report[:2] for worker, report in _reports(again).items()} == {worker: ("checkpoint", 1) for worker in range(3)}, f"{gas}: the resumed workers' seed reports {_reports(again)}"
+    _same_gas(_only(tmp_path / "resumed", "*final*.h5"), whole, gas, f"{gas}: the whole plane's checkpoint resumed on three workers, three components", rows="three")
