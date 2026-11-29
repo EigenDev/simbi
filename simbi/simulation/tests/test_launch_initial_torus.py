@@ -28,6 +28,11 @@
 #   recorded, resumes with the scales reduced again from the initial rows of
 #   each worker's tiles, one row per owned cell and no field point, and ends
 #   on the same bits
+# - two workers of one tile each, the placement a launch on devices takes, cut
+#   at x = 12 through the excised cells: each evaluates the 6,912 rows and the
+#   21,888 staggered points of its half and publishes every checkpoint of the
+#   one grid, bit for bit; the first scheduled checkpoint resumed by two
+#   workers cut at z = 12 evaluates nothing and ends on the one grid's bits
 # - a checkpoint that records one scale of the two, or a scale that is not a
 #   positive finite number, is refused by name on the workers and on the one
 #   grid before any state is applied, and the directory holds no checkpoint
@@ -70,6 +75,11 @@ HELD = {0: [BOX(0, 2)], 1: [BOX(1, 1), BOX(1, 2)], 2: [BOX(0, 0), BOX(0, 1), BOX
 # the resumed placement: x cut at 14, y at 10, tiles (x, y) = (0, 0), (0, 1), (1, 0), (1, 1)
 MOVED = "[execution]\nworkers = 3\n\n[partition]\ncuts = [[14], [10], []]\nowner = [1, 0, 2, 1]\n\n[checkpoint]\nstaging_mb = 1\n"
 MOVED_CELLS = {0: 14 * 14 * N, 1: (14 * 10 + 10 * 14) * N, 2: 10 * 10 * N}
+
+# one tile per worker with tile k on worker k, the placement of a launch on devices: the
+# halves of the box along one axis
+HALVES = lambda axis: f"[execution]\nworkers = 2\n\n[partition]\ncuts = {[[N // 2] if ax == axis else [] for ax in range(3)]}\n\n[checkpoint]\nstaging_mb = 4\n"
+HALF = lambda axis, side: ([side * (N // 2) if ax == axis else 0 for ax in range(3)], [N // 2 if ax == axis else N for ax in range(3)])
 
 STATE = re.compile(r"SIMBI initial state: worker=(\d+)/\d+ source=(\S+) rows_evaluated=(\d+) rows_retained=(\d+) owned_cells=(\d+) global_cells=(\d+) reason: (.+)")
 FIELD = re.compile(r"SIMBI initial field: worker=(\d+)/\d+ source=(\S+) points_evaluated=(\d+) points_retained=(\d+) owned_points=(\d+) global_points=(\d+)")
@@ -320,6 +330,50 @@ def test_three_workers_agree_on_the_torus_normalization_and_the_excision_scales(
     assert {worker: (counts[2], counts[3]) for worker, counts in _calls(text).items()} == {worker: (MOVED_CELLS[worker], 0) for worker in range(3)}, f"the workers of the legacy resume called the config {_calls(text)}"
     _same(_only(tmp_path / "legacy", "*final*.h5"), whole, "the legacy checkpoint resumed under another placement")
     assert _recorded(_only(tmp_path / "legacy", "*final*.h5")) == dict(zip(SCALE_KEYS, scales)), "the resumed legacy run records the scales it reduced"
+
+
+def test_two_workers_of_one_tile_each_cut_through_the_hole_publish_the_one_grid(tmp_path: Path, torus) -> None:
+    script, _, _, problem = torus
+    values, scales = _expected(problem)
+    along_x, along_z = tmp_path / "x.toml", tmp_path / "z.toml"
+    along_x.write_text(HALVES(0))
+    along_z.write_text(HALVES(2))
+    # the premises: each cut passes through the excised cells, and each half along x holds
+    # cells the first reduction selects
+    center = lambda index: problem.bounds[0][0] + (index + 0.5) * (2.0 * problem.half_width / N)
+    excised = [(ii, jj, kk) for kk in range(N) for jj in range(N) for ii in range(N) if problem.ks_radius(center(ii), center(jj), center(kk)) < problem.excision_radius]
+    for axis in (0, 2):
+        layers = {cell[axis] for cell in excised}
+        assert min(layers) < N // 2 <= max(layers), f"the excised cells lie on layers {sorted(layers)} of axis {axis}"
+    peak = problem.initial_reduced_state().stages[0]
+    assert all(peak.local(*HALF(0, side), ()) > 0.0 for side in (0, 1)), "a half along x holds no cell of the torus shell"
+    _go("run", script, tmp_path / "whole")
+    whole, opening, marks = _only(tmp_path / "whole", "*final*.h5"), _only(tmp_path / "whole", "*000_000*.h5"), _scheduled(tmp_path / "whole")
+    assert len(marks) == 2 and 0 < _clock(marks[0])[0] < _clock(marks[1])[0] < _clock(whole)[0], f"checkpoints at {[_clock(p) for p in marks]} of {_clock(whole)}"
+    done = _go("launch", script, tmp_path / "halves", "--layout", str(along_x), "--explain-plan")
+    text = done.stdout + done.stderr
+    cells, points = N**3 // 2, _points(HALF(0, 0)[1])
+    _agreed(text, [0, 1], values, scales, {0: cells, 1: cells})
+    state = sorted((int(found[0]), found[1], int(found[2]), int(found[3]), int(found[4]), int(found[5])) for found in STATE.findall(text))
+    field = sorted((int(found[0]), found[1], int(found[2]), int(found[3]), int(found[4]), int(found[5])) for found in FIELD.findall(text))
+    assert state == [(worker, "owned-cells", cells, cells, cells, N**3) for worker in range(2)], f"the halves report rows {state}"
+    assert field == [(worker, "owned-points", points, points, points, _points((N, N, N))) for worker in range(2)], f"the halves report points {field}"
+    assert FACTORY.findall(text) == [], "a worker that evaluated its own tile called the whole-grid factory"
+    handed = _scheduled(tmp_path / "halves")
+    assert [p.name for p in handed] == [p.name for p in marks], f"the halves wrote {[p.name for p in handed]}"
+    for got, want in zip((_only(tmp_path / "halves", "*000_000*.h5"), *handed, _only(tmp_path / "halves", "*final*.h5")), (opening, *marks, whole)):
+        _same(got, want, f"{got.name} of the two halves against the one grid")
+        assert _recorded(got) == dict(zip(SCALE_KEYS, scales)), f"{got.name} records {_recorded(got)}"
+    # the first scheduled checkpoint resumed under the other cut: the config is asked for nothing
+    done = _go("launch", script, tmp_path / "turned", "--layout", str(along_z), "--checkpoint", str(handed[0]), "--explain-plan")
+    text = done.stdout + done.stderr
+    assert _calls(text) == {worker: (0, 0, 0, 0) for worker in range(2)}, f"the resumed halves called the config {_calls(text)}"
+    assert sorted((int(found[0]), found[1], int(found[2])) for found in STATE.findall(text)) == [(worker, "checkpoint", 0) for worker in range(2)], text[-3000:]
+    assert sorted((int(found[0]), found[1], int(found[2])) for found in FIELD.findall(text)) == [(worker, "checkpoint", 0) for worker in range(2)]
+    assert sorted((int(found[0]), found[1], float(found[2]), float(found[3]), int(found[4])) for found in EXCISED.findall(text)) == [(worker, "checkpoint", *scales, 0) for worker in range(2)], text[-3000:]
+    assert REDUCED.findall(text) == [] and FACTORY.findall(text) == []
+    _same(_only(tmp_path / "turned", "*final*.h5"), whole, "the halves' checkpoint resumed under the cut along z")
+    print(f"TORUS HALVES: {cells} rows and {points} points per worker, scales {scales}, clocks {[_clock(p) for p in (opening, *marks, whole)]}")
 
 
 def _drop_density(attrs) -> None:
