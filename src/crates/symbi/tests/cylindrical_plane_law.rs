@@ -16,7 +16,8 @@
 // dispatches. the three laws hold for the newtonian ideal gas, the isothermal
 // gas and the special-relativistic ideal gas, each against its own cartesian
 // plane. in single precision the newtonian (r, z) wave stays uniform in radius
-// to the rounding the three-component layout shows. a two-component
+// to the rounding the three-component layout shows, and the relativistic and
+// isothermal waves to the same rounding beside their double-precision runs. a two-component
 // cylindrical grid that declares no plane is refused before any kernel runs.
 //
 // run: cargo test -p symbi --test cylindrical_plane_law
@@ -355,4 +356,62 @@ fn single_precision_holds_the_axial_wave_uniform_in_radius_as_the_swirl_layout_d
             assert!(spread <= 16.0 * eps, "R0 = {r0}: {name} varies across r by {spread:e}");
         }
     }
+}
+
+/// the axial wave of a gas storing (v_r, v_z) on the (r, z) annulus at inner radius `$r0`, its
+/// fields in `$s`, marched to `$t_end`: the density of the own cells by radial column, widened,
+/// and the accepted steps. `$seed` builds the cell's state from the wave's amplitude there
+macro_rules! compact_wave {
+    ($s:ty, $regime:ty, $regime_value:expr, $eos:ty, $eos_value:expr, $seed:expr, $t_end:expr, $r0:expr) => {{
+        type State = SimStateGeneric<$regime, 2, 2, Cylindrical, $eos, CpuSpace, HostMemory, $s>;
+        let mut sim = State::build($regime_value, $eos_value, Cylindrical)
+            .cells(N)
+            .origin([$r0, 0.0])
+            .spacing([1.0 / N[0] as f64, 1.0 / N[1] as f64])
+            .boundaries(walls([BoundaryType::Reflect, BoundaryType::Reflect], BoundaryType::Periodic))
+            .cfl(CFL)
+            .timestepping(Timestepping::Rk2)
+            .cyl_plane(CylPlane::Rz)
+            .allocate()
+            .expect("the plane allocates")
+            .set_initial(|[_, z]| $seed(AMPLITUDE * (2.0 * PI * z).sin()))
+            .build();
+        let k = sim.substrate();
+        prime(&mut sim, &k).expect("the seed recovers");
+        assert!(march(&mut sim, &k, $t_end, 1, |_| ControlFlow::Continue(())).halt.is_none());
+        assert_eq!(sim.time.to_bits(), ($t_end as f64).to_bits());
+        let lo = [sim.geom.interior.spaces[0].lo, sim.geom.interior.spaces[1].lo];
+        let rho: Vec<Vec<f64>> = (0..N[0]).map(|ii| (0..N[1]).map(|jj| f64::from(*sim.fields.cons.den.view().at([lo[0] + ii as isize, lo[1] + jj as isize]))).collect()).collect();
+        (rho, sim.iteration)
+    }};
+}
+
+/// the single-precision axial wave of `$regime` beside its double-precision run at two radii:
+/// the spread of the density across r in each precision, the distance between the two runs,
+/// and their step counts
+macro_rules! compact_precision {
+    ($name:literal, $regime:ty, $regime_value:expr, $eos:ident, $eos_value:expr, $seed:expr, $t_end:expr) => {{
+        for r0 in [2.0, 10.0] {
+            let (wide, wide_steps) = compact_wave!(f64, $regime, $regime_value, $eos<f64>, $eos_value, $seed, $t_end, r0);
+            let (narrow, narrow_steps) = compact_wave!(f32, $regime, $regime_value, $eos<f32>, $eos_value, $seed, $t_end, r0);
+            let spread = |rho: &[Vec<f64>]| rho.iter().map(|column| apart(std::slice::from_ref(column), &rho[..1])).fold(0.0, f64::max);
+            let between = apart(&wide, &narrow);
+            let moved = (displacement(&wide[0]), displacement(&narrow[0]));
+            println!("PLANE PRECISION {} R0 = {r0}: spread across r f64 {:e} f32 {:e}; f32 against f64 {between:e}; displacement {moved:?}; steps {wide_steps} {narrow_steps}", $name, spread(&wide), spread(&narrow));
+            assert!(wide_steps > 40 && narrow_steps == wide_steps, "{} R0 = {r0}: the runs took {wide_steps} and {narrow_steps} steps", $name);
+            assert!(spread(&wide) <= 16.0 * f64::EPSILON, "{} R0 = {r0}: the f64 density varies across r by {:e}", $name, spread(&wide));
+            // each precision keeps the wave uniform in radius to its own rounding: sixteen epsilon
+            // bounds the 1.6e-15 and the 8.3e-7 measured, seven of single precision. the two
+            // precisions carry one wave: 7.0e-7 apart at most, under the same sixteen
+            assert!(spread(&narrow) <= 16.0 * f64::from(f32::EPSILON), "{} R0 = {r0}: the f32 density varies across r by {:e}", $name, spread(&narrow));
+            assert!(between <= 16.0 * f64::from(f32::EPSILON), "{} R0 = {r0}: the f32 density leaves the f64 one by {between:e}", $name);
+        }
+    }};
+}
+
+#[test]
+fn single_precision_holds_the_relativistic_and_isothermal_axial_waves_uniform_in_radius() {
+    let c = relativistic_sound_speed();
+    compact_precision!("relativistic", Rhd, Rhd, IdealGas, IdealGas { gamma: GAMMA as _ }, |a: f64| Prim::adiabatic(Density((1.0 + a) as _), Tensor::new([0.0, (c * a) as _]), Pressure((1.0 + GAMMA * a) as _)), 0.45);
+    compact_precision!("isothermal", IsoNewtonian, IsoNewtonian, Isothermal, Isothermal { cs: CS_ISO as _ }, |a: f64| PrimG::isothermal(Density((1.0 + a) as _), Tensor::new([0.0, (CS_ISO * a) as _])), 0.25);
 }

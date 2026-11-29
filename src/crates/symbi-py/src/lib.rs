@@ -10451,10 +10451,11 @@ fn field_precision_of(cfg: &Config) -> Result<FieldPrecision, String> {
 /// the first property of this run that a single-precision march leaves to double precision, or
 /// `None` for a run it carries: an unrefined magnetized ideal gas (relativistic or newtonian
 /// MHD) on one host grid of a flat cartesian box or the cartesian kerr-schild box, or the
-/// gas on a flat cartesian grid, or the newtonian ideal gas on the spherical (r, theta) shell or
-/// on the axisymmetric cylindrical (r, z) plane, with no side-car held in double precision.
+/// gas on a flat cartesian grid, or the newtonian ideal gas on the spherical (r, theta) shell, or
+/// the newtonian, special-relativistic or isothermal gas on the axisymmetric cylindrical (r, z)
+/// plane, with no side-car held in double precision.
 fn single_precision_refusal(cfg: &Config) -> Option<String> {
-    let named = |what: &str| Some(format!("field_precision = f32 with {what}: single-precision fields run on an unrefined host grid of a magnetized ideal gas or of the flat plane of a newtonian, special-relativistic or isothermal gas or of the flat line or box or the spherical (r, theta) shell or the cylindrical (r, z) plane of a newtonian gas, whole, cut into in-process tiles or held by launched workers, the flat newtonian plane with a passive scalar among them; this combination runs in f64"));
+    let named = |what: &str| Some(format!("field_precision = f32 with {what}: single-precision fields run on an unrefined host grid of a magnetized ideal gas or of the flat plane of a newtonian, special-relativistic or isothermal gas or of the flat line or box or the spherical (r, theta) shell of a newtonian gas or of the cylindrical (r, z) plane of a newtonian, special-relativistic or isothermal gas, whole, cut into in-process tiles or held by launched workers, the flat newtonian plane with a passive scalar among them; this combination runs in f64"));
     if cfg!(feature = "gpu") {
         let opted = std::env::var(SINGLE_PRECISION_DEVICE_SWITCH).is_ok_and(|v| v == "1");
         if let Some(refusal) = device_precision_refusal(&cfg.regime, cfg.dims, &cfg.spacetime, cfg.n_gpus, opted) {
@@ -10478,13 +10479,17 @@ fn single_precision_refusal(cfg: &Config) -> Option<String> {
         gas @ ("newtonian" | "rhd" | "isothermal") => return named(&format!("the {gas} regime on the {} spacetime in {} dimensions", cfg.spacetime, cfg.dims)),
         other => return named(&format!("the {other} regime")),
     }
-    // the spherical (r, theta) shell and the axisymmetric cylindrical (r, z) plane of the
-    // newtonian gas beside the cartesian grids
-    let curved_plane = cfg.regime == "newtonian" && cfg.dims == 2 && cfg.spacetime == "minkowski";
-    let shell = curved_plane && cfg.coord_system == "spherical";
+    // beside the cartesian grids: the spherical (r, theta) shell of the newtonian gas, and the
+    // axisymmetric cylindrical (r, z) plane of the newtonian, the special-relativistic and the
+    // isothermal gas under one sound speed
+    let curved_plane = matches!(cfg.regime.as_str(), "newtonian" | "rhd" | "isothermal") && cfg.dims == 2 && cfg.spacetime == "minkowski";
+    let shell = curved_plane && cfg.regime == "newtonian" && cfg.coord_system == "spherical";
     let rz_plane = curved_plane && cfg.coord_system == "cylindrical" && cfg.cyl_plane == symbi_sim::state::CylPlane::Rz;
     if cfg.coord_system == "cylindrical" && curved_plane && !rz_plane {
-        return named("the cylindrical (r, phi) plane with the newtonian regime");
+        return named(&format!("the cylindrical (r, phi) plane with the {} regime", cfg.regime));
+    }
+    if rz_plane && cfg.locally_isothermal {
+        return named("a locally isothermal closure on the cylindrical (r, z) plane");
     }
     if cfg.coord_system != "cartesian" && !shell && !rz_plane {
         return named(&format!("the {} chart in {} dimensions with the {} regime", cfg.coord_system, cfg.dims, cfg.regime));
@@ -10819,21 +10824,25 @@ macro_rules! gas_tile {
     }};
 }
 
-/// one tile of the flat cartesian plane of an isothermal gas with its fields in `$sc`: two
+/// one tile of a plane of an isothermal gas with its fields in `$sc`, the flat cartesian plane
+/// or the chart `$geom` names: two
 /// momentum components, each cell's row (rho, v1, v2) narrowed once from the double precision
 /// the config states it in, and the isothermal kernel set under the configured limiter, its
 /// pressure cs^2 rho derived by the recovery. the sound speed is the configured one, or under a
 /// locally isothermal closure the one each row's fourth column, the cell's pressure, states. `$owned` and `$flat` are
 /// those of `gas_tile`
 macro_rules! isothermal_plane_tile {
-    ($cfg:expr, $prims:expr, $sc:ty, $whole:expr, $tile:expr, $owned:expr, $flat:expr) => {{
+    ($cfg:expr, $prims:expr, $sc:ty, $whole:expr, $tile:expr, $owned:expr, $flat:expr) => {
+        isothermal_plane_tile!($cfg, $prims, $sc, Cartesian, Cartesian, $whole, $tile, $owned, $flat)
+    };
+    ($cfg:expr, $prims:expr, $sc:ty, $geom:expr, $geom_ty:ty, $whole:expr, $tile:expr, $owned:expr, $flat:expr) => {{
         let cfg: &Config = $cfg;
         let prims: &[Vec<f64>] = $prims;
         let owned: Option<&OwnedRows> = $owned;
         let flat: usize = $flat;
         let whole: &WholeGrid<2> = $whole;
         let tile: &symbi_sim::placement::PlacedTile<2> = $tile;
-        type State = symbi::sim::state::SimStateGeneric<IsoNewtonian, 2, 2, Cartesian, Isothermal<$sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, $sc>;
+        type State = symbi::sim::state::SimStateGeneric<IsoNewtonian, 2, 2, $geom_ty, Isothermal<$sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, $sc>;
         let n: [usize; 2] = whole.cells;
         let total: usize = n.iter().product();
         if owned.is_none() && prims.len() != total {
@@ -10851,11 +10860,12 @@ macro_rules! isothermal_plane_tile {
             ));
         }
         let tile_lo = tile.offset;
-        let sim = State::build(IsoNewtonian, Isothermal { cs: cfg.cs as $sc }, Cartesian)
+        let sim = State::build(IsoNewtonian, Isothermal { cs: cfg.cs as $sc }, $geom)
             .placed(whole, tile)
             .ghosts(ghost_width(cfg))
             .cfl(cfg.cfl)
             .timestepping(cfg.timestepping)
+            .cyl_plane(cfg.cyl_plane)
             .allocate()
             .map_err(|e| format!("allocate failed: {e:?}"))?
             .set_initial_indexed(|idx, _x| {
@@ -10976,7 +10986,13 @@ fn single_precision_run(cfg: &Config, prims: &[Vec<f64>], bufs: &[Vec<f64>]) -> 
         ("newtonian", "minkowski") if cfg.dims == 2 && cfg.coord_system == "cylindrical" => gas_plane!(Newtonian, 2, Cylindrical, Cylindrical),
         ("newtonian", "minkowski") if cfg.dims == 2 => gas_plane!(Newtonian, 2),
         ("newtonian", "minkowski") if cfg.dims == 3 => gas_plane!(Newtonian, 3),
+        // the special-relativistic gas on the axisymmetric cylindrical (r, z) plane
+        ("rhd", "minkowski") if cfg.dims == 2 && cfg.coord_system == "cylindrical" => gas_plane!(Rhd, 2, Cylindrical, Cylindrical),
         ("rhd", "minkowski") if cfg.dims == 2 => gas_plane!(Rhd, 2),
+        // the isothermal gas on the axisymmetric cylindrical (r, z) plane
+        ("isothermal", "minkowski") if cfg.dims == 2 && cfg.coord_system == "cylindrical" => {
+            gas_plane!(@tiles 2, |whole, place| isothermal_plane_tile!(cfg, prims, f32, Cylindrical, Cylindrical, whole, place, None, 0))
+        }
         // the flat plane of an isothermal gas, its pressure derived by the kernels
         ("isothermal", "minkowski") if cfg.dims == 2 => gas_plane!(@tiles 2, |whole, place| isothermal_plane_tile!(cfg, prims, f32, whole, place, None, 0)),
         (other, _) => Err(format!("field_precision = f32 with the {other} regime runs in f64")),
@@ -16217,11 +16233,11 @@ fn run_worker_process(
             (@shell $other:tt) => {
                 Err(format!("field_precision = f32 on launched workers on the spherical chart in {} dimensions runs in f64", $other))
             };
-            // the axisymmetric cylindrical (r, z) plane of the newtonian gas
-            (@rz 2) => {
-                narrow_plane!(@tiles Newtonian, 2, Cylindrical, Cylindrical)
+            // the axisymmetric cylindrical (r, z) plane of the newtonian or special-relativistic gas
+            (@rz $regime:ident, 2) => {
+                narrow_plane!(@tiles $regime, 2, Cylindrical, Cylindrical)
             };
-            (@rz $other:tt) => {
+            (@rz $regime:ident, $other:tt) => {
                 Err(format!("field_precision = f32 on launched workers on the cylindrical chart in {} dimensions runs in f64", $other))
             };
             (@tiles $regime:ident, $n:literal, $geom:expr, $geom_ty:ty) => {{
@@ -16237,13 +16253,17 @@ fn run_worker_process(
                 Err(format!("field_precision = f32 on launched workers with the {} regime in {} dimensions runs in f64", cfg.regime, $other))
             };
         }
-        // the flat plane of an isothermal gas: each tile from the builder the one-host run uses
+        // a plane of an isothermal gas, flat or the cylindrical (r, z) one: each tile from the
+        // builder the one-host run uses
         macro_rules! narrow_isothermal_plane {
-            (2) => {{
+            (2) => {
+                narrow_isothermal_plane!(2, Cartesian, Cartesian)
+            };
+            (2, $geom:expr, $geom_ty:ty) => {{
                 let mut tiles = Vec::with_capacity(mine.len());
                 for &flat in &mine {
                     let place = whole.place(&partition, unflatten(flat, counts));
-                    tiles.push(isothermal_plane_tile!(cfg, prims, f32, &whole, &place, owned, flat));
+                    tiles.push(isothermal_plane_tile!(cfg, prims, f32, $geom, $geom_ty, &whole, &place, owned, flat));
                 }
                 let built = build_clock.elapsed();
                 grid_worker_session(cfg, launch, fault, drained, built, &partition, placement, &topology, me, &mine, &offsets, tiles)
@@ -16251,15 +16271,20 @@ fn run_worker_process(
             ($other:tt) => {
                 Err(format!("field_precision = f32 on launched workers with the isothermal regime in {} dimensions runs in f64", $other))
             };
+            ($other:tt, $geom:expr, $geom_ty:ty) => {
+                narrow_isothermal_plane!($other)
+            };
         }
         return match (cfg.regime.as_str(), cfg.spacetime.as_str()) {
             ("rmhd", "minkowski") => narrow_tiles!(Rmhd, Rmhd, Cartesian, Cartesian),
             ("nmhd", "minkowski") => narrow_tiles!(NewtonianMhd, NewtonianMhd, Cartesian, Cartesian),
             ("rmhd", "schwarzschild_ks") => narrow_box!($d),
             ("newtonian", "minkowski") if cfg.coord_system == "spherical" => narrow_plane!(@shell $d),
-            ("newtonian", "minkowski") if cfg.coord_system == "cylindrical" => narrow_plane!(@rz $d),
+            ("newtonian", "minkowski") if cfg.coord_system == "cylindrical" => narrow_plane!(@rz Newtonian, $d),
             ("newtonian", "minkowski") => narrow_plane!(Newtonian, $d),
+            ("rhd", "minkowski") if cfg.coord_system == "cylindrical" => narrow_plane!(@rz Rhd, $d),
             ("rhd", "minkowski") => narrow_plane!(Rhd, $d),
+            ("isothermal", "minkowski") if cfg.coord_system == "cylindrical" => narrow_isothermal_plane!($d, Cylindrical, Cylindrical),
             ("isothermal", "minkowski") => narrow_isothermal_plane!($d),
             (regime, spacetime) => Err(format!("field_precision = f32 on launched workers with the {regime} regime on the {spacetime} spacetime runs in f64")),
         };

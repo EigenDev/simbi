@@ -37,6 +37,12 @@
 #   the clean launch whose step is capped at the replay's timestep
 # the single-precision density stands beside the double-precision one at the
 # same clock within a provisional tolerance of this fixture.
+# the isothermal and the special-relativistic pulse on the same plane in single
+# precision: each runs in its precision beside its double-precision run and
+# holds the mass of the closed plane, three workers of six uneven tiles open
+# and end on the bits of the whole grid and resume its checkpoint to them, and
+# a stage rejected on one of the three workers is replayed to the capped clean
+# launch.
 # a single-precision plane whose rows carry an azimuthal velocity is refused
 # by name before any output.
 #
@@ -76,10 +82,15 @@ from typing import Annotated
 
 from simbi import ProblemParam
 from simbi.types import BoundaryCondition
+from simbi_configs.examples.isothermal.isothermal_rz_pulse import IsothermalRzPulse
 from simbi_configs.examples.newtonian.rz_pulse import RzPulse
+from simbi_configs.examples.srhd.rhd_rz_pulse import RhdRzPulse
+
+# the gas the environment names on the shipped pulse of that gas
+GAS = {"newtonian": RzPulse, "isothermal": IsothermalRzPulse, "rhd": RhdRzPulse}[os.environ.get("RZ_GAS", "newtonian")]
 
 
-class Plane(RzPulse):
+class Plane(GAS):
     boundary_conditions: Annotated[
         list[BoundaryCondition],
         ProblemParam([BoundaryCondition.AXIS] + [BoundaryCondition(os.environ.get("RZ_FACES", "outflow"))] * 3, description="boundary conditions [r_lo, r_hi, z_lo, z_hi]"),
@@ -105,19 +116,19 @@ def _command(kind: str, script: Path, out: Path, *flags: str) -> list[str]:
     return [sys.executable, "-m", "simbi.cli", kind, str(script), "--resolution", RESOLUTION, "--data-directory", str(out), "--end-time", END_TIME, "--checkpoint-interval", INTERVAL, *flags]
 
 
-def _environment(tiles: str | None, faces: str) -> dict[str, str]:
+def _environment(tiles: str | None, faces: str, gas: str = "newtonian") -> dict[str, str]:
     env = ph.environment()
     # each launched worker reports the source and the counts of its initial state
-    env.update(SIMBI_EXPLAIN_PLAN="1", RZ_FACES=faces)
+    env.update(SIMBI_EXPLAIN_PLAN="1", RZ_FACES=faces, RZ_GAS=gas)
     if tiles is not None:
         env.update(RZ_TILES="4", RZ_CUTS=json.dumps(TILES[tiles]), SYMBI_GPU_OVERSUBSCRIBE="1")
     return env
 
 
-def _go(kind: str, script: Path, out: Path, *flags: str, tiles: str | None = None, faces: str = "outflow") -> subprocess.CompletedProcess:
+def _go(kind: str, script: Path, out: Path, *flags: str, tiles: str | None = None, faces: str = "outflow", gas: str = "newtonian") -> subprocess.CompletedProcess:
     """`simbi run` or `simbi launch` of the plane; `tiles` names the in-process cuts of `TILES`,
-    `faces` the condition on the outer radial face and on both z faces"""
-    done = subprocess.run(_command(kind, script, out, *flags), capture_output=True, text=True, timeout=900, env=_environment(tiles, faces))
+    `faces` the condition on the outer radial face and on both z faces, `gas` the regime"""
+    done = subprocess.run(_command(kind, script, out, *flags), capture_output=True, text=True, timeout=900, env=_environment(tiles, faces, gas))
     assert done.returncode == 0, f"{kind} {' '.join(flags)} failed:\n{done.stdout[-1500:]}\n{done.stderr[-4000:]}"
     return done
 
@@ -321,9 +332,9 @@ def _operator(path: Path) -> str | None:
     return value.decode() if isinstance(value, bytes) else value
 
 
-def _injected(script: Path, out: Path, precision: str, workers: int, inject: str | None, cuts=None, shape=None, owner=None) -> ph.Launch:
+def _injected(script: Path, out: Path, precision: str, workers: int, inject: str | None, cuts=None, shape=None, owner=None, gas: str = "newtonian") -> ph.Launch:
     args = ["--resolution", RESOLUTION, "--max-steps", str(REJECTED_STEP + 1), "--checkpoint-interval", "1e9", *FLAGS[precision]]
-    return ph.launch(script, out, workers, cuts=cuts, shape=shape, owner=owner, args=args, env=ph.environment(inject), timeout=900)
+    return ph.launch(script, out, workers, cuts=cuts, shape=shape, owner=owner, args=args, env={**ph.environment(inject), "RZ_GAS": gas}, timeout=900)
 
 
 @pytest.mark.parametrize("precision", ["f64", "f32"])
@@ -353,3 +364,91 @@ def test_a_single_precision_plane_with_an_azimuthal_velocity_is_refused_by_name(
     said = " ".join((done.stdout + done.stderr).replace("│", " ").split())
     assert done.returncode != 0 and "field_precision = f32 with a gas row of 5 primitive columns" in said and "runs in f64" in said, said[-1500:]
     assert not list((tmp_path / "out").glob("*.h5")) if (tmp_path / "out").exists() else True
+
+
+# the gases beside the newtonian one that the (r, z) plane carries in single precision
+GASES = ["isothermal", "rhd"]
+
+
+def _same_gas(got: Path, want: Path, gas: str, label: str) -> None:
+    """every field dataset of a gas, the stored halo included, and the clock, bit for bit. the
+    isothermal gas stores the density and two momenta, the relativistic gas the energy beside them"""
+    a, b = _fields(got), _fields(want)
+    stored = {"conserved/den", "conserved/m1", "conserved/m2"} | ({"conserved/nrg"} if gas == "rhd" else set())
+    assert sorted(a) == sorted(b) and stored <= set(a), f"{label}: datasets {sorted(a)} against {sorted(b)}"
+    for name in a:
+        assert a[name].dtype == b[name].dtype and a[name].shape == b[name].shape, f"{label}: {name} is {a[name].dtype}{a[name].shape} against {b[name].dtype}{b[name].shape}"
+        assert a[name].tobytes() == b[name].tobytes(), f"{label}: {name} differs in {int((a[name] != b[name]).sum())} of {a[name].size} values"
+    assert _clock(got) == _clock(want), f"{label}: clocks {_clock(got)} against {_clock(want)}"
+
+
+@pytest.fixture(scope="module")
+def gas_wholes(tmp_path_factory, script: Path) -> dict[tuple[str, str, str], Path]:
+    """the run of each gas on the whole plane, by its gas, its outer faces and its precision"""
+    root = tmp_path_factory.mktemp("rz-gases")
+    cases = [(gas, "outflow", precision) for gas in GASES for precision in ("f64", "f32")] + [(gas, "reflecting", "f32") for gas in GASES]
+    for gas, faces, precision in cases:
+        _go("run", script, root / gas / faces / precision, *FLAGS[precision], faces=faces, gas=gas)
+    return {case: root / case[0] / case[1] / case[2] for case in cases}
+
+
+@pytest.mark.parametrize("gas", GASES)
+def test_a_single_precision_plane_of_each_gas_runs_beside_its_double_precision_run_and_holds_its_mass(gas_wholes, gas: str) -> None:
+    narrow, wide = (_only(gas_wholes[(gas, "outflow", precision)], "*final*.h5") for precision in ("f32", "f64"))
+    with h5py.File(narrow, "r") as f:
+        regime = f["metadata"].attrs["regime"]
+    assert (regime.decode() if isinstance(regime, bytes) else str(regime)) == gas, f"the file records the regime {regime!r}"
+    fields = _fields(narrow)
+    assert all(data.dtype == np.float32 for data in fields.values()), f"{gas}: {[(n, d.dtype) for n, d in fields.items()]}"
+    den = _density(narrow)
+    steps, time = _clock(narrow)
+    assert time == float(END_TIME) and steps > 10 and _clock(wide)[1] == time, f"{gas}: the runs end at {_clock(narrow)} and {_clock(wide)}"
+    assert den.shape == CELLS and np.isfinite(den).all() and (den > 0.0).all() and not np.array_equal(den, _density(_opening(gas_wholes[(gas, "outflow", "f32")])))
+    assert _operator(narrow) == "cyl_rz_compact_v1", f"{gas}: the file records the operator {_operator(narrow)!r}"
+    apart = np.abs(den / _density(wide) - 1.0)
+    closed_steps, weighted, raw = _masses(gas_wholes[(gas, "reflecting", "f32")])
+    print(f"RZ PLANE {gas}: single {steps} steps, double {_clock(wide)[0]} steps, largest relative density difference {apart.max():e}; closed plane {closed_steps} steps, relative mass drift {weighted:e} weighted, {raw:e} unweighted")
+    eps = float(np.finfo(np.float32).eps)
+    # provisional and specific to this fixture, as for the newtonian plane: sixteen f32 epsilon
+    # a step, a regression margin on this short run that carries no general error estimate
+    assert apart.max() <= 16.0 * _clock(wide)[0] * eps, f"{gas}: the densities differ by {apart.max():e}"
+    # the flux through a face leaves one cell and enters its neighbor under one face area, so
+    # the mass the cell volumes weigh moves by the rounding of each cell's update alone
+    assert closed_steps > 10 and weighted <= closed_steps * eps, f"{gas}: the mass drifts by {weighted:e} over {closed_steps} steps"
+    assert raw > 1e2 * closed_steps * eps, f"{gas}: the unweighted sum moves by {raw:e}; the volumes weigh nothing in this fixture"
+
+
+@pytest.mark.parametrize("gas", GASES)
+def test_three_workers_hold_the_single_precision_plane_of_each_gas_fresh_and_resumed(tmp_path: Path, script: Path, gas_wholes, gas: str) -> None:
+    out, layout = gas_wholes[(gas, "outflow", "f32")], _layout(tmp_path / "three.toml")
+    whole, marks = _only(out, "*final*.h5"), _scheduled(out)
+    assert len(marks) == 2 and 2 < _clock(marks[0])[0] < _clock(marks[1])[0] < _clock(whole)[0], f"checkpoints at {[_clock(p) for p in marks]} of {_clock(whole)}"
+    done = _go("launch", script, tmp_path / "launched", "--layout", str(layout), *FLAGS["f32"], gas=gas)
+    total = CELLS[0] * CELLS[1]
+    assert _reports(done) == {worker: ("owned-cells", cells, cells, cells, total) for worker, cells in enumerate(OWNED)}, f"{gas}: the workers' seed reports {_reports(done)}\n{done.stderr[-2000:]}"
+    _same_gas(_opening(tmp_path / "launched"), _opening(out), gas, f"{gas}: the opening state of the workers against the whole plane's")
+    _same_gas(_only(tmp_path / "launched", "*final*.h5"), whole, gas, f"{gas}: three workers of six uneven tiles against the whole plane")
+    # the whole plane's checkpoint resumed on the workers, in the precision of its datasets
+    _go("launch", script, tmp_path / "resumed", "--layout", str(layout), "--checkpoint", str(marks[0]), gas=gas)
+    resumed = _only(tmp_path / "resumed", "*final*.h5")
+    assert all(data.dtype == np.float32 for data in _fields(resumed).values())
+    assert not np.array_equal(_density(resumed), _density(marks[0])), f"{gas}: the resumed segment left the state as the checkpoint held it"
+    _same_gas(resumed, whole, gas, f"{gas}: the whole plane's checkpoint resumed on three workers")
+    for path in sorted((tmp_path / "launched").glob("*.h5")) + sorted((tmp_path / "resumed").glob("*.h5")):
+        assert _operator(path) == "cyl_rz_compact_v1", f"{gas}: the workers' {path.name} records the operator {_operator(path)!r}"
+
+
+@pytest.mark.parametrize("gas", GASES)
+def test_a_rejected_stage_of_the_single_precision_plane_of_each_gas_is_replayed_by_three_workers(tmp_path: Path, script: Path, gas: str) -> None:
+    steps = REJECTED_STEP + 1
+    clean = _injected(script, tmp_path / "clean", "f32", 1, None, shape=(1, 1), gas=gas)
+    three = _injected(script, tmp_path / "three", "f32", 3, f"reject:1:{REJECTED_STEP}:1", cuts=LAUNCH_CUTS, owner=OWNER, gas=gas)
+    assert three.reports() == {w: (steps, 1) for w in range(3)}, f"{gas}: (steps, rejections) per worker {three.reports()}: a worker kept out of the rollback"
+    assert all(data.dtype == np.float32 for data in _fields(three.final).values())
+    with h5py.File(three.final, "r") as fr, h5py.File(clean.final, "r") as fc:
+        accepted = float(fr["level_0"].attrs["dt"])
+        assert accepted < float(fc["level_0"].attrs["dt"]), f"{gas}: the rejection left the timestep unreduced; the replay is never exercised"
+    assert not np.array_equal(_density(clean.final), _density(three.final)), f"{gas}: the rejection left the run unchanged; the gate is vacuous"
+    capped = _injected(script, tmp_path / "capped", "f32", 1, f"cap:{REJECTED_STEP}:{int(np.float64(accepted).view(np.uint64))}", shape=(1, 1), gas=gas)
+    assert capped.reports() == {0: (steps, 0)}, f"{gas}: the capped control rejected a step"
+    _same_gas(three.final, capped.final, gas, f"{gas}: three workers of six uneven tiles, a rejected stage against the capped clean launch")

@@ -10,8 +10,8 @@
 #   stays uniform in radius. the newtonian gas obeys that law at R0 = 2 and
 #   R0 = 10 with rows of two velocity components (v_r, v_z), in double and in
 #   single precision, and with rows of three (v_r, v_phi, v_z), and the
-#   isothermal and the special-relativistic gas with rows of two in double
-#   precision: the density equals the cartesian plane's of the same gas and
+#   isothermal and the special-relativistic gas with rows of two in double and
+#   in single precision: the density equals the cartesian plane's of the same gas and
 #   precision within rounding at the same clock and step count, the wave
 #   having gone its own c t. in single precision the cells at the wave's
 #   extrema differ by a fraction of its second difference, the slope limiter
@@ -25,8 +25,9 @@
 # rows of two velocity components (v_r, v_z) on the (r, z) plane are refused by
 # name before any output, on one grid and on launched workers, under the
 # well-balanced reconstruction, which has no verified two-component (r, z)
-# kernel. the isothermal and the special-relativistic gas on this plane in
-# single precision are refused by name.
+# kernel. the isothermal and the special-relativistic gas on the (r, phi) disk
+# in single precision are refused by name, and so is a locally isothermal
+# closure on the (r, z) plane in single precision.
 #
 # run: pytest -m simulation simbi/simulation/tests/test_launch_cylindrical_plane.py
 # =============================================================================
@@ -154,7 +155,7 @@ def _travel(regime: str) -> float:
 
 
 # regime, rows, precision: the gases, layouts and precisions the (r, z) kernels carry
-AXIAL = [("newtonian", "two", "f64"), ("newtonian", "two", "f32"), ("newtonian", "three", "f64"), ("isothermal", "two", "f64"), ("rhd", "two", "f64")]
+AXIAL = [("newtonian", "two", "f64"), ("newtonian", "two", "f32"), ("newtonian", "three", "f64"), ("isothermal", "two", "f64"), ("isothermal", "two", "f32"), ("rhd", "two", "f64"), ("rhd", "two", "f32")]
 
 
 @pytest.fixture(scope="module")
@@ -518,11 +519,46 @@ def test_an_unverified_operator_on_the_two_component_axial_plane_is_refused_by_n
     assert not launch.files, f"the refused launch wrote {sorted(launch.files)}"
 
 
-@pytest.mark.parametrize("regime, config", [("isothermal", "simbi_configs/examples/isothermal/isothermal_rz_pulse.py"), ("rhd", "simbi_configs/examples/srhd/rhd_rz_pulse.py")])
-def test_single_precision_on_the_axial_plane_of_a_gas_verified_in_double_alone_is_refused_by_name(tmp_path: Path, regime: str, config: str) -> None:
-    cmd = [sys.executable, "-m", "simbi.cli", "run", config, "--resolution", "32,32", "--data-directory", str(tmp_path / "out"), "--end-time", "0.01", "--field-precision", "f32"]
-    done = subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=ph.environment())
+@pytest.mark.parametrize("regime", ["isothermal", "rhd"])
+def test_single_precision_on_the_disk_is_refused_by_name(tmp_path: Path, script: Path, regime: str) -> None:
+    # the same rows on the disk in double precision run in the disk gate of this file
+    done = _run(script, tmp_path / "out", "planar_cylindrical", 2.0, "two", "f32", regime)
     said = _said(done.stdout, done.stderr)
-    assert done.returncode != 0 and f"field_precision = f32 with the cylindrical chart in 2 dimensions with the {regime} regime" in said, said[-1500:]
+    assert done.returncode != 0 and f"field_precision = f32 with the cylindrical (r, phi) plane with the {regime} regime" in said, said[-1500:]
     assert not list((tmp_path / "out").glob("*.h5")) if (tmp_path / "out").exists() else True
 
+
+# the isothermal pulse on the (r, z) plane under a locally isothermal closure: each row states
+# the cell's pressure after its velocity, the source of its sound speed
+LOCAL = '''
+from pydantic import computed_field
+
+from simbi_configs.examples.isothermal.isothermal_rz_pulse import IsothermalRzPulse
+from simbi_configs.examples.newtonian.rz_pulse import RzPulse
+
+
+class Local(IsothermalRzPulse):
+    @computed_field
+    @property
+    def locally_isothermal(self) -> bool:
+        return True
+
+    def cell_state(self, ii, jj):
+        return RzPulse.cell_state(self, ii, jj)
+'''
+
+
+def test_single_precision_under_a_local_closure_on_the_axial_plane_is_refused_by_name(tmp_path: Path) -> None:
+    config = tmp_path / "local.py"
+    config.write_text(LOCAL)
+    # the premise: the same configuration runs in double precision, so the refusal is the precision's
+    for flags in ((), ("--field-precision", "f32")):
+        out = tmp_path / ("f32" if flags else "f64")
+        cmd = [sys.executable, "-m", "simbi.cli", "run", str(config), "--resolution", "32,32", "--data-directory", str(out), "--end-time", "0.01", *flags]
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=ph.environment())
+        said = _said(done.stdout, done.stderr)
+        if not flags:
+            assert done.returncode == 0 and list(out.glob("*.h5")), said[-2500:]
+        else:
+            assert done.returncode != 0 and "field_precision = f32 with a locally isothermal closure on the cylindrical (r, z) plane" in said, said[-1500:]
+            assert not list(out.glob("*.h5")) if out.exists() else True

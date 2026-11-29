@@ -7,8 +7,8 @@
 # second axis, so every checkpoint of that layout names the equations that
 # evolved it in `metadata/plane_operator`:
 # - the opening, the scheduled, the final and the crash checkpoint of the
-#   newtonian plane in either precision, and of the isothermal and the
-#   special-relativistic plane in double precision, carry `cyl_rz_compact_v1`,
+#   newtonian, the isothermal and the special-relativistic plane in either
+#   precision carry `cyl_rz_compact_v1`,
 #   and a scheduled or a restartable crash checkpoint resumes to the bits of
 #   the uninterrupted run
 # - a file of the layout that names no operator, an unknown one, or the known
@@ -45,7 +45,9 @@ PLANES = {
     "newtonian f64": ("simbi_configs/examples/newtonian/rz_pulse.py", ()),
     "newtonian f32": ("simbi_configs/examples/newtonian/rz_pulse.py", ("--field-precision", "f32")),
     "isothermal f64": ("simbi_configs/examples/isothermal/isothermal_rz_pulse.py", ()),
+    "isothermal f32": ("simbi_configs/examples/isothermal/isothermal_rz_pulse.py", ("--field-precision", "f32")),
     "rhd f64": ("simbi_configs/examples/srhd/rhd_rz_pulse.py", ()),
+    "rhd f32": ("simbi_configs/examples/srhd/rhd_rz_pulse.py", ("--field-precision", "f32")),
 }
 DISK = "simbi_configs/examples/newtonian/viscous_disk_cyl.py"
 # a gas at rest but for a wave along the second axis on an annulus with reflecting radial walls,
@@ -205,7 +207,7 @@ def _refused(tmp_path: Path, config: str, checkpoint: Path, named: list[str], la
         assert np.isfinite(np.asarray(f["level_0/conserved/den"], dtype=np.float64)).all()
 
 
-@pytest.mark.parametrize("name", ["newtonian f64", "newtonian f32", "isothermal f64", "rhd f64"])
+@pytest.mark.parametrize("name", list(PLANES))
 def test_a_file_of_the_plane_that_names_no_operator_is_refused(tmp_path: Path, planes, name: str) -> None:
     config, _ = PLANES[name]
     mark = _files(planes[name])["scheduled"][0]
