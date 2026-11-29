@@ -11270,6 +11270,19 @@ fn validate_declared_target(cfg: &Config, dof: usize) -> Result<(), String> {
 /// the semantic admission every driver applies before it builds anything: a configured setting
 /// either reaches the kernels the run dispatches or is refused here by name. the single grid, the
 /// host tiles and the launched workers all call it, so a capability decision lives in one place
+/// which workers of a launch put field values in a checkpoint file. SIMBI_CHECKPOINT_WRITERS
+/// names it for every worker alike: `coordinator`, the default, sends every block to worker 0;
+/// `owners` has every worker write the boxes of its own tiles into the one file, which every
+/// worker reaches at the same path.
+fn checkpoint_writers() -> Result<symbi_sim::distributed_checkpoint::CheckpointWriters, String> {
+    use symbi_sim::distributed_checkpoint::CheckpointWriters;
+    match std::env::var("SIMBI_CHECKPOINT_WRITERS").ok().as_deref() {
+        None | Some("") | Some("coordinator") => Ok(CheckpointWriters::Coordinator),
+        Some("owners") => Ok(CheckpointWriters::Owners),
+        Some(other) => Err(format!("SIMBI_CHECKPOINT_WRITERS={other}: the checkpoint writers are `coordinator` or `owners`")),
+    }
+}
+
 fn validate_run(cfg: &Config) -> Result<(), String> {
     validate_porous_body_overlaps(&cfg.bodies)?;
     // the relativistic regimes carry no immersed-body operator: their kernel sets have no body
@@ -15343,6 +15356,7 @@ where
             drop_block: None,
             duplicate_first_block: false,
             vote_no: false,
+                writers: checkpoint_writers().map_err(WorkerError::Checkpoint)?,
         };
         refined_checkpoint(tiles, &held, &plans, &grids, &identity, &req, fabric, accepted, audit)
     };
@@ -16841,6 +16855,7 @@ where
             drop_block: None,
             duplicate_first_block: false,
             vote_no: false,
+                writers: checkpoint_writers()?,
         };
         let cost = audited_checkpoint::<R, D, DOF, _, _, _>(
             fabric, &exchange, &identity, &level, &tile_ids, &req, basis,
@@ -17315,7 +17330,7 @@ where
         let halos: Vec<_> = sh.iter().map(|s| s.prepare_checkpoint_halo_with(&physics)).collect();
         let level = LevelTiles { tiles: sh.iter().zip(&my_offsets).map(|(s, &offset)| TileView { state: *s, offset }).collect(), grid: grid.clone(), header: None };
         let extras = failure_checkpoint_metadata(cfg, cp_index, crash_mark.get());
-        let req = CheckpointRequest { path, extras: &extras, budget, deadline, drop_block: None, duplicate_first_block: false, vote_no: false };
+        let req = CheckpointRequest { path, extras: &extras, budget, deadline, drop_block: None, duplicate_first_block: false, vote_no: false, writers: checkpoint_writers()? };
         let written = audited_checkpoint::<R, D, DOF, _, Sc, _>(fabric, &exchange, &identity, &level, &tile_ids, &req, basis)
             .map(|cost| cost.checkpoint.as_secs_f64())
             .map_err(|e| checkpoint_write_error(path, symbi_io::IoError::Backend(e.to_string())));
@@ -17743,6 +17758,9 @@ fn launch_worker(
     // under the name those checks give it after the seed, with no row of the initial state
     // asked of the config
     validate_run(&cfg).map_err(PyRuntimeError::new_err)?;
+    if checkpoint_writers().map_err(PyRuntimeError::new_err)? == symbi_sim::distributed_checkpoint::CheckpointWriters::Owners {
+        eprintln!("SIMBI launch: worker={}/{} checkpoint_writers=owners", params.worker, params.workers);
+    }
     if let Err(refusal) = validate_tiled_march(&cfg).and_then(|()| launch_scope(&cfg, params.workers).map(|_| ())) {
         // a refusal the row's width decides comes first, as it does after the seed. the one row
         // read for it is the first cell of the grid, of a config that states its cells, or the

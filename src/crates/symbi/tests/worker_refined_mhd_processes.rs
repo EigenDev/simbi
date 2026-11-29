@@ -609,6 +609,7 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
                 drop_block: None,
                 duplicate_first_block: false,
                 vote_no: false,
+                writers: Default::default(),
             };
             let identity = PhysicsIdentity::of(&tiles[0].levels[0].state);
             refined_checkpoint(tiles, &held, &plans, &grids, &identity, &req, fabric, accepted, true)?;

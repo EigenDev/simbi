@@ -3503,6 +3503,51 @@ impl CheckpointStream {
     where
         R: Regime<Sc, D>,
         Mem: MemorySpace,
+        Sc: FieldScalar,
+    {
+        Self::open_as::<R, D, DOF, Mem, Sc>(identity, levels, path, extras, budget, population, continuous, false)
+    }
+
+    /// `open` under the temporary name every worker of the run derives, each field dataset
+    /// holding its file space from its declaration: the file `seal` hands to the workers that
+    /// fill their own boxes.
+    pub fn open_shared<R, const D: usize, const DOF: usize, Mem, Sc>(
+        identity: &PhysicsIdentity,
+        levels: &[LevelTiles<'_, D, DOF, Mem, Sc>],
+        path: &str,
+        extras: &Metadata,
+        budget: usize,
+        population: Option<&[symbi_sim_tracers::TracerSet<D>]>,
+        continuous: Option<&[symbi_sim_tracers::ContinuousTracerSet<D, Mem>]>,
+    ) -> Result<Self>
+    where
+        R: Regime<Sc, D>,
+        Mem: MemorySpace,
+        Sc: FieldScalar,
+    {
+        Self::open_as::<R, D, DOF, Mem, Sc>(identity, levels, path, extras, budget, population, continuous, true)
+    }
+
+    /// close the file under its temporary name, its metadata written and its field datasets
+    /// declared, for owner writers to fill.
+    pub fn seal(self) -> Result<symbi_io::SealedFile> {
+        self.stream.seal()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_as<R, const D: usize, const DOF: usize, Mem, Sc>(
+        identity: &PhysicsIdentity,
+        levels: &[LevelTiles<'_, D, DOF, Mem, Sc>],
+        path: &str,
+        extras: &Metadata,
+        budget: usize,
+        population: Option<&[symbi_sim_tracers::TracerSet<D>]>,
+        continuous: Option<&[symbi_sim_tracers::ContinuousTracerSet<D, Mem>]>,
+        shared: bool,
+    ) -> Result<Self>
+    where
+        R: Regime<Sc, D>,
+        Mem: MemorySpace,
     Sc: FieldScalar,
     {
         if levels.is_empty() || levels.iter().any(|l| l.tiles.is_empty() && l.header.is_none()) {
@@ -3712,7 +3757,7 @@ impl CheckpointStream {
         root.push_group(group);
     }
 
-        let stream = Hdf5Stream::create(Path::new(path))?;
+        let stream = if shared { Hdf5Stream::create_shared(Path::new(path))? } else { Hdf5Stream::create(Path::new(path))? };
         stream.write_tree(&root)?;
         for (idx, level) in levels.iter().enumerate() {
             let grid = &level.grid;

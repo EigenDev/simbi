@@ -9,6 +9,12 @@
 // reader only ever sees complete files. `read_slab` is the matching bounded read for a restart
 // that reconstructs a tile from any partition of the same global grid.
 //
+// a stream created with `create_shared` serves several writing processes: its field datasets
+// take their file space at declaration, `seal` closes the file with every header written and
+// every field region allocated, and each process then opens the sealed temporary with
+// `OwnerWriter` and writes its own boxes at the datasets' byte addresses. the sealed file
+// takes its name through `SealedFile::publish`.
+//
 // usage:
 //   let stream = Hdf5Stream::create(Path::new("run.chkpt.h5"))?;
 //   stream.write_tree(&metadata_tree)?;
@@ -29,6 +35,17 @@ pub struct Hdf5Stream {
     file: Option<hdf5_metno::File>,
     temporary: PathBuf,
     target: PathBuf,
+    /// field datasets take their file space when declared, unfilled
+    preallocate: bool,
+}
+
+/// the temporary name every process of one run derives for a file its workers fill together: a
+/// dotfile beside the target, which every checkpoint glob skips.
+pub fn shared_temporary_name(target: &Path) -> Result<PathBuf> {
+    let file_name = target.file_name().ok_or_else(|| {
+        IoError::MissingPath(format!("checkpoint path has no file name: {target:?}"))
+    })?;
+    Ok(target.with_file_name(format!(".{}.tmp.owners", file_name.to_string_lossy())))
 }
 
 /// the temporary name a file is built under: a dotfile beside the target carrying the writer's
@@ -47,7 +64,17 @@ pub fn temporary_name(target: &Path) -> Result<PathBuf> {
 impl Hdf5Stream {
     /// open the file under its temporary name; a stale temporary from an earlier writer is replaced.
     pub fn create(target: &Path) -> Result<Self> {
-        let temporary = temporary_name(target)?;
+        Self::create_at(temporary_name(target)?, target, false)
+    }
+
+    /// open the file under the temporary name every worker of the run derives; its field
+    /// datasets take their file space when declared, so `seal` leaves a file whose field
+    /// regions other processes fill.
+    pub fn create_shared(target: &Path) -> Result<Self> {
+        Self::create_at(shared_temporary_name(target)?, target, true)
+    }
+
+    fn create_at(temporary: PathBuf, target: &Path, preallocate: bool) -> Result<Self> {
         if temporary.exists() {
             std::fs::remove_file(&temporary)?;
         }
@@ -57,6 +84,7 @@ impl Hdf5Stream {
             file: Some(file),
             temporary,
             target: target.to_path_buf(),
+            preallocate,
         })
     }
 
@@ -112,8 +140,13 @@ impl Hdf5Stream {
     /// global `shape`; its contents arrive through `write_slab`.
     pub fn declare<T: crate::tree::FieldElement>(&self, group_path: &str, name: &str, shape: &[usize]) -> Result<()> {
         let group = self.group(group_path)?;
-        group
-            .new_dataset::<T>()
+        let mut builder = group.new_dataset::<T>();
+        if self.preallocate {
+            builder = builder
+                .alloc_time(Some(hdf5_metno::plist::dataset_create::AllocTime::Early))
+                .fill_time(hdf5_metno::plist::dataset_create::FillTime::Never);
+        }
+        builder
             .shape(shape)
             .create(name)
             .map(|_| ())
@@ -163,6 +196,144 @@ impl Hdf5Stream {
             return Err(error.into());
         }
         Ok(self.target.clone())
+    }
+}
+
+impl Hdf5Stream {
+    /// close the file under its temporary name: every header is on disk and every declared
+    /// field dataset holds its file space, its values still to come from `OwnerWriter`s.
+    pub fn seal(mut self) -> Result<SealedFile> {
+        let file = self.file.take().expect("the stream is open until sealed");
+        if let Err(e) = file.close() {
+            let _ = std::fs::remove_file(&self.temporary);
+            return Err(IoError::Backend(format!("close {:?}: {e}", self.temporary)));
+        }
+        Ok(SealedFile { temporary: Some(self.temporary.clone()), target: self.target.clone() })
+    }
+}
+
+/// a closed file under its temporary name whose field regions its writers are filling.
+pub struct SealedFile {
+    temporary: Option<PathBuf>,
+    target: PathBuf,
+}
+
+impl SealedFile {
+    /// give the file its final name. the temporary is removed on failure.
+    pub fn publish(mut self) -> Result<PathBuf> {
+        let temporary = self.temporary.take().expect("the file is sealed until published");
+        if let Err(error) = std::fs::rename(&temporary, &self.target) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error.into());
+        }
+        Ok(self.target.clone())
+    }
+}
+
+impl Drop for SealedFile {
+    /// a sealed file dropped before `publish` leaves no file behind.
+    fn drop(&mut self) {
+        if let Some(temporary) = self.temporary.take() {
+            let _ = std::fs::remove_file(temporary);
+        }
+    }
+}
+
+/// one process's handle on a sealed file: boxes of the declared field datasets written at
+/// their byte addresses. a field dataset is stored contiguous in the element's native bytes,
+/// so the element at row-major index `i` sits at `address + i * size_of::<T>()`; processes
+/// that write disjoint boxes write disjoint byte ranges.
+pub struct OwnerWriter {
+    path: PathBuf,
+    file: std::fs::File,
+    /// per dataset path: stored element, byte address and shape
+    extents: std::collections::HashMap<String, (crate::tree::DType, u64, Vec<usize>)>,
+    bytes: u64,
+}
+
+impl OwnerWriter {
+    pub fn open(sealed: &Path) -> Result<Self> {
+        let file = std::fs::OpenOptions::new().write(true).open(sealed)?;
+        Ok(Self { path: sealed.to_path_buf(), file, extents: std::collections::HashMap::new(), bytes: 0 })
+    }
+
+    /// the byte address and shape of a dataset, read from its header once; the dataset must be
+    /// stored in `T` with its file space allocated.
+    fn extent<T: crate::tree::FieldElement>(&mut self, dataset_path: &str) -> Result<(u64, Vec<usize>)> {
+        if !self.extents.contains_key(dataset_path) {
+            let file = hdf5_metno::File::open(&self.path)
+                .map_err(|e| IoError::Backend(format!("open file {:?}: {e}", self.path)))?;
+            let ds = file
+                .dataset(dataset_path)
+                .map_err(|e| IoError::Backend(format!("open dataset '{dataset_path}': {e}")))?;
+            let stored = stored_dtype(&ds, dataset_path)?;
+            let address = ds
+                .offset()
+                .ok_or_else(|| IoError::Backend(format!("'{dataset_path}' holds no contiguous file space")))?;
+            self.extents.insert(dataset_path.to_string(), (stored, address, ds.shape()));
+        }
+        let (stored, address, shape) = &self.extents[dataset_path];
+        if *stored != T::DTYPE {
+            return Err(IoError::TypeMismatch { path: dataset_path.into(), expected: T::DTYPE.name(), actual: stored.name() });
+        }
+        Ok((*address, shape.clone()))
+    }
+
+    /// write `data`, laid out in row-major order over `count`, into the box of the dataset at
+    /// `dataset_path` that starts at `start`. trailing axes the box spans whole join into one
+    /// run of bytes; each run is one positional write.
+    pub fn write_slab<T: crate::tree::FieldElement>(&mut self, dataset_path: &str, start: &[usize], count: &[usize], data: &[T]) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        let volume: usize = count.iter().product();
+        if data.len() != volume {
+            return Err(IoError::ShapeMismatch { path: dataset_path.into(), expected: vec![volume], actual: vec![data.len()] });
+        }
+        if volume == 0 {
+            return Ok(());
+        }
+        let (address, shape) = self.extent::<T>(dataset_path)?;
+        if shape.len() != start.len() || start.iter().zip(count).zip(&shape).any(|((s, c), n)| s + c > *n) {
+            return Err(IoError::ShapeMismatch {
+                path: dataset_path.into(),
+                expected: shape.clone(),
+                actual: start.iter().zip(count).map(|(s, c)| s + c).collect(),
+            });
+        }
+        let rank = shape.len();
+        // the first axis of the run: the last axis, moved outward over each axis the box spans whole
+        let mut run_axis = rank - 1;
+        while run_axis > 0 && start[run_axis] == 0 && count[run_axis] == shape[run_axis] {
+            run_axis -= 1;
+        }
+        let run: usize = count[run_axis..].iter().product();
+        let stride: Vec<usize> = (0..rank).map(|ax| shape[ax + 1..].iter().product()).collect();
+        let size = std::mem::size_of::<T>();
+        // the native bytes of the box's values
+        let raw = unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), std::mem::size_of_val(data)) };
+        let mut index = vec![0usize; run_axis];
+        for chunk in raw.chunks_exact(run * size) {
+            let first: usize = (0..run_axis).map(|ax| (start[ax] + index[ax]) * stride[ax]).sum::<usize>() + start[run_axis] * stride[run_axis];
+            self.file.write_all_at(chunk, address + (first * size) as u64)?;
+            self.bytes += chunk.len() as u64;
+            for ax in (0..run_axis).rev() {
+                index[ax] += 1;
+                if index[ax] < count[ax] {
+                    break;
+                }
+                index[ax] = 0;
+            }
+        }
+        Ok(())
+    }
+
+    /// the bytes this writer has put in the file
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes
+    }
+
+    /// force this process's writes to the storage device.
+    pub fn sync(&self) -> Result<()> {
+        Ok(self.file.sync_all()?)
     }
 }
 
@@ -336,6 +507,93 @@ mod tests {
         let hydro = read_group(&target, "level_0/hydro").unwrap();
         assert_eq!(hydro.datasets.len(), 1);
         assert_eq!(hydro.datasets[0].name, "rho");
+    }
+
+    /// the values of a `shape` dataset, each element its row-major index plus `base`
+    fn ramp<T: From<u16>>(volume: usize, base: u16) -> Vec<T> {
+        (0..volume).map(|ii| T::from(ii as u16 + base)).collect()
+    }
+
+    /// the row-major values of the box `start` x `count` cut from `whole` of `shape`
+    fn cut<T: Copy>(whole: &[T], shape: &[usize; 3], start: &[usize; 3], count: &[usize; 3]) -> Vec<T> {
+        let mut out = Vec::new();
+        for kk in start[0]..start[0] + count[0] {
+            for jj in start[1]..start[1] + count[1] {
+                for ii in start[2]..start[2] + count[2] {
+                    out.push(whole[(kk * shape[1] + jj) * shape[2] + ii]);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn owner_writers_fill_a_sealed_file_to_the_values_the_stream_writes() {
+        let dir = scratch("owners");
+        let target = dir.join("field.h5");
+        let shape = [5usize, 4, 6];
+        let volume: usize = shape.iter().product();
+        let wide: Vec<f64> = ramp(volume, 1);
+        let narrow: Vec<f32> = ramp(volume, 7);
+        // boxes that tile the dataset unevenly: one spanning the two trailing axes whole, one
+        // spanning the last axis whole, and two that split the last axis
+        let boxes: [([usize; 3], [usize; 3]); 4] = [
+            ([0, 0, 0], [2, 4, 6]),
+            ([2, 0, 0], [3, 1, 6]),
+            ([2, 1, 0], [3, 3, 2]),
+            ([2, 1, 2], [3, 3, 4]),
+        ];
+        assert_eq!(boxes.iter().map(|(_, c)| c.iter().product::<usize>()).sum::<usize>(), volume, "the boxes cover the dataset once");
+
+        let stream = Hdf5Stream::create_shared(&target).unwrap();
+        stream.write_tree(&Tree::new("").with_attr("time", 0.25f64)).unwrap();
+        stream.declare::<f64>("level_0/fields", "wide", &shape).unwrap();
+        stream.declare::<f32>("level_0/fields", "narrow", &shape).unwrap();
+        let sealed = stream.seal().unwrap();
+        let temporary = shared_temporary_name(&target).unwrap();
+        assert!(temporary.exists() && !target.exists(), "a sealed file keeps its temporary name");
+
+        // two writers, each its own handle on the sealed file, the boxes dealt between them
+        let mut writers = [OwnerWriter::open(&temporary).unwrap(), OwnerWriter::open(&temporary).unwrap()];
+        for (nn, (start, count)) in boxes.iter().enumerate() {
+            let writer = &mut writers[nn % 2];
+            writer.write_slab("level_0/fields/wide", start, count, &cut(&wide, &shape, start, count)).unwrap();
+            writer.write_slab("level_0/fields/narrow", start, count, &cut(&narrow, &shape, start, count)).unwrap();
+        }
+        assert_eq!(writers.iter().map(OwnerWriter::bytes_written).sum::<u64>(), (volume * 12) as u64);
+        for writer in &writers {
+            writer.sync().unwrap();
+        }
+        assert!(matches!(
+            writers[0].write_slab("level_0/fields/wide", &[0, 0, 0], &[1, 1, 1], &[1.0f32]),
+            Err(IoError::TypeMismatch { .. })
+        ));
+        assert!(matches!(
+            writers[0].write_slab("level_0/fields/wide", &[4, 0, 0], &[2, 1, 1], &[1.0f64, 2.0]),
+            Err(IoError::ShapeMismatch { .. })
+        ));
+        sealed.publish().unwrap();
+        assert!(target.exists() && !temporary.exists());
+
+        assert_eq!(read_slab::<f64>(&target, "level_0/fields/wide", &[0, 0, 0], &shape).unwrap(), wide);
+        assert_eq!(read_slab::<f32>(&target, "level_0/fields/narrow", &[0, 0, 0], &shape).unwrap(), narrow);
+        let attrs = read_attrs(&target, "").unwrap();
+        assert!(attrs.iter().any(|(name, value)| name == "time" && matches!(value, Attr::F64(v) if *v == 0.25)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sealed_file_dropped_before_its_publication_leaves_nothing() {
+        let dir = scratch("sealed_drop");
+        let target = dir.join("field.h5");
+        let stream = Hdf5Stream::create_shared(&target).unwrap();
+        stream.declare::<f64>("level_0", "rho", &[3, 3]).unwrap();
+        let sealed = stream.seal().unwrap();
+        let temporary = shared_temporary_name(&target).unwrap();
+        assert!(temporary.exists());
+        drop(sealed);
+        assert!(!temporary.exists() && !target.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

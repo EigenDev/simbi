@@ -11,6 +11,12 @@
 // open result to every worker, CheckpointClose carries the ledger's verdict
 // and the publish result.
 //
+// with `CheckpointWriters::Owners` the coordinator closes the declared file under a temporary
+// name every worker derives, and every worker writes the boxes of its own tiles at the
+// datasets' byte addresses: no field value crosses the fabric. each worker keeps the ledger of
+// its own tiles and votes its completeness after forcing its writes to storage; the coordinator
+// names the file once every vote is in and positive.
+//
 // usage:
 //  distributed_checkpoint::<R, D, DOF, Mem, L>(&mut fabric, &plan, &placement, &identity,
 //      &level, &tile_ids, &CheckpointRequest { .. })?;
@@ -73,6 +79,17 @@ impl From<IoError> for CheckpointError {
     }
 }
 
+/// which workers put field values in the checkpoint file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CheckpointWriters {
+    /// the coordinator writes every block; the other workers send theirs under credit
+    #[default]
+    Coordinator,
+    /// every worker writes the boxes of its own tiles into the one file, which every worker
+    /// reaches at the same path
+    Owners,
+}
+
 /// what a worker writes and, for the gates, what it withholds or repeats.
 pub struct CheckpointRequest<'a> {
     pub path: &'a str,
@@ -86,6 +103,7 @@ pub struct CheckpointRequest<'a> {
     pub duplicate_first_block: bool,
     /// send every block and then vote against the close: the negative-vote gate
     pub vote_no: bool,
+    pub writers: CheckpointWriters,
 }
 
 /// a field scalar whose values a checkpoint block carries across the fabric, each in the bytes
@@ -325,6 +343,148 @@ fn admit_block<Sc: BlockScalar>(
     Ok(())
 }
 
+/// the fields of every tile this worker holds, written by this worker into the sealed file at
+/// the run's shared temporary name. each box is checked against the ledger of its tile before
+/// it is written: inside the tile's owned box for the dataset, apart from every box already
+/// written, within the ledger's capacity. returns whether every owned box of every tile this
+/// worker holds is written once and forced to storage.
+fn write_owned<R, const D: usize, const DOF: usize, Mem, Sc>(
+    plans: &[LevelPlan<'_, D>],
+    levels: &[LevelTiles<'_, D, DOF, Mem, Sc>],
+    req: &CheckpointRequest<'_>,
+) -> Result<bool, IoError>
+where
+    R: Regime<Sc, D>,
+    Mem: MemorySpace,
+    Sc: BlockScalar,
+{
+    let budget = req.budget;
+    let sealed = symbi_io::shared_temporary_name(std::path::Path::new(req.path))?;
+    let mut writer = symbi_io::OwnerWriter::open(&sealed)?;
+    let mut index = 0usize;
+    let mut complete = true;
+    for (li, (p, level)) in plans.iter().zip(levels).enumerate() {
+        if level.tiles.is_empty() {
+            continue;
+        }
+        let paths = dataset_paths::<R, D, DOF, Mem, _>(li, level.template());
+        let mut ledger = build_ledger::<R, D, DOF, Mem, Sc>(p.plan, &level.grid, level.template(), budget, p.origin);
+        for (tile, view) in p.tile_ids.iter().zip(&level.tiles) {
+            let entries = &mut ledger[tile.0 as usize];
+            let mut sink = |path: &str, start: &[usize], count: &[usize], data: &[Sc]| {
+                let this = index;
+                index += 1;
+                if req.drop_block == Some(this) {
+                    return Ok(());
+                }
+                let entry = paths
+                    .iter()
+                    .position(|declared| declared == path)
+                    .map(|di| &mut entries[di])
+                    .expect("the walker names a declared dataset");
+                let repeats = if this == 0 && req.duplicate_first_block { 2 } else { 1 };
+                for _ in 0..repeats {
+                    let volume: usize = count.iter().product();
+                    if data.len() != volume || volume > budget || volume == 0 {
+                        return Err(IoError::Backend(format!("a box of {volume} cells carrying {} values for {tile:?}", data.len())));
+                    }
+                    if !entry.inside(start, count) {
+                        return Err(IoError::Backend(format!("a box outside the owned box of {tile:?}")));
+                    }
+                    if entry.overlaps_recorded(start, count) {
+                        return Err(IoError::Backend(format!("a box overlaps one already written for {tile:?}")));
+                    }
+                    if entry.boxes.len() >= entry.capacity {
+                        return Err(IoError::Backend(format!("more boxes than the ledger holds for {tile:?}")));
+                    }
+                    writer.write_slab(path, start, count, data)?;
+                    entry.boxes.push((start.to_vec(), count.to_vec()));
+                    entry.received += volume;
+                }
+                Ok(())
+            };
+            owned_blocks::<R, D, DOF, Mem, _>(li, view, &level.grid, budget, &mut sink)?;
+            complete &= entries.iter().all(Entry::complete);
+        }
+    }
+    writer.sync()?;
+    Ok(complete)
+}
+
+/// one checkpoint written by its owners: the coordinator seals the declared file, every worker
+/// fills the boxes of its own tiles, and the file takes its name once every worker's vote is in.
+fn owners_checkpoint<R, const D: usize, const DOF: usize, Mem, Sc, L>(
+    fabric: &mut Fabric<L>,
+    plans: &[LevelPlan<'_, D>],
+    identity: &PhysicsIdentity,
+    levels: &[LevelTiles<'_, D, DOF, Mem, Sc>],
+    req: &CheckpointRequest<'_>,
+    population: Option<&[crate::tracers::TracerSet<D>]>,
+    continuous: Option<&[crate::tracers::ContinuousTracerSet<D, Mem>]>,
+) -> Result<(), CheckpointError>
+where
+    R: Regime<Sc, D>,
+    Mem: MemorySpace,
+    Sc: BlockScalar,
+    L: Link,
+{
+    let workers = plans[0].placement.workers as usize;
+    if fabric.is_coordinator() {
+        let opened = CheckpointStream::open_shared::<R, D, DOF, Mem, _>(identity, levels, req.path, req.extras, req.budget, population, continuous)
+            .and_then(CheckpointStream::seal);
+        let ok = fabric.collective(OpKind::CheckpointOpen, u64::from(opened.is_ok()), req.deadline)?;
+        let sealed = opened?;
+        if ok == 0 {
+            return Err(CheckpointError::Refused("a worker could not begin the checkpoint".into()));
+        }
+        let written = write_owned::<R, D, DOF, Mem, Sc>(plans, levels, req);
+        let start = Instant::now();
+        while fabric.contributions_to_current() < workers - 1 {
+            fabric.service()?;
+            if let Some((from, _seq, _payload)) = fabric.staged_block() {
+                return Err(CheckpointError::Fabric(FabricError::protocol(from, "a block sent to a checkpoint its owners write")));
+            }
+            if start.elapsed() > req.deadline {
+                return Err(CheckpointError::Fabric(FabricError::Deadline {
+                    phase: symbi_fabric::Deadline::Checkpoint,
+                    peer: None,
+                    epoch: None,
+                    pending: workers - 1 - fabric.contributions_to_current(),
+                }));
+            }
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        let complete = matches!(written, Ok(true));
+        let workers_ok = fabric.current_contributions_all_nonzero();
+        let published = complete && workers_ok && sealed.publish().is_ok();
+        let ok = fabric.collective(OpKind::CheckpointClose, u64::from(published), req.deadline)?;
+        if ok == 0 {
+            return Err(CheckpointError::Refused(match written {
+                Err(e) => format!("the coordinator's own boxes: {e}; no file was published"),
+                Ok(false) => "the coverage ledger is incomplete; no file was published".into(),
+                Ok(true) if !workers_ok => "a worker reported a failed write; no file was published".into(),
+                Ok(true) => "the checkpoint could not be published".into(),
+            }));
+        }
+        Ok(())
+    } else {
+        let ok = fabric.collective(OpKind::CheckpointOpen, 1, req.deadline)?;
+        if ok == 0 {
+            return Err(CheckpointError::Refused("the coordinator could not open the checkpoint".into()));
+        }
+        let written = write_owned::<R, D, DOF, Mem, Sc>(plans, levels, req);
+        let vote = matches!(written, Ok(true)) && !req.vote_no;
+        let ok = fabric.collective(OpKind::CheckpointClose, u64::from(vote), req.deadline)?;
+        if ok == 0 {
+            return Err(CheckpointError::Refused(match written {
+                Err(e) => format!("this worker's boxes: {e}; the checkpoint was not published"),
+                Ok(_) => "the checkpoint was not published".into(),
+            }));
+        }
+        Ok(())
+    }
+}
+
 /// one level of a distributed checkpoint: the plan whose tiles partition it, their placement,
 /// and the whole-grid index of the plan's index origin (zero on the root; a fine level's plan
 /// indexes its patch from zero)
@@ -439,6 +599,9 @@ where
         }
         Some(sets)
     };
+    if req.writers == CheckpointWriters::Owners {
+        return owners_checkpoint::<R, D, DOF, Mem, Sc, L>(fabric, plans, identity, levels, req, population.as_deref(), continuous.as_deref());
+    }
     if fabric.is_coordinator() {
         let opened = CheckpointStream::open::<R, D, DOF, Mem, _>(
             identity,

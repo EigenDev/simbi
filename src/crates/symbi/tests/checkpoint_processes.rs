@@ -38,7 +38,7 @@ use symbi_sim::checkpoint::{
     read_checkpoint_meta, write_partitioned_checkpoint_with_budget,
 };
 use symbi_sim::distributed_checkpoint::{
-    CheckpointRequest, block_credit_for, distributed_checkpoint,
+    CheckpointRequest, CheckpointWriters, block_credit_for, distributed_checkpoint,
 };
 use symbi_sim::phase_table::PhaseTable;
 use symbi_sim::plan_exchange::PlanExchange;
@@ -267,6 +267,7 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
     let duplicate = env_u64("W_DUP_WORKER") == Some(u64::from(me.0));
     let vote_no = env_u64("W_VOTE_NO_WORKER") == Some(u64::from(me.0));
     let stall = env_u64("W_STALL_WORKER") == Some(u64::from(me.0));
+    let writers = if env_u64("W_CKPT_OWNERS") == Some(1) { CheckpointWriters::Owners } else { CheckpointWriters::Coordinator };
     let mut stores: Vec<&mut Store> = Vec::new();
     let mut kernels: Vec<&Kern> = Vec::new();
     for (s, k) in built.iter_mut() {
@@ -289,7 +290,7 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
             }
             if stall {
                 println!("CKPT");
-                std::thread::sleep(Duration::from_secs(60));
+                std::thread::sleep(Duration::from_millis(env_u64("W_STALL_MS").unwrap_or(60_000)));
             }
             let level = LevelTiles {
                 tiles: sh
@@ -308,6 +309,7 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
                 drop_block,
                 duplicate_first_block: duplicate,
                 vote_no,
+                writers,
             };
             let before = fabric.buffer_bytes();
             distributed_checkpoint::<Newtonian, 2, 2, HostMemory, _, _>(
@@ -816,5 +818,226 @@ fn a_negative_close_vote_after_complete_data_publishes_nothing() {
         outcomes[0].stderr
     );
     assert!(!dir.join("ckpt.h5").exists(), "a file was published");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// the checkpoint environment of a run whose workers each write their own tiles' boxes
+fn owners_env(dir: &Path) -> Vec<(&'static str, String)> {
+    let mut env = ckpt_env(dir);
+    env.push(("W_CKPT_OWNERS", "1".into()));
+    env
+}
+
+/// the temporary the workers of an owner-written checkpoint share
+fn owners_temporary(dir: &Path) -> PathBuf {
+    symbi_io::shared_temporary_name(&dir.join("ckpt.h5")).unwrap()
+}
+
+/// the reference state at the checkpoint step written by the one-process partitioned writer
+fn reference_file(dir: &Path, arm: &Arm) -> PathBuf {
+    let at_six = reference(arm, CKPT_STEP);
+    let partition = arm.partition();
+    let level = LevelTiles {
+        tiles: (0..partition.n_tiles())
+            .map(|f| {
+                let ext = partition.tile_extents(unflatten(f, partition.counts()));
+                TileView { state: &*at_six[f].0, offset: [ext[0].0 as isize, ext[1].0 as isize] }
+            })
+            .collect(),
+        grid: whole_grid(),
+        header: None,
+    };
+    let ref_path = dir.join("reference.h5");
+    write_partitioned_checkpoint_with_budget::<Newtonian, 2, 2, HostMemory, _>(
+        &PhysicsIdentity::of(&at_six[0].0),
+        &[level],
+        ref_path.to_str().unwrap(),
+        &Metadata::new(),
+        BUDGET,
+    )
+    .unwrap();
+    ref_path
+}
+
+/// three workers of two ragged tiles each write their own boxes into the one file at step 6:
+/// it equals the partitioned writer's file for the reference state, group by group and value by
+/// value, the shared temporary is gone, and the workers finish the run bitwise against the
+/// reference.
+#[test]
+fn three_workers_each_write_their_own_tiles_into_the_reference_checkpoint() {
+    let test = "three_workers_each_write_their_own_tiles_into_the_reference_checkpoint";
+    if in_worker_role() {
+        worker_main(test);
+    }
+    let dir = scratch(test, "owners");
+    let arm = ragged_three();
+    let outcomes = run_arm(test, &dir, &arm, &owners_env(&dir));
+    assert_all_ok(&outcomes);
+    assert!(!owners_temporary(&dir).exists(), "the shared temporary outlived the publication");
+    let got = Hdf5Backend.read(&dir.join("ckpt.h5")).unwrap();
+    let want = Hdf5Backend.read(&reference_file(&dir, &arm)).unwrap();
+    assert_trees_equal(&got, &want, "");
+    assert_tiles_match(&outcomes, &reference(&arm, STEPS), "after the checkpoint");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// the file three workers wrote box by box, restarted onto two workers of an even partition,
+/// continues to the state the uninterrupted reference reaches at step 12.
+#[test]
+fn an_owner_written_file_restarts_onto_another_partition_bitwise() {
+    let test = "an_owner_written_file_restarts_onto_another_partition_bitwise";
+    if in_worker_role() {
+        worker_main(test);
+    }
+    let dir = scratch(test, "owners_restart");
+    let writers = run_arm(test, &dir, &ragged_three(), &owners_env(&dir));
+    assert_all_ok(&writers);
+    let file = dir.join("ckpt.h5");
+    assert!(file.exists());
+    let restarted = run_arm(test, &dir, &even(), &[("W_RESTART_FROM", file.to_string_lossy().into_owned())]);
+    assert_all_ok(&restarted);
+    assert_tiles_match(&restarted, &reference(&even(), STEPS), "restarted");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// worker 1 withholds one of its own boxes: its ledger is incomplete, it votes against the
+/// close, and neither the file nor the temporary remains.
+#[test]
+fn an_owner_that_withholds_a_box_leaves_no_file() {
+    let test = "an_owner_that_withholds_a_box_leaves_no_file";
+    if in_worker_role() {
+        worker_main(test);
+    }
+    let dir = scratch(test, "owners_drop");
+    let mut env = owners_env(&dir);
+    env.push(("W_DROP_WORKER", "1".into()));
+    env.push(("W_DROP_BLOCK", "2".into()));
+    let outcomes = run_arm(test, &dir, &ragged_three(), &env);
+    for (ii, o) in outcomes.iter().enumerate() {
+        assert_ne!(o.code, Some(0), "worker {ii} exited zero:\n{}", o.stderr);
+    }
+    assert!(outcomes[0].stderr.contains("a worker reported a failed write"), "{}", outcomes[0].stderr);
+    assert!(!dir.join("ckpt.h5").exists(), "a file was published");
+    assert!(!owners_temporary(&dir).exists(), "the temporary outlived the refusal");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// worker 1 writes its first box twice: the second is refused by its own ledger before any
+/// byte of it is written, and nothing is published.
+#[test]
+fn an_owner_that_repeats_a_box_is_refused_by_its_own_ledger() {
+    let test = "an_owner_that_repeats_a_box_is_refused_by_its_own_ledger";
+    if in_worker_role() {
+        worker_main(test);
+    }
+    let dir = scratch(test, "owners_dup");
+    let mut env = owners_env(&dir);
+    env.push(("W_DUP_WORKER", "1".into()));
+    let outcomes = run_arm(test, &dir, &ragged_three(), &env);
+    for (ii, o) in outcomes.iter().enumerate() {
+        assert_ne!(o.code, Some(0), "worker {ii} exited zero:\n{}", o.stderr);
+    }
+    assert!(outcomes[1].stderr.contains("overlaps one already written"), "{}", outcomes[1].stderr);
+    assert!(!dir.join("ckpt.h5").exists(), "a file was published");
+    assert!(!owners_temporary(&dir).exists(), "the temporary outlived the refusal");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// every box is written, then worker 1 votes against the close: nothing is published.
+#[test]
+fn an_owner_voting_against_the_close_publishes_nothing() {
+    let test = "an_owner_voting_against_the_close_publishes_nothing";
+    if in_worker_role() {
+        worker_main(test);
+    }
+    let dir = scratch(test, "owners_vote");
+    let mut env = owners_env(&dir);
+    env.push(("W_VOTE_NO_WORKER", "1".into()));
+    let outcomes = run_arm(test, &dir, &ragged_three(), &env);
+    for (ii, o) in outcomes.iter().enumerate() {
+        assert_ne!(o.code, Some(0), "worker {ii} exited zero:\n{}", o.stderr);
+    }
+    assert!(outcomes[0].stderr.contains("a worker reported a failed write"), "{}", outcomes[0].stderr);
+    assert!(!dir.join("ckpt.h5").exists(), "a file was published");
+    assert!(!owners_temporary(&dir).exists(), "the temporary outlived the refusal");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// worker 1 is killed at the checkpoint step, before it writes a box. the coordinator has
+/// sealed the file and filled its own boxes; it ends on the lost worker, publishes nothing and
+/// removes the partly filled temporary.
+#[test]
+fn an_owner_killed_at_the_checkpoint_leaves_the_partly_filled_file_unnamed() {
+    let test = "an_owner_killed_at_the_checkpoint_leaves_the_partly_filled_file_unnamed";
+    if in_worker_role() {
+        worker_main(test);
+    }
+    let dir = scratch(test, "owners_kill");
+    let mut env = owners_env(&dir);
+    env.push(("W_STALL_WORKER", "1".into()));
+    env.push(("W_CKPT_DEADLINE_MS", "2000".into()));
+    let arm = even();
+    let coord = dir.join("rendezvous");
+    let a = spawn(test, 0, &arm, &coord, &dir, &env);
+    let mut b = spawn(test, 1, &arm, &coord, &dir, &env);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = b.stdout.read_line(&mut line).unwrap();
+        if n == 0 || line.trim_end().ends_with("CKPT") {
+            break;
+        }
+    }
+    b.child.kill().unwrap();
+    let outcomes = collect(vec![a, b]);
+    assert_ne!(outcomes[0].code, Some(0), "the coordinator exited zero:\n{}", outcomes[0].stderr);
+    assert!(!dir.join("ckpt.h5").exists(), "a file was published");
+    assert!(!owners_temporary(&dir).exists(), "the temporary outlived the coordinator's failure");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// the coordinator is killed after it sealed the file, while worker 1 has yet to write: the
+/// file is on disk with its headers and unfilled field regions, under the temporary's name
+/// alone, which carries no checkpoint extension. worker 1 ends on the lost coordinator. a
+/// later run in the same directory replaces the stale temporary and publishes the reference
+/// file.
+#[test]
+fn a_coordinator_killed_after_sealing_leaves_only_the_temporary_and_a_later_run_replaces_it() {
+    let test = "a_coordinator_killed_after_sealing_leaves_only_the_temporary_and_a_later_run_replaces_it";
+    if in_worker_role() {
+        worker_main(test);
+    }
+    let dir = scratch(test, "owners_kill_coordinator");
+    let mut env = owners_env(&dir);
+    env.push(("W_STALL_WORKER", "1".into()));
+    // worker 1 holds off its write long enough for the coordinator to seal and be killed
+    env.push(("W_STALL_MS", "4000".into()));
+    env.push(("W_CKPT_DEADLINE_MS", "2000".into()));
+    let arm = even();
+    let coord = dir.join("rendezvous");
+    let mut a = spawn(test, 0, &arm, &coord, &dir, &env);
+    let b = spawn(test, 1, &arm, &coord, &dir, &env);
+    let temporary = owners_temporary(&dir);
+    let start = Instant::now();
+    // the sealed file is closed once its headers read back
+    while symbi_io::read_attrs(&temporary, "").is_err() {
+        assert!(start.elapsed() < WATCHDOG, "the coordinator never sealed the file");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    a.child.kill().unwrap();
+    let outcomes = collect(vec![a, b]);
+    assert_ne!(outcomes[1].code, Some(0), "worker 1 exited zero:\n{}", outcomes[1].stderr);
+    assert!(!dir.join("ckpt.h5").exists(), "a file was published");
+    assert!(temporary.exists(), "the killed coordinator's temporary is the premise of this gate");
+    assert_ne!(temporary.extension().and_then(|e| e.to_str()), Some("h5"));
+    assert!(temporary.file_name().unwrap().to_string_lossy().starts_with('.'));
+
+    let _ = std::fs::remove_file(&coord);
+    let outcomes = run_arm(test, &dir, &arm, &owners_env(&dir));
+    assert_all_ok(&outcomes);
+    assert!(!temporary.exists());
+    let got = Hdf5Backend.read(&dir.join("ckpt.h5")).unwrap();
+    let want = Hdf5Backend.read(&reference_file(&dir, &arm)).unwrap();
+    assert_trees_equal(&got, &want, "");
     let _ = std::fs::remove_dir_all(&dir);
 }
