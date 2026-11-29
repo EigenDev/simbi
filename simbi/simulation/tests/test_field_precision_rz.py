@@ -425,7 +425,8 @@ def test_three_workers_hold_the_single_precision_plane_of_each_gas_fresh_and_res
     assert len(marks) == 2 and 2 < _clock(marks[0])[0] < _clock(marks[1])[0] < _clock(whole)[0], f"checkpoints at {[_clock(p) for p in marks]} of {_clock(whole)}"
     done = _go("launch", script, tmp_path / "launched", "--layout", str(layout), *FLAGS["f32"], gas=gas)
     total = CELLS[0] * CELLS[1]
-    assert _reports(done) == {worker: ("owned-cells", cells, cells, cells, total) for worker, cells in enumerate(OWNED)}, f"{gas}: the workers' seed reports {_reports(done)}\n{done.stderr[-2000:]}"
+    # a worker of these gases on this chart walks the whole grid's rows and keeps its own cells'
+    assert _reports(done) == {worker: ("whole-grid-iterator", total, total, cells, total) for worker, cells in enumerate(OWNED)}, f"{gas}: the workers' seed reports {_reports(done)}\n{done.stderr[-2000:]}"
     _same_gas(_opening(tmp_path / "launched"), _opening(out), gas, f"{gas}: the opening state of the workers against the whole plane's")
     _same_gas(_only(tmp_path / "launched", "*final*.h5"), whole, gas, f"{gas}: three workers of six uneven tiles against the whole plane")
     # the whole plane's checkpoint resumed on the workers, in the precision of its datasets
