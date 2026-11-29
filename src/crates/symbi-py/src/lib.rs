@@ -17741,10 +17741,25 @@ fn launch_worker(
     // a run outside the scope of the run, of the tiled march or of the launch is refused here,
     // under the name those checks give it after the seed, with no row of the initial state
     // asked of the config
-    validate_run(&cfg)
-        .and_then(|()| validate_tiled_march(&cfg))
-        .and_then(|()| launch_scope(&cfg, params.workers).map(|_| ()))
-        .map_err(PyRuntimeError::new_err)?;
+    validate_run(&cfg).map_err(PyRuntimeError::new_err)?;
+    if let Err(refusal) = validate_tiled_march(&cfg).and_then(|()| launch_scope(&cfg, params.workers).map(|_| ())) {
+        // a refusal the row's width decides comes first, as it does after the seed. the one row
+        // read for it is the first cell of the grid, of a config that states its cells, or the
+        // first row of the whole grid's iterator; a config that reduces values over the grid
+        // has no row before its workers agree, and takes the scope's name
+        let first = || -> PyResult<Option<Vec<f64>>> {
+            if reductions.is_some_and(|stages| !stages.is_none()) {
+                return Ok(None);
+            }
+            if let Some(cells) = prim_cells.filter(|cells| !cells.is_none()) {
+                let (_, row): (usize, Vec<f64>) = cells.call1((vec![0usize; cfg.dims], vec![1usize; cfg.dims]))?.extract()?;
+                return Ok(Some(row));
+            }
+            prim_gen.try_iter()?.next().map(|row| row?.extract()).transpose()
+        };
+        let by_row = first().ok().flatten().and_then(|row| validate_primitive_rows(&cfg, &[row]).and_then(|dof| validate_declared_target(&cfg, dof)).err());
+        return Err(PyRuntimeError::new_err(by_row.unwrap_or(refusal)));
+    }
     // one write, so the lines of concurrent workers sharing a stream stay whole
     {
         use std::io::Write;
