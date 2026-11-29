@@ -17037,7 +17037,7 @@ where
             let line = format!(
                 "SIMBI launch: worker={}/{} steps={} rejections={} compute={:.6}s collectives={:.6}s \
                  exchange={:.6}s callback={:.6}s march={:.6}s final_checkpoint={:.6}s checkpoint_audits={} \
-                 audit_faces={} audit_bytes={} checkpoint_audit={:.6}s\n",
+                 audit_faces={} audit_bytes={} checkpoint_audit={:.6}s rejections_raised={}\n",
                 launch.worker,
                 launch.workers,
                 report.steps,
@@ -17052,6 +17052,7 @@ where
                 audit.faces,
                 audit.wire_bytes,
                 audit.elapsed.as_secs_f64(),
+                report.rejections_raised,
             );
             let _ = std::io::stderr().write_all(line.as_bytes());
             if let Some(profile) = report.exchange_profile.as_ref() {

@@ -95,6 +95,8 @@ pub trait StageCollective {
 pub struct StageAgreement {
     /// a tile somewhere requested a retry: the step is rejected
     pub retry: bool,
+    /// this participant requested the retry, by a tile of its own or by a forced rejection
+    pub raised: bool,
     /// a tile somewhere was troubled, so the flags crossed the cuts
     pub exchanged: bool,
     /// local tiles with no trouble of their own that corrected for a neighbor's trouble at a cut
@@ -150,6 +152,7 @@ pub fn collective_stage<C: StageCollective>(cx: &mut C) -> Result<StageAgreement
         cx.set_freeze_streak(k, streak);
     }
     retry |= cx.forced_rejection();
+    let raised = retry;
     // the rejection is decided before this stage's halos move, so no halo is computed from a
     // rejected state
     let retry = cx.agree_retry(retry)?;
@@ -162,6 +165,7 @@ pub fn collective_stage<C: StageCollective>(cx: &mut C) -> Result<StageAgreement
     }
     Ok(StageAgreement {
         retry,
+        raised,
         exchanged,
         neighbor_corrections,
     })
@@ -317,9 +321,11 @@ mod tests {
             agreed,
             StageAgreement {
                 retry: true,
+                raised: false,
                 exchanged: true,
                 neighbor_corrections: 0
-            }
+            },
+            "a retry the other participants asked for is agreed and is theirs"
         );
         assert_eq!(cx.log, ["any false", "exchange", "any false", "any false"]);
     }
@@ -329,7 +335,7 @@ mod tests {
         let mut cx = Scripted::new(vec![0], vec![]);
         cx.forced = true;
         let agreed = collective_stage(&mut cx).unwrap();
-        assert!(agreed.retry);
+        assert!(agreed.retry && agreed.raised, "the forced rejection is this participant's own");
         assert_eq!(cx.log.last().map(String::as_str), Some("any true"));
         assert_eq!(
             cx.log[cx.log.len() - 2],
@@ -339,7 +345,8 @@ mod tests {
 
         let mut cx = Scripted::new(vec![0, 0], vec![]);
         cx.retries = vec![false, true];
-        assert!(collective_stage(&mut cx).unwrap().retry);
+        let agreed = collective_stage(&mut cx).unwrap();
+        assert!(agreed.retry && agreed.raised, "a tile's retry is this participant's own");
     }
 
     // a neighbor correction is a tile with no troubled cell of its own at the stage, marked or

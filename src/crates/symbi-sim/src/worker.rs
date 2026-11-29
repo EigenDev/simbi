@@ -107,6 +107,9 @@ pub struct WorkerReport {
     /// the root steps this march accepted
     pub steps: u64,
     pub rejections: u64,
+    /// the rejected stages this worker itself asked to retry, by a tile of its own or by a
+    /// forced rejection; `rejections` counts every agreed one
+    pub rejections_raised: u64,
     /// the physical time of the stores: the march's entry clock until a step is accepted
     pub time: f64,
     /// the accepted timestep of every step, in order
@@ -2546,6 +2549,7 @@ where
     report.recovery_stages_together += u64::from(level_stage.recovered_together);
     report.troubled_exchanges += u64::from(agreed.exchanged);
     report.neighbor_corrections += agreed.neighbor_corrections;
+    report.rejections_raised += u64::from(agreed.raised);
     Ok((agreed.retry, settled))
 }
 
