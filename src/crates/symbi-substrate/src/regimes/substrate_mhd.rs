@@ -76,7 +76,25 @@ fn host_scale_factor(coords: symbi_geometry::Geometry, ci: usize, pos: &[f64; 3]
 pub(crate) fn max_inv_physical_width<const D: usize>(
     geom: &symbi_sim::state::PartitionGeometry<D>,
 ) -> f64 {
-    let mut max_inv = 0.0f64;
+    corner_physical_widths(geom).into_iter().map(|width| 1.0 / width).fold(0.0, f64::max)
+}
+
+/// the narrowest physical cell width over the interior, `min_{cell, axis} h_a * dx_a`: the length
+/// an explicit diffusion step crosses. a cartesian grid returns its narrowest coordinate width,
+/// the (r, phi) disk the narrower of dr and its innermost arc, an (r, z) plane the narrower of
+/// dr and dz
+pub(crate) fn min_physical_width<const D: usize>(
+    geom: &symbi_sim::state::PartitionGeometry<D>,
+) -> f64 {
+    corner_physical_widths(geom).into_iter().fold(f64::INFINITY, f64::min)
+}
+
+/// the physical width `h_a * dx_a` of each axis in each of the `2^D` corner cells of the interior,
+/// where the scale factors of a diagonal metric take their extremes
+fn corner_physical_widths<const D: usize>(
+    geom: &symbi_sim::state::PartitionGeometry<D>,
+) -> Vec<f64> {
+    let mut widths = Vec::with_capacity(D << D);
     for corner in 0..(1usize << D) {
         let coord: [isize; D] = std::array::from_fn(|d| {
             let s = &geom.interior.spaces[d];
@@ -97,13 +115,10 @@ pub(crate) fn max_inv_physical_width<const D: usize>(
         }
         for d in 0..D {
             let h = host_scale_factor(geom.coords, geom.axes[d], &pos);
-            let iw = 1.0 / (h * geom.cell_width(coord, d));
-            if iw > max_inv {
-                max_inv = iw;
-            }
+            widths.push(h * geom.cell_width(coord, d));
         }
     }
-    max_inv
+    widths
 }
 
 /// refuse a Neumann or Robin face by name. the magnetized regimes carry no gradient-wall registry,

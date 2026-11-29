@@ -11,8 +11,8 @@
 // - a shear v_r = V sin(2 pi z) decays at nu k^2 with k = 2 pi at any radius of
 //   the annulus, as on the cartesian plane, and the free viscous timestep is
 //   0.1 dz^2 / nu at any radius. the same rows on the (r, phi) disk vary along
-//   an arc: their shear decays at nu (k / r)^2 and the isothermal disk's
-//   timestep reads min(dr, r dphi)
+//   an arc: their shear decays at nu (k / r)^2 and the disk's timestep reads
+//   min(dr, r dphi)
 // - an axial flow v_z = Omega r diffuses across radius: one application of
 //   the operator adds dt nu rho Omega / r to the axial momentum, the
 //   divergence (1/r) d(r nu rho dv_z/dr)/dr of the axisymmetric section, and
@@ -276,7 +276,7 @@ macro_rules! shear_run {
 }
 
 macro_rules! shear_decay_law {
-    ($name:ident, $regime:ty, $regime_value:expr, $eos:ty, $eos_value:expr, $seed:expr, $signal:expr, $disk_cap_reads_the_arc:expr) => {
+    ($name:ident, $regime:ty, $regime_value:expr, $eos:ty, $eos_value:expr, $seed:expr, $signal:expr) => {
         #[test]
         fn $name() {
             const NU_SHEAR: f64 = 0.05;
@@ -313,14 +313,12 @@ macro_rules! shear_decay_law {
                     assert!(rate(turned) < 0.05 * exact && rate(turned) > 0.0, "R0 = {r0}: the disk's shear decays at {:e} against the axial {exact:e}", rate(turned));
                     assert!((rate(turned) / (exact / (r * r)) - 1.0).abs() < 0.5, "R0 = {r0}: the disk's shear decays at {:e} against nu (k / r)^2 = {:e}", rate(turned), exact / (r * r));
                 }
-                if $disk_cap_reads_the_arc {
-                    // the narrower of the radial width and the innermost arc
-                    let arc = (r0 + 0.5 * dr) * dz;
-                    let width = dr.min(arc);
-                    let cap: f64 = 0.1 * width * width / NU_SHEAR;
-                    let hydro = CFL * width / $signal;
-                    assert!((disk_free / cap.min(hydro) - 1.0).abs() < 1.0e-12, "R0 = {r0}: the disk's step {disk_free:e} against the cap {cap:e} and the sound step {hydro:e}");
-                }
+                // the disk's cap reads the narrower of the radial width and the innermost arc
+                let arc = (r0 + 0.5 * dr) * dz;
+                let width = dr.min(arc);
+                let cap: f64 = 0.1 * width * width / NU_SHEAR;
+                let hydro = CFL * width / $signal;
+                assert!((disk_free / cap.min(hydro) - 1.0).abs() < 1.0e-12, "R0 = {r0}: the disk's step {disk_free:e} against the cap {cap:e} and the sound step {hydro:e}");
             }
         }
     };
@@ -336,5 +334,5 @@ fn isothermal_shear([_, s]: [f64; 2]) -> PrimG<f64, 2, IsoModel> {
     PrimG::isothermal(Density(1.0), Tensor::new([1.0e-3 * (2.0 * PI * s).sin(), 0.0]))
 }
 
-shear_decay_law!(a_shear_along_z_of_the_newtonian_gas_decays_at_nu_k_squared_at_any_radius, Newtonian, Newtonian, IdealGas<f64>, IdealGas { gamma: GAMMA }, shear, GAMMA.sqrt(), false);
-shear_decay_law!(a_shear_along_z_of_the_isothermal_gas_decays_at_nu_k_squared_at_any_radius, IsoNewtonian, IsoNewtonian, Isothermal<f64>, Isothermal { cs: 1.0 }, isothermal_shear, 1.0, true);
+shear_decay_law!(a_shear_along_z_of_the_newtonian_gas_decays_at_nu_k_squared_at_any_radius, Newtonian, Newtonian, IdealGas<f64>, IdealGas { gamma: GAMMA }, shear, GAMMA.sqrt());
+shear_decay_law!(a_shear_along_z_of_the_isothermal_gas_decays_at_nu_k_squared_at_any_radius, IsoNewtonian, IsoNewtonian, Isothermal<f64>, Isothermal { cs: 1.0 }, isothermal_shear, 1.0);

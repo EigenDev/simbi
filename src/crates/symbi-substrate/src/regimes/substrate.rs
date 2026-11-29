@@ -447,26 +447,10 @@ impl<Mem: MemorySpace + Sync, Sc: Scalar + OrderedNumeric, const D: usize, const
         };
         let dt = if nu_max > 0.0 {
             const C_VISC: f64 = 0.1;
-            // the diffusion cap uses the physical min cell size. cylindrical (R, phi)
-            // has a coordinate azimuthal width dphi, so its physical extent is R dphi,
-            // smallest at the inner edge — using the raw angle would leave the inner
-            // annulus under-resolved and unstable. cartesian widths are already
-            // physical.
-            let curvilinear =
-                sim.geom.coords == Geometry::Cylindrical || sim.geom.coords == Geometry::Spherical;
-            let min_dx = if symbi_geometry::is_compact_axial_plane(sim.geom.coords, DOF, &sim.geom.axes) {
-                // both widths of the (r, z) plane are lengths
-                sim.geom.dx[0].min(sim.geom.dx[1])
-            } else if curvilinear {
-                // h2 = the radial coordinate on both curvilinear charts, so the x2
-                // physical width is r*dx2, smallest at the inner edge.
-                let dr = sim.geom.dx[0];
-                // the innermost cell centroid, at whole-grid index index_offset
-                let r_min = sim.geom.x_lo[0] + (sim.geom.index_offset[0] as f64 + 0.5) * dr;
-                dr.min((r_min * sim.geom.dx[1]).abs())
-            } else {
-                sim.geom.dx.iter().copied().fold(f64::INFINITY, f64::min)
-            };
+            // the diffusion cap reads the narrowest physical cell width, the coordinate width
+            // of each grid axis times its scale factor: the arc r dphi of the disk's innermost
+            // ring, a length on every axis of a cartesian grid and of the (r, z) plane
+            let min_dx = super::substrate_mhd::min_physical_width(&sim.geom);
             dt_hydro.min(C_VISC * min_dx * min_dx / nu_max)
         } else {
             dt_hydro

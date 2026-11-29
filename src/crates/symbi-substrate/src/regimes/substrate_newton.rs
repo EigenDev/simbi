@@ -760,7 +760,8 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
         );
         // the parabolic viscous cap: an explicit momentum-diffusion step is stable for
         // dt <= C_visc dx^2 / nu (C_visc = 0.1 below the ~0.21 von-Neumann limit of the 4/3 normal
-        // stress). cartesian 2D only, so the coordinate dx is the physical cell width. inert inviscid.
+        // stress), dx the narrowest physical cell width: an arc r dphi on the disk, a length on every
+        // axis of a cartesian grid and of the (r, z) plane. inert inviscid.
         // alpha: nu grows with radius and with the local cs^2, so the cap bounds it
         // by the largest sound speed at the slowest orbit (adiabatic_alpha_nu_max).
         let nu_max = if self.azimuthal_shear.is_some() {
@@ -776,7 +777,7 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
         };
         let dt = if nu_max > 0.0 {
             const C_VISC: f64 = 0.1;
-            let min_dx = sim.geom.dx.iter().copied().fold(f64::INFINITY, f64::min);
+            let min_dx = super::substrate_mhd::min_physical_width(&sim.geom);
             dt.min(C_VISC * min_dx * min_dx / nu_max)
         } else {
             dt
