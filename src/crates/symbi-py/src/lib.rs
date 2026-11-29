@@ -11283,6 +11283,16 @@ fn checkpoint_writers() -> Result<symbi_sim::distributed_checkpoint::CheckpointW
     }
 }
 
+/// the closing line of a worker whose checkpoints its owners wrote: the positional writes it
+/// issued and the field bytes they carried, summed over every checkpoint of the launch
+fn owner_writes_line(worker: usize, workers: usize) -> Option<String> {
+    use symbi_sim::distributed_checkpoint::{CheckpointWriters, owner_write_totals};
+    (checkpoint_writers() == Ok(CheckpointWriters::Owners)).then(|| {
+        let (writes, bytes) = owner_write_totals();
+        format!("SIMBI launch checkpoint writers: worker={worker}/{workers} mode=owners positional_writes={writes} payload_bytes={bytes}\n")
+    })
+}
+
 fn validate_run(cfg: &Config) -> Result<(), String> {
     validate_porous_body_overlaps(&cfg.bodies)?;
     // the relativistic regimes carry no immersed-body operator: their kernel sets have no body
@@ -17070,6 +17080,9 @@ where
                 report.rejections_raised,
             );
             let _ = std::io::stderr().write_all(line.as_bytes());
+            if let Some(line) = owner_writes_line(launch.worker, launch.workers) {
+                let _ = std::io::stderr().write_all(line.as_bytes());
+            }
             if let Some(profile) = report.exchange_profile.as_ref() {
                 let mut lines = String::new();
                 for (part, axes) in symbi_sim::plan_exchange::PROFILE_PARTS.iter().zip(&profile.parts) {
@@ -17436,6 +17449,9 @@ where
                 stats.halo_payload_bytes_sent,
             );
             let _ = std::io::stderr().write_all(lines.as_bytes());
+            if let Some(line) = owner_writes_line(launch.worker, launch.workers) {
+                let _ = std::io::stderr().write_all(line.as_bytes());
+            }
         }
         Ok((report.steps, report.time, report.halt))
     })();

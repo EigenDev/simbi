@@ -249,12 +249,13 @@ pub struct OwnerWriter {
     /// per dataset path: stored element, byte address and shape
     extents: std::collections::HashMap<String, (crate::tree::DType, u64, Vec<usize>)>,
     bytes: u64,
+    writes: u64,
 }
 
 impl OwnerWriter {
     pub fn open(sealed: &Path) -> Result<Self> {
         let file = std::fs::OpenOptions::new().write(true).open(sealed)?;
-        Ok(Self { path: sealed.to_path_buf(), file, extents: std::collections::HashMap::new(), bytes: 0 })
+        Ok(Self { path: sealed.to_path_buf(), file, extents: std::collections::HashMap::new(), bytes: 0, writes: 0 })
     }
 
     /// the byte address and shape of a dataset, read from its header once; the dataset must be
@@ -315,6 +316,7 @@ impl OwnerWriter {
             let first: usize = (0..run_axis).map(|ax| (start[ax] + index[ax]) * stride[ax]).sum::<usize>() + start[run_axis] * stride[run_axis];
             self.file.write_all_at(chunk, address + (first * size) as u64)?;
             self.bytes += chunk.len() as u64;
+            self.writes += 1;
             for ax in (0..run_axis).rev() {
                 index[ax] += 1;
                 if index[ax] < count[ax] {
@@ -329,6 +331,11 @@ impl OwnerWriter {
     /// the bytes this writer has put in the file
     pub fn bytes_written(&self) -> u64 {
         self.bytes
+    }
+
+    /// the positional writes this writer has issued: one per run of contiguous bytes
+    pub fn writes(&self) -> u64 {
+        self.writes
     }
 
     /// force this process's writes to the storage device.
@@ -561,6 +568,9 @@ mod tests {
             writer.write_slab("level_0/fields/narrow", start, count, &cut(&narrow, &shape, start, count)).unwrap();
         }
         assert_eq!(writers.iter().map(OwnerWriter::bytes_written).sum::<u64>(), (volume * 12) as u64);
+        // per dataset: one run for the box spanning both trailing axes, three rows of the box
+        // spanning the last axis, and nine rows for each of the two boxes that split it
+        assert_eq!(writers.iter().map(OwnerWriter::writes).sum::<u64>(), 2 * (1 + 3 + 9 + 9));
         for writer in &writers {
             writer.sync().unwrap();
         }

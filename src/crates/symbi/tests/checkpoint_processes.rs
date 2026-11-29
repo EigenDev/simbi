@@ -25,7 +25,7 @@ use symbi::sim::decomp::{
 use symbi::sim::state::*;
 use symbi_algebra::Tensor;
 use symbi_fabric::rendezvous::{Identity, Rendezvous, connect};
-use symbi_fabric::{Digest, WorkerId};
+use symbi_fabric::{Digest, OpKind, WorkerId};
 use symbi_geometry::Cartesian;
 use symbi_hydro::eos::IdealGas;
 use symbi_hydro::newtonian::Newtonian;
@@ -34,7 +34,7 @@ use symbi_hydro::state::Prim;
 use symbi_io::{Hdf5Backend, IoBackend, Metadata, TreeBuf};
 use symbi_sim::atlas::{ExchangePlan, Placement, TileId};
 use symbi_sim::checkpoint::{
-    GlobalGrid, LevelTiles, PhysicsIdentity, TileView, load_partitioned_level,
+    GlobalGrid, LevelTiles, PhysicsIdentity, TileView, load_partitioned_level, owned_blocks,
     read_checkpoint_meta, write_partitioned_checkpoint_with_budget,
 };
 use symbi_sim::distributed_checkpoint::{
@@ -267,6 +267,11 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
     let duplicate = env_u64("W_DUP_WORKER") == Some(u64::from(me.0));
     let vote_no = env_u64("W_VOTE_NO_WORKER") == Some(u64::from(me.0));
     let stall = env_u64("W_STALL_WORKER") == Some(u64::from(me.0));
+    let partial = if env_u64("W_PARTIAL_WORKER") == Some(u64::from(me.0)) {
+        env_u64("W_PARTIAL_BOXES").map(|b| b as usize)
+    } else {
+        None
+    };
     let writers = if env_u64("W_CKPT_OWNERS") == Some(1) { CheckpointWriters::Owners } else { CheckpointWriters::Coordinator };
     let mut stores: Vec<&mut Store> = Vec::new();
     let mut kernels: Vec<&Kern> = Vec::new();
@@ -301,6 +306,31 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
                 grid: grid.clone(),
                 header: None,
             };
+            if let Some(boxes) = partial {
+                // this worker joins the open vote, writes the first `boxes` boxes of its own
+                // tiles into the sealed file, forces them to storage, and holds short of its
+                // close vote
+                let opened = fabric
+                    .collective(OpKind::CheckpointOpen, 1, ckpt_deadline)
+                    .map_err(|e| WorkerError::Checkpoint(e.to_string()))?;
+                assert_eq!(opened, 1, "the coordinator sealed no file");
+                let sealed = symbi_io::shared_temporary_name(Path::new(&ckpt_path)).unwrap();
+                let mut writer = symbi_io::OwnerWriter::open(&sealed).unwrap();
+                let mut walked = 0usize;
+                for view in &level.tiles {
+                    owned_blocks::<Newtonian, 2, 2, HostMemory, _>(0, view, &level.grid, BUDGET, &mut |path, start, count, data| {
+                        if walked < boxes {
+                            writer.write_slab(path, start, count, data)?;
+                        }
+                        walked += 1;
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+                writer.sync().unwrap();
+                println!("PARTIAL boxes={} of={walked} bytes={}", boxes.min(walked), writer.bytes_written());
+                std::thread::sleep(Duration::from_secs(60));
+            }
             let req = CheckpointRequest {
                 path: &ckpt_path,
                 extras: &extras,
@@ -391,6 +421,11 @@ fn in_worker_role() -> bool {
     std::env::var(ROLE).is_ok()
 }
 
+/// held while this process has a checkpoint open for writing and while it starts a child. a
+/// child started in that window would inherit the open file and hold its lock for the child's
+/// whole life, against this process's next read of the file.
+static OPEN_FOR_WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Spawned {
     child: Child,
     stderr: std::process::ChildStderr,
@@ -427,7 +462,10 @@ fn spawn(
     for (k, v) in extra {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().unwrap();
+    let mut child = {
+        let _alone = OPEN_FOR_WRITING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        cmd.spawn().unwrap()
+    };
     let stderr = child.stderr.take().unwrap();
     let stdout = BufReader::new(child.stdout.take().unwrap());
     Spawned {
@@ -673,14 +711,17 @@ fn two_workers_write_the_reference_checkpoint() {
         header: None,
     };
     let ref_path = dir.join("reference.h5");
-    write_partitioned_checkpoint_with_budget::<Newtonian, 2, 2, HostMemory, _>(
-        &PhysicsIdentity::of(&at_six[0].0),
-        &[level],
-        ref_path.to_str().unwrap(),
-        &Metadata::new(),
-        BUDGET,
-    )
-    .unwrap();
+    {
+        let _alone = OPEN_FOR_WRITING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        write_partitioned_checkpoint_with_budget::<Newtonian, 2, 2, HostMemory, _>(
+            &PhysicsIdentity::of(&at_six[0].0),
+            &[level],
+            ref_path.to_str().unwrap(),
+            &Metadata::new(),
+            BUDGET,
+        )
+        .unwrap();
+    }
     let got = Hdf5Backend.read(&dir.join("ckpt.h5")).unwrap();
     let want = Hdf5Backend.read(&ref_path).unwrap();
     assert_trees_equal(&got, &want, "");
@@ -848,14 +889,17 @@ fn reference_file(dir: &Path, arm: &Arm) -> PathBuf {
         header: None,
     };
     let ref_path = dir.join("reference.h5");
-    write_partitioned_checkpoint_with_budget::<Newtonian, 2, 2, HostMemory, _>(
-        &PhysicsIdentity::of(&at_six[0].0),
-        &[level],
-        ref_path.to_str().unwrap(),
-        &Metadata::new(),
-        BUDGET,
-    )
-    .unwrap();
+    {
+        let _alone = OPEN_FOR_WRITING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        write_partitioned_checkpoint_with_budget::<Newtonian, 2, 2, HostMemory, _>(
+            &PhysicsIdentity::of(&at_six[0].0),
+            &[level],
+            ref_path.to_str().unwrap(),
+            &Metadata::new(),
+            BUDGET,
+        )
+        .unwrap();
+    }
     ref_path
 }
 
@@ -1019,9 +1063,18 @@ fn a_coordinator_killed_after_sealing_leaves_only_the_temporary_and_a_later_run_
     let b = spawn(test, 1, &arm, &coord, &dir, &env);
     let temporary = owners_temporary(&dir);
     let start = Instant::now();
-    // the sealed file is closed once its headers read back
-    while symbi_io::read_attrs(&temporary, "").is_err() {
-        assert!(start.elapsed() < WATCHDOG, "the coordinator never sealed the file");
+    // the sealed file is closed once its headers read back. the coordinator takes the file's
+    // lock as it creates it and writes the format signature under that lock, so a read attempted
+    // once the signature is on disk leaves the creation undisturbed
+    loop {
+        let mut signature = [0u8; 8];
+        let signed = std::fs::File::open(&temporary).and_then(|mut f| f.read_exact(&mut signature)).is_ok() && signature == *b"\x89HDF\r\n\x1a\n";
+        let unread = match signed.then(|| symbi_io::read_attrs(&temporary, "")) {
+            Some(Ok(_)) => break,
+            Some(Err(e)) => e.to_string(),
+            None => "the format signature is absent".into(),
+        };
+        assert!(start.elapsed() < WATCHDOG, "the coordinator never sealed the file: {unread}; on disk: {}", temporary.exists());
         std::thread::sleep(Duration::from_millis(5));
     }
     a.child.kill().unwrap();
@@ -1039,5 +1092,77 @@ fn a_coordinator_killed_after_sealing_leaves_only_the_temporary_and_a_later_run_
     let got = Hdf5Backend.read(&dir.join("ckpt.h5")).unwrap();
     let want = Hdf5Backend.read(&reference_file(&dir, &arm)).unwrap();
     assert_trees_equal(&got, &want, "");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// a worker interrupted between two of its own boxes leaves the scientist the checkpoint they
+/// had. a checkpoint of step 3 is published under the name; the checkpoint of step 6 then
+/// starts under the same name, worker 1 joins the open vote, writes three of its boxes into the
+/// sealed file, forces them to storage and is killed before its close vote. the published file
+/// keeps every byte, reads, and restarts onto three ragged tiles to the reference end state;
+/// the shared temporary is gone. the retried checkpoint of step 6 replaces the file with the
+/// reference one, which restarts to the same end state.
+#[test]
+fn an_owner_killed_between_two_of_its_boxes_leaves_the_published_checkpoint_whole() {
+    let test = "an_owner_killed_between_two_of_its_boxes_leaves_the_published_checkpoint_whole";
+    if in_worker_role() {
+        worker_main(test);
+    }
+    let dir = scratch(test, "owners_kill_between_boxes");
+    let arm = even();
+    let file = dir.join("ckpt.h5");
+    let temporary = owners_temporary(&dir);
+    let end_state = reference(&ragged_three(), STEPS);
+    let restart = [("W_RESTART_FROM", file.to_string_lossy().into_owned())];
+
+    let mut early = owners_env(&dir);
+    early.retain(|(name, _)| *name != "W_CKPT_STEP");
+    early.push(("W_CKPT_STEP", "3".into()));
+    assert_all_ok(&run_arm(test, &dir, &arm, &early));
+    let published = std::fs::read(&file).unwrap();
+    let published_tree = Hdf5Backend.read(&file).unwrap();
+
+    let mut env = owners_env(&dir);
+    env.push(("W_PARTIAL_WORKER", "1".into()));
+    env.push(("W_PARTIAL_BOXES", "3".into()));
+    env.push(("W_CKPT_DEADLINE_MS", "4000".into()));
+    let coord = dir.join("rendezvous");
+    let _ = std::fs::remove_file(&coord);
+    let a = spawn(test, 0, &arm, &coord, &dir, &env);
+    let mut b = spawn(test, 1, &arm, &coord, &dir, &env);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = b.stdout.read_line(&mut line).unwrap();
+        assert!(n != 0, "worker 1 ended before it wrote a box");
+        // the harness's own text shares the line
+        if line.contains("PARTIAL boxes=") {
+            break;
+        }
+    }
+    let field = |key: &str| -> u64 {
+        line.split_whitespace().find_map(|word| word.strip_prefix(key)).and_then(|v| v.parse().ok()).unwrap_or_else(|| panic!("{key} in {line:?}"))
+    };
+    let (boxes, of, bytes) = (field("boxes="), field("of="), field("bytes="));
+    assert!(boxes == 3 && of > boxes && bytes > 0, "worker 1 wrote {boxes} of {of} boxes, {bytes} bytes: the interruption falls outside its payload");
+    assert!(temporary.exists(), "the sealed file is gone before the interruption");
+    b.child.kill().unwrap();
+    let outcomes = collect(vec![a, b]);
+    assert_ne!(outcomes[0].code, Some(0), "the coordinator exited zero:\n{}", outcomes[0].stderr);
+    assert!(!temporary.exists(), "the temporary outlived the coordinator's failure");
+    assert!(std::fs::read(&file).unwrap() == published, "the published checkpoint changed under the interrupted one");
+    assert_trees_equal(&Hdf5Backend.read(&file).unwrap(), &published_tree, "");
+    let survivors = run_arm(test, &dir, &ragged_three(), &restart);
+    assert_all_ok(&survivors);
+    assert_tiles_match(&survivors, &end_state, "restarted from the checkpoint the interruption left");
+
+    let retried = run_arm(test, &dir, &arm, &owners_env(&dir));
+    assert_all_ok(&retried);
+    assert!(!temporary.exists());
+    assert!(std::fs::read(&file).unwrap() != published, "the retry left the earlier checkpoint in place");
+    assert_trees_equal(&Hdf5Backend.read(&file).unwrap(), &Hdf5Backend.read(&reference_file(&dir, &arm)).unwrap(), "");
+    let resumed = run_arm(test, &dir, &ragged_three(), &restart);
+    assert_all_ok(&resumed);
+    assert_tiles_match(&resumed, &end_state, "restarted from the replacement");
     let _ = std::fs::remove_dir_all(&dir);
 }

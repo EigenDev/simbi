@@ -408,7 +408,18 @@ where
         }
     }
     writer.sync()?;
+    OWNER_WRITES.fetch_add(writer.writes(), std::sync::atomic::Ordering::Relaxed);
+    OWNER_BYTES.fetch_add(writer.bytes_written(), std::sync::atomic::Ordering::Relaxed);
     Ok(complete)
+}
+
+static OWNER_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OWNER_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// the positional writes this process has issued into owner-written checkpoints and the field
+/// bytes they carried, summed over every checkpoint whose boxes it wrote and synced
+pub fn owner_write_totals() -> (u64, u64) {
+    (OWNER_WRITES.load(std::sync::atomic::Ordering::Relaxed), OWNER_BYTES.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// one checkpoint written by its owners: the coordinator seals the declared file, every worker
@@ -457,15 +468,22 @@ where
         let complete = matches!(written, Ok(true));
         let workers_ok = fabric.current_contributions_all_nonzero();
         let published = complete && workers_ok && sealed.publish().is_ok();
-        let ok = fabric.collective(OpKind::CheckpointClose, u64::from(published), req.deadline)?;
-        if ok == 0 {
-            return Err(CheckpointError::Refused(match written {
+        let closed = fabric.collective(OpKind::CheckpointClose, u64::from(published), req.deadline);
+        if !published {
+            let reason = match written {
                 Err(e) => format!("the coordinator's own boxes: {e}; no file was published"),
                 Ok(false) => "the coverage ledger is incomplete; no file was published".into(),
                 Ok(true) if !workers_ok => "a worker reported a failed write; no file was published".into(),
                 Ok(true) => "the checkpoint could not be published".into(),
+            };
+            // a worker that learns of the refusal may end the session before the close returns
+            // here; the coordinator names the refusal's cause either way
+            return Err(CheckpointError::Refused(match closed {
+                Ok(_) => reason,
+                Err(ended) => format!("{reason}; the session ended before the close: {ended}"),
             }));
         }
+        closed?;
         Ok(())
     } else {
         let ok = fabric.collective(OpKind::CheckpointOpen, 1, req.deadline)?;
@@ -474,7 +492,13 @@ where
         }
         let written = write_owned::<R, D, DOF, Mem, Sc>(plans, levels, req);
         let vote = matches!(written, Ok(true)) && !req.vote_no;
-        let ok = fabric.collective(OpKind::CheckpointClose, u64::from(vote), req.deadline)?;
+        // a peer that learns of the refusal first may end the session before the close reaches
+        // this worker; the worker whose write failed names that failure either way
+        let ok = match (fabric.collective(OpKind::CheckpointClose, u64::from(vote), req.deadline), &written) {
+            (Ok(ok), _) => ok,
+            (Err(ended), Err(own)) => return Err(CheckpointError::Refused(format!("this worker's boxes: {own}; the session ended before the close: {ended}"))),
+            (Err(ended), Ok(_)) => return Err(ended.into()),
+        };
         if ok == 0 {
             return Err(CheckpointError::Refused(match written {
                 Err(e) => format!("this worker's boxes: {e}; the checkpoint was not published"),
