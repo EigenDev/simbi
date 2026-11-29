@@ -24,10 +24,9 @@
 #   steps, the viscous cap on the timestep reading dz
 # rows of two velocity components (v_r, v_z) on the (r, z) plane are refused by
 # name before any output, on one grid and on launched workers, under the
-# well-balanced reconstruction and under the alpha viscosity: neither operator
-# has a verified two-component (r, z) kernel. the isothermal and the
-# special-relativistic gas on this plane in single precision are refused by
-# name.
+# well-balanced reconstruction, which has no verified two-component (r, z)
+# kernel. the isothermal and the special-relativistic gas on this plane in
+# single precision are refused by name.
 #
 # run: pytest -m simulation simbi/simulation/tests/test_launch_cylindrical_plane.py
 # =============================================================================
@@ -240,7 +239,8 @@ def test_the_same_rows_on_the_disk_turn_through_an_angle_that_falls_with_radius(
         assert np.abs(turned * r / travel - 1.0).max() < 0.02, f"the columns turned {turned} against c t / r = {travel / r}"
 
 
-NU = 0.01
+# a viscosity whose cap 0.1 dz^2 / nu lies under the sound step of the wave at the cfl of the run
+NU = 0.05
 
 
 @pytest.mark.parametrize("regime", ["newtonian", "isothermal"])
@@ -251,7 +251,7 @@ def test_a_damped_axial_wave_travels_as_on_the_cartesian_plane_at_any_radius(tmp
     want, want_step, want_time = _density(tmp_path / "cartesian")
     damped = float(np.abs(want - ideal).max())
     print(f"DAMPED WAVE {regime} cartesian: steps {want_step} (inviscid {ideal_step}), against the inviscid wave {damped:e}")
-    # the premises: the stress damps the wave, exp(-(2/3) nu k^2 t) = 0.95 of its amplitude
+    # the premises: the stress damps the wave, exp(-(2/3) nu k^2 t) = 0.77 of its amplitude
     # remaining at the end, and the viscous cap sets the step
     assert damped > 0.02 * AMPLITUDE and want_step > ideal_step, f"{regime}: the viscous wave leaves the inviscid one by {damped:e} in {want_step} steps against {ideal_step}"
     eps = float(np.finfo(np.float64).eps)
@@ -278,16 +278,6 @@ from simbi_configs.examples.newtonian.rz_pulse import RzPulse
 
 class Refused(RzPulse):
     wb_reconstruction: Annotated[bool, ProblemParam(True, description="the well-balanced reconstruction")]
-""",
-    "the alpha viscosity": """
-from pydantic import computed_field
-from simbi_configs.examples.newtonian.rz_pulse import RzPulse
-
-class Refused(RzPulse):
-    @computed_field
-    @property
-    def viscosity_alpha(self) -> float:
-        return 0.1
 """,
 }
 

@@ -48,12 +48,46 @@ PLANES = {
     "rhd f64": ("simbi_configs/examples/srhd/rhd_rz_pulse.py", ()),
 }
 DISK = "simbi_configs/examples/newtonian/viscous_disk_cyl.py"
+# a gas at rest but for a wave along the second axis on an annulus with reflecting radial walls,
+# on the cylindrical chart the environment names: a grid both planes admit
+ANNULUS = '''
+import math
+import os
+from typing import Annotated
+
+from simbi import ProblemParam, SimbiProblem
+from simbi.types import BoundaryCondition, CoordSystem, Regime
+from simbi.types.typing import InitialStateType
+
+
+class Annulus(SimbiProblem):
+    adiabatic_index: Annotated[float, ProblemParam(1.4, description="adiabatic index")]
+    resolution: Annotated[tuple[int, int], ProblemParam((24, 24), cli=True, description="cells")]
+    bounds: Annotated[list[tuple[float, float]], ProblemParam([(2.0, 3.0), (0.0, 1.0)], description="bounds")]
+    coord_system: Annotated[CoordSystem, ProblemParam(CoordSystem(os.environ.get("ANNULUS_CHART", "cylindrical")), description="chart")]
+    regime: Annotated[Regime, ProblemParam(Regime.NEWTONIAN, description="regime")]
+    boundary_conditions: Annotated[
+        list[BoundaryCondition],
+        ProblemParam([BoundaryCondition.REFLECTING] * 2 + [BoundaryCondition.PERIODIC] * 2, description="walls in r, periodic along the second axis"),
+    ]
+    end_time: Annotated[float, ProblemParam(0.06, cli=True, checkpoint_safe=True, description="end time")]
+
+    def initial_primitive_state(self) -> InitialStateType:
+        def gas():
+            nr, ns = self.resolution
+            for jj in range(ns):
+                a = 0.01 * math.sin(2.0 * math.pi * (jj + 0.5) / ns)
+                for _ii in range(nr):
+                    yield (1.0 + a, 0.0, math.sqrt(1.4) * a, 1.0 + 1.4 * a)
+
+        return gas
+'''
 RESOLUTION, END_TIME, INTERVAL = "24,24", "0.06", "0.025"
 
 
-def _run(config: str, out: Path, *flags: str, check: bool = True) -> subprocess.CompletedProcess:
+def _run(config: str, out: Path, *flags: str, check: bool = True, chart: str = "cylindrical") -> subprocess.CompletedProcess:
     cmd = [sys.executable, "-m", "simbi.cli", "run", config, "--resolution", RESOLUTION, "--data-directory", str(out), "--end-time", END_TIME, "--checkpoint-interval", INTERVAL, *flags]
-    done = subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=ph.environment())
+    done = subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=dict(ph.environment(), ANNULUS_CHART=chart))
     if check:
         assert done.returncode == 0, f"{config} {' '.join(flags)} failed:\n{done.stdout[-1500:]}\n{done.stderr[-4000:]}"
     return done
@@ -187,20 +221,32 @@ def test_a_file_of_the_plane_that_names_an_unknown_operator_is_refused(tmp_path:
     _refused(tmp_path, config, other, ["records `plane_operator = cyl_rz_compact_v0`, an operator this build does not know", "stays readable"])
 
 
-def test_the_operator_of_the_axial_plane_beside_a_recorded_disk_is_refused(tmp_path: Path, planes) -> None:
-    config, _ = PLANES["newtonian f64"]
-    mark = _files(planes["newtonian f64"])["scheduled"][0]
+def test_the_operator_of_the_axial_plane_beside_a_recorded_disk_is_refused(tmp_path: Path) -> None:
+    script = tmp_path / "annulus.py"
+    script.write_text(ANNULUS)
+    _run(str(script), tmp_path / "axial")
+    mark = _files(tmp_path / "axial")["scheduled"][0]
+    assert _attr(mark, "plane_operator") == OPERATOR
     # the recorded plane selects the disk, whose equations the tag contradicts
     turned = _rewritten(mark, tmp_path / "turned" / mark.name, cyl_plane="rphi")
-    _refused(tmp_path, config, turned, [f"records `plane_operator = {OPERATOR}`", "the tag contradicts the layout", "stays readable"], launch=False)
+    _refused(tmp_path, str(script), turned, [f"records `plane_operator = {OPERATOR}`", "the tag contradicts the layout", "stays readable"])
 
 
-def test_a_state_the_disk_kernels_evolved_and_a_file_labels_as_the_axial_plane_is_refused(tmp_path: Path, disk: Path) -> None:
-    mark = _files(disk)["scheduled"][0]
-    assert _attr(mark, "cyl_plane") == "rphi" and _clock(mark)[0] > 0, f"the disk checkpoint records the plane {_attr(mark, 'cyl_plane')!r} at {_clock(mark)}"
+def test_a_state_the_disk_kernels_evolved_and_a_file_labels_as_the_axial_plane_is_refused(tmp_path: Path) -> None:
+    script = tmp_path / "annulus.py"
+    script.write_text(ANNULUS)
+    _run(str(script), tmp_path / "disk", chart="planar_cylindrical")
+    _run(str(script), tmp_path / "axial")
+    mark, axial = _files(tmp_path / "disk")["scheduled"][0], _files(tmp_path / "axial")["scheduled"][0]
+    assert _attr(mark, "cyl_plane") == "rphi" and _attr(mark, "plane_operator") is None and _clock(mark)[0] > 0, f"the disk checkpoint records the plane {_attr(mark, 'cyl_plane')!r} at {_clock(mark)}"
+    # the premise: the same rows under the two sets of kernels hold different states
+    assert _clock(mark)[0] != _clock(axial)[0] or not np.array_equal(_fields(mark)["conserved/den"], _fields(axial)["conserved/den"]), "the disk and the axial plane evolved the rows alike"
     # the file an earlier build wrote for the (r, z) plane: (r, phi) kernels, `cyl_plane = rz`
     relabeled = _rewritten(mark, tmp_path / "relabeled" / mark.name, cyl_plane="rz")
-    _refused(tmp_path, DISK, relabeled, [f"{LAYOUT}, resumed from the checkpoint", "records no `plane_operator`", "(r, phi) kernels", "stays readable"], launch=False)
+    _refused(tmp_path, str(script), relabeled, [f"{LAYOUT}, resumed from the checkpoint", "records no `plane_operator`", "(r, phi) kernels", "stays readable"])
+    # the tagged file of the axial run resumes
+    _run(str(script), tmp_path / "resumed", "--checkpoint", str(axial))
+    _same(_files(tmp_path / "resumed")["final"][0], _files(tmp_path / "axial")["final"][0], "the annulus resumed from its tagged checkpoint")
 
 
 def test_the_disk_writes_no_operator_and_resumes_as_before(tmp_path: Path, disk: Path) -> None:
