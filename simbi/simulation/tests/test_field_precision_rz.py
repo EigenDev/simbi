@@ -101,6 +101,8 @@ class Plane(GAS):
     ]
     gpus: Annotated[int, ProblemParam(int(os.environ.get("RZ_TILES", "1")), ge=1, checkpoint_safe=True, description="in-process tiles")]
     decompose: Annotated[list[list[int]], ProblemParam(json.loads(os.environ.get("RZ_CUTS", "[]")), checkpoint_safe=True, description="the cell each axis is cut at")]
+    # rows of three velocity components declare the count: an isothermal row of four entries reads two ways
+    velocity_components: Annotated[int | None, ProblemParam(3 if os.environ.get("RZ_ROWS") == "three" else None, description="velocity components")]
 
     def cell_state(self, ii, jj):
         row = super().cell_state(ii, jj)
@@ -472,8 +474,8 @@ def test_a_rejected_stage_of_the_plane_of_each_gas_is_replayed_by_three_workers(
     _same_gas(three.final, capped.final, gas, f"{gas}: three workers of six uneven tiles, a rejected stage against the capped clean launch")
 
 
-@pytest.mark.parametrize("gas", GASES)
-def test_workers_seed_rows_of_three_velocity_components_from_their_own_cells(tmp_path: Path, script: Path, gas: str) -> None:
+def test_workers_seed_rows_of_three_velocity_components_from_their_own_cells(tmp_path: Path, script: Path) -> None:
+    gas = "isothermal"
     layout = _layout(tmp_path / "three.toml")
     _go("run", script, tmp_path / "whole", gas=gas, rows="three")
     whole, marks = _only(tmp_path / "whole", "*final*.h5"), _scheduled(tmp_path / "whole")
@@ -483,21 +485,35 @@ def test_workers_seed_rows_of_three_velocity_components_from_their_own_cells(tmp
     assert _reports(done) == {worker: ("owned-cells", cells, cells, cells, total) for worker, cells in enumerate(OWNED)}, f"{gas}: the workers' seed reports {_reports(done)}\n{done.stderr[-2000:]}"
     assert FACTORY.findall(done.stdout + done.stderr) == [], f"{gas}: a worker that evaluated its own cells called the whole-grid generator"
     # the opening file holds each velocity in the slot of its coordinate, (r, phi, z): the
-    # azimuthal and the axial component are distinct functions of the cell, nonzero everywhere,
-    # so either one in the other's slot differs in every cell
+    # azimuthal and the axial component are distinct functions of the cell, at least 0.01 apart in
+    # every cell, so either one in the other's slot is off by that much everywhere. a stored
+    # primitive is the momentum rho v over rho, one rounding of each, so it holds the row's
+    # velocity to one unit in its last place; measured 1.7e-18 on the azimuthal and 3.5e-18 on
+    # the axial component, in 16 and 17 of the 1,536 cells, the same cells on the whole plane
     nz, nr = CELLS
     azimuthal = np.array([[0.04 * (ii + 0.5) / nr for ii in range(nr)] for _ in range(nz)])
     axial = np.array([[-0.01 - 0.03 * (jj + 0.5) / nz for _ in range(nr)] for jj in range(nz)])
-    assert (azimuthal != 0.0).all() and (axial != 0.0).all() and (azimuthal != axial).all()
+    assert np.abs(azimuthal - axial).min() > 0.01
     opening = _opening(tmp_path / "launched")
     prims = _primitives(opening)
     assert {"v1", "v2", "v3"} <= set(prims), f"{gas}: the opening file stores the primitives {sorted(prims)}"
     halo = (prims["v2"].shape[0] - nz) // 2
     own = lambda stored: stored[halo : halo + nz, halo : halo + nr]
-    assert np.array_equal(own(prims["v2"]), azimuthal), f"{gas}: the azimuthal slot leaves the rows' azimuthal velocity in {int((own(prims['v2']) != azimuthal).sum())} cells"
-    assert np.array_equal(own(prims["v3"]), axial), f"{gas}: the axial slot leaves the rows' axial velocity in {int((own(prims['v3']) != axial).sum())} cells"
+    for slot, rows, name in (("v2", azimuthal, "azimuthal"), ("v3", axial, "axial")):
+        off = np.abs(own(prims[slot]) - rows)
+        assert (off <= np.spacing(np.abs(rows))).all(), f"{gas}: the {name} slot is {off.max():e} from the rows' {name} velocity, {int((off > np.spacing(np.abs(rows))).sum())} cells beyond one unit in the last place"
     _same_gas(opening, _opening(tmp_path / "whole"), gas, f"{gas}: the opening state of the workers against the whole plane's", rows="three")
     _same_gas(_only(tmp_path / "launched", "*final*.h5"), whole, gas, f"{gas}: three workers against the whole plane, three components", rows="three")
     again = _go("launch", script, tmp_path / "resumed", "--layout", str(layout), "--checkpoint", str(marks[0]), gas=gas, rows="three")
     assert {worker: report[:2] for worker, report in _reports(again).items()} == {worker: ("checkpoint", 1) for worker in range(3)}, f"{gas}: the resumed workers' seed reports {_reports(again)}"
     _same_gas(_only(tmp_path / "resumed", "*final*.h5"), whole, gas, f"{gas}: the whole plane's checkpoint resumed on three workers, three components", rows="three")
+
+
+def test_a_relativistic_row_of_three_velocity_components_is_refused_by_every_worker(tmp_path: Path, script: Path) -> None:
+    """the relativistic gas stores (v_r, v_z) on this plane: a worker that seeds from its own cells
+    holds the one row it validates to that width, as the whole-grid walk held every row"""
+    layout = _layout(tmp_path / "three.toml")
+    done = subprocess.run(_command("launch", script, tmp_path / "launched", "--layout", str(layout)), capture_output=True, text=True, timeout=900, env=_environment(None, "outflow", "rhd", "three"))
+    said = " ".join((done.stdout + done.stderr).split())
+    assert done.returncode != 0 and not list((tmp_path / "launched").glob("*.h5")), f"the launch exited {done.returncode} with {sorted(p.name for p in (tmp_path / 'launched').glob('*.h5'))}"
+    assert "velocity_components = 3 on the rhd regime" in said or "a primitive row of 5 entries on the rhd regime" in said, said[-1500:]
