@@ -350,10 +350,13 @@ where
             panic!("the grid march carries the gas, the staggered field and the registered censuses alone; this state holds {carried}");
         }
     }
-    // the march runs the stages of a step alone; a set whose viscous transport acts after the
-    // accepted step belongs to the driver that folds the post-step recipe
-    if kernels.iter().any(|set| set.is_viscous()) {
-        panic!("the grid march runs the stages of a step and no post-step recipe; this kernel set carries viscous transport, which the hierarchy driver applies after each accepted step");
+    // the march runs the stages of a step alone; a set with an operator of the post-step recipe,
+    // the viscous transport or the horizon excision, belongs to the driver that folds the recipe
+    {
+        let stores: Vec<&FieldStore<D, DOF, Mem, Sc>> = sims.iter().map(|sim| &sim.store).collect();
+        if let Some(operator) = symbi_sim::stage::post_step_demand(&stores, kernels) {
+            panic!("the grid march runs the stages of a step and no post-step recipe; this kernel set carries {operator}, which the hierarchy driver applies");
+        }
     }
     symbi_sim::retry_guard::assert_one_retry_exclusion(sims.iter().map(|sim| &sim.retry_exclusion));
     symbi_sim::decomp::assert_cut_axes_declare_cuts(sims.iter().map(|sim| &sim.boundaries), schedule.counts());

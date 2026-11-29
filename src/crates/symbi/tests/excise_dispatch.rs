@@ -5,7 +5,9 @@
 // cartesian kerr-schild box with the black hole (and its coordinate singularity)
 // on the grid. the pass freezes the excised sphere at the cold vacuum floor
 // (a Dirichlet sink: rho = 1e-10, v = 0, p = 1e-12, rebuilt cons), leaves the
-// far field bit-untouched, and is exactly idempotent.
+// far field bit-untouched, and is exactly idempotent. the grid march, which runs
+// the stages of a step and no post-step recipe, refuses an excising set by
+// name with the state at its entry.
 // =============================================================================
 
 use symbi::regimes::substrate_kernels::dispatch_excise;
@@ -199,4 +201,67 @@ fn excision_freezes_the_vacuum_floor_and_is_idempotent() {
             );
         }
     }
+}
+
+/// the deep cells of the excised sphere, two widths inside its rim, that hold another density
+/// than the vacuum floor, and the count of deep cells
+fn off_the_floor(sim: &Sim) -> (usize, usize) {
+    let dx = 2.0 * L / N as f64;
+    let lo = sim.geom.interior.spaces[0].lo;
+    let (mut off, mut deep) = (0usize, 0usize);
+    for c in sim.geom.interior.iter() {
+        let x = sim.geom.x_lo[0] + ((c[0] - lo) as f64 + 0.5) * dx;
+        let y = sim.geom.x_lo[1] + ((c[1] - lo) as f64 + 0.5) * dx;
+        if (x * x + y * y).sqrt() < R_EXC - 2.0 * dx {
+            deep += 1;
+            off += usize::from(*sim.fields.prim.rho.view().at(c) != 1e-10);
+        }
+    }
+    (off, deep)
+}
+
+#[test]
+fn the_grid_march_refuses_an_excising_set_with_the_state_at_its_entry() {
+    use std::ops::ControlFlow;
+    use symbi::regimes::substrate_rhd::RhdSubstrateKernelSet;
+    use symbi::sim::evolve::evolve_with_callback;
+    use symbi::sim::grid_march::{march, prime};
+    use symbi::sim::substrate_seam::WithExcision;
+    const STEPS: u64 = 2;
+    const T_END: f64 = 0.05;
+    // cold radial infall onto the hole
+    let infall = |[x, y]: [f64; 2]| {
+        let r = (x * x + y * y).sqrt().max(1.0e-12);
+        Prim::adiabatic(Density(1.0), Tensor::new([-0.2 * x / r, -0.2 * y / r]), Pressure(1.0e-6))
+    };
+    let set = |sim: &Sim| RhdSubstrateKernelSet::<HostMemory, f64, 2>::new(GAMMA, 0.3, &sim.geom.allocated).with_excision(R_EXC, 1.0, 1.0);
+    // the premise: the driver that folds the recipe holds every deep cell at the vacuum floor
+    let mut driven = build_sim(infall);
+    let sub = set(&driven);
+    evolve_with_callback(&mut driven, &sub, T_END, u64::MAX, |_| {}).expect("the infall evolves");
+    let (off, deep) = off_the_floor(&driven);
+    assert!(deep > 20 && off == 0 && driven.iteration >= STEPS, "the driver left {off} of {deep} deep cells off the floor after {} steps", driven.iteration);
+
+    let mut sim = build_sim(infall);
+    let sub = set(&sim);
+    prime(&mut sim, &sub).expect("the infall primes");
+    let entry = snapshot(&sim);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut left = STEPS;
+        march(&mut sim, &sub, T_END, 1, |_| {
+            left -= 1;
+            if left == 0 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        });
+    }));
+    let message = caught.err().map(|p| p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default());
+    let (off, deep) = off_the_floor(&sim);
+    println!("GRID MARCH excising set: {message:?}, {} steps, {off} of {deep} deep cells off the floor", sim.iteration);
+    assert!(
+        message.as_deref().is_some_and(|m| m.contains("horizon excision")),
+        "the grid march took the excising set {} steps and left {off} of {deep} deep cells off the vacuum floor: {message:?}",
+        sim.iteration
+    );
+    assert!(sim.time == 0.0 && sim.iteration == 0, "the refused march left t = {}, {} steps", sim.time, sim.iteration);
+    let after = snapshot(&sim);
+    assert!(entry.iter().zip(&after).all(|(a, b)| (0..8).all(|kk| a[kk].to_bits() == b[kk].to_bits())), "the refused march moved the state");
 }

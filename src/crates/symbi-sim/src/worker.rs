@@ -3547,6 +3547,14 @@ where
             return Err(fail(fabric, WorkerError::Refused(format!("the grid worker march carries the gas, the staggered field and the registered censuses alone; a store holds {carried}"))));
         }
     }
+    // the march folds the stages of a step alone: a set with an operator of the post-step
+    // recipe belongs to the march of `evolve_worker`, which folds the recipe
+    if let Some(operator) = crate::stage::post_step_demand(&shared!(), kernels) {
+        return Err(fail(
+            fabric,
+            WorkerError::Refused(format!("the grid worker march runs the stages of a step and no post-step recipe; a kernel set carries {operator}, which the worker march of double-precision fields applies")),
+        ));
+    }
     let deadline = cfg.deadline;
     let mut timing = WorkerTiming::default();
     let march_start = Instant::now();

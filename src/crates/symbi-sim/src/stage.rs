@@ -1339,20 +1339,40 @@ pub struct StepPhase {
 impl StepPhase {
     /// whether the operation acts on `store` under `kernel` at all; a phase that does not act
     /// runs none of its recovery or refresh, so an inviscid, unexcised run is untouched
-    pub fn applies<const D: usize, const DOF: usize, Mem, K>(
+    pub fn applies<const D: usize, const DOF: usize, Mem, Sc, K>(
         &self,
-        store: &FieldStore<D, DOF, Mem, f64>,
+        store: &FieldStore<D, DOF, Mem, Sc>,
         kernel: &K,
     ) -> bool
     where
         Mem: MemoryStorage,
-        K: KernelSet<D, DOF, Mem, f64> + ?Sized,
+        Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+        K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
     {
         match self.op {
             StepOp::Viscous => kernel.is_viscous(),
             StepOp::Excise => kernel.excise_pass_count(store) > 0,
         }
     }
+}
+
+/// the property of the first operator of the post-step recipe that acts on any of `stores`
+/// under its kernel set, in the recipe's order, or `None` for a run the stages of a step
+/// advance whole. a march that folds the stages alone asks this before its first step and
+/// refuses the run by the property's name
+pub fn post_step_demand<const D: usize, const DOF: usize, Mem, Sc, K>(
+    stores: &[&FieldStore<D, DOF, Mem, Sc>],
+    kernels: &[&K],
+) -> Option<&'static str>
+where
+    Mem: MemoryStorage,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+    K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
+{
+    POST_STEP_PIPELINE
+        .iter()
+        .find(|phase| (0..stores.len()).any(|kk| phase.applies(stores[kk], kernels[kk])))
+        .map(|phase| phase.property)
 }
 
 /// the canonical post-step order. this list is the sequence; every driver folds it.

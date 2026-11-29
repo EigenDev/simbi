@@ -27,6 +27,10 @@
 //   the accepted timestep is halved, and cells and faces equal the run that
 //   takes the same timestep with no rejection, on the grid march in each
 //   precision and on `evolve_worker`
+// - a kernel set carrying an operator of the post-step recipe, the viscous
+//   transport or the horizon excision, is refused by the grid march in each
+//   precision by the operator's name before any step, and marched by
+//   `evolve_worker`, which folds the recipe
 //
 // run: cargo test -p symbi --test worker_grid_precision_processes
 // =============================================================================
@@ -67,6 +71,9 @@ const STEPS: u64 = 8;
 const TROUBLE_STEP: u64 = 3;
 /// the step a rejection arm rejects, and a capped arm caps
 const REJECT_STEP: u64 = 5;
+/// the viscosity and the excision radius of the arms whose sets carry a post-step operator
+const RECIPE_NU: f64 = 1.0e-3;
+const RECIPE_RADIUS: f64 = 0.1;
 const TRANSFER_DEADLINE: Duration = Duration::from_secs(8);
 const STARTUP_DEADLINE: Duration = Duration::from_secs(8);
 const WATCHDOG: Duration = Duration::from_secs(120);
@@ -197,7 +204,19 @@ macro_rules! precision {
                 let placement = Placement::new(arm.workers(), owner).expect("placement");
                 let mine: Vec<usize> = (0..n).filter(|&f| placement.owner_of(TileId(f as u32)) == me).collect();
                 let mut built: Vec<Sim> = mine.iter().map(|&f| tile(arm, f)).collect();
-                let kernels: Vec<_> = built.iter().map(|s| s.substrate()).collect();
+                // the arm's post-step operator, configured on every tile's set
+                let kernels: Vec<_> = built
+                    .iter()
+                    .map(|s| {
+                        use symbi_sim::substrate_seam::{WithExcision, WithViscosity};
+                        match std::env::var("W_RECIPE").ok().as_deref() {
+                            Some("viscous") => s.substrate().with_viscosity(RECIPE_NU),
+                            Some("excise") => s.substrate().with_excision(RECIPE_RADIUS, 1.0, 1.0),
+                            Some(other) => panic!("recipe {other}"),
+                            None => s.substrate(),
+                        }
+                    })
+                    .collect();
                 let tiles: Vec<TileId> = mine.iter().map(|&f| TileId(f as u32)).collect();
                 let schema = plan_schema(&built[0].store);
                 assert!(schema.entries.iter().all(|e| e.element == <$s as HaloValue>::ELEMENT), "the schema names another element than the fields hold");
@@ -725,6 +744,38 @@ fn a_rejection_on_one_worker_replays_both_from_the_step_entry_in_each_precision(
             assert!(capped_reports.iter().all(|r| r.rejections == 0), "{label}: the capped control rejected a step");
             assert_eq!(capped_reports[0].dts, rejecting_reports[0].dts, "{label}: the capped control took other timesteps than the rejecting run");
             assert_eq!(differing(&got, &assemble(&capped, "capped")), 0, "{label}: the replayed run differs from the run capped to its accepted timestep");
+        }
+    }
+}
+
+#[test]
+fn the_grid_march_refuses_a_set_with_a_post_step_operator_by_name_in_each_precision() {
+    if in_worker_role() {
+        worker_main();
+    }
+    let test = "the_grid_march_refuses_a_set_with_a_post_step_operator_by_name_in_each_precision";
+    for (recipe, named) in [("viscous", "viscous transport"), ("excise", "horizon excision")] {
+        // the premise: the march that folds the recipe applies this set's operator. it takes the
+        // viscous set through every step, and it reaches the excision's dispatch, which names
+        // the kerr-schild chart the fill is built for and ends the march on this flat plane
+        let mut env = with("f64", &[("W_RECIPE", recipe.to_string())]);
+        env.push(("W_MARCH", "reference".to_string()));
+        let folded = run_arm(test, &format!("{recipe}_reference"), &two_workers(), &env);
+        if recipe == "viscous" {
+            assert_all_ok(&folded, recipe);
+            assert!(folded.iter().all(|o| o.report.as_ref().is_some_and(|r| r.steps == STEPS)), "{recipe}: the worker march stopped short of {STEPS} steps");
+        } else {
+            let said: String = folded.iter().map(|o| o.stderr.as_str()).collect::<Vec<_>>().join("\n");
+            assert!(said.contains("excision requires a horizon-penetrating kerr-schild chart"), "{recipe}: the worker march never reached the excision:\n{said}");
+        }
+        for precision in ["f32", "f64"] {
+            let outcomes = run_arm(test, &format!("{recipe}_{precision}"), &two_workers(), &with(precision, &[("W_RECIPE", recipe.to_string())]));
+            for (ww, o) in outcomes.iter().enumerate() {
+                let steps = o.report.as_ref().map(|r| r.steps);
+                assert!(o.code.is_some_and(|code| code != 0) && o.report.is_none() && o.records.is_empty(), "{recipe} {precision}: worker {ww} exited {:?} after {steps:?} steps:\n{}", o.code, o.stderr);
+            }
+            let said: String = outcomes.iter().map(|o| o.stderr.as_str()).collect::<Vec<_>>().join("\n");
+            assert!(said.contains(named) && said.contains("no post-step recipe"), "{recipe} {precision}: the refusal names no operator:\n{said}");
         }
     }
 }
