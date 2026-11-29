@@ -4367,6 +4367,34 @@ fn limiter_label(theta: f64) -> String {
     }
 }
 
+/// the narrowest physical cell width of a uniformly spaced grid, min over cells and grid axes
+/// of h_a dx_a: the length an explicit diffusion step crosses. the scale factors of the
+/// cylindrical and spherical charts take their extremes in the corner cells, so the corners are
+/// read. a cartesian grid returns its narrowest coordinate width, the (r, phi) disk the narrower
+/// of dr and its innermost arc, the (r, z) plane the narrower of dr and dz
+fn narrowest_physical_width(coord_system: &str, rz_plane: bool, x_lo: &[f64], dx: &[f64], n_cells: &[usize]) -> f64 {
+    let dims = dx.len();
+    // the coordinate each grid axis runs along: the cylindrical (r, z) plane skips phi
+    let coordinate = |axis: usize| if coord_system == "cylindrical" && dims == 2 && rz_plane && axis == 1 { 2 } else { axis };
+    let mut narrowest = f64::INFINITY;
+    for corner in 0..(1usize << dims) {
+        let mut pos = [0.0_f64; 3];
+        for axis in 0..dims {
+            let cell = if (corner >> axis) & 1 == 0 { 0 } else { n_cells[axis] - 1 };
+            pos[coordinate(axis)] = x_lo[axis] + (cell as f64 + 0.5) * dx[axis];
+        }
+        for axis in 0..dims {
+            let scale = match (coord_system, coordinate(axis)) {
+                ("spherical", 1) | ("cylindrical", 1) => pos[0],
+                ("spherical", 2) => pos[0] * pos[1].sin(),
+                _ => 1.0,
+            };
+            narrowest = narrowest.min(scale * dx[axis]);
+        }
+    }
+    narrowest
+}
+
 fn problem_setup_rows(cfg: &Config) -> Vec<[String; 3]> {
     let n_zones: u64 = (0..cfg.dims).map(|ax| cfg.n_cells[ax] as u64).product();
     let res = (0..cfg.dims)
@@ -4505,9 +4533,8 @@ fn problem_setup_rows(cfg: &Config) -> Vec<[String; 3]> {
     // viscous dt cap in particular explains a step pinned far below the advective CFL.
     if cfg.viscosity > 0.0 || cfg.alpha > 0.0 {
         let pi = std::f64::consts::PI;
-        let min_dx = (0..cfg.dims)
-            .map(|ax| cfg.dx[ax])
-            .fold(f64::INFINITY, f64::min);
+        let rz_plane = cfg.cyl_plane == symbi_sim::state::CylPlane::Rz;
+        let min_dx = narrowest_physical_width(&cfg.coord_system, rz_plane, &cfg.x_lo[..cfg.dims], &cfg.dx[..cfg.dims], &cfg.n_cells[..cfg.dims]);
         // central mass + center: body 0 when present, else GM = 1 about the origin.
         let gm = cfg.bodies.first().map(|b| b.mass).unwrap_or(1.0);
         let center = cfg
@@ -4544,8 +4571,9 @@ fn problem_setup_rows(cfg: &Config) -> Vec<[String; 3]> {
                 cfg.viscosity
             }
         };
-        // the explicit parabolic CFL cap dt <= C_visc dx^2 / nu_max, C_visc = 0.1
-        // (the 2D/3D Navier-Stokes von-Neumann factor). nu_max at the outer radius.
+        // the explicit parabolic CFL cap dt <= C_visc w^2 / nu_max, C_visc = 0.1
+        // (the 2D/3D Navier-Stokes von-Neumann factor), w the narrowest physical cell
+        // width. nu_max at the outer radius.
         let dt_cap = 0.1 * min_dx * min_dx / nu_at(r_out);
         push(
             "Scales",
@@ -17921,6 +17949,27 @@ mod tests {
         BUILD_GIT_DIRTY, BUILD_GIT_SHA, build_source_id, build_source_label, wrap_capability,
     };
     use symbi::sim::decomp::Topology;
+
+    // the width of the viscous cap is a length on every chart: the coordinate width of a
+    // cartesian grid, the innermost arc of a disk whose arc is its narrowest width, min(dr, dz)
+    // on the (r, z) plane at any radius, and the azimuthal arc beside the pole of a sphere
+    #[test]
+    fn the_narrowest_physical_width_is_a_length_on_every_chart() {
+        use super::narrowest_physical_width as width;
+        let pi = std::f64::consts::PI;
+        assert_eq!(width("cartesian", true, &[0.0, 0.0], &[0.25, 0.125], &[8, 8]), 0.125);
+        let (dr, dphi) = (0.25 / 8.0, 2.0 * pi / 64.0);
+        assert_eq!(width("cylindrical", false, &[0.25, 0.0], &[dr, dphi], &[8, 64]), (0.25 + 0.5 * dr) * dphi);
+        assert_eq!(width("cylindrical", false, &[4.0, 0.0], &[dr, dphi], &[8, 64]), dr);
+        for r0 in [0.25, 2.0, 10.0] {
+            assert_eq!(width("cylindrical", true, &[r0, 0.0], &[dr, 0.0625], &[8, 16]), dr);
+            assert_eq!(width("cylindrical", true, &[r0, 0.0], &[0.125, 0.0625], &[8, 16]), 0.0625);
+        }
+        let (dtheta, daz) = (pi / 16.0, 2.0 * pi / 32.0);
+        let polar = (1.0 + 0.5 * 0.5) * (0.5 * dtheta).sin() * daz;
+        assert_eq!(width("spherical", true, &[1.0, 0.0, 0.0], &[0.5, dtheta, daz], &[4, 16, 32]), polar);
+        assert_eq!(width("spherical", true, &[1.0], &[0.5], &[4]), 0.5);
+    }
 
     // the seam exists exactly when an axis face meets a wrapping azimuth cut into tiles, and
     // carries each azimuth tile's width
