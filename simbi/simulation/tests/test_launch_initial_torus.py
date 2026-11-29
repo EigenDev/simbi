@@ -169,11 +169,12 @@ def _go(kind: str, script: Path, out: Path, *flags: str, env: dict | None = None
     return done
 
 
-def _weighted_divergence(path: Path, problem, shifted: int = 0) -> float:
+def _weighted_divergence(path: Path, problem, shifted: int = 0, beside: tuple[int, int] | None = None) -> float:
     """the largest divergence of the stored faces, each weighted by the config's kerr-schild
     sqrt(det gamma) at its own position, over the largest weighted face, in double precision.
     storage order is (z, y, x); the faces of an axis are one longer along it. `shifted` takes
-    every weight that many cells further along x"""
+    every weight that many cells further along x. `beside` = (axis, cut) keeps the two layers
+    of cells on either side of a cut at that cell index along that axis"""
     fields = _fields(path)
     (lo, hi), d = problem.bounds[0], (problem.bounds[0][1] - problem.bounds[0][0]) / N
     assert all(bound == (lo, hi) for bound in problem.bounds) and tuple(problem.resolution) == (N, N, N)
@@ -191,6 +192,9 @@ def _weighted_divergence(path: Path, problem, shifted: int = 0) -> float:
         weighted = face * weight
         scale = max(scale, float(np.abs(weighted).max()))
         total += np.diff(weighted, axis=2 - axis)
+    if beside is not None:
+        axis, cut = beside
+        total = np.take(total, [cut - 1, cut], axis=2 - axis)
     return float(np.abs(total).max() / scale)
 
 
