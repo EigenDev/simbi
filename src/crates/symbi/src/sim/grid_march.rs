@@ -20,7 +20,9 @@
 // is the one fold of the whole stage.
 // the march carries the gas, the staggered field and the registered censuses:
 // a state holding tracers, immersed bodies or a moving mesh is marched by the
-// hierarchy driver, whose side-cars are double precision.
+// hierarchy driver, whose side-cars are double precision, and so is a kernel
+// set with viscous transport, which that driver applies after each accepted
+// step; the march refuses each by name before its first step.
 //
 // usage:
 //  prime(&mut sim, &kernels)?;
@@ -347,6 +349,11 @@ where
         if let Some(carried) = outside_the_march(sim) {
             panic!("the grid march carries the gas, the staggered field and the registered censuses alone; this state holds {carried}");
         }
+    }
+    // the march runs the stages of a step alone; a set whose viscous transport acts after the
+    // accepted step belongs to the driver that folds the post-step recipe
+    if kernels.iter().any(|set| set.is_viscous()) {
+        panic!("the grid march runs the stages of a step and no post-step recipe; this kernel set carries viscous transport, which the hierarchy driver applies after each accepted step");
     }
     symbi_sim::retry_guard::assert_one_retry_exclusion(sims.iter().map(|sim| &sim.retry_exclusion));
     symbi_sim::decomp::assert_cut_axes_declare_cuts(sims.iter().map(|sim| &sim.boundaries), schedule.counts());

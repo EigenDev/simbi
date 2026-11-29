@@ -10,7 +10,10 @@
 //   with a constant nu than the inviscid scheme's own numerical floor, through
 //   the uni-grid driver the recipe runs in;
 // - the relativistic sets carry no viscous transport and refuse a nonzero
-//   viscosity or alpha by name when it is configured, before any evolution.
+//   viscosity or alpha by name when it is configured, before any evolution;
+// - the grid march, which runs the stages of a step and no post-step recipe,
+//   refuses a viscous set by name with the state at its entry, and marches
+//   the inviscid set of the same shear to the end time.
 //
 // run: cargo test -p symbi --test viscous_capability
 // =============================================================================
@@ -21,6 +24,7 @@ use symbi::regimes::substrate_newtonian_mhd::NewtonianMhdSubstrateKernelSet;
 use symbi::regimes::substrate_rhd::RhdSubstrateKernelSet;
 use symbi::regimes::substrate_rmhd::RmhdSubstrateKernelSet;
 use symbi::sim::evolve::{KernelSet, evolve_with_callback};
+use symbi::sim::grid_march::{march, prime};
 use symbi::sim::state::*;
 use symbi::sim::substrate_seam::WithViscosity;
 use symbi_algebra::Tensor;
@@ -142,4 +146,34 @@ fn the_relativistic_sets_refuse_a_configured_viscosity_by_name() {
     let rhd = RhdSubstrateKernelSet::<HostMemory, f64, 2>::new(4.0 / 3.0, 0.3, &d).with_viscosity(0.0).with_alpha(0.0);
     let rmhd = RmhdSubstrateKernelSet::<HostMemory, f64, 2>::new(4.0 / 3.0, 0.3, 1.0, &d).with_viscosity(0.0);
     assert!(!KernelSet::<2, 2, HostMemory, f64>::is_viscous(&rhd) && !KernelSet::<2, 3, HostMemory, f64>::is_viscous(&rmhd));
+}
+
+#[test]
+fn the_grid_march_refuses_a_viscous_set_with_the_state_at_its_entry() {
+    use std::ops::ControlFlow;
+    // the premise: on this shear the viscous transport is most of the evolution
+    let (viscous, ideal) = (kinetic_loss(0.02), kinetic_loss(0.0));
+    assert!(viscous > 5.0 * ideal, "the shear loses {viscous:e} with the viscosity and {ideal:e} without");
+    let marched = |nu: f64| {
+        let mut sim = iso_sim();
+        let sub = IsoSubstrateKernelSet::<HostMemory, f64, 2>::new(CS, 0.3, &sim.geom.allocated).with_viscosity(nu);
+        prime(&mut sim, &sub).expect("the shear primes");
+        let entry = kinetic_energy(&sim);
+        let message = refusal(std::panic::AssertUnwindSafe(|| {
+            let report = march(&mut sim, &sub, T_FINAL, 1, |_| ControlFlow::Continue(()));
+            assert!(report.halt.is_none(), "the march halted: {:?}", report.halt);
+        }));
+        (message, sim.time, sim.iteration, entry - kinetic_energy(&sim))
+    };
+    let (message, time, steps, loss) = marched(0.02);
+    println!("GRID MARCH viscous set: {message:?}, t = {time}, {steps} steps, kinetic loss {loss:e} (viscous {viscous:e}, inviscid {ideal:e})");
+    assert!(
+        message.as_deref().is_some_and(|m| m.contains("viscous transport")),
+        "the grid march took the viscous set to t = {time} in {steps} steps and lost {loss:e} of kinetic energy, against {viscous:e} with the viscous transport and {ideal:e} without: {message:?}"
+    );
+    assert!(time == 0.0 && steps == 0 && loss == 0.0, "the refused march left t = {time}, {steps} steps, a kinetic loss {loss:e}");
+    // the inviscid set of the same shear marches, and loses what the inviscid scheme loses
+    let (message, time, steps, loss) = marched(0.0);
+    assert!(message.is_none() && time == T_FINAL && steps > 0, "the inviscid march: {message:?}, t = {time}, {steps} steps");
+    assert_eq!(loss.to_bits(), ideal.to_bits(), "the inviscid march lost {loss:e} against the driver's {ideal:e}");
 }
