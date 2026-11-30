@@ -12,8 +12,8 @@
 #   mean step under a fiftieth of its opening one: the run is in the regime
 # - the launch takes the same count of steps and rejects none
 # - every file of the launch, the opening state, the scheduled ones and the
-#   end state, equals the one grid's in every dataset and its clock, bit for
-#   bit
+#   end state, equals the one grid's in its conserved fields, its saved
+#   primitives, its magnetic faces, its iteration and its time, bit for bit
 #
 # run: pytest -m simulation simbi/simulation/tests/test_launch_torus_fallback.py
 # =============================================================================

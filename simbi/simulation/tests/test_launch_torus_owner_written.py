@@ -88,6 +88,19 @@ def _writes(text: str, workers: int) -> tuple[int, int]:
     return sum(int(writes) for _, _, writes, _ in found), sum(int(payload) for _, _, _, payload in found)
 
 
+def _datasets(path: Path) -> dict[str, tuple]:
+    """every dataset of the file by its path: its type, its shape and its bytes"""
+    found: dict[str, tuple] = {}
+
+    def gather(name: str, node) -> None:
+        if isinstance(node, h5py.Dataset):
+            found[name] = (str(node.dtype), node.shape, np.asarray(node[()]).tobytes())
+
+    with h5py.File(path, "r") as f:
+        f.visititems(gather)
+    return found
+
+
 def _attributes(path: Path) -> dict[str, object]:
     """every attribute of every group and dataset, by its path, in comparable form"""
     found: dict[str, object] = {}
@@ -123,6 +136,10 @@ def test_three_workers_of_uneven_tiles_each_write_their_own_boxes_of_the_one_fil
             assert _allocated_at_declaration(got, name), f"{name} of {got.name} took its file space at the first write: the coordinator wrote it"
             assert not _allocated_at_declaration(want, name), f"{name} of the control's {want.name} took its file space at declaration"
         _same(got, want, f"{got.name} written by its owners against the one sent to worker 0")
+        everything, sent_everything = _datasets(got), _datasets(want)
+        assert sorted(everything) == sorted(sent_everything) and len(everything) > 0, f"{got.name}: datasets {sorted(set(everything) ^ set(sent_everything))} on one side alone"
+        unequal = [name for name in everything if everything[name] != sent_everything[name]]
+        assert unequal == [], f"{got.name}: {unequal} differ from the single writer's"
         a, b = _attributes(got), _attributes(want)
         assert sorted(a) == sorted(b), f"{got.name}: attributes {sorted(set(a) ^ set(b))} on one side alone"
         assert a == b, f"{got.name}: attributes {[key for key in a if a[key] != b[key]]} differ"
