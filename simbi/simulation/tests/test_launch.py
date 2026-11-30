@@ -373,6 +373,93 @@ def test_a_layout_names_the_worker_of_each_tile(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    ("cells", "workers", "cuts"),
+    [
+        # one worker holds the whole grid
+        ((32, 32), 1, [[], []]),
+        # a square cut in two: either axis puts 32 faces on the cut, the first axis is taken
+        ((32, 32), 2, [[16], []]),
+        # the cut across the short side of a long grid: 16 faces against 64
+        ((64, 16), 2, [[32], []]),
+        ((16, 64), 2, [[], [32]]),
+        # four tiles of a square: 2 x 2 puts 64 faces on cuts, a strip of four 96
+        ((32, 32), 4, [[16], [16]]),
+        # a prime count is a strip, its widths 10, 11, 11
+        ((32, 32), 3, [[10, 21], []]),
+        # six tiles of a box: 3 x 2 x 1 on the first two axes
+        ((24, 24, 24), 6, [[8, 16], [12], []]),
+        ((30,), 4, [[7, 15, 22]]),
+    ],
+)
+def test_a_layout_without_a_partition_takes_the_cuts_with_the_fewest_faces(tmp_path: Path, cells, workers: int, cuts) -> None:
+    assert launcher.automatic_cuts(cells, workers) == cuts
+    # every tile holds a cell along every axis and the tiles number the workers
+    for n, axis in zip(cells, cuts):
+        edges = [0, *axis, n]
+        assert all(b > a for a, b in zip(edges, edges[1:])), f"an empty tile on an axis of {n} cells: {axis}"
+    # the faces on the chosen cuts against every other shape of that many tiles
+    def faces(shape):
+        return sum((count - 1) * int(np.prod(cells)) // n for count, n in zip(shape, cells))
+    chosen = tuple(len(axis) + 1 for axis in cuts)
+    fitting = [s for s in launcher.tile_shapes(workers, len(cells)) if all(c <= n for c, n in zip(s, cells))]
+    assert chosen in fitting and int(np.prod(chosen)) == workers
+    assert all(faces(chosen) <= faces(s) for s in fitting), f"{chosen} against {fitting}"
+    # through the layout file: the file that names the workers alone is the file that names
+    # those cuts, apart from saying who chose them
+    path = tmp_path / "layout.toml"
+    path.write_text(f"[execution]\nworkers = {workers}\n")
+    bare = launcher.Layout.from_file(str(path), cells)
+    path.write_text(f"[execution]\nworkers = {workers}\n\n[partition]\ncuts = {cuts}\n")
+    explicit = launcher.Layout.from_file(str(path), cells)
+    assert (bare.cuts, bare.owner, bare.tiles, bare.assigned) == (explicit.cuts, explicit.owner, workers, False)
+    assert bare.chosen and not explicit.chosen
+    assert "partition=chosen for the fewest cell faces on cuts" in bare.explanation()
+    assert "partition=named by the layout" in explicit.explanation()
+
+
+def test_more_workers_than_a_grid_has_tiles_for_is_refused_by_name(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="7 workers do not factor into one tile each on a grid of 4 x 6 cells"):
+        launcher.automatic_cuts((4, 6), 7)
+    # 5 x 5 tiles fit a 5 x 5 grid; 25 workers on 4 x 6 cells fit no shape
+    assert launcher.automatic_cuts((5, 5), 25) == [[1, 2, 3, 4], [1, 2, 3, 4]]
+    with pytest.raises(ValueError, match="25 workers do not factor"):
+        launcher.automatic_cuts((4, 6), 25)
+    # through the command: the refusal by name, a nonzero exit, and no worker process
+    path = tmp_path / "layout.toml"
+    path.write_text("[execution]\nworkers = 37\n")
+    done = subprocess.run(
+        [sys.executable, "-m", "simbi.cli", "launch", SCRIPT, "--layout", str(path), "--data-directory", str(tmp_path / "out"),
+         "--resolution", ",".join(str(r) for r in RESOLUTION), "--max-steps", "1"],
+        capture_output=True, text=True, timeout=120,
+    )
+    said = " ".join((done.stdout + done.stderr).split())
+    assert done.returncode != 0 and "37 workers do not factor into one tile each on a grid of 32 x 32 cells" in said, said[-600:]
+    assert not EXIT.findall(done.stdout), "a worker ran under a refused layout"
+    assert not (tmp_path / "out").exists() or not list((tmp_path / "out").glob("*.h5"))
+
+
+LAYOUT_LINE = re.compile(r"SIMBI launch layout: workers=(\d+) tiles=([\dx ]+) cuts=\[([^\]]*)\] partition=(.+)")
+
+
+def test_a_launch_on_the_chosen_partition_matches_the_single_grid_and_its_explicit_layout(tmp_path: Path) -> None:
+    """a layout that names three workers and no partition: the launcher cuts the square into a
+    strip of widths 10, 11, 11, says so under --explain-plan, and the launch writes the state
+    the one grid writes and the state the layout that names those cuts writes"""
+    reference, backend = _reference(tmp_path / "single", STEPS)
+    chosen = _kh_launch(tmp_path / "chosen", STEPS, workers=3, flags=["--explain-plan"])
+    explicit = _kh_launch(tmp_path / "explicit", STEPS, workers=3, cuts=[[10, 21], []], flags=["--explain-plan"])
+    assert chosen.backend == backend == explicit.backend
+    said = LAYOUT_LINE.findall(chosen.stderr)
+    assert said == [("3", "3 x 1", "10,21; ", "chosen for the fewest cell faces on cuts")], f"the launch explains its layout as {said}"
+    assert LAYOUT_LINE.findall(explicit.stderr) == [("3", "3 x 1", "10,21; ", "named by the layout")]
+    # the workers hold the tiles the line names: the same placement digest in both launches
+    placed = lambda run: sorted(re.findall(r"SIMBI launch placement: worker=(\d+)/3 tiles=(\d+) placement=([0-9a-f]{16})", run.stderr))
+    assert len(placed(chosen)) == 3 and placed(chosen) == placed(explicit), f"{placed(chosen)} against {placed(explicit)}"
+    _same_state(chosen.final, reference, "three workers on the chosen cuts")
+    assert_same_checkpoint(chosen.final, explicit.final, "the chosen cuts against the layout that names them")
+
+
+@pytest.mark.parametrize(
     ("partition", "message"),
     [
         ("cuts = [[16], [16]]", "4 tiles and the layout 3 workers"),

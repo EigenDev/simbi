@@ -108,6 +108,7 @@ def launch_config(args: Namespace, argv: Optional[Sequence[str]] = None) -> None
         layout.require_admitted_assignment(gpu=args.compute_mode == "gpu", refined=bool(getattr(problem, "refinement_enabled", False)))
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
+    explain = os.environ.get(EXPLAIN_PLAN) == "1"
     if layout.mode == "scheduler":
         # the worker role as a scheduler started it: identity from the scheduler, the session
         # credential from the coordinator's restricted rendezvous file
@@ -115,6 +116,8 @@ def launch_config(args: Namespace, argv: Optional[Sequence[str]] = None) -> None
             worker, workers = args.worker, args.workers or layout.workers
         else:
             worker, workers = scheduler_identity(layout)
+        if explain and worker == 0:
+            print(layout.explanation(), file=sys.stderr, flush=True)
         rendezvous = args.rendezvous or str(scheduler_rendezvous(layout, problem.data_directory))
         if layout.checkpoint_directory:
             problem = problem.model_copy(update={"data_directory": layout.checkpoint_directory})
@@ -128,6 +131,8 @@ def launch_config(args: Namespace, argv: Optional[Sequence[str]] = None) -> None
             if worker == 0:
                 retire_rendezvous(Path(rendezvous), layout.keep_rendezvous)
         return
+    if explain:
+        print(layout.explanation(), file=sys.stderr, flush=True)
     code = spawn_workers(layout, sys.argv[1:], problem.data_directory, gpu=args.compute_mode == "gpu")
     if code != 0:
         sys.exit(code)

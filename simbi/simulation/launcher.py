@@ -2,7 +2,9 @@
 # simbi/simulation/launcher.py
 #
 # the launcher for `simbi launch`. the layout file names the worker count,
-# the partition, the checkpoint directory, and the execution mode. the
+# the partition, the checkpoint directory, and the execution mode. a layout
+# that names no partition takes one tile per worker on the cuts with the
+# fewest cell faces. the
 # partition's tiles go one to a worker in tile order, or to the worker
 # `[partition] owner` names for each tile on a flat cpu launch. in local
 # mode the launcher derives the per-axis cuts, writes
@@ -48,6 +50,35 @@ def even_cuts(n_cells: Sequence[int], shape: Sequence[int]) -> list[list[int]]:
         width = n // count
         cuts.append([width * i for i in range(1, count)])
     return cuts
+
+
+def tile_shapes(workers: int, axes: int) -> list[tuple[int, ...]]:
+    """every way to write `workers` as a product of `axes` positive tile counts."""
+    if axes == 1:
+        return [(workers,)]
+    return [(first, *rest) for first in range(1, workers + 1) if workers % first == 0 for rest in tile_shapes(workers // first, axes - 1)]
+
+
+def automatic_cuts(n_cells: Sequence[int], workers: int) -> list[list[int]]:
+    """the cuts of one tile per worker a layout without a partition takes. of the tile shapes
+    whose product is the worker count and that give every tile a cell along every axis, the one
+    with the fewest cell faces on its cuts, the cells a halo exchange moves per layer; among
+    equals the one that cuts the earlier axes, whose tiles are the longer contiguous runs of a
+    stored dataset. tile `ii` of an axis of `n` cells and `count` tiles starts at
+    `n * ii // count`, so the widths of an axis differ by one cell at most."""
+    cells = [int(n) for n in n_cells]
+    if workers < 1:
+        raise ValueError(f"the layout names {workers} workers; give at least one")
+
+    def faces_on_cuts(shape: tuple[int, ...]) -> int:
+        return sum((count - 1) * math.prod(cells) // n for count, n in zip(shape, cells))
+
+    fitting = [shape for shape in tile_shapes(workers, len(cells)) if all(count <= n for count, n in zip(shape, cells))]
+    if not fitting:
+        grid = " x ".join(str(n) for n in cells)
+        raise ValueError(f"{workers} workers do not factor into one tile each on a grid of {grid} cells; give [partition] shape or cuts")
+    shape = min(fitting, key=lambda s: (faces_on_cuts(s), tuple(-count for count in s)))
+    return [[n * ii // count for ii in range(1, count)] for count, n in zip(shape, cells)]
 
 
 # set in the environment of every process the local launcher starts
@@ -99,6 +130,15 @@ class Layout:
     advertise: str | None = None
     # keep the rendezvous record after the session as `<file>.kept`, for inspection
     keep_rendezvous: bool = False
+    # whether the cuts are the launcher's choice for a layout file that names no partition
+    chosen: bool = False
+
+    def explanation(self) -> str:
+        """one line naming the partition and where it came from."""
+        shape = " x ".join(str(len(axis) + 1) for axis in self.cuts)
+        cuts = "; ".join(",".join(str(c) for c in axis) for axis in self.cuts)
+        source = "chosen for the fewest cell faces on cuts" if self.chosen else "named by the layout"
+        return f"SIMBI launch layout: workers={self.workers} tiles={shape} cuts=[{cuts}] partition={source}"
 
     @property
     def advertised(self) -> str:
@@ -133,7 +173,7 @@ class Layout:
         elif "shape" in partition:
             cuts = even_cuts(list(resolution), [int(s) for s in partition["shape"]])
         else:
-            raise ValueError("the layout names no partition; give [partition] shape or cuts")
+            cuts = automatic_cuts(list(resolution), workers)
         if len(cuts) != len(resolution):
             raise ValueError(f"the partition has {len(cuts)} axes; the problem has {len(resolution)}")
         mode = str(execution.get("mode", "local"))
@@ -153,6 +193,7 @@ class Layout:
             bind=str(execution.get("bind", "127.0.0.1")),
             advertise=execution.get("advertise"),
             keep_rendezvous=bool(checkpoint.get("keep_rendezvous", False)),
+            chosen="cuts" not in partition and "shape" not in partition,
         )
         if "owner" in partition:
             layout.owner = owner_map(partition["owner"], layout.tiles, workers)

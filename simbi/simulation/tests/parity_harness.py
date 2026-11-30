@@ -225,14 +225,15 @@ def snippet_args(code: str, *argv: str) -> list[str]:
 def write_layout(path: Path, workers: int, cuts=None, shape=None, staging_mb: int = 1, directory: Path | None = None,
                  owner: list[int] | None = None) -> Path:
     """the session placement's layout file: a local launch, or scheduler-started workers whose
-    coordinator writes the checkpoints into `directory`; `owner` names the worker of each tile"""
+    coordinator writes the checkpoints into `directory`; `owner` names the worker of each tile;
+    with neither cuts nor a shape the file names no partition and the launcher chooses one"""
     lines = ["[execution]", f"workers = {workers}"]
     if PLACEMENT == "scheduler":
         lines += ['mode = "scheduler"', 'bind = "0.0.0.0"' if SRUN else 'bind = "127.0.0.1"']
     lines += ["", "[partition]"]
     if cuts is not None:
         lines.append("cuts = [" + ", ".join("[" + ", ".join(str(c) for c in axis) + "]" for axis in cuts) + "]")
-    else:
+    elif shape is not None:
         lines.append("shape = [" + ", ".join(str(s) for s in shape) + "]")
     if owner is not None:
         lines.append("owner = [" + ", ".join(str(o) for o in owner) + "]")
