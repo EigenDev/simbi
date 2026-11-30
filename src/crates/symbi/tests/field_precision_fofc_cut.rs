@@ -17,6 +17,9 @@
 //   ghost, and both tiles hold the same bits for every component of the
 //   corrected flux through the shared face, a flux that differs from the
 //   high-order flux each saved there
+// - the trace each tile gives of its troubled cells and troubled cut faces
+//   holds, once each, the flagged cell and the shared face from both holders
+//   with the flags and the flux bits read here
 // - the accepted state equals the one-grid run bit for bit, with the same
 //   number of corrected cells, and the two copies of every shared staggered
 //   face are equal
@@ -81,6 +84,10 @@ pub struct Run {
     unequal_flux: u64,
     /// faces of the cut on such steps whose corrected flux differs from the saved high-order flux
     corrected_faces: u64,
+    /// lines the tiles' own trace of the troubled cut faces owes for such steps and lacks: the
+    /// flagged cell, and the shared face from each of its two holders with the flags and the
+    /// flux bits read here
+    untraced: u64,
     unequal_shared_faces: usize,
 }
 
@@ -132,7 +139,7 @@ macro_rules! precision {
                 let schedule = Schedule::derive(counts, tiles[0].geom.ng, &whole().topology(counts));
                 let devices: Vec<i32> = (0..tiles.len()).map($device).collect();
                 let transport = $transport;
-                let (mut left_only_steps, mut unseen, mut unequal_flux, mut corrected_faces) = (0u64, 0u64, 0u64, 0u64);
+                let (mut left_only_steps, mut unseen, mut unequal_flux, mut corrected_faces, mut untraced) = (0u64, 0u64, 0u64, 0u64, 0u64);
                 {
                     let mut sims: Vec<&mut Sim> = tiles.iter_mut().collect();
                     prime_tiles(&sims, &kernels, &schedule, &devices, &transport).expect("the seed recovers");
@@ -160,6 +167,12 @@ macro_rules! precision {
                             return ControlFlow::Continue(());
                         }
                         left_only_steps += 1;
+                        let traced: Vec<String> = state
+                            .iter()
+                            .zip(&places)
+                            .flat_map(|(sim, place)| symbi_sim::cut_trace::troubled_cut_trace(sim, [place.offset[0] as isize, place.offset[1] as isize], N))
+                            .collect();
+                        let hex = |bits: &[u64]| bits.iter().map(|b| format!("{b:016x}")).collect::<Vec<_>>().join(".");
                         for row in rows {
                             // the right tile's cut ghost of the flagged cell
                             if flag(CUT - 1, row, true) == 0.0 {
@@ -180,6 +193,12 @@ macro_rules! precision {
                             if ours != components(left, at_left, true) && theirs != components(right, at_right, true) {
                                 corrected_faces += 1;
                             }
+                            let owed = [
+                                format!("cell at={},{row}", CUT - 1),
+                                format!("face axis=0 at={CUT},{row} side=upper own=1 ghost=0 flux={} high_order={}", hex(&ours), hex(&components(left, at_left, true))),
+                                format!("face axis=0 at={CUT},{row} side=lower own=0 ghost={} flux={} high_order={}", u8::from(flag(CUT - 1, row, true) != 0.0), hex(&theirs), hex(&components(right, at_right, true))),
+                            ];
+                            untraced += owed.iter().filter(|line| traced.iter().filter(|got| got == line).count() != 1).count() as u64;
                         }
                         ControlFlow::Continue(())
                     })
@@ -217,7 +236,7 @@ macro_rules! precision {
                 }
                 bits.extend(faces);
                 bits.push(vec![tiles[0].iteration, tiles[0].time.to_bits()]);
-                Run { bits, fallbacks, freezes, left_only_steps, unseen, unequal_flux, corrected_faces, unequal_shared_faces }
+                Run { bits, fallbacks, freezes, left_only_steps, unseen, unequal_flux, corrected_faces, untraced, unequal_shared_faces }
             }
         }
     };
@@ -240,6 +259,7 @@ fn a_correction_crosses_the_cut(name: &str, run: fn([Vec<usize>; 2], Timesteppin
     assert!(cut.corrected_faces > 0, "{name}: no face of the cut took a flux other than its high-order one on those steps");
     assert_eq!(cut.unseen, 0, "{name}: the right tile's cut ghost missed the left tile's flag {} times", cut.unseen);
     assert_eq!(cut.unequal_flux, 0, "{name}: the two tiles hold different corrected fluxes through the shared face in {} components", cut.unequal_flux);
+    assert_eq!(cut.untraced, 0, "{name}: the tiles' trace of the troubled cut faces lacks {} of the lines these readings owe", cut.untraced);
     assert_eq!(cut.freezes, 0, "{name}: the tiles froze a cell");
     assert_eq!(cut.unequal_shared_faces, 0, "{name}: {} shared staggered faces differ between their holders", cut.unequal_shared_faces);
     assert_eq!(cut.fallbacks, one.fallbacks, "{name}: the tiles and the one grid corrected different numbers of cells");

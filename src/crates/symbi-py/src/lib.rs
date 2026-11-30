@@ -11283,6 +11283,17 @@ fn checkpoint_writers() -> Result<symbi_sim::distributed_checkpoint::CheckpointW
     }
 }
 
+/// whether SIMBI_CUT_TRACE=1 asks each worker to print, after every step, the troubled cells of
+/// its tiles and the flags and fluxes it holds at the troubled faces of its cuts. the trace reads
+/// the fields through the host view, so a device build refuses it
+fn cut_trace_requested() -> Result<bool, String> {
+    let asked = std::env::var("SIMBI_CUT_TRACE").is_ok_and(|v| v == "1");
+    if asked && cfg!(feature = "gpu") {
+        return Err("SIMBI_CUT_TRACE=1 reads the fields of a host build; this is a device build".into());
+    }
+    Ok(asked)
+}
+
 /// the closing line of a worker whose checkpoints its owners wrote: the positional writes it
 /// issued and the field bytes they carried, summed over every checkpoint of the launch
 fn owner_writes_line(worker: usize, workers: usize) -> Option<String> {
@@ -16965,6 +16976,7 @@ where
         if launch.worker == 0 {
             announce_retry_guard(cfg, &*stores[0]);
         }
+        let cut_trace = cut_trace_requested()?;
         let report = symbi_sim::worker::evolve_worker_published(
             &tile_ids,
             &mut stores,
@@ -16996,6 +17008,18 @@ where
                     // the process ends here as a lost node would: no relay, no unwinding, the
                     // sockets closed by the operating system
                     std::process::exit(86);
+                }
+                if cut_trace {
+                    // the troubled cells and the troubled faces of the cuts after the step's
+                    // last stage, one write so the lines of workers sharing a stream stay whole
+                    use std::io::Write;
+                    let mut text = String::new();
+                    for (s, &offset) in sh.iter().zip(&my_offsets) {
+                        for line in symbi_sim::cut_trace::troubled_cut_trace(*s, offset, grid.cells) {
+                            text.push_str(&format!("SIMBI cut trace: worker={}/{} step={iter} {line}\n", launch.worker, launch.workers));
+                        }
+                    }
+                    let _ = std::io::stderr().write_all(text.as_bytes());
                 }
                 if fault.perturb_face_after == Some(iter) {
                     if let Some(mhd) = sh[0].fields.mhd.as_ref() {

@@ -30,6 +30,7 @@ pub mod halo_batch;
 pub mod run_diagnostics;
 pub mod census;
 pub mod collective_stage;
+pub mod cut_trace;
 pub mod checkpoint;
 pub mod decomp;
 pub mod device_identity;
