@@ -19,6 +19,9 @@
 #   clean side holds the troubled side's flag in its ghost: the flag crossed
 # - both holders applied the same flux through the face, bit for bit in every
 #   component, and that flux differs from the high-order flux each saved there
+# - every worker closes with its own fallback counts: the flags crossed the
+#   cuts on the same stages for all three, and the fallback cell-stages of
+#   the three sum to the one grid's total
 # - the launch takes the one grid's steps, rejects none, and every file equals
 #   the one grid's in its conserved fields, its saved primitives, its magnetic
 #   faces, its iteration and its time, bit for bit
@@ -45,6 +48,7 @@ TROUBLED = "20,10,10"
 CELL = re.compile(r"SIMBI cut trace: worker=(\d)/3 step=(\d+) cell at=(\S+)")
 FACE = re.compile(r"SIMBI cut trace: worker=(\d)/3 step=(\d+) face axis=(\d) at=(\S+) side=(lower|upper) own=([01]) ghost=([01]) flux=(\S+) high_order=(\S+)")
 FELL_BACK = re.compile(r"FOFC total: (\d+) first-order fallback cell-steps, (\d+) freezes")
+CORRECTED = re.compile(r"SIMBI launch fallback: worker=(\d)/3 troubled_exchanges=(\d+) neighbor_corrections=(\d+) troubled_cells=(\d+) frozen_cells=(\d+) point_audits=(\d+)")
 CLOSED = re.compile(r"SIMBI launch: worker=(\d+)/3 steps=(\d+) rejections=(\d+)")
 
 
@@ -91,6 +95,13 @@ def test_a_corrected_face_of_the_torus_is_shared_by_two_processes(tmp_path: Path
         assert above_flux != above_high and below_flux != below_high, f"{name}: the applied flux is the high-order one"
     pairs = {tuple(sorted(worker for worker, *_ in holders)) for holders in held.values()}
     assert pairs == {(0, 1), (0, 2)}, f"the troubled faces join worker pairs {pairs}"
+
+    # the workers' own counts: two stages a step exchange the flags on every troubled step, and
+    # the cell-stages each worker corrected sum to the one grid's
+    counts = {int(worker): (int(exchanges), int(cells), int(frozen)) for worker, exchanges, _, cells, frozen, _ in CORRECTED.findall(text)}
+    assert sorted(counts) == [0, 1, 2], f"fallback lines of workers {sorted(counts)}"
+    assert {exchanges for exchanges, _, _ in counts.values()} == {2 * len(troubled_steps)}, f"flag exchanges {counts} against {len(troubled_steps)} troubled steps of two stages"
+    assert all(cells > 0 and frozen == 0 for _, cells, frozen in counts.values()) and sum(cells for _, cells, _ in counts.values()) == int(told[0][0]), f"fallback cell-stages {counts} against the one grid's {told[0][0]}"
 
     written = _files(tmp_path / "corner")
     assert [p.name for p in written] == [p.name for p in control], f"{[p.name for p in written]} against {[p.name for p in control]}"

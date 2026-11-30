@@ -17104,6 +17104,25 @@ where
                 report.rejections_raised,
             );
             let _ = std::io::stderr().write_all(line.as_bytes());
+            // what the first-order fallback did on this worker's tiles, and the interface audits
+            // outside the checkpoints: one as the launch primes and, under SIMBI_FABRIC_AUDIT=all,
+            // one after every stage's exchange. the counts are the worker's own, held in host
+            // counters on every backend: the stages whose troubled flags crossed the cuts, the
+            // tiles that corrected for a neighbor's trouble alone, the accepted fallback and
+            // frozen cell-stages, and the audits with the faces they compared
+            let line = format!(
+                "SIMBI launch fallback: worker={}/{} troubled_exchanges={} neighbor_corrections={} troubled_cells={} \
+                 frozen_cells={} point_audits={} point_audit_faces={}\n",
+                launch.worker,
+                launch.workers,
+                report.troubled_exchanges,
+                report.neighbor_corrections,
+                report.troubled_cells,
+                report.frozen_cells,
+                report.audits,
+                report.audit_cost.faces,
+            );
+            let _ = std::io::stderr().write_all(line.as_bytes());
             if let Some(line) = owner_writes_line(launch.worker, launch.workers) {
                 let _ = std::io::stderr().write_all(line.as_bytes());
             }

@@ -431,3 +431,33 @@ def test_a_worker_failing_its_seed_ends_its_peers_on_a_named_reason_before_any_c
         told = re.search(rf"worker {peer} agreeing on an initial value: WorkerId\(1\) aborted \(\w+\): {re.escape(named)}", text)
         assert told, f"worker {peer} did not end on worker 1's reason:\n{text[-4000:]}"
     assert not sorted(out.glob("*.h5")), f"the failed launch published {sorted(p.name for p in out.glob('*.h5'))}"
+
+
+
+AUDITED = re.compile(r"SIMBI launch fallback: worker=(\d+)/3 .* point_audits=(\d+) point_audit_faces=(\d+)")
+STEPPED = re.compile(r"SIMBI launch: worker=(\d+)/3 steps=(\d+) rejections=0 ")
+
+
+def test_a_launch_audited_at_every_exchange_reports_the_audits_it_ran(tmp_path: Path, torus) -> None:
+    """each worker closes with the interface audits it ran outside the checkpoints: one as the
+    launch primes, and under SIMBI_FABRIC_AUDIT=all one more after each of the two stages of
+    every step, each comparing the faces the priming audit compared"""
+    script, three, _, _ = torus
+
+    def audits(out: str, every: bool) -> tuple[dict[int, tuple[int, int]], int]:
+        env = ph.environment()
+        env.pop("SIMBI_FABRIC_AUDIT", None)
+        if every:
+            env["SIMBI_FABRIC_AUDIT"] = "all"
+        text = _go("launch", script, tmp_path / out, "--layout", str(three), env=env).stderr
+        (steps,) = {int(steps) for _, steps in STEPPED.findall(text)}
+        found = {int(worker): (int(count), int(faces)) for worker, count, faces in AUDITED.findall(text)}
+        assert sorted(found) == [0, 1, 2], f"audit counts of workers {sorted(found)}:\n{text[-2000:]}"
+        return found, steps
+
+    primed, steps = audits("primed", every=False)
+    assert steps > 0 and all(count == 1 for count, _ in primed.values()) and sum(faces for _, faces in primed.values()) > 0, f"audits without the switch: {primed}"
+    every, same_steps = audits("every", every=True)
+    assert same_steps == steps
+    for worker in range(3):
+        assert every[worker] == (1 + 2 * steps, (1 + 2 * steps) * primed[worker][1]), f"worker {worker}: {every[worker]} audits and faces over {steps} steps against {primed[worker]} primed"
