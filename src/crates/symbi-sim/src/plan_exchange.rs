@@ -789,6 +789,18 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
         self.plan.transfers().filter(lands).map(|t| domain_of(&t.dst_region)).collect()
     }
 
+    /// whether the exchange at `point` leaves the primitive halo of held tile `tile` holding its
+    /// neighbors' values as they stand: every transfer of the state into the tile, the cell and
+    /// face fields a stage exchange moves, moves at `point`. a troubled point moves the flag
+    /// band alone and an audit point compares faces, so a tile with a neighbor across a cut
+    /// keeps the halo it had there; a tile with no such neighbor has no halo to bring up
+    pub fn refreshes_state_halo(&self, tile: TileId, point: ExchangePoint) -> bool {
+        (0..self.plan.axes.len())
+            .flat_map(|axis| self.held_transfers(axis))
+            .filter(|t| t.dst == tile && self.plan.moves_at(t, ExchangePoint::Stage(0)))
+            .all(|t| self.moves(t, point))
+    }
+
     /// the local index of global cell `cell` on `tile`, when the tile's interior holds it.
     pub fn local_cell(&self, tile: TileId, cell: [isize; D]) -> Option<[isize; D]> {
         let layout = &self.plan.tiles[tile.0 as usize];

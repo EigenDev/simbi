@@ -850,9 +850,12 @@ where
 {
     let fields = field_lists(exchange, tiles, stores);
     exchange_point_fields(exchange, &fields, devices, transport, fabric, point, step, attempt, deadline, spent)?;
-    // every held tile's halo now holds its neighbors' primitives as they stand
-    for store in stores {
-        store.mark_primitive_halo_current();
+    // a tile whose every state transfer moved at this point holds its neighbors' primitives as
+    // they stand; a point that moves the flag band alone leaves the halo as current as it was
+    for (tile, store) in tiles.iter().zip(stores) {
+        if exchange.refreshes_state_halo(*tile, point) {
+            store.mark_primitive_halo_current();
+        }
     }
     Ok(())
 }
