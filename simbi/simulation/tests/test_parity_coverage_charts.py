@@ -29,6 +29,10 @@
 # the refined kerr-schild entry lies outside the gpu device admission and runs
 # there under SIMBI_LAUNCH_EXPERIMENTAL, the explicit route for a combination
 # whose gates are being established.
+# one further gate on the refined kerr-schild entry:
+# - a launch that replays a rejected fine substep, stops at a checkpoint
+#   written after the replay and resumes under other cuts on three workers
+#   ends in the state of the uninterrupted launch taking the same rejection
 # each table entry is a module of one problem class, written beside the test.
 #
 # run: pytest -m simulation simbi/simulation/tests/test_parity_coverage_charts.py
@@ -40,7 +44,16 @@ import h5py
 import numpy as np
 import pytest
 
-from simbi.simulation.tests.parity_table import REJECTED_STEP, Feature, install
+from simbi.simulation.tests import parity_harness as ph
+from simbi.simulation.tests.parity_table import (
+    REJECTED_STEP,
+    STEPS,
+    Feature,
+    assert_same_levels_and_state,
+    install,
+    launch,
+    workers_of,
+)
 from simbi.simulation.tests.test_launch import bounded_processes  # noqa: F401  the autouse process guard
 from simbi.simulation.tests.test_launch_refined_numerics import _all_levels
 
@@ -437,3 +450,50 @@ FEATURES = {
 
 
 install(globals(), FEATURES)
+
+
+def _checkpoint_at(files: dict[str, Path], iteration: int) -> Path:
+    """the checkpoint of a run whose root iteration is `iteration`"""
+    for name in sorted(files):
+        with h5py.File(files[name], "r") as h:
+            if int(h["level_0"].attrs["iteration"]) == iteration:
+                return files[name]
+    raise AssertionError(f"the run wrote no checkpoint at iteration {iteration}: {sorted(files)}")
+
+
+@pytest.mark.parametrize("feature", ["refined-ks-grmhd-3d"], indirect=True)
+def test_a_replayed_fine_substep_resumed_under_other_cuts_equals_the_uninterrupted_launch(tmp_path: Path, feature) -> None:
+    f, script = feature
+    # the first segment ends one step past the rejected one, so its final checkpoint follows the replay
+    stop = REJECTED_STEP + 2
+    assert stop < STEPS, "the resumed segment takes no step"
+    assert f.uneven != f.even and workers_of(f.uneven) != workers_of(f.even), "the resume keeps the launch's partition"
+    two, three = range(workers_of(f.even)), range(workers_of(f.uneven))
+
+    first = launch(f, script, tmp_path / "first", f.even, steps=stop, inject=f.rejection)
+    assert first.reports() == {w: (stop, 1) for w in two}, f"(steps, rejections) per worker {first.reports()}: a worker kept out of the rollback"
+    clean = launch(f, script, tmp_path / "clean", f.even, steps=REJECTED_STEP + 1)
+    assert clean.reports() == {w: (REJECTED_STEP + 1, 0) for w in two}
+    with h5py.File(_checkpoint_at(first.files, REJECTED_STEP + 1), "r") as fr, h5py.File(clean.final, "r") as fc:
+        assert float(fr["level_0"].attrs["dt"]) < float(fc["level_0"].attrs["dt"]), (
+            "the rejection left the timestep unreduced; the replay is never exercised"
+        )
+    with h5py.File(first.final, "r") as h:
+        assert int(h["level_0"].attrs["iteration"]) == stop
+        assert "level_1" in h, "the checkpoint after the replay holds no refined level; the refined arm is vacuous"
+
+    resumed = launch(f, script, tmp_path / "resumed", f.uneven, checkpoint=first.final)
+    assert resumed.reports() == {w: (STEPS - stop, 0) for w in three}, f"(steps, rejections) per worker {resumed.reports()}"
+    uninterrupted = launch(f, script, tmp_path / "uninterrupted", f.even, inject=f.rejection)
+    assert uninterrupted.reports() == {w: (STEPS, 1) for w in two}, f"(steps, rejections) per worker {uninterrupted.reports()}"
+    with h5py.File(resumed.final, "r") as h:
+        assert int(h["level_0"].attrs["iteration"]) == STEPS
+
+    ph.disagreement(assert_same_levels_and_state, resumed.final, uninterrupted.final,
+                    "resumed after the replay onto three uneven workers against the uninterrupted rejected launch")
+    xs, ys = _all_levels(resumed.final), _all_levels(first.final)
+    fields = [name for name in xs if "@" not in name]
+    assert any(name.startswith("level_1/") for name in fields), "the comparison holds no dataset of the refined level"
+    assert any(name not in ys or not np.array_equal(xs[name], ys[name]) for name in fields), (
+        "the resumed launch ends in the state it resumed from; the resumed segment evolved nothing"
+    )
