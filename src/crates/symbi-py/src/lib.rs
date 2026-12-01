@@ -2662,8 +2662,8 @@ impl Config {
 /// why a worker of this run walks the config's whole-grid iterators, or `None` where it asks
 /// the config for the cells and faces of its own tiles: a newtonian hydro run, or a
 /// relativistic or isothermal hydro run on the flat cartesian grid or on the flat cylindrical
-/// (r, z) plane, whose config
-/// states its initial state cell by cell, or a newtonian or relativistic mhd run whose config
+/// (r, z) plane, or a relativistic hydro run in the three-dimensional cartesian kerr-schild
+/// box, whose config states its initial state cell by cell, or a newtonian or relativistic mhd run whose config
 /// also states its field point by point (`facewise`), on the flat cartesian grid or the
 /// three-dimensional kerr-schild box of a schwarzschild hole, with no consumer of the whole
 /// grid's rows. `reduced` is described where it is read. a device
@@ -2696,6 +2696,9 @@ fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool, reduced: 
         // newtonian gas is built from
         "rhd" if cfg.coord_system == "cartesian" && cfg.spacetime == "minkowski" => {}
         "rhd" if axial_plane => {}
+        // the relativistic gas in the three-dimensional cartesian kerr-schild box, whose tiles
+        // read each own cell's row (rho, v^x, v^y, v^z, p)
+        "rhd" if cfg.coord_system == "cartesian" && matches!(cfg.spacetime.as_str(), "schwarzschild_ks" | "kerr_ks") && cfg.dims == 3 => {}
         "rhd" => return Some("a relativistic gas on this chart and spacetime seeds from the whole grid's rows"),
         // the isothermal gas on the flat cartesian plane: a tile's rows (rho, v1, v2) state its
         // whole seed under one sound speed, and under a locally isothermal closure the fourth
