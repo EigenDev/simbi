@@ -20,6 +20,10 @@
 # the relativistic box on the cartesian kerr-schild background, its walls open,
 # ends on the same bits whole and cut along x into tiles of 3 and 5 cells.
 # one grid hands no strip to its halo transport, and two tiles do.
+# under SYMBI_HALO_TRANSPORT=batched the tiles of either precision name the
+# transport of one payload per directed neighbor and end on the bits of the
+# tiles that move one payload per strip; a transport of another name is
+# refused by name.
 #
 # run: pytest -m simulation simbi/simulation/tests/test_field_precision_tiles.py
 # =============================================================================
@@ -46,12 +50,16 @@ FLAGS = {"f64": (), "f32": ("--field-precision", "f32")}
 END_TIME = "0.14"
 
 
-def _run(script: Path, out: Path, dims: int, cut: bool, *flags: str, check: bool = True) -> subprocess.CompletedProcess:
-    """`simbi run` of the relativistic arm, on the whole grid or on the tiles of `CUTS`"""
+def _run(script: Path, out: Path, dims: int, cut: bool, *flags: str, check: bool = True, transport: str | None = None) -> subprocess.CompletedProcess:
+    """`simbi run` of the relativistic arm, on the whole grid or on the tiles of `CUTS`, their
+    halo strips moved by the transport `transport` names where it names one"""
     cmd = ["-m", "simbi.cli", "run", str(script), "--data-directory", str(out), "--end-time", END_TIME, "--checkpoint-interval", INTERVAL, *flags]
     env = dict(ph.environment(), ARM_DIMS=str(dims), ARM_REGIME="rmhd", SYMBI_GPU_OVERSUBSCRIBE="1")
     if cut:
         env.update(ARM_TILES="4", ARM_CUTS=json.dumps(CUTS[dims]))
+    env.pop("SYMBI_HALO_TRANSPORT", None)
+    if transport is not None:
+        env["SYMBI_HALO_TRANSPORT"] = transport
     done = subprocess.run([sys.executable, *cmd], capture_output=True, text=True, timeout=900, env=env)
     if check:
         assert done.returncode == 0, f"{dims}D {'tiles' if cut else 'whole'} {' '.join(flags)} failed:\n{done.stdout[-1500:]}\n{done.stderr[-3000:]}"
@@ -169,3 +177,24 @@ def test_one_grid_hands_no_strip_to_its_halo_transport_and_two_tiles_do(tmp_path
     assert whole["strips"] == 0, f"one periodic grid handed {whole['strips']} strips to its transport"
     assert cut["strips"] is not None and cut["strips"] > 0, f"two tiles handed {cut['strips']} strips to their transport"
     assert whole["launches"] == cut["launches"] == 0
+
+
+@pytest.mark.parametrize("precision", ["f64", "f32"])
+def test_tiles_moving_one_payload_per_neighbor_end_on_the_bits_of_the_strip_tiles(tmp_path: Path, precision: str) -> None:
+    arm = tmp_path / "arm.py"
+    arm.write_text(ARM)
+    strips = _run(arm, tmp_path / "strips", 2, True, *FLAGS[precision])
+    batched = _run(arm, tmp_path / "batched", 2, True, *FLAGS[precision], transport="batched")
+    assert "halo transport: one payload per strip" in strips.stderr, strips.stderr[-1500:]
+    assert "halo transport: one payload per directed neighbor per axis" in batched.stderr, batched.stderr[-1500:]
+    final = lambda out: next(out.glob("*final*.h5"))
+    fields = _fields(final(tmp_path / "batched"))
+    assert all(data.dtype == DTYPE[precision] for data in fields.values()), f"{precision}: the batched tiles store {sorted({str(d.dtype) for d in fields.values()})}"
+    assert _clock(final(tmp_path / "batched"))[0] > 3, f"{precision}: the tiles took {_clock(final(tmp_path / 'batched'))[0]} steps"
+    _same(final(tmp_path / "batched"), final(tmp_path / "strips"), f"{precision}: one payload per neighbor against one per strip")
+    for got, want in zip(_scheduled(tmp_path / "batched"), _scheduled(tmp_path / "strips"), strict=True):
+        _same(got, want, f"{precision}: {got.name}, one payload per neighbor against one per strip")
+    refused = _run(arm, tmp_path / "refused", 2, True, *FLAGS[precision], check=False, transport="bundled")
+    assert refused.returncode != 0 and "SYMBI_HALO_TRANSPORT=\"bundled\"; give strips or batched" in " ".join(refused.stderr.split()), refused.stderr[-1500:]
+    assert not list((tmp_path / "refused").glob("*.h5")), f"{precision}: the refused run wrote {sorted(p.name for p in (tmp_path / 'refused').glob('*.h5'))}"
+
