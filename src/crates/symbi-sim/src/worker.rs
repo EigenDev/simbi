@@ -3036,6 +3036,9 @@ where
         let any_separate = fabric.collective(OpKind::Any, u64::from(separate), cfg.deadline).map_err(|e| fail(fabric, e.into()))? != 0;
         if crate::conservation_ledger::scope_is_open() {
             None
+        } else if !crate::conservation_ledger::requested() {
+            crate::conservation_ledger::declare_absent(crate::conservation_ledger::DISABLED);
+            None
         } else if any_separate {
             crate::conservation_ledger::declare_absent("a launched run whose tiles round their wall sums separately; these receipts are booked where every tile keeps exact wall sums");
             None

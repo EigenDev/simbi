@@ -246,14 +246,18 @@ def test_a_fresh_launch_matches_the_single_grid_run(tmp_path: Path) -> None:
     assert launched.backend == backend, f"launched {launched.backend} against reference {backend}"
     assert launched.exits == {0: 0, 1: 0}
     _same_state(launched.final, reference, "two workers")
-    # a launched run books no conservation receipts, and its checkpoint says so where the single
-    # grid's carries them
-    with h5py.File(launched.final, "r") as f, h5py.File(reference, "r") as g:
-        said = f["metadata"].attrs.get("conservation_receipts")
-        said = said.decode() if isinstance(said, bytes) else said
-        assert said is not None and str(said).startswith("absent: a launched run"), f"the launched checkpoint says {said!r} of its receipts"
-        assert "conservation_ledger" not in f["metadata"].attrs, "a launched run wrote a ledger"
-        assert "conservation_ledger" in g["metadata"].attrs, "the single grid wrote no ledger; the contrast tests nothing"
+    # neither run asked for its conservation receipts, and each checkpoint says so
+    said = lambda path: (lambda value: value.decode() if isinstance(value, bytes) else str(value))(h5py.File(path, "r")["metadata"].attrs.get("conservation_receipts"))
+    ledger = lambda path: "conservation_ledger" in h5py.File(path, "r")["metadata"].attrs
+    assert said(launched.final) == said(reference) == "absent: disabled by configuration", f"the checkpoints say {said(launched.final)!r} and {said(reference)!r} of their receipts"
+    assert not ledger(launched.final) and not ledger(reference), "a run that asked for no receipts wrote a ledger"
+    # asked for, the single grid carries them and the launch of this gas names why it books none
+    asked, _ = _reference(tmp_path / "single-receipts", STEPS, conservation_receipts="1")
+    launched_asked = _kh_launch(tmp_path / "two-receipts", STEPS, workers=2, shape=(2, 1), flags=["--receipts"])
+    assert ledger(asked), "the single grid that asked for its receipts wrote no ledger; the contrast tests nothing"
+    assert said(launched_asked.final).startswith("absent: a launched run") and not ledger(launched_asked.final), f"the launch that asked says {said(launched_asked.final)!r}"
+    _same_state(asked, reference, "the single grid with its receipts against the one without")
+    _same_state(launched_asked.final, reference, "two workers that asked for receipts")
 
 
 def test_a_launch_resumed_onto_three_uneven_workers_matches(tmp_path: Path) -> None:

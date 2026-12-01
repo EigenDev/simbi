@@ -735,6 +735,22 @@ class SimbiProblem(BaseModel):
         ProblemParam(False, description="book the horizon's mass and energy ledger on an excised kerr-schild box"),
     ]
 
+    # the conservation receipts: what crossed each domain wall, what the viscous operator moved
+    # and heated, and the lowest density and specific internal energy of every stage, booked per
+    # accepted step and carried across restarts, so the run's change in mass, angular momentum
+    # and energy closes against them. a run that asks for none reduces nothing for them. a
+    # restart continues its checkpoint's choice where the command line states none
+    conservation_receipts: Annotated[
+        bool,
+        ProblemParam(
+            False,
+            cli=True,
+            cli_name="receipts",
+            checkpoint_safe=True,
+            description="book the conservation receipts of the run (wall transport, viscous work, stage minima)",
+        ),
+    ]
+
     # =========================================================================
     # refinement / fmr settings (fixed mesh refinement only)
     # =========================================================================

@@ -343,9 +343,33 @@ pub fn coverage() -> Coverage {
     COVERAGE.with(Cell::get)
 }
 
+static REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// the reason a run that asked for no receipts records in its checkpoints
+pub const DISABLED: &str = "disabled by configuration";
+
+/// whether the runs of this process book conservation receipts where their shape keeps them:
+/// a driver built directly books them, and a frontend states its run's own choice here before
+/// the run starts. a run that asks for none opens no scope, so no stage reduces, synchronizes
+/// or reads a field for them
+pub fn request(receipts: bool) {
+    REQUESTED.store(receipts, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// the choice `request` last stated
+pub fn requested() -> bool {
+    REQUESTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `Ok` where the run asked for its receipts, the reason its checkpoints carry otherwise
+pub fn requested_status() -> Result<(), String> {
+    if requested() { Ok(()) } else { Err(DISABLED.to_string()) }
+}
+
 /// declare that this thread's run books no receipts, with the reason a reader of its
-/// checkpoints sees
+/// checkpoints sees: the run's own choice where it asked for none, `reason` otherwise
 pub fn declare_absent(reason: &str) {
+    let reason = if requested() { reason } else { DISABLED };
     BOOKED.with(|b| b.set(false));
     ABSENT.with(|a| *a.borrow_mut() = Some(reason.to_string()));
 }

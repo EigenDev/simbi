@@ -163,6 +163,8 @@ struct Config {
     /// book the horizon ledger (the rest-mass and killing-energy flux through the diagnostic
     /// shell) on an excised cartesian kerr-schild box
     horizon_ledger: bool,
+    // the run books its conservation receipts where its shape keeps them
+    receipts: bool,
     excision_rho_scale: f64,
     excision_pre_scale: f64,
     /// the two scales the workers of a launch agreed on over their session, set once there:
@@ -1530,6 +1532,7 @@ fn parse_config(dict: &Bound<'_, PyDict>) -> PyResult<Config> {
             .flatten()
             .and_then(|v| v.extract::<bool>().ok())
             .unwrap_or(false),
+        receipts: dict.get_item("conservation_receipts").ok().flatten().and_then(|v| v.extract::<bool>().ok()).unwrap_or(false),
         excision_rho_scale: 1.0,
         excision_pre_scale: 1.0,
         agreed_excision_scales: std::sync::OnceLock::new(),
@@ -11897,6 +11900,12 @@ fn report_excision_scales(worker: usize, workers: usize, source: &str, scales: (
 /// the steps they cover, set on the run's thread for the driver's scope to open from
 fn seed_conservation_ledger(cfg: &Config) {
     use symbi_sim::conservation_ledger::{self as ledger, Coverage};
+    // the run's own choice, stated before its drivers decide what they book; a run that asks
+    // for no receipts continues none
+    ledger::request(cfg.receipts);
+    if !cfg.receipts {
+        return;
+    }
     let Some(path) = cfg.restart_path.as_deref() else {
         return;
     };
@@ -11960,6 +11969,8 @@ fn seed_conservation_ledger(cfg: &Config) {
 fn with_conservation_ledger(meta: Metadata) -> Metadata {
     // every checkpoint says what its run decided: a run that books none gives its reason
     assert!(symbi_sim::conservation_ledger::decided(), "a checkpoint is written after its run decided whether it books conservation receipts");
+    // the run's choice, which a restart takes up where its command line states none
+    let meta = meta.with("conservation_receipts_requested", if symbi_sim::conservation_ledger::requested() { "on" } else { "off" }.to_string());
     if let Some(reason) = symbi_sim::conservation_ledger::absent() {
         return meta.with("conservation_receipts", format!("absent: {reason}"));
     }

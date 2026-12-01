@@ -330,6 +330,24 @@ def recorded_physics_identity(checkpoint_path: Path) -> dict[str, Any]:
     return recorded
 
 
+def recorded_receipts(checkpoint_path: Path) -> bool | None:
+    """whether the run that wrote a checkpoint asked for its conservation receipts: the choice
+    the file records, or for a file written before the choice was recorded, whether it carries
+    the receipts' totals. None for a file that says nothing of its receipts."""
+    import h5py
+
+    with h5py.File(checkpoint_path, "r") as f:
+        attrs = f["metadata"].attrs if "metadata" in f else {}
+        text = lambda name: attrs[name].decode() if isinstance(attrs[name], bytes) else str(attrs[name])
+        if "conservation_receipts_requested" in attrs:
+            return text("conservation_receipts_requested") == "on"
+        if "conservation_ledger" in attrs:
+            return True
+        if "conservation_receipts" in attrs:
+            return False
+    return None
+
+
 def verify_tracer_population(problem: SimbiProblem, checkpoint_path: Path) -> None:
     """a resumed run carries the tracer population its checkpoint records, of the same kind: a
     discrete population, a continuous (ito) one, or none. a run that adds, drops or changes the
@@ -522,6 +540,13 @@ def merge_with_checkpoint(
         else:
             # field not in checkpoint, use user value
             merged_data[field_name] = user_value
+
+    # the receipts continue as the checkpoint's run chose them where this run states no choice
+    # of its own; a run that states one books from its restart on, or stops booking there
+    if "conservation_receipts" in merged_data and "conservation_receipts" not in explicit:
+        recorded = recorded_receipts(checkpoint_path)
+        if recorded is not None:
+            merged_data["conservation_receipts"] = recorded
 
     # the closure is not a knob a restart may drift on: the state in the file was integrated
     # under one equation of state, and continuing it under another is a different physics

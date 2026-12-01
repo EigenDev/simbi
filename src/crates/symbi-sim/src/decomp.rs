@@ -3510,6 +3510,7 @@ where
     M: MemorySpace,
     K: KernelSet<D, DOF, M, f64>,
 {
+    crate::conservation_ledger::requested_status()?;
     if stores.len() == 1 || stores.iter().zip(kernels).all(|(store, kernel)| kernel.merges_receipts(store)) {
         return Ok(());
     }

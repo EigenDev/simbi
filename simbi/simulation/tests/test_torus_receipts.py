@@ -81,8 +81,13 @@ GRID = "run={run!r}, zones_per_decade=16, polar_zones=24, orbits={orbits}, snaps
 TILES = ", gpus=4, decompose=[[25], [9]]"
 
 
-def _run(out: Path, run: str, orbits: float = 0.008, extra: str = "", checkpoint: Path | None = None, env: dict | None = None, devices: int = 1) -> Path:
+def _run(out: Path, run: str, orbits: float = 0.008, extra: str = "", checkpoint: Path | None = None, env: dict | None = None, devices: int = 1,
+         receipts: bool | None = True) -> Path:
+    """the torus on one process. `receipts` states the run's conservation receipts: asked for,
+    refused, or left unstated (None), where a fresh run books none and a resumed one continues
+    its checkpoint's choice"""
     restart = f", checkpoint_file={str(checkpoint)!r}" if checkpoint else ""
+    restart += "" if receipts is None else f", conservation_receipts={receipts}"
     snippet = (
         "import sys\n"
         f"sys.path.insert(0, {str(REPO / 'simbi_configs/examples/newtonian')!r})\n"
@@ -191,6 +196,90 @@ def test_a_restart_continues_the_receipts_bit_for_bit(tmp_path: Path) -> None:
     ph.same_checkpoint(b_final, a_final, "the resumed state against the uninterrupted run", exclude=("body_diagnostics",), expect=("level_0",))
     # the final checkpoint carries the same receipts, so a restart from it continues them too
     assert str(read(resumed / "38x24.chkpt.final.h5")[2]["conservation_ledger"]) == str(meta_b["conservation_ledger"])
+
+
+DISABLED = "absent: disabled by configuration"
+
+
+def _text(value) -> str:
+    return value.decode() if isinstance(value, bytes) else str(value)
+
+
+def _iteration(path: Path) -> int:
+    import h5py
+
+    with h5py.File(path, "r") as f:
+        return int(f["level_0"].attrs["iteration"])
+
+
+def _assert_same_clock_and_fields(got: Path, want: Path, label: str) -> None:
+    from spb_torus_analysis import read
+
+    (tg, fg, _), (tw, fw, _) = read(got), read(want)
+    assert (tg, _iteration(got)) == (tw, _iteration(want)), f"{label}: clocks {(tg, _iteration(got))} and {(tw, _iteration(want))}"
+    for name in fw:
+        assert np.array_equal(fg[name], fw[name]), f"{label}: field {name} of {got.name} differs"
+
+
+def test_a_run_books_receipts_only_when_asked_and_evolves_the_same_state_either_way(tmp_path: Path) -> None:
+    from spb_torus_analysis import read
+
+    # run A: the viscous torus, whose receipts hold wall transport, viscous work and the minima
+    asked, unstated = _run(tmp_path / "asked", "A"), _run(tmp_path / "unstated", "A", receipts=None)
+    names = [p.name for p in _numbered(asked)] + ["38x24.chkpt.final.h5"]
+    assert len(names) >= 5 and names == [p.name for p in _numbered(unstated)] + ["38x24.chkpt.final.h5"], f"checkpoints {names}"
+    booked = torus_receipts.ledger(read(asked / names[-1])[2])
+    assert booked.stages > 0 and booked.mass.any(), "premise: the run that asked for its receipts booked wall transport"
+    assert _iteration(asked / names[-1]) > 20, "premise: the run takes steps"
+    for name in names:
+        meta_on, meta_off = read(asked / name)[2], read(unstated / name)[2]
+        assert _text(meta_on["conservation_receipts_requested"]) == "on" and "conservation_ledger" in meta_on, f"{name}: the run that asked records {sorted(k for k in meta_on if 'conserv' in k)}"
+        assert _text(meta_off["conservation_receipts_requested"]) == "off" and _text(meta_off["conservation_receipts"]) == DISABLED, f"{name}: {meta_off.get('conservation_receipts')!r}"
+        assert not [key for key in meta_off if key.startswith("conservation_") and key not in ("conservation_receipts", "conservation_receipts_requested")], f"{name}: a run that books none wrote {sorted(meta_off)}"
+        # the timestep, the recovery, the correction and the clock are the same run
+        _assert_same_clock_and_fields(unstated / name, asked / name, f"receipts unstated against asked, {name}")
+    # the same on three launched workers, whose retry vote carries the receipts where they are booked
+    cuts = [[13, 25], []]
+    launched_on = _launch(tmp_path / "launched-on", "A", 3, cuts)
+    launched_off = _launch(tmp_path / "launched-off", "A", 3, cuts, receipts=False)
+    for name in names:
+        assert "conservation_ledger" in read(launched_on / name)[2], f"{name}: the launch that asked wrote no receipts"
+        assert _text(read(launched_off / name)[2]["conservation_receipts"]) == DISABLED
+        _assert_same_clock_and_fields(launched_off / name, asked / name, f"three workers, receipts unstated, {name}")
+        _assert_same_clock_and_fields(launched_on / name, asked / name, f"three workers, receipts asked, {name}")
+
+
+def test_a_resumed_run_continues_its_checkpoints_choice_of_receipts_unless_it_states_its_own(tmp_path: Path) -> None:
+    from spb_torus_analysis import read
+
+    final = "38x24.chkpt.final.h5"
+    asked, silent = _run(tmp_path / "asked", "N"), _run(tmp_path / "silent", "N", receipts=None)
+    marks = _numbered(asked)
+    mid = marks[len(marks) // 2].name
+    at = _iteration(asked / mid)
+    assert 0 < at < _iteration(asked / final), f"the resume point is step {at} of {_iteration(asked / final)}"
+    # the choice unstated on the restart: the booked run goes on booking, to the uninterrupted receipts
+    continued = _run(tmp_path / "continued", "N", checkpoint=asked / mid, receipts=None)
+    _assert_same_receipts_and_state(continued / final, asked / final, "a booked checkpoint resumed with the choice unstated")
+    assert torus_receipts.coverage(read(continued / final)[2]) == torus_receipts.Coverage(0, "recorded")
+    # and the run that booked none goes on booking none
+    quiet = _run(tmp_path / "quiet", "N", checkpoint=silent / mid, receipts=None)
+    assert _text(read(quiet / final)[2]["conservation_receipts"]) == DISABLED
+    _assert_same_clock_and_fields(quiet / final, asked / final, "an unbooked checkpoint resumed with the choice unstated")
+    # refused on the restart: the booked run stops booking there
+    stopped = _run(tmp_path / "stopped", "N", checkpoint=asked / mid, receipts=False)
+    meta = read(stopped / final)[2]
+    assert _text(meta["conservation_receipts"]) == DISABLED and "conservation_ledger" not in meta, f"the run that refused its receipts records {sorted(k for k in meta if 'conserv' in k)}"
+    _assert_same_clock_and_fields(stopped / final, asked / final, "a booked checkpoint resumed without receipts")
+    # asked for on the restart: the totals cover the steps from the restart on, and say so
+    begun = _run(tmp_path / "begun", "N", checkpoint=silent / mid, receipts=True)
+    meta = read(begun / final)[2]
+    covered = torus_receipts.coverage(meta)
+    assert covered.start == at, f"receipts begun at step {at} record their coverage as {covered}"
+    whole, part = torus_receipts.ledger(read(asked / final)[2]), torus_receipts.ledger(meta)
+    assert 0 < part.stages < whole.stages, f"the receipts begun midway hold {part.stages} stages of the run's {whole.stages}"
+    assert part.stages == whole.stages - torus_receipts.ledger(read(asked / mid)[2]).stages, "the receipts begun midway hold other stages than the steps after the restart"
+    _assert_same_clock_and_fields(begun / final, asked / final, "an unbooked checkpoint resumed with receipts")
 
 
 def test_the_host_reference_books_the_same_receipts_on_the_same_state(tmp_path: Path) -> None:
@@ -465,12 +554,14 @@ TORUS = REPO / "simbi_configs/examples/newtonian/spb_torus.py"
 
 
 def _launch(out: Path, run: str, workers: int, cuts: list[list[int]], orbits: float = 0.008, checkpoint: Path | None = None, inject: str | None = None,
-            merge: str | None = None, traffic: dict | None = None, rejections: dict | None = None) -> Path:
+            merge: str | None = None, traffic: dict | None = None, rejections: dict | None = None, receipts: bool = True) -> Path:
     """the torus of `_run` through `simbi launch` on `workers` local worker processes, the
     workers' receipts merged as `merge` names (the reduction by default). `traffic` receives each
     worker's receipt traffic, by worker, and `rejections` the attempts the step transaction
     rejected, as each worker's launch summary states them"""
-    args = ["--run", run, "--zones-per-decade", "16", "--polar-zones", "24", "--orbits", str(orbits), "--snapshot-orbits", "0.002"]
+    args = ["--run", run, "--zones-per-decade", "16", "--polar-zones", "24", "--orbits", str(orbits), "--snapshot-orbits", "0.002", "--receipts"]
+    if not receipts:
+        args.remove("--receipts")
     if checkpoint is not None:
         args += ["--checkpoint", str(checkpoint)]
     env = ph.environment(inject=inject, opt_in=True)
@@ -640,7 +731,7 @@ def _place(out: Path, run: str, owner: list[int], cuts: list[list[int]], orbits:
     import re
 
     workers = max(owner) + 1
-    args = ["--run", run, "--zones-per-decade", "16", "--polar-zones", "24", "--orbits", str(orbits), "--snapshot-orbits", "0.002"]
+    args = ["--run", run, "--zones-per-decade", "16", "--polar-zones", "24", "--orbits", str(orbits), "--snapshot-orbits", "0.002", "--receipts"]
     if checkpoint is not None:
         args += ["--checkpoint", str(checkpoint)]
     env = ph.environment(inject=inject, opt_in=True)

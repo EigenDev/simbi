@@ -48,7 +48,7 @@ WINDOW_STEPS = 4500
 T_END = 9.62
 CONSERVED = ("den", "m1", "m2", "m3", "nrg")
 PRIMITIVE = ("rho", "v1", "v2", "v3", "pre")
-SETUP = "run='N', zones_per_decade=32, polar_zones=44, orbits=3, snapshot_orbits=0.001, outward_outer=True"
+SETUP = "run='N', zones_per_decade=32, polar_zones=44, orbits=3, snapshot_orbits=0.001, outward_outer=True, conservation_receipts=True"
 
 
 def _fixture() -> tuple[float, int, dict[str, np.ndarray]]:

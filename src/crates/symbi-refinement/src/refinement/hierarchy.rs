@@ -7853,6 +7853,7 @@ where
 /// levels each: one unrefined grid books them, and any other shape gives the reason its
 /// checkpoints carry
 pub fn receipts_status(tiles: usize, decomposed: bool, levels: usize) -> Result<(), String> {
+    symbi_sim::conservation_ledger::requested_status()?;
     if tiles == 1 && !decomposed && levels == 1 {
         return Ok(());
     }
