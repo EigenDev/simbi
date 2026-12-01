@@ -36,11 +36,11 @@ pytestmark = [pytest.mark.simulation, ph.cpu_only]
 
 N = 40
 END_TIME, INTERVAL = "2.4", "0.9"
-# four uneven tiles, 18 and 22 cells along x by 21 and 19 along y, the last axis fastest:
-# worker 1 holds the two tiles on one diagonal
+# four uneven tiles, 18 and 22 cells along x by 21 and 19 along y, numbered with the last cut
+# axis fastest: worker 1 holds the two tiles past the y cut, worker 2 the wide tile before it
 CUTS = [[18], [21], []]
 OWNER = [0, 1, 2, 1]
-OWNED = {0: 18 * 21 * N, 1: 18 * 19 * N + 22 * 21 * N, 2: 22 * 19 * N}
+OWNED = {0: 18 * 21 * N, 1: 18 * 19 * N + 22 * 19 * N, 2: 22 * 21 * N}
 OTHER_CUTS = [[25], [], [13]]
 TORUS = '''
 import os
