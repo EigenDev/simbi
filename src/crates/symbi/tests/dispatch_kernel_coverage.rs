@@ -673,3 +673,63 @@ fn every_lifted_plane_kernel_is_emitted() {
         missing.join("\n  ")
     );
 }
+
+// the viscous operator the run validation admits: a newtonian or isothermal gas, magnetized or
+// not, on two or three axes of the cartesian, cylindrical and spherical charts, under a constant
+// viscosity or the alpha law. the dispatch names one kernel per closure (the energy-carrying
+// operator or the momentum-only one), chart, plane and momentum count; each name below is the
+// one it forms, so an admitted run finds its kernel in the registry. two combinations the
+// charts list are refused by name ahead of the dispatch and carry no kernel: the alpha law on
+// isothermal mhd, which has no pressure to read the sound speed from, and the alpha law on the
+// two-component cylindrical (r, z) plane, whose verified viscous transport is the constant one.
+#[test]
+fn every_viscous_kernel_an_admitted_run_requests_is_emitted() {
+    use symbi_discretize::kernel_slug::plane_suffix;
+    let mut missing = Vec::new();
+    // (chart, grid axes, momentum components): the gas planes and volumes, then the planes of a
+    // magnetized gas, which carries three momenta on two axes
+    let grids: &[(Geometry, &[usize], usize)] = &[
+        (Geometry::Cartesian, &[0, 1], 2),
+        (Geometry::Cartesian, &[0, 1, 2], 3),
+        (Geometry::Cartesian, &[0, 1], 3),
+        (Geometry::Spherical, &[0, 1], 2),
+        (Geometry::Spherical, &[0, 1], 3),
+        (Geometry::Spherical, &[0, 1, 2], 3),
+        (Geometry::Cylindrical, &[0, 1], 2),
+        (Geometry::Cylindrical, &[0, 2], 2),
+        (Geometry::Cylindrical, &[0, 1], 3),
+        (Geometry::Cylindrical, &[0, 2], 3),
+        (Geometry::Cylindrical, &[0, 1, 2], 3),
+    ];
+    let mut names = 0;
+    for &(coords, axes, dof) in grids {
+        let d = axes.len();
+        for closure in ["adiabatic", "iso"] {
+            for law in ["", "_alpha"] {
+                // isothermal mhd under the alpha law is refused by the run validation
+                if closure == "iso" && law == "_alpha" && dof != d {
+                    continue;
+                }
+                let name = match (coords, d, dof) {
+                    (Geometry::Cartesian, _, _) if dof != d => format!("viscous_{closure}{law}_{d}d_dof{dof}"),
+                    (Geometry::Cartesian, _, _) => format!("viscous_{closure}{law}_{d}d"),
+                    (_, 2, 2) => format!("viscous_{closure}{law}_ortho{}_2d", plane_suffix(coords, dof, axes)),
+                    (_, 2, 3) => format!("viscous_{closure}{law}_ortho{}_2d_dof3", mhd_geom_suffix(coords, axes)),
+                    (_, 3, 3) => format!("viscous_{closure}{law}_ortho{}_3d", mhd_geom_suffix(coords, axes)),
+                    other => panic!("the fixture lists a grid the dispatch has no viscous arm for: {other:?}"),
+                };
+                names += 1;
+                assert_family(&mut missing, name);
+            }
+        }
+    }
+    // premise: the two closures and two laws on the eleven grids, less the alpha law of the
+    // isothermal magnetized gas on its four planes
+    assert_eq!(names, 40);
+    assert!(kernel_exists("viscous_adiabatic_2d") && !kernel_exists("viscous_adiabatic_1d"), "premise: the registry answers by name");
+    // the alpha law on the two-component (r, z) plane: refused by name before any dispatch, in
+    // both closures. a kernel baked for it, or any other name missing, fails here
+    let refused = ["viscous_adiabatic_alpha_ortho_cyl_rz_compact_2d", "viscous_iso_alpha_ortho_cyl_rz_compact_2d"];
+    assert_eq!(missing, refused, "the viscous kernels without a registry entry are other than the two the run validation refuses");
+}
+
