@@ -24,6 +24,7 @@ def _metadata_alone(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(cp, "recorded_physics_identity", lambda _p: {})
     monkeypatch.setattr(cp, "verify_tracer_population", lambda _problem, _p: None)
+    monkeypatch.setattr(cp, "recorded_receipts", lambda _p: None)
 
 
 def test_typoed_constructor_kwarg_is_rejected():

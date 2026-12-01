@@ -226,8 +226,9 @@ def test_a_run_books_receipts_only_when_asked_and_evolves_the_same_state_either_
 
     # run A: the viscous torus, whose receipts hold wall transport, viscous work and the minima
     asked, unstated = _run(tmp_path / "asked", "A"), _run(tmp_path / "unstated", "A", receipts=None)
-    names = [p.name for p in _numbered(asked)] + ["38x24.chkpt.final.h5"]
-    assert len(names) >= 5 and names == [p.name for p in _numbered(unstated)] + ["38x24.chkpt.final.h5"], f"checkpoints {names}"
+    # the last numbered checkpoint of a run to its end time holds its end state
+    names = [p.name for p in _numbered(asked)]
+    assert len(names) >= 4 and names == [p.name for p in _numbered(unstated)], f"checkpoints {names}"
     booked = torus_receipts.ledger(read(asked / names[-1])[2])
     assert booked.stages > 0 and booked.mass.any(), "premise: the run that asked for its receipts booked wall transport"
     assert _iteration(asked / names[-1]) > 20, "premise: the run takes steps"
@@ -252,10 +253,10 @@ def test_a_run_books_receipts_only_when_asked_and_evolves_the_same_state_either_
 def test_a_resumed_run_continues_its_checkpoints_choice_of_receipts_unless_it_states_its_own(tmp_path: Path) -> None:
     from spb_torus_analysis import read
 
-    final = "38x24.chkpt.final.h5"
     asked, silent = _run(tmp_path / "asked", "N"), _run(tmp_path / "silent", "N", receipts=None)
     marks = _numbered(asked)
-    mid = marks[len(marks) // 2].name
+    # the last numbered checkpoint of a run to its end time holds its end state
+    mid, final = marks[len(marks) // 2].name, marks[-1].name
     at = _iteration(asked / mid)
     assert 0 < at < _iteration(asked / final), f"the resume point is step {at} of {_iteration(asked / final)}"
     # the choice unstated on the restart: the booked run goes on booking, to the uninterrupted receipts

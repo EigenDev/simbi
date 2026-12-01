@@ -254,6 +254,9 @@ struct OpenStage {
 
 thread_local! {
     static CORRECTIONS: std::cell::RefCell<CorrectionMap> = std::cell::RefCell::new(CorrectionMap::default());
+    // Rust drivers book receipts by default. the frontend sets the run's choice
+    // on the march thread that owns the ledger.
+    static REQUESTED: Cell<bool> = const { Cell::new(true) };
     static BOOK: Cell<Book> = Cell::new(Book::default());
     static RESTART_SEED: Cell<Option<ConservationLedger>> = const { Cell::new(None) };
     static STAGE: RefCell<OpenStage> = RefCell::new(OpenStage::default());
@@ -343,22 +346,17 @@ pub fn coverage() -> Coverage {
     COVERAGE.with(Cell::get)
 }
 
-static REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
 /// the reason a run that asked for no receipts records in its checkpoints
 pub const DISABLED: &str = "disabled by configuration";
 
-/// whether the runs of this process book conservation receipts where their shape keeps them:
-/// a driver built directly books them, and a frontend states its run's own choice here before
-/// the run starts. a run that asks for none opens no scope, so no stage reduces, synchronizes
-/// or reads a field for them
+/// select conservation diagnostics for the run on this march thread
 pub fn request(receipts: bool) {
-    REQUESTED.store(receipts, std::sync::atomic::Ordering::Relaxed);
+    REQUESTED.with(|enabled| enabled.set(receipts));
 }
 
-/// the choice `request` last stated
+/// whether this march thread's run requested conservation diagnostics
 pub fn requested() -> bool {
-    REQUESTED.load(std::sync::atomic::Ordering::Relaxed)
+    REQUESTED.with(Cell::get)
 }
 
 /// `Ok` where the run asked for its receipts, the reason its checkpoints carry otherwise
@@ -1076,6 +1074,18 @@ pub const VALUES: usize = 24 + 5 + 8 + 4;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_runs_keep_their_own_receipt_selection() {
+        request(false);
+        std::thread::spawn(|| {
+            request(true);
+            assert_eq!(requested_status(), Ok(()));
+        })
+        .join()
+        .unwrap();
+        assert_eq!(requested_status(), Err(DISABLED.to_owned()));
+    }
 
     fn rates(mass: f64) -> [[Transport; 2]; 3] {
         let mut r = [[Transport::default(); 2]; 3];
