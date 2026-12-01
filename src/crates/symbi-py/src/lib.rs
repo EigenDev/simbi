@@ -2690,6 +2690,7 @@ fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool, reduced: 
     // the flat cylindrical (r, z) plane: the builders of the relativistic and the isothermal
     // gas read each own cell's row there, of two velocity components or of three
     let axial_plane = cfg.coord_system == "cylindrical" && cfg.spacetime == "minkowski" && cfg.dims == 2 && cfg.cyl_plane == symbi_sim::state::CylPlane::Rz;
+    let boxed = kerr_schild_box(&cfg.coord_system, &cfg.spacetime, cfg.dims);
     match cfg.regime.as_str() {
         "newtonian" => {}
         // the special-relativistic gas on the flat cartesian grid, built from the rows the
@@ -2698,7 +2699,7 @@ fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool, reduced: 
         "rhd" if axial_plane => {}
         // the relativistic gas in the three-dimensional cartesian kerr-schild box, whose tiles
         // read each own cell's row (rho, v^x, v^y, v^z, p)
-        "rhd" if cfg.coord_system == "cartesian" && matches!(cfg.spacetime.as_str(), "schwarzschild_ks" | "kerr_ks") && cfg.dims == 3 => {}
+        "rhd" if boxed => {}
         "rhd" => return Some("a relativistic gas on this chart and spacetime seeds from the whole grid's rows"),
         // the isothermal gas on the flat cartesian plane: a tile's rows (rho, v1, v2) state its
         // whole seed under one sound speed, and under a locally isothermal closure the fourth
@@ -2714,7 +2715,7 @@ fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool, reduced: 
             }
             match (cfg.coord_system.as_str(), cfg.spacetime.as_str(), cfg.dims) {
                 ("cartesian", "minkowski", _) => {}
-                ("cartesian", "schwarzschild_ks" | "kerr_ks", 3) if cfg.regime == "rmhd" => {}
+                _ if boxed && cfg.regime == "rmhd" => {}
                 _ => return Some("a magnetized run on this chart and spacetime seeds from the whole grid's faces"),
             }
         }
@@ -2730,12 +2731,64 @@ fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool, reduced: 
     if !cfg.chi_ic.is_empty() {
         return Some("the passive scalar arrives as an iterator over the whole grid");
     }
-    // the double-precision magnetized workers agree on the scales of the excision floors over
-    // their session, each from the rows of its own tiles
-    if cfg.excision_radius > 0.0 && (narrow || !magnetized) {
+    // a gas tile lays a declared perturbation and probes a declared stationary target over the
+    // rows it is built on
+    let laid_over_rows = cfg.perturbation_json.is_some() || cfg.equilibrium_json.is_some();
+    if cfg.excision_radius > 0.0 && !workers_agree_on_excision_scales(&cfg.regime, boxed, narrow, laid_over_rows) {
         return Some("the excision floors scale with the whole grid's lowest density and pressure, read here from the whole grid's rows");
     }
     None
+}
+
+/// the three-dimensional cartesian kerr-schild box of a schwarzschild or a kerr hole
+fn kerr_schild_box(coord_system: &str, spacetime: &str, dims: usize) -> bool {
+    coord_system == "cartesian" && matches!(spacetime, "schwarzschild_ks" | "kerr_ks") && dims == 3
+}
+
+/// whether the workers of an excised run agree on the scales of its floors over their session,
+/// each from the rows of its own tiles: double-precision workers (`narrow` false) of a
+/// magnetized run, and of the relativistic gas in the kerr-schild box (`boxed`) whose tiles lay
+/// no declared perturbation or stationary target over the rows they are built on
+/// (`laid_over_rows`). every other excised run reads the scales off the whole grid's rows
+fn workers_agree_on_excision_scales(regime: &str, boxed: bool, narrow: bool, laid_over_rows: bool) -> bool {
+    !narrow
+        && match regime {
+            "nmhd" | "rmhd" => true,
+            "rhd" => boxed && !laid_over_rows,
+            _ => false,
+        }
+}
+
+#[cfg(test)]
+mod excision_agreement_tests {
+    use super::{kerr_schild_box, workers_agree_on_excision_scales};
+
+    #[test]
+    fn the_box_is_three_dimensional_cartesian_kerr_schild() {
+        assert!(kerr_schild_box("cartesian", "schwarzschild_ks", 3) && kerr_schild_box("cartesian", "kerr_ks", 3));
+        for (chart, spacetime, dims) in [("cartesian", "minkowski", 3), ("cartesian", "kerr_ks", 2), ("spherical", "schwarzschild_ks", 3)] {
+            assert!(!kerr_schild_box(chart, spacetime, dims), "{chart} {spacetime} {dims}");
+        }
+    }
+
+    #[test]
+    fn double_precision_workers_of_magnetized_runs_and_of_the_boxed_gas_agree_on_the_scales() {
+        for regime in ["nmhd", "rmhd"] {
+            for (boxed, laid) in [(false, false), (true, true)] {
+                assert!(workers_agree_on_excision_scales(regime, boxed, false, laid), "{regime}");
+                assert!(!workers_agree_on_excision_scales(regime, boxed, true, laid), "{regime} on single-precision tiles");
+            }
+        }
+        assert!(workers_agree_on_excision_scales("rhd", true, false, false));
+        // single-precision tiles, a gas outside the box, and a tile that lays a perturbation or
+        // a target over its rows read the whole grid
+        for (boxed, narrow, laid) in [(true, true, false), (false, false, false), (true, false, true)] {
+            assert!(!workers_agree_on_excision_scales("rhd", boxed, narrow, laid), "rhd boxed {boxed} narrow {narrow} laid {laid}");
+        }
+        for regime in ["newtonian", "isothermal"] {
+            assert!(!workers_agree_on_excision_scales(regime, true, false, false), "{regime}");
+        }
+    }
 }
 
 fn initial_excision_scales(prims: &[Vec<f64>]) -> Result<(f64, f64), String> {
@@ -15800,7 +15853,23 @@ fn run_worker_process(
                 lay_perturbation!(sim, cfg, $dof, has_energy);
                 Ok(())
             };
-            session_over!($regime_ty, $dof, tiles, seed.as_ref().map(|f| f as &dyn Fn(&Sim)), expression.as_ref().map(|_| &perturb as &dyn Fn(&mut Sim) -> Result<(), String>))
+            // the write of a tile from the rows evaluated once the session has agreed on the
+            // scales of the excision floors: the statement of the build, over the same cells
+            let write = |sim: &Sim, flat: usize, held: &OwnedRows| {
+                for idx in sim.geom.interior.iter() {
+                    let row = held.row::<$d>(flat, &idx);
+                    sim.seed_cell(idx, &Prim::adiabatic(Density(row[0]), Tensor::new(std::array::from_fn(|k| row[1 + k])), Pressure(row[1 + $dof])));
+                }
+            };
+            let floors = agreed_floors(&tiles, cfg.excision_radius);
+            session_over!(
+                $regime_ty,
+                $dof,
+                tiles,
+                seed.as_ref().map(|f| f as &dyn Fn(&Sim)),
+                expression.as_ref().map(|_| &perturb as &dyn Fn(&mut Sim) -> Result<(), String>),
+                agreed.map(|seed| (seed, &write as &dyn Fn(&Sim, usize, &OwnedRows), &floors as &dyn Fn(_, f64, f64) -> _))
+            )
         }};
     }
     macro_rules! nmhd_tiles {
