@@ -452,6 +452,10 @@ def test_a_launch_on_the_chosen_partition_matches_the_single_grid_and_its_explic
     said = LAYOUT_LINE.findall(chosen.stderr)
     assert said == [("3", "3 x 1", "10,21; ", "chosen for the fewest cell faces on cuts")], f"the launch explains its layout as {said}"
     assert LAYOUT_LINE.findall(explicit.stderr) == [("3", "3 x 1", "10,21; ", "named by the layout")]
+    # the launcher names the resources it resolved once, beside the layout: a count of cpus
+    # with its source and a thread-pool size for each of the three workers
+    resources = re.findall(r"SIMBI launch resources: ranks=.+ rank=.+ cpus=(\d+) \((affinity|host count)\) devices=.+ threads_per_worker=(\d+) \(", chosen.stderr)
+    assert len(resources) == 1 and int(resources[0][0]) >= 1 and int(resources[0][2]) >= 1, f"the launch explains its resources as {resources}:\n{chosen.stderr[-1500:]}"
     # the workers hold the tiles the line names: the same placement digest in both launches
     placed = lambda run: sorted(re.findall(r"SIMBI launch placement: worker=(\d+)/3 tiles=(\d+) placement=([0-9a-f]{16})", run.stderr))
     assert len(placed(chosen)) == 3 and placed(chosen) == placed(explicit), f"{placed(chosen)} against {placed(explicit)}"

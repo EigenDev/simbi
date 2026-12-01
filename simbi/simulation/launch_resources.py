@@ -21,6 +21,7 @@
 #   threads, reason = resources.thread_budget(layout.workers)
 #   resources.require_devices(layout.workers)
 #   print(resources.explanation(layout.workers))
+#   print(explained(os.environ, affinity, os.cpu_count(), layout.workers))
 # =============================================================================
 from __future__ import annotations
 
@@ -78,6 +79,15 @@ class Resources:
             f"SIMBI launch resources: ranks={ranks} rank={rank} cpus={self.cpus} ({self.cpus_source}) "
             f"devices={devices} threads_per_worker={threads} ({reason})"
         )
+
+
+def explained(environ: Mapping[str, str], affinity: Collection[int] | None, host_cpus: int | None, workers: int) -> str:
+    """the resources line of a launch of `workers` workers; a value with no meaning is named
+    on the line, and the launch reads its environment as it would without the line."""
+    try:
+        return resolve_resources(environ, affinity, host_cpus).explanation(workers)
+    except ValueError as exc:
+        return f"SIMBI launch resources: unresolved ({exc})"
 
 
 def _first_set(environ: Mapping[str, str], names: tuple[str, ...]) -> tuple[str | None, str | None]:

@@ -25,6 +25,7 @@ from simbi.simulation.launcher import (
     scheduler_rendezvous,
     spawn_workers,
 )
+from simbi.simulation.launch_resources import explained
 from simbi.simulation.problem import ConfigError
 
 from ..run.executor import _discover_problem_classes
@@ -80,6 +81,12 @@ def _run_worker_role(args: Namespace, problem, worker: int, workers: int, owner,
     )
 
 
+def _resources_line(workers: int) -> str:
+    """the resources of this process as the launch explains them"""
+    affinity = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
+    return explained(os.environ, affinity, os.cpu_count(), workers)
+
+
 def launch_config(args: Namespace, argv: Optional[Sequence[str]] = None) -> None:
     if args.explain_plan:
         # read by this process in the worker role and inherited by the workers a launcher spawns
@@ -118,6 +125,7 @@ def launch_config(args: Namespace, argv: Optional[Sequence[str]] = None) -> None
             worker, workers = scheduler_identity(layout)
         if explain and worker == 0:
             print(layout.explanation(), file=sys.stderr, flush=True)
+            print(_resources_line(workers), file=sys.stderr, flush=True)
         rendezvous = args.rendezvous or str(scheduler_rendezvous(layout, problem.data_directory))
         if layout.checkpoint_directory:
             problem = problem.model_copy(update={"data_directory": layout.checkpoint_directory})
@@ -133,6 +141,7 @@ def launch_config(args: Namespace, argv: Optional[Sequence[str]] = None) -> None
         return
     if explain:
         print(layout.explanation(), file=sys.stderr, flush=True)
+        print(_resources_line(layout.workers), file=sys.stderr, flush=True)
     code = spawn_workers(layout, sys.argv[1:], problem.data_directory, gpu=args.compute_mode == "gpu")
     if code != 0:
         sys.exit(code)

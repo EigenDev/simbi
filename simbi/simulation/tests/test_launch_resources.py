@@ -204,3 +204,12 @@ def test_a_layout_that_names_its_partition_reads_the_same_under_any_allocation(t
     # resolving the allocation leaves the layout as read
     resolve_resources(ALLOCATIONS[allocation], affinity={0, 1, 2, 3}, host_cpus=4)
     assert layout == reference
+
+
+def test_the_resources_line_names_a_value_with_no_meaning_and_resolves_the_rest() -> None:
+    from simbi.simulation.launch_resources import explained
+
+    line = explained({"SLURM_NTASKS": "4", "SLURM_PROCID": "1"}, {0, 1, 2, 3, 4, 5, 6, 7}, 64, 4)
+    assert line == "SIMBI launch resources: ranks=4 (SLURM_NTASKS) rank=1 (SLURM_PROCID) cpus=8 (affinity) devices=unmasked threads_per_worker=2 (an equal share of 8 cpus)"
+    assert explained({"RAYON_NUM_THREADS": "0"}, None, 12, 3) == "SIMBI launch resources: unresolved (RAYON_NUM_THREADS='0' is not a positive thread count)"
+
