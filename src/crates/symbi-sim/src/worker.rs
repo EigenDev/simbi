@@ -2695,6 +2695,62 @@ pub fn entry_timestep(agreed: AgreedStep, iter: u64, time: f64, injection: &Inje
     }
 }
 
+/// the timestep a worker's march enters its step with, or `None` once the report holds the
+/// cause of the halt every worker takes at that entry
+fn entered_timestep(entered: Result<f64, String>, report: &mut WorkerReport) -> Option<f64> {
+    match entered {
+        Ok(dt) => Some(dt),
+        Err(cause) => {
+            report.halt = Some(cause);
+            None
+        }
+    }
+}
+
+/// the timestep of the root step a worker's march accepted, or `None` once the report holds
+/// the cause of the halt every worker reaches and marks it as a halt of the step itself
+fn accepted_timestep<L: Link>(
+    step: crate::step_transaction::RootStep,
+    fabric: &mut Fabric<L>,
+    cfg: &WorkerConfig,
+    deadline: Duration,
+    report: &mut WorkerReport,
+) -> Result<Option<f64>, WorkerError> {
+    match step {
+        crate::step_transaction::RootStep::Accepted { dt } => Ok(Some(dt)),
+        crate::step_transaction::RootStep::Halted(halt) => {
+            report.halt = Some(halted_step_cause(fabric, halt, &cfg.injection, deadline)?);
+            report.halt_from_step = true;
+            Ok(None)
+        }
+    }
+}
+
+/// the close of an accepted step in a worker's march: the report takes the step, then the
+/// run's observer sees the stores at the new clock and step count, its wall time kept apart
+/// from the march's compute. a `Break` ends the march after this step; the observer's error
+/// ends the session on every worker
+fn publish_accepted_step<const D: usize, const DOF: usize, M, Sc, L, F>(
+    report: &mut WorkerReport,
+    dt: f64,
+    stores: &[&FieldStore<D, DOF, M, Sc>],
+    fabric: &mut Fabric<L>,
+    on_step: &mut F,
+    in_callback: &mut Duration,
+) -> Result<ControlFlow<()>, WorkerError>
+where
+    M: MemorySpace,
+    Sc: WorkerScalar,
+    L: Link,
+    F: FnMut(u64, f64, &[&FieldStore<D, DOF, M, Sc>], &mut Fabric<L>) -> Result<ControlFlow<()>, WorkerError>,
+{
+    report.accept(dt);
+    let clock = Instant::now();
+    let flow = on_step(report.steps, report.time, stores, fabric);
+    *in_callback += clock.elapsed();
+    flow.map_err(|e| fail(fabric, e))
+}
+
 /// the cause a halted root step leaves in the report of every worker's march. a step the retry
 /// guard ended waits for every worker to reach the guard's decision, a session with a worker
 /// gone ending through the abort path; a step whose timestep can no longer advance the clock
@@ -3100,13 +3156,7 @@ where
             let sh = shared!();
             agree_entry_timestep(tiles, &sh, kernels, devices, fabric, cfg, t, iter, &mut timing.collectives)?
         };
-        let dt = match entered {
-            Ok(dt) => dt,
-            Err(cause) => {
-                report.halt = Some(cause);
-                break;
-            }
-        };
+        let Some(dt) = entered_timestep(entered, &mut report) else { break };
         // homologous mesh motion: each stage's dispatches bind the geometry and grid-velocity
         // scalars from the tile's motion state, which holds a(t) at the stage's entry; the step
         // entry is kept for a rollback and for the step-tail advance
@@ -3164,15 +3214,8 @@ where
         // the accepted attempt's ordinal labels the step tail's exchange points
         let attempt = root.attempt;
         drop(root);
-        let dt = match step {
-            crate::step_transaction::RootStep::Accepted { dt } => dt,
-            // the halted step left every store at its entry, on every worker alike
-            crate::step_transaction::RootStep::Halted(halt) => {
-                report.halt = Some(halted_step_cause(fabric, halt, &cfg.injection, deadline)?);
-                report.halt_from_step = true;
-                break;
-            }
-        };
+        // the halted step left every store at its entry, on every worker alike
+        let Some(dt) = accepted_timestep(step, fabric, cfg, deadline, &mut report)? else { break };
         // the stage refresh moved a; the step-tail advance starts from the step-entry value, as
         // on the single grid
         for (k, s) in stores.iter_mut().enumerate() {
@@ -3293,16 +3336,9 @@ where
                 crate::tracers::refresh_derived_positions_store(&mut **s, &geometry, tracer_layouts[k]);
             }
         }
-        report.accept(dt);
-        let (t, iter) = (report.time, report.steps);
         let sh = shared!();
-        let clock = Instant::now();
-        let flow = on_step(iter, t, &sh, fabric);
-        in_callback += clock.elapsed();
-        match flow {
-            Ok(ControlFlow::Continue(())) => {}
-            Ok(ControlFlow::Break(())) => break,
-            Err(e) => return Err(fail(fabric, e)),
+        if publish_accepted_step(&mut report, dt, &sh, fabric, &mut on_step, &mut in_callback)?.is_break() {
+            break;
         }
     }
     close_report(&mut report, timing, march_start, in_callback, exchange, fabric, &guard_scope);
@@ -3612,13 +3648,7 @@ where
             let sh = shared!();
             agree_entry_timestep(tiles, &sh, kernels, devices, fabric, cfg, t, iter, &mut timing.collectives)?
         };
-        let dt = match entered {
-            Ok(dt) => dt,
-            Err(cause) => {
-                report.halt = Some(cause);
-                break;
-            }
-        };
+        let Some(dt) = entered_timestep(entered, &mut report) else { break };
         let guard = stores[0].retry_guard;
         let mut root = GridWorkerAttempt {
             tiles,
@@ -3642,31 +3672,17 @@ where
         };
         let step = crate::step_transaction::take_root_step(&mut root, &guard, dt, t)?;
         drop(root);
-        let dt = match step {
-            crate::step_transaction::RootStep::Accepted { dt } => dt,
-            // the halted step left every store at its entry, on every worker alike
-            crate::step_transaction::RootStep::Halted(halt) => {
-                report.halt = Some(halted_step_cause(fabric, halt, &cfg.injection, deadline)?);
-                report.halt_from_step = true;
-                break;
-            }
-        };
+        // the halted step left every store at its entry, on every worker alike
+        let Some(dt) = accepted_timestep(step, fabric, cfg, deadline, &mut report)? else { break };
         // the stores stand on a fixed mesh: each clock advances by the accepted timestep
         for s in stores.iter_mut() {
             (s.time, s.iteration) = advance_clock(s.time, s.iteration, dt);
         }
         // the registered censuses at the tail of the accepted step, at the state's new clock
         sample_worker_censuses(tiles, &mut *stores, kernels, devices, exchange.placement().workers as usize, fabric, deadline)?;
-        report.accept(dt);
-        let (t, iter) = (report.time, report.steps);
         let sh = shared!();
-        let clock = Instant::now();
-        let flow = on_step(iter, t, &sh, fabric);
-        in_callback += clock.elapsed();
-        match flow {
-            Ok(ControlFlow::Continue(())) => {}
-            Ok(ControlFlow::Break(())) => break,
-            Err(e) => return Err(fail(fabric, e)),
+        if publish_accepted_step(&mut report, dt, &sh, fabric, &mut on_step, &mut in_callback)?.is_break() {
+            break;
         }
     }
     close_report(&mut report, timing, march_start, in_callback, exchange, fabric, &guard_scope);

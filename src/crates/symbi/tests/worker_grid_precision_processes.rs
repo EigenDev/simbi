@@ -318,15 +318,27 @@ mod marches {
     type Store<S> = FieldStore<2, 3, HostMemory, S>;
     type Net = symbi_fabric::Fabric<symbi_fabric::TcpLink>;
 
+    /// the run's observer of an accepted step: it lets the march continue, ends it after the
+    /// step `W_STOP_AT` names, or fails on worker `W_FAIL_ON` after the step `W_FAIL_AT` names
+    fn observe(iter: u64) -> Result<ControlFlow<()>, WorkerError> {
+        if env_u64("W_STOP_AT") == Some(iter) {
+            return Ok(ControlFlow::Break(()));
+        }
+        if env_u64("W_FAIL_AT") == Some(iter) && env_u64("W_FAIL_ON") == env_u64("W_ME") {
+            return Err(WorkerError::Refused("the observer refuses this step".to_string()));
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
     pub fn single<K: symbi_sim::substrate_seam::KernelSet<2, 3, HostMemory, f32>>(tiles: &[TileId], stores: &mut [&mut Store<f32>], kernels: &[&K], devices: &[i32], exchange: &PlanExchange<'_, 2>, fabric: &mut Net, cfg: &WorkerConfig) -> Result<symbi_sim::worker::WorkerReport, WorkerError> {
-        evolve_grid_worker(tiles, stores, kernels, devices, exchange, &LocalCopy, fabric, cfg, &mut |_, _| Ok(()), |_, _, _, _| Ok(ControlFlow::Continue(())))
+        evolve_grid_worker(tiles, stores, kernels, devices, exchange, &LocalCopy, fabric, cfg, &mut |_, _| Ok(()), |iter, _, _, _| observe(iter))
     }
 
     pub fn double<K: symbi_sim::substrate_seam::KernelSet<2, 3, HostMemory, f64>>(tiles: &[TileId], stores: &mut [&mut Store<f64>], kernels: &[&K], devices: &[i32], exchange: &PlanExchange<'_, 2>, fabric: &mut Net, cfg: &WorkerConfig) -> Result<symbi_sim::worker::WorkerReport, WorkerError> {
         if std::env::var("W_MARCH").is_ok_and(|v| v == "reference") {
-            return evolve_worker(tiles, stores, kernels, devices, exchange, &LocalCopy, fabric, cfg, |_, _, _, _| Ok(ControlFlow::Continue(())));
+            return evolve_worker(tiles, stores, kernels, devices, exchange, &LocalCopy, fabric, cfg, |iter, _, _, _| observe(iter));
         }
-        evolve_grid_worker(tiles, stores, kernels, devices, exchange, &LocalCopy, fabric, cfg, &mut |_, _| Ok(()), |_, _, _, _| Ok(ControlFlow::Continue(())))
+        evolve_grid_worker(tiles, stores, kernels, devices, exchange, &LocalCopy, fabric, cfg, &mut |_, _| Ok(()), |iter, _, _, _| observe(iter))
     }
 }
 mod single {
@@ -701,6 +713,48 @@ fn a_march_halted_before_its_first_step_reports_its_entry_clock() {
     assert_all_ok(&clean, "clean");
     let r = clean[0].report.as_ref().expect("report");
     assert!(!r.halted && r.steps == STEPS && r.time > START, "the clean march from {START} reports {} steps to t = {}", r.steps, r.time);
+}
+
+/// the observer of an accepted step ends or fails the march, on the grid march in each precision
+/// and on the worker march. an observer that asks to stop after step 3 leaves every worker with
+/// three accepted steps, the clean march's first three timesteps and the clock they sum to, and
+/// no halt. an observer that fails on worker 1 after step 3 ends that worker on the observer's
+/// error and its peer on the abort it sent
+#[test]
+fn an_observer_that_stops_or_fails_ends_the_march_at_its_step_on_every_worker() {
+    if in_worker_role() {
+        worker_main();
+    }
+    let test = "an_observer_that_stops_or_fails_ends_the_march_at_its_step_on_every_worker";
+    const AT: u64 = 3;
+    for (name, precision, reference) in [("grid f32", "f32", false), ("grid f64", "f64", false), ("worker march f64", "f64", true)] {
+        let arm = |tag: &str, extra: &[(&'static str, String)]| {
+            let mut env = with(precision, extra);
+            if reference {
+                env.push(("W_MARCH", "reference".to_string()));
+            }
+            run_arm(test, &format!("{}_{tag}", name.replace(' ', "_")), &two_workers(), &env)
+        };
+        let clean = arm("clean", &[]);
+        assert_all_ok(&clean, name);
+        let whole = clean[0].report.as_ref().expect("report");
+        assert!(whole.steps == STEPS && STEPS > AT && !whole.halted, "{name}: premise: the clean march takes {} steps", whole.steps);
+        let stopped = arm("stopped", &[("W_STOP_AT", AT.to_string())]);
+        assert_all_ok(&stopped, name);
+        let clock = whole.dts[..AT as usize].iter().fold(0.0, |time, dt| time + f64::from_bits(*dt));
+        for (w, o) in stopped.iter().enumerate() {
+            let r = o.report.as_ref().expect("report");
+            assert_eq!((r.steps, r.halted), (AT, false), "{name}: worker {w} of the stopped march");
+            assert_eq!(r.dts, whole.dts[..AT as usize], "{name}: worker {w} took other timesteps than the clean march's first {AT}");
+            assert_eq!(r.time.to_bits(), clock.to_bits(), "{name}: worker {w} stands at t = {} after timesteps summing to {clock}", r.time);
+        }
+        let failed = arm("failed", &[("W_FAIL_AT", AT.to_string()), ("W_FAIL_ON", "1".to_string())]);
+        assert_eq!(failed[1].code, Some(2), "{name}: the worker whose observer failed exited {:?}:\n{}", failed[1].code, failed[1].stderr);
+        assert!(failed[1].stderr.contains("the observer refuses this step"), "{name}: {}", failed[1].stderr);
+        assert_eq!(failed[0].code, Some(2), "{name}: the peer of a failed observer exited {:?}:\n{}", failed[0].code, failed[0].stderr);
+        assert!(failed[0].stderr.contains("the observer refuses this step") || failed[0].stderr.to_lowercase().contains("abort"), "{name}: the peer ends on {}", failed[0].stderr);
+        assert!(failed.iter().all(|o| o.report.is_none()), "{name}: a worker of the failed march reported a finished run");
+    }
 }
 
 /// worker 1 rejects a stage of step 5 and both workers replay the step from its entry. the run

@@ -679,12 +679,14 @@ where
         let start = Instant::now();
         while fabric.contributions_to_current() < workers - 1 {
             fabric.service()?;
+            let mut admitted = false;
             if let Some((from, _seq, payload)) = fabric.staged_block() {
                 COORDINATOR_BLOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 COORDINATOR_BYTES.fetch_add(payload.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 let block = decode_block::<D>(payload).ok_or_else(|| FabricError::protocol(from, "malformed block payload"))?;
                 admit(&mut ledgers, &mut stream, from, &block)?;
                 fabric.release_block()?;
+                admitted = true;
             }
             if start.elapsed() > req.deadline {
                 return Err(CheckpointError::Fabric(FabricError::Deadline {
@@ -694,7 +696,10 @@ where
                     pending: workers - 1 - fabric.contributions_to_current(),
                 }));
             }
-            std::thread::sleep(Duration::from_micros(50));
+            // a pass that admitted a block looks for the next at once; an idle pass yields
+            if !admitted {
+                std::thread::sleep(Duration::from_micros(50));
+            }
         }
         let complete = ledgers.iter().all(|l| l.iter().all(|per_tile| per_tile.iter().all(Entry::complete)));
         let workers_ok = fabric.current_contributions_all_nonzero();
