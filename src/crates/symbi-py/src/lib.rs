@@ -11330,13 +11330,48 @@ fn cut_trace_requested() -> Result<bool, String> {
     Ok(asked)
 }
 
+/// under SIMBI_EXPLAIN_PLAN=1, one line for a run on one process: whether it marches one grid
+/// or in-process tiles and how many, the cuts the configuration names, the precision of its
+/// fields, the threads of the pool the run thread observes, and the source of its initial rows.
+/// called on the run thread, inside the pool the march runs in
+fn explain_run_plan(cfg: &Config, rows: usize) {
+    use std::io::Write;
+    if !std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1") {
+        return;
+    }
+    let (pool_threads, run_thread_in_pool) = symbi::symbi_exec::policy::pool_of_caller();
+    let precision = match field_precision_of(cfg) {
+        Ok(FieldPrecision::Single) => "f32",
+        Ok(_) => "f64",
+        Err(_) => "refused",
+    };
+    let cuts: Vec<String> = cfg.decompose.iter().map(|axis| axis.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(",")).collect();
+    let line = format!(
+        "SIMBI plan: driver={} tiles={} cuts=[{}] precision={precision} regime={} refinement={} pool_threads={pool_threads} run_thread={} seed={} rows={rows}\n",
+        if cfg.n_gpus > 1 { "host-tiles" } else { "single-grid" },
+        cfg.n_gpus.max(1),
+        cuts.join("; "),
+        cfg.regime,
+        if cfg.refinement_enabled { "on" } else { "off" },
+        if run_thread_in_pool { "pool" } else { "outside" },
+        if cfg.restart_path.is_some() { "checkpoint" } else { "whole-grid-iterator" },
+    );
+    let _ = std::io::stderr().write_all(line.as_bytes());
+}
+
 /// the closing line of a worker whose checkpoints its owners wrote: the positional writes it
 /// issued and the field bytes they carried, summed over every checkpoint of the launch
 fn owner_writes_line(worker: usize, workers: usize) -> Option<String> {
-    use symbi_sim::distributed_checkpoint::{CheckpointWriters, owner_write_totals};
-    (checkpoint_writers() == Ok(CheckpointWriters::Owners)).then(|| {
+    use symbi_sim::distributed_checkpoint::{CheckpointWriters, coordinator_block_totals, owner_write_totals};
+    if checkpoint_writers() == Ok(CheckpointWriters::Owners) {
         let (writes, bytes) = owner_write_totals();
-        format!("SIMBI launch checkpoint writers: worker={worker}/{workers} mode=owners positional_writes={writes} payload_bytes={bytes}\n")
+        return Some(format!("SIMBI launch checkpoint writers: worker={worker}/{workers} mode=owners positional_writes={writes} payload_bytes={bytes}\n"));
+    }
+    // the writing coordinator of a launch asked to explain itself: the blocks the other
+    // workers sent it and the bytes of their payloads, over every checkpoint of the launch
+    (worker == 0 && std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1")).then(|| {
+        let (blocks, bytes) = coordinator_block_totals();
+        format!("SIMBI launch checkpoint coordinator: worker={worker}/{workers} blocks_received={blocks} payload_bytes_received={bytes}\n")
     })
 }
 
@@ -12897,6 +12932,7 @@ fn run_simulation(
     let diagnostics = py
         .detach(|| on_run_stack(|| {
             seed_conservation_ledger(&cfg);
+            explain_run_plan(&cfg, prims.len());
             dispatch_and_run(&cfg, &prims, &bfields)
         }))
         .map_err(PyRuntimeError::new_err)?;
@@ -16522,12 +16558,32 @@ where
     let my_offsets: Vec<[isize; D]> = mine.iter().map(|&f| offsets[f]).collect();
     let schema = plan_schema(&*tiles[0].0);
     let seam = polar_seam::<D>(&cfg.coord_system, &boundaries_nd::<D>(&cfg.boundaries), topology, partition.counts(), |az, i| partition.tile_range(az, i).1);
+    let plan_clock = std::time::Instant::now();
     let plan = ExchangePlan::compile_with_seam(partition, topology, &schema, ng, seam).map_err(|e| e.to_string())?;
+    let plan_compiled = plan_clock.elapsed();
     // a magnetic-slip run's table carries the palindrome's points, its solve and commit repeating
     let slipping = cfg.bodies.iter().any(|b| b.magnetic_slip.is_some());
     let table = PhaseTable::flat(cfg.timestepping.stages().len() as u8).map_err(|e| e.to_string())?;
     let table = if slipping { table.with_slip().map_err(|e| e.to_string())? } else { table };
+    let local_clock = std::time::Instant::now();
     let exchange = PlanExchange::new(&plan, &placement, me, table.clone());
+    // the whole grid's exchange plan this worker compiled and checked, and its own share of
+    // it: the wall time of each and the counts they run over, on request
+    if std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1") {
+        use std::io::Write;
+        let line = format!(
+            "SIMBI launch plan: worker={}/{} global_tiles={} held_tiles={} plan_compile={:.6}s local_share={:.6}s held_buffers={} largest_buffer={}\n",
+            launch.worker,
+            launch.workers,
+            partition.n_tiles(),
+            mine.len(),
+            plan_compiled.as_secs_f64(),
+            local_clock.elapsed().as_secs_f64(),
+            exchange.lens().len(),
+            exchange.lens().iter().max().copied().unwrap_or(0),
+        );
+        let _ = std::io::stderr().write_all(line.as_bytes());
+    }
     // a continuous-tracer population's coefficients cross the cuts through their own plan, its
     // fabric ids after the state plan's
     let continuous_traced = cfg.n_tracers > 0 && configured_ito_order(cfg)?.is_some();

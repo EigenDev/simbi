@@ -159,6 +159,13 @@ def setup_parser(subparsers) -> None:
 
     # utilities
     util_group = run_parser.add_argument_group("utilities")
+    util_group.add_argument(
+        "--explain-plan",
+        action="store_true",
+        dest="explain_plan",
+        default=False,
+        help="the run reports whether it marches one grid or tiles, its precision, its thread pool and the source of its initial state",
+    )
     # -h/--help/--peek/--info all show the config's flags: with a <config> given they
     # print that problem's parameters (--gamma-shock0, --has-mesh-motion, ...); with no
     # config they print the generic run help. one flag, all the aliases a user reaches for.

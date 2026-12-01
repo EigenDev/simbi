@@ -66,6 +66,9 @@ def run_config(args: Namespace, argv: Optional[Sequence[str]] = None) -> None:
     2. for each class, sets up cli params and creates instance
     3. runs the simulation
     """
+    if getattr(args, "explain_plan", False):
+        # read by the backend on the run thread
+        os.environ["SIMBI_EXPLAIN_PLAN"] = "1"
     script = args.config_script
     # the active subparser (run parser) is used to register the config's cli params and,
     # when no config is given, to print the generic run help.

@@ -416,6 +416,16 @@ where
 static OWNER_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static OWNER_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+static COORDINATOR_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COORDINATOR_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// the checkpoint blocks this process has received from other workers as the writing
+/// coordinator and the bytes of their payloads, headers included, summed over every
+/// checkpoint of the session
+pub fn coordinator_block_totals() -> (u64, u64) {
+    (COORDINATOR_BLOCKS.load(std::sync::atomic::Ordering::Relaxed), COORDINATOR_BYTES.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// the positional writes this process has issued into owner-written checkpoints and the field
 /// bytes they carried, summed over every checkpoint whose boxes it wrote and synced
 pub fn owner_write_totals() -> (u64, u64) {
@@ -670,6 +680,8 @@ where
         while fabric.contributions_to_current() < workers - 1 {
             fabric.service()?;
             if let Some((from, _seq, payload)) = fabric.staged_block() {
+                COORDINATOR_BLOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                COORDINATOR_BYTES.fetch_add(payload.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 let block = decode_block::<D>(payload).ok_or_else(|| FabricError::protocol(from, "malformed block payload"))?;
                 admit(&mut ledgers, &mut stream, from, &block)?;
                 fabric.release_block()?;
