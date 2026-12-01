@@ -10602,7 +10602,8 @@ const SINGLE_PRECISION_DEVICE_SWITCH: &str = "SIMBI_F32_DEVICE";
 /// why a device build runs a single-precision request in f64, or `None` where it holds the
 /// fields in f32 on the device: the flat two-dimensional relativistic magnetized gas on one grid
 /// and one device, asked for by the switch. the single-precision kernels of every other
-/// combination, the device halo transports and the device workers carry no hardware evidence
+/// combination, and single-precision device tiles and device workers, have no device execution
+/// on record
 fn device_precision_refusal(regime: &str, dims: usize, spacetime: &str, devices: usize, opted: bool) -> Option<String> {
     let scope = "the flat two-dimensional rmhd grid on one device";
     if !opted {
@@ -14044,6 +14045,17 @@ fn axis_maps_any(cfg: &Config) -> bool {
     }
 }
 
+/// why a device build refuses single-precision launched workers. a worker's own tiles exchange
+/// by the local copy and its strips cross to other workers through the fabric, each in the
+/// field's element on every build; the staged and the peer device copies compile for either
+/// width. the refusal stands on the execution record: single-precision workers have run on
+/// host builds
+fn device_worker_precision_refusal(device_build: bool) -> Option<&'static str> {
+    device_build.then_some(
+        "field_precision = f32 on launched workers of a device build: single-precision workers have run on host builds alone, their device execution is untried; this combination runs in f64 on a device build and in f32 on a host build",
+    )
+}
+
 /// the launch scope of a configuration, announcing a combination that runs as experimental under
 /// the operator's opt-in
 fn validate_launch_scope(cfg: &Config, workers: usize) -> Result<(), String> {
@@ -14061,8 +14073,8 @@ fn launch_scope(cfg: &Config, workers: usize) -> Result<Option<String>, String> 
     // single-precision workers hold the grids the single-precision run holds, on a flat spacetime
     // or around a schwarzschild hole
     if field_precision_of(cfg)? == FieldPrecision::Single {
-        if cfg!(feature = "gpu") {
-            return Err("field_precision = f32 on launched workers of a device build: the device halo transports carry f64 fields; single-precision workers run on a host build".to_string());
+        if let Some(refusal) = device_worker_precision_refusal(cfg!(feature = "gpu")) {
+            return Err(refusal.to_string());
         }
         if let Some(refusal) = single_precision_refusal(cfg) {
             return Err(refusal);
@@ -18215,7 +18227,17 @@ mod device_precision_tests {
 
 #[cfg(test)]
 mod worker_precision_tests {
-    use super::worker_precision_refusal;
+    use super::{device_worker_precision_refusal, worker_precision_refusal};
+
+    #[test]
+    fn a_device_build_refuses_single_precision_workers_on_their_execution_record() {
+        assert!(device_worker_precision_refusal(false).is_none());
+        let refusal = device_worker_precision_refusal(true).expect("single-precision workers of a device build");
+        assert!(refusal.starts_with("field_precision = f32 on launched workers of a device build"), "{refusal}");
+        assert!(refusal.contains("their device execution is untried") && refusal.contains("runs in f64 on a device build and in f32 on a host build"), "{refusal}");
+        // the transports move either element: the refusal names the execution record alone
+        assert!(!refusal.contains("transport"), "{refusal}");
+    }
 
     #[test]
     fn single_precision_workers_hold_flat_space_and_the_schwarzschild_box() {
