@@ -482,23 +482,13 @@ where
         let complete = matches!(written, Ok(true));
         let workers_ok = fabric.current_contributions_all_nonzero();
         let published = complete && workers_ok && sealed.publish().is_ok();
-        let closed = coordinator_close(fabric, published, req);
-        if !published {
-            let reason = match written {
-                Err(e) => format!("the coordinator's own boxes: {e}; no file was published"),
-                Ok(false) => "the coverage ledger is incomplete; no file was published".into(),
-                Ok(true) if !workers_ok => "a worker reported a failed write; no file was published".into(),
-                Ok(true) => "the checkpoint could not be published".into(),
-            };
-            // a worker that learns of the refusal may end the session before the close returns
-            // here; the coordinator names the refusal's cause either way
-            return Err(CheckpointError::Refused(match closed {
-                Ok(_) => reason,
-                Err(ended) => format!("{reason}; the session ended before the close: {ended}"),
-            }));
-        }
-        closed?;
-        Ok(())
+        let refusal = (!published).then(|| match written {
+            Err(e) => format!("the coordinator's own boxes: {e}; no file was published"),
+            Ok(false) => "the coverage ledger is incomplete; no file was published".into(),
+            Ok(true) if !workers_ok => "a worker reported a failed write; no file was published".into(),
+            Ok(true) => "the checkpoint could not be published".into(),
+        });
+        coordinator_close(fabric, refusal, req)
     } else {
         let ok = fabric.collective(OpKind::CheckpointOpen, 1, req.deadline)?;
         if ok == 0 {
@@ -523,10 +513,25 @@ where
     }
 }
 
-/// the coordinator's close of a checkpoint: its verdict to every worker, and the session's
-/// answer. under `hold_close` the verdict leaves, the coordinator waits, and reads the session
-/// after the wait
-fn coordinator_close<L: Link>(fabric: &mut Fabric<L>, published: bool, req: &CheckpointRequest<'_>) -> Result<u64, FabricError> {
+/// the coordinator's close of a checkpoint and the outcome it reports. `refusal` is why the
+/// coordinator published nothing; the close carries that verdict to every worker. a worker
+/// that learns of a refusal may end the session before the close returns here, and the
+/// coordinator names the refusal's cause either way, beside the session's end
+fn coordinator_close<L: Link>(fabric: &mut Fabric<L>, refusal: Option<String>, req: &CheckpointRequest<'_>) -> Result<(), CheckpointError> {
+    let closed = close_verdict(fabric, refusal.is_none(), req);
+    match (refusal, closed) {
+        (None, closed) => {
+            closed?;
+            Ok(())
+        }
+        (Some(reason), Ok(_)) => Err(CheckpointError::Refused(reason)),
+        (Some(reason), Err(ended)) => Err(CheckpointError::Refused(format!("{reason}; the session ended before the close: {ended}"))),
+    }
+}
+
+/// the close's verdict to every worker, and the session's answer. under `hold_close` the
+/// verdict leaves, the coordinator waits, and reads the session after the wait
+fn close_verdict<L: Link>(fabric: &mut Fabric<L>, published: bool, req: &CheckpointRequest<'_>) -> Result<u64, FabricError> {
     if req.hold_close.is_zero() {
         return fabric.collective(OpKind::CheckpointClose, u64::from(published), req.deadline);
     }
@@ -731,24 +736,17 @@ where
         let complete = ledgers.iter().all(|l| l.iter().all(|per_tile| per_tile.iter().all(Entry::complete)));
         let workers_ok = fabric.current_contributions_all_nonzero();
         let published = complete && workers_ok && stream.publish().is_ok();
-        let closed = coordinator_close(fabric, published, req);
-        if !published {
-            let reason = if !complete {
+        let refusal = (!published).then(|| {
+            if !complete {
                 "the coverage ledger is incomplete; no file was published"
             } else if !workers_ok {
                 "a worker reported a failed write; no file was published"
             } else {
                 "the checkpoint could not be published"
-            };
-            // a worker that learns of the refusal may end the session before the close returns
-            // here; the coordinator names the refusal's cause either way
-            return Err(CheckpointError::Refused(match closed {
-                Ok(_) => reason.into(),
-                Err(ended) => format!("{reason}; the session ended before the close: {ended}"),
-            }));
-        }
-        closed?;
-        Ok(())
+            }
+            .to_string()
+        });
+        coordinator_close(fabric, refusal, req)
     } else {
         let ok = fabric.collective(OpKind::CheckpointOpen, 1, req.deadline)?;
         if ok == 0 {
