@@ -385,6 +385,13 @@ pub fn read_attrs(path: &Path, group_path: &str) -> Result<Vec<(String, Attr)>> 
     Ok(out)
 }
 
+/// whether `path` holds a group or dataset at `link_path`, read from the file's links alone
+pub fn has_link(path: &Path, link_path: &str) -> Result<bool> {
+    let file = hdf5_metno::File::open(path)
+        .map_err(|e| IoError::Backend(format!("open file {path:?}: {e}")))?;
+    Ok(file.link_exists(link_path))
+}
+
 /// the subtree rooted at the group `group_path` in `path`, datasets included: for the small
 /// groups (mesh, bodies, tracers) a restart reads whole.
 pub fn read_group(path: &Path, group_path: &str) -> Result<TreeBuf> {

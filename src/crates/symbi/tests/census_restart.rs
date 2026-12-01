@@ -15,6 +15,9 @@
 //   resumed sample falls one interval later.
 // the interval spans several steps and the restart falls between samples, so a
 // resumed run that ignored the schedule would sample on its first step.
+// the census restart, the count of a file's levels and the check of a level's
+// region each read their own groups of the file: the schedules and rows they
+// restore equal the first segment's while the thread reads no whole file.
 //
 // run: cargo test -p symbi --test census_restart
 // =============================================================================
@@ -141,3 +144,44 @@ fn a_census_without_a_recorded_schedule_samples_one_interval_after_the_restart()
     assert!(!late.is_empty(), "the late census never sampled");
     assert!(late.time()[0] - restart >= INTERVAL, "the late census sampled at {} after a restart at {restart}", late.time()[0]);
 }
+
+#[test]
+fn the_census_restart_and_the_level_count_read_their_own_groups_of_the_file() {
+    use symbi_io::IoBackend;
+    let names = [("mass", false), ("acc", true)];
+    let mut first = build(&names);
+    first.evolve_steps(SPLIT).expect("first segment");
+    let dir = std::env::temp_dir().join(format!("census_restart_reads_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("chkpt.h5");
+    let levels: Vec<&Sim> = first.levels.iter().map(|l| &l.state).collect();
+    symbi_sim::checkpoint::write_hierarchy_checkpoint(&levels, path.to_str().expect("utf-8 path"), &Default::default()).expect("checkpoint");
+    let written = &first.levels[0].state.store.censuses;
+    assert!(written[0].last_sample[0].is_some() && written[1].history.n_samples()[0] >= 2, "premise: the file holds a schedule and an accumulated row");
+
+    // the counter sees a read of the whole file
+    let before = symbi_io::whole_file_reads();
+    symbi_io::Hdf5Backend.read(&path).expect("whole read");
+    assert_eq!(symbi_io::whole_file_reads(), before + 1, "premise: a whole-file read is counted");
+
+    let path = path.to_str().expect("utf-8 path");
+    let mut fresh = build(&names);
+    let start = symbi_io::whole_file_reads();
+    assert_eq!(symbi_sim::checkpoint::checkpoint_level_count(path).expect("level count"), 1);
+    symbi_sim::checkpoint::verify_checkpoint_level_geometry(&fresh.levels[0].state, path, 0).expect("the level's region");
+    let censuses = &mut fresh.levels[0].state.store.censuses;
+    symbi_sim::checkpoint::check_census_state(path, censuses, 1, 0.0).expect("census check");
+    assert!(censuses.iter().all(|c| c.history.len() == 0), "the check wrote a registration");
+    let warnings = symbi_sim::checkpoint::restore_census_state(path, censuses, 1, first.levels[0].state.time).expect("census restore");
+    assert_eq!(symbi_io::whole_file_reads(), start, "the level count, the region check or the census restart read the whole file");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    for (got, want) in censuses.iter().zip(written.iter()) {
+        assert_eq!(got.last_sample.iter().map(|t| t.map(f64::to_bits)).collect::<Vec<_>>(), want.last_sample.iter().map(|t| t.map(f64::to_bits)).collect::<Vec<_>>());
+    }
+    // the accumulated row continues from the file; a sampled series starts its own segment
+    let (got, want) = (&censuses[1].history, &written[1].history);
+    assert_eq!(got.n_samples(), want.n_samples());
+    assert_eq!(got.values().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.values().iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

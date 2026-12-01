@@ -1222,11 +1222,14 @@ fn census_pass(
     if censuses.is_empty() {
         return Ok(Vec::new());
     }
-    let tree = Hdf5Backend.read(Path::new(path))?;
+    // the two census groups alone are read: the sampling schedules and the accumulated rows
+    let root_of = |root: &str| -> Result<Option<TreeBuf>> {
+        if symbi_io::has_link(Path::new(path), root)? { symbi_io::read_group(Path::new(path), root).map(Some) } else { Ok(None) }
+    };
+    let (schedules, rows) = (root_of("census_schedule")?, root_of("census")?);
     let named = |root: &str, name: &str| -> Option<&TreeBuf> {
-        tree.find_group(root)
-            .and_then(|g| g.find_group(name))
-            .or_else(|| tree.find_group(&format!("{root}/{name}")))
+        let held = if root == "census_schedule" { schedules.as_ref() } else { rows.as_ref() };
+        held.and_then(|g| g.find_group(name).or_else(|| g.find_group(&format!("{root}/{name}"))))
     };
     let mut warnings = Vec::new();
     for registered in censuses.iter_mut() {
@@ -1317,9 +1320,9 @@ fn edges_apart(stored: &[f64], registered: &[f64]) -> Option<String> {
 /// what tells the two apart, and the count comes from the file rather than from the config so a
 /// hand-edited or truncated checkpoint cannot make a level silently start from zeros.
 pub fn checkpoint_level_count(path: &str) -> Result<usize> {
-    let tree = Hdf5Backend.read(Path::new(path))?;
+    // the level groups are counted from the file's links; no field is read
     let mut n = 0usize;
-    while tree.find_group(&format!("level_{n}")).is_some() {
+    while symbi_io::has_link(Path::new(path), &format!("level_{n}"))? {
         n += 1;
     }
     if n == 0 {
@@ -1383,21 +1386,18 @@ where
     S: symbi_xpu::ExecutionSpace,
     Mem: symbi_xpu::MemorySpace,
 {
-    let tree = Hdf5Backend.read(Path::new(path))?;
+    // the level's mesh group and the metadata attributes alone are read
     let name = format!("level_{level_index}");
-    let mesh = tree
-        .find_group(&name)
-        .and_then(|level| level.find_group("mesh"))
-        .ok_or_else(|| IoError::MissingPath(format!("{name}/mesh")))?;
-    let a_checkpoint = tree
-        .find_group("metadata")
-        .and_then(|meta| meta.find_attr("scale_factor"))
-        .and_then(|attr| match attr {
-            Attr::F64(v) => Some(*v),
+    let mesh = symbi_io::read_group(Path::new(path), &format!("{name}/mesh")).map_err(|_| IoError::MissingPath(format!("{name}/mesh")))?;
+    let a_checkpoint = match symbi_io::has_link(Path::new(path), "metadata")? {
+        true => symbi_io::read_attrs(Path::new(path), "metadata")?.into_iter().find_map(|(key, attr)| match attr {
+            Attr::F64(v) if key == "scale_factor" => Some(v),
             _ => None,
-        })
-        .unwrap_or(1.0);
-    verify_level_region(mesh, path, level_index, &GlobalGrid::of_state(&sim.store), sim.physics.metric.geometry(), a_checkpoint)
+        }),
+        false => None,
+    }
+    .unwrap_or(1.0);
+    verify_level_region(&mesh, path, level_index, &GlobalGrid::of_state(&sim.store), sim.physics.metric.geometry(), a_checkpoint)
 }
 
 /// a level's comoving face range on one axis, by the writer's face arithmetic: the coordinate maps

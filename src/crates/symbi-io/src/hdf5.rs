@@ -37,6 +37,7 @@ impl IoBackend for Hdf5Backend {
     }
 
     fn read(&self, path: &Path) -> Result<TreeBuf> {
+        WHOLE_FILE_READS.with(|count| count.set(count.get() + 1));
         let file = hdf5_metno::File::open(path)
             .map_err(|e| IoError::Backend(format!("open file {path:?}: {e}")))?;
         let mut root = TreeBuf::new("");
@@ -452,6 +453,17 @@ fn read_dataset_slice(
         shape: vec![c],
         data,
     })
+}
+
+thread_local! {
+    static WHOLE_FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// the whole-file reads the calling thread has made: every group, attribute and dataset of a
+/// file brought into memory at once. a reader that asks for one group or one block of a
+/// dataset leaves the count where it stands
+pub fn whole_file_reads() -> usize {
+    WHOLE_FILE_READS.with(|count| count.get())
 }
 
 pub(crate) fn read_subtree(parent: &hdf5_metno::File, name: &str) -> Result<TreeBuf> {
