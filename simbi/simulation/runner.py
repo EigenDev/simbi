@@ -1010,6 +1010,16 @@ def launch_worker(
                     raise ValueError(f"{exc} (the cell at global index {tuple(lo)}, the first this worker owns)") from None
             return width, rows
 
+    # a config that also states its passive scalar cell by cell answers for the concentrations
+    # of one tile the same way
+    chi_cells = None
+    dye_cell = problem.passive_scalar_cell() if cell is not None else None
+    if dye_cell is not None:
+        from .cellwise import values_of_block
+
+        def chi_cells(lo, shape):
+            return values_of_block(dye_cell, lo, shape)
+
     # a magnetized config that also states its field point by point answers for the faces of
     # one tile the same way
     face = problem.initial_magnetic_face() if cell is not None else None
@@ -1038,6 +1048,7 @@ def launch_worker(
     backend.launch_worker(
         prim_gen=prim_iterator,
         prim_cells=prim_cells,
+        chi_cells=chi_cells,
         face_points=face_points,
         reductions=reductions,
         staggered_bfields=bfield_iterators,

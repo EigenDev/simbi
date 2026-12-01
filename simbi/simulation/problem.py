@@ -1206,6 +1206,16 @@ class SimbiProblem(BaseModel):
         `chi_dens` derivable in the viz."""
         return None
 
+    def passive_scalar_cell(self):
+        """the passive scalar as a function of one cell, for a config whose concentration
+        at a cell depends on that cell alone: a callable taking the cell's global index
+        (ii[, jj[, kk]]) on the whole grid and returning its chi. each worker of a launch
+        whose gas state is stated the same way (`initial_primitive_cell`) then evaluates
+        the cells it owns. such a config builds its `passive_scalar` from the same callable
+        (`simbi.simulation.cellwise.scalar_from_cells`), so every layout holds one dye.
+        None (the default) leaves every worker to walk `passive_scalar`."""
+        return None
+
     def initial_primitive_cell(self):
         """the initial gas state as a function of one cell, for a config whose state at a
         cell depends on that cell alone: a callable taking the cell's global index

@@ -22,6 +22,10 @@
 # a face two tiles share is evaluated by each at the one global index, so both
 # hold one value.
 #
+# a passive scalar is stated the same way, as a function of one cell returning
+# that cell's concentration: scalar_from_cells walks the whole grid and
+# values_of_block evaluates one index box.
+#
 # a state scaled by values reduced over the whole grid (a peak density, a
 # smallest plasma beta) is stated as a ReducedState: an ordered list of
 # reductions, each the largest or the smallest of a quantity over a box of
@@ -74,6 +78,18 @@ def rows_of_block(cell: CellFunction, lo: Sequence[int], shape: Sequence[int]) -
             raise ValueError(f"the cell at {index} has {len(row)} entries where the first cell of its block has {width}")
         flat.extend(float(value) for value in row)
     return width, flat
+
+
+def scalar_from_cells(resolution: Sequence[int], cell: Callable[..., float]) -> Iterator[float]:
+    """the whole grid's values of a scalar stated cell by cell, axis 0 fastest"""
+    for index in _indices([0] * len(resolution), resolution):
+        yield cell(*index)
+
+
+def values_of_block(cell: Callable[..., float], lo: Sequence[int], shape: Sequence[int]) -> list[float]:
+    """a scalar stated cell by cell at the cells of the box [lo, lo + shape) of global
+    indices, axis 0 fastest"""
+    return [float(cell(*index)) for index in _indices(lo, shape)]
 
 
 def staggered_shape(component: int, cells: Sequence[int]) -> list[int]:

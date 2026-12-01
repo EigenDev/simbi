@@ -209,6 +209,10 @@ struct Config {
     // empty = the run carries no dye; populated after parse when run_simulation drains
     // the generator, independent of the sim_info dict.
     chi_ic: Vec<f64>,
+    // the dye of a launched worker whose config states the concentration cell by cell: by
+    // whole-grid tile number, the concentrations of the tile's own cells, axis 0 fastest.
+    // a worker that holds these leaves `chi_ic` empty
+    chi_owned: std::collections::HashMap<usize, Vec<f64>>,
     // immutable initial-material cohort per interior cell.
     cohort_ic: Vec<u16>,
     // the prescribed binary orbit (`body_system.binary_config`), if any; attaches the Keplerian
@@ -1591,6 +1595,7 @@ fn parse_config(dict: &Bound<'_, PyDict>) -> PyResult<Config> {
             .and_then(|v| v.extract::<String>().ok())
             .unwrap_or_else(|| "discrete".to_string()),
         chi_ic: Vec::new(),
+        chi_owned: std::collections::HashMap::new(),
         cohort_ic: Vec::new(),
         binary: parse_binary(dict)?,
         diagnostic_interval: get_f64_or(dict, "diagnostic_interval", 0.0),
@@ -2452,6 +2457,19 @@ struct InitialReport {
 }
 
 impl InitialReport {
+    /// one line for the concentrations of a dyed run, one write as the other lines are
+    fn print_dye(&self, source: &str, values: usize) {
+        use std::io::Write;
+        if !std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1") {
+            return;
+        }
+        let line = format!(
+            "SIMBI initial dye: worker={}/{} source={source} values_evaluated={values} owned_cells={} global_cells={}\n",
+            self.worker, self.workers, self.owned_cells, self.global_cells
+        );
+        let _ = std::io::stderr().write_all(line.as_bytes());
+    }
+
     /// one line for the rows and, for a magnetized run, one for the points, each one write so
     /// the lines of concurrent workers sharing a stream stay whole
     fn print(&self, source: [&str; 2], rows: usize, points: usize, reason: &str) {
@@ -2630,6 +2648,14 @@ fn owned_tile_boxes(cfg: &Config, launch: &WorkerLaunch) -> Result<Vec<(usize, V
     }
 }
 
+impl Config {
+    /// the run carries a passive scalar: its concentrations over the whole grid, or over the
+    /// tiles a launched worker holds
+    fn dyed(&self) -> bool {
+        !self.chi_ic.is_empty() || !self.chi_owned.is_empty()
+    }
+}
+
 /// why a worker of this run walks the config's whole-grid iterators, or `None` where it asks
 /// the config for the cells and faces of its own tiles: a newtonian hydro run, or a
 /// relativistic or isothermal hydro run on the flat cartesian grid or on the flat cylindrical
@@ -2694,6 +2720,7 @@ fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool, reduced: 
     if cfg.n_tracers > 0 || !cfg.cohort_ic.is_empty() {
         return Some("a tracer population seeds from the whole grid's density");
     }
+    // a concentration stated cell by cell is held tile by tile, beside an empty whole-grid buffer
     if !cfg.chi_ic.is_empty() {
         return Some("the passive scalar arrives as an iterator over the whole grid");
     }
@@ -3176,26 +3203,35 @@ macro_rules! seed_mhd_local_cs2 {
     }};
 }
 
-/// a tile's sim with the passive scalar allocated and seeded from the global dye (an undyed run
+/// a tile's sim with the passive scalar allocated and seeded, from the concentrations a worker
+/// holds for the tile under its whole-grid number `$flat` or from the global dye (an undyed run
 /// passes the sim through)
 macro_rules! with_tile_dye {
     ($sim:expr, $cfg:expr, $tile_lo:expr, $n:expr, $flat:expr) => {{
         let sim = $sim;
-        if $cfg.chi_ic.is_empty() {
+        if !$cfg.dyed() {
             sim
         } else {
             let sim = sim
                 .with_passive_scalar()
                 .map_err(|e| format!("tile {} dye allocation: {e:?}", $flat))?;
-            seed_tile_dye(&sim, &$cfg.chi_ic, $tile_lo, $n);
+            if $cfg.chi_owned.is_empty() {
+                seed_tile_dye(&sim, &$cfg.chi_ic, $tile_lo, $n);
+            } else {
+                let own = $cfg.chi_owned.get(&$flat).ok_or_else(|| format!("tile {} holds no concentrations of the dye its worker evaluated", $flat))?;
+                // the tile's own cells, indexed from its first
+                let cells = std::array::from_fn(|ax| (sim.geom.interior.spaces[ax].hi - sim.geom.interior.spaces[ax].lo) as usize);
+                seed_tile_dye(&sim, own, [0; _], cells);
+            }
             sim
         }
     }};
 }
 
-/// seed a tile's passive scalar from the global initial dye: cell by cell, the tile's local cell
-/// maps to its global cell (`tile_lo` + local offset) and the conserved dye is rho * chi, the
-/// concentration narrowed once to the field element.
+/// seed a tile's passive scalar from the concentrations `chi_ic` of a grid of `n` cells, axis 0
+/// fastest: cell by cell, the tile's local cell maps to the grid's cell (`tile_lo` + local
+/// offset) and the conserved dye is rho * chi, the concentration narrowed once to the field
+/// element. the grid is the whole one, or the tile itself with `tile_lo` at zero.
 fn seed_tile_dye<const D: usize, const DOF: usize, Mem: symbi::symbi_xpu::MemorySpace, Sc: symbi_sim::checkpoint::FieldScalar>(
     store: &symbi_sim::state::FieldStore<D, DOF, Mem, Sc>,
     chi_ic: &[f64],
@@ -6787,7 +6823,7 @@ macro_rules! build_and_run_hydro {
         // seed the passive scalar (dye): cons.chi = rho*chi and the primitive
         // concentration over the interior; the evolve-entry ghost fill covers
         // the halo before the first flux reads it.
-        let sim = if cfg.chi_ic.is_empty() {
+        let sim = if !cfg.dyed() {
             sim
         } else {
             let sim = sim
@@ -7962,7 +7998,7 @@ macro_rules! build_and_run_hydro_decomposed_refined {
                 let mut sim = sim;
                 seed_run_state(&mut sim, cfg)?;
                 // the dye rides on the root; the hierarchy carries it onto the fine levels
-                let sim = if cfg.chi_ic.is_empty() {
+                let sim = if !cfg.dyed() {
                     sim
                 } else {
                     let sim = sim
@@ -8430,7 +8466,7 @@ macro_rules! build_and_run_hydro_decomposed {
                 // global lin as the prim seed above. the transport carries prim.chi across cuts
                 // (derived into the exchange set from the store), so the decomposed dye matches the
                 // monolithic run to round-off.
-                let sim = if cfg.chi_ic.is_empty() {
+                let sim = if !cfg.dyed() {
                     sim
                 } else {
                     let sim = sim
@@ -8504,7 +8540,7 @@ macro_rules! build_and_run_hydro_decomposed {
         // the gather copies each tile's dye into this output view (data_fields includes chi), so
         // the destination slot must exist; the interior is overwritten every checkpoint, so it is
         // allocated but not seeded here.
-        let mut global = if cfg.chi_ic.is_empty() {
+        let mut global = if !cfg.dyed() {
             global
         } else {
             global
@@ -9840,7 +9876,7 @@ macro_rules! build_and_run_iso {
         };
         // seed the passive scalar (dye): cons.chi = rho*chi and the primitive concentration over
         // the interior, as on the energy-regime path; the isothermal kernel set transports it
-        let sim = if cfg.chi_ic.is_empty() {
+        let sim = if !cfg.dyed() {
             sim
         } else {
             if cfg.chi_ic.len() != total {
@@ -10275,7 +10311,7 @@ fn validate_mesh_motion(cfg: &Config) -> Result<(), String> {
 /// the passive scalar a run admits: newtonian or isothermal gas on a cartesian chart, and a
 /// driven face prescribing the injected fluid's dye. every driver checks it before seeding.
 fn validate_passive_scalar(cfg: &Config) -> Result<(), String> {
-    if cfg.chi_ic.is_empty() {
+    if !cfg.dyed() {
         return Ok(());
     }
     // the conserved dye is a slot on the conserved state, orthogonal to the energy slot:
@@ -10520,7 +10556,7 @@ fn single_precision_refusal(cfg: &Config) -> Option<String> {
     }
     // the dye rides the flat cartesian plane of the newtonian gas
     let dyed_plane = cfg.regime == "newtonian" && cfg.dims == 2 && cfg.coord_system == "cartesian" && flat;
-    if !cfg.chi_ic.is_empty() && !dyed_plane {
+    if cfg.dyed() && !dyed_plane {
         return named(&format!("a passive scalar on the {} chart in {} dimensions with the {} regime", cfg.coord_system, cfg.dims, cfg.regime));
     }
     if cfg.mesh_motion || cfg.motion_json.is_some() {
@@ -11118,7 +11154,7 @@ fn lifted_newtonian_refusal(cfg: &Config) -> Option<String> {
         (!cfg.source_jsons.is_empty(), "a user source"),
         (!cfg.census_jsons.is_empty(), "a census"),
         (cfg.mesh_motion || cfg.motion_json.is_some(), "mesh motion"),
-        (cfg.n_tracers != 0 || !cfg.chi_ic.is_empty(), "a tracer or passive scalar"),
+        (cfg.n_tracers != 0 || cfg.dyed(), "a tracer or passive scalar"),
         (!cfg.driven_exprs.is_empty() || !cfg.gradient_bcs.is_empty(), "a driven or gradient wall"),
     ];
     checks.into_iter().find(|(outside, _)| *outside).map(|(_, property)| property.to_string())
@@ -11598,7 +11634,7 @@ fn validate_run(cfg: &Config) -> Result<(), String> {
     }
     // the stationary target declares the gas alone; a passive scalar has no target concentration
     // for its interface flux to difference against
-    if cfg.equilibrium_json.is_some() && !cfg.chi_ic.is_empty() {
+    if cfg.equilibrium_json.is_some() && cfg.dyed() {
         return Err(
             "the passive scalar carries no declared target concentration, so its interface flux \
              has nothing to difference against; drop the passive scalar or the stationary target"
@@ -13845,7 +13881,7 @@ impl RefinedDeviceFacts {
             binary: cfg.binary.is_some(),
             bonded_assembly: cfg.bonded_assembly.is_some(),
             tracers: cfg.n_tracers > 0 || !cfg.cohort_ic.is_empty(),
-            passive_scalar: !cfg.chi_ic.is_empty(),
+            passive_scalar: cfg.dyed(),
             sources: !cfg.source_jsons.is_empty(),
             censuses: !cfg.census_jsons.is_empty(),
             viscosity: cfg.viscosity != 0.0 || cfg.alpha != 0.0,
@@ -17774,7 +17810,7 @@ fn drain_cohort(cohort_field: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<u16>> {
 /// leaves it to the rendezvous file), the bind address and advertised host, and the checkpoint
 /// block size in cells.
 #[pyfunction]
-#[pyo3(signature = (prim_gen, staggered_bfields, sim_info, launch, chi_field=None, a=None, adot=None, cohort_field=None, prim_cells=None, face_points=None, reductions=None))]
+#[pyo3(signature = (prim_gen, staggered_bfields, sim_info, launch, chi_field=None, a=None, adot=None, cohort_field=None, prim_cells=None, face_points=None, reductions=None, chi_cells=None))]
 #[allow(clippy::too_many_arguments)]
 fn launch_worker(
     py: Python<'_>,
@@ -17789,6 +17825,7 @@ fn launch_worker(
     prim_cells: Option<&Bound<'_, PyAny>>,
     face_points: Option<&Bound<'_, PyAny>>,
     reductions: Option<&Bound<'_, PyAny>>,
+    chi_cells: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<()> {
     let mut cfg = parse_config(sim_info)?;
     let get = |key: &str| -> PyResult<Bound<'_, PyAny>> {
@@ -17872,7 +17909,38 @@ fn launch_worker(
     let narrow = matches!(field_precision_of(&cfg), Ok(FieldPrecision::Single)) != LaunchFault::from_env(params.worker).is_ok_and(|fault| fault.other_precision);
     let source = |cfg: &Config| whole_iterator_reason(cfg, prim_cells.is_some(), face_points.is_some(), reductions.is_some(), narrow).or(boxes.is_err().then_some("the layout's partition is refused"));
     let early = if magnetized && source(&cfg).is_some() { Some(drain_bfields(staggered_bfields)?) } else { None };
-    cfg.chi_ic = drain_dye(chi_field)?;
+    // the dye of a worker that asks the config for its own cells: the concentrations of each
+    // tile it holds, asked by the same boxes, or a standing zero on a resumed run, whose
+    // checkpoint restores the dye over each tile's whole allocation. every other worker walks
+    // the whole grid's concentrations
+    let chi_cells = chi_cells.filter(|cells| !cells.is_none());
+    let mut dye_values = None;
+    match (chi_cells, &boxes) {
+        (Some(cells), Ok(boxes)) if source(&cfg).is_none() => {
+            let mut evaluated = 0usize;
+            for (flat, lo, shape) in boxes {
+                let count: usize = shape.iter().product();
+                let values: Vec<f64> = if cfg.restart_path.is_some() {
+                    vec![0.0; count]
+                } else {
+                    let values: Vec<f64> = cells.call1((lo.clone(), shape.clone()))?.extract()?;
+                    if values.len() != count {
+                        return Err(PyValueError::new_err(format!("the dye of tile {flat} came back as {} values; its cells number {count}", values.len())));
+                    }
+                    evaluated += count;
+                    values
+                };
+                cfg.chi_owned.insert(*flat, values);
+            }
+            dye_values = Some((if cfg.restart_path.is_some() { "checkpoint" } else { "owned-cells" }, evaluated));
+        }
+        _ => {
+            cfg.chi_ic = drain_dye(chi_field)?;
+            if !cfg.chi_ic.is_empty() {
+                dye_values = Some(("whole-grid-iterator", cfg.chi_ic.len()));
+            }
+        }
+    }
     cfg.cohort_ic = drain_cohort(cohort_field)?;
     sample_scale_factor(&mut cfg, a, adot)?;
     let reason = source(&cfg);
@@ -17889,6 +17957,9 @@ fn launch_worker(
         global_cells,
         points: magnetized.then_some((owned_points, global_points)),
     };
+    if let Some((source, values)) = dye_values {
+        report.print_dye(source, values);
+    }
     let points = face_points.filter(|_| magnetized);
     let mut agreed = None;
     let excised = cfg.excision_radius > 0.0;

@@ -20,6 +20,10 @@
 # - a stage rejected on one worker is replayed by every worker to the bits of
 #   the clean launch whose step is capped at the replay's timestep, the dye
 #   rolled back with the gas
+# - with the paint stated cell by cell, each of the three workers evaluates the
+#   concentrations of its own cells once and pulls no value of the whole grid's
+#   iterator, opens and ends on the bits of the whole grid seeded from that
+#   iterator, and on a resume evaluates no concentration at all
 # the single-precision concentration stands beside the double-precision one at
 # the same clock within a provisional tolerance of this fixture.
 # a single-precision isothermal plane with a passive scalar is refused by name
@@ -28,6 +32,7 @@
 # run: pytest -m simulation simbi/simulation/tests/test_field_precision_dye.py
 # =============================================================================
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -40,6 +45,7 @@ from simbi.simulation.tests import parity_harness as ph
 from simbi.simulation.tests.test_field_precision_gas import (
     CELLS,
     CUTS,
+    OWNED,
     END_TIME,
     INTERVAL,
     REJECTED_STEP,
@@ -60,15 +66,33 @@ pytestmark = [pytest.mark.simulation, ph.cpu_only]
 
 LOW, HIGH = 0.25, 1.0
 DYE = ("conserved/chi", "partition_0/hydro/primitives/chi")
+DYE_SEED = re.compile(r"SIMBI initial dye: worker=(\d+)/\d+ source=(\S+) values_evaluated=(\d+) owned_cells=(\d+) global_cells=(\d+)")
 # the shipped layer painted with the checkerboard, its in-process tiles and the paint taken from
-# the environment
+# the environment. under PLANE_DYE_CELLS=1 the paint is also stated cell by cell, and every
+# process appends one byte per concentration it evaluates to a file of its own in
+# PLANE_DYE_LOG: `<pid>.cells` through the cell function, `<pid>.iterator` through the
+# whole grid's iterator
 PLANE = f'''
 import json
 import os
 from typing import Annotated
 
 from simbi import ProblemParam
+from simbi.simulation.cellwise import scalar_from_cells
 from simbi_configs.examples.newtonian.kh import KelvinHelmholtz
+
+
+def _paint(ii, jj):
+    return {HIGH!r} if (ii // 6 + jj // 4) % 2 == 0 else {LOW!r}
+
+
+def _counted(kind):
+    def cell(ii, jj):
+        with open(os.path.join(os.environ["PLANE_DYE_LOG"], f"{{os.getpid()}}.{{kind}}"), "ab") as log:
+            log.write(b"c")
+        return _paint(ii, jj)
+
+    return cell
 
 
 class Plane(KelvinHelmholtz):
@@ -79,13 +103,21 @@ class Plane(KelvinHelmholtz):
         if os.environ.get("PLANE_PAINT", "1") != "1":
             return None
 
+        if os.environ.get("PLANE_DYE_CELLS") == "1":
+            return scalar_from_cells(self.resolution, _counted("iterator"))
+
         def dye():
             nx, ny = self.resolution
             for jj in range(ny):
                 for ii in range(nx):
-                    yield {HIGH!r} if (ii // 6 + jj // 4) % 2 == 0 else {LOW!r}
+                    yield _paint(ii, jj)
 
         return dye()
+
+    def passive_scalar_cell(self):
+        if os.environ.get("PLANE_PAINT", "1") != "1" or os.environ.get("PLANE_DYE_CELLS") != "1":
+            return None
+        return _counted("cells")
 '''
 # the isothermal channel painted half and half
 CHANNEL = f'''
@@ -111,13 +143,17 @@ def script(tmp_path_factory) -> Path:
     return path
 
 
-def _go(kind: str, script: Path, out: Path, *flags: str, tiles: str | None = None, paint: bool = True) -> subprocess.CompletedProcess:
+def _go(kind: str, script: Path, out: Path, *flags: str, tiles: str | None = None, paint: bool = True, dye_log: Path | None = None) -> subprocess.CompletedProcess:
     """`simbi run` or `simbi launch` of the painted layer with the per-cell seed; `tiles` names
-    the in-process cuts of `TILES`, `paint` false runs the layer with no passive scalar"""
+    the in-process cuts of `TILES`, `paint` false runs the layer with no passive scalar,
+    `dye_log` states the paint cell by cell and collects each process's evaluations there"""
     cmd = [sys.executable, "-m", "simbi.cli", kind, str(script), "--resolution", RESOLUTION, "--cell-noise", "--data-directory", str(out), "--end-time", END_TIME, "--checkpoint-interval", INTERVAL, *flags]
     env = ph.environment()
     env["SIMBI_EXPLAIN_PLAN"] = "1"
     env["PLANE_PAINT"] = "1" if paint else "0"
+    if dye_log is not None:
+        dye_log.mkdir()
+        env.update(PLANE_DYE_CELLS="1", PLANE_DYE_LOG=str(dye_log))
     if tiles is not None:
         env.update(PLANE_TILES="4", PLANE_CUTS=json.dumps(TILES[tiles]), SYMBI_GPU_OVERSUBSCRIBE="1")
     done = subprocess.run(cmd, capture_output=True, text=True, timeout=900, env=env)
@@ -214,6 +250,38 @@ def test_three_uneven_workers_hold_the_dyed_plane_fresh_and_resumed(tmp_path: Pa
     resumed = _only(tmp_path / "resumed", "*final*.h5")
     assert not np.array_equal(_dye(resumed)[0], _dye(marks[0])[0]), f"{precision}: the resumed segment left the dye as the checkpoint held it"
     _dyed_same(resumed, whole, f"{precision}: the whole grid's checkpoint resumed on three uneven workers")
+
+
+def _evaluations(log: Path, kind: str) -> list[int]:
+    """the concentrations each process evaluated through `kind`, smallest first"""
+    return sorted(path.stat().st_size for path in log.glob(f"*.{kind}"))
+
+
+@pytest.mark.parametrize("precision", ["f64", "f32"])
+def test_each_worker_evaluates_the_dye_of_its_own_cells(tmp_path: Path, script: Path, wholes, precision: str) -> None:
+    out, layout = wholes[precision], _layout(tmp_path / "three.toml")
+    whole, marks = _only(out, "*final*.h5"), _scheduled(out)
+    total = CELLS[0] * CELLS[1]
+    assert sum(OWNED) == total and max(OWNED) < total and len(set(OWNED)) == 3, f"the workers own {OWNED} of {total} cells"
+    done = _go("launch", script, tmp_path / "launched", "--layout", str(layout), *FLAGS[precision], dye_log=tmp_path / "fresh-log")
+    said = done.stdout + done.stderr
+    seeds = {int(worker): (source, int(evaluated), int(owned), int(cells)) for worker, source, evaluated, owned, cells in DYE_SEED.findall(said)}
+    assert seeds == {worker: ("owned-cells", cells, cells, total) for worker, cells in enumerate(OWNED)}, f"{precision}: the workers' dye reports {seeds}\n{done.stderr[-2000:]}"
+    # the config's own count: three processes evaluated a cell, each the cells of one worker,
+    # and no process pulled a value of the whole grid's iterator
+    assert _evaluations(tmp_path / "fresh-log", "cells") == sorted(OWNED), f"{precision}: concentrations evaluated per process {_evaluations(tmp_path / 'fresh-log', 'cells')}"
+    assert _evaluations(tmp_path / "fresh-log", "iterator") == [], f"{precision}: a process walked the whole grid's dye: {_evaluations(tmp_path / 'fresh-log', 'iterator')}"
+    # the whole grid of the fixture seeds from the iterator of the same paint
+    _dyed_same(_opening(tmp_path / "launched"), _opening(out), f"{precision}: the opening state of workers that evaluated their own dye against the whole grid's")
+    _dyed_same(_only(tmp_path / "launched", "*final*.h5"), whole, f"{precision}: workers that evaluated their own dye against the whole grid")
+    # a resumed worker takes the dye from the checkpoint
+    done = _go("launch", script, tmp_path / "resumed", "--layout", str(layout), "--checkpoint", str(marks[0]), dye_log=tmp_path / "resumed-log")
+    seeds = {int(worker): (source, int(evaluated)) for worker, source, evaluated, _, _ in DYE_SEED.findall(done.stdout + done.stderr)}
+    assert seeds == {worker: ("checkpoint", 0) for worker in range(3)}, f"{precision}: the resumed workers' dye reports {seeds}"
+    assert _evaluations(tmp_path / "resumed-log", "cells") == [] and _evaluations(tmp_path / "resumed-log", "iterator") == [], f"{precision}: a resumed process evaluated a concentration"
+    resumed = _only(tmp_path / "resumed", "*final*.h5")
+    assert not np.array_equal(_dye(resumed)[0], _dye(marks[0])[0]), f"{precision}: the resumed segment left the dye as the checkpoint held it"
+    _dyed_same(resumed, whole, f"{precision}: the whole grid's checkpoint resumed on workers that evaluate no dye")
 
 
 @pytest.mark.parametrize("precision", ["f64", "f32"])
