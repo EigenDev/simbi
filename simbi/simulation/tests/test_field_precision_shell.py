@@ -395,4 +395,4 @@ def test_launched_single_precision_workers_refuse_an_azimuthal_velocity_from_the
     workers = [cells for cells in _calls(admitted) if len(cells) > 1]
     assert sorted(len(cells) for cells in workers) == sorted(1 + owned for owned in OWNED), f"cells evaluated a process: {sorted(len(c) for c in _calls(admitted))}"
     assert all(cells[0] == (0, 0) for cells in workers), "a worker evaluated a cell ahead of the first cell of the grid"
-    assert sorted(cell for cells in workers for cell in cells[1:]) == sorted((ii, jj) for ii in range(CELLS[0]) for jj in range(CELLS[1])), "the workers' own cells are not the grid, each once"
+    assert sorted(cell for cells in workers for cell in cells[1:]) == sorted((ii, jj) for ii in range(CELLS[1]) for jj in range(CELLS[0])), "the workers' own cells are not the grid, each once"
