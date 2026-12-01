@@ -15496,6 +15496,7 @@ where
             drop_block: None,
             duplicate_first_block: false,
             vote_no: false,
+            hold_close: std::time::Duration::ZERO,
                 writers: checkpoint_writers().map_err(WorkerError::Checkpoint)?,
         };
         refined_checkpoint(tiles, &held, &plans, &grids, &identity, &req, fabric, accepted, audit)
@@ -17015,6 +17016,7 @@ where
             drop_block: None,
             duplicate_first_block: false,
             vote_no: false,
+            hold_close: std::time::Duration::ZERO,
                 writers: checkpoint_writers()?,
         };
         let cost = audited_checkpoint::<R, D, DOF, _, _, _>(
@@ -17525,7 +17527,7 @@ where
         let halos: Vec<_> = sh.iter().map(|s| s.prepare_checkpoint_halo_with(&physics)).collect();
         let level = LevelTiles { tiles: sh.iter().zip(&my_offsets).map(|(s, &offset)| TileView { state: *s, offset }).collect(), grid: grid.clone(), header: None };
         let extras = failure_checkpoint_metadata(cfg, cp_index, crash_mark.get());
-        let req = CheckpointRequest { path, extras: &extras, budget, deadline, drop_block: None, duplicate_first_block: false, vote_no: false, writers: checkpoint_writers()? };
+        let req = CheckpointRequest { path, extras: &extras, budget, deadline, drop_block: None, duplicate_first_block: false, vote_no: false, hold_close: std::time::Duration::ZERO, writers: checkpoint_writers()? };
         let written = audited_checkpoint::<R, D, DOF, _, Sc, _>(fabric, &exchange, &identity, &level, &tile_ids, &req, basis)
             .map(|cost| cost.checkpoint.as_secs_f64())
             .map_err(|e| checkpoint_write_error(path, symbi_io::IoError::Backend(e.to_string())));

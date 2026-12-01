@@ -195,6 +195,7 @@ fn run_worker(me: WorkerId, ckpt: &Path) -> Result<(), String> {
             drop_block: None,
             duplicate_first_block: false,
             vote_no: false,
+            hold_close: std::time::Duration::ZERO,
                 writers: Default::default(),
         };
         let cost = audited_checkpoint::<NewtonianMhd, 2, 3, HostMemory, _, _>(

@@ -266,6 +266,7 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
     };
     let duplicate = env_u64("W_DUP_WORKER") == Some(u64::from(me.0));
     let vote_no = env_u64("W_VOTE_NO_WORKER") == Some(u64::from(me.0));
+    let hold_close = Duration::from_millis(env_u64("W_HOLD_CLOSE_MS").unwrap_or(0));
     let stall = env_u64("W_STALL_WORKER") == Some(u64::from(me.0));
     let partial = if env_u64("W_PARTIAL_WORKER") == Some(u64::from(me.0)) {
         env_u64("W_PARTIAL_BOXES").map(|b| b as usize)
@@ -339,6 +340,7 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
                 drop_block,
                 duplicate_first_block: duplicate,
                 vote_no,
+                hold_close,
                 writers,
             };
             let before = fabric.buffer_bytes();
@@ -859,6 +861,53 @@ fn a_negative_close_vote_after_complete_data_publishes_nothing() {
         outcomes[0].stderr
     );
     assert!(!dir.join("ckpt.h5").exists(), "a file was published");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// a second run writes a later step's checkpoint over the name of the first run's. worker 1
+/// votes against its close, and the coordinator reads the session only after that worker has
+/// learned of the refusal and ended it. the coordinator names the failed write beside the
+/// worker's abort, every worker exits on an error of its own, the first checkpoint keeps its
+/// bytes, and a run restarted from it onto three ragged tiles reaches the reference state
+#[test]
+fn a_worker_that_ends_the_session_before_the_close_returns_leaves_the_refusals_cause_and_the_earlier_checkpoint() {
+    let test = "a_worker_that_ends_the_session_before_the_close_returns_leaves_the_refusals_cause_and_the_earlier_checkpoint";
+    if in_worker_role() {
+        worker_main(test);
+    }
+    let dir = scratch(test, "close_after_abort");
+    let first = run_arm(test, &dir, &even(), &ckpt_env(&dir));
+    assert_all_ok(&first);
+    let file = dir.join("ckpt.h5");
+    let earlier = std::fs::read(&file).expect("the first checkpoint");
+    let later = CKPT_STEP + 3;
+    assert!(later < STEPS, "the second checkpoint falls past the run's last step");
+    let mut env = vec![
+        ("W_CKPT_STEP", later.to_string()),
+        ("W_CKPT_PATH", file.to_string_lossy().into_owned()),
+        ("W_VOTE_NO_WORKER", "1".to_string()),
+        ("W_HOLD_CLOSE_MS", "1500".to_string()),
+    ];
+    let outcomes = run_arm(test, &dir, &even(), &env);
+    for (ii, o) in outcomes.iter().enumerate() {
+        assert_eq!(o.code, Some(2), "worker {ii} left without an error of its own:\n{}", o.stderr);
+    }
+    let said = &outcomes[0].stderr;
+    assert!(said.contains("WorkerId(1) aborted"), "the coordinator read the close ahead of the worker's abort, so the ordering under test never formed:\n{said}");
+    assert!(said.contains("a worker reported a failed write; no file was published"), "{said}");
+    assert!(outcomes[1].stderr.contains("the checkpoint was not published"), "{}", outcomes[1].stderr);
+    assert_eq!(std::fs::read(&file).expect("the first checkpoint after the refusal"), earlier, "the refused checkpoint changed the earlier file");
+    let beside: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("ckpt") && name != "ckpt.h5")
+        .collect();
+    assert!(beside.is_empty(), "the refused checkpoint left {beside:?} beside the earlier file");
+    env.clear();
+    env.push(("W_RESTART_FROM", file.to_string_lossy().into_owned()));
+    let restarted = run_arm(test, &dir, &ragged_three(), &env);
+    assert_all_ok(&restarted);
+    assert_tiles_match(&restarted, &reference(&ragged_three(), STEPS), "restarted from the earlier checkpoint");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

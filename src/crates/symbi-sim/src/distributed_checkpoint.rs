@@ -103,6 +103,10 @@ pub struct CheckpointRequest<'a> {
     pub duplicate_first_block: bool,
     /// send every block and then vote against the close: the negative-vote gate
     pub vote_no: bool,
+    /// the coordinator sends the close's verdict, then waits this long before it reads the
+    /// session again: the gate of a worker that ends the session ahead of the coordinator's
+    /// own reading of the close
+    pub hold_close: Duration,
     pub writers: CheckpointWriters,
 }
 
@@ -478,7 +482,7 @@ where
         let complete = matches!(written, Ok(true));
         let workers_ok = fabric.current_contributions_all_nonzero();
         let published = complete && workers_ok && sealed.publish().is_ok();
-        let closed = fabric.collective(OpKind::CheckpointClose, u64::from(published), req.deadline);
+        let closed = coordinator_close(fabric, published, req);
         if !published {
             let reason = match written {
                 Err(e) => format!("the coordinator's own boxes: {e}; no file was published"),
@@ -516,6 +520,29 @@ where
             }));
         }
         Ok(())
+    }
+}
+
+/// the coordinator's close of a checkpoint: its verdict to every worker, and the session's
+/// answer. under `hold_close` the verdict leaves, the coordinator waits, and reads the session
+/// after the wait
+fn coordinator_close<L: Link>(fabric: &mut Fabric<L>, published: bool, req: &CheckpointRequest<'_>) -> Result<u64, FabricError> {
+    if req.hold_close.is_zero() {
+        return fabric.collective(OpKind::CheckpointClose, u64::from(published), req.deadline);
+    }
+    fabric.begin_collective(OpKind::CheckpointClose, u64::from(published))?;
+    let sent = Instant::now();
+    loop {
+        if let Some(verdict) = fabric.collective_progress()? {
+            // the verdict has left for every worker: wait, then read what the session holds
+            std::thread::sleep(req.hold_close);
+            fabric.service()?;
+            return Ok(verdict);
+        }
+        if sent.elapsed() > req.deadline {
+            return Err(FabricError::Deadline { phase: symbi_fabric::Deadline::Transfer, peer: None, epoch: None, pending: 1 });
+        }
+        std::thread::sleep(Duration::from_micros(50));
     }
 }
 
@@ -704,16 +731,23 @@ where
         let complete = ledgers.iter().all(|l| l.iter().all(|per_tile| per_tile.iter().all(Entry::complete)));
         let workers_ok = fabric.current_contributions_all_nonzero();
         let published = complete && workers_ok && stream.publish().is_ok();
-        let ok = fabric.collective(OpKind::CheckpointClose, u64::from(published), req.deadline)?;
-        if ok == 0 {
-            return Err(CheckpointError::Refused(if !complete {
-                "the coverage ledger is incomplete; no file was published".into()
+        let closed = coordinator_close(fabric, published, req);
+        if !published {
+            let reason = if !complete {
+                "the coverage ledger is incomplete; no file was published"
             } else if !workers_ok {
-                "a worker reported a failed write; no file was published".into()
+                "a worker reported a failed write; no file was published"
             } else {
-                "the checkpoint could not be published".into()
+                "the checkpoint could not be published"
+            };
+            // a worker that learns of the refusal may end the session before the close returns
+            // here; the coordinator names the refusal's cause either way
+            return Err(CheckpointError::Refused(match closed {
+                Ok(_) => reason.into(),
+                Err(ended) => format!("{reason}; the session ended before the close: {ended}"),
             }));
         }
+        closed?;
         Ok(())
     } else {
         let ok = fabric.collective(OpKind::CheckpointOpen, 1, req.deadline)?;
