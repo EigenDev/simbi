@@ -36,7 +36,9 @@
 # the single-precision density stands beside the double-precision one at the
 # same clock within a provisional tolerance of this fixture.
 # a single-precision shell whose rows carry an azimuthal velocity is refused
-# by name before any output.
+# by name before any output; each launched worker refuses it after evaluating
+# the first cell of the grid and no other, and the workers of the admitted
+# rows evaluate that cell and their own.
 #
 # run: pytest -m simulation simbi/simulation/tests/test_field_precision_shell.py
 # =============================================================================
@@ -87,6 +89,10 @@ class Shell(SphericalPulse):
     decompose: Annotated[list[list[int]], ProblemParam(json.loads(os.environ.get("SHELL_CUTS", "[]")), checkpoint_safe=True, description="the cell each axis is cut at")]
 
     def cell_state(self, ii, jj):
+        # each process that evaluates a cell records the cell's index under its own name
+        if os.environ.get("SHELL_CALLS"):
+            with open(os.path.join(os.environ["SHELL_CALLS"], str(os.getpid())), "a") as calls:
+                calls.write(f"{ii} {jj}\\n")
         row = super().cell_state(ii, jj)
         # each row with an azimuthal velocity after the polar one
         return (*row[:3], 0.01, row[3]) if os.environ.get("SHELL_SWIRL") == "1" else row
@@ -357,3 +363,36 @@ def test_a_single_precision_shell_with_an_azimuthal_velocity_is_refused_by_name(
     said = " ".join((done.stdout + done.stderr).replace("│", " ").split())
     assert done.returncode != 0 and "field_precision = f32 with a gas row of 5 primitive columns" in said and "runs in f64" in said, said[-1500:]
     assert not list((tmp_path / "out").glob("*.h5")) if (tmp_path / "out").exists() else True
+
+
+def _calls(directory: Path) -> list[list[tuple[int, int]]]:
+    """the cells each process evaluated, in order, one list a process"""
+    return [[tuple(int(v) for v in line.split()) for line in path.read_text().splitlines()] for path in sorted(directory.iterdir())]
+
+
+def test_launched_single_precision_workers_refuse_an_azimuthal_velocity_from_the_first_cell_alone(tmp_path: Path, script: Path) -> None:
+    layout = _layout(tmp_path / "three.toml")
+    # the refused rows: every process that evaluates a cell evaluates the first cell of the grid alone
+    refused = tmp_path / "refused-calls"
+    refused.mkdir()
+    env = _environment(None, "outflow", "log")
+    env["SHELL_CALLS"], env["SHELL_SWIRL"] = str(refused), "1"
+    done = subprocess.run(_command("launch", script, tmp_path / "refused", "--layout", str(layout), "--field-precision", "f32"), capture_output=True, text=True, timeout=600, env=env)
+    said = " ".join((done.stdout + done.stderr).replace("│", " ").split())
+    assert done.returncode != 0 and "field_precision = f32 with a gas row of 5 primitive columns" in said and "runs in f64" in said, said[-1500:]
+    assert not list((tmp_path / "refused").glob("*.h5")) if (tmp_path / "refused").exists() else True
+    evaluated = _calls(refused)
+    assert len(evaluated) >= 3, f"{len(evaluated)} processes evaluated a cell; the launch holds three workers"
+    assert all(cells == [(0, 0)] for cells in evaluated), f"cells evaluated a process before the refusal: {sorted(len(cells) for cells in evaluated)}"
+    # the admitted rows: every worker evaluates the first cell of the grid, then its own cells
+    admitted = tmp_path / "admitted-calls"
+    admitted.mkdir()
+    env["SHELL_CALLS"] = str(admitted)
+    del env["SHELL_SWIRL"]
+    done = subprocess.run(_command("launch", script, tmp_path / "admitted", "--layout", str(layout), "--field-precision", "f32"), capture_output=True, text=True, timeout=900, env=env)
+    assert done.returncode == 0, done.stderr[-3000:]
+    assert list((tmp_path / "admitted").glob("*final*.h5")), "the admitted single-precision launch wrote no final checkpoint"
+    workers = [cells for cells in _calls(admitted) if len(cells) > 1]
+    assert sorted(len(cells) for cells in workers) == sorted(1 + owned for owned in OWNED), f"cells evaluated a process: {sorted(len(c) for c in _calls(admitted))}"
+    assert all(cells[0] == (0, 0) for cells in workers), "a worker evaluated a cell ahead of the first cell of the grid"
+    assert sorted(cell for cells in workers for cell in cells[1:]) == sorted((ii, jj) for ii in range(CELLS[0]) for jj in range(CELLS[1])), "the workers' own cells are not the grid, each once"

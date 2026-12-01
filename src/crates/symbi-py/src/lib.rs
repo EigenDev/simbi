@@ -10817,6 +10817,28 @@ where
     Ok(diagnostics)
 }
 
+/// why single-precision tiles refuse a primitive row of `width` columns, read from the
+/// configuration and the width alone. a gas tile holds the density, one velocity component an
+/// axis and the pressure; an isothermal plane holds (rho, v1, v2), closed by the cell's pressure,
+/// the source of its sound speed, under a locally isothermal closure. a magnetized row takes
+/// the checks every precision shares
+fn single_precision_row_refusal(cfg: &Config, width: usize) -> Option<String> {
+    match cfg.regime.as_str() {
+        "newtonian" | "rhd" if width != cfg.dims + 2 => Some(format!(
+            "field_precision = f32 with a gas row of {width} primitive columns on a grid of {} dimensions: single-precision gas fields hold the density, one velocity component an axis and the pressure, {} columns; this combination runs in f64",
+            cfg.dims,
+            cfg.dims + 2
+        )),
+        "isothermal" => {
+            let want = if cfg.locally_isothermal { 4 } else { 3 };
+            (width != want).then(|| format!(
+                "field_precision = f32 with an isothermal plane of {width} primitive columns: single-precision isothermal fields hold the columns (rho, v1, v2) of two momentum components, and the local pressure after them under a locally isothermal closure, {want} here; this combination runs in f64"
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// one tile of the flat grid of `$d` dimensions of the gas regime `$regime` on the chart `$geom`
 /// with its fields in `$sc`: an ideal gas of one momentum component an axis, each cell's row
 /// (rho, v1..v`$d`, pre) narrowed once from the double precision the config states it in, and
@@ -10845,12 +10867,8 @@ macro_rules! gas_tile {
             Some(held) => held.row::<$d>(flat, &[0; $d]).len(),
             None => prims.first().map_or(0, |row| row.len()),
         };
-        if width != $d + 2 {
-            return Err(format!(
-                "field_precision = f32 with a gas row of {width} primitive columns on a grid of {} dimensions: single-precision gas fields hold the density, one velocity component an axis and the pressure, {} columns; this combination runs in f64",
-                $d,
-                $d + 2
-            ));
+        if let Some(refusal) = single_precision_row_refusal(cfg, width) {
+            return Err(refusal);
         }
         let tile_lo = tile.offset;
         let sim = State::build($regime, host_eos_in::<$sc>(cfg), $geom)
@@ -10908,12 +10926,8 @@ macro_rules! isothermal_plane_tile {
             Some(held) => held.row::<2>(flat, &[0; 2]).len(),
             None => prims.first().map_or(0, |row| row.len()),
         };
-        // a locally isothermal row closes with the cell's pressure, the source of its sound speed
-        let want = if cfg.locally_isothermal { 4 } else { 3 };
-        if width != want {
-            return Err(format!(
-                "field_precision = f32 with an isothermal plane of {width} primitive columns: single-precision isothermal fields hold the columns (rho, v1, v2) of two momentum components, and the local pressure after them under a locally isothermal closure, {want} here; this combination runs in f64"
-            ));
+        if let Some(refusal) = single_precision_row_refusal(cfg, width) {
+            return Err(refusal);
         }
         let tile_lo = tile.offset;
         let sim = State::build(IsoNewtonian, Isothermal { cs: cfg.cs as $sc }, $geom)
@@ -17953,6 +17967,19 @@ fn launch_worker(
         };
         let by_row = first().ok().flatten().and_then(|row| validate_primitive_rows(&cfg, &[row]).and_then(|dof| validate_declared_target(&cfg, dof)).err());
         return Err(PyRuntimeError::new_err(by_row.unwrap_or(refusal)));
+    }
+    // single-precision workers of a config that states its cells read the first cell of the
+    // grid here, one row, and refuse a width their tiles cannot hold before any tile's cells
+    // are evaluated. a resumed worker takes its layout from the checkpoint, and a config that
+    // reduces values over the grid has no row before its workers agree
+    if matches!(field_precision_of(&cfg), Ok(FieldPrecision::Single)) && cfg.restart_path.is_none() && !reductions.is_some_and(|stages| !stages.is_none()) {
+        if let Some(cells) = prim_cells.filter(|cells| !cells.is_none()) {
+            let (_, row): (usize, Vec<f64>) = cells.call1((vec![0usize; cfg.dims], vec![1usize; cfg.dims]))?.extract()?;
+            let width = row.len();
+            if let Some(refusal) = single_precision_row_refusal(&cfg, width) {
+                return Err(PyRuntimeError::new_err(refusal));
+            }
+        }
     }
     // one write, so the lines of concurrent workers sharing a stream stay whole
     {
