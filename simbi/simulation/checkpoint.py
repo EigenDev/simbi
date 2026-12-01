@@ -3,7 +3,8 @@
 #
 # checkpoint loading and config merging for simbi simulations.
 # the actual state data is loaded by the rust backend - python just handles metadata
-# and config merging with checkpoint_safe field validation.
+# and config merging with checkpoint_safe field validation. the merge reads the file's
+# metadata group and the base level's mesh group; every field dataset stays on disk.
 #
 # usage:
 #   problem = SodProblem(end_time=10.0)  # user wants to extend runtime
@@ -15,7 +16,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, get_args
 
-from simbi.reader import read_simulation
+from simbi.reader.io import read_mesh_geometry, read_metadata
 from simbi.types.input import (
     BoundaryCondition,
     CellSpacing,
@@ -44,12 +45,19 @@ def load_checkpoint_metadata(
     returns:
         tuple of (metadata, mesh_shape)
     """
-    data = read_simulation(str(checkpoint_path), unpad=False)
+    import h5py
 
-    # also need mesh shape for resolution calculation
-    mesh_shape = data.mesh.shape if hasattr(data, "mesh") else (1, 1, 1)
-
-    return data.metadata, mesh_shape
+    with h5py.File(checkpoint_path, "r") as f:
+        version = f.attrs.get("format_version", "unknown")
+        version = version.decode("utf-8") if isinstance(version, bytes) else str(version)
+        if not version.startswith("2"):
+            raise RuntimeError(f"checkpoint '{checkpoint_path}': unsupported format version {version}; only v2.0 is supported")
+        if "metadata" not in f or "level_0" not in f or "mesh" not in f["level_0"]:
+            raise RuntimeError(f"checkpoint '{checkpoint_path}' holds no metadata group or no mesh of its base level")
+        metadata = read_metadata(f["metadata"]).unwrap()
+        # the cells of the base level in storage order, read from its mesh group
+        mesh_shape = read_mesh_geometry(f["level_0"]["mesh"], f["level_0"]).unwrap().shape
+    return metadata, mesh_shape
 
 
 def metadata_to_config_dict(
