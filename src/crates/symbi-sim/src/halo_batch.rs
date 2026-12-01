@@ -17,7 +17,9 @@
 // received buffers, so a destination whose scatter runs after other lanes moved and scattered
 // reads the payload it was sent.
 //
-// the transport reads and writes host-dereferenceable storage that no device queue holds.
+// the transport reads and writes host-dereferenceable storage that no device queue holds. it
+// carries the element its fields hold, `f64` or `f32`: a lane's payload is a vector of that
+// element and its byte counts follow the element's width.
 //
 // usage:
 //  let transport = BatchedCopy::default();
@@ -28,51 +30,64 @@ use crate::decomp::{HaloTransport, LocalCopy};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use symbi_algebra::Domain;
+use symbi_carrier::Scalar;
 use symbi_grid::Field;
 use symbi_xpu::MemorySpace;
 
 /// one packed strip's destination: a handle of the field, which keeps the allocation `base`
 /// points into alive until the strip has landed, and where the strip's offsets sit in the lane
-struct Landing {
+struct Landing<Sc> {
     _owner: Box<dyn std::any::Any>,
-    base: *mut f64,
+    base: *mut Sc,
     first: usize,
     cells: usize,
 }
 
 /// the queue of one directed neighbor pair
-#[derive(Default)]
-struct Lane {
+struct Lane<Sc> {
     /// the packed cells of every strip since the last scatter, strip after strip
-    packed: Vec<f64>,
+    packed: Vec<Sc>,
     /// the flat offset of each packed cell in its destination field
     offsets: Vec<u32>,
-    landings: Vec<Landing>,
+    landings: Vec<Landing<Sc>>,
     /// the payload as the destination holds it, from the move until the scatter
-    received: Vec<f64>,
+    received: Vec<Sc>,
     moved: bool,
 }
 
-impl Lane {
+impl<Sc> Default for Lane<Sc> {
+    fn default() -> Self {
+        Lane { packed: Vec::new(), offsets: Vec::new(), landings: Vec::new(), received: Vec::new(), moved: false }
+    }
+}
+
+impl<Sc> Lane<Sc> {
     /// the bytes of payload and offsets the lane holds: each cell packed, received and addressed
     fn live_bytes(&self) -> usize {
-        8 * (self.packed.len() + self.received.len()) + 4 * self.offsets.len()
+        std::mem::size_of::<Sc>() * (self.packed.len() + self.received.len()) + 4 * self.offsets.len()
     }
 
     /// the bytes the lane's buffers have allocated, which they keep across scatters, with the
     /// landing records
     fn allocated_bytes(&self) -> usize {
-        8 * (self.packed.capacity() + self.received.capacity()) + 4 * self.offsets.capacity() + std::mem::size_of::<Landing>() * self.landings.capacity()
+        std::mem::size_of::<Sc>() * (self.packed.capacity() + self.received.capacity())
+            + 4 * self.offsets.capacity()
+            + std::mem::size_of::<Landing<Sc>>() * self.landings.capacity()
     }
 }
 
-/// one payload per directed neighbor per completion; see the file header
-#[derive(Default)]
-pub struct BatchedCopy {
-    lanes: RefCell<BTreeMap<(i32, i32), Lane>>,
+/// one payload per directed neighbor per completion, of fields holding `Sc`; see the file header
+pub struct BatchedCopy<Sc = f64> {
+    lanes: RefCell<BTreeMap<(i32, i32), Lane<Sc>>>,
 }
 
-impl BatchedCopy {
+impl<Sc> Default for BatchedCopy<Sc> {
+    fn default() -> Self {
+        BatchedCopy { lanes: RefCell::new(BTreeMap::new()) }
+    }
+}
+
+impl<Sc: Scalar + 'static> BatchedCopy<Sc> {
     /// move every packed payload into its lane's receive buffer: one transfer per directed
     /// neighbor holding strips
     pub fn move_payloads(&self) {
@@ -81,9 +96,9 @@ impl BatchedCopy {
             lane.received.clear();
             lane.received.extend_from_slice(&lane.packed);
             lane.moved = true;
-            crate::driver::tally_halo_transfer(src, dst, 8 * lane.received.len());
+            crate::driver::tally_halo_transfer(src, dst, std::mem::size_of::<Sc>() * lane.received.len());
         }
-        crate::driver::note_halo_scratch(lanes.values().map(Lane::live_bytes).sum(), lanes.values().map(Lane::allocated_bytes).sum());
+        crate::driver::note_halo_scratch(lanes.values().map(|lane| lane.live_bytes()).sum(), lanes.values().map(|lane| lane.allocated_bytes()).sum());
     }
 
     /// the destination devices holding a moved payload, ascending
@@ -95,10 +110,11 @@ impl BatchedCopy {
         devices
     }
 
-    /// the payloads destination `dst` holds, as bits, lane after lane by source device
+    /// the payloads destination `dst` holds, each value widened to `f64` and given as its bits,
+    /// lane after lane by source device
     pub fn received_bits(&self, dst: i32) -> Vec<u64> {
         let lanes = self.lanes.borrow();
-        lanes.iter().filter(|(key, lane)| key.1 == dst && lane.moved).flat_map(|(_, lane)| lane.received.iter().map(|v| v.to_bits())).collect()
+        lanes.iter().filter(|(key, lane)| key.1 == dst && lane.moved).flat_map(|(_, lane)| lane.received.iter().map(|v| v.to_f64().to_bits())).collect()
     }
 
     /// write the payloads destination `dst` holds into their fields and empty its lanes
@@ -122,8 +138,8 @@ impl BatchedCopy {
     }
 }
 
-impl HaloTransport for BatchedCopy {
-    fn copy_region<const D: usize, M: MemorySpace>(&self, src: &Field<f64, D, M>, src_region: &Domain<D>, dst: &Field<f64, D, M>, dst_region: &Domain<D>, src_dev: i32, dst_dev: i32) {
+impl<Sc: Scalar + 'static> HaloTransport<Sc> for BatchedCopy<Sc> {
+    fn copy_region<const D: usize, M: MemorySpace>(&self, src: &Field<Sc, D, M>, src_region: &Domain<D>, dst: &Field<Sc, D, M>, dst_region: &Domain<D>, src_dev: i32, dst_dev: i32) {
         assert!(!M::IS_DEVICE_ACCESSIBLE, "the batched host transport packs storage a device queue may hold");
         assert_eq!(src_region.volume(), dst_region.volume(), "a strip's source and destination regions hold different cell counts");
         for (role, field, region) in [("source", src, src_region), ("destination", dst, dst_region)] {
@@ -161,12 +177,12 @@ impl HaloTransport for BatchedCopy {
 
 /// the halo transport of host tiles: one payload per strip, or one per directed neighbor per
 /// completion under `SYMBI_HALO_TRANSPORT=batched`
-pub enum HostHalo {
+pub enum HostHalo<Sc = f64> {
     Strips(LocalCopy),
-    Batched(BatchedCopy),
+    Batched(BatchedCopy<Sc>),
 }
 
-impl HostHalo {
+impl<Sc> HostHalo<Sc> {
     /// the transport `SYMBI_HALO_TRANSPORT` names: `strips` (the default) or `batched`
     pub fn from_env() -> Result<Self, String> {
         match std::env::var("SYMBI_HALO_TRANSPORT").as_deref() {
@@ -184,8 +200,8 @@ impl HostHalo {
     }
 }
 
-impl HaloTransport for HostHalo {
-    fn copy_region<const D: usize, M: MemorySpace>(&self, src: &Field<f64, D, M>, src_region: &Domain<D>, dst: &Field<f64, D, M>, dst_region: &Domain<D>, src_dev: i32, dst_dev: i32) {
+impl<Sc: Scalar + 'static> HaloTransport<Sc> for HostHalo<Sc> {
+    fn copy_region<const D: usize, M: MemorySpace>(&self, src: &Field<Sc, D, M>, src_region: &Domain<D>, dst: &Field<Sc, D, M>, dst_region: &Domain<D>, src_dev: i32, dst_dev: i32) {
         match self {
             HostHalo::Strips(t) => t.copy_region(src, src_region, dst, dst_region, src_dev, dst_dev),
             HostHalo::Batched(t) => t.copy_region(src, src_region, dst, dst_region, src_dev, dst_dev),
@@ -194,7 +210,7 @@ impl HaloTransport for HostHalo {
 
     fn complete(&self) {
         match self {
-            HostHalo::Strips(t) => HaloTransport::<f64>::complete(t),
+            HostHalo::Strips(t) => HaloTransport::<Sc>::complete(t),
             HostHalo::Batched(t) => t.complete(),
         }
     }

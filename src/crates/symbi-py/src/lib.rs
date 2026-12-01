@@ -10677,7 +10677,17 @@ where
     <R as Regime<Sc, DOF>>::Cons: symbi_hydro::state::SeedableCons<Sc, DOF>,
     <R as Regime<Sc, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, DOF>,
 {
-    use symbi::sim::decomp::{LocalCopy, refresh_halos};
+    use symbi::sim::decomp::refresh_halos;
+    // host tiles move one payload per strip, or one per directed neighbor per axis when asked;
+    // tiles on a device build move each strip by a walk of their host-visible storage
+    #[cfg(not(feature = "gpu"))]
+    let transport = symbi_sim::halo_batch::HostHalo::<Sc>::from_env()?;
+    #[cfg(not(feature = "gpu"))]
+    if tiles.len() > 1 {
+        eprintln!("halo transport: {}", transport.name());
+    }
+    #[cfg(feature = "gpu")]
+    let transport = symbi::sim::decomp::LocalCopy;
     use symbi::sim::grid_march::{march_tiles, prime_tiles};
     use symbi_sim::checkpoint::{RestorePass, partitioned_fields_pass, write_tiled_checkpoint};
     type State<R, const D: usize, const DOF: usize, M, E, Sc> = symbi::sim::state::SimStateGeneric<R, D, DOF, M, E, symbi::symbi_xpu::DefaultSpace, DefaultMemory, Sc>;
@@ -10712,17 +10722,17 @@ where
             let stores: Vec<_> = sims.iter().map(|sim| &sim.store).collect();
             // a locally isothermal run's closure halo, rebuilt from the interiors the file stores
             if cfg.locally_isothermal {
-                symbi::sim::decomp::refresh_closure_halo(&stores, &kernels, schedule, &devices, &LocalCopy);
+                symbi::sim::decomp::refresh_closure_halo(&stores, &kernels, schedule, &devices, &transport);
             }
-            refresh_halos(&stores, &kernels, schedule, &devices, &LocalCopy);
+            refresh_halos(&stores, &kernels, schedule, &devices, &transport);
         }
         None => {
             // a locally isothermal run's closure halo, rebuilt once from the seeded interiors
             if cfg.locally_isothermal {
                 let stores: Vec<_> = sims.iter().map(|sim| &sim.store).collect();
-                symbi::sim::decomp::refresh_closure_halo(&stores, &kernels, schedule, &devices, &LocalCopy);
+                symbi::sim::decomp::refresh_closure_halo(&stores, &kernels, schedule, &devices, &transport);
             }
-            prime_tiles(&sims, &kernels, schedule, &devices, &LocalCopy).map_err(|e| e.to_string())?;
+            prime_tiles(&sims, &kernels, schedule, &devices, &transport).map_err(|e| e.to_string())?;
         }
     }
     let mut cadence = CheckpointCadence::of(cfg);
@@ -10748,7 +10758,7 @@ where
     let diagnostics = if step_cap_reached(cfg, sims[0].iteration) {
         symbi_sim::run_diagnostics::RunDiagnostics::default()
     } else {
-        march_tiles(&mut sims, &kernels, schedule, &devices, &LocalCopy, cfg.t_final, 1, |state| {
+        march_tiles(&mut sims, &kernels, schedule, &devices, &transport, cfg.t_final, 1, |state| {
             if step_cap_reached(cfg, state[0].iteration) {
                 return std::ops::ControlFlow::Break(());
             }

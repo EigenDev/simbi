@@ -3871,7 +3871,7 @@ where
 // the gather/scatter kernels for `StagedCopy`: pack a strided strip into a contiguous
 // buffer, and scatter a contiguous buffer back into a strided strip. the contiguous buffer
 // is the interchange a peer copy moves across the device-to-device link.
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "gpu", test))]
 const HALO_GATHER_KERNEL: &str = r#"
 extern "C" __global__ void halo_gather(
     const double* src, double* buf, const unsigned int* idx, unsigned int n)
@@ -3882,7 +3882,7 @@ extern "C" __global__ void halo_gather(
 }
 "#;
 
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "gpu", test))]
 const HALO_SCATTER_KERNEL: &str = r#"
 extern "C" __global__ void halo_scatter(
     double* dst, const double* buf, const unsigned int* idx, unsigned int n)
@@ -3892,6 +3892,33 @@ extern "C" __global__ void halo_scatter(
     dst[idx[i]] = buf[i];
 }
 "#;
+
+/// the source text and the cache key of the strip gather and of the strip scatter for fields
+/// whose elements are `element_bytes` wide. each kernel moves whole elements between a field
+/// and a contiguous buffer of that width, so the element type is the one place the width
+/// enters, and each width compiles under its own key. eight bytes is the text and the keys the
+/// double-precision transports have always compiled
+#[cfg(any(feature = "gpu", test))]
+fn strip_kernels(element_bytes: usize) -> [(std::borrow::Cow<'static, str>, &'static str); 2] {
+    use std::borrow::Cow;
+    match element_bytes {
+        8 => [(Cow::Borrowed(HALO_GATHER_KERNEL), "decomp/halo_gather"), (Cow::Borrowed(HALO_SCATTER_KERNEL), "decomp/halo_scatter")],
+        4 => [
+            (Cow::Owned(HALO_GATHER_KERNEL.replace("double", "float")), "decomp/halo_gather_f32"),
+            (Cow::Owned(HALO_SCATTER_KERNEL.replace("double", "float")), "decomp/halo_scatter_f32"),
+        ],
+        other => panic!("the device strip transports move 4- and 8-byte elements; this field's are {other} bytes"),
+    }
+}
+
+/// whether a pooled strip buffer of `held_cells` offsets and `held_bytes` of contiguous payload
+/// serves a strip of `cells` elements `element_bytes` wide: the offsets count cells and the
+/// payload counts bytes, so a buffer sized for single-precision strips is replaced before a
+/// double-precision strip of the same cell count is gathered into it
+#[cfg(any(feature = "gpu", test))]
+fn strip_pool_serves(held_cells: usize, held_bytes: usize, cells: usize, element_bytes: usize) -> bool {
+    held_cells >= cells && held_bytes >= cells * element_bytes
+}
 
 // one launch of the strip kernels, on whichever device is current. `field_ptr` is the field's
 // base pointer, `buf_ptr` the contiguous strip, and `idx_ptr` the per-cell flat offsets the
@@ -3927,32 +3954,20 @@ fn launch_strip_kernel(source: &str, name: &str, key: &str, a: u64, b: u64, idx_
     }
 }
 
-/// pack a strided strip into the contiguous buffer: `buf[i] = field[idx[i]]`.
+/// pack a strided strip of elements `element_bytes` wide into the contiguous buffer:
+/// `buf[i] = field[idx[i]]`.
 #[cfg(feature = "gpu")]
-fn launch_gather(field_ptr: u64, buf_ptr: u64, idx_ptr: u64, n: usize) {
-    launch_strip_kernel(
-        HALO_GATHER_KERNEL,
-        "halo_gather",
-        "decomp/halo_gather",
-        field_ptr,
-        buf_ptr,
-        idx_ptr,
-        n,
-    );
+fn launch_gather(field_ptr: u64, buf_ptr: u64, idx_ptr: u64, n: usize, element_bytes: usize) {
+    let [(source, key), _] = strip_kernels(element_bytes);
+    launch_strip_kernel(&source, "halo_gather", key, field_ptr, buf_ptr, idx_ptr, n);
 }
 
-/// scatter the contiguous buffer back over a strided strip: `field[idx[i]] = buf[i]`.
+/// scatter the contiguous buffer of elements `element_bytes` wide back over a strided strip:
+/// `field[idx[i]] = buf[i]`.
 #[cfg(feature = "gpu")]
-fn launch_scatter(field_ptr: u64, buf_ptr: u64, idx_ptr: u64, n: usize) {
-    launch_strip_kernel(
-        HALO_SCATTER_KERNEL,
-        "halo_scatter",
-        "decomp/halo_scatter",
-        field_ptr,
-        buf_ptr,
-        idx_ptr,
-        n,
-    );
+fn launch_scatter(field_ptr: u64, buf_ptr: u64, idx_ptr: u64, n: usize, element_bytes: usize) {
+    let [_, (source, key)] = strip_kernels(element_bytes);
+    launch_strip_kernel(&source, "halo_scatter", key, field_ptr, buf_ptr, idx_ptr, n);
 }
 
 /// write a region's per-cell flat offsets into a device index buffer, in `Domain::iter` order.
@@ -3972,6 +3987,8 @@ struct HaloStageBufs {
     didx: MemoryBlock<DeviceMemory>,
     buf: MemoryBlock<DeviceMemory>,
     cap: usize,
+    /// the bytes of the contiguous buffer, which strips of either element width share
+    bytes: usize,
 }
 
 #[cfg(feature = "gpu")]
@@ -3995,12 +4012,12 @@ thread_local! {
 pub struct StagedCopy;
 
 #[cfg(feature = "gpu")]
-impl HaloTransport for StagedCopy {
+impl<Sc: Scalar + 'static> HaloTransport<Sc> for StagedCopy {
     fn copy_region<const D: usize, M: MemorySpace>(
         &self,
-        src: &Field<f64, D, M>,
+        src: &Field<Sc, D, M>,
         src_region: &Domain<D>,
-        dst: &Field<f64, D, M>,
+        dst: &Field<Sc, D, M>,
         dst_region: &Domain<D>,
         src_dev: i32,
         dst_dev: i32,
@@ -4014,6 +4031,8 @@ impl HaloTransport for StagedCopy {
         if n == 0 {
             return;
         }
+        // the width of the fields' element: the kernels' type, and the bytes of the contiguous buffer
+        let width = std::mem::size_of::<Sc>();
         let sdom = src.domain();
         let ddom = dst.domain();
         let src_ptr = src.as_ptr() as u64;
@@ -4027,12 +4046,13 @@ impl HaloTransport for StagedCopy {
             let mut pool = cell.borrow_mut();
             for dev in [src_dev, dst_dev] {
                 let slot = &mut pool[dev as usize];
-                if slot.as_ref().map_or(true, |b| b.cap < n) {
+                if slot.as_ref().map_or(true, |b| !strip_pool_serves(b.cap, b.bytes, n, width)) {
                     *slot = Some(with_device(dev, || HaloStageBufs {
                         sidx: MemoryBlock::<DeviceMemory>::for_elements::<u32>(n).expect("sidx alloc"),
                         didx: MemoryBlock::<DeviceMemory>::for_elements::<u32>(n).expect("didx alloc"),
-                        buf: MemoryBlock::<DeviceMemory>::for_elements::<f64>(n).expect("stage alloc"),
+                        buf: MemoryBlock::<DeviceMemory>::for_elements::<Sc>(n).expect("stage alloc"),
                         cap: n,
+                        bytes: n * width,
                     }));
                 }
             }
@@ -4043,26 +4063,26 @@ impl HaloTransport for StagedCopy {
                 write_region_offsets(&ddom, dst_region, dp);
             });
             let staged = pool[src_dev as usize].as_mut().unwrap();
-            (sp as u64, dp as u64, staged.buf.as_mut_ptr::<f64>() as u64)
+            (sp as u64, dp as u64, staged.buf.as_mut_ptr::<Sc>() as u64)
         });
         if src_dev == dst_dev {
             with_device(src_dev, || {
                 crate::driver::prof("halo_launch", || {
-                    launch_gather(src_ptr, buf_ptr, sidx_ptr, n);
+                    launch_gather(src_ptr, buf_ptr, sidx_ptr, n, width);
                     // one device: the contiguous buffer is the staging, and the strip goes straight
                     // back out. `PeerCopy` moves this same buffer across the fabric between the halves
-                    launch_scatter(dst_ptr, buf_ptr, didx_ptr, n);
+                    launch_scatter(dst_ptr, buf_ptr, didx_ptr, n, width);
                 });
                 crate::driver::prof("halo_sync", ctx_sync);
             });
         } else {
             // two logical devices without a peer link: the destination reads the source's buffer
             with_device(src_dev, || {
-                crate::driver::prof("halo_launch", || launch_gather(src_ptr, buf_ptr, sidx_ptr, n));
+                crate::driver::prof("halo_launch", || launch_gather(src_ptr, buf_ptr, sidx_ptr, n, width));
                 crate::driver::prof("halo_sync", ctx_sync);
             });
             with_device(dst_dev, || {
-                crate::driver::prof("halo_launch", || launch_scatter(dst_ptr, buf_ptr, didx_ptr, n));
+                crate::driver::prof("halo_launch", || launch_scatter(dst_ptr, buf_ptr, didx_ptr, n, width));
                 crate::driver::prof("halo_sync", ctx_sync);
             });
         }
@@ -4070,13 +4090,15 @@ impl HaloTransport for StagedCopy {
 }
 
 // pooled staging buffers for `PeerCopy`, one set per logical device: the index array (a strip
-// is gathered/scattered on its own device) and the contiguous f64 buffer the peer move
-// transfers. allocated in the owning device's context so each buffer is resident on its gpu.
+// is gathered/scattered on its own device) and the contiguous buffer the peer move
+// transfers, of the fields' own element. allocated in the owning device's context so each buffer is resident on its gpu.
 #[cfg(feature = "gpu")]
 struct PeerBufs {
     idx: MemoryBlock<DeviceMemory>,
     buf: PeerStrip,
     cap: usize,
+    /// the bytes of the contiguous buffer, which strips of either element width share
+    bytes: usize,
 }
 
 /// the contiguous strip buffer a peer move transfers. managed memory migrates between the host
@@ -4091,21 +4113,22 @@ enum PeerStrip {
 
 #[cfg(feature = "gpu")]
 impl PeerStrip {
-    /// a buffer of `n` f64 on the current device: device-local under
+    /// a buffer of `n` elements `T` on the current device: device-local under
     /// `SYMBI_HALO_STAGING=device-local` on a hip build, managed otherwise
-    fn for_elements(n: usize) -> Self {
+    fn for_elements<T>(n: usize) -> Self {
         #[cfg(all(feature = "hip", not(feature = "cuda")))]
         if device_local_staging() {
-            return PeerStrip::DeviceLocal(MemoryBlock::for_elements::<f64>(n).expect("peer buf alloc"));
+            return PeerStrip::DeviceLocal(MemoryBlock::for_elements::<T>(n).expect("peer buf alloc"));
         }
-        PeerStrip::Managed(MemoryBlock::for_elements::<f64>(n).expect("peer buf alloc"))
+        PeerStrip::Managed(MemoryBlock::for_elements::<T>(n).expect("peer buf alloc"))
     }
 
+    /// the address of the buffer's first byte
     fn address(&mut self) -> u64 {
         match self {
-            PeerStrip::Managed(block) => block.as_mut_ptr::<f64>() as u64,
+            PeerStrip::Managed(block) => block.as_mut_ptr::<u8>() as u64,
             #[cfg(all(feature = "hip", not(feature = "cuda")))]
-            PeerStrip::DeviceLocal(block) => block.as_mut_ptr::<f64>() as u64,
+            PeerStrip::DeviceLocal(block) => block.as_mut_ptr::<u8>() as u64,
         }
     }
 }
@@ -4123,18 +4146,19 @@ thread_local! {
         const { std::cell::RefCell::new([const { None }; MAX_GPUS]) };
 }
 
-// ensure device `dev` has staging buffers of at least `n` elements, allocated in its context.
+// ensure device `dev` has staging buffers of at least `n` elements `T`, allocated in its context.
 #[cfg(feature = "gpu")]
-fn ensure_peer_bufs(pool: &mut [Option<PeerBufs>; MAX_GPUS], dev: i32, n: usize) {
+fn ensure_peer_bufs<T>(pool: &mut [Option<PeerBufs>; MAX_GPUS], dev: i32, n: usize) {
+    let width = std::mem::size_of::<T>();
     let slot = &mut pool[dev as usize];
-    if slot.as_ref().map_or(true, |b| b.cap < n) {
+    if slot.as_ref().map_or(true, |b| !strip_pool_serves(b.cap, b.bytes, n, width)) {
         let (idx, buf) = with_device(dev, || {
             (
                 MemoryBlock::<DeviceMemory>::for_elements::<u32>(n).expect("peer idx alloc"),
-                PeerStrip::for_elements(n),
+                PeerStrip::for_elements::<T>(n),
             )
         });
-        *slot = Some(PeerBufs { idx, buf, cap: n });
+        *slot = Some(PeerBufs { idx, buf, cap: n, bytes: n * width });
     }
 }
 
@@ -4230,12 +4254,12 @@ pub fn enable_peer_mesh(_devices: &[i32]) {}
 pub struct PeerCopy;
 
 #[cfg(feature = "gpu")]
-impl HaloTransport for PeerCopy {
+impl<Sc: Scalar + 'static> HaloTransport<Sc> for PeerCopy {
     fn copy_region<const D: usize, M: MemorySpace>(
         &self,
-        src: &Field<f64, D, M>,
+        src: &Field<Sc, D, M>,
         src_region: &Domain<D>,
-        dst: &Field<f64, D, M>,
+        dst: &Field<Sc, D, M>,
         dst_region: &Domain<D>,
         src_dev: i32,
         dst_dev: i32,
@@ -4260,6 +4284,8 @@ impl HaloTransport for PeerCopy {
         if n == 0 {
             return;
         }
+        // the width of the fields' element: the kernels' type, and the bytes the link carries
+        let width = std::mem::size_of::<Sc>();
         let sdom = src.domain();
         let ddom = dst.domain();
         let src_ptr = src.as_ptr() as u64;
@@ -4271,8 +4297,8 @@ impl HaloTransport for PeerCopy {
             // device pointers so the borrow ends before any launch.
             let (src_idx_ptr, src_buf_ptr, dst_idx_ptr, dst_buf_ptr) = {
                 let mut pool = cell.borrow_mut();
-                ensure_peer_bufs(&mut pool, src_dev, n);
-                ensure_peer_bufs(&mut pool, dst_dev, n);
+                ensure_peer_bufs::<Sc>(&mut pool, src_dev, n);
+                ensure_peer_bufs::<Sc>(&mut pool, dst_dev, n);
 
                 let sp = pool[src_dev as usize].as_mut().unwrap().idx.as_mut_ptr::<u32>();
                 let dp = pool[dst_dev as usize].as_mut().unwrap().idx.as_mut_ptr::<u32>();
@@ -4292,19 +4318,18 @@ impl HaloTransport for PeerCopy {
 
             // stage 1: gather on the source device -- src_buf[i] = src[sidx[i]].
             with_device(src_dev, || {
-                crate::driver::prof("halo_launch", || launch_gather(src_ptr, src_buf_ptr, src_idx_ptr, n));
+                crate::driver::prof("halo_launch", || launch_gather(src_ptr, src_buf_ptr, src_idx_ptr, n, width));
                 crate::driver::prof("halo_sync", ctx_sync);
             });
 
             // stage 2: move the contiguous buffer across the link (synchronous).
             crate::driver::prof("halo_peer_move", || {
-                memcpy_peer(dst_buf_ptr, dst_dev, src_buf_ptr, src_dev, n * std::mem::size_of::<f64>())
-                    .expect("device peer copy failed")
+                memcpy_peer(dst_buf_ptr, dst_dev, src_buf_ptr, src_dev, n * width).expect("device peer copy failed")
             });
 
             // stage 3: scatter on the destination device -- dst[didx[i]] = dst_buf[i].
             with_device(dst_dev, || {
-                crate::driver::prof("halo_launch", || launch_scatter(dst_ptr, dst_buf_ptr, dst_idx_ptr, n));
+                crate::driver::prof("halo_launch", || launch_scatter(dst_ptr, dst_buf_ptr, dst_idx_ptr, n, width));
                 crate::driver::prof("halo_sync", ctx_sync);
             });
         });
@@ -4399,7 +4424,7 @@ fn strip_send<const D: usize, M: MemorySpace>(
         with_device(device, || {
             let idx = strip_idx_ptr(device, n);
             write_region_offsets(&domain, region, idx);
-            launch_gather(field_ptr, buf_ptr, idx as u64, n);
+            launch_gather(field_ptr, buf_ptr, idx as u64, n, std::mem::size_of::<f64>());
             // drain so the strip is complete before a peer move or a scatter reads it, and so
             // the shared offset scratch is free for this device's next transfer.
             ctx_sync();
@@ -4469,7 +4494,7 @@ fn strip_recv<const D: usize, M: MemorySpace>(
             with_device(device, || {
                 let idx = strip_idx_ptr(device, n);
                 write_region_offsets(&domain, region, idx);
-                launch_scatter(field_ptr, payload.as_ptr::<f64>() as u64, idx as u64, n);
+                launch_scatter(field_ptr, payload.as_ptr::<f64>() as u64, idx as u64, n, std::mem::size_of::<f64>());
                 ctx_sync();
             });
             if let Some(entry) = local {
@@ -4630,6 +4655,44 @@ mod tests {
     #[should_panic(expected = "moves 4- and 8-byte elements")]
     fn the_strip_copy_kernel_refuses_another_width() {
         let _ = super::halo_copy_kernel(2);
+    }
+
+    #[test]
+    fn the_strip_gather_and_scatter_take_their_element_type_and_cache_key_from_the_fields_width() {
+        let [(wide_gather, wide_gather_key), (wide_scatter, wide_scatter_key)] = super::strip_kernels(8);
+        // the double-precision texts and keys are the ones the transports have always compiled
+        assert_eq!((&*wide_gather, wide_gather_key), (super::HALO_GATHER_KERNEL, "decomp/halo_gather"));
+        assert_eq!((&*wide_scatter, wide_scatter_key), (super::HALO_SCATTER_KERNEL, "decomp/halo_scatter"));
+        assert!(wide_gather.contains("const double* src, double* buf") && wide_scatter.contains("double* dst, const double* buf"));
+        let [(narrow_gather, narrow_gather_key), (narrow_scatter, narrow_scatter_key)] = super::strip_kernels(4);
+        let keys = [wide_gather_key, wide_scatter_key, narrow_gather_key, narrow_scatter_key];
+        assert!((0..4).all(|ii| (ii + 1..4).all(|jj| keys[ii] != keys[jj])), "two strip kernels share a cache key: {keys:?}");
+        assert!(narrow_gather.contains("const float* src, float* buf") && !narrow_gather.contains("double"));
+        assert!(narrow_scatter.contains("float* dst, const float* buf") && !narrow_scatter.contains("double"));
+        // the element type is the only difference between the texts of the two widths
+        assert_eq!(narrow_gather.replace("float", "double"), &*wide_gather);
+        assert_eq!(narrow_scatter.replace("float", "double"), &*wide_scatter);
+    }
+
+    #[test]
+    #[should_panic(expected = "move 4- and 8-byte elements")]
+    fn the_strip_gather_and_scatter_refuse_another_width() {
+        let _ = super::strip_kernels(16);
+    }
+
+    #[test]
+    fn a_pooled_strip_buffer_serves_the_strips_its_bytes_hold() {
+        // a buffer allocated for 100 single-precision cells: 100 offsets, 400 bytes
+        assert!(super::strip_pool_serves(100, 400, 100, 4));
+        assert!(super::strip_pool_serves(100, 400, 40, 8));
+        // the same cell count in double precision needs twice the bytes
+        assert!(!super::strip_pool_serves(100, 400, 100, 8));
+        assert!(!super::strip_pool_serves(100, 400, 51, 8));
+        // a strip of more cells than the offsets hold is refused whatever the bytes
+        assert!(!super::strip_pool_serves(100, 1600, 101, 4));
+        // a double-precision buffer keeps serving double-precision strips of its own size, and
+        // single-precision strips up to its cell count
+        assert!(super::strip_pool_serves(100, 800, 100, 8) && super::strip_pool_serves(100, 800, 100, 4));
     }
 
     #[test]

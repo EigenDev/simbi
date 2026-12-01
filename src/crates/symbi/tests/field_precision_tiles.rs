@@ -146,6 +146,21 @@ macro_rules! precision {
                     grid
                 }
 
+                /// the cut fixture primed and marched to `T_END` with every halo strip packed into
+                /// one payload per directed neighbor, each payload holding the fields' own element
+                pub fn marched_batched() -> Self {
+                    let transport = symbi_sim::halo_batch::BatchedCopy::<$s>::default();
+                    let mut grid = Self::seeded(true);
+                    let devices = grid.devices();
+                    let kernels: Vec<_> = grid.tiles.iter().map(|sim| sim.substrate()).collect();
+                    let kernels: Vec<&_> = kernels.iter().collect();
+                    let mut sims: Vec<&mut Sim> = grid.tiles.iter_mut().collect();
+                    prime_tiles(&sims, &kernels, &grid.schedule, &devices, &transport).expect("the seed recovers");
+                    let halt = march_tiles(&mut sims, &kernels, &grid.schedule, &devices, &transport, T_END, 1, |_: &[&Sim]| ControlFlow::Continue(())).halt;
+                    assert!(halt.is_none(), "the batched march halted");
+                    grid
+                }
+
                 /// march toward `T_END` under `guard` (the tiles' own when `None`), ending at the
                 /// accepted step `stop_at`; the halt of a march that stopped short
                 pub fn march(&mut self, stop_at: Option<u64>, guard: Option<RetryGuard>) -> Option<symbi_sim::run_diagnostics::MarchHalt> {
@@ -334,6 +349,19 @@ macro_rules! precision {
 }
 precision!(single, f32);
 precision!(double, f64);
+
+/// the tiles whose halo strips travel as one payload per directed neighbor reach the bits of
+/// the whole grid in each precision, the single-precision payloads holding single-precision
+/// values: tiles that exchanged nothing, or that exchanged widened values, part from the grid
+#[test]
+fn tiles_exchanging_one_payload_per_neighbor_reach_the_whole_grid_in_each_precision() {
+    let (narrow, wide) = (single::Grid::marched_batched().bits(), double::Grid::marched_batched().bits());
+    assert_eq!(wide, double::Grid::marched(false, None).bits(), "double: the batched tiles left the whole grid's bits");
+    assert_eq!(narrow, single::Grid::marched(false, None).bits(), "single: the batched tiles left the whole grid's bits");
+    assert_ne!(narrow[0], wide[0], "the single-precision tiles hold the double-precision bits; they computed in double");
+    // premise: the cut fixture needs its exchange, so tiles left on their own halos part from the grid
+    assert!(single::Grid::seeded(true).tiles.len() > 1, "the fixture holds one tile; no strip crosses a cut");
+}
 
 #[test]
 fn uneven_tiles_reach_the_whole_grid_bit_for_bit_in_double_precision() {
