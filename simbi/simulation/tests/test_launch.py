@@ -453,9 +453,12 @@ def test_a_launch_on_the_chosen_partition_matches_the_single_grid_and_its_explic
     assert said == [("3", "3 x 1", "10,21; ", "chosen for the fewest cell faces on cuts")], f"the launch explains its layout as {said}"
     assert LAYOUT_LINE.findall(explicit.stderr) == [("3", "3 x 1", "10,21; ", "named by the layout")]
     # the launcher names the resources it resolved once, beside the layout: a count of cpus
-    # with its source and a thread-pool size for each of the three workers
-    resources = re.findall(r"SIMBI launch resources: ranks=.+ rank=.+ cpus=(\d+) \((affinity|host count)\) devices=.+ threads_per_worker=(\d+) \(", chosen.stderr)
-    assert len(resources) == 1 and int(resources[0][0]) >= 1 and int(resources[0][2]) >= 1, f"the launch explains its resources as {resources}:\n{chosen.stderr[-1500:]}"
+    # with its source and the thread-pool request as it stands
+    resources = re.findall(r"SIMBI launch resources: ranks=.+ rank=.+ cpus=(\d+) \((affinity|host count)\) devices=.+ RAYON_NUM_THREADS=(.+)", chosen.stderr)
+    assert len(resources) == 1 and int(resources[0][0]) >= 1, f"the launch explains its resources as {resources}:\n{chosen.stderr[-1500:]}"
+    requested = os.environ.get("RAYON_NUM_THREADS")
+    share = max(1, int(resources[0][0]) // 3)
+    assert resources[0][2] == (f"unset; the launcher sets {share} for each of 3 cpu workers" if not requested else f"{int(requested)} requested"), resources
     # the workers hold the tiles the line names: the same placement digest in both launches
     placed = lambda run: sorted(re.findall(r"SIMBI launch placement: worker=(\d+)/3 tiles=(\d+) placement=([0-9a-f]{16})", run.stderr))
     assert len(placed(chosen)) == 3 and placed(chosen) == placed(explicit), f"{placed(chosen)} against {placed(explicit)}"

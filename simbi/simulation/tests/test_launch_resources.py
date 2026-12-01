@@ -38,7 +38,7 @@ def test_a_slurm_task_resolves_its_ranks_cpus_and_device() -> None:
     assert (resources.rank, resources.rank_source) == (3, "SLURM_PROCID")
     assert (resources.cpus, resources.cpus_source) == (7, "affinity")
     assert (resources.devices, resources.devices_source) == (("5",), "ROCR_VISIBLE_DEVICES")
-    assert resources.threads is None
+    assert resources.threads_requested is None
 
 
 @pytest.mark.parametrize(
@@ -63,8 +63,9 @@ def test_an_environment_without_scheduler_variables_resolves_a_local_host() -> N
     assert (resources.devices, resources.devices_source) == (None, None)
     assert resources.explanation(3) == (
         "SIMBI launch resources: ranks=none named by a scheduler rank=none named by a scheduler "
-        "cpus=10 (host count) devices=unmasked threads_per_worker=3 (an equal share of 10 cpus)"
+        "cpus=10 (host count) devices=unmasked RAYON_NUM_THREADS=unset"
     )
+    assert resources.explanation(3, launcher_sets_threads=True).endswith("RAYON_NUM_THREADS=unset; the launcher sets 3 for each of 3 cpu workers")
 
 
 def test_the_affinity_set_takes_precedence_over_the_host_count() -> None:
@@ -104,8 +105,6 @@ def test_a_mask_of_device_identifiers_is_kept_verbatim() -> None:
         ({"SLURM_PROCID": "4", "SLURM_NTASKS": "4"}, "SLURM_PROCID=4 is outside the 4 tasks SLURM_NTASKS names"),
         ({"HIP_VISIBLE_DEVICES": " , "}, "HIP_VISIBLE_DEVICES=' , ' names no device"),
         ({"CUDA_VISIBLE_DEVICES": "0,1,0"}, "CUDA_VISIBLE_DEVICES='0,1,0' names device 0 twice"),
-        ({"RAYON_NUM_THREADS": "many"}, "RAYON_NUM_THREADS='many' is not a positive thread count"),
-        ({"RAYON_NUM_THREADS": "0"}, "RAYON_NUM_THREADS='0' is not a positive thread count"),
     ],
 )
 def test_a_malformed_value_is_refused_by_name(environ, message: str) -> None:
@@ -122,8 +121,8 @@ def test_an_empty_affinity_set_is_refused_by_name() -> None:
 
 def test_more_workers_than_cpus_run_one_thread_each_and_say_so() -> None:
     resources = resolve_resources({}, affinity={0, 1, 2, 3}, host_cpus=4)
-    assert resources.thread_budget(9) == (1, "9 workers share 4 cpus")
-    assert resources.explanation(9).endswith("threads_per_worker=1 (9 workers share 4 cpus)")
+    assert resources.launcher_share(9) == 1
+    assert resources.explanation(9, launcher_sets_threads=True).endswith("RAYON_NUM_THREADS=unset; the launcher sets 1 for each of 9 cpu workers")
 
 
 def test_more_workers_than_masked_devices_is_refused_by_name() -> None:
@@ -141,8 +140,8 @@ def test_an_unmasked_host_leaves_the_device_count_to_the_runtime() -> None:
 def test_a_thread_count_the_caller_set_stands() -> None:
     environ = {"RAYON_NUM_THREADS": "6"}
     resources = resolve_resources(environ, affinity=set(range(16)), host_cpus=16)
-    assert resources.threads == 6
-    assert resources.thread_budget(4) == (6, "RAYON_NUM_THREADS set by the caller")
+    assert resources.threads_requested == "6"
+    assert resources.explanation(4, launcher_sets_threads=True).endswith("RAYON_NUM_THREADS=6 requested")
     # the local launcher leaves the caller's size in each worker's environment
     assert worker_thread_env(environ, 4, 16) == {}
 
@@ -151,8 +150,7 @@ def test_a_thread_count_the_caller_set_stands() -> None:
 @pytest.mark.parametrize("cpus", [1, 4, 10, 16])
 def test_the_thread_budget_is_the_local_launcher_share(workers: int, cpus: int) -> None:
     resources = resolve_resources({}, affinity=set(range(cpus)), host_cpus=128)
-    threads, _ = resources.thread_budget(workers)
-    assert {"RAYON_NUM_THREADS": str(threads)} == worker_thread_env({}, workers, cpus)
+    assert {"RAYON_NUM_THREADS": str(resources.launcher_share(workers))} == worker_thread_env({}, workers, cpus)
 
 
 @pytest.mark.parametrize(
@@ -210,6 +208,17 @@ def test_the_resources_line_names_a_value_with_no_meaning_and_resolves_the_rest(
     from simbi.simulation.launch_resources import explained
 
     line = explained({"SLURM_NTASKS": "4", "SLURM_PROCID": "1"}, {0, 1, 2, 3, 4, 5, 6, 7}, 64, 4)
-    assert line == "SIMBI launch resources: ranks=4 (SLURM_NTASKS) rank=1 (SLURM_PROCID) cpus=8 (affinity) devices=unmasked threads_per_worker=2 (an equal share of 8 cpus)"
-    assert explained({"RAYON_NUM_THREADS": "0"}, None, 12, 3) == "SIMBI launch resources: unresolved (RAYON_NUM_THREADS='0' is not a positive thread count)"
+    assert line == "SIMBI launch resources: ranks=4 (SLURM_NTASKS) rank=1 (SLURM_PROCID) cpus=8 (affinity) devices=unmasked RAYON_NUM_THREADS=unset"
+    assert explained({"SLURM_NTASKS": "four"}, None, 12, 3) == "SIMBI launch resources: unresolved (SLURM_NTASKS='four' is not a positive task count)"
+
+
+@pytest.mark.parametrize("raw, said", [("0", "'0' passed to Rayon"), ("many", "'many' passed to Rayon"), ("-2", "'-2' passed to Rayon"), ("3.5", "'3.5' passed to Rayon"), ("12", "12 requested")])
+def test_the_thread_variable_is_reported_as_the_caller_set_it_and_passed_on_unchanged(raw: str, said: str) -> None:
+    environ = {"RAYON_NUM_THREADS": raw}
+    resources = resolve_resources(environ, affinity={0, 1, 2, 3}, host_cpus=4)
+    assert resources.threads_requested == raw
+    # the same words with and without the local launcher: a value the caller set stands
+    assert resources.explanation(2).endswith(f"RAYON_NUM_THREADS={said}")
+    assert resources.explanation(2, launcher_sets_threads=True).endswith(f"RAYON_NUM_THREADS={said}")
+    assert worker_thread_env(environ, 2, 4) == {}
 

@@ -9,7 +9,8 @@
 # - the cpu count and whether it is the affinity set, the host count, or
 #   an assumed single cpu
 # - the visible-device mask entries and the variable that named them
-# - the thread-pool size the caller set
+# - the thread-pool variable as the caller set it, which every worker
+#   receives unchanged; the pool a worker runs is reported by that worker
 # a value the scheduler or the caller set in a form that has no meaning (a
 # task count that is no positive integer, a rank outside the task count, a
 # mask with no entry or a repeated one, an empty affinity set) is refused by
@@ -18,7 +19,7 @@
 # usage:
 #   affinity = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
 #   resources = resolve_resources(os.environ, affinity, os.cpu_count())
-#   threads, reason = resources.thread_budget(layout.workers)
+#   share = resources.launcher_share(layout.workers)
 #   resources.require_devices(layout.workers)
 #   print(resources.explanation(layout.workers))
 #   print(explained(os.environ, affinity, os.cpu_count(), layout.workers))
@@ -46,20 +47,26 @@ class Resources:
     # without a mask the device count is known to the gpu runtime alone
     devices: tuple[str, ...] | None
     devices_source: str | None
-    # the thread-pool size the caller set
-    threads: int | None
+    # the thread-pool variable as the caller set it, passed to every worker unchanged
+    threads_requested: str | None
 
-    def thread_budget(self, workers: int) -> tuple[int, str]:
-        """the thread-pool size of each of `workers` cpu workers on this process's cpus, and the
-        reason for it: the size the caller set, or an equal share of the cpus with one thread
-        as the least, which more workers than cpus share."""
+    def launcher_share(self, workers: int) -> int:
+        """the thread-pool size the local launcher sets for each of `workers` cpu workers where
+        the caller set none: an equal share of this process's cpus, one thread as the least."""
         if workers < 1:
             raise ValueError(f"{workers} workers; give at least one")
-        if self.threads is not None:
-            return self.threads, f"{POOL_THREADS} set by the caller"
-        if workers > self.cpus:
-            return 1, f"{workers} workers share {self.cpus} cpus"
-        return self.cpus // workers, f"an equal share of {self.cpus} cpus"
+        return max(1, self.cpus // workers)
+
+    def threads_explained(self, workers: int, launcher_sets: bool) -> str:
+        """the thread-pool request as the launcher knows it: unset, with the share the local
+        launcher then sets for its cpu workers; the positive count the caller asked for; or
+        the caller's literal value, which the thread pool reads for itself."""
+        raw = self.threads_requested
+        if raw is None:
+            return f"unset; the launcher sets {self.launcher_share(workers)} for each of {workers} cpu workers" if launcher_sets else "unset"
+        if raw.strip().isdecimal() and int(raw) >= 1:
+            return f"{int(raw)} requested"
+        return f"{raw!r} passed to Rayon"
 
     def require_devices(self, workers: int) -> None:
         """one masked device per gpu worker: more workers than mask entries is refused, since
@@ -69,23 +76,24 @@ class Resources:
             mask = ",".join(self.devices)
             raise ValueError(f"{workers} gpu workers but {self.devices_source}={mask} makes {len(self.devices)} devices visible")
 
-    def explanation(self, workers: int) -> str:
-        """one line naming each resource and where it came from."""
+    def explanation(self, workers: int, launcher_sets_threads: bool = False) -> str:
+        """one line naming each resource and where it came from. `launcher_sets_threads` is
+        true for the local launcher of cpu workers, which gives each worker a share of the
+        cpus where the caller set no thread-pool size."""
         ranks = f"{self.ranks} ({self.ranks_source})" if self.ranks is not None else "none named by a scheduler"
         rank = f"{self.rank} ({self.rank_source})" if self.rank is not None else "none named by a scheduler"
         devices = f"{','.join(self.devices)} ({self.devices_source})" if self.devices is not None else "unmasked"
-        threads, reason = self.thread_budget(workers)
         return (
             f"SIMBI launch resources: ranks={ranks} rank={rank} cpus={self.cpus} ({self.cpus_source}) "
-            f"devices={devices} threads_per_worker={threads} ({reason})"
+            f"devices={devices} {POOL_THREADS}={self.threads_explained(workers, launcher_sets_threads)}"
         )
 
 
-def explained(environ: Mapping[str, str], affinity: Collection[int] | None, host_cpus: int | None, workers: int) -> str:
+def explained(environ: Mapping[str, str], affinity: Collection[int] | None, host_cpus: int | None, workers: int, launcher_sets_threads: bool = False) -> str:
     """the resources line of a launch of `workers` workers; a value with no meaning is named
     on the line, and the launch reads its environment as it would without the line."""
     try:
-        return resolve_resources(environ, affinity, host_cpus).explanation(workers)
+        return resolve_resources(environ, affinity, host_cpus).explanation(workers, launcher_sets_threads)
     except ValueError as exc:
         return f"SIMBI launch resources: unresolved ({exc})"
 
@@ -142,5 +150,4 @@ def resolve_resources(environ: Mapping[str, str], affinity: Collection[int] | No
             devices, devices_source = entries, name
             break
 
-    threads = _integer(POOL_THREADS, environ[POOL_THREADS], 1, "a positive thread count") if environ.get(POOL_THREADS) else None
-    return Resources(ranks, ranks_source, rank, rank_source, cpus, cpus_source, devices, devices_source, threads)
+    return Resources(ranks, ranks_source, rank, rank_source, cpus, cpus_source, devices, devices_source, environ.get(POOL_THREADS) or None)
