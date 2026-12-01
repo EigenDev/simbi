@@ -75,6 +75,28 @@ fn boxes_overlap<const D: usize>(a: &[Span; D], b: &[Span; D]) -> bool {
     (0..D).all(|ax| a[ax].overlaps(&b[ax]))
 }
 
+/// the first two transfers, in plan order, that write one field of one tile over a common
+/// cell: the earliest transfer with a later partner, and its earliest such partner. two
+/// transfers can share a cell only where they share a destination tile and a field, so each
+/// is compared with the later transfers of its own destination and field, a number the
+/// tile's neighbors bound, whatever the number of tiles
+fn first_overlap<const D: usize>(all: &[&Transfer<D>]) -> Option<(TransferId, TransferId)> {
+    let mut by_destination: std::collections::HashMap<(TileId, u16), Vec<usize>> = std::collections::HashMap::new();
+    for (ii, t) in all.iter().enumerate() {
+        by_destination.entry((t.dst, t.field)).or_default().push(ii);
+    }
+    for (ii, a) in all.iter().enumerate() {
+        let sharing = &by_destination[&(a.dst, a.field)];
+        let later = sharing.partition_point(|&jj| jj <= ii);
+        for &jj in &sharing[later..] {
+            if boxes_overlap(&a.dst_region, &all[jj].dst_region) {
+                return Some((a.id, all[jj].id));
+            }
+        }
+    }
+    None
+}
+
 /// a tile's cell layout: interior and allocated span per axis in its local
 /// index space, the cell halo width, and the global index of its first
 /// interior cell. a tile built by the simulation builder has its interior at
@@ -1680,17 +1702,10 @@ impl<const D: usize> ExchangePlan<D> {
             }
         }
         let all: Vec<&Transfer<D>> = self.transfers().collect();
-        for (i, a) in all.iter().enumerate() {
-            for b in &all[i + 1..] {
-                if a.dst == b.dst
-                    && a.field == b.field
-                    && boxes_overlap(&a.dst_region, &b.dst_region)
-                {
-                    return Err(PlanError::OverlappingDestinations { a: a.id, b: b.id });
-                }
-            }
+        match first_overlap(&all) {
+            Some((a, b)) => Err(PlanError::OverlappingDestinations { a, b }),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     fn compute_digest(&self, counts: [usize; D], topology: &Topology<D>) -> Digest {
@@ -1880,6 +1895,67 @@ mod tests {
         assert_eq!(source_of, expected, "the faces past the ends read their periodic images, the closing face its own copy");
         let err = ExchangePlan::face_stencil(&p, &Topology::open(), &boxes, 2).err().expect("the open topology owns no face past the ends");
         assert!(format!("{err:?}").contains("no tile owns"), "{err:?}");
+    }
+
+    /// every pair of transfers in plan order: the search the plan's check is held to
+    fn first_overlap_among_all_pairs(all: &[&Transfer<2>]) -> Option<(TransferId, TransferId)> {
+        for (ii, a) in all.iter().enumerate() {
+            for b in &all[ii + 1..] {
+                if a.dst == b.dst && a.field == b.field && boxes_overlap(&a.dst_region, &b.dst_region) {
+                    return Some((a.id, b.id));
+                }
+            }
+        }
+        None
+    }
+
+    /// the overlap check compares a transfer with the later transfers of its own destination
+    /// tile and field. it names the pair the search over every pair names, on a plan with one
+    /// destination written twice and with several, wherever in the plan they sit; a compiled
+    /// plan holds none; and the transfers sharing a destination and a field number the same on
+    /// 16 tiles and on 256, so the check's work per transfer is independent of the tile count
+    #[test]
+    fn the_overlap_check_names_the_first_pair_of_the_whole_plan_from_each_destinations_own_transfers() {
+        let largest_share = |tiles: usize| {
+            let p = Partition::uniform([16 * tiles, 16 * tiles], [tiles, tiles]).unwrap();
+            let plan = ExchangePlan::compile(&p, &Topology::wrapping([true, true]), &mhd_schema(), 2).unwrap();
+            let mut share: std::collections::HashMap<(TileId, u16), usize> = std::collections::HashMap::new();
+            for transfer in plan.transfers() {
+                *share.entry((transfer.dst, transfer.field)).or_default() += 1;
+            }
+            (plan.transfers().count(), share.values().copied().max().unwrap())
+        };
+        let ((few, share_few), (many, share_many)) = (largest_share(4), largest_share(16));
+        assert!(many >= 16 * few, "{few} transfers on 16 tiles and {many} on 256");
+        assert_eq!(share_few, share_many, "a destination's transfers grew with the tile count");
+
+        let plan = ExchangePlan::compile(&ragged(), &Topology::open(), &mhd_schema(), 2).unwrap();
+        let clean: Vec<Transfer<2>> = plan.transfers().cloned().collect();
+        fn refs(list: &[Transfer<2>]) -> Vec<&Transfer<2>> {
+            list.iter().collect()
+        }
+        assert_eq!(first_overlap(&refs(&clean)), None);
+        assert_eq!(first_overlap_among_all_pairs(&refs(&clean)), None);
+        // a later transfer takes the destination of an earlier one: every pair of positions a
+        // stride apart, then two such pairs at once
+        let mut found = 0;
+        for stride in [1usize, 3, 7, 19] {
+            for from in (0..clean.len() - stride).step_by(5) {
+                let mut plan = clean.clone();
+                let (dst, field, region) = (plan[from].dst, plan[from].field, plan[from].dst_region);
+                (plan[from + stride].dst, plan[from + stride].field, plan[from + stride].dst_region) = (dst, field, region);
+                if from + 2 * stride + 1 < plan.len() {
+                    let (dst, field, region) = (plan[from + stride + 1].dst, plan[from + stride + 1].field, plan[from + stride + 1].dst_region);
+                    let last = from + 2 * stride + 1;
+                    (plan[last].dst, plan[last].field, plan[last].dst_region) = (dst, field, region);
+                }
+                let want = first_overlap_among_all_pairs(&refs(&plan));
+                assert!(want.is_some(), "premise: the edited plan writes a destination twice");
+                assert_eq!(first_overlap(&refs(&plan)), want, "stride {stride} from transfer {from}");
+                found += 1;
+            }
+        }
+        assert!(found > 40, "{found} edited plans");
     }
 
     fn ragged() -> Partition<2> {
