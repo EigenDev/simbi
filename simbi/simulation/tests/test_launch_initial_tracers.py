@@ -20,6 +20,14 @@
 #   population after tracers drew noise and crossed the new cuts
 # - the same checkpoint with its tracer group removed is refused by name on
 #   every worker before a row is read
+# - the isothermal gas, the newtonian gas on a geometrically graded grid under
+#   the discrete and the second-order ito scheme, and the newtonian and
+#   isothermal magnetized vortices, on 32 cells a side with 400 tracers: three
+#   uneven workers build no whole-grid state, construct 400 tracers between
+#   them, and publish one grid's opening and final populations by id. the
+#   relativistic magnetized vortex, whose conserved density carries the
+#   lorentz factor, builds the whole grid's state on every worker and
+#   publishes the same
 #
 # run: pytest -m simulation simbi/simulation/tests/test_launch_initial_tracers.py
 # =============================================================================
@@ -37,7 +45,9 @@ from simbi.simulation.tests import parity_harness as ph
 from simbi.simulation.tests.test_field_precision_launch import _clock, _fields, _only, _scheduled
 from simbi.simulation.tests.test_launch import bounded_processes  # noqa: F401  the autouse process guard
 from simbi.simulation.tests.test_launch_initial_field_curved import STATE
-from simbi.simulation.tests.test_tiled_tracers import _population
+from simbi.simulation.tests.test_launch_tracers import MAGNETIZED, _launch_run, variants  # noqa: F401  the variants fixture
+from simbi.simulation.tests.test_tiled_tracers import GROUP as GROUPS
+from simbi.simulation.tests.test_tiled_tracers import RESOLUTION, STEPS, _assert_same, _population, _run
 
 pytestmark = [pytest.mark.simulation, ph.cpu_only]
 
@@ -200,3 +210,30 @@ def test_three_workers_seed_the_tracers_of_their_own_tiles(tmp_path: Path, scrip
     walked = {int(worker): (int(gas), int(cohort)) for worker, gas, cohort in WALKED.findall(said)}
     assert walked == {worker: (0, 0) for worker in range(2)}, f"the refused workers' interpreters yielded {walked}"
     assert not list((tmp_path / "bare").glob("*.h5")), "the refused launch wrote a checkpoint"
+
+
+# the regimes whose conserved density is the density their rows state, and one whose is not
+OWN_SHARE = ["IsoDrift", "GradedDrift", "GradedIto2Drift", "TracedNmhd", "TracedImhd"]
+SMALL_CUTS = [[10, 21], []]
+
+
+@pytest.mark.parametrize("problem", [*OWN_SHARE, "TracedRmhd"])
+def test_workers_seed_their_own_tracers_where_the_conserved_density_is_the_stated_one(tmp_path: Path, variants: Path, problem: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SIMBI_EXPLAIN_PLAN", "1")
+    group = {**GROUPS, **MAGNETIZED}[problem]
+    want = _run(problem, tmp_path / "single", 1, STEPS)
+    seeded = _population(_only(tmp_path / "single", "*000_000*.h5"), group)
+    planted = len(seeded["id"])
+    assert planted == 400 and seeded["id"].tolist() == list(range(planted)), f"one grid seeds {planted} tracers"
+    run = _launch_run(variants, problem, tmp_path / "three", 3, STEPS, cuts=SMALL_CUTS)
+    total = RESOLUTION[0] * RESOLUTION[1]
+    reports = {int(worker): (source, *(int(count) for count in counts)) for worker, source, *counts in SEEDED.findall(run.stdout + run.stderr)}
+    assert sorted(reports) == [0, 1, 2], f"the workers' tracer seeding {reports}\n{run.stderr[-2000:]}"
+    kept = [reports[worker][5] for worker in range(3)]
+    assert sum(kept) == planted and min(kept) > 0, f"the workers keep {kept} of {planted} tracers"
+    if problem in OWN_SHARE:
+        assert reports == {worker: ("held-rows", 0, total, 0, kept[worker], kept[worker]) for worker in range(3)}, f"the workers' tracer seeding {reports}"
+    else:
+        assert reports == {worker: ("whole-grid-state", total, total, 0, planted, kept[worker]) for worker in range(3)}, f"the workers' tracer seeding {reports}"
+    ph.disagreement(_assert_same, _only(tmp_path / "three", "*000_000*.h5"), _only(tmp_path / "single", "*000_000*.h5"), group, f"{problem}: the opening population of three uneven workers")
+    ph.disagreement(_assert_same, run.final, want, group, f"{problem}: three uneven workers")
