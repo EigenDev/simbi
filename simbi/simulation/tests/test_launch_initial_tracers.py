@@ -18,8 +18,8 @@
 #   the gas iterator, for the row contract, and no cohort label, sums no
 #   density and constructs no tracer, and the run ends on one grid's gas and
 #   population after tracers drew noise and crossed the new cuts
-# - the same checkpoint with its tracer group removed leaves the resumed
-#   workers the population they seed, as a checkpoint written without one does
+# - the same checkpoint with its tracer group removed is refused by name on
+#   every worker before a row is read
 #
 # run: pytest -m simulation simbi/simulation/tests/test_launch_initial_tracers.py
 # =============================================================================
@@ -186,16 +186,17 @@ def test_three_workers_seed_the_tracers_of_their_own_tiles(tmp_path: Path, scrip
     _same(second, marks[1], "the resumed workers' checkpoint against one grid's of the same step")
     _same(_only(resumed, "*final*.h5"), final, "one grid's checkpoint resumed on two workers under other cuts")
 
-    # the checkpoint without its tracer group: the resumed workers keep the population they seed
+    # the checkpoint without its tracer group: every worker refuses it by name before reading a row
     bare = tmp_path / "bare.h5"
     shutil.copy(marks[0], bare)
     with h5py.File(bare, "r+") as f:
         del f[GROUP]
-    fresh = _go("launch", script, tmp_path / "bare", "--layout", str(other), "--checkpoint", str(bare))
-    said = fresh.stdout + fresh.stderr
-    rows = {int(worker): (source, int(evaluated)) for worker, source, evaluated, _retained, _owned, _total, _reason in STATE.findall(said)}
-    assert rows == {worker: ("whole-grid-iterator", total) for worker in range(2)}, f"the workers resumed without a population read {rows}"
-    reports = {int(worker): (source, *(int(count) for count in counts)) for worker, source, *counts in SEEDED.findall(said)}
-    assert {report[0] for report in reports.values()} == {"held-rows"} and sum(report[5] for report in reports.values()) == TRACERS, f"the workers resumed without a population seeded {reports}"
-    carried = _population(_only(tmp_path / "bare", "*final*.h5"), GROUP)
-    assert sorted(carried["id"].tolist()) == list(range(TRACERS)) and set(carried["cohort"].tolist()) == {0, 1}, "the seeded population did not survive the restart"
+    env = ph.environment()
+    env.update(SIMBI_EXPLAIN_PLAN="1", RAYON_NUM_THREADS="1")
+    command = [sys.executable, "-m", "simbi.cli", "launch", str(script), "--data-directory", str(tmp_path / "bare"), "--end-time", END_TIME, "--checkpoint-interval", INTERVAL, "--layout", str(other), "--checkpoint", str(bare)]
+    refused = subprocess.run(command, capture_output=True, text=True, timeout=900, env=env)
+    said = refused.stdout + refused.stderr
+    assert refused.returncode != 0 and said.count("records no tracer population; this run configures a continuous one") == 2, f"the workers took a checkpoint without its population:\n{said[-3000:]}"
+    walked = {int(worker): (int(gas), int(cohort)) for worker, gas, cohort in WALKED.findall(said)}
+    assert walked == {worker: (0, 0) for worker in range(2)}, f"the refused workers' interpreters yielded {walked}"
+    assert not list((tmp_path / "bare").glob("*.h5")), "the refused launch wrote a checkpoint"
