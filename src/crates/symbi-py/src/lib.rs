@@ -11967,6 +11967,20 @@ fn resumed_excision_scales(cfg: &Config) -> Result<Option<(f64, f64)>, String> {
     }
 }
 
+/// one line, under SIMBI_EXPLAIN_PLAN=1, for the seeding of a worker's tracers: the cells of
+/// the whole-grid state built for the seeding, the densities and cohort labels read, the
+/// tracers constructed, and the tracers its own tiles keep
+fn report_tracer_seed(launch: &WorkerLaunch, source: &str, state_cells: usize, densities: usize, cohorts: usize, built: usize, kept: usize) {
+    use std::io::Write;
+    if std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1") {
+        let line = format!(
+            "SIMBI initial tracers: worker={}/{} source={source} state_cells_built={state_cells} densities_read={densities} cohort_values_read={cohorts} tracers_built={built} tracers_kept={kept}\n",
+            launch.worker, launch.workers
+        );
+        let _ = std::io::stderr().write_all(line.as_bytes());
+    }
+}
+
 /// one line, under SIMBI_EXPLAIN_PLAN=1, for the scales of the excision floors a worker holds
 /// and where they came from
 fn report_excision_scales(worker: usize, workers: usize, source: &str, scales: (f64, f64), rows: usize) {
@@ -15823,6 +15837,9 @@ fn run_worker_process(
                     })
                     .build();
                 let mut per_tile = partition_configured_tracers(&global, cfg, &partition);
+                let built: usize = per_tile.iter().map(|set| set.len()).sum();
+                let kept: usize = mine.iter().map(|&flat| per_tile[flat].len()).sum();
+                report_tracer_seed(launch, "whole-grid-state", total, total, cfg.cohort_ic.len(), built, kept);
                 let order = configured_ito_order(cfg)?;
                 for ((sim, _), &flat) in tiles.iter_mut().zip(&mine) {
                     let set = std::mem::take(&mut per_tile[flat]);
