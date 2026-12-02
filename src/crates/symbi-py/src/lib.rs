@@ -2666,7 +2666,8 @@ impl Config {
 /// why a worker of this run walks the config's whole-grid iterators, or `None` where it asks
 /// the config for the cells and faces of its own tiles: a newtonian hydro run, or a
 /// relativistic or isothermal hydro run on the flat cartesian grid or on the flat cylindrical
-/// (r, z) plane, or a relativistic hydro run in the three-dimensional cartesian kerr-schild
+/// (r, z) plane, or a relativistic hydro run on the flat spherical (r, theta) plane, or a
+/// relativistic hydro run in the three-dimensional cartesian kerr-schild
 /// box, whose config states its initial state cell by cell, or a newtonian or relativistic mhd run whose config
 /// also states its field point by point (`facewise`), on the flat cartesian grid or the
 /// three-dimensional kerr-schild box of a schwarzschild hole, with no consumer of the whole
@@ -2701,6 +2702,9 @@ fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool, reduced: 
         // newtonian gas is built from
         "rhd" if cfg.coord_system == "cartesian" && cfg.spacetime == "minkowski" => {}
         "rhd" if axial_plane => {}
+        // the special-relativistic gas on the flat spherical (r, theta) plane, whose tiles read
+        // each own cell's row (rho, v_r, v_theta, p)
+        "rhd" if cfg.coord_system == "spherical" && cfg.spacetime == "minkowski" && cfg.dims == 2 => {}
         // the relativistic gas in the three-dimensional cartesian kerr-schild box, whose tiles
         // read each own cell's row (rho, v^x, v^y, v^z, p)
         "rhd" if boxed => {}
