@@ -11967,6 +11967,27 @@ fn resumed_excision_scales(cfg: &Config) -> Result<Option<(f64, f64)>, String> {
     }
 }
 
+/// whether a launched gas worker constructs the tracers of its own tiles from the density rows
+/// it holds: a newtonian gas, whose conserved density is the stated one, on a uniform grid,
+/// where a cell's seed mass is that density. a relativistic gas, whose conserved density
+/// carries the lorentz factor, and a mapped grid, whose seed mass carries each cell's volume,
+/// build the whole grid's state for the seeding
+fn tiles_seed_own_tracers(regime: &str, mapped: bool) -> bool {
+    regime == "newtonian" && !mapped
+}
+
+#[cfg(test)]
+mod tracer_seed_tests {
+    use super::tiles_seed_own_tracers;
+
+    #[test]
+    fn a_newtonian_gas_on_a_uniform_grid_seeds_each_tiles_own_tracers() {
+        assert!(tiles_seed_own_tracers("newtonian", false));
+        assert!(!tiles_seed_own_tracers("newtonian", true), "a mapped grid weighs each density by its cell's volume");
+        assert!(!tiles_seed_own_tracers("rhd", false), "a relativistic gas seeds by its conserved density");
+    }
+}
+
 /// one line, under SIMBI_EXPLAIN_PLAN=1, for the seeding of a worker's tracers: the cells of
 /// the whole-grid state built for the seeding, the densities and cohort labels read, the
 /// tracers constructed, and the tracers its own tiles keep
@@ -15819,27 +15840,44 @@ fn run_worker_process(
                 let sub = gas_kernels(sim.substrate(), &settings, LevelRole::Root).map_err(|e| format!("tile {flat}: {e}"))?;
                 tiles.push((sim, sub));
             }
-            // the tracer population seeds once from the whole-grid density, as the single grid's,
-            // and each worker keeps its own tiles' share; the whole-grid state lives for the
-            // seeding alone
+            // the tracer population is the single grid's: the whole grid's densities apportion
+            // it, and each worker holds the share of its own tiles
             if cfg.n_tracers > 0 {
-                let global = Sim::build($regime, host_eos(cfg), $geom)
-                    .placed(&whole, &whole.single())
-                    .ghosts(ghost_width(cfg))
-                    .cfl(cfg.cfl)
-                    .timestepping(cfg.timestepping)
-                    .cyl_plane(cfg.cyl_plane)
-                    .allocate()
-                    .map_err(|e| format!("global seeding sim allocate: {e:?}"))?
-                    .set_initial_indexed(|idx, _x| {
-                        let row = &prims[global_lin::<$d>(&[0; $d], &idx, &n)];
-                        Prim::adiabatic(Density(row[0]), Tensor::new(std::array::from_fn(|k| row[1 + k])), Pressure(row[1 + $dof]))
-                    })
-                    .build();
-                let mut per_tile = partition_configured_tracers(&global, cfg, &partition);
-                let built: usize = per_tile.iter().map(|set| set.len()).sum();
-                let kept: usize = mine.iter().map(|&flat| per_tile[flat].len()).sum();
-                report_tracer_seed(launch, "whole-grid-state", total, total, cfg.cohort_ic.len(), built, kept);
+                let mut per_tile = if tiles_seed_own_tracers(&cfg.regime, tiles[0].0.geom.maps.is_some()) {
+                    // each tile constructs the tracers of its own cells from the apportionment
+                    // of the density rows the worker holds
+                    let seed = symbi_sim::tracers::WholeGridSeed::apportion(n, cfg.n_tracers, |address| prims[address][0]);
+                    let labels = (!cfg.cohort_ic.is_empty()).then_some(cfg.cohort_ic.as_slice());
+                    let mut per_tile: Vec<_> = (0..partition.n_tiles()).map(|_| symbi_sim::tracers::TracerSet::default()).collect();
+                    for ((sim, _), &flat) in tiles.iter().zip(&mine) {
+                        let tile_lo: [usize; $d] = std::array::from_fn(|ax| offsets[flat][ax] as usize);
+                        per_tile[flat] = seed.tile(sim, tile_lo, labels).map_err(|detail| format!("tracer seeding on tile {flat}: {detail}"))?;
+                    }
+                    let kept: usize = per_tile.iter().map(|set| set.len()).sum();
+                    report_tracer_seed(launch, "held-rows", 0, total, cfg.cohort_ic.len(), kept, kept);
+                    per_tile
+                } else {
+                    // the whole grid's state, built for the seeding alone, seeds the whole
+                    // population, and the worker keeps its own tiles' share
+                    let global = Sim::build($regime, host_eos(cfg), $geom)
+                        .placed(&whole, &whole.single())
+                        .ghosts(ghost_width(cfg))
+                        .cfl(cfg.cfl)
+                        .timestepping(cfg.timestepping)
+                        .cyl_plane(cfg.cyl_plane)
+                        .allocate()
+                        .map_err(|e| format!("global seeding sim allocate: {e:?}"))?
+                        .set_initial_indexed(|idx, _x| {
+                            let row = &prims[global_lin::<$d>(&[0; $d], &idx, &n)];
+                            Prim::adiabatic(Density(row[0]), Tensor::new(std::array::from_fn(|k| row[1 + k])), Pressure(row[1 + $dof]))
+                        })
+                        .build();
+                    let per_tile = partition_configured_tracers(&global, cfg, &partition);
+                    let built: usize = per_tile.iter().map(|set| set.len()).sum();
+                    let kept: usize = mine.iter().map(|&flat| per_tile[flat].len()).sum();
+                    report_tracer_seed(launch, "whole-grid-state", total, total, cfg.cohort_ic.len(), built, kept);
+                    per_tile
+                };
                 let order = configured_ito_order(cfg)?;
                 for ((sim, _), &flat) in tiles.iter_mut().zip(&mine) {
                     let set = std::mem::take(&mut per_tile[flat]);

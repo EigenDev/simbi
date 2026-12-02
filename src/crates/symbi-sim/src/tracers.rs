@@ -975,6 +975,15 @@ pub fn systematic_counts(masses: &[f64], n: usize) -> Vec<usize> {
     counts
 }
 
+/// the position of tracer `k` of the `m` seeded in the cell of low corner `lo` and widths
+/// `dx`: at fraction (k + 1/2)/m along axis 0, centered on the other axes
+fn stratified_point<const D: usize>(lo: [f64; D], dx: [f64; D], k: usize, m: usize) -> [f64; D] {
+    std::array::from_fn(|a| {
+        let frac = if a == 0 { (k as f64 + 0.5) / m as f64 } else { 0.5 };
+        lo[a] + frac * dx[a]
+    })
+}
+
 impl<const D: usize> TracerSet<D> {
     /// seed `counts[c]` tracers in each cell, stratified on the cell's own
     /// sub-lattice (deterministic: k of m tracers sits at fraction
@@ -998,16 +1007,7 @@ impl<const D: usize> TracerSet<D> {
         for (ci, &(lo, dx)) in cells.iter().enumerate() {
             let m = counts[ci];
             for k in 0..m {
-                let mut p = [0.0; D];
-                for a in 0..D {
-                    let frac = if a == 0 {
-                        (k as f64 + 0.5) / m as f64
-                    } else {
-                        0.5
-                    };
-                    p[a] = lo[a] + frac * dx[a];
-                }
-                set.x.push(p);
+                set.x.push(stratified_point(lo, dx, k, m));
                 set.id.push(next_id);
                 set.cohort.push(0);
                 set.flags.push(TracerFlags::default());
@@ -3730,6 +3730,112 @@ fn partition_seeded<const D: usize>(
         per_tile[dest].step_flags.push(set.step_flags[i]);
     }
     per_tile
+}
+
+/// the whole grid's mass-weighted apportionment of a tracer population on a uniform grid, held
+/// as one count a cell, from which a tile constructs the tracers of its own cells: the ids,
+/// positions, owners, cohorts and weight `seed_mass_weighted` gives them on the whole grid, in
+/// the order a partition of that population hands them to the tile
+pub struct WholeGridSeed<const D: usize> {
+    cells: [usize; D],
+    /// the tracers of each cell, in the domain order (the last axis fastest)
+    counts: Vec<usize>,
+    /// the id of each cell's first tracer: the number of tracers in the cells before it
+    first_id: Vec<u64>,
+    /// the sum of the cells' seed masses, in the domain order
+    mass: f64,
+    n: usize,
+}
+
+impl<const D: usize> WholeGridSeed<D> {
+    /// apportion `n` tracers over the whole grid of `cells`, whose cell at container address
+    /// `address` (the first axis fastest) has the seed mass `mass(address)`: its conserved
+    /// density on a uniform grid
+    pub fn apportion(cells: [usize; D], n: usize, mass: impl Fn(usize) -> f64) -> Self {
+        let total: usize = cells.iter().product();
+        let mut masses = Vec::with_capacity(total);
+        let mut cell = [0usize; D];
+        for _ in 0..total {
+            masses.push(mass(cell_address(cell, cells)));
+            // the next cell in the domain order
+            for dd in (0..D).rev() {
+                cell[dd] += 1;
+                if cell[dd] < cells[dd] {
+                    break;
+                }
+                cell[dd] = 0;
+            }
+        }
+        let counts = systematic_counts(&masses, n);
+        let mut first_id = Vec::with_capacity(total);
+        let mut next = 0u64;
+        for &count in &counts {
+            first_id.push(next);
+            next += count as u64;
+        }
+        Self { cells, counts, first_id, mass: masses.iter().sum(), n }
+    }
+
+    /// the tracers the apportionment seeds over the whole grid
+    pub fn seeded(&self) -> u64 {
+        self.counts.iter().map(|&count| count as u64).sum()
+    }
+
+    /// the tracers of the tile `sim` holds, whose first cell is cell `tile_lo` of the whole
+    /// grid, labeled by `cell_cohorts` at each owning cell's container address
+    pub fn tile<const DOF: usize, Mem: MemorySpace>(
+        &self,
+        sim: &FieldStore<D, DOF, Mem, f64>,
+        tile_lo: [usize; D],
+        cell_cohorts: Option<&[u16]>,
+    ) -> Result<TracerSet<D>, String> {
+        if sim.geom.maps.is_some() {
+            return Err("a tile seeds its own tracers from cell densities on a uniform grid; this grid's spacing is mapped".to_string());
+        }
+        let total: usize = self.cells.iter().product();
+        if let Some(labels) = cell_cohorts
+            && labels.len() != total
+        {
+            return Err(format!("tracer_cohort yielded {} values for {total} interior cells", labels.len()));
+        }
+        let interior = sim.geom.interior.clone();
+        let layout = TransportLayout { global_cells: self.cells, tile_offset: tile_lo, wraps: [false; D], level: 0 };
+        let volume: f64 = sim.geom.dx[..D].iter().product();
+        let mut set = TracerSet {
+            weight: if self.n == 0 { 0.0 } else { self.mass * volume / self.n as f64 },
+            next_id: self.seeded(),
+            ..Default::default()
+        };
+        for c in interior.iter() {
+            // the cell's place in the whole grid's domain order
+            let at = (0..D).fold(0usize, |ordinal, dd| ordinal * self.cells[dd] + tile_lo[dd] + (c[dd] - interior.spaces[dd].lo) as usize);
+            let m = self.counts[at];
+            if m == 0 {
+                continue;
+            }
+            let width: [f64; D] = std::array::from_fn(|a| sim.geom.cell_width(c, a));
+            let center = sim.geom.centroid(c);
+            let lo: [f64; D] = std::array::from_fn(|a| center[a] - 0.5 * sim.geom.dx[a]);
+            let owner = cell_container(c, &interior, layout);
+            let cohort = match cell_cohorts {
+                Some(labels) => {
+                    let linear = usize::try_from(owner.0).map_err(|_| format!("initial tracer owner {} is not a cell", owner.0))?;
+                    *labels.get(linear).ok_or_else(|| format!("missing cohort for initial cell {linear}"))?
+                }
+                None => 0,
+            };
+            for k in 0..m {
+                set.x.push(stratified_point(lo, width, k, m));
+                set.id.push(self.first_id[at] + k as u64);
+                set.cohort.push(cohort);
+                set.flags.push(TracerFlags::default());
+                set.owner.push(owner);
+            }
+        }
+        set.step_owner = set.owner.clone();
+        set.step_flags = set.flags.clone();
+        Ok(set)
+    }
 }
 
 /// one tile's tracer populations at a root step's entry: a march whose tracers cross the cuts
