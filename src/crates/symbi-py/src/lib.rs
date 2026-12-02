@@ -16059,6 +16059,7 @@ fn run_worker_process(
                     .seed_faces_indexed(&bufs[0..$d])
                     .build();
                 let mut per_tile = partition_configured_tracers(&global, cfg, &partition);
+                report_tracer_seed(launch, "whole-grid-state", total, total, cfg.cohort_ic.len(), per_tile.iter().map(|set| set.len()).sum(), mine.iter().map(|&flat| per_tile[flat].len()).sum());
                 let order = configured_ito_order(cfg)?;
                 for ((sim, _), &flat) in tiles.iter_mut().zip(&mine) {
                     let set = std::mem::take(&mut per_tile[flat]);
@@ -16164,6 +16165,7 @@ fn run_worker_process(
                     .seed_faces_indexed(&bufs[0..$d])
                     .build();
                 let mut per_tile = partition_configured_tracers(&global, cfg, &partition);
+                report_tracer_seed(launch, "whole-grid-state", total, total, cfg.cohort_ic.len(), per_tile.iter().map(|set| set.len()).sum(), mine.iter().map(|&flat| per_tile[flat].len()).sum());
                 let order = configured_ito_order(cfg)?;
                 for ((sim, _), &flat) in tiles.iter_mut().zip(&mine) {
                     let set = std::mem::take(&mut per_tile[flat]);
@@ -16275,6 +16277,7 @@ fn run_worker_process(
                     })
                     .build();
                 let mut per_tile = partition_configured_tracers(&global, cfg, &partition);
+                report_tracer_seed(launch, "whole-grid-state", total, total, cfg.cohort_ic.len(), per_tile.iter().map(|set| set.len()).sum(), mine.iter().map(|&flat| per_tile[flat].len()).sum());
                 let order = configured_ito_order(cfg)?;
                 for ((sim, _), &flat) in tiles.iter_mut().zip(&mine) {
                     let set = std::mem::take(&mut per_tile[flat]);
@@ -16377,6 +16380,7 @@ fn run_worker_process(
                     .seed_faces_indexed(&bufs[0..$d])
                     .build();
                 let mut per_tile = partition_configured_tracers(&global, cfg, &partition);
+                report_tracer_seed(launch, "whole-grid-state", total, total, cfg.cohort_ic.len(), per_tile.iter().map(|set| set.len()).sum(), mine.iter().map(|&flat| per_tile[flat].len()).sum());
                 let order = configured_ito_order(cfg)?;
                 for ((sim, _), &flat) in tiles.iter_mut().zip(&mine) {
                     let set = std::mem::take(&mut per_tile[flat]);
