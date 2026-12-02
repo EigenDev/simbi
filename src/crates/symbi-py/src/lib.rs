@@ -7205,6 +7205,12 @@ where
     for (tile, _) in tiles.iter_mut() {
         attach_configured_censuses(tile, cfg)?;
     }
+    // the tracers the tiles hold as built, ahead of any checkpoint
+    let built: usize = tiles
+        .iter()
+        .map(|(tile, _)| tile.tracers.as_ref().map_or(0, |set| set.len()) + tile.continuous_tracers.as_ref().map_or(0, |set| set.len))
+        .sum();
+    report_tile_tracer_seed(cfg, tiles.len(), built);
     // a restart reads each tile's own block of the checkpoint's global grid, whatever partition
     // wrote it; the exchange rebuilds the cut halos when the march primes. the censuses continue
     // the file's sampling schedule and accumulations on every tile
@@ -12065,6 +12071,22 @@ fn report_tracer_seed(launch: &WorkerLaunch, source: &str, state_cells: usize, d
         let line = format!(
             "SIMBI initial tracers: worker={}/{} source={source} state_cells_built={state_cells} densities_read={densities} cohort_values_read={cohorts} tracers_built={built} tracers_kept={kept}\n",
             launch.worker, launch.workers
+        );
+        let _ = std::io::stderr().write_all(line.as_bytes());
+    }
+}
+
+/// one line, under SIMBI_EXPLAIN_PLAN=1, for the seeding of a traced run on in-process tiles:
+/// the cells of the whole-grid state built for the seeding, the densities and cohort labels
+/// read, and the tracers the tiles hold as built, ahead of any checkpoint
+fn report_tile_tracer_seed(cfg: &Config, tiles: usize, built: usize) {
+    use std::io::Write;
+    if cfg.n_tracers > 0 && std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1") {
+        let cells: usize = if cfg.seeds_tracers() { cfg.n_cells[..cfg.dims.min(3)].iter().product() } else { 0 };
+        let line = format!(
+            "SIMBI initial tracers: tiles={tiles} source={} state_cells_built={cells} densities_read={cells} cohort_values_read={} tracers_built={built}\n",
+            if cfg.population_restored { "checkpoint" } else { "whole-grid-state" },
+            cfg.cohort_ic.len()
         );
         let _ = std::io::stderr().write_all(line.as_bytes());
     }
