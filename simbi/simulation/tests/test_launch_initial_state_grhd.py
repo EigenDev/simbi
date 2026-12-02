@@ -21,6 +21,8 @@
 # - one grid's checkpoint resumed on two workers takes the scales it records
 # - the torus with its cell function withheld reads the scales off the whole
 #   grid's rows on every worker, to the same bits
+# the excised arm runs around the schwarzschild hole and around a kerr hole of
+# spin 0.5, whose excised surface is an oblate spheroid
 #
 # run: pytest -m simulation simbi/simulation/tests/test_launch_initial_state_grhd.py
 # =============================================================================
@@ -48,6 +50,12 @@ CUTS = [[18], [21], []]
 OWNER = [0, 1, 2, 1]
 OWNED = {0: 18 * 21 * N, 1: 18 * 19 * N + 22 * 19 * N, 2: 22 * 21 * N}
 OTHER_CUTS = [[25], [], [13]]
+# the hole's flags and the spacetime and spin one grid records: at spin 0.5 the default torus
+# thins to under a cell at this resolution, and kappa 1.06 restores a resolved annulus
+HOLES = {
+    "schwarzschild": ((), "schwarzschild_ks", 0.0),
+    "kerr": (("--kerr-spin", "0.5", "--kappa", "1.06"), "kerr_ks", 0.5),
+}
 TORUS = '''
 import os
 
@@ -94,9 +102,9 @@ def _reports(done: subprocess.CompletedProcess) -> dict[int, tuple[str, int, int
     return {int(worker): (source, int(evaluated), int(retained), int(owned), int(total), reason) for worker, source, evaluated, retained, owned, total, reason in STATE.findall(done.stdout + done.stderr)}
 
 
-def _whole(script: Path, out: Path, excision: str) -> tuple[Path, list[Path], Path]:
+def _whole(script: Path, out: Path, excision: str, *hole: str) -> tuple[Path, list[Path], Path]:
     """one grid's opening, scheduled and final checkpoints"""
-    _go("run", script, out, excision)
+    _go("run", script, out, excision, *hole)
     opening, marks, final = _only(out, "*000_000*.h5"), _scheduled(out), _only(out, "*final*.h5")
     assert len(marks) == 2 and 2 < _clock(marks[0])[0] < _clock(marks[1])[0] < _clock(final)[0], f"checkpoints at {[_clock(p) for p in marks]} of {_clock(final)}"
     with_torus = _fields(opening)["conserved/den"]
@@ -150,13 +158,23 @@ def _scales(done: subprocess.CompletedProcess) -> dict[int, tuple[str, float, fl
     return {int(worker): (source, float(rho), float(pre), int(rows)) for worker, source, rho, pre, rows in EXCISED.findall(done.stdout + done.stderr)}
 
 
-def test_three_workers_agree_on_the_excised_torus_floors_from_their_own_cells(tmp_path: Path, script: Path) -> None:
+def _hole(path: Path) -> tuple[str, float]:
+    """the spacetime and spin a checkpoint's metadata records; a checkpoint around a static hole records no spin"""
+    with h5py.File(path, "r") as f:
+        spacetime = f["metadata"].attrs["spacetime"]
+        return (spacetime.decode() if isinstance(spacetime, bytes) else str(spacetime)), float(f["metadata"].attrs.get("kerr_spin", 0.0))
+
+
+@pytest.mark.parametrize("name", list(HOLES))
+def test_three_workers_agree_on_the_excised_torus_floors_from_their_own_cells(tmp_path: Path, script: Path, name: str) -> None:
+    hole, spacetime, spin = HOLES[name]
     # a negative radius asks the config for its recommended surface, 0.7 of the horizon radius
-    opening, marks, final = _whole(script, tmp_path / "whole", "-1")
+    opening, marks, final = _whole(script, tmp_path / "whole", "-1", *hole)
+    assert _hole(final) == (spacetime, spin), f"one grid ran around {_hole(final)}"
     scales = _recorded(final)
     assert all(np.isfinite(scale) and scale > 0.0 for scale in scales) and _recorded(opening) == scales, f"one grid records the scales {scales}"
     layout = ph.write_layout(tmp_path / "three.toml", 3, cuts=CUTS, owner=OWNER)
-    done = _go("launch", script, tmp_path / "launched", "-1", "--layout", str(layout))
+    done = _go("launch", script, tmp_path / "launched", "-1", "--layout", str(layout), *hole)
     total = N**3
     reports = _reports(done)
     assert {worker: report[:5] for worker, report in reports.items()} == {worker: ("owned-cells", cells, cells, cells, total) for worker, cells in OWNED.items()}, f"the excised workers' seed reports {reports}\n{done.stderr[-2000:]}"
@@ -171,15 +189,16 @@ def test_three_workers_agree_on_the_excised_torus_floors_from_their_own_cells(tm
         _same(got, want, f"the excised workers' checkpoint {got.name} against one grid's")
         assert _recorded(got) == scales, f"{got.name} records {_recorded(got)}"
     _same(_only(launched, "*final*.h5"), final, "three excised workers of four uneven tiles against one grid")
+    assert _hole(_only(launched, "*final*.h5")) == (spacetime, spin), "the workers ran around another hole"
     # one grid's checkpoint resumed on two workers under other cuts: its recorded scales stand
     other = ph.write_layout(tmp_path / "two.toml", 2, cuts=OTHER_CUTS, owner=[0, 1, 1, 0])
-    again = _go("launch", script, tmp_path / "resumed", "-1", "--layout", str(other), "--checkpoint", str(marks[0]))
+    again = _go("launch", script, tmp_path / "resumed", "-1", "--layout", str(other), "--checkpoint", str(marks[0]), *hole)
     assert {worker: report[:2] for worker, report in _reports(again).items()} == {worker: ("checkpoint", 1) for worker in range(2)}, f"the resumed workers' seed reports {_reports(again)}"
     assert _scales(again) == {worker: ("checkpoint", *scales, 0) for worker in range(2)}, f"the resumed workers' scales {_scales(again)}"
     assert FACTORY.findall(again.stdout + again.stderr) == [], "a resumed worker called the whole-grid generator"
     _same(_only(tmp_path / "resumed", "*final*.h5"), final, "one grid's excised checkpoint resumed on two workers under other cuts")
     # the config with its cell function withheld: every worker reads the scales off the whole grid's rows
-    walked = _go("launch", script, tmp_path / "iterator", "-1", "--layout", str(layout), iterator=True)
+    walked = _go("launch", script, tmp_path / "iterator", "-1", "--layout", str(layout), *hole, iterator=True)
     assert {worker: report[:5] for worker, report in _reports(walked).items()} == {worker: ("whole-grid-iterator", total, total, cells, total) for worker, cells in OWNED.items()}, f"the iterator workers' seed reports {_reports(walked)}"
     assert _scales(walked) == {worker: ("whole-grid-iterator", *scales, total) for worker in OWNED}, f"the iterator workers' scales {_scales(walked)}"
     _same(_only(tmp_path / "iterator", "*final*.h5"), final, "three excised workers seeded from the whole grid's iterator against one grid")
