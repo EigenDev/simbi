@@ -3,9 +3,10 @@
 //
 // the tracers one tile constructs for its own cells against the whole grid's
 // mass-weighted population split across the tiles.
-// - a newtonian gas with a density blob over stripes on a uniform cartesian
-//   grid is seeded on the whole grid and partitioned at ragged cuts, in two and
-//   in three dimensions
+// - a newtonian gas with a density blob over stripes on a cartesian grid is
+//   seeded on the whole grid and partitioned at ragged cuts: on a uniform
+//   plane and box, and on a plane of geometrically graded widths, where a
+//   cell's seed mass carries its coordinate volume
 // - each tile, built by the production placement over its own cells alone,
 //   constructs its tracers from the whole grid's cell densities
 // - the two hold, tile by tile, the same ids, positions, owners, cohorts,
@@ -20,7 +21,7 @@ use symbi::sim::placement::WholeGrid;
 use symbi::sim::state::*;
 use symbi::sim::tracers::{TracerSet, WholeGridSeed, cell_address, seed_and_partition_with_cohorts};
 use symbi_algebra::Tensor;
-use symbi_geometry::Cartesian;
+use symbi_geometry::{AxisMap, Cartesian};
 use symbi_hydro::eos::IdealGas;
 use symbi_hydro::newtonian::Newtonian;
 use symbi_hydro::quantity::{Density, Pressure};
@@ -49,13 +50,13 @@ fn assert_same<const D: usize>(got: &TracerSet<D>, want: &TracerSet<D>, tile: us
 }
 
 macro_rules! tiles_seed_their_share {
-    ($name:ident, $d:literal, $cells:expr, $spacing:expr, $cuts:expr, $n:expr) => {
+    ($name:ident, $d:literal, $cells:expr, $spacing:expr, $maps:expr, $cuts:expr, $n:expr) => {
         #[test]
         fn $name() {
             type Sim = SimState<Newtonian, $d, Cartesian, IdealGas<f64>, CpuSpace, HostMemory>;
             let cells: [usize; $d] = $cells;
             let total: usize = cells.iter().product();
-            let whole = WholeGrid { cells, origin: [-0.3; $d], spacing: $spacing, maps: None, boundaries: Boundaries::uniform(BoundaryType::Outflow) };
+            let whole = WholeGrid { cells, origin: [-0.3; $d], spacing: $spacing, maps: $maps, boundaries: Boundaries::uniform(BoundaryType::Outflow) };
             let partition = Partition::explicit(cells, $cuts).expect("the cuts lie inside the grid");
             let build = |tile: &symbi::sim::placement::PlacedTile<$d>| -> Sim {
                 let lo = tile.offset;
@@ -74,7 +75,7 @@ macro_rules! tiles_seed_their_share {
             let global = build(&whole.single());
             let want = seed_and_partition_with_cohorts(&*global, $n, &partition, &cohorts).expect("the whole grid seeds");
             // the seed mass of every cell by its address, as a worker reads it off its rows
-            let seed = WholeGridSeed::apportion(cells, $n, |address| {
+            let seed = WholeGridSeed::of_densities(&whole, $n, |address| {
                 let mut rest = address;
                 let cell: [usize; $d] = std::array::from_fn(|ax| {
                     let index = rest % cells[ax];
@@ -116,5 +117,15 @@ macro_rules! tiles_seed_their_share {
     };
 }
 
-tiles_seed_their_share!(tiles_of_a_ragged_plane_seed_their_share_of_the_whole_population, 2, [32, 27], [0.02, 0.03], [vec![10, 21], vec![13]], 700);
-tiles_seed_their_share!(tiles_of_a_ragged_box_seed_their_share_of_the_whole_population, 3, [9, 7, 11], [0.05, 0.04, 0.03], [vec![4], vec![2, 5], vec![6]], 1500);
+tiles_seed_their_share!(tiles_of_a_ragged_plane_seed_their_share_of_the_whole_population, 2, [32, 27], [0.02, 0.03], None, [vec![10, 21], vec![13]], 700);
+tiles_seed_their_share!(tiles_of_a_ragged_box_seed_their_share_of_the_whole_population, 3, [9, 7, 11], [0.05, 0.04, 0.03], None, [vec![4], vec![2, 5], vec![6]], 1500);
+// widths growing along x and shrinking along y: a cell's seed mass carries its own volume
+tiles_seed_their_share!(
+    tiles_of_a_graded_plane_seed_their_share_of_the_whole_population,
+    2,
+    [32, 27],
+    [0.02, 0.03],
+    Some([AxisMap::Geometric { start: -0.3, width: 0.01, ratio: 1.03 }, AxisMap::Geometric { start: -0.3, width: 0.05, ratio: 0.98 }]),
+    [vec![10, 21], vec![13]],
+    700
+);

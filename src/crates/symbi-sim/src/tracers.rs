@@ -3732,8 +3732,8 @@ fn partition_seeded<const D: usize>(
     per_tile
 }
 
-/// the whole grid's mass-weighted apportionment of a tracer population on a uniform grid, held
-/// as one count a cell, from which a tile constructs the tracers of its own cells: the ids,
+/// the whole grid's mass-weighted apportionment of a tracer population, held as one count a
+/// cell, from which a tile constructs the tracers of its own cells: the ids,
 /// positions, owners, cohorts and weight `seed_mass_weighted` gives them on the whole grid, in
 /// the order a partition of that population hands them to the tile
 pub struct WholeGridSeed<const D: usize> {
@@ -3745,18 +3745,30 @@ pub struct WholeGridSeed<const D: usize> {
     /// the sum of the cells' seed masses, in the domain order
     mass: f64,
     n: usize,
+    /// the grid's spacing is mapped: a cell's seed mass carries its coordinate volume
+    mapped: bool,
 }
 
 impl<const D: usize> WholeGridSeed<D> {
-    /// apportion `n` tracers over the whole grid of `cells`, whose cell at container address
-    /// `address` (the first axis fastest) has the seed mass `mass(address)`: its conserved
-    /// density on a uniform grid
-    pub fn apportion(cells: [usize; D], n: usize, mass: impl Fn(usize) -> f64) -> Self {
+    /// apportion `n` tracers over `grid`, whose cell at container address `address` (the
+    /// first axis fastest) has the conserved density `density(address)`. a cell's seed mass is
+    /// that density on a uniform grid, where every cell has one coordinate volume, and the
+    /// density times the cell's coordinate volume on a mapped grid
+    pub fn of_densities(grid: &crate::placement::WholeGrid<D>, n: usize, density: impl Fn(usize) -> f64) -> Self {
+        let cells = grid.cells;
+        let mapped = grid.maps.is_some();
         let total: usize = cells.iter().product();
         let mut masses = Vec::with_capacity(total);
         let mut cell = [0usize; D];
         for _ in 0..total {
-            masses.push(mass(cell_address(cell, cells)));
+            let den = density(cell_address(cell, cells));
+            masses.push(if mapped {
+                let width: [f64; D] = std::array::from_fn(|a| grid.face(a, cell[a] as isize + 1) - grid.face(a, cell[a] as isize));
+                let volume: f64 = width.iter().product();
+                den * volume
+            } else {
+                den
+            });
             // the next cell in the domain order
             for dd in (0..D).rev() {
                 cell[dd] += 1;
@@ -3773,7 +3785,7 @@ impl<const D: usize> WholeGridSeed<D> {
             first_id.push(next);
             next += count as u64;
         }
-        Self { cells, counts, first_id, mass: masses.iter().sum(), n }
+        Self { cells, counts, first_id, mass: masses.iter().sum(), n, mapped }
     }
 
     /// the tracers the apportionment seeds over the whole grid
@@ -3789,8 +3801,8 @@ impl<const D: usize> WholeGridSeed<D> {
         tile_lo: [usize; D],
         cell_cohorts: Option<&[u16]>,
     ) -> Result<TracerSet<D>, String> {
-        if sim.geom.maps.is_some() {
-            return Err("a tile seeds its own tracers from cell densities on a uniform grid; this grid's spacing is mapped".to_string());
+        if sim.geom.maps.is_some() != self.mapped {
+            return Err("the tile's spacing and the apportioned grid's differ: one is mapped, the other uniform".to_string());
         }
         let total: usize = self.cells.iter().product();
         if let Some(labels) = cell_cohorts
@@ -3800,7 +3812,9 @@ impl<const D: usize> WholeGridSeed<D> {
         }
         let interior = sim.geom.interior.clone();
         let layout = TransportLayout { global_cells: self.cells, tile_offset: tile_lo, wraps: [false; D], level: 0 };
-        let volume: f64 = sim.geom.dx[..D].iter().product();
+        // the coordinate volume every cell of a uniform grid shares; a mapped grid's masses
+        // carry each cell's own
+        let volume: f64 = if self.mapped { 1.0 } else { sim.geom.dx[..D].iter().product() };
         let mut set = TracerSet {
             weight: if self.n == 0 { 0.0 } else { self.mass * volume / self.n as f64 },
             next_id: self.seeded(),
@@ -3814,8 +3828,12 @@ impl<const D: usize> WholeGridSeed<D> {
                 continue;
             }
             let width: [f64; D] = std::array::from_fn(|a| sim.geom.cell_width(c, a));
-            let center = sim.geom.centroid(c);
-            let lo: [f64; D] = std::array::from_fn(|a| center[a] - 0.5 * sim.geom.dx[a]);
+            let lo: [f64; D] = if self.mapped {
+                sim.geom.stagger_coord(c, [crate::state::Loc::Face; D])
+            } else {
+                let center = sim.geom.centroid(c);
+                std::array::from_fn(|a| center[a] - 0.5 * sim.geom.dx[a])
+            };
             let owner = cell_container(c, &interior, layout);
             let cohort = match cell_cohorts {
                 Some(labels) => {
