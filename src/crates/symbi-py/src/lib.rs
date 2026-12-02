@@ -217,6 +217,9 @@ struct Config {
     chi_owned: std::collections::HashMap<usize, Vec<f64>>,
     // immutable initial-material cohort per interior cell.
     cohort_ic: Vec<u16>,
+    /// a launched worker's restart checkpoint holds the tracer population of the run's
+    /// scheme, which the restart hands to the tiles by owner: the worker seeds none
+    population_restored: bool,
     // the prescribed binary orbit (`body_system.binary_config`), if any; attaches the Keplerian
     // orbit to the body collection so the two components orbit each other. None for non-binary runs.
     binary: Option<BinaryCfg>,
@@ -1600,6 +1603,7 @@ fn parse_config(dict: &Bound<'_, PyDict>) -> PyResult<Config> {
         chi_ic: Vec::new(),
         chi_owned: std::collections::HashMap::new(),
         cohort_ic: Vec::new(),
+        population_restored: false,
         binary: parse_binary(dict)?,
         diagnostic_interval: get_f64_or(dict, "diagnostic_interval", 0.0),
         n_gpus: dict
@@ -2724,7 +2728,7 @@ fn whole_iterator_reason(cfg: &Config, cellwise: bool, facewise: bool, reduced: 
     if cfg.refinement_enabled {
         return Some("a refined run: its levels seed from the whole grid's rows");
     }
-    if cfg.n_tracers > 0 || !cfg.cohort_ic.is_empty() {
+    if cfg.seeds_tracers() || !cfg.cohort_ic.is_empty() {
         return Some("a tracer population seeds from the whole grid's density");
     }
     // a concentration stated cell by cell is held tile by tile, beside an empty whole-grid buffer
@@ -11967,6 +11971,63 @@ fn resumed_excision_scales(cfg: &Config) -> Result<Option<(f64, f64)>, String> {
     }
 }
 
+/// the checkpoint group that holds the tracer population of a scheme: the discrete
+/// population, or the continuous positions of the ito schemes
+fn population_group(scheme: &str) -> &'static str {
+    if scheme == "discrete" { "tracers" } else { "continuous_tracers" }
+}
+
+/// whether the checkpoint a launched flat run resumes from holds the population of the run's
+/// tracer scheme. the restart then hands every tile the tracers its cells own, and a worker
+/// seeds no population and reads no cohort label. a checkpoint without that group leaves the
+/// workers their seeded population, and a refined run seeds its levels as a fresh one does
+fn checkpoint_holds_population(cfg: &Config) -> bool {
+    match cfg.restart_path.as_deref() {
+        Some(path) if cfg.n_tracers > 0 && !cfg.refinement_enabled => {
+            symbi_io::read_attrs(std::path::Path::new(path), population_group(&cfg.tracer_scheme)).is_ok()
+        }
+        _ => false,
+    }
+}
+
+impl Config {
+    /// whether the run's builders seed a tracer population: a traced run whose restart
+    /// checkpoint leaves the population to them
+    fn seeds_tracers(&self) -> bool {
+        self.n_tracers > 0 && !self.population_restored
+    }
+}
+
+/// whether a resumed worker of a config that states its gas as an iterator reads that
+/// iterator's first row alone, for the row contract: the run is one whose workers would hold
+/// their own cells' rows were the gas stated cell by cell (`by_cells` is the reason they
+/// would not), it is unmagnetized, and the checkpoint supplies whatever the rows would, the
+/// scales of the excision floors (`scales_needed`) included
+fn resumed_iterator_rows_stand(resumed: bool, magnetized: bool, by_cells: Option<&str>, scales_needed: bool) -> bool {
+    resumed && !magnetized && by_cells.is_none() && !scales_needed
+}
+
+#[cfg(test)]
+mod resumed_seed_tests {
+    use super::{population_group, resumed_iterator_rows_stand};
+
+    #[test]
+    fn each_scheme_names_its_checkpoint_group() {
+        assert_eq!(population_group("discrete"), "tracers");
+        assert_eq!(population_group("ito2"), "continuous_tracers");
+        assert_eq!(population_group("ito3"), "continuous_tracers");
+    }
+
+    #[test]
+    fn a_resumed_unmagnetized_run_the_checkpoint_fully_restores_reads_one_iterator_row() {
+        assert!(resumed_iterator_rows_stand(true, false, None, false));
+        assert!(!resumed_iterator_rows_stand(false, false, None, false), "a fresh run walks its iterator");
+        assert!(!resumed_iterator_rows_stand(true, true, None, false), "a magnetized run's field iterators are drained with its rows");
+        assert!(!resumed_iterator_rows_stand(true, false, Some("a seeded tracer population"), false), "a consumer of the whole grid's rows keeps them");
+        assert!(!resumed_iterator_rows_stand(true, false, None, true), "floors scaled by the initial atmosphere read it off the rows");
+    }
+}
+
 /// whether a launched gas worker constructs the tracers of its own tiles from the density rows
 /// it holds: a newtonian gas, whose conserved density is the stated one, on a uniform grid,
 /// where a cell's seed mass is that density. a relativistic gas, whose conserved density
@@ -15721,6 +15782,9 @@ fn run_worker_process(
     if cfg.refinement_enabled {
         return run_refined_worker_process(cfg, prims, bufs, launch, fault, drained);
     }
+    if cfg.population_restored {
+        report_tracer_seed(launch, "checkpoint", 0, 0, 0, 0, 0);
+    }
     // the tiles are built and evolved at the grid's dimension; every helper below is
     // dimension-generic, so one body serves the plane and the volume
     macro_rules! worker_of_dims {
@@ -15842,7 +15906,7 @@ fn run_worker_process(
             }
             // the tracer population is the single grid's: the whole grid's densities apportion
             // it, and each worker holds the share of its own tiles
-            if cfg.n_tracers > 0 {
+            if cfg.seeds_tracers() {
                 let mut per_tile = if tiles_seed_own_tracers(&cfg.regime, tiles[0].0.geom.maps.is_some()) {
                     // each tile constructs the tracers of its own cells from the apportionment
                     // of the density rows the worker holds
@@ -15975,7 +16039,7 @@ fn run_worker_process(
             // the tracer population seeds once from the whole-grid density, as the single grid's,
             // and each worker keeps its own tiles' share; the whole-grid state lives for the
             // seeding alone
-            if cfg.n_tracers > 0 {
+            if cfg.seeds_tracers() {
                 let global = Sim::build(NewtonianMhd, host_eos(cfg), $geom)
                     .placed(&whole, &whole.single())
                     .ghosts(ghost_width(cfg))
@@ -16080,7 +16144,7 @@ fn run_worker_process(
             // the tracer population seeds once from the whole-grid density, as the single grid's,
             // and each worker keeps its own tiles' share; the whole-grid state lives for the
             // seeding alone
-            if cfg.n_tracers > 0 {
+            if cfg.seeds_tracers() {
                 let global = Sim::build(Rmhd, host_eos(cfg), $geom)
                     .placed(&whole, &whole.single())
                     .ghosts(ghost_width(cfg))
@@ -16196,7 +16260,7 @@ fn run_worker_process(
             // the tracer population seeds once from the whole-grid density, as the single grid's,
             // and each worker keeps its own tiles' share; the whole-grid state lives for the
             // seeding alone
-            if cfg.n_tracers > 0 {
+            if cfg.seeds_tracers() {
                 let global = Sim::build(IsoNewtonian, Isothermal { cs: cfg.cs }, $geom)
                     .placed(&whole, &whole.single())
                     .ghosts(ghost_width(cfg))
@@ -16293,7 +16357,7 @@ fn run_worker_process(
             // the tracer population seeds once from the whole-grid density, as the single grid's,
             // and each worker keeps its own tiles' share; the whole-grid state lives for the
             // seeding alone
-            if cfg.n_tracers > 0 {
+            if cfg.seeds_tracers() {
                 let global = Sim::build(IsothermalMhd, Isothermal { cs: cfg.cs }, $geom)
                     .placed(&whole, &whole.single())
                     .ghosts(ghost_width(cfg))
@@ -18186,7 +18250,12 @@ fn launch_worker(
             }
         }
     }
-    cfg.cohort_ic = drain_cohort(cohort_field)?;
+    // a resumed run whose checkpoint holds its tracer population seeds none: the cohort labels
+    // of a fresh population stay unread
+    cfg.population_restored = checkpoint_holds_population(&cfg);
+    if !cfg.population_restored {
+        cfg.cohort_ic = drain_cohort(cohort_field)?;
+    }
     sample_scale_factor(&mut cfg, a, adot)?;
     let reason = source(&cfg);
     let global_cells: usize = cfg.n_cells[..cfg.dims.min(3)].iter().product();
@@ -18277,6 +18346,20 @@ fn launch_worker(
                     held
                 }
             };
+            (Vec::new(), Some(held), Vec::new())
+        }
+        // a resumed worker of a config that states its gas as an iterator, where the checkpoint
+        // restores every field of its tiles: the iterator's first row stands in every cell
+        // until then, read for the row contract
+        (Some(_), None, Ok(_))
+            if resumed_iterator_rows_stand(cfg.restart_path.is_some(), magnetized, whole_iterator_reason(&cfg, true, true, reductions.is_some(), narrow), reduce_scales) =>
+        {
+            let row: Vec<f64> = match prim_gen.try_iter()?.next() {
+                Some(row) => row?.extract()?,
+                None => return Err(PyValueError::new_err("the config's initial state iterator yields no row")),
+            };
+            let held = OwnedRows { width: row.len(), tiles: std::collections::HashMap::new(), magnetic: std::collections::HashMap::new(), standing: Some(row) };
+            report.print(["checkpoint", "checkpoint"], 1, 0, "the checkpoint restores every field of the worker's tiles: the iterator's first row is read for the row contract");
             (Vec::new(), Some(held), Vec::new())
         }
         _ => {

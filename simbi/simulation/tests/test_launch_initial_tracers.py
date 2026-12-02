@@ -14,11 +14,17 @@
 #   owner, cohort, flags, noise counter, weight, id counter and seed; the gas
 #   and the population of the scheduled and final checkpoints equal one grid's
 # - one grid's first scheduled checkpoint resumed on two workers under other
-#   cuts ends on one grid's gas and population
+#   cuts takes its population from the checkpoint: each worker reads one row of
+#   the gas iterator, for the row contract, and no cohort label, sums no
+#   density and constructs no tracer, and the run ends on one grid's gas and
+#   population after tracers drew noise and crossed the new cuts
+# - the same checkpoint with its tracer group removed leaves the resumed
+#   workers the population they seed, as a checkpoint written without one does
 #
 # run: pytest -m simulation simbi/simulation/tests/test_launch_initial_tracers.py
 # =============================================================================
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -161,8 +167,35 @@ def test_three_workers_seed_the_tracers_of_their_own_tiles(tmp_path: Path, scrip
 
     # one grid's checkpoint resumed on two workers of three slabs under other cuts
     other = ph.write_layout(tmp_path / "two.toml", 2, cuts=OTHER_CUTS, owner=[0, 1, 0])
-    _go("launch", script, tmp_path / "resumed", "--layout", str(other), "--checkpoint", str(marks[0]))
+    kept = _population(marks[0], GROUP)
+    assert int(kept["random_counter"].min()) > 0 and not np.array_equal(kept["position"], seeded["position"]), "the checkpoint holds the opening population"
+    again = _go("launch", script, tmp_path / "resumed", "--layout", str(other), "--checkpoint", str(marks[0]))
+    said = again.stdout + again.stderr
+    # the checkpoint restores the gas and the population: one iterator row a worker, for the
+    # row contract, no cohort label, no density summed and no tracer constructed
+    rows = {int(worker): (source, int(evaluated)) for worker, source, evaluated, _retained, _owned, _total, _reason in STATE.findall(said)}
+    assert rows == {worker: ("checkpoint", 1) for worker in range(2)}, f"the resumed workers' gas rows {rows}\n{again.stderr[-2000:]}"
+    walked = {int(worker): (int(gas), int(cohort)) for worker, gas, cohort in WALKED.findall(said)}
+    assert walked == {worker: (1, 0) for worker in range(2)}, f"the resumed workers' interpreters yielded {walked}"
+    reports = {int(worker): (source, *(int(count) for count in counts)) for worker, source, *counts in SEEDED.findall(said)}
+    assert reports == {worker: ("checkpoint", 0, 0, 0, 0, 0) for worker in range(2)}, f"the resumed workers' tracer seeding {reports}"
+    moved = {int(count) for count in MIGRATIONS.findall(said)}
+    assert len(moved) == 1 and moved.pop() > 0, "no tracer crossed a cut of the resumed run"
     resumed = tmp_path / "resumed"
     (second,) = _scheduled(resumed)
     _same(second, marks[1], "the resumed workers' checkpoint against one grid's of the same step")
     _same(_only(resumed, "*final*.h5"), final, "one grid's checkpoint resumed on two workers under other cuts")
+
+    # the checkpoint without its tracer group: the resumed workers keep the population they seed
+    bare = tmp_path / "bare.h5"
+    shutil.copy(marks[0], bare)
+    with h5py.File(bare, "r+") as f:
+        del f[GROUP]
+    fresh = _go("launch", script, tmp_path / "bare", "--layout", str(other), "--checkpoint", str(bare))
+    said = fresh.stdout + fresh.stderr
+    rows = {int(worker): (source, int(evaluated)) for worker, source, evaluated, _retained, _owned, _total, _reason in STATE.findall(said)}
+    assert rows == {worker: ("whole-grid-iterator", total) for worker in range(2)}, f"the workers resumed without a population read {rows}"
+    reports = {int(worker): (source, *(int(count) for count in counts)) for worker, source, *counts in SEEDED.findall(said)}
+    assert {report[0] for report in reports.values()} == {"held-rows"} and sum(report[5] for report in reports.values()) == TRACERS, f"the workers resumed without a population seeded {reports}"
+    carried = _population(_only(tmp_path / "bare", "*final*.h5"), GROUP)
+    assert sorted(carried["id"].tolist()) == list(range(TRACERS)) and set(carried["cohort"].tolist()) == {0, 1}, "the seeded population did not survive the restart"
