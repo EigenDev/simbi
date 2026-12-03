@@ -217,8 +217,8 @@ struct Config {
     chi_owned: std::collections::HashMap<usize, Vec<f64>>,
     // immutable initial-material cohort per interior cell.
     cohort_ic: Vec<u16>,
-    /// a launched worker's restart checkpoint holds the tracer population of the run's
-    /// scheme, which the restart hands to the tiles by owner: the worker seeds none
+    /// the restart checkpoint holds the tracer population of the run's scheme, which the
+    /// restart hands to the grid, or to the tiles by owner: the run seeds none
     population_restored: bool,
     // the prescribed binary orbit (`body_system.binary_config`), if any; attaches the Keplerian
     // orbit to the body collection so the two components orbit each other. None for non-binary runs.
@@ -6934,7 +6934,7 @@ macro_rules! build_and_run_hydro {
         };
         let sim = {
             let mut sim = sim;
-            if cfg.n_tracers != 0 {
+            if cfg.seeds_tracers() {
                 attach_configured_tracers(&mut sim, cfg)?;
             }
             // unconditional: the census list is empty on a run that registered none, so this
@@ -9082,7 +9082,7 @@ macro_rules! build_and_run_mhd {
         };
         let sim = {
             let mut sim = sim;
-            if cfg.n_tracers != 0 {
+            if cfg.seeds_tracers() {
                 attach_configured_tracers(&mut sim, cfg)?;
             }
             // unconditional: the census list is empty on a run that registered none, so this
@@ -9210,7 +9210,7 @@ macro_rules! build_and_run_imhd {
         };
         let sim = {
             let mut sim = sim;
-            if cfg.n_tracers != 0 {
+            if cfg.seeds_tracers() {
                 attach_configured_tracers(&mut sim, cfg)?;
             }
             // unconditional: the census list is empty on a run that registered none, so this
@@ -9975,7 +9975,7 @@ macro_rules! build_and_run_iso {
         };
         let sim = {
             let mut sim = sim;
-            if cfg.n_tracers != 0 {
+            if cfg.seeds_tracers() {
                 attach_configured_tracers(&mut sim, cfg)?;
             }
             // unconditional: the census list is empty on a run that registered none, so this
@@ -12017,16 +12017,15 @@ impl Config {
     }
 }
 
-/// whether a run on in-process tiles resumed from a checkpoint reads the first row of the
-/// config's gas iterator alone: an unmagnetized gas under one closure for the whole grid and no
+/// whether a run on one grid or on in-process tiles resumed from a checkpoint reads the first
+/// row of the config's gas iterator alone: an unmagnetized gas under one closure for the whole grid and no
 /// declared stationary target, of a regime, chart and feature set whose launched workers would
 /// each hold their own cells' rows, with the scales of any excision floors in the checkpoint
 /// (`scales_stored`). the checkpoint then restores every field the rows would seed
-fn tiles_resume_on_one_row(cfg: &Config, scales_stored: bool) -> bool {
+fn resume_reads_one_row(cfg: &Config, scales_stored: bool) -> bool {
     let magnetized = matches!(cfg.regime.as_str(), "nmhd" | "imhd" | "rmhd");
     let narrow = matches!(field_precision_of(cfg), Ok(FieldPrecision::Single));
-    cfg.n_gpus > 1
-        && !cfg.locally_isothermal
+    !cfg.locally_isothermal
         && cfg.equilibrium_json.is_none()
         && resumed_iterator_rows_stand(cfg.restart_path.is_some(), magnetized, whole_iterator_reason(cfg, true, true, false, narrow), cfg.excision_radius > 0.0 && !scales_stored)
 }
@@ -13144,9 +13143,9 @@ fn run_simulation(
     // drain the passive-scalar generator (None = undyed). one flat cell-centered
     // buffer; the per-arm seeding checks the count against the interior.
     cfg.chi_ic = drain_dye(chi_field)?;
-    // host tiles resumed from a checkpoint that holds their tracer population seed none: the
-    // cohort labels of a fresh population stay unread
-    cfg.population_restored = cfg.n_gpus > 1 && checkpoint_holds_population(&cfg);
+    // a run resumed from a checkpoint that holds its tracer population seeds none: the cohort
+    // labels of a fresh population stay unread
+    cfg.population_restored = checkpoint_holds_population(&cfg);
     if !cfg.population_restored {
         cfg.cohort_ic = drain_cohort(cohort_field)?;
     }
@@ -13163,9 +13162,9 @@ fn run_simulation(
     // a resumed excised run continues under the scales its checkpoint records; a fresh one, and
     // one resumed from a file written before they were recorded, reduces them from its rows
     let stored = resumed_excision_scales(&cfg).map_err(PyValueError::new_err)?;
-    // resumed host tiles whose checkpoint restores every field read the iterator's first row,
-    // for the row contract; it stands in every cell until the checkpoint is read
-    let (prims, rows_read) = if tiles_resume_on_one_row(&cfg, stored.is_some()) {
+    // a resumed run whose checkpoint restores every field reads the iterator's first row, for
+    // the row contract; it stands in every cell until the checkpoint is read
+    let (prims, rows_read) = if resume_reads_one_row(&cfg, stored.is_some()) {
         let row: Vec<f64> = match prim_gen.try_iter()?.next() {
             Some(row) => row?.extract()?,
             None => return Err(PyValueError::new_err("the config's initial state iterator yields no row")),
