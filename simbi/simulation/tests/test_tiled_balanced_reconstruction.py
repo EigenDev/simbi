@@ -18,8 +18,11 @@
 # band's chains across each cut. a cut on a patch face matches on host tiles
 # and launch, fresh and after a rejected step, the tile across it refluxing and
 # recovering the band's uncovered cell before the band chains from it. a chart
-# outside that scope (the (r, z) plane) and a cut on a level-2 patch face, whose
-# band starts across a cut of level 1, are refused by name before any output.
+# outside that scope (a wedge of the (r, phi) disk) and a cut on a level-2 patch
+# face, whose band starts across a cut of level 1, run on one grid and are
+# refused by name on tiles before any output. the two-component (r, z) plane,
+# whose balanced kernels are unverified on every driver, keeps its own refusal
+# on one grid, host tiles and launch.
 # every arm runs as a fresh process on the session's backend and placement
 # (parity_harness), the tiled ones as host tiles; the refusal on host tiles
 # involves no launch and runs under the local placement.
@@ -199,7 +202,7 @@ class SphericalAtmosphere(SimbiProblem):
 
 
 class CylindricalPlaneAtmosphere(SphericalAtmosphere):
-    """the radial atmosphere on the (r, z) plane, a chart the tiled balance has no gate on"""
+    """the radial atmosphere on the (r, z) plane as rows of two velocity components"""
 
     resolution: Annotated[tuple[int, int], ProblemParam((32, 16), cli=True, description="grid")]
     bounds: Annotated[list[tuple[float, float]], ProblemParam([(1.0, 2.0), (0.0, 1.0)], description="(r, z)")]
@@ -219,6 +222,14 @@ class CylindricalPlaneAtmosphere(SphericalAtmosphere):
                     yield (rho, 0.0, 0.0, rho**g)
 
         return gas
+
+
+class DiskAtmosphere(CylindricalPlaneAtmosphere):
+    """the radial atmosphere on a wedge of the (r, phi) disk between reflecting walls, a chart the
+    tiled balance has no gate on"""
+
+    bounds: Annotated[list[tuple[float, float]], ProblemParam([(1.0, 2.0), (0.0, 1.0)], description="(r, phi)")]
+    coord_system: Annotated[CoordSystem, ProblemParam(CoordSystem.PLANAR_CYLINDRICAL, description="chart")]
 
 
 class CylindricalAtmosphere(SphericalAtmosphere):
@@ -466,16 +477,33 @@ def test_a_resumed_balanced_refined_run_continues_the_uninterrupted_one(tmp_path
     ph.same_checkpoint(resumed, whole, f"{cls} resumed on two launched workers", exclude=("body_diagnostics",))
 
 
+DISK_REFUSAL = "wb_reconstruction on the 2-dimensional (r, phi) cylindrical grid with several tiles is outside the gated tiled runs"
+PLANE_REFUSAL = "with rows of two velocity components (v_r, v_z) on the cylindrical (r, z) plane"
+PLANE_KERNEL = "this operator has no verified two-component (r, z) kernel"
+
+
+def _marched(path: Path) -> None:
+    """the checkpoint holds a finite gas at the step cap"""
+    with h5py.File(path, "r") as f:
+        step = int(f["level_0"].attrs["iteration"])
+        assert step == STEPS, f"{path.name} stands at step {step}"
+        for name in ("rho", "pre"):
+            values = f[f"level_0/partition_0/hydro/primitives/{name}"][()]
+            assert np.isfinite(values).all() and float(values.min()) > 0.0, f"{name} of {path.name}"
+
+
 @ph.local_only
 @pytest.mark.parametrize(
     ("cls", "decompose", "reason"),
     [
-        ("CylindricalPlaneAtmosphere", None, "wb_reconstruction on the 2-dimensional (r, z) cylindrical grid with several tiles is outside the gated tiled runs"),
+        ("DiskAtmosphere", None, DISK_REFUSAL),
         # root cut x = 9 falls on level-1 cell 18, level 2's low x face: its band starts across a cut of level 1
         ("NestedBalancedAtmosphere", [[9], []], "crosses the 4-cell balanced restriction band inside the level-2 patch face at level-1 cell 18"),
     ],
 )
 def test_the_balanced_reconstruction_outside_the_gated_scope_is_refused_on_host_tiles(tmp_path: Path, fixture: Path, cls: str, decompose, reason: str) -> None:
+    # one grid marches the configuration: the tiles' refusal is of the tiling alone
+    _marched(_final(fixture, cls, tmp_path / "whole"))
     gpus = 2 if decompose is None else _tiles(decompose)
     done = _run(fixture, cls, tmp_path / "out", gpus, "" if decompose is None else f", decompose={decompose!r}", check=False)
     assert done.returncode != 0, f"{cls} ran on host tiles"
@@ -484,8 +512,27 @@ def test_the_balanced_reconstruction_outside_the_gated_scope_is_refused_on_host_
 
 
 def test_an_ungated_balanced_chart_is_refused_on_launch(tmp_path: Path, fixture: Path) -> None:
+    # one grid marches the disk at the launch's resolution
+    _marched(_final(fixture, "DiskAtmosphere", tmp_path / "whole"))
     out = tmp_path / "out"
-    done = _launch(fixture, "CylindricalPlaneAtmosphere", out, shape=(2, 1), steps=1, resolution=None, expect_ok=False)
+    done = _launch(fixture, "DiskAtmosphere", out, shape=(2, 1), steps=1, resolution=None, expect_ok=False)
     assert done.returncode != 0, f"the launch succeeded:\n{done.stdout}"
-    assert "wb_reconstruction on the 2-dimensional (r, z) cylindrical grid with several tiles is outside the gated tiled runs" in " ".join(done.stderr.split()), done.stderr
+    assert DISK_REFUSAL in " ".join(done.stderr.split()), done.stderr
+    assert not (out.exists() and list(out.glob("*.h5"))), "a checkpoint was published"
+
+
+@ph.local_only
+def test_the_balanced_two_component_plane_keeps_its_own_refusal_on_every_driver(tmp_path: Path, fixture: Path) -> None:
+    for label, gpus in (("one grid", 1), ("two host tiles", 2)):
+        out = tmp_path / f"g{gpus}"
+        done = _run(fixture, "CylindricalPlaneAtmosphere", out, gpus, check=False)
+        said = " ".join(done.stderr.split())
+        assert done.returncode != 0, f"the (r, z) plane ran on {label}"
+        assert PLANE_REFUSAL in said and PLANE_KERNEL in said, f"{label}: {done.stderr[-1500:]}"
+        assert not list(out.glob("*.h5")), f"output was written before the refusal on {label}"
+    out = tmp_path / "launched"
+    done = _launch(fixture, "CylindricalPlaneAtmosphere", out, shape=(2, 1), steps=1, resolution=None, expect_ok=False)
+    said = " ".join(done.stderr.split())
+    assert done.returncode != 0, f"the launch succeeded:\n{done.stdout}"
+    assert PLANE_REFUSAL in said and PLANE_KERNEL in said, done.stderr
     assert not (out.exists() and list(out.glob("*.h5"))), "a checkpoint was published"
