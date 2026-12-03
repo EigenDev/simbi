@@ -22,7 +22,7 @@
 #  simbi plot data/traced_kh/*.h5 --tracers-only --tracer-render scatter
 # =============================================================================
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Optional
 
 import numpy as np
 from pydantic import computed_field
@@ -132,9 +132,15 @@ class TracedKelvinHelmholtz(SimbiProblem):
     def _in_layer(self, y: float) -> bool:
         return abs(y) < 0.25
 
-    def tracer_cohort(self) -> GasStateGenerator:
-        """label the dense layer independently of its later position."""
+    def tracer_cohort(self) -> Optional[GasStateGenerator]:
+        """label the dense layer independently of its later position; a run
+        with zero tracers declares no cohort."""
+        if self.tracers == 0:
+            return None
+        return self._layer_cohort()
 
+    def _layer_cohort(self) -> GasStateGenerator:
+        """one label per cell in the gas traversal order: 1 in the dense layer."""
         nx, ny = self.resolution
         (_, _), (ymin, ymax) = self.bounds[0], self.bounds[1]
         dy = (ymax - ymin) / ny
