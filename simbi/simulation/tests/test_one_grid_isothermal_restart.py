@@ -3,14 +3,14 @@
 #
 # the rows one grid reads of an isothermal gas under one sound speed before a
 # checkpoint replaces them: the shipped isothermal kelvin-helmholtz example
-# through `simbi run`, a 96 x 80 periodic cartesian plane whose density,
-# velocities and derived pressure vary from cell to cell.
+# through `simbi run`, a 96 x 80 periodic cartesian plane whose density and
+# velocities vary from cell to cell.
 # - started fresh, the grid walks the iterator's 7,680 rows
 # - resumed from its first scheduled checkpoint, the grid reads one row of the
 #   iterator, for the row contract, and publishes the uninterrupted run's next
 #   scheduled and final checkpoints: step, clock, the conserved state and the
-#   saved primitives with their stored halo, the pressure the closure derives
-#   from the restored density included
+#   saved primitives with their stored halo, and the stored squared sound
+#   speed
 # - the checkpoint's state differs from the iterator's first row in every
 #   field the row states, so a grid left holding that row fails the comparison
 #
@@ -21,6 +21,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import h5py
 import numpy as np
 import pytest
 
@@ -78,10 +79,18 @@ def _go(script: Path, out: Path, *flags: str) -> dict[str, object]:
     return {"rows_read": int(plan[4]), "rows_yielded": int(walked)}
 
 
+def _state(path: Path) -> dict[str, np.ndarray]:
+    """the conserved state, the saved primitives and the stored squared sound speed, halo included"""
+    out = _fields(path)
+    with h5py.File(path, "r") as f:
+        out["iso_cs2"] = f["level_0/iso_cs2"][()]
+    return out
+
+
 def _same(got: Path, want: Path, label: str) -> None:
-    """the conserved state and the saved primitives, their stored halo included, and the clock, bit for bit"""
-    a, b = _fields(got), _fields(want)
-    assert sorted(a) == sorted(b) and {"conserved/den", "conserved/m1", "conserved/m2"} <= set(a) and any(name.endswith("/primitives/pre") for name in a), f"{label}: datasets {sorted(a)} against {sorted(b)}"
+    """the conserved state, the saved primitives and the squared sound speed, their stored halo included, and the clock, bit for bit"""
+    a, b = _state(got), _state(want)
+    assert sorted(a) == sorted(b) and {"conserved/den", "conserved/m1", "conserved/m2", "iso_cs2"} <= set(a) and sum("/primitives/" in name for name in a) == 3, f"{label}: datasets {sorted(a)} against {sorted(b)}"
     for name in a:
         assert a[name].dtype == b[name].dtype and a[name].shape == b[name].shape, f"{label}: {name} is {a[name].dtype}{a[name].shape} against {b[name].dtype}{b[name].shape}"
         assert a[name].tobytes() == b[name].tobytes(), f"{label}: {name} differs in {int((a[name] != b[name]).sum())} of {a[name].size} values"
@@ -101,9 +110,9 @@ def test_a_resumed_isothermal_grid_reads_one_row_and_continues_the_uninterrupted
     assert len(marks) == 2 and 2 < _clock(marks[0])[0] < _clock(marks[1])[0] < _clock(final)[0], f"checkpoints at {[_clock(p) for p in marks]} of {_clock(final)}"
 
     # the checkpoint holds a state apart from the iterator's first row in every field the row
-    # states and in the derived pressure, and the run moves it on before the next checkpoint
+    # states, and the run moves it on before the next checkpoint
     kept, later = _fields(marks[0]), _fields(marks[1])
-    for name in ("rho", "v1", "v2", "pre"):
+    for name in ("rho", "v1", "v2"):
         (path,) = [key for key in kept if key.endswith(f"/primitives/{name}")]
         assert np.unique(kept[path]).size > 2, f"the checkpoint's {name} is one row repeated"
         assert kept[path].tobytes() != later[path].tobytes(), f"{name} stood still between the checkpoints"
