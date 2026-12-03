@@ -3625,6 +3625,13 @@ where
         level.state.retry_guard = guard;
         level.state.retry_exclusion = exclusion;
     }
+    // the tracers the grid holds as built, ahead of any checkpoint
+    let built: usize = hier
+        .levels
+        .iter()
+        .map(|level| level.state.tracers.as_ref().map_or(0, |set| set.len()) + level.state.continuous_tracers.as_ref().map_or(0, |set| set.len))
+        .sum();
+    report_tile_tracer_seed(cfg, 1, built);
     if let Some(path) = cfg.restart_path.as_deref() {
         // a restart may run deeper than the file it resumes from — the bootstrap ladder, where a
         // rung converges at its own resolution and the next resumes it with one more level. the
@@ -12092,9 +12099,9 @@ fn report_tracer_seed(launch: &WorkerLaunch, source: &str, state_cells: usize, d
     }
 }
 
-/// one line, under SIMBI_EXPLAIN_PLAN=1, for the seeding of a traced run on in-process tiles:
-/// the cells of the whole-grid state built for the seeding, the densities and cohort labels
-/// read, and the tracers the tiles hold as built, ahead of any checkpoint
+/// one line, under SIMBI_EXPLAIN_PLAN=1, for the seeding of a traced run on one grid (one tile)
+/// or on in-process tiles: the root cells of the state built for the seeding, the densities and
+/// cohort labels read, and the tracers the tiles hold as built, ahead of any checkpoint
 fn report_tile_tracer_seed(cfg: &Config, tiles: usize, built: usize) {
     use std::io::Write;
     if cfg.n_tracers > 0 && std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1") {
