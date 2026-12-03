@@ -7343,12 +7343,14 @@ where
         // the whole grid's interior in the tile's `index + offset` frame
         s.geom.whole_span = Some(grid.interior_span(&s.geom, *offset));
     }
-    if cfg.n_tracers > 0 {
+    if cfg.seeds_tracers() {
         reporter.milestone(&format!(
             "tracers: {} seeded on the whole grid at initialization, a whole-grid allocation that \
              lives for the seeding alone",
             cfg.n_tracers
         ));
+    } else if cfg.n_tracers > 0 {
+        reporter.milestone("tracers: the checkpoint's population, each tile holding the tracers its cells own");
     }
     // the run decides its conservation receipts before its first checkpoint, as its march will
     {
@@ -8588,7 +8590,7 @@ macro_rules! build_and_run_hydro_decomposed {
         // the tracer population seeds once from the whole-grid density and splits across the
         // tiles by position, so the run starts from the particles a single grid would carry;
         // the whole-grid state lives for that seeding alone.
-        if cfg.n_tracers > 0 {
+        if cfg.seeds_tracers() {
         let global = Sim::build($regime, host_eos(cfg), $geom)
             .placed(&whole, &whole.single())
             .ghosts(ghost_width(cfg))
@@ -9333,7 +9335,7 @@ macro_rules! build_and_run_mhd_decomposed {
         // the tracer population seeds once from the whole-grid density and splits across the
         // tiles by position, so the run starts from the particles a single grid would carry;
         // the whole-grid state lives for that seeding alone.
-        if cfg.n_tracers > 0 {
+        if cfg.seeds_tracers() {
         let mut global = Sim::build($regime, host_eos(cfg), $geom)
             .placed(&whole, &whole.single())
             .cfl(cfg.cfl)
@@ -9488,7 +9490,7 @@ macro_rules! build_and_run_imhd_decomposed {
         // the tracer population seeds once from the whole-grid density and splits across the
         // tiles by position, so the run starts from the particles a single grid would carry;
         // the whole-grid state lives for that seeding alone.
-        if cfg.n_tracers > 0 {
+        if cfg.seeds_tracers() {
         let mut global = Sim::build(IsothermalMhd, Isothermal { cs: cfg.cs }, $geom)
             .placed(&whole, &whole.single())
             .cfl(cfg.cfl)
@@ -9826,7 +9828,7 @@ macro_rules! build_and_run_iso_decomposed {
         // the tracer population seeds once from the whole-grid density and splits across the
         // tiles by position, so the run starts from the particles a single grid would carry;
         // the whole-grid state lives for that seeding alone.
-        if cfg.n_tracers > 0 {
+        if cfg.seeds_tracers() {
             let global = Sim::build(IsoNewtonian, Isothermal { cs: cfg.cs }, $geom)
                 .placed(&whole, &whole.single())
                 .cfl(cfg.cfl)
@@ -12008,6 +12010,20 @@ impl Config {
     }
 }
 
+/// whether a run on in-process tiles resumed from a checkpoint reads the first row of the
+/// config's gas iterator alone: an unmagnetized gas under one closure for the whole grid and no
+/// declared stationary target, of a regime, chart and feature set whose launched workers would
+/// each hold their own cells' rows, with the scales of any excision floors in the checkpoint
+/// (`scales_stored`). the checkpoint then restores every field the rows would seed
+fn tiles_resume_on_one_row(cfg: &Config, scales_stored: bool) -> bool {
+    let magnetized = matches!(cfg.regime.as_str(), "nmhd" | "imhd" | "rmhd");
+    let narrow = matches!(field_precision_of(cfg), Ok(FieldPrecision::Single));
+    cfg.n_gpus > 1
+        && !cfg.locally_isothermal
+        && cfg.equilibrium_json.is_none()
+        && resumed_iterator_rows_stand(cfg.restart_path.is_some(), magnetized, whole_iterator_reason(cfg, true, true, false, narrow), cfg.excision_radius > 0.0 && !scales_stored)
+}
+
 /// whether a resumed worker of a config that states its gas as an iterator reads that
 /// iterator's first row alone, for the row contract: the run is one whose workers would hold
 /// their own cells' rows were the gas stated cell by cell (`by_cells` is the reason they
@@ -13121,7 +13137,12 @@ fn run_simulation(
     // drain the passive-scalar generator (None = undyed). one flat cell-centered
     // buffer; the per-arm seeding checks the count against the interior.
     cfg.chi_ic = drain_dye(chi_field)?;
-    cfg.cohort_ic = drain_cohort(cohort_field)?;
+    // host tiles resumed from a checkpoint that holds their tracer population seed none: the
+    // cohort labels of a fresh population stay unread
+    cfg.population_restored = cfg.n_gpus > 1 && checkpoint_holds_population(&cfg);
+    if !cfg.population_restored {
+        cfg.cohort_ic = drain_cohort(cohort_field)?;
+    }
     validate_config_preflight(&cfg).map_err(PyValueError::new_err)?;
     // a non-linear (log) radial axis is supported under decomposition: each tile carries the global
     // per-cell slope and an origin advanced multiplicatively to its first global cell
@@ -13135,7 +13156,20 @@ fn run_simulation(
     // a resumed excised run continues under the scales its checkpoint records; a fresh one, and
     // one resumed from a file written before they were recorded, reduces them from its rows
     let stored = resumed_excision_scales(&cfg).map_err(PyValueError::new_err)?;
-    let prims = drain_prims(prim_gen)?;
+    // resumed host tiles whose checkpoint restores every field read the iterator's first row,
+    // for the row contract; it stands in every cell until the checkpoint is read
+    let (prims, rows_read) = if tiles_resume_on_one_row(&cfg, stored.is_some()) {
+        let row: Vec<f64> = match prim_gen.try_iter()?.next() {
+            Some(row) => row?.extract()?,
+            None => return Err(PyValueError::new_err("the config's initial state iterator yields no row")),
+        };
+        let cells: usize = cfg.n_cells[..cfg.dims.min(3)].iter().product();
+        (vec![row; cells], 1)
+    } else {
+        let prims = drain_prims(prim_gen)?;
+        let rows = prims.len();
+        (prims, rows)
+    };
     if cfg.excision_radius > 0.0 {
         (cfg.excision_rho_scale, cfg.excision_pre_scale) = match stored {
             Some(scales) => scales,
@@ -13149,7 +13183,7 @@ fn run_simulation(
     let diagnostics = py
         .detach(|| on_run_stack(|| {
             seed_conservation_ledger(&cfg);
-            explain_run_plan(&cfg, prims.len());
+            explain_run_plan(&cfg, rows_read);
             dispatch_and_run(&cfg, &prims, &bfields)
         }))
         .map_err(PyRuntimeError::new_err)?;
