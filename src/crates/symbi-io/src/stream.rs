@@ -37,6 +37,9 @@ pub struct Hdf5Stream {
     target: PathBuf,
     /// field datasets take their file space when declared, unfilled
     preallocate: bool,
+    /// the open handle of each dataset `write_slab` has written, by path: one per dataset,
+    /// whatever the number of slabs, held until the file closes
+    written: std::collections::HashMap<String, hdf5_metno::Dataset>,
 }
 
 /// the temporary name every process of one run derives for a file its workers fill together: a
@@ -85,11 +88,19 @@ impl Hdf5Stream {
             temporary,
             target: target.to_path_buf(),
             preallocate,
+            written: std::collections::HashMap::new(),
         })
     }
 
     fn file(&self) -> &hdf5_metno::File {
         self.file.as_ref().expect("the stream is open until publish")
+    }
+
+    /// release every dataset handle and hand over the file, which then closes with no object
+    /// of its own left open.
+    fn release(&mut self) -> Option<hdf5_metno::File> {
+        self.written.clear();
+        self.file.take()
     }
 
     /// write a tree at the root: its attributes, its datasets and its groups, exactly as the
@@ -154,9 +165,10 @@ impl Hdf5Stream {
     }
 
     /// write `data`, laid out in row-major order over `count`, into the block of the dataset at
-    /// `dataset_path` that starts at `start`.
+    /// `dataset_path` that starts at `start`. the dataset is opened by its path on its first
+    /// slab and its handle serves every later one.
     pub fn write_slab<T: crate::tree::FieldElement>(
-        &self,
+        &mut self,
         dataset_path: &str,
         start: &[usize],
         count: &[usize],
@@ -173,10 +185,14 @@ impl Hdf5Stream {
         if volume == 0 {
             return Ok(());
         }
-        let ds = self
-            .file()
-            .dataset(dataset_path)
-            .map_err(|e| IoError::Backend(format!("open dataset '{dataset_path}': {e}")))?;
+        if !self.written.contains_key(dataset_path) {
+            let opened = self
+                .file()
+                .dataset(dataset_path)
+                .map_err(|e| IoError::Backend(format!("open dataset '{dataset_path}': {e}")))?;
+            self.written.insert(dataset_path.to_string(), opened);
+        }
+        let ds = &self.written[dataset_path];
         let view = ndarray::ArrayViewD::from_shape(ndarray::IxDyn(count), data).map_err(|e| {
             IoError::Backend(format!("slab view for '{dataset_path}' over {count:?}: {e}"))
         })?;
@@ -186,7 +202,7 @@ impl Hdf5Stream {
 
     /// close the file and give it its final name. the temporary is removed on any failure.
     pub fn publish(mut self) -> Result<PathBuf> {
-        let file = self.file.take().expect("the stream is open until publish");
+        let file = self.release().expect("the stream is open until publish");
         if let Err(e) = file.close() {
             let _ = std::fs::remove_file(&self.temporary);
             return Err(IoError::Backend(format!("close {:?}: {e}", self.temporary)));
@@ -203,7 +219,7 @@ impl Hdf5Stream {
     /// close the file under its temporary name: every header is on disk and every declared
     /// field dataset holds its file space, its values still to come from `OwnerWriter`s.
     pub fn seal(mut self) -> Result<SealedFile> {
-        let file = self.file.take().expect("the stream is open until sealed");
+        let file = self.release().expect("the stream is open until sealed");
         if let Err(e) = file.close() {
             let _ = std::fs::remove_file(&self.temporary);
             return Err(IoError::Backend(format!("close {:?}: {e}", self.temporary)));
@@ -347,7 +363,7 @@ impl OwnerWriter {
 impl Drop for Hdf5Stream {
     /// a stream dropped before `publish` leaves no file behind.
     fn drop(&mut self) {
-        if let Some(file) = self.file.take() {
+        if let Some(file) = self.release() {
             let _ = file.close();
             let _ = std::fs::remove_file(&self.temporary);
         }
@@ -490,7 +506,7 @@ mod tests {
     fn slabs_assemble_the_global_dataset_and_the_file_publishes_by_rename() {
         let dir = scratch("assemble");
         let target = dir.join("run.h5");
-        let stream = Hdf5Stream::create(&target).unwrap();
+        let mut stream = Hdf5Stream::create(&target).unwrap();
         stream
             .write_tree(&Tree::new("").with_attr("format_version", Attr::Str("test".into())))
             .unwrap();
@@ -618,13 +634,85 @@ mod tests {
         let dir = scratch("refuse");
         let target = dir.join("run.h5");
         {
-            let stream = Hdf5Stream::create(&target).unwrap();
+            let mut stream = Hdf5Stream::create(&target).unwrap();
             stream.declare_f64("g", "f", &[2, 2]).unwrap();
             let err = stream.write_slab("g/f", &[0, 0], &[2, 2], &[1.0, 2.0, 3.0]).unwrap_err();
             assert!(matches!(err, IoError::ShapeMismatch { .. }), "{err:?}");
         }
         assert!(!target.exists());
         assert!(!temporary_name(&target).unwrap().exists());
+    }
+
+    #[test]
+    fn a_dataset_is_opened_once_for_all_its_slabs() {
+        let dir = scratch("handles");
+        let target = dir.join("run.h5");
+        let shape = [64usize, 48];
+        let whole: Vec<f64> = (0..shape[0] * shape[1]).map(|ii| ii as f64).collect();
+        let other: Vec<f32> = whole.iter().map(|v| 0.5 + *v as f32).collect();
+        let mut stream = Hdf5Stream::create(&target).unwrap();
+        stream.declare::<f64>("level_0/hydro", "rho", &shape).unwrap();
+        stream.declare::<f32>("level_0/hydro", "pre", &shape).unwrap();
+        stream.declare::<f64>("level_0/hydro", "unwritten", &shape).unwrap();
+        assert_eq!(stream.written.len(), 0, "a declared dataset holds no handle");
+        // one cell per slab: 3072 slabs of each of two datasets
+        let mut slabs = 0;
+        for jj in 0..shape[0] {
+            for ii in 0..shape[1] {
+                let at = jj * shape[1] + ii;
+                stream.write_slab("level_0/hydro/rho", &[jj, ii], &[1, 1], &whole[at..at + 1]).unwrap();
+                stream.write_slab("level_0/hydro/pre", &[jj, ii], &[1, 1], &other[at..at + 1]).unwrap();
+                slabs += 2;
+                // the handles follow the datasets written, whatever the slabs
+                assert_eq!(stream.written.len(), 2, "after {slabs} slabs");
+            }
+        }
+        assert_eq!(slabs, 6144);
+        // a refused slab and a slab of a missing dataset leave the handles as they stand
+        assert!(matches!(stream.write_slab("level_0/hydro/rho", &[0, 0], &[1, 2], &[1.0f64]), Err(IoError::ShapeMismatch { .. })));
+        assert!(stream.write_slab("level_0/hydro/absent", &[0, 0], &[1, 1], &[1.0f64]).is_err());
+        assert!(stream.write_slab("level_0/hydro/rho", &[shape[0], 0], &[1, 1], &[1.0f64]).is_err(), "a slab past the dataset is refused by the library");
+        assert_eq!(stream.written.len(), 2);
+        let mut held: Vec<&str> = stream.written.keys().map(String::as_str).collect();
+        held.sort_unstable();
+        assert_eq!(held, ["level_0/hydro/pre", "level_0/hydro/rho"]);
+        stream.publish().unwrap();
+        assert!(target.exists() && !temporary_name(&target).unwrap().exists());
+        assert_eq!(read_slab::<f64>(&target, "level_0/hydro/rho", &[0, 0], &shape).unwrap(), whole);
+        assert_eq!(read_slab::<f32>(&target, "level_0/hydro/pre", &[0, 0], &shape).unwrap(), other);
+        assert_eq!(dataset_dtype(&target, "level_0/hydro/pre").unwrap(), crate::tree::DType::F32);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stream_dropped_or_sealed_with_written_datasets_leaves_a_whole_file_or_none() {
+        let dir = scratch("handles_released");
+        // dropped after a failed slab: the temporary goes
+        let target = dir.join("dropped.h5");
+        {
+            let mut stream = Hdf5Stream::create(&target).unwrap();
+            stream.declare::<f64>("g", "f", &[2, 2]).unwrap();
+            stream.write_slab("g/f", &[0, 0], &[1, 2], &[1.0, 2.0]).unwrap();
+            assert!(stream.write_slab("g/f", &[2, 0], &[1, 2], &[3.0, 4.0]).is_err());
+            assert_eq!(stream.written.len(), 1);
+        }
+        assert!(!target.exists() && !temporary_name(&target).unwrap().exists());
+        // the same name written again and published
+        let mut again = Hdf5Stream::create(&target).unwrap();
+        again.declare::<f64>("g", "f", &[2, 2]).unwrap();
+        again.write_slab("g/f", &[0, 0], &[2, 2], &[1.0, 2.0, 3.0, 4.0]).unwrap();
+        again.publish().unwrap();
+        assert_eq!(read_slab::<f64>(&target, "g/f", &[0, 0], &[2, 2]).unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
+        // sealed with a written dataset: the slab is in the file the seal hands over
+        let shared = dir.join("sealed.h5");
+        let mut stream = Hdf5Stream::create_shared(&shared).unwrap();
+        stream.declare::<f64>("g", "f", &[2, 2]).unwrap();
+        stream.write_slab("g/f", &[0, 0], &[2, 2], &[5.0, 6.0, 7.0, 8.0]).unwrap();
+        let sealed = stream.seal().unwrap();
+        assert_eq!(read_slab::<f64>(&shared_temporary_name(&shared).unwrap(), "g/f", &[0, 0], &[2, 2]).unwrap(), vec![5.0, 6.0, 7.0, 8.0]);
+        sealed.publish().unwrap();
+        assert_eq!(read_slab::<f64>(&shared, "g/f", &[0, 0], &[2, 2]).unwrap(), vec![5.0, 6.0, 7.0, 8.0]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -638,7 +726,7 @@ mod tests {
     fn a_slab_past_the_dataset_bounds_is_refused_on_read() {
         let dir = scratch("bounds");
         let target = dir.join("run.h5");
-        let stream = Hdf5Stream::create(&target).unwrap();
+        let mut stream = Hdf5Stream::create(&target).unwrap();
         stream.declare_f64("g", "f", &[2, 2]).unwrap();
         stream.write_slab("g/f", &[0, 0], &[2, 2], &[1.0, 2.0, 3.0, 4.0]).unwrap();
         stream.publish().unwrap();
@@ -650,7 +738,7 @@ mod tests {
     fn a_field_dataset_keeps_its_element_and_refuses_a_read_in_the_other() {
         let dir = scratch("element");
         let target = dir.join("out.h5");
-        let stream = Hdf5Stream::create(&target).unwrap();
+        let mut stream = Hdf5Stream::create(&target).unwrap();
         stream.write_tree(&Tree::new("").with_group(Tree::new("g"))).unwrap();
         stream.declare::<f32>("g", "narrow", &[2, 2]).unwrap();
         stream.declare::<f64>("g", "wide", &[2, 2]).unwrap();
