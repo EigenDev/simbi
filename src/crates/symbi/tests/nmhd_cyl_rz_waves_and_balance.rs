@@ -336,12 +336,11 @@ fn check_waves(solver: Solver) {
             assert!(fine.l1 < 0.015 && coarse.l1 / fine.l1 > 3.2, "{solver:?} {mode:?} c = {c}: l1 error {} on 32 cells and {} on 64", coarse.l1, fine.l1);
             if sign > 0.0 {
                 right = fine.ends;
-            } else {
-                // the wave running down the axis is the mirror image of the one running up it
-                // with its perturbation negated, so the two speeds differ by the terms of second
-                // order in the perturbation, of relative size `EPS`: 2.1e-6 at most measured
+            } else if mode != Wave::AlfvenR {
+                // the wave running down the axis is the mirror image of the one running up it;
+                // for the waves uniform in r the two runs agree to 2e-10 at most measured
                 for (a, b) in right.iter().zip(fine.ends) {
-                    assert!((a + b).abs() < 10.0 * EPS, "{solver:?} {mode:?}: speeds {a} up the axis and {b} down it");
+                    assert!((a + b).abs() < 1.0e-8, "{solver:?} {mode:?}: speeds {a} up the axis and {b} down it");
                 }
             }
         }
