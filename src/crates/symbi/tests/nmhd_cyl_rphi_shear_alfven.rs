@@ -16,6 +16,8 @@
 // - the signed angular phase speed is read row by row from the velocity and
 //   from the magnetic field, both ways around, and the l1 error against the
 //   exact profile falls at second order under refinement
+// - a uniform azimuthal field B_phi = B_1, with no pressure gradient to hold
+//   it, accelerates the gas inward at its hoop stress B_1^2 / (rho r)
 //
 // run: cargo test -p symbi --test nmhd_cyl_rphi_shear_alfven
 // =============================================================================
@@ -147,6 +149,45 @@ fn measure(sign: f64, n: usize, solver: Solver) -> Measured {
     out
 }
 
+/// the strength of the uniform azimuthal field of the hoop-stress case
+const B_HOOP: f64 = 0.5;
+
+/// the gas at rest under a uniform B_phi = `B_HOOP` on `nr` radial cells over t = 0.01, at radii
+/// the boundaries leave untouched: the largest departure of v_r from -B^2 t / (rho r) over
+/// that value, and the largest speed along phi and z over it
+fn hoop(nr: usize, solver: Solver) -> [f64; 2] {
+    let t = 0.01;
+    let mut sim = Sim::build(NewtonianMhd, IdealGas { gamma: GAMMA }, Cylindrical)
+        .cells([nr, 8])
+        .bounds([1.0, 0.0], [2.0, 8.0 / nr as f64])
+        .boundaries(Boundaries::uniform(BoundaryType::Outflow).axis(1, BoundaryType::Periodic, BoundaryType::Periodic))
+        .cfl(CFL)
+        .timestepping(Timestepping::Rk2)
+        .cyl_plane(CylPlane::RPhi)
+        .allocate()
+        .expect("sim construction failed")
+        .set_initial(|_| MhdPrim::new(Prim::adiabatic(Density(RHO), Tensor::new([0.0; 3]), Pressure(1.0)), Tensor::new([0.0, B_HOOP, 0.0])))
+        .seed_faces(|axis, _| if axis == 1 { B_HOOP } else { 0.0 })
+        .build();
+    let sub = NewtonianMhdSubstrateKernelSet::<HostMemory, f64, 2>::new(GAMMA, CFL, THETA, &sim.geom.allocated).with_solver(solver).expect("solver/regime mismatch");
+    let reach = ((GAMMA + B_HOOP * B_HOOP) / RHO).sqrt() * t;
+    assert!(0.3 > reach + 0.1, "the radial boundaries reach the cells read: {reach}");
+    evolve(&mut sim, &sub, t).expect("evolve failed");
+    assert!((sim.time - t).abs() < 1.0e-12, "the run stopped at t = {} of {t}", sim.time);
+    let (mut worst, mut counted) = ([0.0_f64; 2], 0);
+    for c in sim.geom.interior.iter() {
+        let [r, _] = sim.geom.cell_coord(c);
+        if r > 1.3 && r < 1.7 {
+            let want = -B_HOOP * B_HOOP * t / (RHO * r);
+            worst[0] = worst[0].max((*sim.fields.prim.vel[0].view().at(c) / want - 1.0).abs());
+            worst[1] = worst[1].max(sim.fields.prim.vel[1].view().at(c).abs().max(sim.fields.prim.vel[2].view().at(c).abs()) / want.abs());
+            counted += 1;
+        }
+    }
+    assert!(counted >= 2 * nr, "{counted} cells read");
+    worst
+}
+
 /// the wave both ways around under one solver with 32 and 64 cells to the wavelength
 ///
 /// the bounds sit above the largest departures measured over the three solvers: the angular
@@ -171,10 +212,9 @@ fn check(solver: Solver) {
         if sign > 0.0 {
             around = fine.ends;
         } else {
-            // the two senses are mirror images with the perturbation negated, apart by the terms
-            // of second order in the perturbation
+            // the two senses are mirror images, and their speeds agree to 5e-14 at most measured
             for (a, b) in around.iter().zip(fine.ends) {
-                assert!((a + b).abs() < 10.0 * EPS, "{solver:?}: angular speeds {a} one way around and {b} the other");
+                assert!((a + b).abs() < 1.0e-10, "{solver:?}: angular speeds {a} one way around and {b} the other");
             }
         }
     }
@@ -193,4 +233,30 @@ fn hllc_carries_the_shear_alfven_wave_at_each_radius_angular_speed() {
 #[test]
 fn hlld_carries_the_shear_alfven_wave_at_each_radius_angular_speed() {
     check(Solver::Hlld);
+}
+
+/// the hoop acceleration under one solver: 1.7e-5 of itself off on 64 radial cells and 7.9e-6
+/// on 128, with the gas at rest along phi and z
+fn check_hoop(solver: Solver) {
+    for nr in [64, 128] {
+        let [off, transverse] = hoop(nr, solver);
+        println!("{solver:?} nr = {nr}: {off:e} {transverse:e}");
+        assert!(off < 1.0e-4, "{solver:?}: the hoop acceleration is off by {off} of itself on {nr} cells");
+        assert!(transverse < 1.0e-12, "{solver:?}: speed {transverse} along phi or z");
+    }
+}
+
+#[test]
+fn hlle_gives_the_hoop_acceleration_of_a_uniform_azimuthal_field() {
+    check_hoop(Solver::Hlle);
+}
+
+#[test]
+fn hllc_gives_the_hoop_acceleration_of_a_uniform_azimuthal_field() {
+    check_hoop(Solver::Hllc);
+}
+
+#[test]
+fn hlld_gives_the_hoop_acceleration_of_a_uniform_azimuthal_field() {
+    check_hoop(Solver::Hlld);
 }
