@@ -25,12 +25,14 @@
 #   isothermal magnetized vortices, on 32 cells a side with 400 tracers: three
 #   uneven workers build no whole-grid state, construct 400 tracers between
 #   them, and publish one grid's opening and final populations by id. the
-#   relativistic magnetized vortex, whose conserved density carries the
-#   lorentz factor, builds the whole grid's state on every worker and
-#   publishes the same
+#   relativistic magnetized vortex does the same by its conserved density,
+#   the rest density times the lorentz factor: one grid's tracers of each cell
+#   are the apportionment of the conserved density, which differs from the
+#   apportionment of the rest density
 #
 # run: pytest -m simulation simbi/simulation/tests/test_launch_initial_tracers.py
 # =============================================================================
+import math
 import re
 import shutil
 import subprocess
@@ -212,28 +214,70 @@ def test_three_workers_seed_the_tracers_of_their_own_tiles(tmp_path: Path, scrip
     assert not list((tmp_path / "bare").glob("*.h5")), "the refused launch wrote a checkpoint"
 
 
-# the regimes whose conserved density is the density their rows state, and one whose is not
-OWN_SHARE = ["IsoDrift", "GradedDrift", "GradedIto2Drift", "TracedNmhd", "TracedImhd"]
+def _apportioned(masses: np.ndarray, n: int) -> np.ndarray:
+    """the tracers of each cell under the systematic apportionment of `n` over the cell masses,
+    an array indexed [y, x]: the cells are walked with the last axis fastest, and tracer k takes
+    the cell whose cumulative mass interval holds the fraction frac((k + 1) phi) of the total"""
+    walked = np.ascontiguousarray(masses.T, dtype=np.float64).ravel()
+    total = 0.0
+    for mass in walked:
+        total += float(mass)
+    points = np.sort(np.array([math.modf((k + 1.0) * 0.6180339887498949)[0] * total for k in range(n)]))
+    counts = np.zeros(walked.size, dtype=np.int64)
+    cumulative, taken = 0.0, 0
+    for cell, mass in enumerate(walked):
+        cumulative += float(mass)
+        while taken < n and points[taken] < cumulative:
+            counts[cell] += 1
+            taken += 1
+    counts[np.flatnonzero(walked > 0.0)[-1]] += n - taken
+    return counts.reshape(masses.T.shape).T
+
+
+def _interior(path: Path, name: str, cells: tuple[int, int]) -> np.ndarray:
+    """a level-0 cell field without its halo, indexed [y, x]"""
+    with h5py.File(path, "r") as f:
+        data = f["level_0"][name][()]
+    halo = (data.shape[1] - cells[0]) // 2
+    assert data.shape == (cells[1] + 2 * halo, cells[0] + 2 * halo), f"{name} is {data.shape} for {cells} cells"
+    return data[halo:-halo, halo:-halo]
+
+
+def _seeded_by_conserved_density(opening: Path, owner: np.ndarray, cells: tuple[int, int], label: str) -> None:
+    """one grid's opening tracers of each cell are the apportionment of the conserved density,
+    and the rest density apportions another population"""
+    planted = len(owner)
+    held = np.bincount(owner.astype(np.int64), minlength=cells[0] * cells[1]).reshape(cells[1], cells[0])
+    (rest,) = [name for name in _fields(opening) if name.endswith("/primitives/rho")]
+    by_conserved = _apportioned(_interior(opening, "conserved/den", cells), planted)
+    by_rest = _apportioned(_interior(opening, rest, cells), planted)
+    assert np.array_equal(held, by_conserved), f"{label}: {int((held != by_conserved).sum())} cells hold another count than their conserved density apportions"
+    moved = int(np.abs(by_rest - by_conserved).sum()) // 2
+    assert moved >= planted // 20, f"{label}: the rest density apportions the conserved density's population but for {moved} of {planted} tracers"
+
+
+# the regimes whose conserved density is the density their rows state, and the relativistic
+# magnetized vortex, whose conserved density carries the lorentz factor
+OWN_SHARE = ["IsoDrift", "GradedDrift", "GradedIto2Drift", "TracedNmhd", "TracedImhd", "TracedRmhd"]
 SMALL_CUTS = [[10, 21], []]
 
 
-@pytest.mark.parametrize("problem", [*OWN_SHARE, "TracedRmhd"])
-def test_workers_seed_their_own_tracers_where_the_conserved_density_is_the_stated_one(tmp_path: Path, variants: Path, problem: str, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("problem", OWN_SHARE)
+def test_workers_seed_their_own_tracers_by_the_conserved_density(tmp_path: Path, variants: Path, problem: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SIMBI_EXPLAIN_PLAN", "1")
     group = {**GROUPS, **MAGNETIZED}[problem]
     want = _run(problem, tmp_path / "single", 1, STEPS)
     seeded = _population(_only(tmp_path / "single", "*000_000*.h5"), group)
     planted = len(seeded["id"])
     assert planted == 400 and seeded["id"].tolist() == list(range(planted)), f"one grid seeds {planted} tracers"
+    if problem == "TracedRmhd":
+        _seeded_by_conserved_density(_only(tmp_path / "single", "*000_000*.h5"), seeded["owner"], RESOLUTION[:2], problem)
     run = _launch_run(variants, problem, tmp_path / "three", 3, STEPS, cuts=SMALL_CUTS)
     total = RESOLUTION[0] * RESOLUTION[1]
     reports = {int(worker): (source, *(int(count) for count in counts)) for worker, source, *counts in SEEDED.findall(run.stdout + run.stderr)}
     assert sorted(reports) == [0, 1, 2], f"the workers' tracer seeding {reports}\n{run.stderr[-2000:]}"
     kept = [reports[worker][5] for worker in range(3)]
     assert sum(kept) == planted and min(kept) > 0, f"the workers keep {kept} of {planted} tracers"
-    if problem in OWN_SHARE:
-        assert reports == {worker: ("held-rows", 0, total, 0, kept[worker], kept[worker]) for worker in range(3)}, f"the workers' tracer seeding {reports}"
-    else:
-        assert reports == {worker: ("whole-grid-state", total, total, 0, planted, kept[worker]) for worker in range(3)}, f"the workers' tracer seeding {reports}"
+    assert reports == {worker: ("held-rows", 0, total, 0, kept[worker], kept[worker]) for worker in range(3)}, f"the workers' tracer seeding {reports}"
     ph.disagreement(_assert_same, _only(tmp_path / "three", "*000_000*.h5"), _only(tmp_path / "single", "*000_000*.h5"), group, f"{problem}: the opening population of three uneven workers")
     ph.disagreement(_assert_same, run.final, want, group, f"{problem}: three uneven workers")
