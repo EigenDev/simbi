@@ -1361,6 +1361,11 @@ fn edge_emf_kernel_name<const D: usize>(
         CtMethod::Contact if !st.is_empty() => {
             format!("rmhd_edge_emf{sfx}{st}_{D}d_{}", name_k)
         }
+        // the newtonian gases on a cartesian grid decide each face's upwind direction against
+        // the roundoff of its mass flux
+        CtMethod::Contact if sfx.is_empty() && matches!(prefix, "nmhd" | "imhd") => {
+            format!("{prefix}_edge_emf_{D}d_{}", name_k)
+        }
         CtMethod::Contact => format!("rmhd_edge_emf_{D}d_{}", name_k),
         // UCT EMF family follows the gas solver: HLLD gas -> the five-wave HLLD EMF (the genuine
         // less-diffusive one, classical NMHD only); everything else -> the regime-generic HLL
@@ -1461,6 +1466,9 @@ pub(crate) fn efield<const D: usize, const DOF: usize, Mem, Sc>(
         match bind {
             ScalarBind::Ref(ScalarRef::Gamma | ScalarRef::Cs) => Sc::from_f64(gamma),
             ScalarBind::Ref(ScalarRef::Theta) => Sc::from_f64(theta),
+            ScalarBind::Ref(ScalarRef::RoundoffUnit) => {
+                Sc::from_f64(if std::mem::size_of::<Sc>() == 4 { f64::from(f32::EPSILON) } else { f64::EPSILON })
+            }
             ScalarBind::Ref(ScalarRef::SchwarzschildMass) => Sc::from_f64(
                 sim.geom
                     .spacetime_scalars

@@ -44,7 +44,7 @@ use symbi_discretize::{
     fofc_bflux_splice_gv, fofc_copy_gv, fofc_emf_splice_gv, fofc_exterior_flag_gv,
     fofc_flag_from_status_gv, fofc_select_gv, fofc_select_with_body_gv, fofc_splice_gv,
     geometric_momentum_source_probe_gv, geometry_probe_gv, godunov_mass_gv,
-    imhd_edge_emf_uct_hlld_gv, imhd_wave_speeds_cell_gv, inertial_momentum_probe_gv,
+    imhd_edge_emf_gv, imhd_edge_emf_uct_hlld_gv, nmhd_edge_emf_gv, imhd_wave_speeds_cell_gv, inertial_momentum_probe_gv,
     iso_ghost_fill_gv, iso_wave_speed_map_gv, neumann_ghost_fill_gv, nmhd_edge_emf_uct_hllc_gv,
     nmhd_edge_emf_uct_hlld_gv, nmhd_wave_speed_map_gv, nmhd_wave_speeds_cell_gv,
     rhd_wave_speed_map_gv, rmhd_average_efield_gv, rmhd_bcell_from_bface_gv,
@@ -3798,6 +3798,8 @@ fn main() {
         let (g1, g2) = (((dir + 1) % 3) as usize, ((dir + 2) % 3) as usize);
         for (stem, builder) in [
             ("rmhd_edge_emf_uct", rmhd_edge_emf_uct_gv as EdgeEmfBuilder),
+            ("nmhd_edge_emf", nmhd_edge_emf_gv),
+            ("imhd_edge_emf", imhd_edge_emf_gv),
             ("nmhd_edge_emf_uct_hlld", nmhd_edge_emf_uct_hlld_gv),
             ("imhd_edge_emf_uct_hlld", imhd_edge_emf_uct_hlld_gv),
             ("rmhd_edge_emf_uct_hlld", rmhd_edge_emf_uct_hlld_gv),
@@ -3928,6 +3930,8 @@ fn main() {
         // (classical / isothermal / relativistic-MUB09).
         for (stem, builder) in [
             ("rmhd_edge_emf_uct", rmhd_edge_emf_uct_gv as EdgeEmfBuilder),
+            ("nmhd_edge_emf", nmhd_edge_emf_gv),
+            ("imhd_edge_emf", imhd_edge_emf_gv),
             ("nmhd_edge_emf_uct_hllc", nmhd_edge_emf_uct_hllc_gv),
             ("nmhd_edge_emf_uct_hlld", nmhd_edge_emf_uct_hlld_gv),
             ("imhd_edge_emf_uct_hlld", imhd_edge_emf_uct_hlld_gv),
@@ -4037,6 +4041,8 @@ fn main() {
         // plane role, so the r-z corner is the cartesian corner under (r, phi, z) -> (y, z, x).
         for (stem, builder) in [
             ("rmhd_edge_emf_uct", rmhd_edge_emf_uct_gv as EdgeEmfBuilder),
+            ("nmhd_edge_emf", nmhd_edge_emf_gv),
+            ("imhd_edge_emf", imhd_edge_emf_gv),
             ("nmhd_edge_emf_uct_hllc", nmhd_edge_emf_uct_hllc_gv),
             ("nmhd_edge_emf_uct_hlld", nmhd_edge_emf_uct_hlld_gv),
             ("imhd_edge_emf_uct_hlld", imhd_edge_emf_uct_hlld_gv),

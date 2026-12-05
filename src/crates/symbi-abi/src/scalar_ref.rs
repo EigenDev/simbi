@@ -125,6 +125,9 @@ pub enum ScalarRef {
     Cs,
     /// theta-MC limiter free parameter `theta`.
     Theta,
+    /// the unit roundoff of the scalar type the kernel runs in: the spacing of representable
+    /// values just above one.
+    RoundoffUnit,
     /// the Schwarzschild geometric mass `M` (the lapse `alpha = sqrt(1 - 2M/r)` parameter). a
     /// spacetime dispatch scalar, resolved from the metric at the call site (like `gamma`).
     SchwarzschildMass,
@@ -191,6 +194,7 @@ impl ScalarRef {
             ScalarRef::Gamma => "gamma".to_string(),
             ScalarRef::Cs => "cs".to_string(),
             ScalarRef::Theta => "theta".to_string(),
+            ScalarRef::RoundoffUnit => "roundoff_unit".to_string(),
             ScalarRef::SchwarzschildMass => "schwarzschild_mass".to_string(),
             ScalarRef::KerrSpin => "kerr_spin".to_string(),
             ScalarRef::Dt => "dt".to_string(),
@@ -224,6 +228,7 @@ impl ScalarRef {
             "gamma" => return Some(ScalarRef::Gamma),
             "cs" => return Some(ScalarRef::Cs),
             "theta" => return Some(ScalarRef::Theta),
+            "roundoff_unit" => return Some(ScalarRef::RoundoffUnit),
             "schwarzschild_mass" => return Some(ScalarRef::SchwarzschildMass),
             "kerr_spin" => return Some(ScalarRef::KerrSpin),
             "dt" => return Some(ScalarRef::Dt),
@@ -342,6 +347,7 @@ mod tests {
             ScalarRef::Gamma,
             ScalarRef::Cs,
             ScalarRef::Theta,
+            ScalarRef::RoundoffUnit,
             ScalarRef::Dt,
             ScalarRef::A0,
             ScalarRef::Ac,

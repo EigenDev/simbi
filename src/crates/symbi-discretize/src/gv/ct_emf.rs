@@ -100,7 +100,9 @@ fn gr_plane_pos<'t>(coords: Coords, axes: &[usize], p0: Gv<'t>, p1: Gv<'t>) -> T
 /// a pointwise function of the 4 face EMFs, 4 cell-corner
 /// EMFs, and 4 density fluxes: `s = f/(|f|+eps)`; `0.5*((a+b) + s*(a-b))`, transitions
 /// continuously through f=0 (= a hard 3-way sign in the |f|>>eps limit). div(B) unaffected.
-fn ct_contact_emf_gv<'t>(face_e: [Gv<'t>; 4], cell_e: [Gv<'t>; 4], dflux: [Gv<'t>; 4]) -> Gv<'t> {
+/// `band`, where given, holds each face's mass-flux roundoff in the order of `dflux`: a face
+/// whose |f| lies within its band takes s = 0 exactly, the centered derivative.
+fn ct_contact_emf_gv<'t>(face_e: [Gv<'t>; 4], cell_e: [Gv<'t>; 4], dflux: [Gv<'t>; 4], band: Option<[Gv<'t>; 4]>) -> Gv<'t> {
     let [en, es, ee, ew] = face_e;
     let [ene, enw, ese, esw] = cell_e;
     let [fnf, fs, fe, fw] = dflux;
@@ -108,17 +110,25 @@ fn ct_contact_emf_gv<'t>(face_e: [Gv<'t>; 4], cell_e: [Gv<'t>; 4], dflux: [Gv<'t
     let flux_scale = fnf.abs().max(fs.abs()).max(fe.abs()).max(fw.abs());
     let eps = Gv::from_f64(32.0 * f64::EPSILON) * flux_scale;
     let eavg = Gv::from_f64(0.25) * (es + en + ew + ee);
-    let soft = |f: Gv<'t>, a: Gv<'t>, b: Gv<'t>| {
+    let soft = |f: Gv<'t>, resolved_above: Option<Gv<'t>>, a: Gv<'t>, b: Gv<'t>| {
         let denominator = f.abs() + eps;
         let nonzero = denominator.cmp_gt(Gv::ZERO);
         let divisor = Gv::select(nonzero, denominator, Gv::ONE);
         let s = Gv::select(nonzero, f / divisor, Gv::ZERO);
+        let s = match resolved_above {
+            Some(roundoff) => Gv::select(f.abs().cmp_gt(roundoff), s, Gv::ZERO),
+            None => s,
+        };
         Gv::from_f64(0.5) * ((a + b) + s * (a - b))
     };
-    let de_jl = soft(fw, two * (es - esw), two * (en - enw)); // west
-    let de_jr = soft(fe, two * (ese - es), two * (ene - en)); // east
-    let de_kl = soft(fs, two * (ew - esw), two * (ee - ese)); // south
-    let de_kr = soft(fnf, two * (enw - ew), two * (ene - ee)); // north
+    let [band_n, band_s, band_e, band_w] = match band {
+        Some(b) => b.map(Some),
+        None => [None; 4],
+    };
+    let de_jl = soft(fw, band_w, two * (es - esw), two * (en - enw)); // west
+    let de_jr = soft(fe, band_e, two * (ese - es), two * (ene - en)); // east
+    let de_kl = soft(fs, band_s, two * (ew - esw), two * (ee - ese)); // south
+    let de_kr = soft(fnf, band_n, two * (enw - ew), two * (ene - ee)); // north
     eavg + Gv::from_f64(0.125) * (de_jl - de_jr + de_kl - de_kr)
 }
 
@@ -867,6 +877,22 @@ pub fn rmhd_bcell_from_bface_gv(ndim: usize) -> KernelProgram {
 /// then the `ct_contact_emf_gv` soft blend. 8 generic inputs the dispatch binds per edge.
 pub fn rmhd_edge_emf_gv(ndim: usize, g1: usize, g2: usize) -> KernelProgram {
     trace_kernel(|cx| {
+        let (face_e, cell_e, dflux) = contact_edge_inputs(cx, ndim, g1, g2);
+        let emf = ct_contact_emf_gv(face_e, cell_e, dflux, None);
+        vec![KernelWrite::new(
+            CtWireName::Emf.render(),
+            CtEdgeCt::Emf,
+            emf.node(),
+        )]
+    })
+}
+
+/// the contact formula's inputs at one edge: the face EMFs [n, s, e, w], the corner-cell EMFs
+/// [ne, nw, se, sw] and the face mass fluxes [n, s, e, w]. the n and s faces are normal to grid
+/// axis `g1`, between the west and east cells of the upper and lower rows; the e and w faces are
+/// normal to `g2`, between the lower and upper cells of the east and west columns.
+fn contact_edge_inputs<'t>(cx: TraceCx<'t>, ndim: usize, g1: usize, g2: usize) -> ([Gv<'t>; 4], [Gv<'t>; 4], [Gv<'t>; 4]) {
+    {
         // g1/g2 are the two grid offset axes the corner stencil walks (the edge's perpendicular
         // grid plane). they are decoupled from the in-plane physical components p1/p2 the runtime
         // binds to vel_p1/bcell_p1/...: for identity geometries grid axis == component (3D: g1/g2 =
@@ -963,13 +989,67 @@ pub fn rmhd_edge_emf_gv(ndim: usize, g1: usize, g2: usize) -> KernelProgram {
             ndim,
             &cm(&[g1]),
         );
-        let emf = ct_contact_emf_gv([en, es, ee, ew], [ene, enw, ese, esw], [fnf, fs, fe, fw]);
+        ([en, es, ee, ew], [ene, enw, ese, esw], [fnf, fs, fe, fw])
+    }
+}
+
+/// the number of unit roundoffs of rho times the signal speed that bounds the rounding of a
+/// face's mass flux: an HLL-family flux sums four products of a density or a density flux with a
+/// wave speed and divides by the wave-speed spread, each operation rounding by half a unit of
+/// terms of size rho times the signal speed
+const MASS_FLUX_ROUNDOFF_UNITS: f64 = 8.0;
+
+/// the contact edge EMF of the newtonian magnetized gas with a three-way upwind decision at each
+/// face. a face's mass flux carries rounding of `MASS_FLUX_ROUNDOFF_UNITS` unit roundoffs of
+/// rho (|v_n| + c_f), with rho the mean of the two cells the face separates and the signal
+/// speed the larger of theirs, c_f^2 = c_s^2 + B^2 / rho. a flux within that band selects the
+/// centered derivative exactly; a flux outside it keeps the soft-sign blend. the band depends on
+/// the face's own two cells, so the two edges sharing a face decide alike.
+fn newtonian_edge_emf_contact_impl<E: UctHlldFan>(ndim: usize, g1: usize, g2: usize) -> KernelProgram {
+    trace_kernel(|cx| {
+        let (face_e, cell_e, dflux) = contact_edge_inputs(cx, ndim, g1, g2);
+        gv_register_field(cx, "edge_rho", CtCellCt::Rho);
+        if E::HAS_ENERGY {
+            gv_register_field(cx, "edge_pre", CtCellCt::Pre);
+        }
+        gv_register_field(cx, "edge_bout", CtCellCt::BCell(PlaneComp::Out));
+        let [ne, nw, se, sw] = edge_corner_offsets(ndim, g1, g2);
+        let eos = E::eos_at(cx, ndim, &[ne.clone(), nw.clone(), se.clone(), sw.clone()]);
+        let unit = cx.scalar("roundoff_unit");
+        // a cell's density and its signal speed along each in-plane direction
+        let cell = |o: &[i32]| {
+            let rho = gv_field_at(cx, "edge_rho", CtCellCt::Rho, ndim, o);
+            let cs2 = if E::HAS_ENERGY { eos * gv_field_at(cx, "edge_pre", CtCellCt::Pre, ndim, o) / rho } else { eos * eos };
+            let b1 = gv_field_at(cx, "edge_bp1", CtCellCt::BCell(PlaneComp::P1), ndim, o);
+            let b2 = gv_field_at(cx, "edge_bp2", CtCellCt::BCell(PlaneComp::P2), ndim, o);
+            let b3 = gv_field_at(cx, "edge_bout", CtCellCt::BCell(PlaneComp::Out), ndim, o);
+            let fast = (cs2 + (b1 * b1 + b2 * b2 + b3 * b3) / rho).sqrt();
+            let v1 = gv_field_at(cx, "edge_vp1", CtCellCt::Vel(PlaneComp::P1), ndim, o);
+            let v2 = gv_field_at(cx, "edge_vp2", CtCellCt::Vel(PlaneComp::P2), ndim, o);
+            (rho, [v1.abs() + fast, v2.abs() + fast])
+        };
+        let (c_ne, c_nw, c_se, c_sw) = (cell(&ne), cell(&nw), cell(&se), cell(&sw));
+        fn roundoff<'t>(unit: Gv<'t>, a: (Gv<'t>, [Gv<'t>; 2]), b: (Gv<'t>, [Gv<'t>; 2]), normal: usize) -> Gv<'t> {
+            Gv::from_f64(0.5 * MASS_FLUX_ROUNDOFF_UNITS) * unit * (a.0 + b.0) * a.1[normal].max(b.1[normal])
+        }
+        let band = [roundoff(unit, c_nw, c_ne, 0), roundoff(unit, c_sw, c_se, 0), roundoff(unit, c_se, c_ne, 1), roundoff(unit, c_sw, c_nw, 1)];
+        let emf = ct_contact_emf_gv(face_e, cell_e, dflux, Some(band));
         vec![KernelWrite::new(
             CtWireName::Emf.render(),
             CtEdgeCt::Emf,
             emf.node(),
         )]
     })
+}
+
+/// the contact edge EMF of the adiabatic newtonian magnetized gas
+pub fn nmhd_edge_emf_gv(ndim: usize, g1: usize, g2: usize) -> KernelProgram {
+    newtonian_edge_emf_contact_impl::<Adiabatic>(ndim, g1, g2)
+}
+
+/// the contact edge EMF of the isothermal newtonian magnetized gas
+pub fn imhd_edge_emf_gv(ndim: usize, g1: usize, g2: usize) -> KernelProgram {
+    newtonian_edge_emf_contact_impl::<IsoModel>(ndim, g1, g2)
 }
 
 /// the curved-spacetime CT edge EMF for the 2.5D (r, theta) poloidal plane (edge = phi) — the
@@ -1113,7 +1193,7 @@ pub fn rmhd_edge_emf_gr_gv(
             ndim,
             &cm(&[g1]),
         );
-        let emf = ct_contact_emf_gv([en, es, ee, ew], [ene, enw, ese, esw], [fnf, fs, fe, fw]);
+        let emf = ct_contact_emf_gv([en, es, ee, ew], [ene, enw, ese, esw], [fnf, fs, fe, fw], None);
         vec![KernelWrite::new(
             CtWireName::Emf.render(),
             CtEdgeCt::Emf,
@@ -3118,7 +3198,7 @@ pub fn rmhd_edge_emf_gr_3d_gv(
             ndim,
             &cm(&[g1]),
         );
-        let emf = ct_contact_emf_gv([en, es, ee, ew], [ene, enw, ese, esw], [fnf, fs, fe, fw]);
+        let emf = ct_contact_emf_gv([en, es, ee, ew], [ene, enw, ese, esw], [fnf, fs, fe, fw], None);
         vec![KernelWrite::new(
             CtWireName::Emf.render(),
             CtEdgeCt::Emf,
