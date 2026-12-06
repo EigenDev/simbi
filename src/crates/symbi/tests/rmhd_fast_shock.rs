@@ -25,7 +25,7 @@
 //   (anile 1989; mignone & bodo 2006)
 // - the upstream gas has B^2 / w = 2.6: its newtonian fast speed exceeds the
 //   speed of light, so the newtonian jump conditions hold no such shock
-// - hlle and hllc carry the shock from x = 0.2 to x = 0.8; the shock
+// - each riemann solver carries the shock from x = 0.2 to x = 0.8; the shock
 //   position, the constant states on either side and the l1 error against the
 //   exact step are read on 200 and 400 cells at the same time
 // - the shock running the other way gives the profile turned half a turn
@@ -340,8 +340,8 @@ fn the_states_satisfy_the_jump_conditions_of_a_compressive_fast_shock() {
 
 /// one solver on 200 and 400 cells to the unit length
 ///
-/// the bounds sit above the largest departures measured over hlle and hllc: the shock 1.0
-/// cell ahead of its exact position at both resolutions, the shocked gas 4.9e-2 and 7.9e-3 of
+/// the bounds sit above the largest departures measured over the three solvers: the shock 1.0
+/// cell ahead of its exact position at both resolutions, the shocked gas 4.9e-2 and 8.4e-3 of
 /// a jump off its state, the gas ahead 8.6e-3 and 2.4e-6 off, and the l1 error 0.134 on 400
 /// cells and falling by 1.8 per halving; the l1 error includes the contact and the other waves
 /// the sharp start leaves behind the shock. under an adiabatic index 2% higher the same two
@@ -379,4 +379,9 @@ fn hlle_carries_the_fast_shock_at_its_speed_between_its_states() {
 #[test]
 fn hllc_carries_the_fast_shock_at_its_speed_between_its_states() {
     check(Solver::Hllc);
+}
+
+#[test]
+fn hlld_carries_the_fast_shock_at_its_speed_between_its_states() {
+    check(Solver::Hlld);
 }

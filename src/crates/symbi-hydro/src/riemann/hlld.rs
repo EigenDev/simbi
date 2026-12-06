@@ -255,6 +255,29 @@ fn hlld_vdiff<S: Scalar, const D: usize>(
     }
 }
 
+/// the pressure the iteration starts from away from the low-B regime: the total pressure
+/// p + b^2 / 2 of the primitive state recovered from the HLL average (Mignone, Ugliano & Bodo
+/// 2009, sec. 3.4), with b^2 = B^2 / W^2 + (v . B)^2 the field strength squared in the frame
+/// of the gas. between equal states this is the root itself; across a strong fast shock it
+/// lies beside the root with separate alfven waves, where the mean of the two sides' pressures
+/// lies in the basin of the root with coincident ones. the recovery marks an average outside
+/// the admissible cone with a nonpositive gas pressure, which a strong field would hide in the
+/// total; an average whose recovered density or gas pressure is nonpositive, or whose total
+/// pressure is unbounded, takes the mean of the two sides' total pressures.
+fn starting_pressure<S: Scalar, const D: usize>(
+    eos: &impl crate::eos::Eos<S>,
+    hll_state: &MhdCons<S, D>,
+    prim_l: &MhdPrim<S, D>,
+    prim_r: &MhdPrim<S, D>,
+    metric: &SpatialMetric<S, D>,
+) -> S {
+    let sides = S::HALF * (crate::rmhd::total_pressure(prim_l, metric) + crate::rmhd::total_pressure(prim_r, metric));
+    let average = crate::rmhd::rmhd_recover(eos, hll_state, metric, crate::c2p_result::C2P_MAX_ITER);
+    let recovered = crate::rmhd::total_pressure(&average, metric);
+    let usable = average.hydro.rho.cmp_gt(S::ZERO) & average.hydro.pre.cmp_gt(S::ZERO) & recovered.cmp_lt(S::from_f64(DIVERGENCE_GUARD));
+    S::select(usable, recovered, sides)
+}
+
 /// the converged five-wave fan: the secant-final intermediate state + the success mask. shared by
 /// the flux path (`hlld_rmhd`) and the UCT-HLLD edge-EMF star-state extraction (`hlld_rmhd_states`).
 /// `success` is true exactly when the secant converged on a physical state; when it is false the
@@ -480,12 +503,7 @@ where
     let r_pair = [&r_l, &r_r];
     let lam = [a_l, a_r];
 
-    // initial pressure guess: L+R average of total pressure (gas + magnetic).
-    // recovering the HLL state's primitive pressure via `regime.to_primitive`
-    // would demand `OrderedNumeric` plus a host-only c2p error code, which keeps
-    // it off the Gv trace. the L+R average is strictly positive, monotonic in
-    // inputs, and the secant converges from it at a cost of a few extra
-    // iterations on extreme shocks.
+    // initial pressure guess: the total pressure of the state recovered from the HLL average.
     let p_total = |prim: &MhdPrim<S, D>| -> S {
         prim.hydro.pre + half * metric.norm_sq_contra(&prim.mag) // |B|^2 (contravariant)
     };
@@ -493,7 +511,7 @@ where
     let p_right = p_total(prim_r);
     let p_scale = p_left.abs().max(p_right.abs());
     let p_floor_val = S::from_f64(CONVERGENCE_TOL) * p_scale;
-    let p_hll_raw = (p_left + p_right) * half;
+    let p_hll_raw = starting_pressure(eos, &hll_state, prim_l, prim_r, metric);
     let p_hll = S::select(p_hll_raw.cmp_le(zero), p_floor_val, p_hll_raw);
     let _ = &regime; // silence unused-binding warning in this carrier-generic path
 
@@ -691,7 +709,7 @@ where
     let p_left = p_total(prim_l);
     let p_right = p_total(prim_r);
     let p_floor_val = S::from_f64(CONVERGENCE_TOL) * p_left.abs().max(p_right.abs());
-    let p_hll_raw = (p_left + p_right) * half;
+    let p_hll_raw = starting_pressure(eos, &hll_state, prim_l, prim_r, metric);
     let p_hll = S::select(p_hll_raw.cmp_le(zero), p_floor_val, p_hll_raw);
     let lowb_thresh = S::from_f64(LOW_B_PRESSURE_RATIO);
     let lowb_mask = (bn * bn / p_hll).cmp_lt(lowb_thresh);
@@ -1430,6 +1448,73 @@ mod tests {
             flux.nrg,
             exact.nrg
         );
+    }
+
+    /// the two states of a fast shock at 0.95 into magnetically dominated gas at rest: the
+    /// shocked gas moves at 0.58 across a field of 4.1, so its comoving field strength
+    /// squared, 11.4, lies far below the lab one, 17.0
+    fn fast_shock_states() -> (MhdPrim<f64, 3>, MhdPrim<f64, 3>) {
+        let state = |rho, vel, pre, mag| MhdPrim { hydro: Prim { rho, vel: Tensor::new(vel), pre }, mag: Tensor::new(mag) };
+        (
+            state(1.9916241500743925, [0.5602721586795487, -0.1089144440898272, -0.0816858330673704], 0.4328593944639898, [1.0, 3.204581022126451, 2.4034357665948383]),
+            state(1.0, [0.0, 0.0, 0.0], 0.1, [1.0, 1.2, 0.9]),
+        )
+    }
+
+    #[test]
+    fn hlld_rmhd_returns_the_physical_flux_of_gas_moving_across_a_strong_field() {
+        let eos = IdealGas { gamma: 5.0 / 3.0 };
+        let (shocked, _) = fast_shock_states();
+        let (vel, mag) = (shocked.hydro.vel, shocked.mag);
+        let lorentz_sq = 1.0 / (1.0 - vel.dot(&vel));
+        let comoving = mag.dot(&mag) / lorentz_sq + vel.dot(&mag).powi(2);
+        assert!(mag.dot(&mag) - comoving > 5.0, "lab B^2 = {} against comoving b^2 = {comoving}", mag.dot(&mag));
+        let nhat: Normalized<Physical<f64, 3>> = Normalized::axis(0);
+        let flux = hlld_rmhd(&Rmhd, &eos, &shocked, &shocked, &nhat, 0.0, &SpatialMetric::flat());
+        let exact = Rmhd.to_flux(&shocked, &nhat, &eos);
+        assert!(approx(flux.den, exact.den) && approx(flux.nrg, exact.nrg), "den {} vs {}, nrg {} vs {}", flux.den, exact.den, flux.nrg, exact.nrg);
+        for dd in 0..3 {
+            assert!(approx(flux.mom[dd], exact.mom[dd]) && approx(flux.mag[dd], exact.mag[dd]), "component {dd}: mom {} vs {}, mag {} vs {}", flux.mom[dd], exact.mom[dd], flux.mag[dd], exact.mag[dd]);
+        }
+    }
+
+    #[test]
+    fn hlld_rmhd_resolves_a_fan_with_separate_alfven_waves_at_a_fast_shock() {
+        let eos = IdealGas { gamma: 5.0 / 3.0 };
+        let (shocked, ahead) = fast_shock_states();
+        let nhat: Normalized<Physical<f64, 3>> = Normalized::axis(0);
+        let s = hlld_rmhd_states(&Rmhd, &eos, &shocked, &ahead, &nhat, &SpatialMetric::flat());
+        assert!(s.success == 1.0, "the fan of the shock's two states converges");
+        // the normal field is 1: the alfven waves stand apart from the contact and the field
+        // between them is of the size of the fields beside it
+        let width = s.lam[1] - s.lam[0];
+        assert!(s.lstar - s.alf[0] > 1.0e-3 * width && s.alf[1] - s.lstar > 1.0e-3 * width, "alfven speeds {:?} about the contact {}", s.alf, s.lstar);
+        let largest = s.bc.dot(&s.bc).sqrt();
+        assert!(largest < 10.0, "the field at the contact is {largest}");
+    }
+
+    #[test]
+    fn the_starting_pressure_of_a_failed_recovery_is_the_mean_of_the_sides() {
+        let eos = IdealGas { gamma: 5.0 / 3.0 };
+        let metric = SpatialMetric::flat();
+        let (shocked, ahead) = fast_shock_states();
+        // a conserved state outside the cone tau / D + 1 > sqrt(1 + S^2 / D^2), under a strong
+        // field: the recovery marks it with a nonpositive gas pressure, and the magnetic
+        // pressure of the candidate keeps the total positive
+        let outside = MhdCons {
+            hydro: Cons { chi: Default::default(), den: 1.0, mom: Tensor::new([2.0, 0.0, 0.0]), nrg: 1.0 },
+            mag: Tensor::new([1.0, 3.0, 2.0]),
+        };
+        let candidate = crate::rmhd::rmhd_recover(&eos, &outside, &metric, crate::c2p_result::C2P_MAX_ITER);
+        let total: f64 = crate::rmhd::total_pressure(&candidate, &metric);
+        assert!(candidate.hydro.pre <= 0.0 && total > 0.0 && total.is_finite(), "gas pressure {} and total pressure {total} of the candidate", candidate.hydro.pre);
+        let sides = 0.5 * (crate::rmhd::total_pressure(&shocked, &metric) + crate::rmhd::total_pressure(&ahead, &metric));
+        assert!((sides - total).abs() > 0.1, "the two starts {sides} and {total} are told apart");
+        assert_eq!(starting_pressure(&eos, &outside, &shocked, &ahead, &metric), sides);
+        // a state inside the cone starts from its own total pressure
+        let inside = Rmhd.to_conserved(&eos, &shocked);
+        let own = crate::rmhd::total_pressure(&shocked, &metric);
+        assert!((starting_pressure(&eos, &inside, &shocked, &ahead, &metric) - own).abs() < 1.0e-9 * own);
     }
 
     #[test]
