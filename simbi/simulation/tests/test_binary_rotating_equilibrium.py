@@ -242,7 +242,7 @@ def test_gas_at_rest_in_the_balance_stays_at_rest_under_refinement(tmp_path: Pat
     measured, adiabatic then isothermal, the bounds sitting above the larger:
     - the largest over the cells read, over the smallest of the three force peaks (1.4, the
       centrifugal one): 0.198, 0.080, 0.020. it sits at the cell holding the heavier mass,
-      where the density peaks and the slope limiter flattens the profile
+      where the density peaks
     - the mean over the cells read: 9.8e-3, 2.4e-3, 4.1e-4
     - the vertical residual over the local vertical gravity, off the orbital plane:
       1.8e-2, 6.5e-3, 1.5e-3
@@ -261,13 +261,16 @@ def test_a_force_left_out_accelerates_the_gas_at_that_force_reversed(tmp_path: P
     """the balanced state with one force left out, and uniform gas under gravity and rotation,
     on 64 cells along each axis at t = 0.01, read where the expected acceleration exceeds 0.3.
 
-    the balanced run on the same grid is subtracted from the two runs that start from the
-    balance, which removes the truncation residual they share. measured, the largest
-    |v - predicted| / |predicted| and the smallest cosine between the two:
-    - no rotating-frame source: 0.9%, 0.99996, toward the axis at omega^2 R
-    - no binary: 4.1%, 0.9998, away from the masses at |g|, the vertical component within
-      4.4% of -g_z. the gas beside a softened core has begun to answer with its pressure
-    - uniform gas under both: 0.7%, 0.99999, at g + omega^2 R
+    the two runs that start from the balance are differential measurements: the balanced run
+    on the same grid is subtracted, which removes the equilibrium residual they share, so
+    their errors are those of the force left out alone. the equilibrium residual itself is
+    the subject of the refinement test. measured, the largest |v - predicted| / |predicted|
+    and the smallest cosine between the two:
+    - no rotating-frame source, differential: 0.9%, 0.99996, toward the axis at omega^2 R
+    - no binary, differential: 4.1%, 0.9998, away from the masses at |g|, the vertical
+      component within 4.4% of -g_z. the gas beside a softened core has begun to answer
+      with its pressure
+    - uniform gas under both, direct: 0.7%, 0.99999, at g + omega^2 R
     """
     n = 64
     tag = "iso" if isothermal else "adi"
