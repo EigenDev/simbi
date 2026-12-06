@@ -444,7 +444,12 @@ class SimbiProblem(BaseModel):
             le=1.0,
             cli=True,
             checkpoint_safe=True,
-            description="cfl condition number",
+            description=(
+                "cfl number: the step as a fraction of the shortest signal crossing of a "
+                "cell over the axes, which bounds the largest directional courant number; "
+                "the sum of the directional courant numbers reaches the grid dimension "
+                "times this number on equal cell widths"
+            ),
         ),
     ]
     start_time: Annotated[

@@ -1415,7 +1415,12 @@ where
         self.boundaries = bc.into();
         self
     }
-    /// the CFL number. default 0.4.
+    /// the CFL number. default 0.4. the step is this fraction of the shortest signal crossing of
+    /// a cell over the axes, dt = cfl / max over cells and axes of (|lambda_d| / dx_d), so it bounds
+    /// the largest directional courant number. the update advances every axis in the same stage,
+    /// and the sum over the axes of |lambda_d| dt / dx_d reaches D times this number on equal cell
+    /// widths. the cell-to-cell alternating mode of uniform gas at rest is neutral at a sum of 1
+    /// under euler and RK2 and of 1.256 under RK3.
     pub fn cfl(mut self, cfl: f64) -> Self {
         self.cfl = cfl;
         self
