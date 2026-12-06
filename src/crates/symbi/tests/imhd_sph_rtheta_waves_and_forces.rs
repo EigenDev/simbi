@@ -327,9 +327,13 @@ fn check_wave(solver: Solver) {
         if sign > 0.0 {
             along = fine.ends;
         } else {
-            // the two senses are mirror images through the equatorial plane. under hlle the
-            // two runs agree to rounding, 2e-16 measured; under hlld their speeds differ by
-            // 2.8e-8, 5e-8 of the speed
+            // the two senses are mirror images through the equatorial plane. the bound is on
+            // the absolute sum of the two signed speeds in sigma, read from the velocity on
+            // the innermost and outermost rows at 64 cells to the wavelength and amplitude
+            // `EPS`. under hlle the two runs agree to rounding, 2e-16 measured. under hlld
+            // the sum measures 2.8e-8 on the innermost row, where the speed is 0.548, and
+            // 1.9e-9 on the outermost; the ceiling of 2e-7 for this fixture sits seven times
+            // above the larger one and holds a regression of the directional difference
             let mirror = if solver == Solver::Hlle { 1.0e-10 } else { 2.0e-7 };
             for (a, b) in along.iter().zip(fine.ends) {
                 assert!((a + b).abs() < mirror, "{solver:?}: speeds {a} one way along theta and {b} the other");
