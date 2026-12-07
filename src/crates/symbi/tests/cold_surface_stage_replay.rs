@@ -466,6 +466,8 @@ struct Geometry {
     t: [f64; 2],
     r_c: f64,
     t_c: f64,
+    /// the volume average of cot(theta) over the cell, int cos / int sin
+    cot: f64,
     volume: f64,
     /// area on [axis][side]
     area: [[f64; 2]; 2],
@@ -490,6 +492,7 @@ fn geometry(i: usize, j: usize) -> Geometry {
         t,
         r_c,
         t_c,
+        cot: (t[1].sin() - t[0].sin()) / i_sin,
         volume: i_r2 * i_sin * two_pi,
         area: [[r[0] * r[0] * i_sin * two_pi, r[1] * r[1] * i_sin * two_pi], [i_r * t[0].sin() * two_pi, i_r * t[1].sin() * two_pi]],
         lever: [[r[0] * t_c.sin(), r[1] * t_c.sin()], [r_c * t[0].sin(), r_c * t[1].sin()]],
@@ -520,7 +523,8 @@ fn sources(frame: &Frame, g: &Geometry, i: usize, j: usize) -> Sources {
     let p = frame.pre.at(i, j);
     let m: [f64; 3] = std::array::from_fn(|k| frame.input.mom[k].at(i, j));
     let v: [f64; 3] = std::array::from_fn(|k| frame.vel[k].at(i, j));
-    let cot = g.t_c.cos() / g.t_c.sin();
+    // the polar flux difference balances the azimuthal stress times the cell average of cot(theta)
+    let cot = g.cot;
     Sources {
         pressure: [p * (g.area[0][1] - g.area[0][0]) / g.volume, p * (g.area[1][1] - g.area[1][0]) / g.volume],
         inertial: [(m[1] * v[1] + m[2] * v[2]) / g.r_c, (m[2] * v[2] * cot - m[0] * v[1]) / g.r_c],
@@ -991,7 +995,10 @@ fn the_first_inadmissible_stage_accounts_for_every_term() {
     eprintln!("the crash clock: t + dt = {:.17e}, against the frontend run's 1.1063582370435884e-2", frame.time + frame.dt);
     assert_eq!(frame.time + frame.dt, 1.1063582370435884e-2, "the replay's clock left the frontend run's");
     eprintln!("stage ledger: angular momentum {:.9e} -> {:.9e}, E {:.9e} -> {:.9e}", l[0], l[1], energy[0], energy[1]);
-    assert!(worst.iter().all(|w| *w < 1e-9), "the recomputation does not reproduce the kernel: {worst:?}");
+    // the two updates agree to rounding, 2.8e-15 at most; cot(theta) at the volume centroid in the
+    // polar source leaves 9.2e-10 in the polar momentum of the cold torus and 9.3e-6 in the
+    // outward-wall torus
+    assert!(worst.iter().all(|w| *w < 1e-12), "the recomputation does not reproduce the kernel: {worst:?}");
     let [i, j] = *cell;
     print_cell("the inadmissible cell", frame, i, j);
     print_cell("its inner radial neighbor", frame, i - 1, j);
@@ -1271,9 +1278,13 @@ fn zero_theta_reconstructs_the_cell_states() {
 // ------------------------------- the outward-wall surface -------------------------------
 
 /// the frontend run's failure: the step whose stage left the admissible set ends at this clock,
-/// and the next step's cfl timestep is not positive
+/// and the next step's cfl timestep is not positive. the clock is the one the frontend holds at
+/// this step when it resumes the fixture with the step capped there; it follows the operator
+/// through the 1043 steps from the fixture, and the polar source with cot(theta) at its cell
+/// average places it 4.0e-8 later than the source with cot(theta) at the volume centroid did
+/// (9.605410191424152), on the same step
 const OUTWARD_FAILED_STEP: u64 = 2062990;
-const OUTWARD_FAILED_CLOCK: f64 = 9.605410191424152;
+const OUTWARD_FAILED_CLOCK: f64 = 9.605410231724754;
 /// the inviscid SPB torus with the outward-only outer wall, its face gravity work, from step
 /// 2061947 through t = 9.62
 const OUTWARD_RUN: Options = Options { fixture: OUTWARD, from_step: 2061947, t_end: 9.62, cell_work: false, ..PRODUCTION };
@@ -1328,7 +1339,10 @@ fn the_outward_wall_surface_failure_accounts_for_every_term() {
         }
     }
     eprintln!("recomputation against the kernel, worst relative difference [den, m_r, m_t, m_p, nrg]: {}", sci(&worst));
-    assert!(worst.iter().all(|w| *w < 1e-9), "the recomputation does not reproduce the kernel: {worst:?}");
+    // the two updates agree to rounding, 2.8e-15 at most; cot(theta) at the volume centroid in the
+    // polar source leaves 9.2e-10 in the polar momentum of the cold torus and 9.3e-6 in the
+    // outward-wall torus
+    assert!(worst.iter().all(|w| *w < 1e-12), "the recomputation does not reproduce the kernel: {worst:?}");
     let [i, j] = *cell;
     // the failing cell's stage: density, angular momentum, kinetic, total and internal energy,
     // each from the stage input to the kernel's output and to the recomputation

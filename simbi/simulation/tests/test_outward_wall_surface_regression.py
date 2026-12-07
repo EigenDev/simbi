@@ -7,8 +7,9 @@
 # production frontend:
 # - the restart file rebuilt from the fixture resumes the captured state bit for bit
 # - the run's method is the recorded one (solver, reconstruction, limiter, cfl, closure, walls)
-# - the regression: the recorded run's stage 0 of step 2062989 (entry t = 9.605405683896917) left
-#   the surface cell [68, 18] at r = 1.326, theta = 1.321 with negative internal energy. on the
+# - the regression: without the correction, stage 0 of step 2062989 (entry t = 9.605405724084257,
+#   the clock a resume capped at that step holds) leaves the surface cell [68, 18] at r = 1.326,
+#   theta = 1.321 with negative internal energy, as the recorded run's did. on the
 #   production path the first-order flux correction repairs such stages: the window through
 #   t = 9.62 completes with every accepted stage admissible, the correction firing and freezing no
 #   cell, and mass, angular momentum and E + rho Phi closing against the receipts from the
@@ -42,7 +43,7 @@ FIXTURE = REPO / "src/crates/symbi/tests/fixtures/outward_wall_surface_n84_step2
 METHOD = json.loads(FIXTURE.with_suffix(".json").read_text())
 STEP = 2061947
 FAILED_STEP = 2062989
-FAILED_TIME = 9.605405683896917
+FAILED_TIME = 9.605405724084257
 FAILED_EVIDENCE = ("recovery failed at step 2062989 stage 0", "first cell [68, 18]")
 WINDOW_STEPS = 4500
 T_END = 9.62
