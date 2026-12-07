@@ -615,6 +615,11 @@ pub struct CellGeometryGv<'t> {
     pub area_lo: Vec<Gv<'t>>,
     pub area_hi: Vec<Gv<'t>>,
     pub centroid: Vec<Gv<'t>>,
+    /// per grid axis, the coordinate at which the flat connection of the velocity-quadratic
+    /// geometric source is evaluated. the spherical polar slot is the midpoint of the cell's
+    /// polar faces, where cot(theta) equals its volume average int cos / int sin over the cell
+    /// at any polar width; every other slot is the centroid
+    pub connection: Vec<Gv<'t>>,
 }
 
 /// `a^n` for a small literal power `n >= 1` as repeated multiply — exact, and the graph carries
@@ -723,6 +728,7 @@ pub(crate) fn oop_curl_geometry_sph_rtheta_gv<'t>(
         area_lo: vec![lo[0] * width[1], width[0]],
         area_hi: vec![hi[0] * width[1], width[0]],
         centroid: vec![r_c, th_c],
+        connection: vec![r_c, th_c],
     }
 }
 
@@ -762,6 +768,7 @@ fn cartesian_geometry_gv<'t>(
         inv_volume,
         area_lo,
         area_hi,
+        connection: centroid.clone(),
         centroid,
     }
 }
@@ -869,11 +876,18 @@ fn spherical_geometry_gv<'t>(
         area_hi[2] = aphi;
         centroid[2] = (lo[2] + hi[2]) * Gv::from_f64(0.5); // arithmetic mid (uniform in phi)
     }
+    // the flux differences of the polar faces balance rho v_phi^2 times the volume average of
+    // cot(theta), which is cot at the polar midpoint
+    let mut connection = centroid.clone();
+    if ndim >= 2 {
+        connection[1] = (lo[1] + hi[1]) * Gv::from_f64(0.5);
+    }
     CellGeometryGv {
         inv_volume,
         area_lo,
         area_hi,
         centroid,
+        connection,
     }
 }
 
@@ -932,6 +946,7 @@ fn cylindrical_geometry_gv<'t>(
         inv_volume,
         area_lo,
         area_hi,
+        connection: centroid.clone(),
         centroid,
     }
 }

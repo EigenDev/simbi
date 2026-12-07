@@ -123,7 +123,9 @@ fn geometric_momentum_sources_gv<'t>(
     vel: &[Gv<'t>],
     bmu: Option<&[Gv<'t>]>,
 ) -> Vec<Gv<'t>> {
-    // coordinate-indexed centroid (r at [0], theta at [1]). ungridded slots take the chart symmetry
+    // the coordinate-indexed point of the connection (r at [0], theta at [1]): the centroid, with
+    // a gridded spherical polar angle at the midpoint of its faces, where cot(theta) equals its
+    // volume average and balances the polar flux difference. ungridded slots take the chart symmetry
     // default (spherical polar -> pi/2): a reduced-dimension spherical grid (a 1.5D radial
     // chart with ungridded theta, or a 2.5D r-phi chart) still evaluates the angular christoffels
     // cot(theta)/sin(theta) in the inertial source, and theta = 0 diverges cot(theta) and NaNs the
@@ -131,7 +133,7 @@ fn geometric_momentum_sources_gv<'t>(
     // pi/2, every other suppressed axis -> 0, so cartesian / cylindrical are unchanged).
     let mut coord_centroid: Vec<Gv> = (0..3).map(|k| gv_ungridded_slot(coords, k)).collect();
     for d in 0..ndim {
-        coord_centroid[axes[d]] = geo.centroid[d];
+        coord_centroid[axes[d]] = geo.connection[d];
     }
     let inertial = (!gas_mom.is_empty())
         .then(|| inertial_momentum_sources_gv(ncomp, coords, axes, gas_mom, vel, &coord_centroid));
@@ -395,7 +397,7 @@ pub fn point_mass_gravity_probe_gv<const D: usize>() -> KernelProgram {
 
 /// the gv inertial-source probe:
 /// read the conserved momentum + primitive velocity, compute the centrifugal/coriolis source
-/// `S^i = -Gamma^i_jk mom^j v^k` from the in-kernel volume-weighted centroid, write `s_d`. a
+/// `S^i = -Gamma^i_jk mom^j v^k` at the in-kernel connection point, write `s_d`. a
 /// host test bit-diffs it against the analytic `mom_t v_t / r` forms. identity axes (natural).
 pub fn inertial_momentum_probe_gv(
     coords: Coords,
@@ -411,7 +413,7 @@ pub fn inertial_momentum_probe_gv(
             .map(|d| cx.field(&format!("prim_v{d}"), FieldRef::PrimVel(d as u8)))
             .collect();
         let geo = cell_geometry_gv(cx, coords, spacing, &axes, ndim);
-        let s = inertial_momentum_sources_gv(ndim, coords, &axes, &mom, &vel, &geo.centroid);
+        let s = inertial_momentum_sources_gv(ndim, coords, &axes, &mom, &vel, &geo.connection);
         let writes = (0..ndim)
             .map(|d| KernelWrite::new(format!("s_{d}"), format!("s_{d}"), s[d].node()))
             .collect();
