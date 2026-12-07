@@ -1301,7 +1301,7 @@ pub fn default_grid_axes<const D: usize>(coords: symbi_geometry::Geometry) -> [u
 /// a fluent builder for [`SimStateGeneric`] — named setters + sane defaults in place of `new`'s
 /// 11 positional args (and its bare `ng` / `device_id` magic numbers + 3D-shaped `[bc; 6]`).
 /// start with `SimStateGeneric::<..>::build(regime, eos, metric)`, set the grid + domain, and
-/// `finish()`. defaults: `ghosts(2)`, `cfl(0.4)`, RK2, outflow boundaries, device 0. the type
+/// `finish()`. defaults: `ghosts(2)`, `cfl(0.1)`, RK2, outflow boundaries, device 0. the type
 /// parameters still come from the `Sim` alias; the builder removes the call-site hazards.
 pub struct SimBuilder<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc, St = NeedsGrid>
 where
@@ -1415,12 +1415,13 @@ where
         self.boundaries = bc.into();
         self
     }
-    /// the CFL number. default 0.4. the step is this fraction of the shortest signal crossing of
+    /// the CFL number. default 0.1. the step is this fraction of the shortest signal crossing of
     /// a cell over the axes, dt = cfl / max over cells and axes of (|lambda_d| / dx_d), so it bounds
     /// the largest directional courant number. the update advances every axis in the same stage,
     /// and the sum over the axes of |lambda_d| dt / dx_d reaches D times this number on equal cell
     /// widths. the cell-to-cell alternating mode of uniform gas at rest is neutral at a sum of 1
-    /// under euler and RK2 and of 1.256 under RK3.
+    /// under euler and RK2 and of 1.256 under RK3, so the default holds the sum at 0.3 on equal
+    /// widths in three dimensions, inside the neutral sum of every integrator.
     pub fn cfl(mut self, cfl: f64) -> Self {
         self.cfl = cfl;
         self
@@ -3751,7 +3752,7 @@ where
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// start a fluent [`SimBuilder`]: named setters + sane defaults (ng=2, cfl=0.4, RK2, outflow,
+    /// start a fluent [`SimBuilder`]: named setters + sane defaults (ng=2, cfl=0.1, RK2, outflow,
     /// device 0) in place of `new`'s 11 positional args. `Sim::build(regime, eos, metric)
     /// .cells([nx,ny]).bounds([0.,0.],[1.,1.]).boundaries(Periodic).finish()?`.
     pub fn build(regime: R, eos: E, metric: M) -> SimBuilder<R, D, DOF, M, E, S, Mem, Sc> where Mem: MemorySpace {
@@ -3765,7 +3766,7 @@ where
             bounds_hi: None,
             ng: 2,
             boundaries: Boundaries::uniform(BoundaryType::Outflow),
-            cfl: 0.4,
+            cfl: 0.1,
             timestepping: Timestepping::Rk2,
             device_id: 0,
             cyl_plane: None,
