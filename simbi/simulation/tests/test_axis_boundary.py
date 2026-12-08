@@ -119,9 +119,9 @@ def test_an_axis_face_on_an_inner_radius_is_refused(tmp_path: Path) -> None:
 def test_a_magnetized_gas_on_a_spherical_grid_from_the_origin_is_refused(tmp_path: Path) -> None:
     import math
 
-    from simbi_configs.examples.newtonian.nmhd_polar_shell_3d import NmhdPolarShell3D
+    from simbi_configs.examples.newtonian.nmhd_polar_shell_3d import NewtonianPolarShell3D
 
-    problem = NmhdPolarShell3D(
+    problem = NewtonianPolarShell3D(
         resolution=(8, 8, 8),
         bounds=[(0.0, 2.0), (0.0, math.pi), (0.0, 2.0 * math.pi)],
         data_directory=tmp_path / "magnetized",

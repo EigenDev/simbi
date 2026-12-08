@@ -285,8 +285,9 @@ fn log_spherical_cfl_uses_per_cell_widths() {
 // the centrifugal/coriolis inertial geometric source, regime-agnostic via the
 // conserved momentum. a 2D spherical grid with a single theta cell isolates the radial
 // centrifugal: with cons.mom = (density factor)*v and v_r, v_theta set, the source per
-// cell is s_0 = mom_theta*v_theta/r_c (centrifugal, outward) and s_1 = -mom_r*v_theta/r_c
-// (coriolis), r_c the volume-weighted radial centroid. the density factor is rho
+// cell is s_0 = mom_theta*v_theta*<1/r> (centrifugal, outward) and s_1 = -mom_r*v_theta*<1/r>
+// (coriolis), <1/r> = int r dr / int r^2 dr the volume average over the shell, the factor
+// the radial flux difference of a uniform tangential stress balances. the density factor is rho
 // (Newtonian) or rho*h*W^2 (RHD/relativistic) — both exercised: RHD just feeds the
 // relativistic momentum density as cons.mom, one source path serves both.
 #[test]
@@ -333,17 +334,24 @@ fn spherical_inertial_source_matches_analytic() {
         for i in 0..nr {
             let r_l = x_lo_r + i as f64 * dr;
             let r_h = r_l + dr;
-            // volume-weighted radial centroid.
+            // volume average of 1 / r over the shell, (3/2)(r_h^2 - r_l^2)/(r_h^3 - r_l^3).
+            let inv_r = 1.5 * (r_h * r_h - r_l * r_l) / (r_h.powi(3) - r_l.powi(3));
+            // the volume centroid lies above the reciprocal of that average by about
+            // (dr / r)^2 / 12, far outside the comparison tolerance on these shells
             let r_c = 0.75 * (r_h.powi(4) - r_l.powi(4)) / (r_h.powi(3) - r_l.powi(3));
+            assert!(
+                inv_r * r_c - 1.0 > 1e-4,
+                "the shell average and the centroid coincide at cell {i}; the comparison is blind to the factor"
+            );
             close(
                 s0[i],
-                factor * vt * vt / r_c,
+                factor * vt * vt * inv_r,
                 &format!("{label}: s_0 centrifugal"),
                 i,
             );
             close(
                 s1[i],
-                -factor * vr * vt / r_c,
+                -factor * vr * vt * inv_r,
                 &format!("{label}: s_1 coriolis"),
                 i,
             );
@@ -415,9 +423,10 @@ fn rmhd_spherical_source_radial_matches_analytic() {
         let r_h = r_l + dr;
         // radial pressure source ptot*(A_hi-A_lo)*inv_V = ptot*3(r_h^2-r_l^2)/(r_h^3-r_l^3).
         let pre_src = ptot * 3.0 * (r_h * r_h - r_l * r_l) / (r_h.powi(3) - r_l.powi(3));
-        let r_c = 0.75 * (r_h.powi(4) - r_l.powi(4)) / (r_h.powi(3) - r_l.powi(3));
-        // gas inertial wgam2(vt^2+vp^2)/r_c  -  magnetic tension (bmu_t^2+bmu_p^2)/r_c.
-        let want = pre_src + (wgam2 * (vt * vt + vp * vp) - (bmu_t * bmu_t + bmu_p * bmu_p)) / r_c;
+        // volume average of 1 / r over the shell.
+        let inv_r = 1.5 * (r_h * r_h - r_l * r_l) / (r_h.powi(3) - r_l.powi(3));
+        // gas inertial wgam2(vt^2+vp^2)<1/r>  -  magnetic tension (bmu_t^2+bmu_p^2)<1/r>.
+        let want = pre_src + (wgam2 * (vt * vt + vp * vp) - (bmu_t * bmu_t + bmu_p * bmu_p)) * inv_r;
         close(
             s0[i],
             want,
