@@ -3729,7 +3729,7 @@ pub fn ct_curl<const D: usize, const DOF: usize, Mem, Sc>(
 /// already carries the magnetic energy and is conserved by the godunov flux. idempotent: once
 /// `bcell == interp(bface)` a second call is the identity, so the gas-only FOFC redo re-runs it to
 /// re-attach the consistent cell B onto the FOFC'd gas.
-pub(crate) fn bcell_from_bface<const D: usize, const DOF: usize, Mem, Sc>(
+pub fn bcell_from_bface<const D: usize, const DOF: usize, Mem, Sc>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
     has_energy: bool,
 ) where
@@ -3805,11 +3805,80 @@ pub(crate) fn bcell_from_bface<const D: usize, const DOF: usize, Mem, Sc>(
         Vec::new()
     };
     dispatch_fields_each::<Sc, Mem, D>(&bname, interior, &inputs, &outputs, &[], &bscalars);
+    if !gr {
+        origin_shell_radial_field(sim);
+    }
+}
+
+/// the weight w of the first shell's radial cell field B_1 + w (B_1 - B_2) on the radial faces at
+/// r_1 < r_2 beyond r = 0. along a ray a smooth field has B_r = a + b r; the line through the two
+/// faces, read at the middle r_1 / 2 of the shell, gives w = r_1 / (2 (r_2 - r_1)), one half on
+/// equal shells. it is the average of the shell's two faces with the value at r = 0 taken on that
+/// line, the point every other shell's face average reads a linear profile at.
+pub fn origin_shell_weight(r1: f64, r2: f64) -> f64 {
+    0.5 * r1 / (r2 - r1)
+}
+
+/// the radial cell field of the first shell of a spherical grid from r = 0, from the two radial
+/// faces of positive area beyond it. the face at r = 0 has zero area and carries no flux, and its
+/// stored value enters no part of the state.
+fn origin_shell_radial_field<const D: usize, const DOF: usize, Mem, Sc>(sim: &FieldStore<D, DOF, Mem, Sc>)
+where
+    Mem: MemorySpace + Sync,
+    Sc: Scalar + OrderedNumeric,
+{
+    let interior = &sim.geom.interior;
+    if D < 2 || sim.geom.coords != symbi_geometry::Geometry::Spherical || sim.geom.axes[0] != 0 {
+        return;
+    }
+    let lo = interior.spaces[0].lo;
+    let radius = |face: isize| -> f64 {
+        let mut c = [0isize; D];
+        c[0] = face;
+        sim.geom.stagger_coord(c, [symbi_sim::state::Loc::Face; D])[0]
+    };
+    let (r0, r1, r2) = (radius(lo), radius(lo + 1), radius(lo + 2));
+    if r0.abs() > 1.0e-12 * r1 {
+        return;
+    }
+    assert!(interior.spaces[0].hi - lo >= 2, "the first shell reads the two radial faces beyond r = 0");
+    let weight = origin_shell_weight(r1, r2);
+    let mhd = sim.fields.mhd.as_ref().expect("MHD requires mhd fields");
+    let mut shell = interior.clone();
+    shell.spaces[0].hi = lo + 1;
+    let radial = sim.geom.axes[0];
+    let (cell, faces) = (&mhd.bcell[radial], &mhd.bface[radial]);
+    field_fill_over(&shell, cell, 0.0);
+    let mut shift = [0i32; D];
+    for (faces_out, scale) in [(1, 1.0 + weight), (2, -weight)] {
+        shift[0] = faces_out;
+        dispatch_fields_each::<Sc, Mem, D>(
+            KernelId::FieldAxpyShift { ndim: D as u8 }.name(),
+            &shell,
+            &[faces],
+            &[cell],
+            &shift,
+            &[Sc::from_f64(scale)],
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::CtEdgeMap;
+
+    /// on unequal shells the first shell's radial field is the line through the faces at r_1 and
+    /// r_2 read at r_1 / 2, and on equal shells the weight is one half.
+    #[test]
+    fn the_first_shell_reads_a_linear_radial_field_at_its_middle() {
+        assert_eq!(super::origin_shell_weight(0.25, 0.5), 0.5);
+        for (r1, r2) in [(0.25, 0.5), (0.1, 0.35), (1.0, 1.02)] {
+            let w = super::origin_shell_weight(r1, r2);
+            let line = |r: f64| 0.7 - 1.3 * r;
+            let got = line(r1) + w * (line(r1) - line(r2));
+            assert!((got - line(0.5 * r1)).abs() < 1.0e-14, "faces at {r1}, {r2}: {got} against {}", line(0.5 * r1));
+        }
+    }
 
     /// the grid-ordered constructor is the 2.5D chart map: it rejects any other
     /// mesh dimension, a malformed plane, and coincident components, and its
