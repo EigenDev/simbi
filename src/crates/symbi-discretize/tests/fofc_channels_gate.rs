@@ -24,13 +24,16 @@
 //     FreezeApplied (`.freeze_applied`) — the orchestrator, which hands it to
 //                                     the correcting selects;
 // - the three channels are three distinct field allocations.
-// four narrow access categories, each a list of (file, function) pairs and a law the gate checks
+// five narrow access categories, each a list of (file, function) pairs and a law the gate checks
 // on every line of the pair's body:
 //   status reduction      — the stage recovery's largest status code over the store's decision
 //                           regions, reduced where the status lives; the status enters one
 //                           `field_reduce` as a shared borrow;
 //   ledger inspection     — the host read of the troubled flags the conservation ledger lists by
 //                           whole-grid index; reads only (`.view()`);
+//   cut-face trace        — the host read of the troubled flags a tile prints for its interior
+//                           cells and for the two cells of each face it shares with a neighboring
+//                           tile; reads only (`.view()`);
 //   checkpoint inspection — the checkpoint writer's read of the recovery status to decide which
 //                           covered cells it publishes without primitives; reads only (`.view()`);
 //   byte-preserving transfer — the device-local mirror and state transfers, which copy whole
@@ -165,6 +168,7 @@ fn whole_buffers_only(code: &str) -> bool {
 const SCOPED: &[ScopedAccess] = &[
     ScopedAccess { category: "status reduction", file: "symbi-substrate/src/regimes/substrate_kernels/dispatch.rs", function: "recovery_status", law: reduces_only },
     ScopedAccess { category: "ledger inspection", file: "symbi-sim/src/hydro_ops.rs", function: "flagged_cells", law: reads_only },
+    ScopedAccess { category: "cut-face trace", file: "symbi-sim/src/cut_trace.rs", function: "troubled_cut_trace", law: reads_only },
     ScopedAccess { category: "checkpoint inspection", file: "symbi-sim/src/state.rs", function: "withhold_unrecovered_primitives", law: reads_only },
     ScopedAccess { category: "checkpoint inspection", file: "symbi-sim/src/state.rs", function: "has_unrecovered_excluded", law: reads_only },
     ScopedAccess { category: "byte-preserving transfer", file: "symbi-sim/src/device_local.rs", function: "mirror_store", law: whole_buffers_only },
@@ -465,6 +469,14 @@ fn a_granted_reader_reaching_another_access_is_flagged() {
         let hits = channel_violations(&text);
         assert_eq!(hits.len(), 1, "the scanner missed `{rogue}`");
         assert!(!reads_only(&hits[0].2), "`{rogue}` passed the inspection law");
+    }
+    // a write of the flags, or the status channel's mutable view, inside the cut-face trace breaks
+    // its law
+    for rogue in ["store.workspace.fofc_flag.set(c, Sc::from_f64(1.0));", "let flag = store.workspace.fofc_flag.view_mut();", "let status = store.fields.c2p_error.view_mut();"] {
+        let text = format!("fn troubled_cut_trace() {{\n    {rogue}\n}}\n");
+        let hits = channel_violations(&text);
+        assert_eq!(hits.len(), 1, "the scanner missed `{rogue}`");
+        assert!(!reads_only(&hits[0].2), "`{rogue}` passed the trace law");
     }
     // the same accesses from a function without a grant stay violations
     assert_eq!(channel_violations("fn unrelated_reader() {\n    let flags = host.workspace.fofc_flag.view();\n}\n").len(), 1);
