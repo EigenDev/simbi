@@ -310,7 +310,7 @@ fn scalar_ghost_fill_over<const D: usize, const DOF: usize, Mem, Sc>(
     let name = format!("scalar_ghost_fill_{D}d");
     let (flo, fext, _) = field_layout(flag);
     GhostFillDriver::<D>::new(&sim.geom.allocated, interior, bc)
-            .with_polar_turn(crate::kernels::support::polar_turn_for(sim.geom.coords, &sim.geom.interior))
+            .with_chart(sim.geom.coords, &sim.geom.interior)
             .drive_sweep(
         |region, p| {
             let (grid, dlo) = exec_layout(&region.domain);
@@ -612,7 +612,7 @@ pub(crate) fn ghost_fill<const D: usize, const DOF: usize, Mem, Sc>(
         sim.motion.a,
     );
     GhostFillDriver::<D>::new(&sim.geom.allocated, &sim.geom.interior, bc)
-            .with_polar_turn(crate::kernels::support::polar_turn_for(sim.geom.coords, &sim.geom.interior))
+            .with_chart(sim.geom.coords, &sim.geom.interior)
             .drive_sweep(
         |region, p| {
             // both instances route their params by manifest: the kerr instance adds the metric
@@ -723,7 +723,7 @@ pub(crate) fn ghost_fill<const D: usize, const DOF: usize, Mem, Sc>(
         let face_alloc = mhd.bface[dir].domain().clone();
         let (flo, fext, _) = field_layout(&mhd.bface[dir]);
         GhostFillDriver::<D>::new(&face_alloc, &owned, bc)
-            .with_polar_turn(crate::kernels::support::polar_turn_for(sim.geom.coords, &sim.geom.interior))
+            .with_chart(sim.geom.coords, &sim.geom.interior)
             .drive_sweep(|region, p| {
             let (grid, dlo) = exec_layout(&region.domain);
             // the component is tangential to every halo wall it crosses, so it carries its own
@@ -2746,7 +2746,7 @@ fn extend_bface_periodic<const D: usize, const DOF: usize, Mem, Sc>(
         // the face field's own domain is the allocated extent: the closing face and every halo
         // face lie outside the cell interior, and the wrap period is the interior cell count.
         GhostFillDriver::<D>::new(field.domain(), &sim.geom.interior, bc)
-            .with_polar_turn(crate::kernels::support::polar_turn_for(sim.geom.coords, &sim.geom.interior))
+            .with_chart(sim.geom.coords, &sim.geom.interior)
             .drive_sweep(|region, p| {
             let (grid, dlo) = exec_layout(&region.domain);
             let (ints, scalars) = scalar_ghost_params::<D, Sc>(&name, p, 1.0);

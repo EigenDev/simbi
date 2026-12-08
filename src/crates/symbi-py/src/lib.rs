@@ -10138,6 +10138,20 @@ macro_rules! iso_dispatch {
     };
 }
 
+/// a magnetized gas on a spherical grid whose first radial shell touches r = 0. the origin face
+/// has zero area, and the constrained-transport update divides the EMF loop of a radial face by
+/// that area.
+fn validate_spherical_origin(cfg: &Config) -> Result<(), String> {
+    let magnetized = matches!(cfg.regime.as_str(), "nmhd" | "imhd" | "rmhd");
+    if magnetized && cfg.coord_system == "spherical" && cfg.dims >= 2 && cfg.x_lo[0].abs() <= 1.0e-9 {
+        return Err(format!(
+            "the {} regime on a spherical grid from r = 0: the constrained-transport update of the radial face at the origin, whose area is zero, is not yet constructed; start the radial grid at a positive inner radius",
+            cfg.regime
+        ));
+    }
+    Ok(())
+}
+
 /// an `axis` face is admitted only on the polar or cylindrical axis of a 2D (2.5D) chart; the
 /// placement rule lives beside `BoundaryType`.
 fn validate_axis_boundaries(cfg: &Config) -> Result<(), String> {
@@ -10163,6 +10177,26 @@ fn validate_axis_boundaries(cfg: &Config) -> Result<(), String> {
     let mut uniform_axes: Vec<usize> = (0..cfg.dims)
         .filter(|&ax| bnd3.lo(ax) == BoundaryType::Axis || bnd3.hi(ax) == BoundaryType::Axis)
         .collect();
+    // the spherical origin: the fill reads the cell mirrored about the equator, an index map on
+    // the polar axis, with the signs of orthonormal components on one device's whole grid
+    if cfg.coord_system == "spherical" && cfg.dims >= 2 && bnd3.lo(0) == BoundaryType::Axis {
+        uniform_axes.push(1);
+        if cfg.spacetime != "minkowski" {
+            return Err(format!(
+                "an axis face at the spherical origin continues orthonormal components on a flat background; the '{}' spacetime stores coordinate components there. use reflecting",
+                cfg.spacetime
+            ));
+        }
+        if cfg.n_gpus > 1 {
+            return Err("an axis face at the spherical origin reads the antipodal cell of one device's whole grid; a decomposed run does not yet carry it. use one device".to_string());
+        }
+        if cfg.refinement_enabled {
+            return Err("an axis face at the spherical origin is not yet carried by mesh refinement; disable refinement or use reflecting".to_string());
+        }
+        if cfg.n_tracers > 0 {
+            return Err("tracers do not yet cross the spherical origin; set n_tracers=0 or use reflecting".to_string());
+        }
+    }
     if cfg.dims == 3 && !uniform_axes.is_empty() {
         uniform_axes.push(if cfg.coord_system == "spherical" { 2 } else { 1 });
         if cfg.n_tracers > 0 {
@@ -11540,6 +11574,7 @@ fn validate_run(cfg: &Config) -> Result<(), String> {
     // a declared periodic face wraps the grid on one device and across tiles and workers alike
     wrap_capability(cfg.boundaries.contains(&BoundaryType::Periodic), cfg.wb_reconstruction, !cfg.bodies.is_empty())?;
     validate_axis_boundaries(cfg)?;
+    validate_spherical_origin(cfg)?;
     validate_magnetic_slip_bodies(
         &cfg.bodies,
         &cfg.regime,
@@ -13261,6 +13296,7 @@ fn validate_config_checks(cfg: &Config) -> Result<(), String> {
     // the axis placement rule runs here as well as at dispatch, so a misplaced or unsupported
     // axis face fails before a queue slot is spent.
     validate_axis_boundaries(cfg)?;
+    validate_spherical_origin(cfg)?;
     check_horizon_containment(
         &cfg.spacetime,
         cfg.schwarzschild_mass,

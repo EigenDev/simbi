@@ -85,7 +85,10 @@ class BoundaryCondition(str, ExtendedEnum):
     an axisymmetric chart, the spherical pole (theta = 0 or theta = pi) or the cylindrical
     R = 0 line in the (R, z) plane: crossing it is a half-turn about the axis, so the normal
     component and every out-of-plane (azimuthal) component mirror while the remaining in-plane
-    component and the scalars continue. DYNAMIC evaluates a prescribed boundary expression.
+    component and the scalars continue. on the low radial face of a spherical grid at r = 0, AXIS
+    is the continuation through the origin: the fill reads the cell at pi - theta, half a turn
+    away on a gridded azimuth, with the radial and azimuthal components reversed; the polar range
+    must be symmetric about the equator. DYNAMIC evaluates a prescribed boundary expression.
     PERIODIC identifies the two faces of the axis.
     """
 

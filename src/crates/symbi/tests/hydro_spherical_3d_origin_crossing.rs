@@ -13,6 +13,13 @@
 //   average and leaves -1 / 9 of the force at every resolution
 // - the flow is carried for R / (10 V) and the cartesian velocity and the
 //   pressure of the first shells are read against the uniform state
+// - the cell labeled (-r, theta, phi) is the point (r, pi - theta, phi + pi).
+//   the axis fill hands the first shell the antipodal cell with v_r and v_phi
+//   reversed, the continued state. the reflecting fill hands it the cell at its
+//   own angles with v_r reversed, 2 v_r away from the first shell's own value:
+//   the limited radial slope of v_r there is then zero or `THETA` times the
+//   outward difference in every cell, the steepest the limiter admits, and the
+//   largest velocity error of the first shell grows with the radial count
 // - the cells read lie three or more polar rings from either pole
 //
 // run: cargo test -p symbi --test hydro_spherical_3d_origin_crossing -- --nocapture
@@ -141,6 +148,9 @@ struct Carried {
     worst_at: [f64; 2],
     /// the largest relative pressure error
     pressure: f64,
+    /// the shares of the cells whose limited radial slope of v_r is zero, and is `THETA` times
+    /// the outward one-sided difference
+    slope: [f64; 2],
 }
 
 fn carried(cells: [usize; 3], origin: BoundaryType) -> Carried {
@@ -149,9 +159,10 @@ fn carried(cells: [usize; 3], origin: BoundaryType) -> Carried {
     evolve_with_callback(&mut sim, &sub, T_END, 1, |_| {}).expect("evolve failed");
     assert!((sim.time - T_END).abs() < 1.0e-12, "the run stopped at t = {} of {T_END}", sim.time);
     sub.c2p(&sim);
+    sub.ghost_fill(&sim);
     let ilo = sim.geom.interior.spaces[0].lo;
     let pre = sim.fields.prim.pre_field().expect("prim.pre");
-    let mut shells = [Carried { velocity: [0.0; 2], worst_at: [0.0; 2], pressure: 0.0 }; 4];
+    let mut shells = [Carried { velocity: [0.0; 2], worst_at: [0.0; 2], pressure: 0.0, slope: [0.0; 2] }; 4];
     let mut count = [0usize; 4];
     for c in sim.geom.interior.iter() {
         let shell = (c[0] - ilo) as usize;
@@ -169,12 +180,21 @@ fn carried(cells: [usize; 3], origin: BoundaryType) -> Carried {
             (s.velocity[1], s.worst_at) = (error, [x[1], x[2]]);
         }
         s.pressure = s.pressure.max((*pre.view().at(c) / PRE - 1.0).abs());
+        // the two one-sided differences of v_r about the cell; opposite signs give a zero slope
+        let radial = |di: isize| *sim.fields.prim.vel[0].view().at([c[0] + di, c[1], c[2]]);
+        let (inward, outward) = (radial(0) - radial(-1), radial(1) - radial(0));
+        if inward * outward <= 0.0 {
+            s.slope[0] += 1.0;
+        } else if THETA * outward.abs() < (THETA * inward.abs()).min(0.5 * (inward + outward).abs()) {
+            s.slope[1] += 1.0;
+        }
     }
     for (ii, s) in shells.iter_mut().enumerate() {
         s.velocity[0] /= count[ii] as f64;
+        s.slope = s.slope.map(|n| n / count[ii] as f64);
         println!(
-            "{cells:?} {origin:?} t {T_END}, {} steps, shell {ii}: velocity error mean {:.4e} largest {:.4e} at theta {:.4} phi {:.4}; pressure error largest {:.4e}",
-            sim.iteration, s.velocity[0], s.velocity[1], s.worst_at[0], s.worst_at[1], s.pressure
+            "{cells:?} {origin:?} t {T_END}, {} steps, shell {ii}: velocity error mean {:.4e} largest {:.4e} at theta {:.4} phi {:.4}; pressure error largest {:.4e}; radial slope of v_r zero in {:.3} of the cells, {THETA} times the outward difference in {:.3}",
+            sim.iteration, s.velocity[0], s.velocity[1], s.worst_at[0], s.worst_at[1], s.pressure, s.slope[0], s.slope[1]
         );
     }
     shells[0]
@@ -212,4 +232,44 @@ fn the_first_shell_residual_falls_with_the_angular_widths() {
 fn the_first_shell_keeps_the_uniform_velocity_in_the_mean() {
     let shell = carried(COARSE, BoundaryType::Reflect);
     assert!(shell.velocity[0] < 3.0e-2, "the first shell's mean velocity error is {} of V", shell.velocity[0]);
+}
+
+/// the first step is the same under either fill: the origin face has zero area and the uniform
+/// flow has zero radial slope under both
+#[test]
+fn the_first_step_balance_is_the_same_under_the_axis_fill() {
+    let (reflect, axis) = (*COARSE_STEP, first_step(COARSE, BoundaryType::Axis));
+    for ii in 0..4 {
+        assert!(axis[ii].over_force < 1.0e-2, "shell {ii} moves at {} of its geometric force under the axis fill", axis[ii].over_force);
+        assert!((axis[ii].over_force - reflect[ii].over_force).abs() < 1.0e-2 * reflect[ii].over_force, "shell {ii}: {} under the axis fill against {}", axis[ii].over_force, reflect[ii].over_force);
+    }
+}
+
+/// the largest velocity error of the first shell at t = 0.1 on 16 and 32 radial cells at 16 polar
+/// and 32 azimuthal ones: 4.8e-2 and 0.126 of V under the reflecting fill, 2.3e-2 and 3.2e-2 under
+/// the axis fill. under the reflecting fill the radial slope of v_r in the first shell is zero in
+/// 0.43 and 0.53 of the cells and `THETA` times the outward difference in all the others; under
+/// the axis fill that steepest slope is taken in 0.11 and 0.19 of them
+#[test]
+fn the_axis_fill_holds_the_largest_first_shell_error_under_radial_refinement() {
+    let reflect = carried(RADIAL, BoundaryType::Reflect);
+    let axis = [COARSE, RADIAL].map(|cells| carried(cells, BoundaryType::Axis));
+    // the premise: the reflecting fill takes the limiter's extremes in every cell and carries
+    // the larger error
+    assert!(reflect.slope[0] + reflect.slope[1] > 0.99, "the reflecting fill's slopes: {:?}", reflect.slope);
+    assert!(reflect.velocity[1] > 3.0 * axis[1].velocity[1], "the largest error is {} under the reflecting fill and {} under the axis fill", reflect.velocity[1], axis[1].velocity[1]);
+    assert!(axis[1].slope[1] < 0.3, "the axis fill takes the steepest slope in {} of the cells", axis[1].slope[1]);
+    assert!(axis[0].velocity[1] < 3.0e-2 && axis[1].velocity[1] < 4.0e-2, "the largest errors under the axis fill: {} and {}", axis[0].velocity[1], axis[1].velocity[1]);
+    assert!(axis[0].velocity[0] < 1.2e-2 && axis[1].velocity[0] < 1.8e-2, "the mean errors under the axis fill: {} and {}", axis[0].velocity[0], axis[1].velocity[0]);
+}
+
+/// under the axis fill the first shell's error falls with the angular widths: on 32 polar and 64
+/// azimuthal cells the mean is 3.0e-3 against 9.7e-3 and the largest 1.07e-2 against 2.3e-2, and
+/// the largest pressure error 0.11 against 0.31
+#[test]
+fn the_first_shell_error_falls_with_the_angular_widths_under_the_axis_fill() {
+    let (coarse, fine) = (carried(COARSE, BoundaryType::Axis), carried(ANGULAR, BoundaryType::Axis));
+    assert!(fine.velocity[0] < 0.4 * coarse.velocity[0] && fine.velocity[0] < 3.5e-3, "the mean velocity error went from {} to {}", coarse.velocity[0], fine.velocity[0]);
+    assert!(fine.velocity[1] < 0.6 * coarse.velocity[1] && fine.velocity[1] < 1.3e-2, "the largest velocity error went from {} to {}", coarse.velocity[1], fine.velocity[1]);
+    assert!(fine.pressure < 0.45 * coarse.pressure, "the largest pressure error went from {} to {}", coarse.pressure, fine.pressure);
 }

@@ -948,7 +948,7 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
         );
         let basis = sim.geom.spacetime.component_basis();
         GhostFillDriver::<D>::new(&sim.geom.allocated, &sim.geom.interior, bc)
-            .with_polar_turn(crate::kernels::support::polar_turn_for(sim.geom.coords, &sim.geom.interior))
+            .with_chart(sim.geom.coords, &sim.geom.interior)
             .drive_sweep(
             |region, p| {
                 // params by name via the type-sorted manifest: map_type/arg are INT lanes (the

@@ -129,6 +129,13 @@ pub struct PolarTurn {
     pub n: isize,
 }
 
+/// the polar axis of a spherical chart with a gridded polar angle. the cell labeled
+/// (-r, theta, phi) is the physical point (r, pi - theta, phi + pi), so an `Axis` face on the
+/// low radial face at r = 0 reads its source mirrored about the equator along this axis.
+pub fn origin_mirror_for<const D: usize>(coords: symbi_geometry::Geometry) -> Option<usize> {
+    (coords == symbi_geometry::Geometry::Spherical && D >= 2).then_some(1)
+}
+
 /// the sign an in-plane vector component `ax` picks up under the region's lattice map: its own
 /// axis's reflect sign, and, when it is the gridded azimuth a polar face rotates along, the
 /// azimuthal parity of the state's basis as well (odd for orthonormal components, even for
@@ -186,6 +193,11 @@ pub fn axis_oop_sign<const D: usize>(
 ///   turn, turn_lo: on a gridded azimuth, crossing a polar axis face is a half-turn: the
 ///                 source is rotated by `turn` cells (half the period) along the azimuth axis,
 ///                 wrapping within [turn_lo, turn_lo + 2 turn). zero everywhere else.
+///
+/// the spherical origin: an `Axis` face on the low radial face reads the antipodal cell. the
+/// radial axis reflects with its component reversed, the polar axis takes a reflect map about
+/// the equator with its component kept (theta-hat at the antipode is the same vector), and
+/// the azimuth takes the half-turn with its component reversed, in plane or out of it.
 ///
 /// when `map_type[ax] == 0` the axis is passthrough; the kernel must
 /// interpret that as "leave coord[ax] alone."
@@ -255,6 +267,7 @@ pub struct GhostFillDriver<'a, const D: usize> {
     interior: &'a Domain<D>,
     bc: [[BcType; 2]; D],
     polar: Option<PolarTurn>,
+    origin: Option<usize>,
 }
 
 impl<'a, const D: usize> GhostFillDriver<'a, D> {
@@ -264,6 +277,7 @@ impl<'a, const D: usize> GhostFillDriver<'a, D> {
             interior,
             bc,
             polar: None,
+            origin: None,
         }
     }
 
@@ -275,6 +289,21 @@ impl<'a, const D: usize> GhostFillDriver<'a, D> {
     pub fn with_polar_turn(mut self, polar: Option<PolarTurn>) -> Self {
         self.polar = polar;
         self
+    }
+
+    /// the polar axis an `Axis` face at the spherical origin mirrors about the equator. the
+    /// mirror runs over this driver's own interior along that axis, so a field anchored on the
+    /// polar faces maps face onto face. the axis-sequential sweep carries it; the radial pass
+    /// comes first and reads interior angles alone.
+    pub fn with_origin_mirror(mut self, polar_axis: Option<usize>) -> Self {
+        self.origin = polar_axis;
+        self
+    }
+
+    /// the continuations a chart's coordinate singularities need: the polar half-turn on a
+    /// gridded azimuth and the equatorial mirror through the spherical origin
+    pub fn with_chart(self, coords: symbi_geometry::Geometry, cell_interior: &Domain<D>) -> Self {
+        self.with_polar_turn(polar_turn_for(coords, cell_interior)).with_origin_mirror(origin_mirror_for::<D>(coords))
     }
 
     /// for each ghost region contributing a non-skip fill, compute the
@@ -423,6 +452,14 @@ impl<'a, const D: usize> GhostFillDriver<'a, D> {
                             );
                             p.turn[t.axis] = (t.n / 2) as i32;
                             p.turn_lo[t.axis] = t.lo as i32;
+                        }
+                        // the spherical origin: the source lies across the equator as well
+                        if let Some(polar) = self.origin.filter(|_| ax == 0 && side == FaceSide::Minus) {
+                            assert_eq!(region.directions[polar], FaceSide::None, "the origin face is filled by the axis-sequential sweep");
+                            let across = self.interior.spaces[polar].lo + self.interior.spaces[polar].hi - 1;
+                            p.map_type[polar] = 2.0;
+                            p.pivot[polar] = across as f64;
+                            p.arg[polar] = across as i32;
                         }
                     }
                     p.arg[ax] = (2 * face - 1) as i32;
@@ -680,6 +717,46 @@ mod tests {
             assert_eq!(params.oop_sign[0], 1.0, "an outflow face carries no azimuthal flip");
         });
         assert!(saw[0] && saw[1], "expected both theta faces to dispatch");
+    }
+
+    #[test]
+    fn ghost_driver_origin_face_reads_the_antipodal_cell() {
+        // (r, theta, phi) with two ghost cells: 4 radial, 6 polar and 8 azimuthal interior cells
+        let interior = Domain::new([Space { name: "r", lo: 2, hi: 6 }, Space { name: "theta", lo: 2, hi: 8 }, Space { name: "phi", lo: 2, hi: 10 }]);
+        let alloc = Domain::new([Space { name: "r", lo: 0, hi: 8 }, Space { name: "theta", lo: 0, hi: 10 }, Space { name: "phi", lo: 0, hi: 12 }]);
+        let bc = [[BcType::Axis, BcType::Outflow], [BcType::Axis, BcType::Axis], [BcType::Periodic, BcType::Periodic]];
+        let basis = symbi_geometry::ComponentBasis::Orthonormal;
+        let mut seen = 0;
+        GhostFillDriver::<3>::new(&alloc, &interior, bc).with_chart(symbi_geometry::Geometry::Spherical, &interior).drive_sweep(|region, params| {
+            if region.directions[0] == FaceSide::Minus {
+                seen += 1;
+                assert_eq!((params.map_type[0], params.arg[0]), (2.0, 3), "the radial mirror about the origin face");
+                assert_eq!((params.map_type[1], params.arg[1]), (2.0, 9), "the polar mirror about the equator: 2 + 8 - 1");
+                assert_eq!((params.turn[2], params.turn_lo[2]), (4, 2), "half of the 8 azimuth cells");
+                assert_eq!(axis_vel_sign(params, 0, basis), -1.0, "v_r reverses");
+                assert_eq!(axis_vel_sign(params, 1, basis), 1.0, "v_theta keeps its sign");
+                assert_eq!(axis_vel_sign(params, 2, basis), -1.0, "v_phi reverses");
+                assert_eq!(axis_oop_sign(params, 0, basis), -1.0, "an out-of-plane azimuthal component reverses");
+            } else if region.directions[0] == FaceSide::Plus {
+                assert_eq!((params.map_type[1], params.turn[2]), (0.0, 0), "the outer radial face maps its own axis alone");
+            } else if region.directions[1] != FaceSide::None {
+                assert_eq!(params.map_type[0], 0.0, "a polar face leaves the radius alone");
+            }
+        });
+        assert_eq!(seen, 1, "the origin face was swept once");
+        // a reflecting wall on the same face stays the plain radial mirror
+        let wall = [[BcType::Reflect, BcType::Outflow], bc[1], bc[2]];
+        GhostFillDriver::<3>::new(&alloc, &interior, wall).with_chart(symbi_geometry::Geometry::Spherical, &interior).drive_sweep(|region, params| {
+            if region.directions[0] == FaceSide::Minus {
+                assert_eq!((params.map_type[1], params.turn[2], params.oop_sign[0]), (0.0, 0, 1.0), "a reflecting wall reads the same angles");
+            }
+        });
+        // a cylindrical axis face on the radial axis has no equatorial partner
+        GhostFillDriver::<3>::new(&alloc, &interior, bc).with_chart(symbi_geometry::Geometry::Cylindrical, &interior).drive_sweep(|region, params| {
+            if region.directions[0] == FaceSide::Minus {
+                assert_eq!((params.map_type[1], params.map_type[2]), (0.0, 0.0), "the cylindrical axis mirrors the radius alone");
+            }
+        });
     }
 
     #[test]

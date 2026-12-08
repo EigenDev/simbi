@@ -556,7 +556,7 @@ impl<Mem: MemorySpace + Sync, Sc: Scalar + OrderedNumeric, const D: usize, const
         // the state's basis decides the azimuthal parity across a polar axis face.
         let basis = sim.geom.spacetime.component_basis();
         GhostFillDriver::<D>::new(&sim.geom.allocated, &sim.geom.interior, bc)
-            .with_polar_turn(crate::kernels::support::polar_turn_for(sim.geom.coords, &sim.geom.interior))
+            .with_chart(sim.geom.coords, &sim.geom.interior)
             .drive_sweep(
             |region, p| {
                 let (inputs, outputs) = bind_by_manifest(&name, |b| match b {

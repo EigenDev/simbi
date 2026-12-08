@@ -1908,6 +1908,11 @@ pub enum BoundaryType {
     /// component and every out-of-plane (azimuthal) component change sign while the remaining
     /// in-plane component and the scalars continue unchanged. the lattice map is the mirror, the
     /// same as `Reflect`; the two differ only in the sign of the azimuthal components.
+    ///
+    /// on the low radial face of a spherical chart at r = 0 it is the continuation through the
+    /// origin: the cell labeled (-r, theta, phi) is the point (r, pi - theta, phi + pi), so the
+    /// fill reads the cell mirrored about the equator (and half a turn away on a gridded
+    /// azimuth), with v_r and v_phi reversed and v_theta kept.
     Axis,
     /// filled by prolongation from a coarser AMR level.
     /// standard ghost fill skips these faces.
@@ -1969,6 +1974,11 @@ impl<const D: usize> Boundaries<D> {
 /// the fill carries as a rotation by half the azimuth's cell count, so the azimuth must be
 /// periodic on both faces, span exactly 2 pi, and carry an even cell count. `x_hi` is the
 /// physical upper bound per axis.
+///
+/// the low radial face of a spherical chart at r = 0 is the origin, whose continuation reads
+/// the cell at pi - theta: the polar range must be gridded and symmetric about the equator,
+/// and a gridded azimuth meets the half-turn conditions above. a one-dimensional radial grid
+/// carries a spherically symmetric state, whose continuation is the reflecting face.
 pub fn axis_boundary_violation<const D: usize>(
     coords: symbi_geometry::Geometry,
     cyl_plane: CylPlane,
@@ -1990,6 +2000,20 @@ pub fn axis_boundary_violation<const D: usize>(
                     return Some(format!(
                         "{face} is declared an axis, but a cartesian chart has no coordinate axis; use reflecting"
                     ));
+                }
+                Geometry::Spherical if ax == 0 && side == 0 && x_lo[0].abs() <= TOL => {
+                    if D == 1 {
+                        return Some(format!(
+                            "{face} is declared an axis at the origin of a one-dimensional spherical grid, whose state is spherically symmetric; its continuation through r = 0 is the reflecting face"
+                        ));
+                    }
+                    if (x_lo[1] + x_hi[1] - std::f64::consts::PI).abs() > TOL {
+                        return Some(format!(
+                            "{face} is declared an axis at the origin, whose continuation reads the cell at pi - theta: the polar range must be symmetric about the equator, got [{}, {}]",
+                            x_lo[1], x_hi[1]
+                        ));
+                    }
+                    true
                 }
                 Geometry::Spherical => {
                     ax == 1
@@ -2032,7 +2056,7 @@ pub fn axis_boundary_violation<const D: usize>(
                         _ => "cylindrical",
                     },
                     match coords {
-                        Geometry::Spherical => "theta = 0 (low face of axis 1) or theta = pi (high face of axis 1)",
+                        Geometry::Spherical => "theta = 0 (low face of axis 1), theta = pi (high face of axis 1), or the origin r = 0 (low face of axis 0)",
                         _ => "R = 0 (low face of axis 0) in the (R, z) plane",
                     }
                 ));
@@ -4981,13 +5005,52 @@ mod axis_boundary_tests {
             .expect("an axis face on the equator is refused");
         assert!(v.contains("high face of axis 1"), "{v}");
         let radial = Boundaries::per_axis([[BoundaryType::Axis, BoundaryType::Outflow], [BoundaryType::Reflect; 2]]);
-        let v = axis_boundary_violation(Geometry::Spherical, CylPlane::Rz, &[0.0, 0.0], &[2.0, PI], &[8, 8], &radial)
-            .expect("the radial origin is a point, so its face is refused");
+        let v = axis_boundary_violation(Geometry::Spherical, CylPlane::Rz, &[0.5, 0.0], &[2.0, PI], &[8, 8], &radial)
+            .expect("an inner radial face away from the origin is refused");
         assert!(v.contains("low face of axis 0"), "{v}");
+        let outer = Boundaries::per_axis([[BoundaryType::Outflow, BoundaryType::Axis], [BoundaryType::Reflect; 2]]);
+        let v = axis_boundary_violation(Geometry::Spherical, CylPlane::Rz, &[0.0, 0.0], &[2.0, PI], &[8, 8], &outer)
+            .expect("the outer radial face is refused");
+        assert!(v.contains("high face of axis 0"), "{v}");
         let shifted = polar(BoundaryType::Axis, BoundaryType::Reflect);
         assert!(
             axis_boundary_violation(Geometry::Spherical, CylPlane::Rz, &[1.0, 0.1], &[2.0, PI], &[8, 8], &shifted).is_some(),
             "a low theta face away from zero is refused"
+        );
+    }
+
+    #[test]
+    fn the_axis_is_admitted_at_the_spherical_origin_where_the_antipodal_cell_exists() {
+        let radial = |polar: [BoundaryType; 2]| Boundaries::per_axis([[BoundaryType::Axis, BoundaryType::Outflow], polar]);
+        // the whole polar range, and a wedge symmetric about the equator
+        assert_eq!(
+            axis_boundary_violation(Geometry::Spherical, CylPlane::Rz, &[0.0, 0.0], &[2.0, PI], &[8, 8], &radial([BoundaryType::Axis; 2])),
+            None
+        );
+        assert_eq!(
+            axis_boundary_violation(Geometry::Spherical, CylPlane::Rz, &[0.0, 0.25 * PI], &[2.0, 0.75 * PI], &[8, 8], &radial([BoundaryType::Outflow; 2])),
+            None
+        );
+        // a hemisphere holds no cell at pi - theta
+        let v = axis_boundary_violation(Geometry::Spherical, CylPlane::Rz, &[0.0, 0.0], &[2.0, 0.5 * PI], &[8, 8], &radial([BoundaryType::Axis, BoundaryType::Reflect]))
+            .expect("a hemisphere is refused");
+        assert!(v.contains("symmetric about the equator"), "{v}");
+        // a one-dimensional radial grid continues through the reflecting face
+        let line = Boundaries::<1>::per_axis([[BoundaryType::Axis, BoundaryType::Outflow]]);
+        let v = axis_boundary_violation(Geometry::Spherical, CylPlane::Rz, &[0.0], &[2.0], &[8], &line).expect("one dimension is refused");
+        assert!(v.contains("reflecting"), "{v}");
+        // a gridded azimuth needs its half-turn
+        let ball = |phi: [BoundaryType; 2]| Boundaries::<3>::per_axis([[BoundaryType::Axis, BoundaryType::Outflow], [BoundaryType::Axis; 2], phi]);
+        assert_eq!(
+            axis_boundary_violation(Geometry::Spherical, CylPlane::Rz, &[0.0; 3], &[2.0, PI, 2.0 * PI], &[8, 8, 8], &ball([BoundaryType::Periodic; 2])),
+            None
+        );
+        let v = axis_boundary_violation(Geometry::Spherical, CylPlane::Rz, &[0.0; 3], &[2.0, PI, PI], &[8, 8, 8], &ball([BoundaryType::Periodic; 2]))
+            .expect("half the azimuth holds no cell at phi + pi");
+        assert!(v.contains("low face of axis 0") && v.contains("half-turn"), "{v}");
+        assert!(
+            axis_boundary_violation(Geometry::Spherical, CylPlane::Rz, &[0.0; 3], &[2.0, PI, 2.0 * PI], &[8, 8, 7], &ball([BoundaryType::Periodic; 2])).is_some(),
+            "an odd azimuth count has no half-turn"
         );
     }
 
