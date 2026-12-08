@@ -148,6 +148,11 @@ fn reads_only(code: &str) -> bool {
     })
 }
 
+/// the cut-face trace may inspect only the troubled-cell channel
+fn reads_troubled_flags_only(code: &str) -> bool {
+    reads_only(code) && CHANNELS.iter().all(|rule| rule.spelling == ".fofc_flag" || !spells(code, rule.spelling))
+}
+
 /// every channel spelling on the line is the shared-borrow operand of a field reduction
 fn reduces_only(code: &str) -> bool {
     CHANNELS.iter().all(|rule| {
@@ -168,7 +173,7 @@ fn whole_buffers_only(code: &str) -> bool {
 const SCOPED: &[ScopedAccess] = &[
     ScopedAccess { category: "status reduction", file: "symbi-substrate/src/regimes/substrate_kernels/dispatch.rs", function: "recovery_status", law: reduces_only },
     ScopedAccess { category: "ledger inspection", file: "symbi-sim/src/hydro_ops.rs", function: "flagged_cells", law: reads_only },
-    ScopedAccess { category: "cut-face trace", file: "symbi-sim/src/cut_trace.rs", function: "troubled_cut_trace", law: reads_only },
+    ScopedAccess { category: "cut-face trace", file: "symbi-sim/src/cut_trace.rs", function: "troubled_cut_trace", law: reads_troubled_flags_only },
     ScopedAccess { category: "checkpoint inspection", file: "symbi-sim/src/state.rs", function: "withhold_unrecovered_primitives", law: reads_only },
     ScopedAccess { category: "checkpoint inspection", file: "symbi-sim/src/state.rs", function: "has_unrecovered_excluded", law: reads_only },
     ScopedAccess { category: "byte-preserving transfer", file: "symbi-sim/src/device_local.rs", function: "mirror_store", law: whole_buffers_only },
@@ -470,13 +475,21 @@ fn a_granted_reader_reaching_another_access_is_flagged() {
         assert_eq!(hits.len(), 1, "the scanner missed `{rogue}`");
         assert!(!reads_only(&hits[0].2), "`{rogue}` passed the inspection law");
     }
-    // a write of the flags, or the status channel's mutable view, inside the cut-face trace breaks
-    // its law
-    for rogue in ["store.workspace.fofc_flag.set(c, Sc::from_f64(1.0));", "let flag = store.workspace.fofc_flag.view_mut();", "let status = store.fields.c2p_error.view_mut();"] {
+    // exercise the actual trace grant, including a read of a second channel on a legal flag line
+    let trace = SCOPED.iter().find(|g| g.file == "symbi-sim/src/cut_trace.rs" && g.function == "troubled_cut_trace").expect("trace grant");
+    assert!((trace.law)("let flags = store.workspace.fofc_flag.view();"));
+    for rogue in [
+        "store.workspace.fofc_flag.set(c, Sc::from_f64(1.0));",
+        "let flag = store.workspace.fofc_flag.view_mut();",
+        "let status = store.fields.c2p_error.view_mut();",
+        "let status = store.fields.c2p_error.view();",
+        "let frozen = store.workspace.freeze_applied.view();",
+        "inspect(store.workspace.fofc_flag.view(), store.fields.c2p_error.view());",
+    ] {
         let text = format!("fn troubled_cut_trace() {{\n    {rogue}\n}}\n");
         let hits = channel_violations(&text);
-        assert_eq!(hits.len(), 1, "the scanner missed `{rogue}`");
-        assert!(!reads_only(&hits[0].2), "`{rogue}` passed the trace law");
+        assert!(!hits.is_empty(), "the scanner missed `{rogue}`");
+        assert!(hits.iter().all(|(_, _, code)| !(trace.law)(code)), "`{rogue}` passed the trace law");
     }
     // the same accesses from a function without a grant stay violations
     assert_eq!(channel_violations("fn unrelated_reader() {\n    let flags = host.workspace.fofc_flag.view();\n}\n").len(), 1);
