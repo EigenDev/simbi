@@ -468,6 +468,8 @@ struct Geometry {
     t_c: f64,
     /// the volume average of cot(theta) over the cell, int cos / int sin
     cot: f64,
+    /// the volume average of 1 / r over the cell, int r dr / int r^2 dr
+    inv_r: f64,
     volume: f64,
     /// area on [axis][side]
     area: [[f64; 2]; 2],
@@ -493,6 +495,7 @@ fn geometry(i: usize, j: usize) -> Geometry {
         r_c,
         t_c,
         cot: (t[1].sin() - t[0].sin()) / i_sin,
+        inv_r: i_r / i_r2,
         volume: i_r2 * i_sin * two_pi,
         area: [[r[0] * r[0] * i_sin * two_pi, r[1] * r[1] * i_sin * two_pi], [i_r * t[0].sin() * two_pi, i_r * t[1].sin() * two_pi]],
         lever: [[r[0] * t_c.sin(), r[1] * t_c.sin()], [r_c * t[0].sin(), r_c * t[1].sin()]],
@@ -527,8 +530,9 @@ fn sources(frame: &Frame, g: &Geometry, i: usize, j: usize) -> Sources {
     let cot = g.cot;
     Sources {
         pressure: [p * (g.area[0][1] - g.area[0][0]) / g.volume, p * (g.area[1][1] - g.area[1][0]) / g.volume],
-        inertial: [(m[1] * v[1] + m[2] * v[2]) / g.r_c, (m[2] * v[2] * cot - m[0] * v[1]) / g.r_c],
-        azimuthal_source_form: -m[2] * (v[0] + v[1] * cot) / g.r_c,
+        // the radial flux difference balances the tangential stress times the cell average of 1 / r
+        inertial: [(m[1] * v[1] + m[2] * v[2]) * g.inv_r, (m[2] * v[2] * cot - m[0] * v[1]) * g.inv_r],
+        azimuthal_source_form: -m[2] * (v[0] + v[1] * cot) * g.inv_r,
         gravity: -1.0 / (g.r_c * g.r_c),
     }
 }
@@ -997,7 +1001,8 @@ fn the_first_inadmissible_stage_accounts_for_every_term() {
     eprintln!("stage ledger: angular momentum {:.9e} -> {:.9e}, E {:.9e} -> {:.9e}", l[0], l[1], energy[0], energy[1]);
     // the two updates agree to rounding, 2.8e-15 at most; cot(theta) at the volume centroid in the
     // polar source leaves 9.2e-10 in the polar momentum of the cold torus and 9.3e-6 in the
-    // outward-wall torus
+    // outward-wall torus, and 1 / r at the volume centroid leaves 4.4e-9 in the radial momentum
+    // of the cold torus
     assert!(worst.iter().all(|w| *w < 1e-12), "the recomputation does not reproduce the kernel: {worst:?}");
     let [i, j] = *cell;
     print_cell("the inadmissible cell", frame, i, j);
@@ -1280,11 +1285,12 @@ fn zero_theta_reconstructs_the_cell_states() {
 /// the frontend run's failure: the step whose stage left the admissible set ends at this clock,
 /// and the next step's cfl timestep is not positive. the clock is the one the frontend holds at
 /// this step when it resumes the fixture with the step capped there; it follows the operator
-/// through the 1043 steps from the fixture, and the polar source with cot(theta) at its cell
-/// average places it 4.0e-8 later than the source with cot(theta) at the volume centroid did
-/// (9.605410191424152), on the same step
-const OUTWARD_FAILED_STEP: u64 = 2062990;
-const OUTWARD_FAILED_CLOCK: f64 = 9.605410231724754;
+/// through the 1045 steps from the fixture. the same stage of the same cell failed at step
+/// 2062990 with cot(theta) and 1 / r at the volume centroid (clock 9.605410191424152) and with
+/// cot(theta) alone at its cell average (9.605410231724754); with both factors at their cell
+/// averages it fails two steps later
+const OUTWARD_FAILED_STEP: u64 = 2062992;
+const OUTWARD_FAILED_CLOCK: f64 = 9.605419266746264;
 /// the inviscid SPB torus with the outward-only outer wall, its face gravity work, from step
 /// 2061947 through t = 9.62
 const OUTWARD_RUN: Options = Options { fixture: OUTWARD, from_step: 2061947, t_end: 9.62, cell_work: false, ..PRODUCTION };
@@ -1341,7 +1347,8 @@ fn the_outward_wall_surface_failure_accounts_for_every_term() {
     eprintln!("recomputation against the kernel, worst relative difference [den, m_r, m_t, m_p, nrg]: {}", sci(&worst));
     // the two updates agree to rounding, 2.8e-15 at most; cot(theta) at the volume centroid in the
     // polar source leaves 9.2e-10 in the polar momentum of the cold torus and 9.3e-6 in the
-    // outward-wall torus
+    // outward-wall torus, and 1 / r at the volume centroid leaves 4.4e-9 in the radial momentum
+    // of the cold torus
     assert!(worst.iter().all(|w| *w < 1e-12), "the recomputation does not reproduce the kernel: {worst:?}");
     let [i, j] = *cell;
     // the failing cell's stage: density, angular momentum, kinetic, total and internal energy,

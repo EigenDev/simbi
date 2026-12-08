@@ -321,15 +321,37 @@ fn the_oblique_uniform_flow_holds_its_first_rings_in_balance() {
 /// and hlle. v_phi is odd across the axis and runs straight through it when the cells beyond
 /// carry it reversed: its rate is 2.0e-4, 5.1e-5 and 1.3e-5. cells beyond the axis that keep its
 /// sign flatten its slope in the first ring, and under hlle the rate there becomes 0.36
+///
+/// the polar pressure difference of a cell carries the face-to-volume ratio int r dr / int r^2 dr,
+/// the shell average of 1 / r, and the source rho v_phi^2 cot(theta) / r balances it at that same
+/// factor. 1 / r at the volume centroid is (dr / r)^2 / 12 smaller: on these 12 radial cells it
+/// left -2.8e-5, -1.4e-5 and -7.4e-6 of Omega^2 r in v_theta of the fourth ring, which halved as
+/// the ring moved toward the axis and made up most of the -5.2e-5, -1.6e-5 and -6.5e-6 read
+/// there. with the shell average the fourth ring holds -2.4e-5, -1.4e-6 and 9.6e-7, the same on
+/// 48 radial cells, and changes sign on the finest grid; the first three rings halve as before.
+/// the halving is asserted where the coarser rate exceeds 1e-5 and the fourth ring is held to
+/// 3e-5, 2e-6 and 1.5e-6
 #[test]
 fn rotation_about_the_axis_holds_its_first_rings_in_balance() {
     for solver in [Solver::Hllc, Solver::Hlle] {
         let rates = [24, 48, 96].map(|n| first_step_rates(&format!("rotation {solver:?}"), solver, [12, n, 16], rotating, |x| TURN * TURN * x[0]));
+        let mut halved = 0;
         for ring in 0..4 {
             let [radial, polar, azimuthal] = [0, 1, 2].map(|kk| rates.map(|r| r[ring][kk].0.abs()));
             assert!(radial[0] < 2.0e-5 && azimuthal[0] < 3.0e-4 && azimuthal[1] < 7.5e-5 && azimuthal[2] < 2.0e-5, "{solver:?} ring {ring}: v_r rates {radial:?}, v_phi rates {azimuthal:?} of Omega^2 r");
-            assert!(polar[0] < 8.5e-3 && polar[1] < 0.55 * polar[0] && polar[2] < 0.55 * polar[1], "{solver:?} ring {ring}: v_theta rates {polar:?} of Omega^2 r");
+            assert!(polar[0] < 8.5e-3, "{solver:?} ring {ring}: v_theta rates {polar:?} of Omega^2 r");
+            for kk in 0..2 {
+                if polar[kk] > 1.0e-5 {
+                    halved += 1;
+                    assert!(polar[kk + 1] < 0.55 * polar[kk], "{solver:?} ring {ring}: v_theta rates {polar:?} of Omega^2 r");
+                }
+            }
+            if ring == 3 {
+                assert!(polar[0] < 3.0e-5 && polar[1] < 2.0e-6 && polar[2] < 1.5e-6, "{solver:?} ring 3: v_theta rates {polar:?} of Omega^2 r");
+            }
         }
+        // both halvings of the first three rings and the first of the fourth
+        assert_eq!(halved, 7, "{solver:?}: the halvings read");
     }
 }
 
