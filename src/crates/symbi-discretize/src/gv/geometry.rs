@@ -618,7 +618,9 @@ pub struct CellGeometryGv<'t> {
     /// per grid axis, the coordinate at which the flat connection of the velocity-quadratic
     /// geometric source is evaluated. the spherical polar slot is the midpoint of the cell's
     /// polar faces, where cot(theta) equals its volume average int cos / int sin over the cell
-    /// at any polar width; every other slot is the centroid
+    /// at any polar width. the flat spherical radial slot is the radius whose reciprocal is the
+    /// volume average of 1 / r over the shell, int r dr / int r^2 dr. every other slot is the
+    /// centroid
     pub connection: Vec<Gv<'t>>,
 }
 
@@ -879,6 +881,13 @@ fn spherical_geometry_gv<'t>(
     // the flux differences of the polar faces balance rho v_phi^2 times the volume average of
     // cot(theta), which is cot at the polar midpoint
     let mut connection = centroid.clone();
+    // the flux differences of the radial faces balance the tangential stress times the volume
+    // average of 1 / r over the shell [a, b], 3 (a + b) / (2 (a^2 + a b + b^2)); the slot holds
+    // its reciprocal, in sums of positive terms at any shell thickness. the first shell [0, b]
+    // gives 2 b / 3 where the centroid is 3 b / 4
+    if covariant.is_none() {
+        connection[0] = Gv::from_f64(2.0 / 3.0) * (rl * rl + rl * rh + rh * rh) / (rl + rh);
+    }
     if ndim >= 2 {
         connection[1] = (lo[1] + hi[1]) * Gv::from_f64(0.5);
     }
@@ -1022,6 +1031,72 @@ mod local_width_tests {
             width, values[1].1,
             "graded width collapsed to the base width"
         );
+    }
+
+    /// the radial connection slot and the radial centroid of a flat spherical shell
+    fn eval_radial_slots(values: &[(&str, f64)]) -> [f64; 2] {
+        let (_kernel, value) = trace(|cx| {
+            let geo = cell_geometry_gv(cx, Coords::Spherical, &[Spacing::Uniform], &[0], 1);
+            let outputs = [geo.connection[0].node(), geo.centroid[0].node()];
+            outputs.map(|output| {
+                let lowered = cx.with_trace(|trace| {
+                    let scalarized = scalarize_kernel(trace.graph(), &[output]);
+                    let ty = trace.graph().ty(output).clone();
+                    LoweredFn {
+                        name: "radial_slot".to_string(),
+                        params: scalarized.params,
+                        body: scalarized.body,
+                        results: vec![scalarized.outputs[0].clone()],
+                        result_element: ty.element,
+                        result_shape: ty.shape,
+                    }
+                });
+                let inputs = lowered
+                    .params
+                    .iter()
+                    .map(|param| {
+                        values
+                            .iter()
+                            .find(|(name, _)| *name == param.name.as_str())
+                            .map(|(_, value)| *value)
+                            .unwrap_or_else(|| panic!("missing geometry parameter {}", param.name))
+                    })
+                    .collect::<Vec<_>>();
+                Cpu.eval_elemental(&lowered, &inputs)[0]
+            })
+        });
+        value
+    }
+
+    /// on a geometrically graded radial grid from r = 0, the connection slot of a shell [a, b]
+    /// is the reciprocal of int r dr / int r^2 dr and the centroid stays int r^3 dr / int r^2 dr
+    #[test]
+    fn the_spherical_radial_connection_is_the_reciprocal_of_the_shell_average_of_inverse_radius() {
+        let (dx, ratio) = (0.03_f64, 1.2_f64);
+        let face = |ii: i32| dx * (ratio.powi(ii) - 1.0) / (ratio - 1.0);
+        // the first shell, which touches the origin, and the shell six cells out
+        for cell in [0, 6] {
+            let values = [("x_lo_0", 0.0), ("dx_0", dx), ("map_kind_0", 2.0), ("map_param_0", ratio), ("_coord_0", cell as f64), ("idx_off_0", 0.0)];
+            let [connection, centroid] = eval_radial_slots(&values);
+            let (a, b) = (face(cell), face(cell + 1));
+            let average = 1.5 * (b * b - a * a) / (b.powi(3) - a.powi(3));
+            let center = 0.75 * (b.powi(4) - a.powi(4)) / (b.powi(3) - a.powi(3));
+            assert!((connection * average - 1.0).abs() < 1.0e-13, "cell {cell}: the slot {connection} against 1 / {average}");
+            assert!((centroid / center - 1.0).abs() < 1.0e-13, "cell {cell}: the centroid {centroid} against {center}");
+            // the two radii differ, by a ninth of the centroid in the first shell
+            assert!(connection < centroid * (1.0 - 5.0e-4), "cell {cell}: the slot {connection} beside the centroid {centroid}");
+        }
+        let [first, centroid] = eval_radial_slots(&[("x_lo_0", 0.0), ("dx_0", dx), ("map_kind_0", 2.0), ("map_param_0", ratio), ("_coord_0", 0.0), ("idx_off_0", 0.0)]);
+        assert!((first / centroid - 8.0 / 9.0).abs() < 1.0e-13, "the first shell's slot over its centroid is {}", first / centroid);
+    }
+
+    /// a shell of relative thickness 1e-9 keeps the slot between its faces at the rounding of the
+    /// face positions
+    #[test]
+    fn the_spherical_radial_connection_of_a_thin_shell_stays_between_its_faces() {
+        let (lo, dx) = (1.0e3_f64, 1.0e-6_f64);
+        let [connection, _] = eval_radial_slots(&[("x_lo_0", lo), ("dx_0", dx), ("map_kind_0", 0.0), ("map_param_0", 0.0), ("_coord_0", 0.0), ("idx_off_0", 0.0)]);
+        assert!((connection - (lo + 0.5 * dx)).abs() < 4.0 * f64::EPSILON * lo, "the slot {connection} against the middle of [{lo}, {lo} + {dx}]");
     }
 
     #[test]

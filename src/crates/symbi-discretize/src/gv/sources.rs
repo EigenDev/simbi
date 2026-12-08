@@ -125,7 +125,8 @@ fn geometric_momentum_sources_gv<'t>(
 ) -> Vec<Gv<'t>> {
     // the coordinate-indexed point of the connection (r at [0], theta at [1]): the centroid, with
     // a gridded spherical polar angle at the midpoint of its faces, where cot(theta) equals its
-    // volume average and balances the polar flux difference. ungridded slots take the chart symmetry
+    // volume average and balances the polar flux difference, and the flat spherical radius at
+    // the reciprocal of the shell average of 1 / r, which balances the radial one. ungridded slots take the chart symmetry
     // default (spherical polar -> pi/2): a reduced-dimension spherical grid (a 1.5D radial
     // chart with ungridded theta, or a 2.5D r-phi chart) still evaluates the angular christoffels
     // cot(theta)/sin(theta) in the inertial source, and theta = 0 diverges cot(theta) and NaNs the
