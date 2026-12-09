@@ -237,17 +237,19 @@ fn assert_tiles_match(
 }
 
 /// the seed-time state with every halo filled: the single tile through its own fill, the
-/// tiles through fill, exchange (antipodal legs included), sign flip and refill, which is the
-/// priming sequence of the decomposed march.
+/// tiles through the pole faces derived across them, fill, exchange (antipodal legs included),
+/// sign flip and refill, which is the priming sequence of the decomposed march.
 fn prime(single: &mut (Sim, Kern), tiles: &mut [(Sim, Kern)], schedule: &Schedule<3>) {
     single.1.c2p(&single.0);
     single.1.ghost_fill(&single.0);
+    let devices = vec![0i32; tiles.len()];
+    let sh: Vec<_> = tiles.iter().map(|(s, _)| &**s).collect();
+    let kernels: Vec<&Kern> = tiles.iter().map(|(_, k)| k).collect();
+    symbi::sim::decomp::derive_pole_faces(&sh, &kernels, &devices, false);
     for (s, k) in tiles.iter() {
         k.c2p(s);
         k.ghost_fill(s);
     }
-    let devices = vec![0i32; tiles.len()];
-    let sh: Vec<_> = tiles.iter().map(|(s, _)| &**s).collect();
     exchange_grid(&sh, schedule, &devices, &LocalCopy);
     for (tile, side) in schedule.polar_bands() {
         tiles[tile]
@@ -317,6 +319,40 @@ fn four_equal_slabs_match_the_single_tile() {
 #[test]
 fn uneven_slabs_whose_antipodes_straddle_tiles_match_the_single_tile() {
     check(&[3, 5], 2, "slabs 3/2/3");
+}
+
+/// a first-order correction of a cell in the ring beside the north pole, raised at the predictor
+/// of the run's step on the single tile and on the slab that holds the cell, so the corrector
+/// reads the pole faces the corrected stage leaves. the redo curls the
+/// faces of the ring again, so the pole faces derived from them move, on every slab holding a
+/// part of the ring: the slabs reproduce the single tile bit for bit, and the single tile's pole
+/// faces differ from those of the run without the correction
+#[test]
+fn a_correction_in_the_ring_beside_a_pole_matches_the_single_tile() {
+    let (cuts, ng) = ([3usize, 5], 2);
+    // global cell (2, 0, 4): the ring beside theta = 0, on the middle slab at local azimuth 1
+    let (cell, slab, local) = ([2isize, 0, 4], 1usize, [2isize, 0, 1]);
+    // the single tile marched as the one tile of its grid, the march that raises a scheduled
+    // troubled cell at its mark
+    let whole = Schedule::open([1; 3], ng);
+    let mut plain = vec![single(ng)];
+    evolve_tiles(&mut plain, &whole);
+    let mut one = vec![single(ng)];
+    *one[0].0.workspace.troubled_once.lock().unwrap() = Some((0, 0, cell, false));
+    evolve_tiles(&mut one, &whole);
+    assert!(matches!(*one[0].0.workspace.troubled_once.lock().unwrap(), Some((_, _, _, true))), "the troubled cell was never raised");
+    let (plain, one) = (plain.remove(0), one.remove(0));
+    let pole = |sim: &Sim| -> Vec<u64> {
+        let faces = &sim.fields.mhd.as_ref().expect("mhd").bface[1];
+        sim.geom.interior.iter().filter(|c| c[1] == 0).map(|c| faces.view().at(c).to_bits()).collect()
+    };
+    assert!(pole(&one.0) != pole(&plain.0), "the correction left the pole faces of the uncorrected run; the fixture reaches no pole face");
+    let (mut tiles, counts, schedule) = slabs(&cuts, ng);
+    assert_eq!(tiles[slab].0.geom.interior.spaces[2].hi - tiles[slab].0.geom.interior.spaces[2].lo, 2, "the middle slab");
+    *tiles[slab].0.workspace.troubled_once.lock().unwrap() = Some((0, 0, local, false));
+    evolve_tiles(&mut tiles, &schedule);
+    assert!(matches!(*tiles[slab].0.workspace.troubled_once.lock().unwrap(), Some((_, _, _, true))), "the troubled cell was never raised on its slab");
+    assert_tiles_match(&one.0, &tiles, counts, "slabs 3/2/3 with a correction beside the pole", false);
 }
 
 /// a three-cell halo (the third-order stencil's) around the staggered field's two-face band

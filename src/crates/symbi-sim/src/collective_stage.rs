@@ -5,8 +5,9 @@
 // same on every march. a driver supplies the tiles' mechanics and its transport
 // through `StageCollective`; `collective_stage` owns the sequence:
 // - every local tile folds the stage through the troubled-cell mark (through
-//   the edge EMF, the axis-ring reconciliation and the curl first when the
-//   tiles share an axis ring), and a test fault may raise further trouble;
+//   the edge EMF, the axis-ring reconciliation, the curl and the pole faces
+//   derived across the tiles first when the tiles share an axis ring), and a
+//   test fault may raise further trouble;
 // - the participants agree whether any tile is troubled; only then do the
 //   troubled flags cross the cuts, and each tile learns whether a neighbor's
 //   trouble reached its cut ghosts;
@@ -15,7 +16,9 @@
 //   held before the pass (the first local tile's, zero on a participant
 //   holding none) and whether any tile froze, and every local tile holds it;
 // - a test fault may force a rejection, and the participants agree the retry
-//   before any halo of the stage moves.
+//   before any halo of the stage moves;
+// - where a tile was troubled and the stage stands, the pole faces are derived
+//   across the tiles from the faces the corrections left.
 // a participant holding no tile at the level issues every agreement with
 // neutral inputs, so every participant issues the same collective sequence.
 // - the participants merge their tiles' parts of the stage's conservation receipts, and the
@@ -54,9 +57,20 @@ pub trait StageCollective {
     fn reconcile_rings(&mut self) -> Result<crate::axis_ring::RingsReconciled, Self::Error> {
         unreachable!("a stage without axis rings reconciles none")
     }
-    /// fold tile `k` from the curl of the edge field `reconciled` covers through the
-    /// troubled-cell mark; the troubled interior cells
-    fn mark_from_curl(&mut self, _k: usize, _reconciled: &crate::axis_ring::RingsReconciled) -> Result<u64, Self::Error> {
+    /// fold tile `k` through the curl of the edge field `reconciled` covers
+    fn curl(&mut self, _k: usize, _reconciled: &crate::axis_ring::RingsReconciled) -> Result<(), Self::Error> {
+        unreachable!("a stage without axis rings folds through the mark in one span")
+    }
+    /// derive the zero-area faces on the spherical poles across every tile holding a part of
+    /// their rings, from the azimuthal faces the tiles hold now. `cells` repeats each tile's
+    /// face-to-cell conversion over the derived faces: after the curl it does, and after the
+    /// corrections the cell field stands as the corrections left it
+    fn derive_pole_faces(&mut self, _cells: bool) -> Result<(), Self::Error> {
+        unreachable!("a stage without axis rings derives no pole face")
+    }
+    /// fold tile `k` from the phase after the curl through the troubled-cell mark; the troubled
+    /// interior cells
+    fn mark_after_curl(&mut self, _k: usize) -> Result<u64, Self::Error> {
         unreachable!("a stage without axis rings folds through the mark in one span")
     }
     /// the cells a test fault raises troubled on tile `k` at this stage
@@ -115,7 +129,11 @@ pub fn collective_stage<C: StageCollective>(cx: &mut C) -> Result<StageAgreement
         // the stage consumes it, and the stage ends with it
         let reconciled = cx.reconcile_rings()?;
         for k in 0..n {
-            own[k] = cx.mark_from_curl(k, &reconciled)?;
+            cx.curl(k, &reconciled)?;
+        }
+        cx.derive_pole_faces(true)?;
+        for k in 0..n {
+            own[k] = cx.mark_after_curl(k)?;
         }
     } else {
         cx.ahead_of_marks()?;
@@ -162,6 +180,12 @@ pub fn collective_stage<C: StageCollective>(cx: &mut C) -> Result<StageAgreement
     if crate::conservation_ledger::scope_is_open() {
         cx.merge_receipts()?;
         crate::conservation_ledger::close_stage();
+    }
+    // a correction curls the faces again and keeps the pole faces its stage derived; the stage
+    // that stands leaves them derived from the faces it ends with, as the fill that closes the
+    // stage of a store holding its rings whole does. the halos of the stage follow
+    if cx.axis_rings() && exchanged && !retry {
+        cx.derive_pole_faces(false)?;
     }
     Ok(StageAgreement {
         retry,
@@ -347,6 +371,86 @@ mod tests {
         cx.retries = vec![false, true];
         let agreed = collective_stage(&mut cx).unwrap();
         assert!(agreed.retry && agreed.raised, "a tile's retry is this participant's own");
+    }
+
+    /// a participant whose tiles share an axis ring: the stage's spans in order
+    struct Ringed {
+        inner: Scripted,
+    }
+
+    impl StageCollective for Ringed {
+        type Error = String;
+        fn tiles(&self) -> usize {
+            self.inner.tiles()
+        }
+        fn mark(&mut self, _k: usize) -> Result<u64, String> {
+            unreachable!("a stage with axis rings folds in spans")
+        }
+        fn axis_rings(&self) -> bool {
+            true
+        }
+        fn mark_through_emf(&mut self, k: usize) -> Result<(), String> {
+            self.inner.log.push(format!("emf {k}"));
+            Ok(())
+        }
+        fn reconcile_rings(&mut self) -> Result<crate::axis_ring::RingsReconciled, String> {
+            self.inner.log.push("reconcile".into());
+            Ok(crate::axis_ring::RingsReconciled::of::<1, 1, symbi_xpu::HostMemory, f64>(&[]))
+        }
+        fn curl(&mut self, k: usize, _reconciled: &crate::axis_ring::RingsReconciled) -> Result<(), String> {
+            self.inner.log.push(format!("curl {k}"));
+            Ok(())
+        }
+        fn derive_pole_faces(&mut self, cells: bool) -> Result<(), String> {
+            self.inner.log.push(format!("pole faces {cells}"));
+            Ok(())
+        }
+        fn mark_after_curl(&mut self, k: usize) -> Result<u64, String> {
+            self.inner.log.push(format!("after {k}"));
+            Ok(self.inner.marked[k])
+        }
+        fn any(&mut self, local: bool) -> Result<bool, String> {
+            self.inner.any(local)
+        }
+        fn exchange_trouble(&mut self) -> Result<Vec<bool>, String> {
+            self.inner.exchange_trouble()
+        }
+        fn correct(&mut self, k: usize, cut_trouble: bool) -> Result<bool, String> {
+            self.inner.correct(k, cut_trouble)
+        }
+        fn freeze_streak(&self, k: usize) -> u32 {
+            self.inner.freeze_streak(k)
+        }
+        fn set_freeze_streak(&mut self, k: usize, streak: u32) {
+            self.inner.set_freeze_streak(k, streak);
+        }
+        fn forced_rejection(&mut self) -> bool {
+            self.inner.forced
+        }
+    }
+
+    // tiles sharing an axis ring: every tile's curl precedes the pole faces derived across the
+    // tiles with their cell field, which precede every tile's later phases; a stage with a
+    // troubled tile that stands derives the pole faces once more, after the retry is agreed and
+    // without the cell field; a clean stage and a rejected one end without it
+    #[test]
+    fn the_pole_faces_are_derived_after_every_curl_and_after_a_corrected_stage_that_stands() {
+        let mut cx = Ringed { inner: Scripted::new(vec![0, 0], vec![]) };
+        collective_stage(&mut cx).unwrap();
+        assert_eq!(&cx.inner.log[..8], ["emf 0", "emf 1", "reconcile", "curl 0", "curl 1", "pole faces true", "after 0", "after 1"]);
+        assert_eq!(cx.inner.log.iter().filter(|entry| entry.starts_with("pole faces")).count(), 1, "a clean stage derives the pole faces once: {:?}", cx.inner.log);
+
+        let mut cx = Ringed { inner: Scripted::new(vec![0, 2], vec![]) };
+        let agreed = collective_stage(&mut cx).unwrap();
+        assert!(agreed.exchanged && !agreed.retry);
+        assert_eq!(cx.inner.log.last().map(String::as_str), Some("pole faces false"), "{:?}", cx.inner.log);
+        assert_eq!(cx.inner.log[cx.inner.log.len() - 2], "any false", "the retry was agreed before the pole faces: {:?}", cx.inner.log);
+
+        let mut cx = Ringed { inner: Scripted::new(vec![0, 2], vec![]) };
+        cx.inner.forced = true;
+        let agreed = collective_stage(&mut cx).unwrap();
+        assert!(agreed.exchanged && agreed.retry);
+        assert_eq!(cx.inner.log.iter().filter(|entry| entry.starts_with("pole faces")).count(), 1, "a rejected stage derives no pole face after its corrections: {:?}", cx.inner.log);
     }
 
     // a neighbor correction is a tile with no troubled cell of its own at the stage, marked or

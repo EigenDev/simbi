@@ -663,8 +663,13 @@ where
             if stage == 1 {
                 ct::save_predictor_emf(sim);
             }
+            // the redo curls again from the stage's anchor and keeps the pole faces the stage
+            // derived from its high-order curl, identical on every tile holding a part of the
+            // ring; the fill that closes the stage derives them from the faces the redo leaves
+            let pole_faces = if ct::derives_pole_faces(sim) { symbi_sim::axis_ring::pole_face_values(sim) } else { Vec::new() };
             ct::fofc_restore_bface_n(sim);
             ct::ct_curl(sim, dt);
+            symbi_sim::axis_ring::restore_pole_faces(sim, &pole_faces);
         };
         let resync_ct = || crate::regimes::mhd_substrate::bcell_from_bface(sim, has_energy);
         crate::regimes::fofc::fofc_orchestrate(
@@ -1779,6 +1784,12 @@ where
     }
     fn stage_curl(&self, sim: &FieldStore<D, 3, Mem, Sc>, dt: f64, stage: u8) {
         crate::regimes::mhd_substrate::curl_stage_emf(sim, R::SPEC.has_energy, dt, stage);
+    }
+    fn derives_pole_faces(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> bool {
+        crate::regimes::mhd_substrate::derives_pole_faces(sim)
+    }
+    fn cell_field_from_faces(&self, sim: &FieldStore<D, 3, Mem, Sc>) {
+        crate::regimes::mhd_substrate::bcell_from_bface(sim, R::SPEC.has_energy);
     }
 
     fn has_additive_source(&self) -> bool {

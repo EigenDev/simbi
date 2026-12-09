@@ -47,8 +47,8 @@ use symbi_hydro::newtonian::Newtonian;
 use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::rmhd::Rmhd;
 use symbi_hydro::state::Prim;
-use symbi_sim::axis_ring::{axis_rings, holds_whole_rings, reconcile_across, reconcile_whole_rings, ring_operations};
-use symbi_sim::stage::{FieldSet, PhaseKind, STAGE_PIPELINE, StageArgs, fold_stage, fold_stage_curl_through_mark, fold_stage_through_emf, fold_stage_through_mark};
+use symbi_sim::axis_ring::{axis_rings, derive_pole_faces_across, holds_whole_rings, reconcile_across, reconcile_whole_rings, ring_operations};
+use symbi_sim::stage::{FieldSet, PhaseKind, STAGE_PIPELINE, StageArgs, fold_stage, fold_stage_after_curl_through_mark, fold_stage_curl, fold_stage_curl_through_mark, fold_stage_through_emf, fold_stage_through_mark};
 use symbi_sim::stage_readiness::{
     Declined, Gates, Part, StageInput, StoreFacts, Version, explain, gates_of, holds_reconciled_rings, performed_phases, producers, ready_at_its_place,
     ready_at_stage_open,
@@ -365,11 +365,13 @@ fn primed_shell() -> Vec<(Box<PoleSim>, Kern)> {
     let tiles: Vec<(Box<PoleSim>, Kern)> = vec![tile([N[0], N[1], widths[0]], 0, cut.clone()), tile([N[0], N[1], widths[1]], widths[0], cut)];
     let seam = PolarSeam { mirror: 1, sides: [true, true], azimuth: 2, slabs: widths.to_vec() };
     let schedule = Schedule::derive_with_seam([1, 1, 2], tiles[0].0.geom.ng, &Topology::wrapping([false, false, true]), Some(seam));
+    let stores: Vec<&Store> = tiles.iter().map(|(sim, _)| -> &Store { sim }).collect();
+    // the pole faces derived across the tiles, as the decomposed run's priming derives them
+    derive_pole_faces_across(&stores);
     for (sim, k) in &tiles {
         k.c2p(sim);
         k.ghost_fill(sim);
     }
-    let stores: Vec<&Store> = tiles.iter().map(|(sim, _)| -> &Store { sim }).collect();
     exchange_grid(&stores, &schedule, &[0, 0], &LocalCopy);
     for (at, side) in schedule.polar_bands() {
         tiles[at].1.flip_polar_band(&tiles[at].0, 1, side, schedule.reach());
@@ -434,13 +436,15 @@ fn a_tile_sharing_a_polar_ring_curls_the_field_reconciled_across_the_tiles() {
     let leak = tiles.iter().zip(&before).map(|((sim, _), was)| pole_change(was, &cell_flux(sim))).fold(0.0, f64::max);
     assert!(leak > 1.0e-9 * scale, "the unreconciled curl left the pole flux within {leak:e} of a scale {scale:e}; the fixture exercises no ring");
 
-    // the curl taken after it keeps every pole cell's flux and reproduces the undivided faces
+    // the curl taken after it keeps every pole cell's flux and, with the pole faces derived
+    // across the tiles from the faces it leaves, reproduces the undivided faces
     let tiles = split_shell(dt);
     let stores: Vec<&Store> = tiles.iter().map(|(sim, _)| -> &Store { sim }).collect();
     reconcile_across(&stores);
     for (sim, k) in &tiles {
         k.stage_curl(sim, dt, 0);
     }
+    derive_pole_faces_across(&stores);
     let kept = tiles.iter().zip(&before).map(|((sim, _), was)| pole_change(was, &cell_flux(sim))).fold(0.0, f64::max);
     assert!(kept <= 1.0e-12 * scale, "the reconciled curl changed a pole cell's flux by {kept:e}");
     let reference = single.fields.mhd.as_ref().expect("mhd fields");
@@ -507,7 +511,9 @@ fn the_spans_of_a_reconciled_stage_reproduce_the_undivided_grids_magnetic_faces(
     let reference = single.fields.mhd.as_ref().expect("mhd fields");
 
     // the stage as the collective folds it: every tile through its complete edge field, the
-    // rings reconciled across the tiles, every tile from the curl on under that evidence
+    // rings reconciled across the tiles, every tile's curl under that evidence, the pole faces
+    // derived across the tiles with each tile's cell field from them, and every tile from the
+    // phase after the curl on
     let tiles = primed_shell();
     let entry: Vec<Vec<u64>> = tiles.iter().map(|(sim, _)| face_bits(sim)).collect();
     for (sim, k) in &tiles {
@@ -517,7 +523,12 @@ fn the_spans_of_a_reconciled_stage_reproduce_the_undivided_grids_magnetic_faces(
     let stores: Vec<&Store> = tiles.iter().map(|(sim, _)| -> &Store { sim }).collect();
     let reconciled = reconcile_across(&stores);
     for (sim, k) in &tiles {
-        fold_stage_curl_through_mark::<3, 3, HostMemory, f64, Kern>(sim, k, args, &reconciled, &mut |_| {});
+        fold_stage_curl::<3, 3, HostMemory, f64, Kern>(sim, k, args, &reconciled, &mut |_| {});
+    }
+    derive_pole_faces_across(&stores);
+    for (sim, k) in &tiles {
+        k.cell_field_from_faces(sim);
+        fold_stage_after_curl_through_mark::<3, 3, HostMemory, f64, Kern>(sim, k, args, &mut |_| {});
     }
     let mut compared = 0;
     for ((sim, _), phi0) in tiles.iter().zip([0isize, 3]) {

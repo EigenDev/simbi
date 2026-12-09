@@ -21,19 +21,20 @@
 //   faces and the outer radial face, three or more polar rings from the poles
 //   and, separately, over every ring
 //
-// - a diagnostic record carries the profile on three jointly refined grids with
-//   the faces of zero area on the polar axis held, set to the field's own value
-//   after every step, or set from the azimuthal faces of the ring beside them
+// - a diagnostic record carries the profile on three jointly refined grids under
+//   HLLE or HLLD; the faces of zero area on the polar axis follow from the
+//   azimuthal faces of the ring beside them at every stage
 //
 // run: cargo test -p symbi --test nmhd_spherical_3d_origin_field -- --nocapture
-// record: ORIGIN_POLE_FACES=held|current|ring cargo test --release -p symbi --test nmhd_spherical_3d_origin_field -- --ignored --nocapture
+// record: ORIGIN_SOLVER=hlle|hlld cargo test --release -p symbi --test nmhd_spherical_3d_origin_field -- --ignored --nocapture
 // =============================================================================
 use std::f64::consts::PI;
 
 use symbi::prelude::KernelSet;
 use symbi::regimes::mhd_substrate::{bcell_from_bface, ct_curl};
 use symbi::regimes::substrate_newtonian_mhd::NewtonianMhdSubstrateKernelSet3D;
-use symbi::sim::evolve::{evolve, evolve_with_callback};
+use symbi::sim::evolve::evolve;
+use symbi::sim::substrate_seam::Solver;
 use symbi::sim::state::*;
 use symbi_algebra::Tensor;
 use symbi_geometry::Spherical;
@@ -476,64 +477,25 @@ fn the_uniform_field_holds_the_first_shell_at_rest() {
     assert!(fine[1].velocity < 4.0e-3 && fine[1].cell_field.iter().all(|e| *e < 1.2e-2), "over every ring: velocity {:.3e}, cell field {:?}", fine[1].velocity, fine[1].cell_field);
 }
 
-/// the faces of zero area on the polar axis from the azimuthal faces of the ring beside them:
-/// the field across the axis is one cartesian vector (B_x, B_y) on each radial cell, the first
-/// azimuthal harmonic of B_phi = -B_x sin(phi) + B_y cos(phi) around the ring, and the polar
-/// component on the pole's face at phi is its projection on theta_hat there
-fn set_pole_faces_from_ring(sim: &Sim) {
-    let mhd = sim.fields.mhd.as_ref().expect("mhd fields");
-    let int = &sim.geom.interior;
-    let (jlo, jhi, klo, khi) = (int.spaces[1].lo, int.spaces[1].hi, int.spaces[2].lo, int.spaces[2].hi);
-    let count = (khi - klo) as f64;
-    for ii in int.spaces[0].lo..int.spaces[0].hi {
-        for (pole, ring, sign) in [(jlo, jlo, 1.0), (jhi, jhi - 1, -1.0)] {
-            let (mut bx, mut by) = (0.0, 0.0);
-            for kk in klo..khi {
-                let f = [ii, ring, kk];
-                let (sp, cp) = sim.geom.face_coord(f, 2)[2].sin_cos();
-                let b = *mhd.bface[2].view().at(f);
-                bx -= 2.0 * b * sp / count;
-                by += 2.0 * b * cp / count;
-            }
-            for kk in klo..khi {
-                let f = [ii, pole, kk];
-                let (sp, cp) = sim.geom.face_coord(f, 1)[2].sin_cos();
-                mhd.bface[1].view_mut().set(f, sign * (bx * cp + by * sp));
-            }
-        }
-    }
-}
-
 /// the profile carried through the origin on three jointly refined grids, the first shell and
-/// the shell a quarter of the radius out. `ORIGIN_POLE_FACES` selects how the faces of zero area
-/// on the polar axis are treated: `held` at their seeded value, `current` at the field's own
-/// value after every step, or `ring` from the azimuthal faces of the ring beside them
+/// the shell a quarter of the radius out. the faces of zero area on the polar axis follow from
+/// the azimuthal faces of the ring beside them at every stage. `ORIGIN_SOLVER` selects the
+/// riemann solver, `hlle` or `hlld`
 #[test]
 #[ignore = "diagnostic record; prints the first shell on three grids; run in release"]
 fn the_first_shell_on_three_grids() {
-    let arm = std::env::var("ORIGIN_POLE_FACES").unwrap_or_else(|_| "held".to_string());
-    assert!(["held", "current", "ring"].contains(&arm.as_str()), "ORIGIN_POLE_FACES is held, current or ring");
+    let solver = match std::env::var("ORIGIN_SOLVER").as_deref() {
+        Ok("hlld") => Solver::Hlld,
+        Ok("hlle") | Err(_) => Solver::Hlle,
+        Ok(other) => panic!("ORIGIN_SOLVER is hlle or hlld, read {other}"),
+    };
     for cells in [[8, 16, 32], [16, 32, 64], [32, 64, 128]] {
         let (mut sim, k) = build(MOVING, cells, Seed::Curl { slot: 0.25 });
-        evolve_with_callback(&mut sim, &k, T_END, 1, |s| {
-            let mhd = s.fields.mhd.as_ref().expect("mhd fields");
-            let int = &s.geom.interior;
-            match arm.as_str() {
-                "current" => {
-                    for f in int.extend(1, 0, 1).iter().filter(|f| f[1] == int.spaces[1].lo || f[1] == int.spaces[1].hi) {
-                        mhd.bface[1].view_mut().set(f, field(MOVING, s.geom.face_coord(f, 1), s.time)[1]);
-                    }
-                }
-                "ring" => set_pole_faces_from_ring(s),
-                _ => return,
-            }
-            bcell_from_bface::<3, 3, HostMemory, f64>(s, true);
-            k.ghost_fill(s);
-        })
-        .expect("evolve");
+        let k = k.with_solver(solver).expect("solver");
+        evolve(&mut sim, &k, T_END).expect("evolve");
         assert!((sim.time - T_END).abs() < 1.0e-12, "the run stopped at t = {}", sim.time);
         for shell in [0, cells[0] as isize / 4] {
-            report(&format!("pole faces {arm}, shell {shell}"), cells, &sim, &read(MOVING, &sim, &k, shell));
+            report(&format!("{solver:?}, shell {shell}"), cells, &sim, &read(MOVING, &sim, &k, shell));
         }
     }
 }

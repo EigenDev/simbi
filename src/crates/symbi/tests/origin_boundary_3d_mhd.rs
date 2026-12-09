@@ -145,6 +145,8 @@ fn check_faces(sim: &Sim, label: &str, against_seed: bool) {
     for d in 1..3 {
         let owned = int.extend(d, 0, 1);
         let (mut checked, mut distinct) = (0, 0);
+        // the largest distance of a derived axis face from the seeded field, over its bound
+        let mut axis_miss = 0.0f64;
         for f in m.bface[d].domain().iter() {
             let interior_angles = (1..3).all(|a| f[a] >= owned.spaces[a].lo && f[a] < owned.spaces[a].hi);
             if f[0] >= ilo || !interior_angles {
@@ -162,13 +164,25 @@ fn check_faces(sim: &Sim, label: &str, against_seed: bool) {
             }
             if against_seed {
                 let seeded = field(sim.geom.face_coord(f, d), 1.0)[d];
-                assert!((got - seeded).abs() < 1.0e-12, "bface[{d}] at halo face {f:?} is {got} where the seeded field continued there is {seeded}");
+                // a face on the polar axis has zero area and is derived from the azimuthal
+                // faces of the ring beside it, which lie r (1 - cos(dtheta / 2)) along the axis
+                // from it: the field's gradient along the axis leaves that distance times
+                // 0.054 = |(SHEAR_xz, SHEAR_yz)| between the derived face and the seeded field
+                let on_axis = d == 1 && (f[1] == jlo || f[1] == jhi);
+                let bound = if on_axis { 0.054 * sim.geom.face_coord(f, d)[0].abs() * (1.0 - (0.5 * sim.geom.dx[1]).cos()) + 1.0e-12 } else { 1.0e-12 };
+                assert!((got - seeded).abs() < bound, "bface[{d}] at halo face {f:?} is {got} where the seeded field continued there is {seeded} (bound {bound:e})");
+                if on_axis {
+                    axis_miss = axis_miss.max((got - seeded).abs() / bound);
+                }
             }
             checked += 1;
         }
         assert!(checked >= 2 * (jhi - jlo) as usize * n as usize, "{label}: bface[{d}] faces below the origin were read ({checked})");
         if against_seed {
             assert!(distinct > checked / 3, "bface[{d}]: {distinct} of {checked} faces tell the image face apart");
+            // the bound on the derived axis faces is the distance the derivation leaves: reached
+            // within a factor of three by the faces it covers
+            assert!(d != 1 || axis_miss > 0.3, "bface[{d}]: the axis faces lie within {axis_miss} of their bound; the bound holds no pressure");
         }
     }
 }

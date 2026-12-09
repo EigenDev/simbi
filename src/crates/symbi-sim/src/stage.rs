@@ -387,6 +387,10 @@ enum StageSpan {
     ThroughStageEmf,
     /// the curl and every phase after it before the correction, then the troubled-cell mark
     FromStageCurlThroughMark,
+    /// the curl alone, of a stage whose tiles derive their pole faces together after it
+    StageCurlAlone,
+    /// every phase after the curl before the correction, then the troubled-cell mark
+    AfterStageCurlThroughMark,
     /// every phase before the conserved update
     BeforeUpdate,
     /// after a conserved update made apart: every phase from the one after it up to the
@@ -574,6 +578,41 @@ where
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
     fold_span(sim, kernels, args, StageSpan::FromStageCurlThroughMark, Held::Spans, hook, Some(reconciled)).1
+}
+
+/// the curl of the reconciled EMF alone, of a stage whose tiles share a pole ring: the driver
+/// derives the pole faces across the tiles and repeats each tile's face-to-cell conversion
+/// before `fold_stage_after_curl_through_mark` continues the stage. `reconciled` is the evidence
+/// `fold_stage_curl_through_mark` takes.
+pub fn fold_stage_curl<const D: usize, const DOF: usize, Mem, Sc, K>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
+    kernels: &K,
+    args: StageArgs,
+    reconciled: &crate::axis_ring::RingsReconciled,
+    hook: &mut impl FnMut(HookPoint),
+) where
+    Mem: MemoryStorage,
+    Sc: Scalar + OrderedNumeric,
+    K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
+{
+    let _ = fold_span(sim, kernels, args, StageSpan::StageCurlAlone, Held::Spans, hook, Some(reconciled));
+}
+
+/// every phase after the curl before the correction, then the troubled-cell mark, on a store
+/// `fold_stage_curl` folded. returns the number of troubled interior cells;
+/// `fold_stage_from_correction` must follow.
+pub fn fold_stage_after_curl_through_mark<const D: usize, const DOF: usize, Mem, Sc, K>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
+    kernels: &K,
+    args: StageArgs,
+    hook: &mut impl FnMut(HookPoint),
+) -> u64
+where
+    Mem: MemoryStorage,
+    Sc: Scalar + OrderedNumeric,
+    K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
+{
+    fold_span(sim, kernels, args, StageSpan::AfterStageCurlThroughMark, Held::Spans, hook, None).1
 }
 
 /// the second span of a stage folded in two: the correction and every phase after it.
@@ -991,8 +1030,8 @@ where
     let from = if update_ahead { update_place() + 1 } else { 0 };
     assert_eq!(
         held == Held::Spans,
-        matches!(span, StageSpan::FromCorrection | StageSpan::FromStageCurlThroughMark),
-        "a span that continues a stage folded in spans is the curl's or the correction's"
+        matches!(span, StageSpan::FromCorrection | StageSpan::FromStageCurlThroughMark | StageSpan::StageCurlAlone | StageSpan::AfterStageCurlThroughMark),
+        "a span that continues a stage folded in spans is the curl's, the one after it or the correction's"
     );
     assert!(
         !update_ahead || matches!(span, StageSpan::ThroughMark | StageSpan::BeforeRecovery),
@@ -1023,7 +1062,7 @@ where
             StageWriteAudit::resume(sim)
         }
         StageSpan::Whole | StageSpan::ThroughMark | StageSpan::ThroughStageEmf | StageSpan::BeforeUpdate => StageWriteAudit::arm(sim),
-        StageSpan::FromCorrection | StageSpan::FromStageCurlThroughMark | StageSpan::BeforeRecovery => StageWriteAudit::resume(sim),
+        StageSpan::FromCorrection | StageSpan::FromStageCurlThroughMark | StageSpan::StageCurlAlone | StageSpan::AfterStageCurlThroughMark | StageSpan::BeforeRecovery => StageWriteAudit::resume(sim),
     };
 
     let tag = stage_tag(args.stage, args.n_stages);
@@ -1031,7 +1070,7 @@ where
         StageSpan::ThroughMark if update_ahead || recovery_ahead => FieldSet::CONS.or(FieldSet::PRIM).or(FieldSet::FLUX).or(FieldSet::USTAGE).or(FieldSet::WAVE_SPEEDS).or(FieldSet::EMF),
         StageSpan::Whole | StageSpan::ThroughMark | StageSpan::ThroughStageEmf | StageSpan::BeforeUpdate => FieldSet::CONS.or(FieldSet::PRIM),
         // a span that resumes a stage takes what the spans ahead of it left
-        StageSpan::FromCorrection | StageSpan::FromStageCurlThroughMark | StageSpan::BeforeRecovery => FieldSet::CONS
+        StageSpan::FromCorrection | StageSpan::FromStageCurlThroughMark | StageSpan::StageCurlAlone | StageSpan::AfterStageCurlThroughMark | StageSpan::BeforeRecovery => FieldSet::CONS
             .or(FieldSet::PRIM)
             .or(FieldSet::FLUX)
             .or(FieldSet::USTAGE)
@@ -1095,12 +1134,16 @@ where
         if ph.kind == PhaseKind::StageCurl {
             reached_curl = true;
         }
-        if span == StageSpan::FromStageCurlThroughMark && !reached_curl {
+        if matches!(span, StageSpan::FromStageCurlThroughMark | StageSpan::StageCurlAlone) && !reached_curl {
+            continue;
+        }
+        // the span after the curl opens at the phase that follows it
+        if span == StageSpan::AfterStageCurlThroughMark && (!reached_curl || ph.kind == PhaseKind::StageCurl) {
             continue;
         }
         if ph.kind == PhaseKind::Fofc {
             reached_correction = true;
-            if matches!(span, StageSpan::ThroughMark | StageSpan::FromStageCurlThroughMark) {
+            if matches!(span, StageSpan::ThroughMark | StageSpan::FromStageCurlThroughMark | StageSpan::AfterStageCurlThroughMark) {
                 let troubled = if fofc { kernels.fofc_mark(sim) + raise_troubled(sim, args.stage) } else { 0 };
                 sim.workspace
                     .fofc_marked
@@ -1281,6 +1324,11 @@ where
                 .positivity_trace(&format!("stage={} phase={}", args.stage, ph.name));
         }
         have = have.or(ph.writes);
+        if span == StageSpan::StageCurlAlone && ph.kind == PhaseKind::StageCurl {
+            #[cfg(debug_assertions)]
+            std::mem::forget(audit);
+            return (StageOutcome::Accepted, 0);
+        }
     }
     (StageOutcome::Accepted, 0)
 }

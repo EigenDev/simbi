@@ -589,6 +589,8 @@ pub(crate) fn ghost_fill<const D: usize, const DOF: usize, Mem, Sc>(
 {
     let bc = to_bc_array::<D>(&sim.boundaries);
     let mhd = sim.fields.mhd.as_ref().expect("MHD requires mhd fields");
+    // the pole faces of a seeded or restored state, ahead of the halos that copy them
+    derive_pole_faces(sim);
 
     // spinning kerr: the frame-dragging ghost (velocity w = v^phi + q v^r and cell B^phi w_B copy),
     // which reads the metric mass/spin + the radial grid map beyond the generic vel_sign reflect.
@@ -1707,7 +1709,7 @@ pub(crate) fn complete_stage_emf<const D: usize, const DOF: usize, Mem, Sc>(
 ///                  E* = E(B*), so the averaged EMF is a true midpoint
 ///   RK2 corrector  restore the anchor B^n the predictor saved, curl the averaged EMF once from it
 ///   forward Euler  anchor B^n in bface_n (the FOFC redo anchor), curl directly
-/// then the face->cell B interpolation with the 1/2|B|^2 magnetic-energy correction.
+/// then the pole faces of a store holding its rings whole, and the face->cell B interpolation with the 1/2|B|^2 magnetic-energy correction.
 pub(crate) fn curl_stage_emf<const D: usize, const DOF: usize, Mem, Sc>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
     has_energy: bool,
@@ -1728,6 +1730,7 @@ pub(crate) fn curl_stage_emf<const D: usize, const DOF: usize, Mem, Sc>(
     };
     fofc_copy_fields(&pairs);
     ct_curl::<D, DOF, Mem, Sc>(sim, dt);
+    derive_pole_faces(sim);
     bcell_from_bface::<D, DOF, Mem, Sc>(sim, has_energy);
 }
 
@@ -3716,6 +3719,31 @@ pub fn ct_curl<const D: usize, const DOF: usize, Mem, Sc>(
             &[],
             &scalars,
         );
+    }
+}
+
+/// whether the zero-area theta faces on the poles of this grid are derived from the ring beside
+/// them: a spherical grid on a flat background, whose stored field is the physical component
+pub(crate) fn derives_pole_faces<const D: usize, const DOF: usize, Mem, Sc>(sim: &FieldStore<D, DOF, Mem, Sc>) -> bool
+where
+    Mem: MemorySpace + Sync,
+    Sc: Scalar + OrderedNumeric,
+{
+    sim.geom.coords == symbi_geometry::Geometry::Spherical && spacetime_slug(sim.geom.spacetime).is_empty()
+}
+
+/// the zero-area theta faces on the poles of a flat spherical grid from the azimuthal faces of
+/// the cells beside them (`symbi_sim::axis_ring`), on a store holding its rings whole. the curl
+/// carries no flux through a pole face, and the polar flux and the face-to-cell average read the
+/// value stored there: the faces are derived after the stage's curl and ahead of every fill of
+/// their halos
+pub(crate) fn derive_pole_faces<const D: usize, const DOF: usize, Mem, Sc>(sim: &FieldStore<D, DOF, Mem, Sc>)
+where
+    Mem: MemorySpace + Sync,
+    Sc: Scalar + OrderedNumeric,
+{
+    if derives_pole_faces(sim) {
+        symbi_sim::axis_ring::derive_whole_pole_faces(sim);
     }
 }
 

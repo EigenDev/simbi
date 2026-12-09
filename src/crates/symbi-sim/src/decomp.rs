@@ -2762,8 +2762,30 @@ where
     )
 }
 
-/// the stage-entry contract over every tile: primitives and physical ghosts, the cut halos, and
-/// the physical ghosts again at the cut corners
+/// the zero-area faces on the spherical poles of the tiles of one process, derived across every
+/// tile holding a part of their rings where the kernel sets derive them; `cells` repeats each
+/// tile's face-to-cell conversion over the derived faces
+pub fn derive_pole_faces<const D: usize, const DOF: usize, M, Sc, K>(tiles: &[&FieldStore<D, DOF, M, Sc>], kernels: &[&K], devices: &[i32], cells: bool)
+where
+    M: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+    K: KernelSet<D, DOF, M, Sc>,
+{
+    if !(0..tiles.len()).any(|i| kernels[i].derives_pole_faces(tiles[i])) || !crate::axis_ring::touches_pole_rings(tiles) {
+        return;
+    }
+    drain_devices::<M>(devices);
+    crate::axis_ring::derive_pole_faces_across(tiles);
+    if cells {
+        // a tile holding its rings whole converted its faces after deriving them in its curl
+        for i in (0..tiles.len()).filter(|&i| !crate::axis_ring::holds_whole_pole_rings(tiles[i])) {
+            symbi_xpu::with_device(devices[i], || kernels[i].cell_field_from_faces(tiles[i]));
+        }
+    }
+}
+
+/// the stage-entry contract over every tile: the pole faces derived across the tiles, primitives
+/// and physical ghosts, the cut halos, and the physical ghosts again at the cut corners
 pub fn prime_tiles<const D: usize, const DOF: usize, M, Sc, K, T>(
     tiles: &[&FieldStore<D, DOF, M, Sc>],
     kernels: &[&K],
@@ -2776,6 +2798,7 @@ pub fn prime_tiles<const D: usize, const DOF: usize, M, Sc, K, T>(
     K: KernelSet<D, DOF, M, Sc>,
     T: HaloTransport<Sc>,
 {
+    derive_pole_faces(tiles, kernels, devices, false);
     for i in 0..tiles.len() {
         symbi_xpu::with_device(devices[i], || {
             kernels[i].c2p(tiles[i]);
@@ -2959,10 +2982,23 @@ where
         Ok(crate::axis_ring::reconcile_across(self.stores))
     }
 
-    fn mark_from_curl(&mut self, k: usize, reconciled: &crate::axis_ring::RingsReconciled) -> Result<u64, Self::Error> {
+    fn curl(&mut self, k: usize, reconciled: &crate::axis_ring::RingsReconciled) -> Result<(), Self::Error> {
+        let (store, kernel, args, hook) = (self.stores[k], self.kernels[k], self.args, &mut *self.stage_hook);
+        symbi_xpu::with_device(self.devices[k], || {
+            crate::stage::fold_stage_curl(store, kernel, args, reconciled, &mut |hp| hook(k, store, hp, args))
+        });
+        Ok(())
+    }
+
+    fn derive_pole_faces(&mut self, cells: bool) -> Result<(), Self::Error> {
+        derive_pole_faces(self.stores, self.kernels, self.devices, cells);
+        Ok(())
+    }
+
+    fn mark_after_curl(&mut self, k: usize) -> Result<u64, Self::Error> {
         let (store, kernel, args, hook) = (self.stores[k], self.kernels[k], self.args, &mut *self.stage_hook);
         Ok(symbi_xpu::with_device(self.devices[k], || {
-            crate::stage::fold_stage_curl_through_mark(store, kernel, args, reconciled, &mut |hp| hook(k, store, hp, args))
+            crate::stage::fold_stage_after_curl_through_mark(store, kernel, args, &mut |hp| hook(k, store, hp, args))
         }))
     }
 

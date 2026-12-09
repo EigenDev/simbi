@@ -22,15 +22,26 @@
 //   boundary, and the run ends before the fastest wave crosses half that
 //   distance; a run with the gas pressure of the two cell layers beside each
 //   radial boundary raised by half measures what reaches them
+// - the theta face on a pole has zero area and is derived from the azimuthal
+//   faces of the ring beside it after every curl and ahead of every halo fill.
+//   the gates hold that rule on the stored field (both transverse orientations,
+//   an axial field, a rotated azimuthal grid, both poles), the fluxes and the
+//   divergence it leaves, the independence of the run from the value stored on
+//   a pole face from the seed and across a restart, the pole edge's electric
+//   field after a stale pole face, and the flux error of the ring's polar and
+//   azimuthal faces at each pole after the field on the axis has changed by
+//   0.24 B0, under HLLE and HLLD
 //
-// run: cargo test -p symbi --test nmhd_spherical_3d_polar_ring_field -- --ignored --nocapture --test-threads=1
+// run: cargo test -p symbi --test nmhd_spherical_3d_polar_ring_field
+// record: POLAR_RING_GRIDS=3 [POLAR_RING_SOLVER=hlld] cargo test --release -p symbi --test nmhd_spherical_3d_polar_ring_field -- --ignored --nocapture --test-threads=1
 // =============================================================================
 use std::f64::consts::PI;
 
 use symbi::prelude::KernelSet;
 use symbi::regimes::mhd_substrate::{bcell_from_bface, ct_curl};
 use symbi::regimes::substrate_newtonian_mhd::NewtonianMhdSubstrateKernelSet3D;
-use symbi::sim::evolve::evolve_with_callback;
+use symbi::sim::checkpoint::{load_checkpoint, write_checkpoint};
+use symbi::sim::evolve::evolve;
 use symbi::sim::state::*;
 use symbi::sim::substrate_seam::Solver;
 use symbi_algebra::Tensor;
@@ -41,6 +52,8 @@ use symbi_hydro::newtonian_mhd::NewtonianMhd;
 use symbi_hydro::quantity::{Density, EnergyDensity, Pressure};
 use symbi_hydro::regime::Regime;
 use symbi_hydro::state::{Cons, Prim};
+use symbi_io::Metadata;
+use symbi_sim::axis_ring::derive_whole_pole_faces;
 use symbi_xpu::{CpuSpace, HostMemory};
 
 type Sim = SimState<NewtonianMhd, 3, Spherical, IdealGas<f64>, CpuSpace, HostMemory>;
@@ -252,34 +265,6 @@ fn set_pole_faces(sim: &Sim, t: f64, offset: f64) {
     }
 }
 
-/// the faces of zero area on the polar axis from the azimuthal faces of the ring beside them:
-/// the field across the axis is one cartesian vector (B_x, B_y) on each radial cell, the first
-/// azimuthal harmonic of B_phi = -B_x sin(phi) + B_y cos(phi) around the ring, and the polar
-/// component on the pole's face at phi is its projection on theta_hat there
-fn set_pole_faces_from_ring(sim: &Sim) {
-    let mhd = sim.fields.mhd.as_ref().expect("mhd fields");
-    let int = &sim.geom.interior;
-    let (jlo, jhi, klo, khi) = (int.spaces[1].lo, int.spaces[1].hi, int.spaces[2].lo, int.spaces[2].hi);
-    let count = (khi - klo) as f64;
-    for ii in int.spaces[0].lo..int.spaces[0].hi {
-        for (pole, ring, sign) in [(jlo, jlo, 1.0), (jhi, jhi - 1, -1.0)] {
-            let (mut bx, mut by) = (0.0, 0.0);
-            for kk in klo..khi {
-                let f = [ii, ring, kk];
-                let (sp, cp) = sim.geom.face_coord(f, 2)[2].sin_cos();
-                let b = *mhd.bface[2].view().at(f);
-                bx -= 2.0 * b * sp / count;
-                by += 2.0 * b * cp / count;
-            }
-            for kk in klo..khi {
-                let f = [ii, pole, kk];
-                let (sp, cp) = sim.geom.face_coord(f, 1)[2].sin_cos();
-                mhd.bface[1].view_mut().set(f, sign * (bx * cp + by * sp));
-            }
-        }
-    }
-}
-
 fn attach_cell_field(sim: &Sim) {
     bcell_from_bface::<3, 3, HostMemory, f64>(sim, true);
 }
@@ -301,22 +286,23 @@ struct Group {
     pole_face: f64,
 }
 
-/// the rings beside the poles, nearest first, then the band `BAND` or more from either pole
+/// the rings beside the north pole, nearest first, then those beside the south pole, then the
+/// band `BAND` or more from either pole
 fn read(sim: &Sim, k: &Kern) -> Vec<Group> {
     k.c2p(sim);
     let (int, t) = (&sim.geom.interior, sim.time);
     let mhd = sim.fields.mhd.as_ref().expect("mhd fields");
     let (ilo, ihi, jlo, jhi) = (int.spaces[0].lo, int.spaces[0].hi, int.spaces[1].lo, int.spaces[1].hi);
     let mid = (ilo + ihi) / 2;
-    let mut out = vec![Group::default(); RINGS + 1];
+    let mut out = vec![Group::default(); 2 * RINGS + 1];
     for c in int.iter().filter(|c| c[0] == mid - 1 || c[0] == mid) {
         let x = sim.geom.cell_coord(c);
         let north = c[1] - jlo < jhi - 1 - c[1];
         let ring = (if north { c[1] - jlo } else { jhi - 1 - c[1] }) as usize;
         let group = if ring < RINGS {
-            ring
+            if north { ring } else { RINGS + ring }
         } else if x[1] > BAND && x[1] < PI - BAND {
-            RINGS
+            2 * RINGS
         } else {
             continue;
         };
@@ -348,7 +334,13 @@ fn read(sim: &Sim, k: &Kern) -> Vec<Group> {
 fn report(label: &str, cells: [usize; 3], sim: &Sim, groups: &[Group]) {
     println!("{label} {cells:?} t {:.4} steps {} div B {:.2e}", sim.time, sim.iteration, sim.conservation_diag().expect("diag").div_b.expect("div b"));
     for (ii, g) in groups.iter().enumerate() {
-        let name = if ii < RINGS { format!("ring {ii}") } else { "band  ".to_string() };
+        let name = if ii < RINGS {
+            format!("north ring {ii}")
+        } else if ii < 2 * RINGS {
+            format!("south ring {}", ii - RINGS)
+        } else {
+            "band        ".to_string()
+        };
         println!(
             "  {name} ({:4} cells): v {:.3e} p {:.3e} | cell B r {:.3e} th {:.3e} ph {:.3e} vector {:.3e} | face flux r {:.3e} th {:.3e} ph {:.3e} | pole face {:.3e}",
             g.cells, g.velocity, g.pressure, g.cell[0], g.cell[1], g.cell[2], g.vector, g.face[0], g.face[1], g.face[2], g.pole_face
@@ -438,6 +430,25 @@ fn probe(label: &str, sim: &Sim, k: &Kern) {
         );
         println!("{label} {name} pole ring azimuthal faces: dB_phi/dt error {rate:.3e}, with the exact pole edge {rate_exact_pole:.3e}, exact rate up to {rate_scale:.3e}");
         println!("{label} {name} worst face: {budget}");
+        // the radial faces of the pole ring and of the ring beside it: the flux rate the stage's
+        // edges give, then with the azimuthal edges alone and with the polar edges alone
+        // replaced by their exact line integrals
+        for (which, row) in [("pole ring", ring), ("next ring", ring + toward)] {
+            let (mut rate, mut exact_phi, mut exact_theta, mut scale) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for ii in [mid - 1, mid] {
+                for kk in klo..khi {
+                    let f = [ii, row, kk];
+                    let w = weight(sim, 0, f);
+                    let want = loop_sum(0, f, exact) / w;
+                    let with = |replaced: usize| loop_sum(0, f, |d, e| if d == replaced { exact(d, e) } else { stored_line(d, e) }) / w;
+                    scale = scale.max(want.abs());
+                    rate = rate.max((loop_sum(0, f, stored_line) / w - want).abs());
+                    exact_phi = exact_phi.max((with(2) - want).abs());
+                    exact_theta = exact_theta.max((with(1) - want).abs());
+                }
+            }
+            println!("{label} {name} {which} radial faces: dB_r/dt error {rate:.3e}, with exact azimuthal edges {exact_phi:.3e}, with exact polar edges {exact_theta:.3e}, exact rate up to {scale:.3e}");
+        }
     }
 }
 
@@ -448,18 +459,53 @@ fn signal_speed() -> f64 {
     SPEED + (GAMMA * TOTAL + b_max * b_max * (1.0 - 0.5 * GAMMA)).sqrt()
 }
 
-/// how the faces of zero area on the polar axis are treated through a run
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum PoleFace {
-    /// held at their seeded value plus an offset
-    Held(f64),
-    /// set to the field's own value after every step, and the cell field rederived
-    Exact,
-    /// set from the ring's azimuthal faces after every step, and the cell field rederived
-    Ring,
+/// the largest distance of the reconciled radial edge on each pole (north, south) from the line
+/// integral of E = -v x B, over the two radial cells beside r = 1, as a fraction of U B0. the
+/// stage's electric field is computed from the state and the faces as stored
+fn pole_edge_errors(sim: &Sim, k: &Kern) -> [f64; 2] {
+    electromotive(sim, k);
+    let mhd = sim.fields.mhd.as_ref().expect("mhd fields");
+    let int = &sim.geom.interior;
+    let mid = (int.spaces[0].lo + int.spaces[0].hi) / 2;
+    [int.spaces[1].lo, int.spaces[1].hi].map(|pole| {
+        [mid - 1, mid]
+            .iter()
+            .map(|&ii| {
+                let e = [ii, pole, int.spaces[2].lo];
+                let want = line(sim, 0, e, |x| electric(x, sim.time)) / sim.geom.dx[0];
+                (*mhd.efield[0].view().at(e) - want).abs() / (SPEED * B0)
+            })
+            .fold(0.0, f64::max)
+    })
 }
 
-fn run(cells: [usize; 3], solver: Solver, disturbed_walls: bool, pole: PoleFace, probes: bool) -> (Sim, Kern) {
+/// every stored value the run evolves: the primitives and the cell field of every interior
+/// cell, and every face of the interior, the pole faces included
+fn state_bits(sim: &Sim, k: &Kern) -> Vec<u64> {
+    k.c2p(sim);
+    let int = &sim.geom.interior;
+    let mhd = sim.fields.mhd.as_ref().expect("mhd fields");
+    let mut out = Vec::new();
+    for c in int.iter() {
+        out.push(sim.fields.prim.rho.view().at(c).to_bits());
+        out.push(sim.fields.prim.pre.as_ref().expect("pressure").view().at(c).to_bits());
+        for kk in 0..3 {
+            out.push(sim.fields.prim.vel[kk].view().at(c).to_bits());
+            out.push(mhd.bcell[kk].view().at(c).to_bits());
+        }
+    }
+    for d in 0..3 {
+        for f in int.extend(d, 0, 1).iter() {
+            out.push(mhd.bface[d].view().at(f).to_bits());
+        }
+    }
+    out
+}
+
+/// the shell carried to T_END. `offset` is added to the pole faces of the seeded state, and
+/// `disturbed_walls` raises the gas pressure of the two cell layers beside each radial boundary
+/// by half
+fn run(cells: [usize; 3], solver: Solver, disturbed_walls: bool, offset: f64, probes: bool) -> (Sim, Kern) {
     let (sim, k) = build(cells, solver);
     let mut sim = sim;
     if disturbed_walls {
@@ -470,37 +516,19 @@ fn run(cells: [usize; 3], solver: Solver, disturbed_walls: bool, pole: PoleFace,
         k.c2p(&sim);
         k.ghost_fill(&sim);
     }
-    if let PoleFace::Held(offset) = pole {
-        if offset != 0.0 {
-            set_pole_faces(&sim, 0.0, offset);
-            attach_cell_field(&sim);
-            k.ghost_fill(&sim);
-        }
-    }
     if probes {
         report("seeded", cells, &sim, &read(&sim, &k));
         probe("seeded", &sim, &k);
-        // the exact state with the pole faces alone at the field's value a time T_END before:
-        // first as the flux reads them, then with the cell field rederived from them
+        // the exact state with the pole faces alone at the field's value a time T_END before,
+        // as the flux reads them ahead of the fill that derives them
         set_pole_faces(&sim, -T_END, 0.0);
         probe("seeded, pole faces behind", &sim, &k);
-        attach_cell_field(&sim);
-        k.ghost_fill(&sim);
-        probe("seeded, pole faces behind and cell field from them", &sim, &k);
-        set_pole_faces(&sim, 0.0, 0.0);
-        attach_cell_field(&sim);
         k.ghost_fill(&sim);
     }
-    evolve_with_callback(&mut sim, &k, T_END, 1, |s| {
-        match pole {
-            PoleFace::Exact => set_pole_faces(s, s.time, 0.0),
-            PoleFace::Ring => set_pole_faces_from_ring(s),
-            PoleFace::Held(_) => return,
-        }
-        attach_cell_field(s);
-        k.ghost_fill(s);
-    })
-    .expect("evolve");
+    if offset != 0.0 {
+        set_pole_faces(&sim, 0.0, offset);
+    }
+    evolve(&mut sim, &k, T_END).expect("evolve");
     assert!((sim.time - T_END).abs() < 1.0e-12, "the run stopped at t = {}", sim.time);
     (sim, k)
 }
@@ -561,82 +589,235 @@ fn the_seeded_shell_holds_its_flux_and_one_electric_field_on_each_pole_edge() {
     }
 }
 
-/// the rings beside the poles and the control band at the end of the run, with the stage's
-/// electric field probed at the start and at the end
+/// a uniform field along `direction` on a small shell whose azimuthal grid starts at `phi_lo`,
+/// each face seeded with the field's component at its center
+fn uniform_shell(direction: [f64; 3], phi_lo: f64) -> Sim {
+    let cells = [4, 6, 8];
+    let (lo, hi) = ([R_IN, 0.0, phi_lo], [R_OUT, PI, phi_lo + 2.0 * PI]);
+    let dx: [f64; 3] = std::array::from_fn(|a| (hi[a] - lo[a]) / cells[a] as f64);
+    Sim::build(NewtonianMhd, IdealGas { gamma: GAMMA }, Spherical)
+        .cells(cells)
+        .origin(lo)
+        .spacing(dx)
+        .boundaries(Boundaries::per_axis([[BoundaryType::Outflow; 2], [BoundaryType::Axis; 2], [BoundaryType::Periodic; 2]]))
+        .cfl(CFL)
+        .allocate()
+        .expect("spherical 3D construction")
+        .set_initial(move |x| MhdPrim::new(Prim::adiabatic(Density(1.0), Tensor::new([0.0; 3]), Pressure(1.0)), Tensor::new(stored(direction, x))))
+        .seed_faces(move |axis, x| stored(direction, x)[axis])
+        .build()
+}
+
+/// a uniform field along x, along y, oblique to the axis, and along the axis, on an azimuthal
+/// grid starting at 0 and at 0.3: the pole faces derived from the ring equal the field's polar
+/// component on each pole face, the two poles carry opposite projections of a transverse field
+/// at one azimuth, and an axial field leaves them at zero
 #[test]
-#[ignore = "diagnostic record; prints the polar-ring field errors and the pole-edge electric field"]
+fn the_pole_faces_of_a_uniform_field_follow_from_the_ring_at_both_poles() {
+    for direction in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.3, -0.7, 0.5], [0.0, 0.0, 1.0]] {
+        for phi_lo in [0.0, 0.3] {
+            let sim = uniform_shell(direction, phi_lo);
+            let mhd = sim.fields.mhd.as_ref().expect("mhd fields");
+            let int = &sim.geom.interior;
+            let poles: Vec<[isize; 3]> = int.extend(1, 0, 1).iter().filter(|f| f[1] == int.spaces[1].lo || f[1] == int.spaces[1].hi).collect();
+            assert_eq!(poles.len(), 2 * 4 * 8, "the pole faces of the shell");
+            for &f in &poles {
+                mhd.bface[1].view_mut().set(f, 7.0);
+            }
+            assert!(derive_whole_pole_faces(&sim), "the shell holds its rings whole");
+            let transverse = direction[0].hypot(direction[1]);
+            let mut largest = 0.0f64;
+            for &f in &poles {
+                let x = sim.geom.face_coord(f, 1);
+                let got = *mhd.bface[1].view().at(f);
+                assert!((got - stored(direction, x)[1]).abs() < 1.0e-13, "{direction:?} from {phi_lo}: pole face {f:?} holds {got} against {}", stored(direction, x)[1]);
+                // the same radial cell and azimuth on the other pole
+                let other = [f[0], if f[1] == int.spaces[1].lo { int.spaces[1].hi } else { int.spaces[1].lo }, f[2]];
+                assert!((got + *mhd.bface[1].view().at(other)).abs() < 1.0e-13, "the two poles at {f:?}");
+                largest = largest.max(got.abs());
+            }
+            assert!((largest - transverse).abs() < 0.08 * transverse + 1.0e-13, "{direction:?}: the largest pole value {largest} against the transverse field {transverse}");
+        }
+    }
+}
+
+/// deriving the pole faces writes the pole faces of the interior alone: every other stored face
+/// keeps its bits, so every magnetic flux stands, and the discrete divergence keeps its value
+#[test]
+fn deriving_the_pole_faces_leaves_every_flux_and_the_divergence() {
+    let (sim, _k) = build([12, 16, 32], Solver::Hlle);
+    set_pole_faces(&sim, 0.0, 0.3);
+    let mhd = sim.fields.mhd.as_ref().expect("mhd fields");
+    let int = &sim.geom.interior;
+    let stored_faces = || -> Vec<Vec<([isize; 3], u64)>> { (0..3).map(|d| mhd.bface[d].domain().clone().iter().map(|f| (f, mhd.bface[d].view().at(f).to_bits())).collect()).collect() };
+    let divergence = || sim.conservation_diag().expect("diag").div_b.expect("div b");
+    let (before, div_before) = (stored_faces(), divergence());
+    assert!(derive_whole_pole_faces(&sim), "the shell holds its rings whole");
+    let (after, div_after) = (stored_faces(), divergence());
+    let on_pole = |d: usize, f: [isize; 3]| d == 1 && (f[1] == int.spaces[1].lo || f[1] == int.spaces[1].hi) && (0..3).all(|a| a == 1 || (f[a] >= int.spaces[a].lo && f[a] < int.spaces[a].hi));
+    let mut moved = 0;
+    for d in 0..3 {
+        for (old, new) in before[d].iter().zip(&after[d]) {
+            if on_pole(d, old.0) {
+                let change = (f64::from_bits(old.1) - f64::from_bits(new.1)).abs();
+                assert!(change > 0.2, "pole face {:?} moved by {change}; the offset was lost before the derivation", old.0);
+                let miss = (f64::from_bits(new.1) - field(sim.geom.face_coord(old.0, 1), 0.0)[1]).abs() / B0;
+                assert!(miss < 2.0e-2, "pole face {:?} lies {miss:e} of B0 from the field", old.0);
+                moved += 1;
+            } else {
+                assert_eq!(old.1, new.1, "the derivation wrote face {:?} of component {d}", old.0);
+            }
+        }
+    }
+    assert_eq!(moved, 2 * 12 * 32, "the pole faces of the interior");
+    assert_eq!(div_before.to_bits(), div_after.to_bits(), "div B moved from {div_before:e} to {div_after:e}");
+}
+
+/// the exact state with the pole faces alone a time T_END behind the field, 0.24 B0: read as
+/// stored, the polar flux puts the reconciled pole edge 6e-2 of U B0 from the line integral of
+/// E = -v x B at each pole (predicted U K U T (v_y b_x - v_x b_y) / 2 = 6.32e-2 for the ring's
+/// mean of v_phi times the face error); the fill that opens every stage derives the faces, and
+/// the edge returns to the value of the seeded state
+#[test]
+fn a_pole_face_behind_the_field_is_derived_before_the_polar_flux_reads_it() {
+    premises();
+    for solver in [Solver::Hlle, Solver::Hlld] {
+        let (sim, k) = build([12, 16, 32], solver);
+        let seeded = pole_edge_errors(&sim, &k);
+        set_pole_faces(&sim, -T_END, 0.0);
+        let behind = pole_edge_errors(&sim, &k);
+        k.ghost_fill(&sim);
+        let entered = pole_edge_errors(&sim, &k);
+        println!(
+            "{solver:?}: pole edge (north, south) over U B0: seeded ({:.3e}, {:.3e}), pole faces behind ({:.3e}, {:.3e}), after the fill ({:.3e}, {:.3e})",
+            seeded[0], seeded[1], behind[0], behind[1], entered[0], entered[1]
+        );
+        for pole in 0..2 {
+            assert!(behind[pole] > 5.0e-2, "{solver:?} pole {pole}: the stale face moves the edge by {:e}; the fixture exerts no pressure", behind[pole]);
+            // measured 1.1e-2 at the north pole and 1.8e-3 at the south with the faces held at
+            // the field's own value on this grid
+            assert!(entered[pole] < 2.0e-2, "{solver:?} pole {pole}: the edge lies {:e} of U B0 from the line integral", entered[pole]);
+            assert_eq!(entered[pole].to_bits(), seeded[pole].to_bits(), "{solver:?} pole {pole}: the edge after the fill against the seeded state's");
+        }
+    }
+}
+
+/// two runs whose seeded pole faces hold the field's value plus 0.25 and minus 3: the fill that
+/// opens the run derives both, and every primitive, cell field and face agrees bit for bit
+/// after t = 0.02
+#[test]
+fn the_value_stored_on_a_pole_face_enters_no_part_of_the_run() {
+    let carried = |offset: f64| {
+        let (mut sim, k) = build([12, 16, 32], Solver::Hlle);
+        set_pole_faces(&sim, 0.0, offset);
+        evolve(&mut sim, &k, 0.02).expect("evolve");
+        assert!(sim.iteration > 20, "the run took {} steps", sim.iteration);
+        state_bits(&sim, &k)
+    };
+    let (a, b) = (carried(0.25), carried(-3.0));
+    let differing = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+    assert_eq!(differing, 0, "{differing} of {} stored values differ between the two runs", a.len());
+}
+
+/// a restart after the field on the axis has changed by 0.24 B0: the run is written at T_END and
+/// continued to 1.2 T_END; a store restored from the file, and one restored with every pole face
+/// then moved by -3, continue to the same state bit for bit
+#[test]
+fn a_restart_derives_the_pole_faces_before_its_first_stage() {
+    premises();
+    let cells = [12, 16, 32];
+    let (mut written, k) = run(cells, Solver::Hlle, false, 0.0, false);
+    let mhd = written.fields.mhd.as_ref().expect("mhd fields");
+    let jlo = written.geom.interior.spaces[1].lo;
+    let drift = written.geom.interior.iter().filter(|c| c[1] == jlo).map(|c| (*mhd.bface[1].view().at(c) - field(written.geom.face_coord(c, 1), 0.0)[1]).abs()).fold(0.0, f64::max);
+    assert!(drift > 0.2 * B0, "the pole faces moved {drift} from their seeded field; the restart follows no change on the axis");
+    let path = std::env::temp_dir().join(format!("symbi_polar_ring_restart_{}.h5", std::process::id()));
+    write_checkpoint(&written, path.to_str().unwrap(), &Metadata::new()).expect("checkpoint written");
+    let resume = |offset: Option<f64>| {
+        let (mut sim, kr) = build(cells, Solver::Hlle);
+        let meta = load_checkpoint(&mut sim, path.to_str().unwrap()).expect("checkpoint restored");
+        sim.time = meta.time;
+        sim.iteration = meta.iteration;
+        if let Some(offset) = offset {
+            let int = sim.geom.interior.clone();
+            let faces = &sim.fields.mhd.as_ref().expect("mhd fields").bface[1];
+            for f in int.extend(1, 0, 1).iter().filter(|f| f[1] == int.spaces[1].lo || f[1] == int.spaces[1].hi) {
+                let held = *faces.view().at(f);
+                faces.view_mut().set(f, held + offset);
+            }
+        }
+        evolve(&mut sim, &kr, 1.2 * T_END).expect("evolve");
+        state_bits(&sim, &kr)
+    };
+    let (restored, moved) = (resume(None), resume(Some(-3.0)));
+    let _ = std::fs::remove_file(&path);
+    evolve(&mut written, &k, 1.2 * T_END).expect("evolve");
+    let uninterrupted = state_bits(&written, &k);
+    let differing = |a: &[u64], b: &[u64]| a.iter().zip(b).filter(|(x, y)| x != y).count();
+    assert_eq!(differing(&uninterrupted, &restored), 0, "the restored run against the uninterrupted one");
+    assert_eq!(differing(&uninterrupted, &moved), 0, "the restored run with its pole faces moved against the uninterrupted one");
+}
+
+/// the shell on (24, 32, 64) carried to T_END, where raising the gas pressure beside the radial
+/// boundaries by half moves the cells read by 2.6e-3: the flux error of the first polar and
+/// azimuthal faces of positive area at each pole, the pole face against the field, and the
+/// ring's cell field
+fn the_ring_fluxes_follow_the_field(solver: Solver) {
+    premises();
+    let cells = [24, 32, 64];
+    let (sim, k) = run(cells, solver, false, 0.0, false);
+    let groups = read(&sim, &k);
+    report(&format!("{solver:?}"), cells, &sim, &groups);
+    for (pole, ring) in [("north", &groups[0]), ("south", &groups[RINGS])] {
+        assert_eq!(ring.cells, 2 * 64, "the {pole} ring beside r = 1");
+        // with the pole faces held at their seeded value the polar and azimuthal face fluxes
+        // of the ring lie 3.8e-2 and 4.3e-2 of B0 from the field on this grid under HLLE, 4.0e-2
+        // and 5.4e-2 under HLLD, and the ring's cell B_theta 0.113; with the pole faces set to
+        // the field's own value after every step they lie 1.1e-2 and 5.0e-3, and 3.9e-3
+        assert!(ring.face[1] < 1.5e-2, "{solver:?} {pole}: polar face flux {:e}", ring.face[1]);
+        assert!(ring.face[2] < 8.0e-3, "{solver:?} {pole}: azimuthal face flux {:e}", ring.face[2]);
+        assert!(ring.cell[1] < 8.0e-3, "{solver:?} {pole}: cell B_theta {:e}", ring.cell[1]);
+        assert!(ring.pole_face < 4.0e-3, "{solver:?} {pole}: pole face {:e} of B0 from the field", ring.pole_face);
+    }
+}
+
+#[test]
+fn the_ring_fluxes_follow_a_field_changing_on_the_axis_under_hlle() {
+    the_ring_fluxes_follow_the_field(Solver::Hlle);
+}
+
+#[test]
+fn the_ring_fluxes_follow_a_field_changing_on_the_axis_under_hlld() {
+    the_ring_fluxes_follow_the_field(Solver::Hlld);
+}
+
+/// the rings beside each pole and the control band at the end of the run on jointly refined
+/// grids, with the stage's electric field probed at the start and at the end: the convergence
+/// record
+#[test]
+#[ignore = "diagnostic record; prints the polar-ring field errors and the pole-edge electric field on refined grids; run in release"]
 fn the_polar_rings_against_the_translated_profile() {
     premises();
     for cells in grids() {
-        let (sim, k) = run(cells, solver(), false, PoleFace::Held(0.0), true);
+        let (sim, k) = run(cells, solver(), false, 0.0, true);
         report("carried", cells, &sim, &read(&sim, &k));
         probe("carried", &sim, &k);
-        // the same state with the pole faces set to the field's own value: first as the flux
-        // reads them alone, then with the cell field rederived from them
-        set_pole_faces(&sim, sim.time, 0.0);
-        probe("carried, pole faces exact", &sim, &k);
-        attach_cell_field(&sim);
-        k.ghost_fill(&sim);
-        probe("carried, pole faces and cell field exact", &sim, &k);
     }
 }
 
-/// the run with the pole faces set to the field's own value after every step
+/// the cells read with the gas beside the radial boundaries disturbed
 #[test]
-#[ignore = "diagnostic record; prints the polar-ring field errors with the pole faces kept current"]
-fn the_polar_rings_with_the_pole_faces_kept_current() {
+#[ignore = "diagnostic record; prints the dependence of the cells read on the gas beside the radial boundaries; run in release"]
+fn the_cells_read_against_the_radial_boundaries() {
     premises();
     for cells in grids() {
-        let (sim, k) = run(cells, solver(), false, PoleFace::Exact, false);
-        report("pole faces current", cells, &sim, &read(&sim, &k));
-        probe("pole faces current", &sim, &k);
-    }
-}
-
-/// the run with the pole faces set from the ring's azimuthal faces after every step
-#[test]
-#[ignore = "diagnostic record; prints the polar-ring field errors with the pole faces derived from the ring"]
-fn the_polar_rings_with_the_pole_faces_from_the_ring() {
-    premises();
-    for cells in grids() {
-        let (sim, k) = run(cells, solver(), false, PoleFace::Ring, false);
-        report("pole faces from the ring", cells, &sim, &read(&sim, &k));
-        probe("pole faces from the ring", &sim, &k);
-    }
-}
-
-/// the cells read with the gas beside the radial boundaries disturbed, and with the pole faces
-/// seeded 0.3 from the field's value
-#[test]
-#[ignore = "diagnostic record; prints the dependence of the cells read on the gas beside the radial boundaries and on the stored pole-face value"]
-fn the_cells_read_against_the_radial_boundaries_and_the_stored_pole_value() {
-    premises();
-    let values = |sim: &Sim, k: &Kern| -> Vec<f64> {
-        k.c2p(sim);
-        let int = &sim.geom.interior;
+        let (base, kb) = run(cells, solver(), false, 0.0, false);
+        let (wall, kw) = run(cells, solver(), true, 0.0, false);
+        let (a, b) = (state_bits(&base, &kb), state_bits(&wall, &kw));
+        let int = &base.geom.interior;
         let mid = (int.spaces[0].lo + int.spaces[0].hi) / 2;
-        let mhd = sim.fields.mhd.as_ref().expect("mhd fields");
-        let mut out = Vec::new();
-        for c in int.iter().filter(|c| c[0] == mid - 1 || c[0] == mid) {
-            out.push(*sim.fields.prim.rho.view().at(c));
-            out.push(*sim.fields.prim.pre.as_ref().expect("pressure").view().at(c));
-            for kk in 0..3 {
-                out.push(*sim.fields.prim.vel[kk].view().at(c));
-                out.push(*mhd.bcell[kk].view().at(c));
-            }
-        }
-        out
-    };
-    let largest = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
-    for cells in grids() {
-        let (base, kb) = run(cells, solver(), false, PoleFace::Held(0.0), false);
-        let (wall, kw) = run(cells, solver(), true, PoleFace::Held(0.0), false);
-        let (a, b) = (values(&base, &kb), values(&wall, &kw));
-        println!("{cells:?}: cells beside r = 1 with the gas pressure beside the radial boundaries raised by half differ by at most {:.3e}", largest(&a, &b));
-        if cells == [12, 16, 32] {
-            let (moved, km) = run(cells, solver(), false, PoleFace::Held(0.3), false);
-            println!("{cells:?}: cells beside r = 1 with the pole faces seeded 0.3 away differ by at most {:.3e}", largest(&a, &values(&moved, &km)));
-            report("pole faces seeded 0.3 away", cells, &moved, &read(&moved, &km));
-        }
+        // the eight stored values of each interior cell lead the list, in the order of the cells
+        let largest = int.iter().enumerate().filter(|(_, c)| c[0] == mid - 1 || c[0] == mid).flat_map(|(at, _)| (0..8).map(move |slot| 8 * at + slot)).map(|at| (f64::from_bits(a[at]) - f64::from_bits(b[at])).abs()).fold(0.0, f64::max);
+        println!("{cells:?}: cells beside r = 1 with the gas pressure beside the radial boundaries raised by half differ by at most {largest:.3e}");
     }
 }

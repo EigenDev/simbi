@@ -605,6 +605,18 @@ where
     /// history save, the curl into the faces and the face-to-cell field. default: no-op.
     fn stage_curl(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>, _dt: f64, _stage: u8) {}
 
+    /// whether the set derives the zero-area faces on a spherical pole from the ring of cells
+    /// beside it (`axis_ring::derive_whole_pole_faces`). a store holding its rings whole derives
+    /// them inside `stage_curl` and `ghost_fill`; the driver of tiles that share a ring derives
+    /// them across the tiles after every tile's curl and calls `cell_field_from_faces`
+    fn derives_pole_faces(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>) -> bool {
+        false
+    }
+
+    /// the cell field from the stored faces, the conversion that closes `stage_curl`, repeated
+    /// on a tile whose pole faces were derived across the tiles after its curl. default: no-op.
+    fn cell_field_from_faces(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>) {}
+
     /// the edges on a coordinate axis reconciled to one EMF per ring, on a store holding every
     /// copy of its rings; a no-op on a grid with no axis edge.
     fn axis_emf(&self, store: &FieldStore<NDIM, DOF, Mem, Sc>) {

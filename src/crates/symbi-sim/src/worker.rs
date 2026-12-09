@@ -33,7 +33,7 @@ use crate::driver::{
 };
 use crate::plan_exchange::{AuditCost, AuditError, HeldFields, PlanExchange, StagingFault, TileFields};
 use crate::stage::{
-    StageArgs, StageOutcome, fold_stage_curl_through_mark, fold_stage_from_correction, fold_stage_through_emf,
+    StageArgs, StageOutcome, fold_stage_after_curl_through_mark, fold_stage_curl, fold_stage_from_correction, fold_stage_through_emf,
     fold_stage_through_mark, raise_troubled_cell,
 };
 use crate::state::{FieldStore, Timestepping};
@@ -1513,9 +1513,19 @@ where
         Ok(crate::axis_ring::reconcile_from_assembly(self.stores, self.n_cells, &assembled, symbi_fabric::ABSENT))
     }
 
-    fn mark_from_curl(&mut self, k: usize, reconciled: &crate::axis_ring::RingsReconciled) -> Result<u64, WorkerError> {
+    fn curl(&mut self, k: usize, reconciled: &crate::axis_ring::RingsReconciled) -> Result<(), WorkerError> {
         let (store, kernel, args, dev, hook) = (self.stores[k], self.kernels[k], self.args, self.dev(k), &mut *self.stage_hook);
-        Ok(with_device(dev, || fold_stage_curl_through_mark(store, kernel, args, reconciled, &mut |hp| hook(k, store, hp, args))))
+        with_device(dev, || fold_stage_curl(store, kernel, args, reconciled, &mut |hp| hook(k, store, hp, args)));
+        Ok(())
+    }
+
+    fn derive_pole_faces(&mut self, cells: bool) -> Result<(), WorkerError> {
+        derive_pole_faces(self.tiles, self.stores, self.kernels, self.devices, self.fabric, (self.n_cells, self.ring_len), self.deadline, self.timing, cells)
+    }
+
+    fn mark_after_curl(&mut self, k: usize) -> Result<u64, WorkerError> {
+        let (store, kernel, args, dev, hook) = (self.stores[k], self.kernels[k], self.args, self.dev(k), &mut *self.stage_hook);
+        Ok(with_device(dev, || fold_stage_after_curl_through_mark(store, kernel, args, &mut |hp| hook(k, store, hp, args))))
     }
 
     fn injected_trouble(&mut self, k: usize) -> u64 {
@@ -2577,7 +2587,48 @@ where
     Ok((has_axis_rings, n_cells, ring_len))
 }
 
-/// the entry state of a march on every held tile: the primitives recovered where the store holds
+/// the zero-area faces on the spherical poles of a worker's tiles, where its kernel sets derive
+/// them: every worker supplies the azimuthal faces its tiles own of the rings beside the poles
+/// to one assembled vector, and each tile derives the pole faces of the rings it holds from the
+/// whole ring. `cells` repeats the face-to-cell conversion of each tile holding part of a ring.
+/// every worker of a run whose grid holds an axis ring issues the assembly, so the workers'
+/// collective sequences agree
+#[allow(clippy::too_many_arguments)]
+fn derive_pole_faces<const D: usize, const DOF: usize, M, Sc, K, L>(
+    tiles: &[TileId],
+    stores: &[&FieldStore<D, DOF, M, Sc>],
+    kernels: &[&K],
+    devices: &[i32],
+    fabric: &mut Fabric<L>,
+    (n_cells, ring_len): ([usize; D], u64),
+    deadline: Duration,
+    timing: &mut WorkerTiming,
+    cells: bool,
+) -> Result<(), WorkerError>
+where
+    M: MemorySpace,
+    Sc: WorkerScalar,
+    K: KernelSet<D, DOF, M, Sc>,
+    L: Link,
+{
+    if !(0..stores.len()).any(|kk| kernels[kk].derives_pole_faces(stores[kk])) {
+        return Ok(());
+    }
+    let entries: Vec<(u64, u64)> = stores.iter().flat_map(|s| crate::axis_ring::pole_ring_entries(s, n_cells)).collect();
+    let clock = Instant::now();
+    let assembled = fabric.assemble_windowed(ring_len, &entries, deadline).map_err(|e| fail(fabric, e.into()))?;
+    timing.collectives += clock.elapsed();
+    crate::axis_ring::derive_pole_faces_from_assembly(stores, n_cells, &assembled, symbi_fabric::ABSENT);
+    if cells {
+        for kk in (0..stores.len()).filter(|&kk| !crate::axis_ring::holds_whole_pole_rings(stores[kk])) {
+            with_device(devices[tiles[kk].0 as usize], || kernels[kk].cell_field_from_faces(stores[kk]));
+        }
+    }
+    Ok(())
+}
+
+/// the entry state of a march on every held tile: the pole faces derived across the workers,
+/// the primitives recovered where the store holds
 /// none from a checkpoint, the physical ghosts, the cut halos at the prime point, the polar bands
 /// signed, the physical ghosts again at the cut corners, the audit of every shared face as the
 /// workers seeded it, then the check of the recovery on the initial state
@@ -2590,6 +2641,7 @@ fn prime_fields<const D: usize, const DOF: usize, M, Sc, K, T, L>(
     devices: &[i32],
     transport: &T,
     fabric: &mut Fabric<L>,
+    rings: (bool, [usize; D], u64),
     deadline: Duration,
     timing: &mut WorkerTiming,
     report: &mut WorkerReport,
@@ -2602,6 +2654,9 @@ where
     L: Link,
 {
     let dev = |kk: usize| devices[tiles[kk].0 as usize];
+    if rings.0 {
+        derive_pole_faces(tiles, stores, kernels, devices, fabric, (rings.1, rings.2), deadline, timing, false)?;
+    }
     for kk in 0..stores.len() {
         with_device(dev(kk), || {
             if !stores[kk].primitives_loaded {
@@ -3073,7 +3128,7 @@ where
     // checked. a resumed tile keeps the primitives its checkpoint stored
     {
         let sh = shared!();
-        prime_fields(exchange, tiles, &sh, kernels, devices, transport, fabric, deadline, &mut timing, &mut report)?;
+        prime_fields(exchange, tiles, &sh, kernels, devices, transport, fabric, (has_axis_rings, n_cells, ring_len), deadline, &mut timing, &mut report)?;
     }
     // the conservation receipts' run scope, continuing the totals a restart checkpoint carried and
     // opened ahead of the primed-state hook, whose checkpoint says what the run books. every
@@ -3622,7 +3677,7 @@ where
     // checked. a resumed tile keeps the primitives its checkpoint stored
     {
         let sh = shared!();
-        prime_fields(exchange, tiles, &sh, kernels, devices, transport, fabric, deadline, &mut timing, &mut report)?;
+        prime_fields(exchange, tiles, &sh, kernels, devices, transport, fabric, (has_axis_rings, n_cells, ring_len), deadline, &mut timing, &mut report)?;
     }
     {
         let sh = shared!();
