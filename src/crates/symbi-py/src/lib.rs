@@ -2415,6 +2415,7 @@ fn evaluate_owned(
     cells: &Bound<'_, PyAny>,
     points: Option<&Bound<'_, PyAny>>,
     boxes: &[(usize, Vec<usize>, Vec<usize>)],
+    poles: Option<PoleRing>,
 ) -> PyResult<(OwnedRows, usize)> {
     let mut held = OwnedRows { width: 0, tiles: std::collections::HashMap::new(), magnetic: std::collections::HashMap::new(), standing: None };
     let mut points_evaluated = 0usize;
@@ -2433,6 +2434,27 @@ fn evaluate_owned(
                 }
                 points_evaluated += values.len();
                 components.push(values);
+            }
+            // a tile beside a pole asks for the whole ring of azimuthal faces at its radial
+            // cells and derives its pole faces from it, as the whole grid's seed does
+            if let Some(ring) = poles.filter(|_| lo.len() == 3) {
+                let (at, m): ([usize; 3], [usize; 3]) = (std::array::from_fn(|ax| lo[ax]), std::array::from_fn(|ax| shape[ax]));
+                for side in (0..2).filter(|&side| ring.sides[side]) {
+                    let beside = if side == 0 { 0 } else { ring.n_theta - 1 };
+                    if (side == 0 && at[1] != 0) || (side == 1 && at[1] + m[1] != ring.n_theta) {
+                        continue;
+                    }
+                    let around: Vec<f64> = points.call1((2usize, vec![at[0], beside, 0], vec![m[0], 1, ring.n_phi + 1]))?.extract()?;
+                    if around.len() != m[0] * (ring.n_phi + 1) {
+                        return Err(PyValueError::new_err(format!(
+                            "the azimuthal faces of the ring beside a pole of tile {flat} came back as {} values; its points number {}",
+                            around.len(),
+                            m[0] * (ring.n_phi + 1)
+                        )));
+                    }
+                    points_evaluated += around.len();
+                    seat_pole_rows(&ring, &mut components[1], at, m, side, &|ii, kk| around[ii + m[0] * kk]);
+                }
             }
             held.magnetic.insert(*flat, components);
         }
@@ -2516,6 +2538,8 @@ struct AgreedSeed {
     cells: Py<PyAny>,
     points: Option<Py<PyAny>>,
     boxes: Vec<(usize, Vec<usize>, Vec<usize>)>,
+    /// the ring the seeded pole faces of a spherical magnetized run follow from
+    poles: Option<PoleRing>,
     report: InitialReport,
     /// the run excises a horizon: the workers agree on the scales of its floors
     excised: bool,
@@ -2586,7 +2610,7 @@ impl AgreedSeed {
                 under.bind(py).call1((values.clone(),))?;
             }
             let points = self.points.as_ref().filter(|_| !self.resumed).map(|points| points.bind(py));
-            evaluate_owned(self.cells.bind(py), points, &self.boxes)
+            evaluate_owned(self.cells.bind(py), points, &self.boxes, self.poles)
         })
         .map_err(|e| format!("the initial state of worker {}'s tiles: {e}", self.report.worker))?;
         let scales = if self.excised {
@@ -2886,6 +2910,73 @@ mod tile_magnetic_tests {
 }
 
 #[cfg(test)]
+mod seeded_pole_row_tests {
+    use super::{PoleRing, seat_pole_rows};
+    use std::f64::consts::{PI, TAU};
+
+    const N: [usize; 3] = [3, 4, 16];
+
+    fn ring() -> PoleRing {
+        PoleRing { sides: [true, true], n_theta: N[1], n_phi: N[2], phi_lo: 0.3, dphi: TAU / N[2] as f64 }
+    }
+
+    /// the uniform cartesian field (bx, by, bz) scaled by 1 + the radial cell, on the azimuthal
+    /// face `kk` of the whole grid
+    fn b_phi(field: [f64; 3], ii: usize, kk: usize) -> f64 {
+        let phi = 0.3 + kk as f64 * TAU / N[2] as f64;
+        (1.0 + ii as f64) * (-field[0] * phi.sin() + field[1] * phi.cos())
+    }
+
+    /// the pole rows of a transverse field are its polar component at theta = 0 and theta = pi,
+    /// of opposite signs, and an axial field leaves them at zero
+    #[test]
+    fn the_seeded_pole_rows_are_the_polar_component_of_the_transverse_field() {
+        for field in [[0.7, 0.0, 0.0], [0.0, -0.4, 0.0], [0.3, 0.5, 0.9], [0.0, 0.0, 1.0]] {
+            for side in 0..2 {
+                let mut faces = vec![f64::NAN; N[0] * (N[1] + 1) * N[2]];
+                seat_pole_rows(&ring(), &mut faces, [0; 3], N, side, &|ii, kk| b_phi(field, ii, kk));
+                let row = if side == 0 { 0 } else { N[1] };
+                let mut largest = 0.0f64;
+                for ii in 0..N[0] {
+                    for kk in 0..N[2] {
+                        let phi = 0.3 + (kk as f64 + 0.5) * TAU / N[2] as f64;
+                        let theta = side as f64 * PI;
+                        let want = (1.0 + ii as f64) * theta.cos() * (field[0] * phi.cos() + field[1] * phi.sin());
+                        let got = faces[ii + N[0] * (row + (N[1] + 1) * kk)];
+                        assert!((got - want).abs() < 1.0e-13, "field {field:?} side {side} at ({ii}, {kk}): {got} against {want}");
+                        largest = largest.max(got.abs());
+                    }
+                }
+                let transverse = field[0] != 0.0 || field[1] != 0.0;
+                assert_eq!(largest > 0.1, transverse, "field {field:?} side {side}: largest pole face {largest}");
+                // every face off the pole row is left as it was
+                assert_eq!(faces.iter().filter(|v| v.is_nan()).count(), N[0] * N[1] * N[2]);
+            }
+        }
+    }
+
+    /// a tile cut in radius and azimuth holds the whole grid's pole rows bit for bit
+    #[test]
+    fn a_tile_seeds_the_whole_grids_pole_rows() {
+        let field = [0.3, 0.5, 0.9];
+        let (lo, m) = ([1usize, 0, 5], [2usize, N[1], 7]);
+        for side in 0..2 {
+            let mut whole = vec![0.0; N[0] * (N[1] + 1) * N[2]];
+            seat_pole_rows(&ring(), &mut whole, [0; 3], N, side, &|ii, kk| b_phi(field, ii, kk));
+            let mut tile = vec![0.0; m[0] * (m[1] + 1) * m[2]];
+            seat_pole_rows(&ring(), &mut tile, lo, m, side, &|ii, kk| b_phi(field, lo[0] + ii, kk));
+            let row = if side == 0 { 0 } else { N[1] };
+            for ii in 0..m[0] {
+                for kk in 0..m[2] {
+                    let (a, b) = (tile[ii + m[0] * (row + (m[1] + 1) * kk)], whole[lo[0] + ii + N[0] * (row + (N[1] + 1) * (lo[2] + kk))]);
+                    assert!(a != 0.0 && a.to_bits() == b.to_bits(), "side {side} at ({ii}, {kk}): tile {a} against whole {b}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod initial_state_source_tests {
     use super::device_tiles_walk_the_iterator;
 
@@ -2989,6 +3080,63 @@ fn drain_bfields(staggered: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<f64>>> {
         bufs.push(buf);
     }
     Ok(bufs)
+}
+
+/// the ring of azimuthal faces the seeded pole faces of a spherical run follow from
+#[derive(Clone, Copy)]
+struct PoleRing {
+    /// whether the low and the high polar bound lie on the polar axis
+    sides: [bool; 2],
+    n_theta: usize,
+    n_phi: usize,
+    phi_lo: f64,
+    dphi: f64,
+}
+
+/// the pole ring of a magnetized run on a flat three-dimensional spherical grid holding the
+/// full azimuth on equal cells, where a polar bound lies on the axis. the theta face on a pole
+/// has zero area, and the run derives its field from the azimuthal faces of the ring beside it
+/// (`symbi_sim::axis_ring`); the seed follows the same rule, so the cell field and the
+/// conserved state built from the seeded faces hold the derived value
+fn pole_ring(cfg: &Config) -> Option<PoleRing> {
+    let applies = cfg.regime.contains("mhd") && cfg.dims == 3 && cfg.coord_system == "spherical" && cfg.spacetime == "minkowski" && cfg.x3_spacing == "linear";
+    let span = cfg.dx[2] * cfg.n_cells[2] as f64;
+    if !applies || cfg.n_cells[2] < 3 || (span - std::f64::consts::TAU).abs() > 1.0e-9 * std::f64::consts::TAU {
+        return None;
+    }
+    let on_axis = |theta: f64| theta.sin() * theta.sin() < 1.0e-18;
+    let sides = [on_axis(cfg.x_lo[1]), on_axis(cfg.x_lo[1] + cfg.dx[1] * cfg.n_cells[1] as f64)];
+    (sides[0] || sides[1]).then_some(PoleRing { sides, n_theta: cfg.n_cells[1], n_phi: cfg.n_cells[2], phi_lo: cfg.x_lo[2], dphi: cfg.dx[2] })
+}
+
+/// write the pole faces on `side` of the theta component over a box of `m` cells whose first
+/// cell is `lo` on the whole grid, axis 0 fastest: at each radial cell the transverse field of
+/// the ring's azimuthal faces `b_phi(radial cell of the box, azimuthal face of the whole
+/// grid)`, projected on the polar direction at the middle of each of the box's azimuthal cells
+fn seat_pole_rows(ring: &PoleRing, theta_faces: &mut [f64], lo: [usize; 3], m: [usize; 3], side: usize, b_phi: &dyn Fn(usize, usize) -> f64) {
+    let row = if side == 0 { 0 } else { m[1] };
+    for ii in 0..m[0] {
+        let faces: Vec<(f64, f64, f64)> = (0..ring.n_phi).map(|kk| (ring.phi_lo + kk as f64 * ring.dphi, ring.dphi, b_phi(ii, kk))).collect();
+        let transverse = symbi_sim::axis_ring::transverse_field(&faces);
+        for kk in 0..m[2] {
+            let phi = ring.phi_lo + ((lo[2] + kk) as f64 + 0.5) * ring.dphi;
+            theta_faces[ii + m[0] * (row + (m[1] + 1) * kk)] = symbi_sim::axis_ring::pole_face_value(transverse, phi, side as u8);
+        }
+    }
+}
+
+/// the whole grid's seeded faces with their pole faces derived from the ring beside each pole
+fn seat_whole_pole_rows(cfg: &Config, bufs: &mut [Vec<f64>]) {
+    let Some(ring) = pole_ring(cfg) else { return };
+    if bufs.len() < 3 {
+        return;
+    }
+    let n = cfg.n_cells;
+    let (theta_faces, azimuthal) = { let (head, tail) = bufs.split_at_mut(2); (&mut head[1], &tail[0]) };
+    for side in (0..2).filter(|&side| ring.sides[side]) {
+        let beside = if side == 0 { 0 } else { n[1] - 1 };
+        seat_pole_rows(&ring, theta_faces, [0; 3], n, side, &|ii, kk| azimuthal[ii + n[0] * (beside + n[1] * kk)]);
+    }
 }
 
 // =============================================================================
@@ -13193,7 +13341,8 @@ fn run_simulation(
             None => initial_excision_scales(&prims).map_err(PyValueError::new_err)?,
         };
     }
-    let bfields = drain_bfields(staggered_bfields)?;
+    let mut bfields = drain_bfields(staggered_bfields)?;
+    seat_whole_pole_rows(&cfg, &mut bfields);
 
     // the solve is pure rust with no python access — release the gil so rayon
     // gets real parallelism (and python stays responsive).
@@ -18328,6 +18477,7 @@ fn launch_worker(
                     report: report.clone(),
                     excised: reduce_scales,
                     resumed,
+                    poles: pole_ring(&cfg),
                 });
             }
             let held = OwnedRows {
@@ -18352,7 +18502,7 @@ fn launch_worker(
                     held
                 }
                 _ => {
-                    let (held, evaluated) = evaluate_owned(cells, points, &boxes)?;
+                    let (held, evaluated) = evaluate_owned(cells, points, &boxes, pole_ring(&cfg))?;
                     report.print(["owned-cells", "owned-points"], held.cells(), evaluated, "the config states its initial state cell by cell: each worker evaluates the cells of its own tiles");
                     held
                 }
@@ -18374,11 +18524,12 @@ fn launch_worker(
             (Vec::new(), Some(held), Vec::new())
         }
         _ => {
-            let bufs = match early {
+            let mut bufs = match early {
                 Some(bufs) => bufs,
                 None if magnetized => drain_bfields(staggered_bfields)?,
                 None => Vec::new(),
             };
+            seat_whole_pole_rows(&cfg, &mut bufs);
             let prims = drain_prims(prim_gen)?;
             report.print(["whole-grid-iterator", "whole-grid-iterator"], prims.len(), bufs.iter().map(Vec::len).sum(), reason.unwrap_or("the layout's partition is refused"));
             (prims, None, bufs)
