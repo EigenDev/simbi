@@ -126,5 +126,5 @@ def test_a_magnetized_gas_on_a_spherical_grid_from_the_origin_is_refused(tmp_pat
         bounds=[(0.0, 2.0), (0.0, math.pi), (0.0, 2.0 * math.pi)],
         data_directory=tmp_path / "magnetized",
     )
-    with pytest.raises(Exception, match="radial face at the origin"):
+    with pytest.raises(Exception, match="the field of the first radial shell holds an error that stays level under refinement"):
         runner.run(problem, compute_mode="cpu", validate=True, max_steps=1)

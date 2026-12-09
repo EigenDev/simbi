@@ -9016,7 +9016,6 @@ macro_rules! magnetized_state {
         // share carries one global index, so both hold one value
         let magnetic = tile_magnetic::<$d>(owned, bufs, flat, n, m, tile_lo);
         let tile_faces: Vec<Vec<$sc>> = magnetic[0..$d].iter().map(|face| face.iter().map(|&value| value as $sc).collect()).collect();
-        let origin_shell = $d >= 2 && cfg.coord_system == "spherical" && cfg.spacetime == "minkowski" && cfg.x_lo[0].abs() <= 1.0e-9;
         State::build($regime, host_eos_in::<$sc>(cfg), $geom)
             .placed(whole, tile)
             .ghosts(ghost_width(cfg))
@@ -9037,23 +9036,7 @@ macro_rules! magnetized_state {
                 // drops the relativistic momentum's B^2 v - (v.B) B block, and the stage-1
                 // bcell_from_bface energy heal recovers it only at v = 0 (and euclidean-only).
                 let mag_arr: [$sc; 3] = std::array::from_fn(|k| {
-                    if k == 0 && origin_shell && tile_lo[0] + idx[0] as usize == 0 {
-                        // the first shell from r = 0 reads its radial field on the line through
-                        // the two radial faces of positive area, as the stage interpolation does
-                        let weight = symbi::regimes::mhd_substrate::origin_shell_weight(cfg.dx[0], 2.0 * cfg.dx[0]) as $sc;
-                        // the radial face `out` faces beyond r = 0 at the cell's angles, in the
-                        // axis-0-fastest face buffer of m[0] + 1 radial faces
-                        let face = |out: usize| {
-                            let mut lin = out;
-                            let mut stride = m[0] + 1;
-                            for ax in 1..$d {
-                                lin += idx[ax] as usize * stride;
-                                stride *= m[ax];
-                            }
-                            tile_faces[0][lin]
-                        };
-                        face(1) + weight * (face(1) - face(2))
-                    } else if k < $d {
+                    if k < $d {
                         face_avg_cell_b::<$d, $sc>(&tile_faces[k], k, idx, m)
                     } else {
                         magnetic[k][global_lin::<$d>(&[0; $d], &idx, &m)] as $sc
@@ -10160,36 +10143,11 @@ macro_rules! iso_dispatch {
 /// that area.
 fn validate_spherical_origin(cfg: &Config) -> Result<(), String> {
     let magnetized = matches!(cfg.regime.as_str(), "nmhd" | "imhd" | "rmhd");
-    if !(magnetized && cfg.coord_system == "spherical" && cfg.dims >= 2 && cfg.x_lo[0].abs() <= 1.0e-9) {
-        return Ok(());
-    }
-    // the radial face at r = 0 has zero area: its field is held, and the first shell reads its
-    // radial cell field from the two faces beyond. the layout carried through the origin by an
-    // evolved test is the ideal newtonian gas on a full three-dimensional ball with the axis
-    // face at the origin, on one unrefined grid of linear radial spacing
-    let refuse = |what: &str| -> Result<(), String> {
-        Err(format!(
-            "the {} regime on a spherical grid from r = 0: {what} is not yet carried through the origin by an evolved test; the layout carried is ideal nmhd on a full three-dimensional ball with an axis face at r = 0. start the radial grid at a positive inner radius",
+    if magnetized && cfg.coord_system == "spherical" && cfg.dims >= 2 && cfg.x_lo[0].abs() <= 1.0e-9 {
+        return Err(format!(
+            "the {} regime on a spherical grid from r = 0: the field of the first radial shell holds an error that stays level under refinement when the field at the origin changes in time; start the radial grid at a positive inner radius",
             cfg.regime
-        ))
-    };
-    if cfg.regime != "nmhd" {
-        return refuse("this regime");
-    }
-    if cfg.dims != 3 {
-        return refuse("a two-dimensional grid");
-    }
-    if boundaries_nd::<3>(&cfg.boundaries).lo(0) != BoundaryType::Axis {
-        return refuse("a low radial face other than the axis");
-    }
-    if cfg.resistivity != 0.0 {
-        return refuse("a resistive field");
-    }
-    if !cfg.bodies.is_empty() {
-        return refuse("an immersed body");
-    }
-    if cfg.x1_spacing != "linear" {
-        return refuse("a nonuniform radial spacing");
+        ));
     }
     Ok(())
 }
