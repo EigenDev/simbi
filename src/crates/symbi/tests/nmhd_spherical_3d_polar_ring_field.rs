@@ -864,6 +864,8 @@ fn the_cells_read_against_the_radial_boundaries() {
             }
             println!("{cells:?}: {name} ring radial faces beside r = 1 differ by at most {moved:.3e} of B0 against a flux error of {error:.3e}");
         }
+        radial_flux_map("undisturbed", &base);
+        radial_flux_map("walls raised", &wall);
     }
 }
 
