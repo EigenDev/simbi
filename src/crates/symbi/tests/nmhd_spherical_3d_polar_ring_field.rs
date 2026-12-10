@@ -34,6 +34,12 @@
 //
 // run: cargo test -p symbi --test nmhd_spherical_3d_polar_ring_field
 // record: POLAR_RING_GRIDS=3 [POLAR_RING_SOLVER=hlld] cargo test --release -p symbi --test nmhd_spherical_3d_polar_ring_field -- --ignored --nocapture --test-threads=1
+// - the radial faces of the pole ring have their own records: the stage's electric field on
+//   each edge of the face against the line integral of E, on the exact state and on the carried
+//   one; the flux error by place, through the ring's own face and through a fixed patch of the
+//   cap; and the exact state with the radial field held as area means or as values at the
+//   middle of the face. POLAR_RING_MIRROR=1 runs the flow and the field mirrored in the
+//   equatorial plane
 // =============================================================================
 use std::f64::consts::PI;
 
@@ -88,6 +94,25 @@ const GL: [(f64, f64); 5] = [
     (-0.906_179_845_938_664, 0.236_926_885_056_189_08),
 ];
 
+/// the flow and field directions of the run: E_V and E_B, or their mirror images in the
+/// equatorial plane when POLAR_RING_MIRROR=1. the mirrored run is the same flow seen on a grid
+/// whose polar angle is measured from the opposite pole, so what the first run holds beside its
+/// north pole the mirrored run holds beside its south pole
+fn mirrored() -> bool {
+    static MIRRORED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MIRRORED.get_or_init(|| std::env::var("POLAR_RING_MIRROR").is_ok_and(|v| v == "1"))
+}
+
+fn flow() -> [f64; 3] {
+    let [x, y, z] = E_V;
+    if mirrored() { [x, y, -z] } else { E_V }
+}
+
+fn along() -> [f64; 3] {
+    let [x, y, z] = E_B;
+    if mirrored() { [x, y, -z] } else { E_B }
+}
+
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -104,7 +129,7 @@ fn frame(theta: f64, phi: f64) -> [[f64; 3]; 3] {
 
 /// the distance of the point (r, theta, phi) along the flow, in the frame moving with it
 fn phase([r, theta, phi]: [f64; 3], t: f64) -> f64 {
-    r * dot(frame(theta, phi)[0], E_V) - SPEED * t
+    r * dot(frame(theta, phi)[0], flow()) - SPEED * t
 }
 
 /// the stored components of a cartesian vector at (theta, phi)
@@ -116,20 +141,20 @@ fn stored(v: [f64; 3], [_, theta, phi]: [f64; 3]) -> [f64; 3] {
 /// the stored field at a point and time
 fn field(x: [f64; 3], t: f64) -> [f64; 3] {
     let b = B0 + SLOPE * phase(x, t);
-    stored(E_B.map(|e| b * e), x)
+    stored(along().map(|e| b * e), x)
 }
 
 /// the stored vector potential F(s) e_b x e_v
 fn potential(x: [f64; 3], t: f64) -> [f64; 3] {
     let s = phase(x, t);
     let f = B0 * s + 0.5 * SLOPE * s * s;
-    stored(cross(E_B, E_V).map(|e| f * e), x)
+    stored(cross(along(), flow()).map(|e| f * e), x)
 }
 
 /// the stored electric field E = -v x B = U (B0 + K s) e_b x e_v
 fn electric(x: [f64; 3], t: f64) -> [f64; 3] {
     let b = B0 + SLOPE * phase(x, t);
-    stored(cross(E_B, E_V).map(|e| SPEED * b * e), x)
+    stored(cross(along(), flow()).map(|e| SPEED * b * e), x)
 }
 
 fn gas_pressure(x: [f64; 3], t: f64) -> f64 {
@@ -197,9 +222,14 @@ fn flux(sim: &Sim, dir: usize, f: [isize; 3], t: f64) -> f64 {
 
 /// the shell on `cells` at t = 0 and its kernel set
 fn build(cells: [usize; 3], solver: Solver) -> (Sim, Kern) {
+    build_at(cells, solver, 0.0)
+}
+
+/// the shell on `cells` holding the exact state of time `t0`, its clock at `t0`
+fn build_at(cells: [usize; 3], solver: Solver, t0: f64) -> (Sim, Kern) {
     let (lo, hi) = ([R_IN, 0.0, 0.0], [R_OUT, PI, 2.0 * PI]);
     let dx: [f64; 3] = std::array::from_fn(|a| (hi[a] - lo[a]) / cells[a] as f64);
-    let sim = Sim::build(NewtonianMhd, IdealGas { gamma: GAMMA }, Spherical)
+    let mut sim = Sim::build(NewtonianMhd, IdealGas { gamma: GAMMA }, Spherical)
         .cells(cells)
         .origin(lo)
         .spacing(dx)
@@ -208,10 +238,11 @@ fn build(cells: [usize; 3], solver: Solver) -> (Sim, Kern) {
         .allocate()
         .expect("spherical 3D construction")
         .set_initial(move |x| {
-            MhdPrim::new(Prim::adiabatic(Density(1.0), Tensor::new(stored(E_V.map(|e| SPEED * e), x)), Pressure(gas_pressure(x, 0.0))), Tensor::new(field(x, 0.0)))
+            MhdPrim::new(Prim::adiabatic(Density(1.0), Tensor::new(stored(flow().map(|e| SPEED * e), x)), Pressure(gas_pressure(x, t0))), Tensor::new(field(x, t0)))
         })
-        .seed_faces(move |axis, x| field(x, 0.0)[axis])
+        .seed_faces(move |axis, x| field(x, t0)[axis])
         .build();
+    sim.time = t0;
     let k = Kern::new(GAMMA, CFL, THETA, &sim.geom.allocated).with_solver(solver).expect("solver");
     let mhd = sim.fields.mhd.as_ref().expect("mhd fields");
     // the faces as the curl of the edge-integrated potential; an edge of zero length carries no
@@ -222,7 +253,7 @@ fn build(cells: [usize; 3], solver: Solver) -> (Sim, Kern) {
         }
         for e in mhd.efield[d].domain().clone().iter() {
             let length = edge_length(&sim, d, e);
-            let value = if length.abs() > 1.0e-12 { -line(&sim, d, e, |x| potential(x, 0.0)) / length } else { 0.0 };
+            let value = if length.abs() > 1.0e-12 { -line(&sim, d, e, |x| potential(x, t0)) / length } else { 0.0 };
             mhd.efield[d].view_mut().set(e, value);
         }
     }
@@ -232,7 +263,7 @@ fn build(cells: [usize; 3], solver: Solver) -> (Sim, Kern) {
             mhd.efield[d].view_mut().set(e, 0.0);
         }
     }
-    set_pole_faces(&sim, 0.0, 0.0);
+    set_pole_faces(&sim, t0, 0.0);
     attach_cell_field(&sim);
     for c in sim.geom.interior.iter() {
         set_gas(&sim, c, 1.0);
@@ -248,7 +279,7 @@ fn set_gas(sim: &Sim, c: [isize; 3], pressure_scale: f64) {
     let mhd = sim.fields.mhd.as_ref().expect("mhd fields");
     let x = sim.geom.cell_coord(c);
     let b: [f64; 3] = std::array::from_fn(|kk| *mhd.bcell[kk].view().at(c));
-    let prim = MhdPrim::new(Prim::adiabatic(Density(1.0), Tensor::new(stored(E_V.map(|e| SPEED * e), x)), Pressure(pressure_scale * gas_pressure(x, sim.time))), Tensor::new(b));
+    let prim = MhdPrim::new(Prim::adiabatic(Density(1.0), Tensor::new(stored(flow().map(|e| SPEED * e), x)), Pressure(pressure_scale * gas_pressure(x, sim.time))), Tensor::new(b));
     let cons = sim.physics.regime.to_conserved(&sim.physics.eos, &prim);
     sim.fields.cons.scatter(c, Cons::adiabatic(Density(cons.den()), *cons.mom(), EnergyDensity(cons.nrg())));
 }
@@ -308,7 +339,7 @@ fn read(sim: &Sim, k: &Kern) -> Vec<Group> {
         };
         let basis = frame(x[1], x[2]);
         let v: [f64; 3] = std::array::from_fn(|kk| *sim.fields.prim.vel[kk].view().at(c));
-        let dv: [f64; 3] = std::array::from_fn(|ll| (0..3).map(|kk| basis[kk][ll] * v[kk]).sum::<f64>() - SPEED * E_V[ll]);
+        let dv: [f64; 3] = std::array::from_fn(|ll| (0..3).map(|kk| basis[kk][ll] * v[kk]).sum::<f64>() - SPEED * flow()[ll]);
         let pre = *sim.fields.prim.pre.as_ref().expect("pressure").view().at(c);
         let want = field(x, t);
         let db: [f64; 3] = std::array::from_fn(|kk| *mhd.bcell[kk].view().at(c) - want[kk]);
@@ -819,5 +850,294 @@ fn the_cells_read_against_the_radial_boundaries() {
         // the eight stored values of each interior cell lead the list, in the order of the cells
         let largest = int.iter().enumerate().filter(|(_, c)| c[0] == mid - 1 || c[0] == mid).flat_map(|(at, _)| (0..8).map(move |slot| 8 * at + slot)).map(|at| (f64::from_bits(a[at]) - f64::from_bits(b[at])).abs()).fold(0.0, f64::max);
         println!("{cells:?}: cells beside r = 1 with the gas pressure beside the radial boundaries raised by half differ by at most {largest:.3e}");
+        // the radial faces of each pole ring in the two layers beside r = 1
+        let face = |sim: &Sim, f: [isize; 3]| *sim.fields.mhd.as_ref().expect("mhd fields").bface[0].view().at(f);
+        for (name, _, row, _) in pole_rows(&base) {
+            let (mut moved, mut error) = (0.0f64, 0.0f64);
+            for ii in [mid - 1, mid] {
+                for kk in int.spaces[2].lo..int.spaces[2].hi {
+                    let f = [ii, row, kk];
+                    let w = weight(&base, 0, f);
+                    moved = moved.max((face(&base, f) - face(&wall, f)).abs() / B0);
+                    error = error.max((face(&base, f) * w - flux(&base, 0, f, base.time)).abs() / (B0 * w));
+                }
+            }
+            println!("{cells:?}: {name} ring radial faces beside r = 1 differ by at most {moved:.3e} of B0 against a flux error of {error:.3e}");
+        }
+    }
+}
+
+/// the mean and the first two azimuthal harmonics of `values` sampled at the azimuths `at`:
+/// (mean, [amplitude, phase] of harmonic 1, [amplitude, phase] of harmonic 2), a harmonic being
+/// amplitude cos(m (phi - phase))
+fn harmonics(at: &[f64], values: &[f64]) -> (f64, [[f64; 2]; 2]) {
+    let n = values.len() as f64;
+    let mean = values.iter().sum::<f64>() / n;
+    let mode = |m: f64| {
+        let (a, b) = at.iter().zip(values).fold((0.0, 0.0), |(a, b), (phi, v)| (a + v * (m * phi).cos(), b + v * (m * phi).sin()));
+        [2.0 * a.hypot(b) / n, b.atan2(a) / m]
+    };
+    (mean, [mode(1.0), mode(2.0)])
+}
+
+/// the radial faces of the ring beside a pole at r = 1: the face index of the pole, the ring's
+/// row of cells, and the theta index of the ring's azimuthal edge of positive length
+fn pole_rows(sim: &Sim) -> [(&'static str, isize, isize, isize); 2] {
+    let (jlo, jhi) = (sim.geom.interior.spaces[1].lo, sim.geom.interior.spaces[1].hi);
+    [("north", jlo, jlo, jlo + 1), ("south", jhi, jhi - 1, jhi - 1)]
+}
+
+/// the four edges of radial face `f` with the sign each carries in the face's circulation
+fn radial_edges(f: [isize; 3]) -> [(&'static str, usize, [isize; 3], f64); 4] {
+    [("polar edge, high azimuth", 1, add(f, unit(2)), 1.0), ("polar edge, low azimuth ", 1, f, -1.0), ("azimuthal edge, high theta", 2, add(f, unit(1)), -1.0), ("azimuthal edge, low theta ", 2, f, 1.0)]
+}
+
+/// the signed error of the flux rate of each radial face of the pole ring at r = 1, around the
+/// ring: the circulation of the stage's electric field as computed from the state held, less the
+/// circulation of E = -v x B, over the face weight. [north, south]
+fn ring_rate_errors(sim: &Sim, k: &Kern) -> [Vec<f64>; 2] {
+    let t = sim.time;
+    electromotive(sim, k);
+    let mhd = sim.fields.mhd.as_ref().expect("mhd fields");
+    let int = &sim.geom.interior;
+    let mid = (int.spaces[0].lo + int.spaces[0].hi) / 2;
+    pole_rows(sim).map(|(_, _, row, _)| {
+        (int.spaces[2].lo..int.spaces[2].hi)
+            .map(|kk| {
+                let f = [mid, row, kk];
+                loop_sum(0, f, |d, e| *mhd.efield[d].view().at(e) * edge_length(sim, d, e) - line(sim, d, e, |x| electric(x, t))) / weight(sim, 0, f)
+            })
+            .collect()
+    })
+}
+
+/// the circulation of the stage's electric field around the radial faces of each pole ring at
+/// r = 1, edge by edge, against the line integral of E = -v x B
+fn radial_budget(label: &str, sim: &Sim, k: &Kern) {
+    let t = sim.time;
+    electromotive(sim, k);
+    let mhd = sim.fields.mhd.as_ref().expect("mhd fields");
+    let int = &sim.geom.interior;
+    let (klo, khi) = (int.spaces[2].lo, int.spaces[2].hi);
+    let mid = (int.spaces[0].lo + int.spaces[0].hi) / 2;
+    let exact = |d: usize, e: [isize; 3]| line(sim, d, e, |x| electric(x, t));
+    let miss = |d: usize, e: [isize; 3]| *mhd.efield[d].view().at(e) * edge_length(sim, d, e) - exact(d, e);
+    let unit_e = SPEED * B0;
+    for (name, _pole, row, away) in pole_rows(sim) {
+        let w = weight(sim, 0, [mid, row, klo]);
+        let x = sim.geom.face_coord([mid, row, klo], 0);
+        // the exact area of the face against the weight of the curl
+        let area = x[0] * x[0] * ((x[1] - 0.5 * sim.geom.dx[1]).cos() - (x[1] + 0.5 * sim.geom.dx[1]).cos()) * sim.geom.dx[2];
+        let (mut scale, mut all, mut polar_exact, mut azimuthal_exact, mut one_polar_exact) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut worst, mut at) = (-1.0f64, [mid, row, klo]);
+        let mut rate_error = Vec::new();
+        for kk in klo..khi {
+            let f = [mid, row, kk];
+            let total = loop_sum(0, f, miss) / w;
+            let without = |skip: &dyn Fn(usize, [isize; 3]) -> bool| loop_sum(0, f, |d, e| if skip(d, e) { 0.0 } else { miss(d, e) }) / w;
+            scale = scale.max((loop_sum(0, f, exact) / w).abs());
+            all = all.max(total.abs());
+            polar_exact = polar_exact.max(without(&|d, _| d == 1).abs());
+            azimuthal_exact = azimuthal_exact.max(without(&|d, _| d == 2).abs());
+            one_polar_exact = one_polar_exact.max(without(&|d, e| d == 1 && e[2] == kk).abs());
+            rate_error.push(total);
+            if total.abs() > worst {
+                (worst, at) = (total.abs(), f);
+            }
+        }
+        let xf = sim.geom.face_coord(at, 0);
+        println!(
+            "{label} {name} ring radial faces at r = {:.4} (weight {w:.5e}, exact area {area:.5e}): dB_r/dt error {all:.3e} of an exact rate up to {scale:.3e}; with both polar edges exact {polar_exact:.3e}, with the azimuthal edge exact {azimuthal_exact:.3e}, with the low polar edge alone exact {one_polar_exact:.3e}",
+            x[0]
+        );
+        println!("{label} {name} worst face {at:?} at azimuth {:.4}: circulation error {:+.5e}, over the weight {:+.5e}", xf[2], loop_sum(0, at, miss), loop_sum(0, at, miss) / w);
+        for (edge, d, e, sign) in radial_edges(at) {
+            let length = edge_length(sim, d, e);
+            let (got, want) = (sign * (miss(d, e) + exact(d, e)), sign * exact(d, e));
+            let mean = if length.abs() > 1.0e-12 { format!("{:+.4e}", sign * miss(d, e) / (length * unit_e)) } else { "none (zero length)".to_string() };
+            println!("{label} {name}   {edge} {e:?}: signed line integral {got:+.6e} against {want:+.6e}, error {:+.5e}, over the weight {:+.5e}, mean field error over U B0 {mean}", got - want, (got - want) / w);
+        }
+        // the error of the mean field on the ring's polar edges and on its azimuthal edge, and of
+        // the flux rate, around the ring
+        let n = (khi - klo) as usize;
+        let face_phi: Vec<f64> = (klo..khi).map(|kk| edge_point(sim, 1, [mid, row, kk])[2]).collect();
+        let cell_phi: Vec<f64> = (klo..khi).map(|kk| edge_point(sim, 2, [mid, away, kk])[2]).collect();
+        let d_theta: Vec<f64> = (klo..khi).map(|kk| miss(1, [mid, row, kk]) / (edge_length(sim, 1, [mid, row, kk]) * unit_e)).collect();
+        let d_phi: Vec<f64> = (klo..khi).map(|kk| miss(2, [mid, away, kk]) / (edge_length(sim, 2, [mid, away, kk]) * unit_e)).collect();
+        for (what, at, values) in [("E_theta error on the polar edges over U B0", &face_phi, &d_theta), ("E_phi error on the azimuthal edge over U B0", &cell_phi, &d_phi), ("dB_r/dt error", &cell_phi, &rate_error)] {
+            let (mean, [one, two]) = harmonics(at, values);
+            let largest = values.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+            println!("{label} {name}   {what} over {n} azimuths: largest {largest:.4e}, mean {mean:+.4e}, harmonic 1 {:.4e} at {:+.4}, harmonic 2 {:.4e} at {:+.4}", one[0], one[1], two[0], two[1]);
+        }
+    }
+}
+
+/// the flux error of the radial faces of each pole ring at the end of a run: the largest over the
+/// two layers beside r = 1 with its place, the harmonics of the signed error around the ring at
+/// r = 1, and the error of the flux through each of the 32 patches the coarsest grid's pole ring
+/// makes of the cap at r = 1, which every grid tiles with whole faces
+fn radial_flux_map(label: &str, sim: &Sim) {
+    let t = sim.time;
+    let mhd = sim.fields.mhd.as_ref().expect("mhd fields");
+    let int = &sim.geom.interior;
+    let (jlo, jhi, klo, khi) = (int.spaces[1].lo, int.spaces[1].hi, int.spaces[2].lo, int.spaces[2].hi);
+    let mid = (int.spaces[0].lo + int.spaces[0].hi) / 2;
+    let signed = |f: [isize; 3]| *mhd.bface[0].view().at(f) * weight(sim, 0, f) - flux(sim, 0, f, t);
+    let fold = ((jhi - jlo) / 16) as isize;
+    assert_eq!(fold * 16, jhi - jlo, "the grid refines the 16 polar cells of the coarsest");
+    assert_eq!(fold * 32, khi - klo, "the grid refines the 32 azimuthal cells of the coarsest");
+    for (name, pole, row, _) in pole_rows(sim) {
+        let (mut worst, mut at, mut value) = (-1.0f64, [mid, row, klo], 0.0f64);
+        for ii in [mid - 1, mid] {
+            for kk in klo..khi {
+                let f = [ii, row, kk];
+                let e = signed(f) / (B0 * weight(sim, 0, f));
+                if e.abs() > worst {
+                    (worst, at, value) = (e.abs(), f, e);
+                }
+            }
+        }
+        let x = sim.geom.face_coord(at, 0);
+        println!("{label} {name} ring radial face of largest flux error: {at:?} at r = {:.4}, azimuth {:.4}: {value:+.4e} of B0", x[0], x[2]);
+        let phi: Vec<f64> = (klo..khi).map(|kk| sim.geom.face_coord([mid, row, kk], 0)[2]).collect();
+        let ring: Vec<f64> = (klo..khi).map(|kk| signed([mid, row, kk]) / (B0 * weight(sim, 0, [mid, row, kk]))).collect();
+        let (mean, [one, two]) = harmonics(&phi, &ring);
+        println!("{label} {name} ring radial faces at r = 1 around the ring: largest {:.4e}, mean {mean:+.4e}, harmonic 1 {:.4e} at {:+.4}, harmonic 2 {:.4e} at {:+.4}", ring.iter().fold(0.0f64, |a, v| a.max(v.abs())), one[0], one[1], two[0], two[1]);
+        let rows = if pole == jlo { jlo..jlo + fold } else { jhi - fold..jhi };
+        let patches: Vec<f64> = (0..32)
+            .map(|sector| {
+                let (mut error, mut area) = (0.0, 0.0);
+                for jj in rows.clone() {
+                    for kk in klo + sector * fold..klo + (sector + 1) * fold {
+                        error += signed([mid, jj, kk]);
+                        area += weight(sim, 0, [mid, jj, kk]);
+                    }
+                }
+                error / (B0 * area)
+            })
+            .collect();
+        let sector_phi: Vec<f64> = (0..32).map(|sector| (sector as f64 + 0.5) * 2.0 * PI / 32.0).collect();
+        let (mean, [one, two]) = harmonics(&sector_phi, &patches);
+        let largest = patches.iter().enumerate().fold((0usize, 0.0f64), |a, (s, v)| if v.abs() > a.1.abs() { (s, *v) } else { a });
+        println!("{label} {name} cap patches at r = 1 (theta within pi / 16, 32 sectors): largest {:+.4e} in sector {}, mean {mean:+.4e}, harmonic 1 {:.4e} at {:+.4}, harmonic 2 {:.4e} at {:+.4}", largest.1, largest.0, one[0], one[1], two[0], two[1]);
+        println!("{label} {name} cap patches by sector, 1e-3 of B0: {}", patches.iter().map(|v| format!("{:+.2}", 1.0e3 * v)).collect::<Vec<_>>().join(" "));
+    }
+}
+
+/// the cell field of every interior cell set to the field's own value at the cell's middle for
+/// the stored components in `components`, the conserved state rebuilt on it
+fn set_cell_field_at_the_middle(sim: &Sim, k: &Kern, components: &[usize]) {
+    let mhd = sim.fields.mhd.as_ref().expect("mhd fields");
+    for c in sim.geom.interior.iter() {
+        let want = field(sim.geom.cell_coord(c), sim.time);
+        for &d in components {
+            mhd.bcell[d].view_mut().set(c, want[d]);
+        }
+        set_gas(sim, c, 1.0);
+    }
+    k.c2p(sim);
+    k.ghost_fill(sim);
+    let c = [(sim.geom.interior.spaces[0].lo + sim.geom.interior.spaces[0].hi) / 2, sim.geom.interior.spaces[1].lo, sim.geom.interior.spaces[2].lo];
+    for &d in components {
+        assert_eq!(*mhd.bcell[d].view().at(c), field(sim.geom.cell_coord(c), sim.time)[d], "the fill kept the cell field set");
+    }
+}
+
+/// every radial face of positive area set to the field's own radial component at the face's
+/// middle, the cell field rebuilt as the mean of the faces and the conserved state on it. the
+/// faces then hold point values in place of area means, and their divergence is left as it falls
+fn set_radial_faces_at_the_middle(sim: &Sim, k: &Kern) {
+    let mhd = sim.fields.mhd.as_ref().expect("mhd fields");
+    let int = &sim.geom.interior;
+    let mut moved = 0.0f64;
+    for f in int.extend(0, 0, 1).iter() {
+        let want = field(sim.geom.face_coord(f, 0), sim.time)[0];
+        moved = moved.max((*mhd.bface[0].view().at(f) - want).abs());
+        mhd.bface[0].view_mut().set(f, want);
+    }
+    assert!(moved > 1.0e-3 * B0, "the radial faces moved {moved:e}; the area means and the point values coincide");
+    attach_cell_field(sim);
+    for c in int.iter() {
+        set_gas(sim, c, 1.0);
+    }
+    k.c2p(sim);
+    k.ghost_fill(sim);
+}
+
+/// the exact state at t = 0 on four grids, with the stage's electric field on the edges of the
+/// pole ring's radial faces against E = -v x B under three statements of the radial field: the
+/// faces holding their area means and the cells the mean of their faces, as the run holds them;
+/// the cells holding the field at the cell's middle; the radial faces holding the field at the
+/// face's middle and the cells their mean
+#[test]
+#[ignore = "diagnostic record; prints the electric field on the edges of the pole ring's radial faces under three statements of the radial field; run in release"]
+fn the_pole_ring_electric_field_against_the_statement_of_the_radial_field() {
+    premises();
+    println!("flow {:?} field {:?} solver {:?}", flow(), along(), solver());
+    for cells in [[12, 16, 32], [24, 32, 64], [48, 64, 128], [96, 128, 256]] {
+        println!("grid {cells:?}");
+        let (sim, k) = build(cells, solver());
+        radial_budget("area means", &sim, &k);
+        let (sim, k) = build(cells, solver());
+        set_cell_field_at_the_middle(&sim, &k, &[0]);
+        radial_budget("cell B_r at the middle", &sim, &k);
+        let (sim, k) = build(cells, solver());
+        set_radial_faces_at_the_middle(&sim, &k);
+        radial_budget("radial faces at the middle", &sim, &k);
+    }
+}
+
+/// the radial faces of the pole rings, edge by edge. on each grid: the exact state at t = 0 with
+/// the stage's electric field against E = -v x B on each edge of the ring's radial faces; the
+/// same with the cell field taken at the cell's middle in place of the mean of the faces; the
+/// flux error of the carried run by place; and the carried flux error against the flux rate
+/// error of the exact states at t = 0, T_END / 2 and T_END integrated over the run
+#[test]
+#[ignore = "diagnostic record; prints the electric field on the edges of the pole ring's radial faces and the place of their flux error on refined grids; run in release"]
+fn the_pole_ring_radial_faces_edge_by_edge() {
+    premises();
+    println!("flow {:?} field {:?} solver {:?}", flow(), along(), solver());
+    for cells in grids() {
+        println!("grid {cells:?}");
+        let mut rates = Vec::new();
+        for t0 in [0.0, 0.5 * T_END, T_END] {
+            let (sim, k) = build_at(cells, solver(), t0);
+            if t0 == 0.0 {
+                radial_budget("exact state", &sim, &k);
+            }
+            rates.push(ring_rate_errors(&sim, &k));
+        }
+        for (name, components) in [("cell B_r at the cell's middle", &[0usize][..]), ("cell B_theta and B_phi at the cell's middle", &[1, 2][..]), ("the cell field at the cell's middle", &[0, 1, 2][..])] {
+            let (sim, k) = build(cells, solver());
+            set_cell_field_at_the_middle(&sim, &k, components);
+            let [north, south] = ring_rate_errors(&sim, &k).map(|ring| ring.iter().fold(0.0f64, |a, v| a.max(v.abs())));
+            println!("exact state, {name}: dB_r/dt error of the ring's radial faces at r = 1: north {north:.3e}, south {south:.3e}");
+        }
+        let (sim, k) = run(cells, solver(), false, 0.0, false);
+        radial_flux_map("carried", &sim);
+        // the flux error the exact states' rate errors give over the run, by Simpson's rule,
+        // against the carried one, face by face around the ring at r = 1
+        let mhd = sim.fields.mhd.as_ref().expect("mhd fields");
+        let int = &sim.geom.interior;
+        let mid = (int.spaces[0].lo + int.spaces[0].hi) / 2;
+        for (pole, (name, _, row, _)) in pole_rows(&sim).into_iter().enumerate() {
+            let carried: Vec<f64> = (int.spaces[2].lo..int.spaces[2].hi)
+                .map(|kk| {
+                    let f = [mid, row, kk];
+                    (*mhd.bface[0].view().at(f) * weight(&sim, 0, f) - flux(&sim, 0, f, sim.time)) / (B0 * weight(&sim, 0, f))
+                })
+                .collect();
+            let predicted: Vec<f64> = (0..carried.len()).map(|at| T_END * (rates[0][pole][at] + 4.0 * rates[1][pole][at] + rates[2][pole][at]) / (6.0 * B0)).collect();
+            let size = |v: &[f64]| v.iter().fold(0.0f64, |a, x| a.max(x.abs()));
+            let inner = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+            let correlation = inner(&carried, &predicted) / (inner(&carried, &carried) * inner(&predicted, &predicted)).sqrt();
+            println!(
+                "{name} ring radial faces at r = 1: carried flux error up to {:.4e} of B0; the exact states' rate error over the run gives up to {:.4e}; correlation around the ring {correlation:+.3}, carried over predicted {:+.3}",
+                size(&carried),
+                size(&predicted),
+                inner(&carried, &predicted) / inner(&predicted, &predicted)
+            );
+        }
+        radial_budget("carried", &sim, &k);
     }
 }
