@@ -386,6 +386,69 @@ fn every_curved_hll_flux_has_the_wave_speeds_it_reads() {
     );
 }
 
+// the curved gas flux. a curved rhd configuration is checked against
+// `Solver::curved_gas_refusal`, so every solver it admits needs its flux, and the rusanov
+// fallback, baked on every curved gas arm; and every solver it refuses that the flat matrix
+// accepts must have none there, which is the registry fact the refusal states. a flux baked for a
+// refused solver fails this gate, and the refusal then narrows to the arms that lack it.
+#[test]
+fn every_curved_gas_flux_is_baked_for_the_admitted_solver_and_absent_for_the_refused_ones() {
+    use symbi_discretize::kernel_slug::{FaceFluxName, gr_chart_dof_tag};
+    use symbi_sim::substrate_seam::{RegimeKind, Solver};
+
+    let (mut missing, mut present) = (Vec::new(), Vec::new());
+    let (mut admitted, mut refused) = (0usize, 0usize);
+    let arms = curved_hydro_arms();
+    let sweeps: usize = arms.iter().map(|a| a.dims).sum();
+    for a in &arms {
+        let name = |solver: &'static str, dir: usize| {
+            FaceFluxName {
+                prefix: "rhd",
+                solver,
+                geom: gr_chart_dof_tag(a.coords, a.spacetime, a.dof, a.dims),
+                spacetime: a.spacetime,
+                ndim: a.dims,
+                dir,
+                ..Default::default()
+            }
+            .build()
+        };
+        for dir in 0..a.dims {
+            assert_family(&mut missing, name("_rusanov", dir));
+            for &solver in Solver::ALL {
+                if !solver.valid_for(RegimeKind::Rhd) {
+                    continue;
+                }
+                let flux = name(solver.kernel_suffix(), dir);
+                if solver.curved_gas_refusal(spacetime_slug(a.spacetime)).is_none() {
+                    admitted += 1;
+                    assert_family(&mut missing, flux);
+                } else {
+                    refused += 1;
+                    if kernel_exists(&flux) {
+                        present.push(flux);
+                    }
+                }
+            }
+        }
+    }
+    // hlle is admitted and hllc and hllc+ are refused on each sweep of each arm
+    assert_eq!((admitted, refused), (sweeps, 2 * sweeps), "the solver matrix moved under this gate");
+    assert!(arms.len() >= 10 && sweeps >= 23, "the curved gas arms shrank to {} arms and {sweeps} sweeps", arms.len());
+    assert!(
+        missing.is_empty(),
+        "{} curved gas flux kernel(s) an admitted request needs are absent:\n  {}",
+        missing.len(),
+        missing.join("\n  ")
+    );
+    assert!(
+        present.is_empty(),
+        "{} curved gas flux kernel(s) exist for a solver the admission refuses:\n  {}",
+        present.len(),
+        present.join("\n  ")
+    );
+}
+
 #[test]
 fn the_projection_name_is_built_once_for_both_sides() {
     // the bake and the dispatch must not be able to spell this kernel two ways. they call

@@ -3491,6 +3491,13 @@ pub fn dispatch_flux_with_motion<const D: usize, const DOF: usize, Mem, Sc>(
         rusanov,
         ..
     } = spec;
+    // the gas flux on a curved spacetime is baked for HLLE, with the rusanov fan as its
+    // first-order fallback; any other solver refuses here by name, ahead of the kernel lookup
+    if sim.geom.spacetime != symbi_geometry::Spacetime::Minkowski && !rusanov {
+        if let Some(refusal) = spec.solver.curved_gas_refusal(symbi_sim::checkpoint::spacetime_name(sim.geom.spacetime)) {
+            panic!("{refusal}");
+        }
+    }
     if eos == symbi_discretize::EosArm::TaubMathews {
         // the tm flux twins are chart-free like every DOF == D rhd flux (the
         // curvilinear factors ride godunov + the wave-speed map), but they are

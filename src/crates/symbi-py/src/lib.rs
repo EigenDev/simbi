@@ -11761,6 +11761,14 @@ fn validate_run(cfg: &Config) -> Result<(), String> {
             cfg.spacetime, cfg.regime
         ));
     }
+    // the relativistic gas flux on a curved spacetime is baked for HLLE alone (with its rusanov
+    // first-order fallback): a request for another solver is refused here, before any driver
+    // builds a kernel set
+    if cfg.spacetime != "minkowski" && cfg.regime == "rhd" {
+        if let Some(refusal) = cfg.solver.curved_gas_refusal(&cfg.spacetime) {
+            return Err(refusal);
+        }
+    }
     // bonded fragments ride the uni-grid cartesian newtonian/isothermal paths:
     // the per-fragment support-box dispatch plus the host bonded subcycle.
     // every other combination has no fragment step yet and must fail loud —

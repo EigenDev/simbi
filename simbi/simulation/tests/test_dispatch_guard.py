@@ -19,7 +19,7 @@
 import pytest
 
 from simbi.simulation import runner
-from simbi.types import Spacetime
+from simbi.types import Solver, Spacetime
 
 _BACKEND = runner._load_backend("cpu")
 needs_backend = pytest.mark.skipif(
@@ -80,3 +80,37 @@ def test_dispatch_rejects_gr_spacetime_on_nonrelativistic_regime():
     p = _NewtonianOnSchwarzschild.from_cli(["--resolution", "16"])
     with pytest.raises(Exception, match="requires a relativistic regime"):
         runner.run(p, compute_mode="cpu", max_steps=400)
+
+
+def _michel_with(solver: Solver, data_dir: str) -> GrMichel:
+    # the smallest admitted curved gas grid: the 1D spherical schwarzschild kerr-schild michel
+    # flow on 16 cells
+    p = GrMichel.from_cli(["--resolution", "16"])
+    p.solver = solver
+    p.end_time = 0.01
+    p.checkpoint_interval = 0.01
+    p.data_directory = data_dir
+    return p
+
+
+@needs_backend
+@pytest.mark.parametrize("solver", [Solver.HLLC, Solver.HLLC_PLUS])
+def test_curved_gas_refuses_a_solver_without_a_curved_flux(solver, tmp_path):
+    # the curved gas flux is baked for hlle alone. a request for a contact-resolving solver is
+    # refused by name at validation and leaves no crashed-state file behind
+    p = _michel_with(solver, str(tmp_path) + "/")
+    with pytest.raises(Exception) as caught:
+        runner.run(p, compute_mode="cpu", max_steps=4)
+    message = str(caught.value)
+    assert f"solver '{solver.value}' has no flux on the curved spacetime 'schwarzschild_ks'" in message, message
+    assert "use solver = 'hlle'" in message and "no AOT kernel" not in message, message
+    assert not list(tmp_path.glob("*crashed*")), "the refused request reached the first step"
+
+
+@needs_backend
+def test_curved_gas_hlle_evolves_on_the_refused_grid(tmp_path):
+    # the control: the same grid under hlle takes its four steps and writes its checkpoints
+    p = _michel_with(Solver.HLLE, str(tmp_path) + "/")
+    runner.run(p, compute_mode="cpu", max_steps=4)
+    written = sorted(tmp_path.glob("*.h5"))
+    assert written and not list(tmp_path.glob("*crashed*")), written

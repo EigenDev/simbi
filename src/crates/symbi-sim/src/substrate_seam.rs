@@ -973,6 +973,34 @@ impl Solver {
         }
     }
 
+    /// the name a configuration selects this solver by
+    pub fn config_name(self) -> &'static str {
+        match self {
+            Solver::Hlle => "hlle",
+            Solver::Hllc => "hllc",
+            Solver::HllcPlus => "hllc_plus",
+            Solver::Hlld => "hlld",
+        }
+    }
+
+    /// the refusal of this solver for a relativistic gas on the curved spacetime `spacetime`,
+    /// `None` when its flux is built there. the gas flux on a curved background is the HLLE fan
+    /// of the valencia state, with the light-cone rusanov fan as its first-order fallback; the
+    /// star states of HLLC and HLLC+ are built on a flat background. the frontend validation
+    /// and the flux dispatch both refuse through this text.
+    pub fn curved_gas_refusal(self, spacetime: impl std::fmt::Display) -> Option<String> {
+        match self {
+            Solver::Hlle => None,
+            Solver::Hllc | Solver::HllcPlus | Solver::Hlld => Some(format!(
+                "solver '{}' has no flux on the curved spacetime '{spacetime}': the relativistic \
+                 gas flux on a curved background is the HLLE fan of the valencia state, and the \
+                 star states of the contact-resolving solvers are built on a flat background. \
+                 use solver = 'hlle'",
+                self.config_name()
+            )),
+        }
+    }
+
     /// whether this solver is physically valid for `regime`. encodes the runtime `dispatch_flux`
     /// assert as a checkable predicate: HLLE is universal; HLLC resolves a contact wave but no
     /// magnetic structure (non-MHD only); HLLD is the MHD 5-wave solver (MHD only). this is the
@@ -1052,6 +1080,24 @@ mod solver_matrix_tests {
     // exactly the pairs that have a baked face-flux kernel — no more. a pair it admits without one
     // panics at the first dispatch, after the queue slot is spent;
     // `every_solver_the_matrix_accepts_has_its_face_flux_baked` is the other half of this contract.
+    // on a curved spacetime the relativistic gas carries the HLLE flux alone; every other
+    // solver is refused in the words a configuration uses for it and for the spacetime
+    #[test]
+    fn the_curved_gas_flux_is_hlle_and_every_other_solver_is_refused_by_name() {
+        assert_eq!(Solver::Hlle.curved_gas_refusal("schwarzschild_ks"), None);
+        for solver in [Solver::Hllc, Solver::HllcPlus, Solver::Hlld] {
+            let refusal = solver.curved_gas_refusal("kerr_ks").expect("a refusal");
+            assert!(
+                refusal.contains(&format!("solver '{}'", solver.config_name()))
+                    && refusal.contains("has no flux on the curved spacetime 'kerr_ks'")
+                    && refusal.contains("use solver = 'hlle'"),
+                "{refusal}"
+            );
+        }
+        let names: Vec<&str> = Solver::ALL.iter().map(|s| s.config_name()).collect();
+        assert_eq!(names, ["hlle", "hllc", "hllc_plus", "hlld"]);
+    }
+
     #[test]
     fn valid_for_matrix() {
         // HLLE is universal: two waves, every regime has them.

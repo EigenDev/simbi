@@ -125,7 +125,8 @@ fn coord_name(g: symbi_geometry::Geometry) -> &'static str {
     }
 }
 
-fn spacetime_name(s: symbi_geometry::Spacetime) -> &'static str {
+/// the name a configuration and a checkpoint give the spacetime
+pub fn spacetime_name(s: symbi_geometry::Spacetime) -> &'static str {
     match s {
         symbi_geometry::Spacetime::Minkowski => "minkowski",
         symbi_geometry::Spacetime::SchwarzschildKS => "schwarzschild_ks",
