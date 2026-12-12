@@ -87,8 +87,8 @@ def _michel_with(solver: Solver, data_dir: str) -> GrMichel:
     # flow on 16 cells
     p = GrMichel.from_cli(["--resolution", "16"])
     p.solver = solver
-    p.end_time = 0.01
-    p.checkpoint_interval = 0.01
+    p.end_time = 10.0
+    p.checkpoint_interval = 10.0
     p.data_directory = data_dir
     return p
 
@@ -114,3 +114,54 @@ def test_curved_gas_hlle_evolves_on_the_refused_grid(tmp_path):
     runner.run(p, compute_mode="cpu", max_steps=4)
     written = sorted(tmp_path.glob("*.h5"))
     assert written and not list(tmp_path.glob("*crashed*")), written
+
+
+def _magnetized_michel_with(solver, data_dir):
+    from simbi_configs.examples.grmhd.gr_michel_magnetized import GrMichelMagnetized
+
+    p = GrMichelMagnetized.from_cli(["--resolution", "16"])
+    p.solver = solver
+    p.end_time = 10.0
+    p.checkpoint_interval = 10.0
+    p.data_directory = data_dir
+    return p
+
+
+def _final_density(directory):
+    import h5py
+    import numpy as np
+
+    with h5py.File(sorted(directory.glob("*final*.h5"))[-1], "r") as fh:
+        found = []
+        fh.visititems(lambda name, obj: found.append(np.array(obj)) if name.split("/")[-1] == "rho" else None)
+    assert found, "the final checkpoint holds no density"
+    return found[0]
+
+
+@needs_backend
+def test_curved_magnetized_gas_refuses_hllc_by_name(tmp_path):
+    # the curved magnetized flux is baked for hlle and hlld, and the curved flux name carries
+    # a tag for hlld alone, so an hllc request with the tag empty names the hlle kernel. the
+    # request is refused by name at validation and writes nothing
+    p = _magnetized_michel_with(Solver.HLLC, str(tmp_path) + "/")
+    with pytest.raises(Exception) as caught:
+        runner.run(p, compute_mode="cpu", max_steps=4)
+    message = str(caught.value)
+    assert "solver 'hllc' has no flux on the curved spacetime 'schwarzschild_ks'" in message, message
+    assert "use solver = 'hlle' or 'hlld'" in message, message
+    assert not list(tmp_path.glob("*.h5")), "the refused request reached the first step"
+
+
+@needs_backend
+def test_curved_magnetized_gas_evolves_under_hlle_and_hlld_to_distinct_states(tmp_path):
+    # the control: the same grid takes its four steps under each admitted solver, and the two
+    # fans leave different densities, so the request selects the flux
+    density = {}
+    for solver in (Solver.HLLE, Solver.HLLD):
+        directory = tmp_path / solver.value
+        directory.mkdir()
+        runner.run(_magnetized_michel_with(solver, str(directory) + "/"), compute_mode="cpu", max_steps=4)
+        assert not list(directory.glob("*crashed*")), solver
+        density[solver] = _final_density(directory)
+    assert density[Solver.HLLE].shape == density[Solver.HLLD].shape
+    assert (density[Solver.HLLE] != density[Solver.HLLD]).any(), "hlle and hlld left the same density"

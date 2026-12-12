@@ -1001,6 +1001,25 @@ impl Solver {
         }
     }
 
+    /// the refusal of this solver for a magnetized relativistic gas on the curved spacetime
+    /// `spacetime`, `None` when its flux is built there. the magnetized flux on a curved
+    /// background is the HLLE fan of the valencia state or the five-wave HLLD fan solved in the
+    /// orthonormal frame of the normal observer, with the light-cone rusanov fan as the
+    /// first-order fallback; the contact-resolving star state of HLLC is built on a flat
+    /// background. the frontend validation and the flux sweep both refuse through this text.
+    pub fn curved_magnetized_refusal(self, spacetime: impl std::fmt::Display) -> Option<String> {
+        match self {
+            Solver::Hlle | Solver::Hlld => None,
+            Solver::Hllc | Solver::HllcPlus => Some(format!(
+                "solver '{}' has no flux on the curved spacetime '{spacetime}': the magnetized \
+                 relativistic flux on a curved background is the HLLE fan of the valencia state \
+                 or the HLLD fan in the frame of the normal observer, and the contact-resolving \
+                 star state is built on a flat background. use solver = 'hlle' or 'hlld'",
+                self.config_name()
+            )),
+        }
+    }
+
     /// whether this solver is physically valid for `regime`. encodes the runtime `dispatch_flux`
     /// assert as a checkable predicate: HLLE is universal; HLLC resolves a contact wave but no
     /// magnetic structure (non-MHD only); HLLD is the MHD 5-wave solver (MHD only). this is the
@@ -1096,6 +1115,24 @@ mod solver_matrix_tests {
         }
         let names: Vec<&str> = Solver::ALL.iter().map(|s| s.config_name()).collect();
         assert_eq!(names, ["hlle", "hllc", "hllc_plus", "hlld"]);
+    }
+
+    // on a curved spacetime the magnetized relativistic gas carries the HLLE and HLLD fluxes;
+    // the contact-resolving solvers are refused in the words of the request
+    #[test]
+    fn the_curved_magnetized_flux_is_hlle_or_hlld_and_the_contact_solvers_are_refused_by_name() {
+        for solver in [Solver::Hlle, Solver::Hlld] {
+            assert_eq!(solver.curved_magnetized_refusal("schwarzschild_ks"), None);
+        }
+        for solver in [Solver::Hllc, Solver::HllcPlus] {
+            let refusal = solver.curved_magnetized_refusal("kerr_ks").expect("a refusal");
+            assert!(
+                refusal.contains(&format!("solver '{}'", solver.config_name()))
+                    && refusal.contains("has no flux on the curved spacetime 'kerr_ks'")
+                    && refusal.contains("use solver = 'hlle' or 'hlld'"),
+                "{refusal}"
+            );
+        }
     }
 
     #[test]

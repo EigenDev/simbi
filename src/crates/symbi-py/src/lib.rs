@@ -11769,6 +11769,14 @@ fn validate_run(cfg: &Config) -> Result<(), String> {
             return Err(refusal);
         }
     }
+    // the magnetized flux on a curved spacetime is baked for HLLE and HLLD (with the rusanov
+    // first-order fallback): a request for a contact-resolving solver is refused here, where the
+    // curved flux name carries no tag for it and would resolve to the HLLE kernel
+    if cfg.spacetime != "minkowski" && cfg.regime == "rmhd" {
+        if let Some(refusal) = cfg.solver.curved_magnetized_refusal(&cfg.spacetime) {
+            return Err(refusal);
+        }
+    }
     // bonded fragments ride the uni-grid cartesian newtonian/isothermal paths:
     // the per-fragment support-box dispatch plus the host bonded subcycle.
     // every other combination has no fragment step yet and must fail loud —

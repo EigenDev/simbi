@@ -252,13 +252,18 @@ fn curved_hydro_arms() -> Vec<CurvedArm> {
     use Spacetime::{KerrKS, SchwarzschildKS};
     vec![
         arm(1, Spherical, &[0], 1, SchwarzschildKS),
-        // the 2D spherical wedge carries the azimuthal momentum lift.
+        // the 2D spherical wedge with the in-plane velocity pair, and with the azimuthal
+        // momentum lift; the spinning hole carries the lift alone.
+        arm(2, Spherical, &[0, 1], 2, SchwarzschildKS),
         arm(2, Spherical, &[0, 1], 3, SchwarzschildKS),
         arm(2, Spherical, &[0, 1], 3, KerrKS),
         arm(2, Cartesian, &[0, 1], 2, SchwarzschildKS),
         arm(3, Cartesian, &[0, 1, 2], 3, SchwarzschildKS),
         arm(2, Cartesian, &[0, 1], 2, KerrKS),
         arm(3, Cartesian, &[0, 1, 2], 3, KerrKS),
+        // the (R, phi) equatorial disk with its velocity pair and the (R, z) meridional plane
+        // with the azimuthal momentum lift.
+        arm(2, Cylindrical, &[0, 1], 2, SchwarzschildKS),
         arm(2, Cylindrical, &[0, 2], 3, SchwarzschildKS),
         arm(3, Cylindrical, &[0, 1, 2], 3, SchwarzschildKS),
         arm(3, Cylindrical, &[0, 1, 2], 3, KerrKS),
@@ -434,7 +439,7 @@ fn every_curved_gas_flux_is_baked_for_the_admitted_solver_and_absent_for_the_ref
     }
     // hlle is admitted and hllc and hllc+ are refused on each sweep of each arm
     assert_eq!((admitted, refused), (sweeps, 2 * sweeps), "the solver matrix moved under this gate");
-    assert!(arms.len() >= 10 && sweeps >= 23, "the curved gas arms shrank to {} arms and {sweeps} sweeps", arms.len());
+    assert!(arms.len() >= 12 && sweeps >= 27, "the curved gas arms shrank to {} arms and {sweeps} sweeps", arms.len());
     assert!(
         missing.is_empty(),
         "{} curved gas flux kernel(s) an admitted request needs are absent:\n  {}",
@@ -796,3 +801,58 @@ fn every_viscous_kernel_an_admitted_run_requests_is_emitted() {
     assert_eq!(missing, refused, "the viscous kernels without a registry entry are other than the two the run validation refuses");
 }
 
+
+// the curved magnetized flux. a curved rmhd configuration is checked against
+// `Solver::curved_magnetized_refusal`, so every solver it admits needs its flux, and the rusanov
+// fallback, baked on every curved magnetized arm. the curved flux name carries the tag "" for
+// HLLE and "_hlld" for HLLD; a solver the flat matrix accepts and the curved admission refuses
+// must have no kernel under its own flat suffix there, which is the registry fact the refusal
+// states.
+#[test]
+fn every_curved_magnetized_flux_is_baked_for_the_admitted_solvers_and_absent_for_the_refused_one() {
+    use symbi_sim::substrate_seam::{RegimeKind, Solver};
+
+    let (mut missing, mut present) = (Vec::new(), Vec::new());
+    let (mut admitted, mut refused) = (0usize, 0usize);
+    let arms = curved_mhd_arms();
+    let sweeps: usize = arms.iter().map(|a| a.dims).sum();
+    for a in &arms {
+        let chart = mhd_geom_suffix(a.coords, a.axes);
+        let st = spacetime_slug(a.spacetime);
+        let dims = a.dims;
+        for dir in 0..dims {
+            let name = |solver: &str| format!("rmhd_face_flux{solver}{chart}{st}_{dims}d_{dir}");
+            assert_family(&mut missing, name("_rusanov"));
+            for &solver in Solver::ALL {
+                if !solver.valid_for(RegimeKind::Rmhd) {
+                    continue;
+                }
+                let flux = name(solver.kernel_suffix());
+                if solver.curved_magnetized_refusal(st).is_none() {
+                    admitted += 1;
+                    assert_family(&mut missing, flux);
+                } else {
+                    refused += 1;
+                    if kernel_exists(&flux) {
+                        present.push(flux);
+                    }
+                }
+            }
+        }
+    }
+    // hlle and hlld are admitted and hllc is refused on each sweep of each arm
+    assert_eq!((admitted, refused), (2 * sweeps, sweeps), "the solver matrix moved under this gate");
+    assert!(arms.len() >= 6 && sweeps >= 13, "the curved magnetized arms shrank to {} arms and {sweeps} sweeps", arms.len());
+    assert!(
+        missing.is_empty(),
+        "{} curved magnetized flux kernel(s) an admitted request needs are absent:\n  {}",
+        missing.len(),
+        missing.join("\n  ")
+    );
+    assert!(
+        present.is_empty(),
+        "{} curved magnetized flux kernel(s) exist for a solver the admission refuses:\n  {}",
+        present.len(),
+        present.join("\n  ")
+    );
+}

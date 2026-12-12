@@ -534,12 +534,20 @@ where
 
     /// the face-flux kernel the production sweep runs for `dir` under the configured solver.
     fn face_flux_kernel(&self, sim: &FieldStore<D, 3, Mem, Sc>, dir: usize) -> String {
-        let gr_solver = if matches!(self.solver, Solver::Hlld) {
-            "_hlld"
-        } else {
-            ""
-        };
-        Self::flux_kernel_name(sim, dir, self.solver.kernel_suffix(), gr_solver)
+        Self::flux_kernel_name(sim, dir, self.solver.kernel_suffix(), self.curved_solver_tag(sim))
+    }
+
+    /// the solver tag of the curved flux family for the configured solver: "" for HLLE and
+    /// "_hlld" for HLLD, the two fans baked on a curved background. on a curved spacetime any
+    /// other solver refuses here by name, ahead of the kernel lookup; the tag is unread on a
+    /// flat background, where the flat suffix selects the flux.
+    fn curved_solver_tag(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> &'static str {
+        if !spacetime_slug(sim.geom.spacetime).is_empty() {
+            if let Some(refusal) = self.solver.curved_magnetized_refusal(symbi_sim::checkpoint::spacetime_name(sim.geom.spacetime)) {
+                panic!("{refusal}");
+            }
+        }
+        if matches!(self.solver, Solver::Hlld) { "_hlld" } else { "" }
     }
 
     /// the flux sweep, parameterized by the flat solver suffix, the GR HLLD toggle, and the slope
@@ -997,12 +1005,7 @@ where
 
     fn flux(&self, sim: &FieldStore<D, 3, Mem, Sc>, dir: usize) {
         // the production sweep: the configured solver + slope limiter.
-        let gr_solver = if matches!(self.solver, Solver::Hlld) {
-            "_hlld"
-        } else {
-            ""
-        };
-        self.flux_impl(sim, dir, self.solver.kernel_suffix(), gr_solver, self.theta);
+        self.flux_impl(sim, dir, self.solver.kernel_suffix(), self.curved_solver_tag(sim), self.theta);
     }
 
     fn snapshot_stage_faces(&self, sim: &FieldStore<D, 3, Mem, Sc>) {
