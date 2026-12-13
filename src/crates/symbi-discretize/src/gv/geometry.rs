@@ -734,6 +734,26 @@ pub(crate) fn oop_curl_geometry_sph_rtheta_gv<'t>(
     }
 }
 
+/// the transverse induction divergence geometry for the flat spherical radial line: at the
+/// equator the radial part of both `(curl E)_theta` and `(curl E)_phi` is `(1/r) d_r(r E)`,
+/// so each transverse physical component obeys `d_t(r B_t) + d_r(r F^r) = 0` on the measure
+/// `r dr`: face weight r_face, volume `r_c dr` with the arithmetic midpoint r_c — exact, the
+/// r-weight is linear in r.
+pub(crate) fn oop_curl_geometry_sph_r_gv<'t>(
+    cx: TraceCx<'t>,
+    spacing: &[Spacing],
+) -> CellGeometryGv<'t> {
+    let (lo, hi, width) = gv_faces(cx, spacing, 1);
+    let r_c = (lo[0] + hi[0]) * Gv::from_f64(0.5);
+    CellGeometryGv {
+        inv_volume: Gv::ONE / (r_c * width[0]),
+        area_lo: vec![lo[0]],
+        area_hi: vec![hi[0]],
+        centroid: vec![r_c],
+        connection: vec![r_c],
+    }
+}
+
 // cartesian: V = prod(width); A_dir = prod_{j!=dir}(width); centroid = arithmetic mid.
 fn cartesian_geometry_gv<'t>(
     lo: &[Gv<'t>],

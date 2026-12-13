@@ -1,14 +1,14 @@
 // =============================================================================
-// mhd_radial_line_forces.rs
+// mhd_radial_line_waves_and_forces.rs
 //
 // the magnetized gas on the radial line of the cylindrical chart (r, phi, z)
 // and of the spherical chart (r, theta, phi) at the equator: one grid axis,
 // three vector components, the radial field on the faces and the two
-// transverse components at cell centers. each closure runs the same set of
-// closed-form fields on the annulus 1 <= r <= 2 from gas at rest:
-// newtonian ideal gas, newtonian isothermal gas, special-relativistic ideal
-// gas.
+// transverse components at cell centers, on 1 <= r <= 2 with open ends. the
+// closures are the newtonian ideal gas, the newtonian isothermal gas and the
+// special-relativistic ideal gas.
 //
+// forces on gas at rest.
 // a transverse field B_t(r) acts on gas at rest with the radial force density
 //   f = -d_r (p + B_t^2 / 2) - h B_t^2 / r,
 // h = 1 for a component whose field lines curve about the axis or the center
@@ -31,9 +31,29 @@
 // untouched.
 //
 // with the magnetic part of the geometric momentum source scaled by 1.02 the
-// hoop acceleration is 2.0e-2 off on every chart and closure. the gas stays
-// at rest or barely moves, so the induction flux of the transverse components
-// is outside this claim.
+// hoop acceleration is 2.0e-2 off on every chart and closure.
+//
+// alfven pulses along the divergence-free radial field B_r = B / r^n, n = 1
+// on the cylindrical line and 2 on the spherical one, in gas at rest under
+// uniform pressure. a transverse pair (b, v) obeys, to first order, with the
+// inertia I(r) of the gas (rho, or w + B_r^2 for the relativistic closure),
+//   cylindrical z:    d_t b = (B / r) d_r v,          I d_t v = (B / r) d_r b
+//   cylindrical phi:  d_t b = B d_r (v / r),          I d_t v = (B / r^2) d_r (r b)
+//   spherical t:      d_t b = (B / r) d_r (v / r),    I d_t v = (B / r^3) d_r (r b)
+// (t either theta or phi at the equator). with a = 1 for the first and a = r
+// for the others, the pair (a b, v / a) obeys the wave equation with the one
+// speed c = B / sqrt(I_0) in the coordinate xi = r^2 / 2, ln r, r when the
+// inertia is I_0, I_0 / r^4, I_0 / r^4: every profile a b = f(xi -+ c t),
+// v / a = -+ f / sqrt(I_0) is a solution. the density carries the inertia
+// profile; the isothermal gas, whose uniform pressure fixes a uniform
+// density, runs the cylindrical z pulse alone.
+// - a gaussian pulse of amplitude 1e-6 is carried a fixed distance in xi,
+//   outward and inward; its signed speed is read from the centroid of the
+//   field and of the velocity, with its amplitude and its l1 error against
+//   the exact profile, on 128, 256 and 512 cells
+// - the pulse moves the cell-centered transverse field through its induction
+//   flux and the gas through the term B_n B_t of the momentum flux and the
+//   geometric source
 //
 // the line dispatches the face flux `{regime}_face_flux{solver}_1d_0`, the
 // gas update `{regime}_godunov_stage_{cyl,sph}_1d` with the geometric source,
@@ -340,6 +360,193 @@ fn check(closure: Closure, chart: Chart) {
             }
         }
     }
+}
+
+const EPS: f64 = 1.0e-6;
+
+/// a transverse polarization on a radial line
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mode {
+    CylindricalAxial,
+    CylindricalAzimuthal,
+    /// the spherical line's theta (1) or phi (2) component
+    Spherical(usize),
+}
+
+impl Mode {
+    fn chart(self) -> Chart {
+        if let Mode::Spherical(_) = self { Chart::Spherical } else { Chart::Cylindrical }
+    }
+
+    fn component(self) -> usize {
+        match self {
+            Mode::CylindricalAxial => 2,
+            Mode::CylindricalAzimuthal => 1,
+            Mode::Spherical(component) => component,
+        }
+    }
+
+    /// the coordinate the pulse moves along at one speed
+    fn xi(self, r: f64) -> f64 {
+        match self {
+            Mode::CylindricalAxial => 0.5 * r * r,
+            Mode::CylindricalAzimuthal => r.ln(),
+            Mode::Spherical(_) => r,
+        }
+    }
+
+    /// d xi / d r
+    fn slope(self, r: f64) -> f64 {
+        match self {
+            Mode::CylindricalAxial => r,
+            Mode::CylindricalAzimuthal => 1.0 / r,
+            Mode::Spherical(_) => 1.0,
+        }
+    }
+
+    /// the factor a: a b and v / a keep their profile
+    fn lever(self, r: f64) -> f64 {
+        if self == Mode::CylindricalAxial { 1.0 } else { r }
+    }
+
+    /// the inertia profile over I_0
+    fn inertia_profile(self, r: f64) -> f64 {
+        if self == Mode::CylindricalAxial { 1.0 } else { r.powi(-4) }
+    }
+
+    /// the pulse's starting place in xi, its width and the distance it is carried
+    fn pulse(self) -> (f64, f64, f64) {
+        match self {
+            Mode::CylindricalAxial => (1.25, 0.06, 0.3),
+            Mode::CylindricalAzimuthal => (0.4, 0.03, 0.15),
+            Mode::Spherical(_) => (1.5, 0.05, 0.25),
+        }
+    }
+}
+
+/// the radial field strength B, the inertia I_0 and the uniform pressure of a closure's medium
+fn medium(closure: Closure) -> (f64, f64, f64) {
+    match closure {
+        Closure::Ideal => (1.0, 1.0, 0.5),
+        Closure::Isothermal => (1.0, 1.0, CS * CS),
+        Closure::Relativistic => (1.0, 8.0, 0.05),
+    }
+}
+
+/// the pulse speed in xi
+fn pulse_speed(closure: Closure) -> f64 {
+    let (b, i0, _) = medium(closure);
+    b / i0.sqrt()
+}
+
+/// the exact pulse of a mode running toward `sign` r, at radius `r` and time `t`
+fn pulse_at(closure: Closure, mode: Mode, sign: f64, r: f64, t: f64) -> Row {
+    let (b, i0, p) = medium(closure);
+    let (start, width, _) = mode.pulse();
+    let radial = b / r.powi(mode.chart().radial_power());
+    let inertia = i0 * mode.inertia_profile(r);
+    let rho = if closure == Closure::Relativistic { inertia - radial * radial - GAMMA * p / (GAMMA - 1.0) } else { inertia };
+    let profile = EPS * (-((mode.xi(r) - start - sign * pulse_speed(closure) * t) / width).powi(2)).exp();
+    let mut w: Row = [rho, 0.0, 0.0, 0.0, p, radial, 0.0, 0.0];
+    w[5 + mode.component()] = profile / mode.lever(r);
+    w[1 + mode.component()] = -sign * profile * mode.lever(r) / i0.sqrt();
+    w
+}
+
+#[derive(Debug)]
+struct Waved {
+    /// the departure of the signed speed from the exact one, over it, from the centroid in xi
+    /// of the field and of the velocity
+    speed_off: [f64; 2],
+    /// the largest a b and v sqrt(I_0) / a over the starting amplitude
+    amplitude: [f64; 2],
+    /// the l1 error of a b and v sqrt(I_0) / a in xi over the l1 norm of the exact pulse
+    l1: f64,
+    /// the largest size of the other transverse component of the field and of the velocity,
+    /// over the amplitude
+    stray: f64,
+}
+
+/// one pulse carried its distance on `nr` cells
+fn waved(closure: Closure, mode: Mode, sign: f64, nr: usize, solver: Solver) -> Waved {
+    let (_, i0, _) = medium(closure);
+    let (start, _, travel) = mode.pulse();
+    let (c, component, other) = (sign * pulse_speed(closure), mode.component(), 3 - mode.component());
+    let t = travel / c.abs();
+    let density = (0..=100).map(|ii| pulse_at(closure, mode, sign, 1.0 + 0.01 * ii as f64, 0.0)[0]).fold(f64::INFINITY, f64::min);
+    assert!(density > 0.05, "the medium keeps a positive density: {density}");
+    let (rows, faces) = line(closure, mode.chart(), nr, t, solver, move |r| pulse_at(closure, mode, sign, r, 0.0));
+    assert!(faces == 0.0, "a radial face value moved by {faces}");
+    let mut out = Waved { speed_off: [0.0; 2], amplitude: [0.0; 2], l1: 0.0, stray: 0.0 };
+    // sums over the cells in the measure d xi: the pulse's weight, its first moment, and the
+    // l1 error and norm
+    let (mut weight, mut moment, mut error, mut norm) = ([0.0; 2], [0.0; 2], 0.0, 0.0);
+    for (r, w) in rows {
+        let (lever, measure, exact) = (mode.lever(r), mode.slope(r), pulse_at(closure, mode, sign, r, t));
+        // a b, and v sqrt(I_0) / a with the sign that makes it the same profile
+        let read = |w: &Row| [w[5 + component] * lever, -sign * w[1 + component] * i0.sqrt() / lever];
+        let (got, want) = (read(&w), read(&exact));
+        for kk in 0..2 {
+            weight[kk] += got[kk] * got[kk] * measure;
+            moment[kk] += got[kk] * got[kk] * measure * mode.xi(r);
+            out.amplitude[kk] = out.amplitude[kk].max(got[kk].abs() / EPS);
+            error += (got[kk] - want[kk]).abs() * measure;
+            norm += want[kk].abs() * measure;
+        }
+        out.stray = out.stray.max(w[5 + other].abs().max(w[1 + other].abs()) / EPS);
+    }
+    for kk in 0..2 {
+        out.speed_off[kk] = ((moment[kk] / weight[kk] - start) / t - c) / c;
+    }
+    out.l1 = error / norm;
+    out
+}
+
+/// the modes a closure's medium admits
+fn modes(closure: Closure) -> &'static [Mode] {
+    if closure == Closure::Isothermal { &[Mode::CylindricalAxial] } else { &[Mode::CylindricalAxial, Mode::CylindricalAzimuthal, Mode::Spherical(1), Mode::Spherical(2)] }
+}
+
+/// every pulse of a closure, outward and inward, under every solver it admits
+///
+/// the bounds sit above the largest departures measured over the closures, modes, directions
+/// and solvers: the signed speed 5.7e-3, 2.3e-3 and 6.3e-4 off on 128, 256 and 512 cells, the
+/// same from the field and from the velocity to within 1e-3; the amplitude 0.834, 0.937 and
+/// 0.978 at least; the l1 error 9.4e-3 on 512 cells, falling 3.1 times or more from 128 to
+/// 256 and 3.4 or more from 256 to 512. the other transverse component stays at zero. with
+/// the gas divergence in place of the curl of a curved component the pulse keeps its speed
+/// and changes its amplitude as r^(-1/2), an l1 error of 0.14 to 0.17 on every grid
+fn check_waves(closure: Closure) {
+    for &solver in closure.solvers() {
+        for &mode in modes(closure) {
+            for sign in [1.0, -1.0] {
+                let label = format!("{closure:?} {solver:?} {mode:?} toward {sign:+}");
+                let runs = [128, 256, 512].map(|nr| waved(closure, mode, sign, nr, solver));
+                println!("{label}\n  128: {:?}\n  256: {:?}\n  512: {:?}", runs[0], runs[1], runs[2]);
+                for (m, off, kept) in [(&runs[0], 8.0e-3, 0.82), (&runs[1], 3.0e-3, 0.93), (&runs[2], 9.0e-4, 0.975)] {
+                    assert!(m.speed_off.iter().all(|x| x.abs() < off), "{label}: signed speed off by {:?} from the field and the velocity", m.speed_off);
+                    assert!(m.amplitude.iter().all(|&x| x > kept && x < 1.0 + 1.0e-6), "{label}: amplitudes {:?}", m.amplitude);
+                    assert!(m.stray < 1.0e-12, "{label}: the other transverse component reaches {} of the amplitude", m.stray);
+                }
+                assert!(runs[2].l1 < 0.011 && runs[0].l1 > 3.0 * runs[1].l1 && runs[1].l1 > 3.3 * runs[2].l1, "{label}: l1 errors {}, {}, {}", runs[0].l1, runs[1].l1, runs[2].l1);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_newtonian_ideal_gas_carries_alfven_pulses_along_the_radial_lines() {
+    check_waves(Closure::Ideal);
+}
+
+#[test]
+fn the_isothermal_gas_carries_the_axial_alfven_pulse_along_the_cylindrical_line() {
+    check_waves(Closure::Isothermal);
+}
+
+#[test]
+fn the_relativistic_gas_carries_alfven_pulses_along_the_radial_lines() {
+    check_waves(Closure::Relativistic);
 }
 
 #[test]

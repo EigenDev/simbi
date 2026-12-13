@@ -21,6 +21,11 @@
 // every curved chart, B being contravariant. the lapse witness is measure-free: the det-g-flat covariant measure is
 // M-independent, so update(M)/update(0) must equal alpha(centroid) exactly.
 //
+// flat radial lines (axes [0]), both transverse components cell-centered:
+//   - cylindrical: B_phi takes the metric-free d_r; B_z takes (1/r) d_r (r F), the gas divergence.
+//   - spherical, at the equator: B_theta and B_phi both take (1/r) d_r (r F); the gas r^2
+//     measure would inject a spurious -F^r/r.
+//
 // the in-plane components (CT-evolved, so CT owns their writes) and the r-phi disk (out-of-plane
 // z, where the area-weighting is the correct z-curl) are exercised by the rotor + GPU gates in the
 // symbi crate.
@@ -231,6 +236,72 @@ fn sph_rtheta_out_of_plane_bphi_uses_curl_weighted_divergence() {
                 dev < 1e-13,
                 "sph r-theta B_phi changed under a UNIFORM theta flux at ({i},{j}) \
                  (dev={dev:e}) — the sin(theta) face weights inject a spurious cot(theta)/r drive"
+            );
+        }
+    }
+}
+
+/// the euler cell-B predictor on a radial line of `MR` cells (axes [0], three components) with
+/// uniform B0 in every component and the uniform radial induction flux `CFLUX` of every
+/// component; returns the updated transverse components 1 and 2
+fn run_radial_line(coords: Coords) -> [Vec<f64>; 2] {
+    let mut run = KernelRun::new(rmhd_bcell_godunov_euler_gv(
+        coords,
+        Spacetime::Minkowski,
+        &[Spacing::Uniform; 1],
+        1,
+        3,
+        &[0],
+    ))
+    .grid([MR])
+    .compute_window([0], [MR - 1]);
+    for c in 0..3usize {
+        run = run.field_with(&format!("bc_{c}"), move |_| B0);
+        run = run.field_with(&format!("bf_0_{c}"), move |_| CFLUX);
+    }
+    let out = run.scalars(&[("dt", DT), ("x_lo_0", R0), ("dx_0", DR)]).run();
+    [out.values("bc_1_new").to_vec(), out.values("bc_2_new").to_vec()]
+}
+
+#[test]
+fn cyl_radial_line_takes_the_curl_of_each_transverse_component() {
+    // flat cylindrical radial line, physical storage, both transverse components cell-centered:
+    // (curl E)_phi = d_z E_r - d_r E_z carries unit lame factors, so d_t B_phi = -d_r F^r;
+    // (curl E)_z = (1/r) d_r (r E_phi), so d_t B_z = -(1/r) d_r (r F^r), the gas divergence.
+    let [bphi, bz] = run_radial_line(Coords::Cylindrical);
+    for i in 0..MR - 1 {
+        let r_c = R0 + (i as f64 + 0.5) * DR;
+        assert!(
+            (bphi[i] - B0).abs() < 1e-13,
+            "cyl line B_phi changed under a uniform radial flux at {i}: {} against {B0}; the \
+             area-weighted divergence gives B0 - dt*C/r_c",
+            bphi[i]
+        );
+        let expected = B0 - DT * CFLUX / r_c;
+        assert!(
+            (bz[i] - expected).abs() < 1e-13,
+            "cyl line B_z radial-flux update at {i}: got {}, want {expected} (B0 - dt*C/r_c)",
+            bz[i]
+        );
+    }
+}
+
+#[test]
+fn sph_radial_line_takes_the_curl_of_each_transverse_component() {
+    // flat spherical radial line at the equator, physical storage: (curl E)_theta and
+    // (curl E)_phi both carry the radial term (1/r) d_r (r E), so d_t B_t = -(1/r) d_r (r F^r)
+    // for t = theta, phi; the r-weight is linear, so the midpoint form B0 - dt*C/r_c is exact.
+    // the gas r^2 measure gives about B0 - 2 dt*C/r_c.
+    let updated = run_radial_line(Coords::Spherical);
+    for (name, got) in ["B_theta", "B_phi"].iter().zip(&updated) {
+        for i in 0..MR - 1 {
+            let r_c = R0 + (i as f64 + 0.5) * DR;
+            let expected = B0 - DT * CFLUX / r_c;
+            assert!(
+                (got[i] - expected).abs() < 1e-13,
+                "sph line {name} radial-flux update at {i}: got {}, want {expected} \
+                 (B0 - dt*C/r_c)",
+                got[i]
             );
         }
     }

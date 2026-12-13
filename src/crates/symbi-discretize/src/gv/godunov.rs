@@ -1664,28 +1664,35 @@ fn bcell_flux_div_plain_gv<'t>(
     div.unwrap()
 }
 
-/// the divergence operator for the out-of-plane B component (the one whose coordinate lies outside
+/// the divergence operator for an out-of-plane B component (one whose coordinate lies outside
 /// `axes`) on a flat background, where the stored component is physical (orthonormal) and its
-/// induction curl is `d_t B_c = -(1/(h1 h2))[d_1(h2 F^1) + d_2(h1 F^2)]` over the in-plane lame
-/// factors — which only sometimes coincides with the gas area-weighted divergence.
+/// induction curl is `d_t B_c = -(1/(h1 h2))[d_1(h2 F^1) + d_2(h1 F^2)]` over the lame factors
+/// of the two other coordinates — which only sometimes coincides with the gas area-weighted
+/// divergence.
 enum OopDiv<'t> {
-    /// in-plane lame factors are both 1 (cyl r-z: (curl E)_phi = d_z E_r - d_r E_z), so the
-    /// operator is the plain unweighted divergence; the gas h_phi = r cell volume would inject
-    /// a spurious F_r/r source.
+    /// the other two lame factors are both 1 (cylindrical B_phi: (curl E)_phi = d_z E_r -
+    /// d_r E_z), so the operator is the plain unweighted divergence; the gas h_phi = r cell
+    /// volume would inject a spurious F_r/r source.
     Plain,
-    /// a non-unit in-plane lame factor rides the curl as a face weight (sph r-theta: h_theta =
-    /// r, so `d_t B_phi = -(1/r)[d_r(r F^r) + d_theta F^theta]`); the gas r^2 sin(theta)
-    /// measure would inject spurious `-F^r/r - cot(theta) F^theta/r` sources.
+    /// a non-unit lame factor rides the curl as a face weight (spherical: h_theta = r, so
+    /// `d_t B_phi = -(1/r)[d_r(r F^r) + d_theta F^theta]`, and the radial part of
+    /// `d_t B_theta` is the same `-(1/r) d_r(r F^r)`); the gas r^2 sin(theta) measure would
+    /// inject spurious `-F^r/r - cot(theta) F^theta/r` sources.
     Curl(CellGeometryGv<'t>),
 }
 
-/// the out-of-plane B component and its curl divergence for a flat (physical-component) plane:
+/// the out-of-plane B components whose curl divergence differs from the gas divergence on a
+/// flat (physical-component) chart, each with its operator:
 /// - cyl r-z (axes [0,2]) -> B_phi (comp 1), metric-free (Plain).
 /// - sph r-theta (axes [0,1]) -> B_phi (comp 2), the (r, 1)-weighted curl on the r dr dtheta
 ///   measure (Curl).
+/// - cyl radial line (axes [0]) -> B_phi (comp 1), metric-free (Plain); B_z keeps the gas
+///   divergence, its z-curl `(1/r) d_r(r F^r)` being the r-measure divergence.
+/// - sph radial line (axes [0]) -> B_theta and B_phi (comps 1, 2), the r-weighted curl
+///   `(1/r) d_r(r F^r)` on the r dr measure (Curl).
 /// - cyl r-phi (axes [0,1]) -> B_z: the z-curl `(1/R)[d_R(R F^R) + d_phi F^phi]` is the gas
-///   R-measure divergence -> None (the gas path is already the curl).
-/// - cartesian / fully-gridded (3D): None (plain == gas, or the out-of-plane set is empty).
+///   R-measure divergence -> empty (the gas path is already the curl).
+/// - cartesian / fully-gridded (3D): empty (plain == gas, or the out-of-plane set is empty).
 /// on a curved spacetime every component takes the covariant law: B is stored
 /// contravariant and obeys the densitized conservation `d_t(sqrt(gamma) B^i) + d_j(alpha
 /// sqrt(gamma) G^j) = 0` — the covariant area-weighted divergence with the lapse weight.
@@ -1695,19 +1702,22 @@ fn flat_oop_divergence<'t>(
     spacing: &[Spacing],
     axes: &[usize],
     ncomp: usize,
-) -> Option<(usize, OopDiv<'t>)> {
+) -> Vec<(usize, OopDiv<'t>)> {
     match (coords, axes) {
-        (Coords::Cylindrical, [0, 2]) if ncomp > 1 => Some((1, OopDiv::Plain)),
-        (Coords::Spherical, [0, 1]) if ncomp > 2 => Some((
+        (Coords::Cylindrical, [0, 2] | [0]) if ncomp > 1 => vec![(1, OopDiv::Plain)],
+        (Coords::Spherical, [0, 1]) if ncomp > 2 => vec![(
             2,
             OopDiv::Curl(oop_curl_geometry_sph_rtheta_gv(cx, spacing)),
-        )),
-        _ => None,
+        )],
+        (Coords::Spherical, [0]) => (1..ncomp)
+            .map(|c| (c, OopDiv::Curl(oop_curl_geometry_sph_r_gv(cx, spacing))))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
 /// the per-component induction-flux divergences for the cell-B predictor, GR-lapse-weighted.
-/// flat: the gas area-weighted divergence, except the out-of-plane component's curl operator
+/// flat: the gas area-weighted divergence, except the out-of-plane components' curl operators
 /// (`flat_oop_divergence`). curved: the covariant `alpha sqrt(gamma)` measure for every
 /// component, times the lapse `alpha(centroid)` — the same densitization contract as the gas
 /// godunov (the face kernel writes `G = F - (beta^n/alpha) U`, deferring one alpha to the
@@ -1725,7 +1735,7 @@ fn bcell_flux_divs_gv<'t>(
     let (geo, dx) = bcell_godunov_geom(cx, coords, spacetime, spacing, ndim, axes);
     let oop = match spacetime {
         Spacetime::Minkowski => flat_oop_divergence(cx, coords, spacing, axes, ncomp),
-        _ => None,
+        _ => Vec::new(),
     };
     // coordinate-indexed cell centroid for the lapse alpha(x) (matching the gas godunov's
     // convention: gridded axes at their centroids, ungridded slots zero). the curved path
@@ -1747,14 +1757,12 @@ fn bcell_flux_divs_gv<'t>(
     comps
         .iter()
         .map(|&c| {
-            let div = match &oop {
-                Some((co, OopDiv::Plain)) if c == *co => {
-                    bcell_flux_div_plain_gv(cx, c, ndim, spacing)
-                }
-                Some((co, OopDiv::Curl(g))) if c == *co => {
+            let div = match oop.iter().find(|(co, _)| *co == c) {
+                Some((_, OopDiv::Plain)) => bcell_flux_div_plain_gv(cx, c, ndim, spacing),
+                Some((_, OopDiv::Curl(g))) => {
                     bcell_flux_div_gv(cx, c, ndim, &Some(g.clone()), &dx)
                 }
-                _ => bcell_flux_div_gv(cx, c, ndim, &geo, &dx),
+                None => bcell_flux_div_gv(cx, c, ndim, &geo, &dx),
             };
             match lapse {
                 Some(a) => a * div,
