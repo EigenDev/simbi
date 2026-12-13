@@ -55,10 +55,12 @@
 //   flux and the gas through the term B_n B_t of the momentum flux and the
 //   geometric source
 //
-// the line dispatches the face flux `{regime}_face_flux{solver}_1d_0`, the
-// gas update `{regime}_godunov_stage_{cyl,sph}_1d` with the geometric source,
-// and the flux-divergence update `rmhd_bcell_godunov_rk2_{cyl,sph}_1d` of the
-// two cell-centered components.
+// the kernel names the radial-line layouts compose are baked: the face flux
+// `{regime}_face_flux{solver}_1d_0`, the gas update
+// `{regime}_godunov_stage_{cyl,sph}_1d` with the geometric source, and the
+// flux-divergence update `rmhd_bcell_godunov_rk2_{cyl,sph}_1d` of the two
+// cell-centered components. every radial face of every run is finite and
+// bitwise equal to its seeded value at the end.
 //
 // run: cargo test -p symbi --test mhd_radial_line_forces
 // =============================================================================
@@ -214,10 +216,11 @@ impl Case {
 }
 
 /// the cell radii and states of the radial line of `$regime` on a chart after a time `t`
-/// from the state `at(r)`, together with the largest change of a radial face value
+/// from the state `at(r)`; every radial face, the outer one included, is checked finite and
+/// bitwise equal to its seeded value
 macro_rules! line_runner {
     ($name:ident, $regime:expr, $regime_ty:ty, $eos_ty:ty, $eos:expr, $param:expr, $kernels:ident, $prim:expr, $has_pressure:literal) => {
-        fn $name<M>(chart: M, nr: usize, t: f64, solver: Solver, at: impl Fn(f64) -> Row + Copy + Send + Sync + 'static) -> (Vec<(f64, Row)>, f64)
+        fn $name<M>(chart: M, nr: usize, t: f64, solver: Solver, at: impl Fn(f64) -> Row + Copy + Send + Sync + 'static) -> Vec<(f64, Row)>
         where
             M: Metric<f64, 1> + Metric<f64, 3> + Copy + Send + Sync,
         {
@@ -234,18 +237,21 @@ macro_rules! line_runner {
                 .build();
             assert_eq!(sim.geom.axes, [0], "the line carries the radial component");
             let sub = $kernels::<HostMemory, f64, 1>::new($param, CFL, THETA, &sim.geom.allocated).with_solver(solver).expect("solver/regime mismatch");
-            let faces = |sim: &SimStateGeneric<$regime_ty, 1, 3, M, $eos_ty, CpuSpace, HostMemory>| -> Vec<f64> {
+            let faces = |sim: &SimStateGeneric<$regime_ty, 1, 3, M, $eos_ty, CpuSpace, HostMemory>| -> Vec<([isize; 1], f64)> {
                 let mhd = sim.fields.mhd.as_ref().expect("magnetized fields");
-                sim.geom.interior.extend(0, 0, 1).iter().map(|c| *mhd.bface[0].view().at(c)).collect()
+                sim.geom.interior.extend(0, 0, 1).iter().map(|c| (c, *mhd.bface[0].view().at(c))).collect()
             };
             let seeded = faces(&sim);
             evolve(&mut sim, &sub, t).expect("evolve failed");
             assert!((sim.time - t).abs() < 1.0e-12, "the run stopped at t = {} of {t}", sim.time);
             sub.c2p(&sim);
-            let moved = seeded.iter().zip(faces(&sim)).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+            let evolved = faces(&sim);
+            assert!(!seeded.is_empty() && seeded.len() == evolved.len(), "the line has radial faces");
+            for ((face, before), (_, after)) in seeded.iter().zip(&evolved) {
+                assert!(before.is_finite() && after.is_finite() && before.to_bits() == after.to_bits(), "the radial face {face:?} held {before:?} at the start and {after:?} at the end");
+            }
             let mhd = sim.fields.mhd.as_ref().expect("magnetized fields");
-            let rows = sim
-                .geom
+            sim.geom
                 .interior
                 .iter()
                 .map(|c| {
@@ -255,8 +261,7 @@ macro_rules! line_runner {
                     let p = if $has_pressure { *sim.fields.prim.pre_field().expect("prim.pre").view().at(c) } else { CS * CS * rho };
                     (sim.geom.cell_coord(c)[0], [rho, v[0], v[1], v[2], p, b[0], b[1], b[2]])
                 })
-                .collect();
-            (rows, moved)
+                .collect()
         }
     };
 }
@@ -273,7 +278,7 @@ line_runner!(ideal_line, NewtonianMhd, NewtonianMhd, IdealGas<f64>, IdealGas { g
 line_runner!(isothermal_line, IsothermalMhd, IsothermalMhd, Isothermal<f64>, Isothermal { cs: CS }, CS, IsothermalMhdSubstrateKernelSet, isothermal_prim, false);
 line_runner!(relativistic_line, Rmhd, Rmhd, IdealGas<f64>, IdealGas { gamma: GAMMA }, GAMMA, RmhdSubstrateKernelSet, ideal_prim, true);
 
-fn line(closure: Closure, chart: Chart, nr: usize, t: f64, solver: Solver, at: impl Fn(f64) -> Row + Copy + Send + Sync + 'static) -> (Vec<(f64, Row)>, f64) {
+fn line(closure: Closure, chart: Chart, nr: usize, t: f64, solver: Solver, at: impl Fn(f64) -> Row + Copy + Send + Sync + 'static) -> Vec<(f64, Row)> {
     match (closure, chart) {
         (Closure::Ideal, Chart::Cylindrical) => ideal_line(Cylindrical, nr, t, solver, at),
         (Closure::Ideal, Chart::Spherical) => ideal_line(Spherical, nr, t, solver, at),
@@ -291,8 +296,6 @@ struct Pushed {
     off: f64,
     /// the largest transverse speed over the same scale
     transverse: f64,
-    /// the largest change of a radial face value
-    faces: f64,
 }
 
 /// the gas of one case after `t` on `nr` cells, read at 1.3 < r < 1.7
@@ -301,8 +304,8 @@ fn pushed(closure: Closure, chart: Chart, case: Case, nr: usize, t: f64, solver:
     // the fastest signal of the seeded state bounds the reach of the open ends
     let fastest = (0..=100).map(|ii| closure.fastest(&at(1.0 + 0.01 * ii as f64))).fold(0.0, f64::max);
     assert!(0.3 > fastest * t + 0.1, "the open ends reach the cells read: {} in {t}", fastest * t);
-    let (rows, faces) = line(closure, chart, nr, t, solver, at);
-    let mut out = Pushed { off: 0.0, transverse: 0.0, faces };
+    let rows = line(closure, chart, nr, t, solver, at);
+    let mut out = Pushed { off: 0.0, transverse: 0.0 };
     let mut counted = 0;
     for (r, w) in rows {
         if r > 1.3 && r < 1.7 {
@@ -331,8 +334,8 @@ fn cases(chart: Chart) -> (Vec<Case>, Vec<Case>) {
 /// the accelerated gas moves at its predicted rate to 4.3e-5 of it on either grid; over
 /// t = 0.01 the response of the gas, which the grid leaves unchanged, is the larger part of
 /// that. each balance holds the gas to 7.7e-5 of either balanced force on 128 cells, 3.8 times
-/// less than on 64 or better. no transverse velocity and no change of a radial face value
-/// appear
+/// less than on 64 or better. no transverse velocity appears, and the runner compares every
+/// radial face with its seed
 fn check(closure: Closure, chart: Chart) {
     let (prefix, slug) = (closure.prefix(), chart.slug());
     let mut names = vec![format!("{prefix}_godunov_stage_{slug}_1d"), format!("rmhd_bcell_godunov_rk2_{slug}_1d")];
@@ -348,7 +351,7 @@ fn check(closure: Closure, chart: Chart) {
                 let got = pushed(closure, chart, case, nr, 0.01, solver);
                 println!("{label} {case:?} nr = {nr}: {got:?}");
                 assert!(got.off < 1.0e-4, "{label} {case:?}: the acceleration is off by {} of itself on {nr} cells", got.off);
-                assert!(got.transverse < 1.0e-12 && got.faces == 0.0, "{label} {case:?}: transverse speed {} and face change {}", got.transverse, got.faces);
+                assert!(got.transverse < 1.0e-12, "{label} {case:?}: transverse speed {}", got.transverse);
             }
         }
         for &case in &at_rest {
@@ -356,7 +359,7 @@ fn check(closure: Closure, chart: Chart) {
             println!("{label} {case:?}: {coarse:?} {fine:?}");
             assert!(fine.off < 1.0e-4 && coarse.off > 3.0 * fine.off, "{label} {case:?}: net force {} of the balanced forces on 64 cells and {} on 128", coarse.off, fine.off);
             for got in [&coarse, &fine] {
-                assert!(got.transverse < 1.0e-12 && got.faces == 0.0, "{label} {case:?}: transverse speed {} and face change {}", got.transverse, got.faces);
+                assert!(got.transverse < 1.0e-12, "{label} {case:?}: transverse speed {}", got.transverse);
             }
         }
     }
@@ -475,8 +478,7 @@ fn waved(closure: Closure, mode: Mode, sign: f64, nr: usize, solver: Solver) -> 
     let t = travel / c.abs();
     let density = (0..=100).map(|ii| pulse_at(closure, mode, sign, 1.0 + 0.01 * ii as f64, 0.0)[0]).fold(f64::INFINITY, f64::min);
     assert!(density > 0.05, "the medium keeps a positive density: {density}");
-    let (rows, faces) = line(closure, mode.chart(), nr, t, solver, move |r| pulse_at(closure, mode, sign, r, 0.0));
-    assert!(faces == 0.0, "a radial face value moved by {faces}");
+    let rows = line(closure, mode.chart(), nr, t, solver, move |r| pulse_at(closure, mode, sign, r, 0.0));
     let mut out = Waved { speed_off: [0.0; 2], amplitude: [0.0; 2], l1: 0.0, stray: 0.0 };
     // sums over the cells in the measure d xi: the pulse's weight, its first moment, and the
     // l1 error and norm

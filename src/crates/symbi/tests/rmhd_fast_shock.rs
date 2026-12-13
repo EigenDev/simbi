@@ -33,11 +33,12 @@
 //   about z, and the same states evolved under an adiabatic index 2% higher
 //   leave the shock off its place and the gas behind it off its state
 // - the same shock runs on the line, a grid of one axis with three vector
-//   components: the face flux of each solver along x (`rmhd_face_flux_1d_0`
-//   and its solver-suffixed forms), the gas update `rmhd_godunov_stage_1d` and
-//   the flux-divergence update `rmhd_bcell_godunov_rk2_1d` of B_y and B_z,
-//   which the line carries at cell centers; the line has no edge EMF and B_x
-//   keeps its value bitwise
+//   components, B_x on the x faces and B_y, B_z at cell centers. the kernel
+//   names that layout composes are baked: `rmhd_face_flux_1d_0` and its
+//   solver-suffixed forms, `rmhd_godunov_stage_1d`, and the flux-divergence
+//   update `rmhd_bcell_godunov_rk2_1d` of B_y and B_z
+// - every x face of every run, the high boundary face included, is finite
+//   and bitwise equal to its seeded value at the end
 // - on the line and on the plane, toward +x and toward -x, each solver is
 //   read on 200 and 400 cells at the same time against the exact step; the
 //   line and the plane agree to rounding, and the solvers give distinct
@@ -207,6 +208,24 @@ fn exact(x: f64, t: f64) -> Row {
     if x < X0 + SPEED * t { downstream() } else { UPSTREAM }
 }
 
+/// the staggered normal field on every physical x face, the high boundary face included
+fn x_faces<const D: usize>(sim: &Sim<D>) -> Vec<([isize; D], f64)>
+where
+    Cartesian: Metric<f64, D>,
+{
+    let mhd = sim.fields.mhd.as_ref().expect("magnetized fields");
+    sim.geom.interior.extend(0, 0, 1).iter().map(|c| (c, *mhd.bface[0].view().at(c))).collect()
+}
+
+/// every x face value is finite and bitwise the value it was seeded with
+fn assert_faces_hold<const D: usize>(seeded: &[([isize; D], f64)], evolved: &[([isize; D], f64)]) {
+    assert_eq!(seeded.len(), evolved.len(), "the two face lists cover the same faces");
+    assert!(!seeded.is_empty(), "the grid has x faces");
+    for ((face, before), (_, after)) in seeded.iter().zip(evolved) {
+        assert!(before.is_finite() && after.is_finite() && before.to_bits() == after.to_bits(), "the x face {face:?} held {before:?} at the start and {after:?} at the end");
+    }
+}
+
 /// the interior rows along x of the unit interval at `T_END`, from the step at `X0`, evolved
 /// under the adiabatic index `gamma` on the line (`D = 1`) or on the plane (`D = 2`, `NY`
 /// periodic rows, the first row returned); `leftward` runs the turned problem, whose shock
@@ -241,7 +260,11 @@ where
         .seed_faces(move |axis, x: [f64; D]| if axis == 0 { at(x[0])[5] } else { at(x[0])[6] })
         .build();
     let sub = RmhdSubstrateKernelSet::<HostMemory, f64, D>::new(gamma, CFL, THETA, &sim.geom.allocated).with_solver(solver).expect("solver/regime mismatch");
+    let seeded = x_faces(&sim);
     evolve(&mut sim, &sub, T_END).expect("evolve failed");
+    // the uniform normal field has no EMF difference to change it: on the line no edge exists,
+    // and on the plane the corner EMF is the same on every row
+    assert_faces_hold(&seeded, &x_faces(&sim));
     assert!((sim.time - T_END).abs() < 1.0e-12, "the run stopped at t = {} of {T_END}", sim.time);
     sub.c2p(&sim);
     let pre = sim.fields.prim.pre_field().expect("prim.pre");
@@ -453,9 +476,10 @@ fn hlld_carries_the_fast_shock_along_the_line() {
 }
 
 #[test]
-fn the_line_runs_its_own_flux_of_each_solver_and_agrees_with_the_plane() {
-    // the kernels a one-axis magnetized grid dispatches: the face flux of the solver along x,
-    // the gas update, and the flux-divergence update of the two cell-centered field components
+fn the_line_kernels_are_baked_the_solvers_differ_and_the_line_agrees_with_the_plane() {
+    // the kernels the one-axis layout names are baked: the face flux of each solver along x,
+    // the gas update, and the flux-divergence update of the two cell-centered field components.
+    // the registry answers by name; the profiles below show what the runs did
     for name in ["rmhd_face_flux_1d_0", "rmhd_face_flux_hllc_1d_0", "rmhd_face_flux_hlld_1d_0", "rmhd_godunov_stage_1d", "rmhd_bcell_godunov_rk2_1d"] {
         assert!(kernel_exists(name), "{name} is baked");
     }
@@ -468,7 +492,8 @@ fn the_line_runs_its_own_flux_of_each_solver_and_agrees_with_the_plane() {
         assert!(differ > 1.0e-4, "{:?} and {:?} give profiles {differ} apart", solvers[ii], solvers[jj]);
     }
     for (solver, line) in solvers.iter().zip(&lines) {
-        // the line has no edge to curl an EMF along: the normal field keeps its value
+        // the cell-centered normal component, the mean of its two faces, keeps its value;
+        // every run compares the faces themselves with their seeds
         assert!(line.iter().all(|w| w[5] == BN), "{solver:?}: B_x moved on the line");
         let plane = evolved::<2>(200, *solver, false, GAMMA);
         let differ = apart(line, &plane);
