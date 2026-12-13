@@ -572,6 +572,32 @@ fn hllc_rhd_body<S: Scalar, const D: usize>(
 /// the magnetized relativistic fan runs the Standard flavor, so a requested
 /// Fleischmann LM resolves to Standard. reads the pressure jump
 /// from the hydro half of the MHD primitive (`prim_l.hydro.pre`).
+///
+/// the flux returned at a face is one of four (`RmhdHllcBranch` names them):
+/// - the upwind physical flux, when the fan lies on one side of the face;
+/// - the three-wave flux of the null-field construction, when the normal field is
+///   within rounding of zero against the field strength;
+/// - the three-wave flux of the normal-field construction, when its intermediate state
+///   moves slower than light;
+/// - the two-wave HLL flux of the same face states and fan speeds otherwise.
+///
+/// the normal-field construction (Mignone & Bodo 2006) takes the transverse velocity of the
+/// intermediate state as `v_t = (B_t a_star - F[B_t]) / B_n` from the HLL state and flux.
+/// the HLL flux of the transverse field carries `a_l a_r (B_t,r - B_t,l) / (a_r - a_l)`, so
+/// for face states at rest `|v_t|` is `|a_l a_r| |B_t,r - B_t,l| / ((a_r - a_l) |B_n|)`: it
+/// passes the speed of light once the jump of the transverse field exceeds the normal field
+/// by the factor `(a_r - a_l) / |a_l a_r|`, as wherever the normal field is a rounding
+/// residue beside a tangential field. the transverse momentum flux carries
+/// `B_n (B_t (1 - a_star^2 - v_t^2) + v_t (a_star B_n + B_t . v_t))`. the part of `v_t`
+/// along `B_t` cancels there, which is why the construction joins the null-field one as
+/// `B_n -> 0` for a jump in the plane of the field; the part across `B_t` leaves
+/// `-B_n B_t v_perp^2`, which grows as the square of the jump over the normal field and has
+/// no limit as `B_n -> 0`. the test `1 - a_star^2 - v_t^2 > 0` keeps the three-wave flux
+/// where its intermediate state is a state of the gas, and bounds that term by `|B_n B_t|`,
+/// first order in the jump like the HLL diffusion. every other face with a normal field
+/// takes the HLL flux of the same face states, normal field and fan speeds. the choice is
+/// made once per face and applies to all components of the flux, the transverse-field flux
+/// read by constrained transport included.
 pub fn hllc_rmhd<S: Scalar, const D: usize>(
     regime: &Rmhd,
     eos: &impl EosFor<S, Adiabatic>,
@@ -586,6 +612,153 @@ pub fn hllc_rmhd<S: Scalar, const D: usize>(
     hllc_rmhd_body(regime, eos, prim_l, prim_r, nhat, vface)
 }
 
+/// the flux a relativistic magnetized HLLC request returns at one face.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RmhdHllcBranch {
+    /// the fan lies on one side of the face: the upwind physical flux.
+    Upwind,
+    /// the three-wave flux of the null-field construction.
+    NullField,
+    /// the three-wave flux of the normal-field construction.
+    NormalField,
+    /// the two-wave HLL flux: the intermediate state of the normal-field construction
+    /// moves at or above the speed of light.
+    Hll,
+}
+
+/// the branch `hllc_rmhd` takes for one pair of face states, evaluated on the host with the
+/// expressions of the flux itself. lets a test count how many faces of a run kept the
+/// three-wave flux.
+pub fn hllc_rmhd_branch<const D: usize>(
+    regime: &Rmhd,
+    eos: &impl EosFor<f64, Adiabatic>,
+    prim_l: &MhdPrim<f64, D>,
+    prim_r: &MhdPrim<f64, D>,
+    nhat: &Normalized<Physical<f64, D>>,
+    vface: f64,
+) -> RmhdHllcBranch {
+    let (a_l, a_r) = regime.extremal_speeds(eos, prim_l, prim_r, nhat);
+    if a_l >= vface || a_r <= vface {
+        return RmhdHllcBranch::Upwind;
+    }
+    let u_l = regime.to_conserved(eos, prim_l);
+    let u_r = regime.to_conserved(eos, prim_r);
+    let f_l = regime.to_flux(prim_l, nhat, eos);
+    let f_r = regime.to_flux(prim_r, nhat, eos);
+    let contact = rmhd_contact(&u_l, &u_r, &f_l, &f_r, a_l, a_r, prim_l, prim_r, nhat);
+    if contact.null_cond {
+        RmhdHllcBranch::NullField
+    } else if contact.star_admissible {
+        RmhdHllcBranch::NormalField
+    } else {
+        RmhdHllcBranch::Hll
+    }
+}
+
+/// the HLL state and flux of a face inside the fan, the contact speed, and the transverse
+/// velocity of the intermediate state of the normal-field construction.
+struct RmhdContact<S: Scalar, const D: usize> {
+    hll_state: MhdCons<S, D>,
+    hll_flux: MhdCons<S, D>,
+    /// normal field of the HLL state, continuous across the face.
+    bn: S,
+    /// the normal field where the normal-field construction applies, one on the null branch,
+    /// so both arms of a traced select divide by a nonzero value.
+    safe_bn: S,
+    /// transverse field of the HLL state and its flux.
+    bt_hll: Tensor<S, D>,
+    /// normal momentum flux and energy flux of the HLL flux.
+    fhllm: S,
+    fhlle: S,
+    /// the normal field is within rounding of zero against the field strength.
+    null_cond: S::Mask,
+    a_star: S,
+    /// `v_t = (B_t a_star - F[B_t]) / B_n` and `1 - a_star^2 - v_t^2`.
+    vtrans: Tensor<S, D>,
+    invg2: S,
+    /// the intermediate state is a state of the gas: the null branch, or `invg2 > 0`.
+    /// a NaN compares false.
+    star_admissible: S::Mask,
+}
+
+fn rmhd_contact<S: Scalar, const D: usize>(
+    u_l: &MhdCons<S, D>,
+    u_r: &MhdCons<S, D>,
+    f_l: &MhdCons<S, D>,
+    f_r: &MhdCons<S, D>,
+    a_l: S,
+    a_r: S,
+    prim_l: &MhdPrim<S, D>,
+    prim_r: &MhdPrim<S, D>,
+    nhat: &Normalized<Physical<S, D>>,
+) -> RmhdContact<S, D> {
+    let nhc = nhat.components();
+    // flat/orthonormal frame -> identity metric (bit-identical to euclidean .dot); this parameter
+    // is the seam a GR face metric enters through.
+    let metric = SpatialMetric::flat();
+    let inv = S::ONE / (a_r - a_l);
+
+    // HLL intermediate state + flux.
+    let hll_state = (*u_r * a_r - *u_l * a_l - *f_r + *f_l) * inv;
+    let hll_flux = (*f_l * a_r - *f_r * a_l + (*u_r - *u_l) * (a_l * a_r)) * inv;
+
+    // normal B from HLL state (continuous across the interface). B is contravariant B^i.
+    let bn = metric.contract_contra(&hll_state.mag, nhc);
+    let bt_hll = metric.project_transverse(&hll_state.mag, nhc);
+
+    let uhlld = hll_state.den;
+    let uhllm = hll_state.mom.dot(nhc); // conserved-momentum (covariant S_i . n^i) -> metric-free
+    let uhlle = hll_state.nrg + uhlld;
+
+    let fhllm = hll_flux.mom.dot(nhc); // momentum-flux . n -> metric-free (variance settled by C1)
+    let fhlle = hll_flux.nrg + hll_flux.den;
+    let ft_hll = metric.project_transverse(&hll_flux.mag, nhc); // transverse magnetic flux (contravariant)
+
+    // contact-wave quadratic: compute null-B and non-null-B
+    // coefficients in parallel, select via mask.
+    let b_scale = metric
+        .norm_sq_contra(&prim_l.mag)
+        .max(metric.norm_sq_contra(&prim_r.mag))
+        .sqrt();
+    let null_cond = bn.abs().cmp_le(S::from_f64(32.0 * f64::EPSILON) * b_scale);
+    let fdb = metric.contract_contra(&ft_hll, &bt_hll);
+    let bpsq = metric.norm_sq_contra(&bt_hll);
+    let fbpsq = metric.norm_sq_contra(&ft_hll);
+    let a_coeff = S::select(null_cond, fhlle, fhlle - fdb);
+    let b_coeff = S::select(null_cond, -(fhllm + uhlle), -(fhllm + uhlle) + bpsq + fbpsq);
+    let c_coeff = S::select(null_cond, uhllm, uhllm - fdb);
+
+    let disc = (b_coeff * b_coeff - S::FOUR * a_coeff * c_coeff).max(S::ZERO);
+    let sgn_b = S::select(b_coeff.cmp_ge(S::ZERO), S::ONE, -S::ONE);
+    let quad = S::from_f64(-0.5) * (b_coeff + sgn_b * disc.sqrt());
+    let quad_scale = b_coeff.abs().max(disc.sqrt());
+    let quad_ok = quad
+        .abs()
+        .cmp_gt(S::from_f64(32.0 * f64::EPSILON) * quad_scale);
+    let quad_divisor = S::select(quad_ok, quad, S::ONE);
+    let a_star = S::select(quad_ok, c_coeff / quad_divisor, S::ZERO);
+
+    let safe_bn = S::select(null_cond, S::ONE, bn);
+    let vtrans = (bt_hll.scale(a_star) - ft_hll).scale(S::ONE / safe_bn);
+    let invg2 = S::ONE - (a_star * a_star + metric.norm_sq_contra(&vtrans));
+    let star_admissible = S::select(null_cond, S::ONE, invg2).cmp_gt(S::ZERO);
+
+    RmhdContact {
+        hll_state,
+        hll_flux,
+        bn,
+        safe_bn,
+        bt_hll,
+        fhllm,
+        fhlle,
+        null_cond,
+        a_star,
+        vtrans,
+        invg2,
+        star_admissible,
+    }
+}
+
 /// the RMHD HLLC body, split out so the outer function can wrap it without re-emitting it.
 fn hllc_rmhd_body<S: Scalar, const D: usize>(
     regime: &Rmhd,
@@ -596,8 +769,6 @@ fn hllc_rmhd_body<S: Scalar, const D: usize>(
     vface: S,
 ) -> MhdCons<S, D> {
     let nhc = nhat.components();
-    // flat/orthonormal frame -> identity metric (bit-identical to euclidean .dot); this parameter
-    // is the seam a GR face metric enters through.
     let metric = SpatialMetric::flat();
     let u_l = regime.to_conserved(eos, prim_l);
     let u_r = regime.to_conserved(eos, prim_r);
@@ -613,52 +784,20 @@ fn hllc_rmhd_body<S: Scalar, const D: usize>(
                 a_r.cmp_le(vface),
                 || f_r - u_r * vface,
                 || {
-                    let inv = S::ONE / (a_r - a_l);
-
-                    // HLL intermediate state + flux.
-                    let hll_state = (u_r * a_r - u_l * a_l - f_r + f_l) * inv;
-                    let hll_flux = (f_l * a_r - f_r * a_l + (u_r - u_l) * (a_l * a_r)) * inv;
-
-                    // normal B from HLL state (continuous across the interface). B is contravariant B^i.
-                    let bn = metric.contract_contra(&hll_state.mag, nhc);
-                    let bt_hll = metric.project_transverse(&hll_state.mag, nhc);
-
-                    let uhlld = hll_state.den;
-                    let uhllm = hll_state.mom.dot(nhc); // conserved-momentum (covariant S_i . n^i) -> metric-free
-                    let uhlle = hll_state.nrg + uhlld;
-
-                    let fhllm = hll_flux.mom.dot(nhc); // momentum-flux . n -> metric-free (variance settled by C1)
-                    let fhlle = hll_flux.nrg + hll_flux.den;
-                    let ft_hll = metric.project_transverse(&hll_flux.mag, nhc); // transverse magnetic flux (contravariant)
-
-                    // contact-wave quadratic: compute null-B and non-null-B
-                    // coefficients in parallel, select via mask.
-                    let b_scale = metric
-                        .norm_sq_contra(&prim_l.mag)
-                        .max(metric.norm_sq_contra(&prim_r.mag))
-                        .sqrt();
-                    let null_cond = bn.abs().cmp_le(S::from_f64(32.0 * f64::EPSILON) * b_scale);
-                    let fdb = metric.contract_contra(&ft_hll, &bt_hll);
-                    let bpsq = metric.norm_sq_contra(&bt_hll);
-                    let fbpsq = metric.norm_sq_contra(&ft_hll);
-                    let a_coeff = S::select(null_cond, fhlle, fhlle - fdb);
-                    let b_coeff =
-                        S::select(null_cond, -(fhllm + uhlle), -(fhllm + uhlle) + bpsq + fbpsq);
-                    let c_coeff = S::select(null_cond, uhllm, uhllm - fdb);
-
-                    let disc = (b_coeff * b_coeff - S::FOUR * a_coeff * c_coeff).max(S::ZERO);
-                    let sgn_b = S::select(b_coeff.cmp_ge(S::ZERO), S::ONE, -S::ONE);
-                    let quad = S::from_f64(-0.5) * (b_coeff + sgn_b * disc.sqrt());
-                    let quad_scale = b_coeff.abs().max(disc.sqrt());
-                    let quad_ok = quad
-                        .abs()
-                        .cmp_gt(S::from_f64(32.0 * f64::EPSILON) * quad_scale);
-                    let quad_divisor = S::select(quad_ok, quad, S::ONE);
-                    let a_star = S::select(quad_ok, c_coeff / quad_divisor, S::ZERO);
-
-                    // safe_bn: keeps the non-null path's divide well-defined when bn is
-                    // tiny; where null_cond fires the select keeps the null arm.
-                    let safe_bn = S::select(null_cond, S::ONE, bn);
+                    let RmhdContact {
+                        hll_state,
+                        hll_flux,
+                        bn,
+                        safe_bn,
+                        bt_hll,
+                        fhllm,
+                        fhlle,
+                        null_cond,
+                        a_star,
+                        vtrans,
+                        invg2,
+                        star_admissible,
+                    } = rmhd_contact(&u_l, &u_r, &f_l, &f_r, a_l, a_r, prim_l, prim_r, nhat);
 
                     // per-side star state + HLLC flux. carrier-generic via select.
                     let side_flux = |u: &MhdCons<S, D>,
@@ -693,8 +832,6 @@ fn hllc_rmhd_body<S: Scalar, const D: usize>(
                         };
 
                         // non-null-B star state (safe_bn guards division).
-                        let vtrans = (bt_hll.scale(a_star) - ft_hll).scale(S::ONE / safe_bn);
-                        let invg2 = S::ONE - (a_star * a_star + metric.norm_sq_contra(&vtrans));
                         let vsdb = a_star * safe_bn + metric.contract_contra(&bt_hll, &vtrans);
                         let p_nn =
                             -a_star * (fhlle - safe_bn * vsdb) + fhllm + safe_bn * safe_bn * invg2;
@@ -721,7 +858,16 @@ fn hllc_rmhd_body<S: Scalar, const D: usize>(
 
                     let flux_l = side_flux(&u_l, &f_l, prim_l, a_l);
                     let flux_r = side_flux(&u_r, &f_r, prim_r, a_r);
-                    <MhdCons<S, D> as Selectable<S>>::select(a_star.cmp_gt(S::ZERO), flux_l, flux_r)
+                    let three_wave = <MhdCons<S, D> as Selectable<S>>::select(
+                        a_star.cmp_gt(S::ZERO),
+                        flux_l,
+                        flux_r,
+                    );
+                    <MhdCons<S, D> as Selectable<S>>::select(
+                        star_admissible,
+                        three_wave,
+                        hll_flux - hll_state * vface,
+                    )
                 },
             )
         },
@@ -1138,6 +1284,239 @@ mod tests {
             "density flux should be positive: {}",
             flux.den
         );
+    }
+
+    // ---- the normal-field construction beside a weak normal field ----
+
+    fn rm_prim(rho: f64, v: [f64; 3], p: f64, b: [f64; 3]) -> MhdPrim<f64, 3> {
+        MhdPrim {
+            hydro: Prim {
+                rho,
+                vel: Tensor::new(v),
+                pre: p,
+            },
+            mag: Tensor::new(b),
+        }
+    }
+
+    fn rm_slots(u: &MhdCons<f64, 3>) -> [f64; 8] {
+        [
+            u.den, u.mom[0], u.mom[1], u.mom[2], u.nrg, u.mag[0], u.mag[1], u.mag[2],
+        ]
+    }
+
+    fn rm_apart(a: &MhdCons<f64, 3>, b: &MhdCons<f64, 3>) -> f64 {
+        let (a, b) = (rm_slots(a), rm_slots(b));
+        (0..8).map(|qq| (a[qq] - b[qq]).abs()).fold(0.0, f64::max)
+    }
+
+    fn rm_hllc(l: &MhdPrim<f64, 3>, r: &MhdPrim<f64, 3>, gamma: f64) -> MhdCons<f64, 3> {
+        hllc_rmhd(
+            &Rmhd,
+            &IdealGas { gamma },
+            l,
+            r,
+            &Normalized::axis(0),
+            0.0,
+            ShockwaveLimiter::Standard,
+        )
+    }
+
+    fn rm_branch(l: &MhdPrim<f64, 3>, r: &MhdPrim<f64, 3>, gamma: f64) -> RmhdHllcBranch {
+        hllc_rmhd_branch(&Rmhd, &IdealGas { gamma }, l, r, &Normalized::axis(0), 0.0)
+    }
+
+    fn rm_hlle(l: &MhdPrim<f64, 3>, r: &MhdPrim<f64, 3>, gamma: f64) -> MhdCons<f64, 3> {
+        hlle(&Rmhd, &IdealGas { gamma }, l, r, &Normalized::axis(0), 0.0)
+    }
+
+    /// the face states of a face of the first axis in gas at rest in a field of 1.2 along the
+    /// second axis that carries an alfven wave of amplitude 1e-6 in the third component,
+    /// taken from a run on 16 by 128 cells at t = 0.398: the normal field is a residue of
+    /// 1.1e-14 and the wave's field differs by 1.9e-13 between the two sides.
+    fn rm_captured(normal: f64) -> (MhdPrim<f64, 3>, MhdPrim<f64, 3>) {
+        let l = rm_prim(
+            9.99999999999851452e-1,
+            [
+                -7.76097169883418512e-14,
+                -2.08807405304682621e-13,
+                -5.18353394571256393e-7,
+            ],
+            4.99999999999871880e-1,
+            [normal, 1.20000000000004703e0, 9.95728330760909086e-7],
+        );
+        let r = rm_prim(
+            9.99999999999879874e-1,
+            [
+                -7.75872405452407458e-14,
+                -1.51332548223649986e-13,
+                -5.18353492154774354e-7,
+            ],
+            4.99999999999866440e-1,
+            [normal, 1.20000000000004814e0, 9.95728136484848910e-7],
+        );
+        (l, r)
+    }
+
+    const RM_CAPTURED_NORMAL: f64 = 1.09845962726011980e-14;
+    const RM_GAMMA: f64 = 5.0 / 3.0;
+
+    /// `1 - a_star^2 - v_t^2` of the intermediate state of the normal-field construction
+    fn rm_invg2(l: &MhdPrim<f64, 3>, r: &MhdPrim<f64, 3>, gamma: f64) -> f64 {
+        let eos = IdealGas { gamma };
+        let nhat: Normalized<Physical<f64, 3>> = Normalized::axis(0);
+        let (a_l, a_r) = Rmhd.extremal_speeds(&eos, l, r, &nhat);
+        rmhd_contact(
+            &Rmhd.to_conserved(&eos, l),
+            &Rmhd.to_conserved(&eos, r),
+            &Rmhd.to_flux(l, &nhat, &eos),
+            &Rmhd.to_flux(r, &nhat, &eos),
+            a_l,
+            a_r,
+            l,
+            r,
+            &nhat,
+        )
+        .invg2
+    }
+
+    /// the largest numerical diffusion of the two-wave flux: `|a_l a_r| / (a_r - a_l)` times
+    /// the largest jump of a conserved slot. a three-wave flux of the same fan departs from
+    /// the two-wave flux by the diffusion it removes, so by this much at most.
+    fn rm_diffusion(l: &MhdPrim<f64, 3>, r: &MhdPrim<f64, 3>, gamma: f64) -> f64 {
+        let eos = IdealGas { gamma };
+        let nhat: Normalized<Physical<f64, 3>> = Normalized::axis(0);
+        let (a_l, a_r) = Rmhd.extremal_speeds(&eos, l, r, &nhat);
+        (a_l * a_r).abs() / (a_r - a_l)
+            * rm_apart(&Rmhd.to_conserved(&eos, l), &Rmhd.to_conserved(&eos, r))
+    }
+
+    /// normal fields through zero from both signs: rounding residues, the range a staggered
+    /// field takes beside a tangential field, and fields of the size of the tangential one
+    fn rm_normal_fields() -> Vec<f64> {
+        let mut fields = vec![0.0];
+        for exponent in [-17, -16, -15, -14, -13, -12, -10, -8, -6, -4, -3, -2, -1, 0] {
+            fields.push(10f64.powi(exponent));
+            fields.push(-(10f64.powi(exponent)));
+        }
+        fields
+    }
+
+    #[test]
+    fn hllc_rmhd_takes_the_hll_flux_at_a_face_with_a_residual_normal_field() {
+        let (l, r) = rm_captured(RM_CAPTURED_NORMAL);
+        // the fixture reaches the defect: the normal field passes the null-field test and the
+        // intermediate state runs at several times the speed of light
+        let invg2 = rm_invg2(&l, &r, RM_GAMMA);
+        assert!(
+            invg2 < -40.0,
+            "the captured face no longer has a superluminal intermediate state: 1 - v^2 = {invg2}"
+        );
+        assert_eq!(rm_branch(&l, &r, RM_GAMMA), RmhdHllcBranch::Hll);
+        let (flux, hll) = (rm_hllc(&l, &r, RM_GAMMA), rm_hlle(&l, &r, RM_GAMMA));
+        assert_eq!(rm_slots(&flux), rm_slots(&hll));
+        // the transverse momentum flux stays between the two side fluxes; the three-wave
+        // expressions on the superluminal state return +6.2e-13 for side fluxes of -1.3e-14
+        let eos = IdealGas { gamma: RM_GAMMA };
+        let nhat: Normalized<Physical<f64, 3>> = Normalized::axis(0);
+        let sides = [
+            Rmhd.to_flux(&l, &nhat, &eos).mom[1],
+            Rmhd.to_flux(&r, &nhat, &eos).mom[1],
+        ];
+        let reach = rm_diffusion(&l, &r, RM_GAMMA);
+        assert!(
+            (flux.mom[1] - sides[0]).abs() <= reach && (flux.mom[1] - sides[1]).abs() <= reach,
+            "transverse momentum flux {:e} against side fluxes {sides:?} and diffusion {reach:e}",
+            flux.mom[1]
+        );
+        // with the same states and an exactly zero normal field the null-field construction
+        // applies and the flux is finite
+        let (l, r) = rm_captured(0.0);
+        assert_eq!(rm_branch(&l, &r, RM_GAMMA), RmhdHllcBranch::NullField);
+        assert!(rm_slots(&rm_hllc(&l, &r, RM_GAMMA)).iter().all(|f| f.is_finite()));
+    }
+
+    #[test]
+    fn hllc_rmhd_stays_within_the_hll_diffusion_as_the_normal_field_passes_zero() {
+        // gas at rest in a tangential field of 1.2 along the second axis, with a field of
+        // +0.05 and -0.05 along the third on the two sides: for a normal field b the
+        // intermediate transverse velocity is about 0.04 / |b|, directed across the field of 1.2
+        let pair = |bn: f64| {
+            (
+                rm_prim(1.0, [0.0; 3], 0.5, [bn, 1.2, 0.05]),
+                rm_prim(1.0, [0.0; 3], 0.5, [bn, 1.2, -0.05]),
+            )
+        };
+        let (mut null, mut hll, mut three) = (0, 0, 0);
+        for bn in rm_normal_fields() {
+            let (l, r) = pair(bn);
+            let flux = rm_hllc(&l, &r, RM_GAMMA);
+            assert!(rm_slots(&flux).iter().all(|f| f.is_finite()), "bn = {bn:e}");
+            let apart = rm_apart(&flux, &rm_hlle(&l, &r, RM_GAMMA));
+            let reach = rm_diffusion(&l, &r, RM_GAMMA);
+            assert!(
+                apart <= reach,
+                "bn = {bn:e}: the flux departs from the hll flux by {apart:e}, beyond the hll diffusion {reach:e}"
+            );
+            let invg2 = rm_invg2(&l, &r, RM_GAMMA);
+            match rm_branch(&l, &r, RM_GAMMA) {
+                RmhdHllcBranch::NullField => {
+                    assert!(bn.abs() <= 1.0e-15, "bn = {bn:e} took the null-field flux");
+                    null += 1;
+                }
+                RmhdHllcBranch::Hll => {
+                    assert!(invg2 <= 0.0, "bn = {bn:e}: 1 - v^2 = {invg2}");
+                    assert_eq!(apart, 0.0, "bn = {bn:e}");
+                    hll += 1;
+                }
+                RmhdHllcBranch::NormalField => {
+                    assert!(invg2 > 0.0 && invg2 <= 1.0, "bn = {bn:e}: 1 - v^2 = {invg2}");
+                    // the three-wave flux is in use: it removes diffusion the hll flux carries
+                    assert!(apart > 1.0e-3, "bn = {bn:e}: departure {apart:e}");
+                    three += 1;
+                }
+                RmhdHllcBranch::Upwind => panic!("bn = {bn:e}: gas at rest sits inside the fan"),
+            }
+            // the mirrored normal field mirrors the two transverse momentum fluxes and leaves
+            // the mass, normal momentum, energy and transverse field fluxes
+            let (ml, mr) = pair(-bn);
+            let (a, b) = (rm_slots(&flux), rm_slots(&rm_hllc(&ml, &mr, RM_GAMMA)));
+            for qq in [0, 1, 4, 6, 7] {
+                assert!((a[qq] - b[qq]).abs() <= 1.0e-15, "bn = {bn:e} slot {qq}: {} vs {}", a[qq], b[qq]);
+            }
+            for qq in [2, 3] {
+                assert!((a[qq] + b[qq]).abs() <= 1.0e-15, "bn = {bn:e} slot {qq}: {} vs {}", a[qq], b[qq]);
+            }
+        }
+        // the sweep reaches all three constructions: zero and its two rounding neighbors on
+        // each side, the residual range, and normal fields of 0.1 and 1
+        assert_eq!((null, hll, three), (7, 18, 4));
+    }
+
+    #[test]
+    fn hllc_rmhd_returns_the_physical_flux_of_equal_states_at_every_normal_field() {
+        let eos = IdealGas { gamma: RM_GAMMA };
+        let nhat: Normalized<Physical<f64, 3>> = Normalized::axis(0);
+        for bn in rm_normal_fields() {
+            for v in [[0.0; 3], [0.3, 0.2, -0.1], [-0.3, -0.5, 0.4]] {
+                let prim = rm_prim(1.0, v, 0.5, [bn, 1.2, 0.4]);
+                let (flux, exact) = (rm_hllc(&prim, &prim, RM_GAMMA), Rmhd.to_flux(&prim, &nhat, &eos));
+                let apart = rm_apart(&flux, &exact);
+                assert!(apart <= 4.0e-15, "bn = {bn:e}, v = {v:?}: {apart:e}");
+            }
+        }
+    }
+
+    #[test]
+    fn hllc_rmhd_holds_a_contact_at_rest_with_and_without_a_normal_field() {
+        for (bn, branch) in [(0.5, RmhdHllcBranch::NormalField), (0.0, RmhdHllcBranch::NullField)] {
+            let l = rm_prim(1.0, [0.0; 3], 0.5, [bn, 1.2, 0.0]);
+            let r = rm_prim(0.25, [0.0; 3], 0.5, [bn, 1.2, 0.0]);
+            assert_eq!(rm_branch(&l, &r, RM_GAMMA), branch);
+            let (flux, hll) = (rm_hllc(&l, &r, RM_GAMMA), rm_hlle(&l, &r, RM_GAMMA));
+            assert!(flux.den.abs() <= 1.0e-15, "bn = {bn}: mass flux {:e}", flux.den);
+            assert!(hll.den > 0.3, "bn = {bn}: the hll flux diffuses the contact at {:e}", hll.den);
+        }
     }
 
     // ---- Newtonian MHD HLLC ----

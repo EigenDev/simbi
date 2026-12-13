@@ -24,7 +24,10 @@
 // the l1 error against the exact profile falls under refinement at that time.
 // these waves leave the geometric source of the radial momentum unchanged to
 // first order: they carry no B_phi^2, no pressure and no dB_z. they run
-// under hlle and hlld.
+// under hlle, hllc and hlld. the hllc runs tally, by a host replay of the
+// face states at every eighth step, the faces that keep the three-wave flux
+// and the faces whose intermediate state is superluminal and take the
+// two-wave flux.
 //
 // radial magnetic forces on the annulus 1 <= r <= 2, uniform along z, which
 // act through that geometric source:
@@ -45,7 +48,7 @@ use std::f64::consts::PI;
 
 use symbi::prelude::Solver;
 use symbi::regimes::substrate_rmhd::RmhdSubstrateKernelSet;
-use symbi::sim::evolve::{KernelSet, evolve};
+use symbi::sim::evolve::{KernelSet, evolve, evolve_with_callback};
 use symbi::sim::state::*;
 use symbi_algebra::Tensor;
 use symbi_geometry::Cylindrical;
@@ -55,6 +58,10 @@ use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::rmhd::Rmhd;
 use symbi_hydro::state::Prim;
 use symbi_xpu::{CpuSpace, HostMemory};
+
+#[path = "support/rmhd_face_replay.rs"]
+mod rmhd_face_replay;
+use rmhd_face_replay::Tally;
 
 type Sim = SimStateGeneric<Rmhd, 2, 3, Cylindrical, IdealGas<f64>, CpuSpace, HostMemory, f64>;
 
@@ -211,6 +218,8 @@ struct Waved {
     /// the l1 error of the eight fields over the rows read, in units of `EPS`
     l1: f64,
     divergence: f64,
+    /// under hllc, the flux taken at the radial and at the axial faces
+    tally: Option<[Tally; 2]>,
 }
 
 /// one wave with signed phase speed `c` on 3 n by n square cells under `solver`, read at 0.4
@@ -226,7 +235,18 @@ fn wave(mode: Wave, c: f64, n: usize, solver: Solver) -> Waved {
     let across = ((GAMMA * PRE + BZ * BZ) / (enthalpy(RHO, PRE) + BZ * BZ)).sqrt();
     assert!(mode != Wave::AlfvenR || (lo - R_IN > across * t + 0.2 && R_OUT - hi > across * t + 0.2), "the radial boundaries reach the rows read: {} in {t}", across * t);
 
-    evolve(&mut sim, &sub, t).expect("evolve failed");
+    let tally = if solver == Solver::Hllc {
+        let mut tally = [Tally::default(); 2];
+        evolve_with_callback(&mut sim, &sub, t, 8, |sim| {
+            sub.c2p(sim);
+            rmhd_face_replay::count(sim, GAMMA, THETA, [false, true], &mut tally);
+        })
+        .expect("evolve failed");
+        Some(tally)
+    } else {
+        evolve(&mut sim, &sub, t).expect("evolve failed");
+        None
+    };
     assert!((sim.time - t).abs() < 1.0e-12, "the run stopped at t = {} of {t}", sim.time);
     sub.c2p(&sim);
 
@@ -250,7 +270,7 @@ fn wave(mode: Wave, c: f64, n: usize, solver: Solver) -> Waved {
         }
         counted += usize::from(r > lo && r < hi);
     }
-    let mut out = Waved { speed_off: [0.0; 2], ends: [0.0; 2], amplitude: [f64::MAX, 0.0], l1: l1 / counted as f64, divergence: divergence(&sim, 1.0 / n as f64, 1.0 / n as f64) / BZ };
+    let mut out = Waved { speed_off: [0.0; 2], ends: [0.0; 2], amplitude: [f64::MAX, 0.0], l1: l1 / counted as f64, divergence: divergence(&sim, 1.0 / n as f64, 1.0 / n as f64) / BZ, tally };
     let read: Vec<usize> = (0..nr).filter(|&row| radius[row] > lo && radius[row] < hi).collect();
     assert!(read.len() >= n / 2, "{} rows read", read.len());
     for (nth, &row) in read.iter().enumerate() {
@@ -370,11 +390,14 @@ fn pushed(field: Field, nr: usize, t: f64, solver: Solver) -> [f64; 2] {
 /// every wave in both directions under one solver with 32, 64 and 128 cells to the wavelength,
 /// each read at 0.4 of a period
 ///
-/// measured over hlle and hlld, the two senses alike to 1e-7: the phase speed off by 0.260%,
-/// 0.078%, 0.021% on the three grids, from the velocity and from the field; the two ends of
-/// the radial range 3.1e-5 apart or less; the amplitude 0.9957, 0.99953, 0.99995; the l1 error
-/// falling by 3.3 to 4.1 per halving to 2.5e-3 of the amplitude on 128 cells. the speed bounds
-/// stand a quarter above the measured departures
+/// measured over hlle, hllc and hlld, the two senses alike to 1e-6: the phase speed off by
+/// 0.260%, 0.078%, 0.021% on the three grids, from the velocity and from the field; the two
+/// ends of the radial range 3.1e-5 apart or less; the amplitude 0.9957, 0.99953, 0.99995; the
+/// l1 error falling by 3.3 to 4.1 per halving to 2.5e-3 of the amplitude on 128 cells. the
+/// speed bounds stand a quarter above the measured departures. under hllc the radial faces,
+/// tangent to B_z, take the null-field flux where the staggered radial field is zero, and on
+/// the 128-cell azimuthal alfven wave 5.8% of them carry a residual radial field under a
+/// superluminal intermediate state and take the two-wave flux
 fn check_waves(solver: Solver) {
     for mode in WAVES {
         let mut right = [0.0; 2];
@@ -396,6 +419,12 @@ fn check_waves(solver: Solver) {
                 assert!(m.ends.iter().all(|speed| speed * c > 0.0) && ((m.ends[0] - m.ends[1]) / c).abs() < 1.0e-4, "{solver:?} {mode:?} c = {c}: phase speeds {:?} at the two ends of the radial range", m.ends);
                 assert!(m.amplitude[0] > kept && m.amplitude[1] < 1.0 + 1.0e-6, "{solver:?} {mode:?} c = {c}: amplitudes {:?}", m.amplitude);
                 assert!(m.divergence < 1.0e-13, "{solver:?} {mode:?} c = {c}: face divergence {}", m.divergence);
+                if let Some([radial, axial]) = m.tally {
+                    println!("TALLY {mode:?} c = {c:+.4} n = {}: radial faces {radial:?} ({:.2}% two-wave), axial faces {axial:?}", GRIDS[level], 100.0 * radial.hll_share());
+                    // the axial faces carry the wave through the field B_z and keep the
+                    // three-wave flux at every face replayed
+                    assert!(axial.normal_field > 0 && axial.faces() == axial.normal_field, "{mode:?} c = {c}: axial faces {axial:?}");
+                }
             }
             for pair in runs.windows(2) {
                 assert!(pair[0].l1 / pair[1].l1 > 3.2, "{solver:?} {mode:?} c = {c}: l1 errors {} then {}", pair[0].l1, pair[1].l1);
@@ -465,6 +494,11 @@ fn the_states_tell_the_relativistic_predictions_from_the_newtonian_ones() {
 #[test]
 fn hlle_carries_axial_waves_at_the_relativistic_speed_on_every_radius() {
     check_waves(Solver::Hlle);
+}
+
+#[test]
+fn hllc_carries_axial_waves_at_the_relativistic_speed_on_every_radius() {
+    check_waves(Solver::Hllc);
 }
 
 #[test]

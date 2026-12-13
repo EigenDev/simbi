@@ -185,6 +185,12 @@ class Limiter(str, ExtendedEnum):
 
 class Solver(str, ExtendedEnum):
     HLLE = "hlle"
+    # the three-wave flux that resolves the contact. for the relativistic magnetized gas
+    # (mignone & bodo 2006) a face takes the two-wave hlle flux where the intermediate state
+    # of the construction with a normal field would move at or above the speed of light: the
+    # jump of the tangential field across the face exceeds the normal field, as on faces
+    # tangent to the field that carry a rounding residue of normal field, and at a current
+    # sheet lying along a face
     HLLC = "hllc"
     # chen et al. (2020) HLLC+: classical HLLC plus two additive terms that rescale the
     # dissipation on the face's normal velocity jump (down, restoring the Ma^2 scaling of

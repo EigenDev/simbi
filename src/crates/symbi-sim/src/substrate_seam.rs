@@ -924,6 +924,9 @@ pub trait WithExcision: Sized {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Solver {
     Hlle,
+    /// the three-wave flux. for the relativistic magnetized gas a face takes the two-wave
+    /// HLL flux where the intermediate state of the normal-field construction moves at or
+    /// above the speed of light (`symbi_hydro::riemann::hllc_rmhd` states the condition).
     Hllc,
     /// HLLC plus the anti-dissipation pressure correction (Chen, Li, Li, Yuan & Gao,
     /// J. Comput. Phys. 456:111027, 2022; the low-mach half of the HLLC+ scheme of Chen, Lin,
