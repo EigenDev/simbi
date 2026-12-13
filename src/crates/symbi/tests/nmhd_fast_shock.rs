@@ -1,9 +1,10 @@
 // =============================================================================
 // nmhd_fast_shock.rs
 //
-// the newtonian ideal magnetized gas on a uniform cartesian plane with three
-// vector components against a planar fast magnetosonic shock running along x
-// into gas at rest, with a normal field and a tangential field that jumps.
+// the newtonian ideal magnetized gas on a uniform cartesian plane and on a
+// uniform cartesian line, each with three vector components, against a planar
+// fast magnetosonic shock running along x into gas at rest, with a normal
+// field and a tangential field that jumps.
 // - the downstream state follows from the upstream state and the shock speed
 //   in the shock's frame: the tangential momentum and induction conditions
 //   give B_t and v_t as functions of the specific volume, the normal momentum
@@ -16,12 +17,26 @@
 //   upstream flow faster than its fast speed, the downstream flow between its
 //   normal alfven and fast speeds, the tangential field stronger downstream
 // - the tangential field lies partly in the plane and partly out of it, so
-//   the face field, the corner EMF and the cell-centered component all jump
+//   on the plane the face field, the corner EMF and the cell-centered
+//   component all jump
 // - each riemann solver carries the shock from x = 0.2 to x = 0.8; the shock
 //   position, the constant states on either side and the l1 error against the
 //   exact step are read on 200 and 400 cells
 // - the shock running the other way gives the profile turned half a turn
 //   about z
+// - the same shock runs on the line, a grid of one axis with three vector
+//   components: the face flux of each solver along x (`nmhd_face_flux_1d_0`
+//   and its solver-suffixed forms), the gas update `nmhd_godunov_stage_1d` and
+//   the flux-divergence update `rmhd_bcell_godunov_rk2_1d` of B_y and B_z,
+//   which the line carries at cell centers; the line has no edge EMF and B_x
+//   keeps its value bitwise
+// - on the line and on the plane, toward +x and toward -x, each solver is
+//   read on 200 and 400 cells at the same time against the exact step; the
+//   line and the plane agree to rounding, and the solvers give distinct
+//   profiles
+// - with the term B_n B_t of the momentum flux or the induction flux scaled
+//   by 0.98 the gas behind the shock leaves its state by 2.3e-2 of a jump or
+//   more on the line, above the bound
 // the claim is a fast shock normal to a grid axis. slow shocks, intermediate
 // and compound waves, and a shock oblique to the grid are separate claims.
 //
@@ -29,11 +44,12 @@
 // =============================================================================
 
 use symbi::prelude::Solver;
+use symbi::regimes::substrate_kernels::kernel_exists;
 use symbi::regimes::substrate_newtonian_mhd::NewtonianMhdSubstrateKernelSet;
 use symbi::sim::evolve::evolve;
 use symbi::sim::state::*;
 use symbi_algebra::Tensor;
-use symbi_geometry::Cartesian;
+use symbi_geometry::{Cartesian, Metric};
 use symbi_hydro::eos::IdealGas;
 use symbi_hydro::mhd_state::MhdPrim;
 use symbi_hydro::newtonian_mhd::NewtonianMhd;
@@ -41,7 +57,7 @@ use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::state::Prim;
 use symbi_xpu::{CpuSpace, HostMemory};
 
-type Sim = SimStateGeneric<NewtonianMhd, 2, 3, Cartesian, IdealGas<f64>, CpuSpace, HostMemory>;
+type Sim<const D: usize> = SimStateGeneric<NewtonianMhd, D, 3, Cartesian, IdealGas<f64>, CpuSpace, HostMemory>;
 
 const GAMMA: f64 = 5.0 / 3.0;
 const CFL: f64 = 0.4;
@@ -122,32 +138,41 @@ fn exact(x: f64, t: f64) -> Row {
     if x < X0 + SPEED * t { downstream() } else { UPSTREAM }
 }
 
-/// the interior rows of the first y row at `T_END`, from the step at `X0`; `leftward` runs the
-/// turned problem, whose shock starts at 1 - X0 and moves toward -x
-fn evolved(n: usize, solver: Solver, leftward: bool) -> Vec<Row> {
+/// the interior rows along x at `T_END`, from the step at `X0`, on the line (`D = 1`) or on
+/// the plane (`D = 2`, `NY` periodic rows, the first row returned); `leftward` runs the turned
+/// problem, whose shock starts at 1 - X0 and moves toward -x
+fn evolved<const D: usize>(n: usize, solver: Solver, leftward: bool) -> Vec<Row>
+where
+    Cartesian: Metric<f64, D>,
+{
     let dx = 1.0 / n as f64;
     let at = move |x: f64| if leftward { turned(&exact(1.0 - x, 0.0)) } else { exact(x, 0.0) };
-    let mut sim = Sim::build(NewtonianMhd, IdealGas { gamma: GAMMA }, Cartesian)
-        .cells([n, NY])
-        .spacing([dx, dx])
-        .boundaries(Boundaries::uniform(BoundaryType::Outflow).axis(1, BoundaryType::Periodic, BoundaryType::Periodic))
+    let mut boundaries = Boundaries::uniform(BoundaryType::Outflow);
+    if D == 2 {
+        boundaries = boundaries.axis(1, BoundaryType::Periodic, BoundaryType::Periodic);
+    }
+    let mut sim = Sim::<D>::build(NewtonianMhd, IdealGas { gamma: GAMMA }, Cartesian)
+        .cells(std::array::from_fn(|ax| if ax == 0 { n } else { NY }))
+        .spacing([dx; D])
+        .boundaries(boundaries)
         .cfl(CFL)
         .timestepping(Timestepping::Rk2)
         .allocate()
         .expect("sim construction failed")
-        .set_initial(move |[x, _]| {
-            let w = at(x);
+        .set_initial(move |x: [f64; D]| {
+            let w = at(x[0]);
             MhdPrim::new(Prim::adiabatic(Density(w[0]), Tensor::new([w[1], w[2], w[3]]), Pressure(w[4])), Tensor::new([w[5], w[6], w[7]]))
         })
-        // B_x is uniform and B_y depends on x alone, so the face divergence is zero
-        .seed_faces(move |axis, [x, _]| if axis == 0 { at(x)[5] } else { at(x)[6] })
+        // B_x is uniform and B_y depends on x alone, so the face divergence is zero; the line
+        // has x faces alone and carries B_y and B_z at cell centers
+        .seed_faces(move |axis, x: [f64; D]| if axis == 0 { at(x[0])[5] } else { at(x[0])[6] })
         .build();
-    let sub = NewtonianMhdSubstrateKernelSet::<HostMemory, f64, 2>::new(GAMMA, CFL, THETA, &sim.geom.allocated).with_solver(solver).expect("solver/regime mismatch");
+    let sub = NewtonianMhdSubstrateKernelSet::<HostMemory, f64, D>::new(GAMMA, CFL, THETA, &sim.geom.allocated).with_solver(solver).expect("solver/regime mismatch");
     evolve(&mut sim, &sub, T_END).expect("evolve failed");
     assert!((sim.time - T_END).abs() < 1.0e-12, "the run stopped at t = {} of {T_END}", sim.time);
     let pre = sim.fields.prim.pre_field().expect("prim.pre");
     let mhd = sim.fields.mhd.as_ref().expect("magnetized fields");
-    let row = |c: [isize; 2]| -> Row {
+    let row = |c: [isize; D]| -> Row {
         let v: [f64; 3] = std::array::from_fn(|kk| *sim.fields.prim.vel[kk].view().at(c));
         let b: [f64; 3] = std::array::from_fn(|kk| *mhd.bcell[kk].view().at(c));
         [*sim.fields.prim.rho.view().at(c), v[0], v[1], v[2], *pre.view().at(c), b[0], b[1], b[2]]
@@ -156,7 +181,7 @@ fn evolved(n: usize, solver: Solver, leftward: bool) -> Vec<Row> {
     let mut out = vec![[0.0; FIELDS]; n];
     for c in sim.geom.interior.iter() {
         let w = row(c);
-        if c[1] == 0 {
+        if c[D - 1] == 0 || D == 1 {
             out[c[0] as usize] = w;
         } else {
             let first = out[c[0] as usize];
@@ -186,8 +211,9 @@ struct Measured {
     l1: f64,
 }
 
-fn measure(n: usize, solver: Solver) -> Measured {
-    let profile = evolved(n, solver, false);
+/// a profile of `n` cells running toward +x against the exact step
+fn measure(profile: &[Row]) -> Measured {
+    let n = profile.len();
     let (down, jump) = (downstream(), jumps());
     let front = X0 + SPEED * T_END;
     // the sharp start sheds waves that move through the shocked gas no faster than its
@@ -250,43 +276,106 @@ fn the_states_satisfy_the_jump_conditions_of_a_compressive_fast_shock() {
     assert!(down[4] / down[0].powf(GAMMA) > 1.02 * UPSTREAM[4] / UPSTREAM[0].powf(GAMMA), "the entropy rises across the shock");
 }
 
-/// one solver on 200 and 400 cells
+/// the profile of a shock running toward -x read as one running toward +x: the cells in
+/// reverse order, each state turned back
+fn turned_back(left: &[Row]) -> Vec<Row> {
+    left.iter().rev().map(turned).collect()
+}
+
+/// the largest difference of any field between two profiles
+fn apart(a: &[Row], b: &[Row]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).flat_map(|(x, y)| (0..FIELDS).map(move |ff| (x[ff] - y[ff]).abs())).fold(0.0, f64::max)
+}
+
+/// one solver on 200 and 400 cells of a `D`-dimensional grid, both directions, every run read
+/// at `T_END`
 ///
 /// the bounds sit above the largest departures measured over the three solvers: the shock
 /// 0.29 of a cell ahead of its exact position at every resolution, the shocked gas 5.7e-3 and
 /// 1.1e-3 of a jump off its state, the gas ahead 1.2e-5 and 6.4e-11 off, and the l1 error
 /// 0.0199 on 400 cells and falling by 2.02 per halving, the first order of a captured
 /// discontinuity
-fn check(solver: Solver) {
-    let (coarse, fine) = (measure(200, solver), measure(400, solver));
-    println!("{solver:?}\n 200: {coarse:?}\n 400: {fine:?}");
-    for (m, behind, ahead) in [(&coarse, 8.0e-3, 5.0e-5), (&fine, 1.5e-3, 1.0e-9)] {
-        assert!(m.shock_at.abs() < 0.5, "{solver:?}: the shock stands {} cells from its exact position", m.shock_at);
-        assert!(m.behind < behind, "{solver:?}: the shocked gas departs from its state by {} of a jump", m.behind);
-        assert!(m.ahead < ahead, "{solver:?}: the gas ahead departs from its state by {} of a jump", m.ahead);
+fn check<const D: usize>(solver: Solver)
+where
+    Cartesian: Metric<f64, D>,
+{
+    for leftward in [false, true] {
+        let run = |n: usize| {
+            let profile = evolved::<D>(n, solver, leftward);
+            if leftward {
+                assert!(profile[n / 2][1] < -1.0 && profile[n / 10][0] < 1.01, "the turned shock runs leftward: {:?}", profile[n / 2]);
+                turned_back(&profile)
+            } else {
+                profile
+            }
+        };
+        let (coarse, fine) = (measure(&run(200)), measure(&run(400)));
+        println!("{solver:?} on {D} axes, leftward {leftward}\n 200: {coarse:?}\n 400: {fine:?}");
+        for (m, behind, ahead) in [(&coarse, 8.0e-3, 5.0e-5), (&fine, 1.5e-3, 1.0e-9)] {
+            assert!(m.shock_at.abs() < 0.5, "{solver:?}: the shock stands {} cells from its exact position", m.shock_at);
+            assert!(m.behind < behind, "{solver:?}: the shocked gas departs from its state by {} of a jump", m.behind);
+            assert!(m.ahead < ahead, "{solver:?}: the gas ahead departs from its state by {} of a jump", m.ahead);
+        }
+        assert!(fine.l1 < 0.022 && coarse.l1 / fine.l1 > 1.9, "{solver:?}: l1 error {} on 200 cells and {} on 400", coarse.l1, fine.l1);
     }
-    assert!(fine.l1 < 0.022 && coarse.l1 / fine.l1 > 1.9, "{solver:?}: l1 error {} on 200 cells and {} on 400", coarse.l1, fine.l1);
-
     // the shock running toward -x is the same shock turned half a turn about z
-    let (n, right, left) = (200, evolved(200, solver, false), evolved(200, solver, true));
-    assert!(left[n / 2][1] < -1.0 && left[n / 10][0] < 1.01, "the turned shock runs leftward: {:?}", left[n / 2]);
-    for ii in 0..n {
-        let back = turned(&left[n - 1 - ii]);
-        assert!((0..FIELDS).all(|ff| (back[ff] - right[ii][ff]).abs() < 1.0e-11), "cell {ii}: {:?} against the turned run's {back:?}", right[ii]);
-    }
+    let mirror = apart(&evolved::<D>(200, solver, false), &turned_back(&evolved::<D>(200, solver, true)));
+    println!("{solver:?} on {D} axes: the two directions differ by {mirror:e}");
+    assert!(mirror < 1.0e-11, "{solver:?}: the turned run differs by {mirror}");
 }
 
 #[test]
 fn hlle_carries_the_fast_shock_at_its_speed_between_its_states() {
-    check(Solver::Hlle);
+    check::<2>(Solver::Hlle);
 }
 
 #[test]
 fn hllc_carries_the_fast_shock_at_its_speed_between_its_states() {
-    check(Solver::Hllc);
+    check::<2>(Solver::Hllc);
 }
 
 #[test]
 fn hlld_carries_the_fast_shock_at_its_speed_between_its_states() {
-    check(Solver::Hlld);
+    check::<2>(Solver::Hlld);
+}
+
+#[test]
+fn hlle_carries_the_fast_shock_along_the_line() {
+    check::<1>(Solver::Hlle);
+}
+
+#[test]
+fn hllc_carries_the_fast_shock_along_the_line() {
+    check::<1>(Solver::Hllc);
+}
+
+#[test]
+fn hlld_carries_the_fast_shock_along_the_line() {
+    check::<1>(Solver::Hlld);
+}
+
+#[test]
+fn the_line_runs_its_own_flux_of_each_solver_and_agrees_with_the_plane() {
+    // the kernels a one-axis magnetized grid dispatches: the face flux of the solver along x,
+    // the gas update, and the flux-divergence update of the two cell-centered field components
+    for name in ["nmhd_face_flux_1d_0", "nmhd_face_flux_hllc_1d_0", "nmhd_face_flux_hlld_1d_0", "nmhd_godunov_stage_1d", "rmhd_bcell_godunov_rk2_1d"] {
+        assert!(kernel_exists(name), "{name} is baked");
+    }
+    let solvers = [Solver::Hlle, Solver::Hllc, Solver::Hlld];
+    let lines = solvers.map(|solver| evolved::<1>(200, solver, false));
+    // the three solvers give three profiles
+    for (ii, jj) in [(0, 1), (0, 2), (1, 2)] {
+        let differ = apart(&lines[ii], &lines[jj]);
+        println!("{:?} against {:?} on the line: {differ:e}", solvers[ii], solvers[jj]);
+        assert!(differ > 1.0e-4, "{:?} and {:?} give profiles {differ} apart", solvers[ii], solvers[jj]);
+    }
+    for (solver, line) in solvers.iter().zip(&lines) {
+        // the line has no edge to curl an EMF along: the normal field keeps its value
+        assert!(line.iter().all(|w| w[5] == BN), "{solver:?}: B_x moved on the line");
+        let plane = evolved::<2>(200, *solver, false);
+        let differ = apart(line, &plane);
+        println!("{solver:?}: the line and the plane differ by {differ:e}");
+        assert!(differ < 1.0e-11, "{solver:?}: the line and the plane differ by {differ}");
+    }
 }
