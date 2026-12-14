@@ -38,12 +38,14 @@
 //   every run ends at the same physical time on every grid, and the l1 error
 //   falls at an order between 1.3 and 2.8 on the three grids and at 1.87
 //   between the two finest
-// - the polarization leakage is the norm of the part of the fundamental
-//   harmonic of the eight primitive perturbations that is orthogonal to the
-//   unit eigenvector of the mode, over the seeded amplitude
-// - the normalized face divergence is the largest, over the interior cells, of
-//   |sum_d (B_d,hi - B_d,lo) / h_d| times the x width h_x, the largest of the
-//   three, over the background field strength
+// - the polarization leakage at the seeded wave vector is the norm of the part
+//   of the harmonic of the eight primitive perturbations at that wave vector
+//   that is orthogonal to the unit eigenvector of the mode, over the seeded
+//   amplitude; the cellwise l1 error covers the distortion of the profile
+// - the normalized face divergence is max |div B| max_d h_d / |B_0|: the
+//   largest, over the interior cells, of |sum_d (B_d,hi - B_d,lo) / h_d| times
+//   the x width h_x, the largest of the three, over the background field
+//   strength
 // - the retry guard admits zero rejections, so a run that rejects one attempt
 //   ends in an error; a run that reaches its end time accepted every step at
 //   its first attempt
