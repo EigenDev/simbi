@@ -33,13 +33,23 @@
 // - at 0.4 of a period the signed phase speed is read from the projection of
 //   the perturbation on the mode, from its velocity part alone and from its
 //   magnetic part alone
-// - at one period the amplitude, the part of the perturbation outside the
-//   mode, the l1 error against the exact profile and the face divergence are
-//   read; every run ends at the same physical time on every grid, and the l1
-//   error falls at an order between 1.3 and 2.8 on the three grids and at 1.87
+// - at one period the amplitude, the polarization leakage, the l1 error
+//   against the exact profile and the normalized face divergence are read;
+//   every run ends at the same physical time on every grid, and the l1 error
+//   falls at an order between 1.3 and 2.8 on the three grids and at 1.87
 //   between the two finest
-// - after every step the first-order fallback flag and the freeze flag are
-//   counted over the interior, and the rejection record is read at the end
+// - the polarization leakage is the norm of the part of the fundamental
+//   harmonic of the eight primitive perturbations that is orthogonal to the
+//   unit eigenvector of the mode, over the seeded amplitude
+// - the normalized face divergence is the largest, over the interior cells, of
+//   |sum_d (B_d,hi - B_d,lo) / h_d| times the x width h_x, the largest of the
+//   three, over the background field strength
+// - the retry guard admits zero rejections, so a run that rejects one attempt
+//   ends in an error; a run that reaches its end time accepted every step at
+//   its first attempt
+// - the first-order fallback flag and the freeze flag are sampled at the end
+//   of each accepted step, where they hold the marks of its last stage, and
+//   counted over the interior
 //
 // run: cargo test -p symbi --test mhd_cartesian_3d_linear_waves
 // =============================================================================
@@ -259,12 +269,15 @@ struct Measured {
     speed: [f64; 3],
     /// the amplitude on the mode after one period over the initial amplitude
     amplitude: f64,
-    /// the norm of the perturbation outside the mode after one period over the initial norm
-    outside: f64,
+    /// the polarization leakage after one period: the norm of the part of the fundamental
+    /// harmonic of the eight primitive perturbations orthogonal to the unit eigenvector of the
+    /// mode, over the seeded amplitude
+    leakage: f64,
     /// the summed l1 error of the eight fields after one period, in units of `EPS`
     l1: f64,
-    /// the largest face divergence before the first step and after one period, times the
-    /// largest cell width over the field strength
+    /// the normalized face divergence before the first step and after one period: the largest
+    /// over the interior cells of |sum_d (B_d,hi - B_d,lo) / h_d|, times the x width (the
+    /// largest of the three) over the background field strength
     divergence: [f64; 2],
     /// the least range, over the three grid axes, of the seeded perturbation along a grid line
     /// through the first interior cell, in units of `EPS`
@@ -272,9 +285,10 @@ struct Measured {
     /// the time the run ended at
     end: f64,
     steps: u64,
-    /// the cells carrying the first-order fallback flag or the freeze flag, summed over the
-    /// steps, and the lines of the rejection record at the end
-    fallback: [usize; 2],
+    /// the interior cells carrying the first-order fallback flag or the freeze flag at the end
+    /// of an accepted step, summed over the steps; the flags hold the marks of the last stage
+    /// of the step
+    flagged_at_step_end: usize,
 }
 
 macro_rules! runner {
@@ -348,6 +362,9 @@ macro_rules! runner {
                 })
                 .fold(f64::MAX, f64::min);
 
+            // zero rejections admitted: the first rejected attempt ends the evolution in an
+            // error, so reaching each end time shows every step accepted at its first attempt
+            sim.retry_guard.max_rejections = 0;
             let period = 1.0 / c.abs();
             let first = sim.iteration;
             let mut flagged = 0_usize;
@@ -367,17 +384,16 @@ macro_rules! runner {
             let (s, cc) = coefficients(&evolved);
             let on_sin: f64 = (0..FIELDS).map(|ff| r[ff] * s[ff]).sum();
             let on_cos: f64 = (0..FIELDS).map(|ff| r[ff] * cc[ff]).sum();
-            let outside: f64 = (0..FIELDS).map(|ff| (s[ff] - on_sin * r[ff]).powi(2) + (cc[ff] - on_cos * r[ff]).powi(2)).sum::<f64>().sqrt();
+            let leakage: f64 = (0..FIELDS).map(|ff| (s[ff] - on_sin * r[ff]).powi(2) + (cc[ff] - on_cos * r[ff]).powi(2)).sum::<f64>().sqrt();
             let l1: f64 = evolved.iter().map(|(ph, w)| (0..FIELDS).map(|ff| (w[ff] - w0[ff] - EPS * r[ff] * ph.sin()).abs()).sum::<f64>()).sum::<f64>() / (evolved.len() as f64 * EPS);
             let steps = sim.iteration - first;
-            let rejections = sim.workspace.rejection_evidence.lock().expect("rejection record").len();
             // the step is 0.6 over the sum of the three directional rates: the run takes
             // period * sum / 0.6 steps and at most three more, each of the two legs ending on
             // a shortened step
             let summed: f64 = (0..3).map(|kk| directional_rate(m, kk)).sum();
             let least = period * summed / SUMMED_COURANT;
             assert!(steps as f64 > least * (1.0 - 1.0e-3) && (steps as f64) < least * (1.0 + 1.0e-3) + 3.0, "{steps} steps over {period} with summed rate {summed}");
-            Measured { speed, amplitude: on_sin.hypot(on_cos), outside, l1, divergence: [seeded_divergence, divergence(&sim)], variation, end: sim.time, steps, fallback: [flagged, rejections] }
+            Measured { speed, amplitude: on_sin.hypot(on_cos), leakage, l1, divergence: [seeded_divergence, divergence(&sim)], variation, end: sim.time, steps, flagged_at_step_end: flagged }
         }
     };
 }
@@ -463,12 +479,12 @@ fn the_fixture_separates_three_speeds_along_a_direction_crossing_every_axis() {
 /// also the number of cells to the period along x, y and z
 const GRIDS: [usize; 3] = [8, 12, 16];
 /// per grid: the bound on the relative phase-speed error, the least amplitude kept over one
-/// period, the bound on the part of the perturbation outside the mode; then the bound on the
+/// period, the bound on the polarization leakage; then the bound on the
 /// l1 error of the finest grid
 ///
 /// the bounds sit above the largest departures measured over the modes, the two directions
 /// and the two closures. the phase speed is 0.86%, 0.45% and 0.27% off on the three grids
-/// under every solver, the part outside the mode 2.3e-2, 7.6e-3 and 3.7e-3. the two-wave flux
+/// under every solver, the polarization leakage 2.3e-2, 7.6e-3 and 3.7e-3. the two-wave flux
 /// damps the slow wave most: it keeps 0.661, 0.890 and 0.955 of the amplitude with an l1
 /// error of 0.101 on the finest grid, where hllc and hlld keep 0.820, 0.946 and 0.978 with
 /// 0.075. the l1 error falls at order 1.34 to 2.78 from the first grid to the second and
@@ -505,11 +521,11 @@ fn check(closure: Closure, solver: Solver) {
                     require((speed / c - 1.0).abs() < off, format!("{grid:?}: phase speed {speed} from {part}"));
                 }
                 require(got.amplitude > kept && got.amplitude < 1.0 + 1.0e-6, format!("{grid:?}: amplitude {} after one period", got.amplitude));
-                require(got.outside < leak, format!("{grid:?}: {} of the perturbation lies outside the mode", got.outside));
-                require(got.divergence.iter().all(|d| *d < 1.0e-13), format!("{grid:?}: face divergence {:?}", got.divergence));
+                require(got.leakage < leak, format!("{grid:?}: polarization leakage {}", got.leakage));
+                require(got.divergence.iter().all(|d| *d < 1.0e-13), format!("{grid:?}: normalized face divergence {:?}", got.divergence));
                 require(got.variation > 1.9, format!("{grid:?}: the seeded pattern spans {} along one grid axis", got.variation));
                 require(got.end == 1.0 / c.abs(), format!("{grid:?}: the run ended at {}", got.end));
-                require(got.fallback == [0, 0], format!("{grid:?}: fallback cells and rejections {:?}", got.fallback));
+                require(got.flagged_at_step_end == 0, format!("{grid:?}: {} cells flagged for fallback or freeze at the end of a step", got.flagged_at_step_end));
             }
             let [coarse, mid, fine] = &runs;
             // the order of the l1 error between neighboring grids
@@ -563,8 +579,8 @@ fn hlld_carries_each_mode_of_the_isothermal_gas_across_the_three_axes() {
 /// cells, read at the same times
 ///
 /// measured: the l1 error 0.0614 and 0.0168, order 1.87, after 0.180 on 32 x 24 x 16; the
-/// phase speed 2.2e-3 and 6.4e-4 off; the amplitude 0.9890 and 0.99864; the part outside the
-/// mode 3.4e-3 and 8.5e-4
+/// phase speed 2.2e-3 and 6.4e-4 off; the amplitude 0.9890 and 0.99864; the polarization
+/// leakage 3.4e-3 and 8.5e-4
 #[test]
 fn the_fast_wave_approaches_second_order_on_128_by_96_by_64_cells() {
     let c = speed(Mode::Fast);
@@ -575,7 +591,7 @@ fn the_fast_wave_approaches_second_order_on_128_by_96_by_64_cells() {
     let off = [&mid, &fine].map(|got| got.speed.iter().map(|speed| (speed / c - 1.0).abs()).fold(0.0, f64::max));
     assert!(off[1] < 8.0e-4 && off[1] < 0.35 * off[0], "phase-speed errors {off:?}");
     assert!(fine.amplitude > 0.998 && fine.amplitude < 1.0 + 1.0e-6, "amplitude {}", fine.amplitude);
-    assert!(fine.outside < 1.1e-3, "{} of the perturbation lies outside the mode", fine.outside);
-    assert!(fine.divergence.iter().all(|d| *d < 1.0e-13), "face divergence {:?}", fine.divergence);
-    assert!(fine.end == mid.end && fine.steps > mid.steps && fine.fallback == [0, 0], "ends {} and {}, steps {} and {}, fallback {:?}", mid.end, fine.end, mid.steps, fine.steps, fine.fallback);
+    assert!(fine.leakage < 1.1e-3, "polarization leakage {}", fine.leakage);
+    assert!(fine.divergence.iter().all(|d| *d < 1.0e-13), "normalized face divergence {:?}", fine.divergence);
+    assert!(fine.end == mid.end && fine.steps > mid.steps && fine.flagged_at_step_end == 0, "ends {} and {}, steps {} and {}, cells flagged at a step end {}", mid.end, fine.end, mid.steps, fine.steps, fine.flagged_at_step_end);
 }

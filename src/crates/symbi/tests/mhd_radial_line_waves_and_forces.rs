@@ -62,7 +62,7 @@
 // cell-centered components. every radial face of every run is finite and
 // bitwise equal to its seeded value at the end.
 //
-// run: cargo test -p symbi --test mhd_radial_line_forces
+// run: cargo test -p symbi --test mhd_radial_line_waves_and_forces
 // =============================================================================
 
 use symbi::prelude::Solver;
