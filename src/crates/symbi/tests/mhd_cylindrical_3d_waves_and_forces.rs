@@ -26,12 +26,15 @@
 // - the horizontal directions of the field and of the translation lie 0.30
 //   and 0.38 rad from the x axis, so each of B_R, B_phi, v_R and v_phi keeps
 //   its sign over the cells read and over the arc that signals from its zeros
-//   cover; the convergence claims hold where the stored components keep their
-//   signs
+//   cover
 // - the grid is 1.2 < R < 2.8, an arc of 1.4 rad about phi_m = atan(1/3) +
 //   pi / 4 with open faces in R and phi, and one period 7/6 of the wave along
 //   z; the cells read lie in 1.75 < R < 2.25 within 0.4 rad of phi_m, where
-//   signals from the open faces cover 0.6 of the distance by the end
+//   signals from the open faces cover 0.6 of the distance by the end. the
+//   same runs on a wedge with those faces 0.4 and 0.2 rad further away give
+//   the l1 error of the wave to 0.4% of itself
+// - the waves have the amplitude 1e-3, above the numerical error of the
+//   turned uniform state, and read the same at 1e-4
 // - the cells read fall in two parts. below phi_m the wave vector lies 0.39 to
 //   0.79 rad from the radial direction and the phase advances mostly through
 //   the R faces; above phi_m it lies 0.79 to 1.19 rad away and the phase
@@ -44,12 +47,16 @@
 //   velocity part and from the magnetic part; the polarization leakage is the
 //   norm of the part of that fit orthogonal to the unit vector r, over the
 //   seeded amplitude
+// - the stored cell field (B_R, B_phi, B_z) is read component by component
+//   against the cartesian wave turned by the azimuth of each cell, and the
+//   cartesian field rebuilt from the stored components against the wave
 // - the face field is the area average of the uniform field plus the
 //   circulation of the vector potential of the wave around each face, so the
 //   face divergence is zero to rounding before the first step, asserted. the
 //   normalized face divergence is the largest over the interior cells of
 //   |(R_+ B_R+ - R_- B_R-) / (R dR) + (B_phi+ - B_phi-) / (R dphi) +
-//   (B_z+ - B_z-) / dz| times dR over the field strength
+//   (B_z+ - B_z-) / dz| times dR over the field strength; with the azimuthal
+//   width taken 2% too wide the same sum over the seeded faces is 6.8e-4
 //
 // forces of a spiral field, uniform along phi and z, on 1 < R < 2:
 // - B = (A / R, B_1, B_z) carries the axial current B_1 / R, which pushes the
@@ -94,7 +101,9 @@ const GAMMA: f64 = 5.0 / 3.0;
 const CS: f64 = 1.0;
 const THETA: f64 = 1.5;
 const CFL: f64 = 0.25;
-const EPS: f64 = 1.0e-6;
+/// the amplitude of the waves: above the numerical error of the turned uniform state (7e-5 to
+/// 6e-6 in the velocity on the three grids) and small enough that a tenth of it reads the same
+const EPS: f64 = 1.0e-3;
 const RHO: f64 = 1.0;
 const PRE: f64 = 1.0 / GAMMA;
 const BN: f64 = 1.0;
@@ -318,13 +327,25 @@ fn face_field(q: usize, amplitude: f64, r: [f64; FIELDS], axis: usize, x: [f64; 
 /// width_d over the axes and the cells with the widths dR, R dphi and dz and c_f,d the fast
 /// speed along axis d, and that step times the largest sum of the three rates of one cell
 fn expected_step(q: usize) -> (f64, f64) {
+    let (single, summed) = rates(q, 0);
+    (CFL / single, CFL * summed / single)
+}
+
+/// the largest single-axis rate of the uniform state on the wedge with `pad` cells more
+/// beyond each R and phi face
+fn largest_rate(q: usize, pad: usize) -> f64 {
+    rates(q, pad).0
+}
+
+/// the largest single-axis rate and the largest sum of the three rates of one cell
+fn rates(q: usize, pad: usize) -> (f64, f64) {
     let (n, h) = (cells(q), spacing(q));
     let field = to_grid(BN, BT1, BT2);
     let (mut single, mut summed) = (0.0f64, 0.0f64);
-    for ii in 0..n[0] {
-        let rad = R_LO + (ii as f64 + 0.5) * h[0];
-        for jj in 0..n[1] {
-            let phi = mid() - ARC + (jj as f64 + 0.5) * h[1];
+    for ii in 0..n[0] + 2 * pad {
+        let rad = R_LO + (ii as f64 + 0.5 - pad as f64) * h[0];
+        for jj in 0..n[1] + 2 * pad {
+            let phi = mid() - ARC + (jj as f64 + 0.5 - pad as f64) * h[1];
             let (v, b) = (stored(FLOW, phi), stored(field, phi));
             let width = [h[0], rad * h[1], h[2]];
             let rates: [f64; 3] = std::array::from_fn(|kk| (v[kk].abs() + speed_along(Mode::Fast, b[kk])) / width[kk]);
@@ -332,16 +353,19 @@ fn expected_step(q: usize) -> (f64, f64) {
             summed = summed.max(rates.iter().sum());
         }
     }
-    (CFL / single, CFL * summed / single)
+    (single, summed)
 }
 
-/// one cell read: its grid index, its position (R, phi, z), and its fields in the wave frame
-type Cell = ([isize; 3], [f64; 3], [f64; FIELDS]);
+/// a cell read: its index, its coordinates, the eight fields with the velocity and the field
+/// turned into the wave frame, and the stored cell-centered field (B_R, B_phi, B_z)
+type Cell = ([isize; 3], [f64; 3], [f64; FIELDS], [f64; 3]);
 
 struct Run {
     cells: Vec<Cell>,
     /// the normalized face divergence over the interior before the first step and at the end
     divergence: [f64; 2],
+    /// the same sum over the seeded faces with the azimuthal width taken 2% too wide
+    divergence_with_wrong_width: f64,
     /// the first step taken
     step: f64,
     steps: u64,
@@ -355,16 +379,19 @@ macro_rules! runner {
     ($run:ident, $Sim:ty, $regime:expr, $eos:expr, $Set:ident, $scale:expr, $prim:expr, $pressure:expr) => {
         /// the uniform state plus `amplitude` times the wave of polarization `r` on the grid
         /// `cells(q)` under `solver`, evolved to `t_end`
-        fn $run(q: usize, solver: Solver, r: [f64; FIELDS], amplitude: f64, t_end: f64) -> Run {
+        fn $run(q: usize, solver: Solver, r: [f64; FIELDS], amplitude: f64, t_end: f64, pad: usize) -> Run {
             let (w0, h) = (background(), spacing(q));
+            // `pad` cells more beyond each R and phi face, at the same widths and the same step
+            let n = cells(q);
+            let cfl = CFL * largest_rate(q, pad) / largest_rate(q, 0);
             let prim = $prim;
             let pressure = $pressure;
             let mut sim: $Sim = <$Sim>::build($regime, $eos, Cylindrical)
-                .cells(cells(q))
-                .origin([R_LO, mid() - ARC, 0.0])
+                .cells([n[0] + 2 * pad, n[1] + 2 * pad, n[2]])
+                .origin([R_LO - pad as f64 * h[0], mid() - ARC - pad as f64 * h[1], 0.0])
                 .spacing(h)
                 .boundaries(Boundaries::per_axis([[BoundaryType::Outflow; 2], [BoundaryType::Outflow; 2], [BoundaryType::Periodic; 2]]))
-                .cfl(CFL)
+                .cfl(cfl)
                 .timestepping(Timestepping::Rk2)
                 .allocate()
                 .expect("sim construction failed")
@@ -374,9 +401,10 @@ macro_rules! runner {
                 })
                 .seed_faces(move |axis, x| face_field(q, amplitude, r, axis, x))
                 .build();
-            let sub = $Set::<HostMemory, f64, 3>::new($scale, CFL, THETA, &sim.geom.allocated).with_solver(solver).expect("solver/regime mismatch");
+            let sub = $Set::<HostMemory, f64, 3>::new($scale, cfl, THETA, &sim.geom.allocated).with_solver(solver).expect("solver/regime mismatch");
 
-            let divergence = |sim: &$Sim| -> f64 {
+            // the face divergence with the azimuthal width `stretch` R dphi
+            let divergence = |sim: &$Sim, stretch: f64| -> f64 {
                 let mhd = sim.fields.mhd.as_ref().expect("magnetized fields");
                 let mut worst = 0.0_f64;
                 for cc in sim.geom.interior.iter() {
@@ -389,13 +417,17 @@ macro_rules! runner {
                         (lo, hi)
                     };
                     let (br, bp, bz) = (face(0), face(1), face(2));
-                    let sum = ((rad + 0.5 * h[0]) * br.1 - (rad - 0.5 * h[0]) * br.0) / (rad * h[0]) + (bp.1 - bp.0) / (rad * h[1]) + (bz.1 - bz.0) / h[2];
+                    let sum = ((rad + 0.5 * h[0]) * br.1 - (rad - 0.5 * h[0]) * br.0) / (rad * h[0]) + (bp.1 - bp.0) / (stretch * rad * h[1]) + (bz.1 - bz.0) / h[2];
                     worst = worst.max(sum.abs());
                 }
                 worst * h[0] / (BN * BN + BT1 * BT1 + BT2 * BT2).sqrt()
             };
-            let seeded_divergence = divergence(&sim);
+            let seeded_divergence = divergence(&sim, 1.0);
             assert!(seeded_divergence < 1.0e-13, "the seeded face divergence is {seeded_divergence}");
+            // the sum tells the width R dphi from one 2% wider: the stored B_phi of the uniform
+            // field turns with the azimuth, so the wider width leaves 0.02 d_phi B_phi / R
+            let divergence_with_wrong_width = divergence(&sim, 1.02);
+            assert!(divergence_with_wrong_width > 1.0e-5, "with the azimuthal width 2% too wide the seeded face divergence is {divergence_with_wrong_width}");
 
             // zero rejections admitted: the first rejected attempt ends the evolution in an
             // error, so reaching the end time shows every step accepted at its first attempt
@@ -437,11 +469,11 @@ macro_rules! runner {
                     inside(x).then(|| {
                         let v = to_wave(cartesian(std::array::from_fn(|kk| *sim.fields.prim.vel[kk].view().at(cc)), x[1]));
                         let b = to_wave(cartesian(std::array::from_fn(|kk| *mhd.bcell[kk].view().at(cc)), x[1]));
-                        (cc, x, [*sim.fields.prim.rho.view().at(cc), v[0], v[1], v[2], pressure(&sim, cc), b[0], b[1], b[2]])
+                        (cc, x, [*sim.fields.prim.rho.view().at(cc), v[0], v[1], v[2], pressure(&sim, cc), b[0], b[1], b[2]], std::array::from_fn(|kk| *mhd.bcell[kk].view().at(cc)))
                     })
                 })
                 .collect();
-            Run { cells: read, divergence: [seeded_divergence, divergence(&sim)], step, steps: sim.iteration - first, end: sim.time, flagged_at_step_end: flagged }
+            Run { cells: read, divergence: [seeded_divergence, divergence(&sim, 1.0)], divergence_with_wrong_width, step, steps: sim.iteration - first, end: sim.time, flagged_at_step_end: flagged }
         }
     };
 }
@@ -469,9 +501,15 @@ runner!(
 );
 
 fn run(closure: Closure, q: usize, solver: Solver, r: [f64; FIELDS], amplitude: f64, t_end: f64) -> Run {
+    run_padded(closure, q, solver, r, amplitude, t_end, 0)
+}
+
+/// the same run on a wedge with `pad` cells more beyond each of its R and phi faces, at the
+/// same widths and with the courant number scaled to the same step
+fn run_padded(closure: Closure, q: usize, solver: Solver, r: [f64; FIELDS], amplitude: f64, t_end: f64, pad: usize) -> Run {
     match closure {
-        Closure::Ideal => ideal(q, solver, r, amplitude, t_end),
-        Closure::Isothermal => isothermal(q, solver, r, amplitude, t_end),
+        Closure::Ideal => ideal(q, solver, r, amplitude, t_end, pad),
+        Closure::Isothermal => isothermal(q, solver, r, amplitude, t_end, pad),
     }
 }
 
@@ -490,27 +528,39 @@ struct Part {
     leakage: f64,
     /// the summed l1 error of the eight fields against the exact wave
     l1: f64,
+    /// the l1 error of each stored cell-centered field component (B_R, B_phi, B_z) against
+    /// the exact wave turned into the cylindrical basis, over the magnitude of the field
+    /// perturbation of the wave
+    stored_field: [f64; 3],
+    /// the l1 error of the cartesian field rebuilt from the stored components, summed over
+    /// its three wave-frame components, over the sum of their amplitudes
+    cartesian_field: f64,
     cells: usize,
 }
 
 /// the wave of polarization `r` and signed speed `c` after the time `t`, in the cells below
 /// (`toward_radius`) or above the middle azimuth
 fn measure(wave: &Run, base: &Run, r: &[f64; FIELDS], c: f64, t: f64, toward_radius: bool) -> Part {
+    measure_at(wave, base, r, c, t, toward_radius, EPS)
+}
+
+/// the same reading of a wave seeded at `amplitude`
+fn measure_at(wave: &Run, base: &Run, r: &[f64; FIELDS], c: f64, t: f64, toward_radius: bool, amplitude: f64) -> Part {
     assert_eq!(wave.cells.len(), base.cells.len());
-    let part: Vec<(f64, [f64; FIELDS])> = wave
+    let part: Vec<(f64, [f64; FIELDS], f64, [f64; 3])> = wave
         .cells
         .iter()
         .zip(&base.cells)
         .filter(|(w, _)| (w.1[1] < mid()) == toward_radius)
         .map(|(w, b)| {
             assert_eq!(w.0, b.0, "the two runs read the same cells");
-            (phase(w.1), std::array::from_fn(|ff| (w.2[ff] - b.2[ff]) / EPS))
+            (phase(w.1), std::array::from_fn(|ff| (w.2[ff] - b.2[ff]) / amplitude), w.1[1], std::array::from_fn(|kk| (w.3[kk] - b.3[kk]) / amplitude))
         })
         .collect();
     // the least-squares fit a sin(psi) + b cos(psi) of each field
     let (mut ss, mut sc, mut cc) = (0.0, 0.0, 0.0);
     let (mut fs, mut fc) = ([0.0; FIELDS], [0.0; FIELDS]);
-    for (psi, d) in &part {
+    for (psi, d, _, _) in &part {
         let (s, c) = psi.sin_cos();
         ss += s * s;
         sc += s * c;
@@ -538,8 +588,19 @@ fn measure(wave: &Run, base: &Run, r: &[f64; FIELDS], c: f64, t: f64, toward_rad
     });
     let (on_sin, on_cos) = on(&all);
     let leakage = (0..FIELDS).map(|ff| (a[ff] - on_sin * r[ff]).powi(2) + (b[ff] - on_cos * r[ff]).powi(2)).sum::<f64>().sqrt();
-    let l1 = part.iter().map(|(psi, d)| (0..FIELDS).map(|ff| (d[ff] - r[ff] * (psi - turn).sin()).abs()).sum::<f64>()).sum::<f64>() / part.len() as f64;
-    Part { frequency, amplitude: on_sin.hypot(on_cos), leakage, l1, cells: part.len() }
+    let l1 = part.iter().map(|(psi, d, _, _)| (0..FIELDS).map(|ff| (d[ff] - r[ff] * (psi - turn).sin()).abs()).sum::<f64>()).sum::<f64>() / part.len() as f64;
+    // the stored field components against the cartesian wave turned by the azimuth of each cell
+    let grid_field = to_grid(r[5], r[6], r[7]);
+    let mut apart = [0.0f64; 3];
+    for (psi, _, phi, d) in &part {
+        let exact = stored(grid_field, *phi);
+        for kk in 0..3 {
+            apart[kk] += (d[kk] - exact[kk] * (psi - turn).sin()).abs();
+        }
+    }
+    let stored_field = std::array::from_fn(|kk| apart[kk] / (part.len() as f64 * dot(grid_field, grid_field).sqrt()));
+    let cartesian_field = part.iter().map(|(psi, d, _, _)| MAGNETIC.iter().map(|&ff| (d[ff] - r[ff] * (psi - turn).sin()).abs()).sum::<f64>()).sum::<f64>() / (part.len() as f64 * MAGNETIC.iter().map(|&ff| r[ff].abs()).sum::<f64>());
+    Part { frequency, amplitude: on_sin.hypot(on_cos), leakage, l1, stored_field, cartesian_field, cells: part.len() }
 }
 
 /// the largest departure of the uniform state by itself over the cells read: the velocity
@@ -549,7 +610,7 @@ fn uniform_state_off(base: &Run) -> [f64; 4] {
     let w0 = background();
     let norm = |which: [usize; 3]| which.iter().map(|&ff| w0[ff] * w0[ff]).sum::<f64>().sqrt();
     let mut off = [0.0f64; 4];
-    for (_, _, w) in &base.cells {
+    for (_, _, w, _) in &base.cells {
         let apart = |which: [usize; 3]| which.iter().map(|&ff| (w[ff] - w0[ff]).powi(2)).sum::<f64>().sqrt() / norm(which);
         off = [off[0].max(apart(VELOCITY)), off[1].max(apart(MAGNETIC)), off[2].max((w[0] / RHO - 1.0).abs()), off[3].max((w[4] / PRE - 1.0).abs())];
     }
@@ -660,18 +721,96 @@ fn the_seeded_wave_lies_on_its_polarization_and_varies_along_each_grid_axis() {
         let base = run(closure, GRIDS[0], Solver::Hlld, [0.0; FIELDS], 0.0, 0.0);
         let off = uniform_state_off(&base);
         assert!(off.iter().all(|x| *x < 1.0e-13), "the seeded uniform state is {off:?} away");
+        println!("{closure:?}: seeded face divergence {:?}, with the azimuthal width 2% too wide {}", base.divergence, base.divergence_with_wrong_width);
+        assert!(base.divergence_with_wrong_width > 1.0e8 * base.divergence[0].max(1.0e-16), "the face divergence {:?} against {} with the wrong width", base.divergence, base.divergence_with_wrong_width);
         for mode in MODES {
             let c = speed(mode);
             let r = polarization(closure, mode, c);
             let wave = run(closure, GRIDS[0], Solver::Hlld, r, EPS, 0.0);
             let spans = variation(&wave, &base, &r);
+            // the gas pressure and the density of the seeded state are positive in every cell read
+            assert!(wave.cells.iter().all(|cell| cell.2[0] > 0.9 * RHO && cell.2[4] > 0.9 * PRE), "{mode:?}: the seeded density or pressure");
             println!("{closure:?} {mode:?}: the seeded wave spans {spans:?} along R, phi, z; divergence {:?}", wave.divergence);
             assert!(spans.iter().all(|x| x[0] > 0.3 && x[1] > 1.9), "{mode:?}: the seeded wave spans {spans:?} of its amplitude along R, phi, z");
             for toward_radius in [true, false] {
                 let part = measure(&wave, &base, &r, c, 0.0, toward_radius);
                 println!("    {part:?}");
                 assert!(part.cells > 1000 && (part.amplitude - 1.0).abs() < 1.0e-6 && part.leakage < 1.0e-6 && part.frequency.iter().all(|x| x.abs() < 1.0e-6), "{mode:?}: seeded {part:?}");
+                // every stored field component carries the wave, and the seeded cell field
+                // equals it, component by component and rebuilt in the cartesian frame
+                assert!(part.stored_field.iter().all(|x| *x < 1.0e-3) && part.cartesian_field < 1.0e-3, "{mode:?}: seeded field {part:?}");
             }
+        }
+    }
+}
+
+/// what the open R and phi faces change in the cells read by t = 0.125: each run is repeated on
+/// a wedge with 2q cells more beyond each of those faces (0.4 in R and 0.2 rad) at the same
+/// widths and the same step. the fast wave, whose signals travel furthest, under hlld on the
+/// two coarser grids.
+///
+/// measured, alike for the two closures: the uniform state differs between the two wedges by
+/// 6.7e-5 and 7.6e-6 in the cells read, a numerical precursor of the open faces that falls 8.8
+/// times from the first grid to the second; the wave (run less the uniform-state run) differs
+/// by 1.5e-2 and 5.2e-3 of its amplitude at the worst cell, at the upper end of the arc read,
+/// and its l1 error by 0.4% and 0.04% of itself in either part
+#[test]
+fn the_open_faces_reach_the_cells_read_far_below_the_errors_measured() {
+    for closure in [Closure::Ideal, Closure::Isothermal] {
+        let c = speed(Mode::Fast);
+        let r = polarization(closure, Mode::Fast, c);
+        let mut state = Vec::new();
+        for (q, allowed) in [(GRIDS[0], [2.0e-2, 8.0e-5]), (GRIDS[1], [7.0e-3, 9.0e-6])] {
+            let pair = [0, 2 * q].map(|pad| (run_padded(closure, q, Solver::Hlld, [0.0; FIELDS], 0.0, T_END, pad), run_padded(closure, q, Solver::Hlld, r, EPS, T_END, pad)));
+            assert_eq!(pair[0].0.cells.len(), pair[1].0.cells.len(), "the two wedges read the same cells");
+            assert!((pair[0].0.step / pair[1].0.step - 1.0).abs() < 1.0e-12 && pair[0].0.steps.abs_diff(pair[1].0.steps) <= 1, "steps {} and {}, {} and {} of them", pair[0].0.step, pair[1].0.step, pair[0].0.steps, pair[1].0.steps);
+            for toward_radius in [true, false] {
+                let parts = [0, 1].map(|wedge| measure(&pair[wedge].1, &pair[wedge].0, &r, c, T_END, toward_radius));
+                println!("{closure:?} on {:?} toward the radius {toward_radius}:\n    {:?}\n    {:?}", cells(q), parts[0], parts[1]);
+                assert!((parts[0].l1 / parts[1].l1 - 1.0).abs() < 1.0e-2 && (parts[0].frequency[0] - parts[1].frequency[0]).abs() < 2.0e-4 && (parts[0].amplitude - parts[1].amplitude).abs() < 1.0e-3, "{closure:?} on {:?}: {:?} against {:?} with the faces further away", cells(q), parts[0], parts[1]);
+            }
+            let (mut wave_apart, mut state_apart) = (0.0f64, 0.0f64);
+            let mut at = [0.0; 3];
+            for ii in 0..pair[0].0.cells.len() {
+                let (here, there) = (pair[0].0.cells[ii].1, pair[1].0.cells[ii].1);
+                assert!((0..3).all(|kk| (here[kk] - there[kk]).abs() < 1.0e-12), "cells at {here:?} and {there:?}");
+                for ff in 0..FIELDS {
+                    let wave = |wedge: usize| (pair[wedge].1.cells[ii].2[ff] - pair[wedge].0.cells[ii].2[ff]) / EPS;
+                    if (wave(0) - wave(1)).abs() > wave_apart {
+                        wave_apart = (wave(0) - wave(1)).abs();
+                        at = here;
+                    }
+                    state_apart = state_apart.max((pair[0].0.cells[ii].2[ff] - pair[1].0.cells[ii].2[ff]).abs());
+                }
+            }
+            println!("{closure:?} on {:?}: with the open faces further away the wave differs by {wave_apart} of its amplitude at {at:?} and the uniform state by {state_apart}", cells(q));
+            assert!(wave_apart < allowed[0] && state_apart < allowed[1], "{closure:?} on {:?}: wave {wave_apart}, uniform state {state_apart}", cells(q));
+            state.push(state_apart);
+        }
+        assert!(state[1] * 5.0 < state[0], "{closure:?}: the uniform state differs by {state:?}");
+    }
+}
+
+/// the reading of a wave is the same at a tenth of its amplitude: the fast wave under hlld on
+/// the second grid at 1e-3 and at 1e-4.
+///
+/// measured: the l1 error of either part agrees to 1%, the amplitude to 2e-4 and the
+/// frequency to 1.2e-4 of k c. the numerical error of the turned uniform state is 7e-5 to 6e-6
+/// in the velocity on the three grids; a wave of amplitude 1e-6 lies below it, the slope
+/// limiter couples the two, and its l1 error then sits 10% to 28% from the values here and
+/// moves 15% to 24% with the place of the open faces
+#[test]
+fn the_wave_read_is_the_same_at_a_tenth_of_its_amplitude() {
+    for closure in [Closure::Ideal, Closure::Isothermal] {
+        let c = speed(Mode::Fast);
+        let r = polarization(closure, Mode::Fast, c);
+        let q = GRIDS[1];
+        let base = run(closure, q, Solver::Hlld, [0.0; FIELDS], 0.0, T_END);
+        let waves = [EPS, 0.1 * EPS].map(|amplitude| (amplitude, run(closure, q, Solver::Hlld, r, amplitude, T_END)));
+        for toward_radius in [true, false] {
+            let parts = waves.each_ref().map(|(amplitude, wave)| measure_at(wave, &base, &r, c, T_END, toward_radius, *amplitude));
+            println!("{closure:?} toward the radius {toward_radius}:\n    {:?}\n    {:?}", parts[0], parts[1]);
+            assert!((parts[0].l1 / parts[1].l1 - 1.0).abs() < 2.0e-2 && (parts[0].frequency[0] - parts[1].frequency[0]).abs() < 3.0e-4 && (parts[0].amplitude - parts[1].amplitude).abs() < 5.0e-4, "{closure:?}: {:?} at the amplitude 1e-3 against {:?} at 1e-4", parts[0], parts[1]);
         }
     }
 }
@@ -686,16 +825,25 @@ const GRIDS: [usize; 3] = [4, 6, 8];
 ///
 /// the bounds sit above the largest departures measured over the three modes, the two senses,
 /// the two parts of the arc, the two closures and their fluxes (hlle, hllc, hlld; hlle, hlld):
-/// the frequency 4.3e-2, 1.7e-2 and 9.2e-3 of k c off on the three grids (the magnetic reading
-/// of the ideal gas under hlle; the reading from all fields 2.4e-2, 1.7e-2, 9.2e-3), the
-/// amplitude 0.907, 0.971 and 0.989 (the fast wave of the isothermal gas under hlle), the
-/// leakage 3.5e-2, 1.1e-2 and 5.2e-3, the l1 error 0.160, 0.074 and 0.040, falling at order
-/// 1.58 to 2.36 from the first grid to the second and 1.68 to 2.62 from the second to the
-/// third. a field and a translation whose azimuthal components change sign inside the cells
-/// read (B_t2 = 1/2, V = (0.2, 0.3, 0.25)) leave the l1 error of the half of the arc holding
-/// the sign changes at order 0.6 to 1.6 on the last pair under every flux, 0.8 to 1.2 under
-/// hlle, where the other half keeps 1.9 to 2.5
-const BOUNDS: [[f64; 4]; 3] = [[5.2e-2, 0.895, 4.2e-2, 0.19], [2.1e-2, 0.965, 1.3e-2, 0.088], [1.15e-2, 0.986, 6.3e-3, 0.048]];
+/// the frequency 4.3e-2, 1.45e-2 and 7.5e-3 of k c off on the three grids (the magnetic
+/// reading; the reading from all fields 2.4e-2, 1.2e-2, 7.0e-3 and from the velocity 2.5e-2,
+/// 1.05e-2, 6.3e-3), the amplitude 0.9205, 0.976 and 0.9896, the leakage 2.9e-2, 1.0e-2 and
+/// 5.2e-3, the l1 error 0.145, 0.077 and 0.0465, falling at order 1.54 to 2.35 from the first
+/// grid to the second and 1.75 to 2.30 from the second to the third
+const BOUNDS: [[f64; 4]; 3] = [[5.0e-2, 0.905, 3.4e-2, 0.17], [1.75e-2, 0.968, 1.2e-2, 0.09], [9.0e-3, 0.985, 6.2e-3, 0.055]];
+/// the least orders of the l1 error from the first grid to the second and on to the third
+const L1_ORDERS: [f64; 2] = [1.45, 1.65];
+
+/// per grid: the bounds on the l1 error of the stored B_R, B_phi and B_z, each over the
+/// magnitude of the field perturbation, and of the cartesian field rebuilt from them
+///
+/// measured, the largest over the same arms: B_R 3.6e-2, 1.4e-2 and 7.6e-3; B_phi 4.1e-2,
+/// 1.9e-2 and 1.1e-2; B_z 5.9e-2, 2.8e-2 and 1.7e-2; the cartesian field 6.7e-2, 3.3e-2 and
+/// 2.0e-2 of the sum of its three amplitudes
+const FIELD_BOUNDS: [[f64; 4]; 3] = [[4.3e-2, 4.8e-2, 6.9e-2, 7.9e-2], [1.7e-2, 2.2e-2, 3.3e-2, 3.8e-2], [9.0e-3, 1.3e-2, 2.0e-2, 2.3e-2]];
+/// the least orders of those errors from the first grid to the second and on to the third:
+/// measured 1.30 or more, then 1.62 or more, every component of every arm
+const FIELD_ORDERS: [f64; 2] = [1.2, 1.5];
 
 /// per grid: the departures allowed of the uniform state by itself, the velocity from V over
 /// |V|, the field from B over |B|, the density and the pressure, relative
@@ -760,6 +908,8 @@ fn check(closure: Closure, solver: Solver) {
                     require(got.amplitude > allowed[1] && got.amplitude < 1.0 + 1.0e-3, format!("{grid:?}: amplitude {}", got.amplitude));
                     require(got.leakage < allowed[2], format!("{grid:?}: polarization leakage {}", got.leakage));
                     require(got.l1 < allowed[3], format!("{grid:?}: l1 error {}", got.l1));
+                    let field = FIELD_BOUNDS[GRIDS.iter().position(|g| g == q).expect("a grid of the arm")];
+                    require((0..3).all(|kk| got.stored_field[kk] < field[kk]) && got.cartesian_field < field[3], format!("{grid:?}: l1 error of the stored B_R, B_phi, B_z {:?} and of the cartesian field {}", got.stored_field, got.cartesian_field));
                     require(wave.divergence.iter().all(|d| *d < 1.0e-13), format!("{grid:?}: normalized face divergence {:?}", wave.divergence));
                     require(wave.end == T_END, format!("{grid:?}: the run ended at {}", wave.end));
                     require(wave.flagged_at_step_end == [0, 0], format!("{grid:?}: cells flagged for fallback or freeze at a step end {:?}", wave.flagged_at_step_end));
@@ -767,7 +917,12 @@ fn check(closure: Closure, solver: Solver) {
                 let orders = [(parts[0].l1 / parts[1].l1).ln() / 1.5_f64.ln(), (parts[1].l1 / parts[2].l1).ln() / (4.0_f64 / 3.0).ln()];
                 let off: Vec<f64> = parts.iter().map(|got| got.frequency.iter().map(|x| x.abs()).fold(0.0, f64::max)).collect();
                 println!("{arm}: l1 orders {orders:?}, frequency errors {off:?}");
-                require(orders[0] > 1.45 && orders[1] > 1.55, format!("l1 errors {}, {}, {}, orders {orders:?}", parts[0].l1, parts[1].l1, parts[2].l1));
+                // each stored field component by itself, and the cartesian field rebuilt from them
+                let of = |pick: &dyn Fn(&Part) -> f64| [(pick(&parts[0]) / pick(&parts[1])).ln() / 1.5_f64.ln(), (pick(&parts[1]) / pick(&parts[2])).ln() / (4.0_f64 / 3.0).ln()];
+                let field_orders = [of(&|got| got.stored_field[0]), of(&|got| got.stored_field[1]), of(&|got| got.stored_field[2]), of(&|got| got.cartesian_field)];
+                println!("{arm}: field orders {field_orders:?}");
+                require(field_orders.iter().all(|pair| pair[0] > FIELD_ORDERS[0] && pair[1] > FIELD_ORDERS[1]), format!("l1 orders of the stored B_R, B_phi, B_z and of the cartesian field {field_orders:?}"));
+                require(orders[0] > L1_ORDERS[0] && orders[1] > L1_ORDERS[1], format!("l1 errors {}, {}, {}, orders {orders:?}", parts[0].l1, parts[1].l1, parts[2].l1));
             }
             require_steps(&runs, &mut failures);
         }
