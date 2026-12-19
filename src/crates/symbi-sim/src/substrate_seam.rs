@@ -1024,9 +1024,12 @@ impl Solver {
     }
 
     /// whether this solver is physically valid for `regime`. encodes the runtime `dispatch_flux`
-    /// assert as a checkable predicate: HLLE is universal; HLLC resolves a contact wave but no
-    /// magnetic structure (non-MHD only); HLLD is the MHD 5-wave solver (MHD only). this is the
-    /// matrix `valid_for` validation reads before building a substrate.
+    /// assert as a checkable predicate: HLLE is universal; HLLC serves the regimes that carry
+    /// an energy equation and hence a thermal contact, the newtonian and the relativistic gas
+    /// with and without a field; HLLC+ serves the unmagnetized two of those; HLLD is the
+    /// five-wave solver of the magnetized regimes. this is the matrix validation reads before
+    /// building a substrate; the curved-spacetime restrictions are `curved_gas_refusal` and
+    /// `curved_magnetized_refusal`.
     pub fn valid_for(self, regime: RegimeKind) -> bool {
         match self {
             Solver::Hlle => true,
