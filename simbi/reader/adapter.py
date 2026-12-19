@@ -10,7 +10,15 @@ from numpy.typing import NDArray
 
 from simbi.reader.computation import create_computation_pipeline
 
-from .io import Checkpoint, MeshGeometry, get_base_fields
+from .io import (
+    Checkpoint,
+    MeshGeometry,
+    cell_centered_b,
+    cell_values,
+    face_name,
+    face_values,
+    get_base_fields,
+)
 
 
 class MeshAdapter:
@@ -208,9 +216,11 @@ class SimData:
 
         base_names = set(partition.hydro.primitives.keys())
 
-        # also expose face-centered magnetic names if present
+        # a staggered component is named for its faces, and stands behind the
+        # cell-centered name of a file that stores the faces alone
         if partition.hydro.magnetic is not None:
-            base_names.update(partition.hydro.magnetic.keys())
+            for name in partition.hydro.magnetic:
+                base_names.update((name, face_name(name)))
 
         return base_names.union(self._derived_names)
 
@@ -223,6 +233,10 @@ class SimData:
         handles both primitive fields and derived fields like b1_mean.
         stitches together multi-partition data.
 
+        b1, b2, b3 are the cell-centered magnetic components, shaped like rho.
+        b1_face, b2_face, b3_face are the staggered face arrays, first physical
+        face to last, on a level stored as one partition.
+
         Uses caching for derived field evaluations.
         """
         if level >= self.num_levels:
@@ -232,21 +246,23 @@ class SimData:
 
         level_data = self._checkpoint.levels[level]
         halo = level_data.mesh.halo_radius
+        cells = tuple(level_data.mesh.global_cells)
 
         # single partition case
         if level_data.num_partitions == 1:
             partition = level_data.partitions[0]
+            staggered = partition.hydro.magnetic or {}
 
             # get field data
             field_data = None
             if field_name in partition.hydro.primitives:
                 field = partition.hydro.primitives[field_name]
-                field_data = field.interior(halo).data
-            elif (
-                partition.hydro.magnetic is not None
-                and field_name in partition.hydro.magnetic
-            ):
-                field_data = partition.hydro.magnetic[field_name].data
+                field_data = cell_values(field, cells, halo)
+            elif field_name in staggered:
+                # a file that stores the faces alone: the mean of the two faces of a cell
+                field_data = cell_centered_b(partition.hydro, field_name, cells, halo)
+            elif field_name in {face_name(name) for name in staggered}:
+                field_data = face_values(staggered[field_name[:2]], cells, halo)
             elif field_name in self._derived_names:
                 # derived field handling
                 cache_key = (field_name, level)
@@ -279,21 +295,31 @@ class SimData:
         halo = level_data.mesh.halo_radius
         global_shape = level_data.mesh.global_cells
 
+        # the faces of neighboring partitions share the face on their common boundary; the
+        # cell stitch below places owned cells, so a staggered array is refused by name
+        staggered = {
+            name
+            for partition in level_data.partitions
+            for name in (partition.hydro.magnetic or {})
+        }
+        in_primitives = any(
+            field_name in partition.hydro.primitives
+            for partition in level_data.partitions
+        )
+        if field_name in {face_name(name) for name in staggered} or (
+            field_name in staggered and not in_primitives
+        ):
+            raise NotImplementedError(
+                f"field '{field_name}' reads staggered faces, which are stitched on "
+                f"levels stored as one partition; level {level} holds "
+                f"{level_data.num_partitions}"
+            )
+
         # allocate output array for the full mesh domain
         result = np.zeros(global_shape, dtype=np.float64)
 
         # check if field exists in any partition
-        found_field = False
-        for partition in level_data.partitions:
-            if field_name in partition.hydro.primitives:
-                found_field = True
-                break
-            if (
-                partition.hydro.magnetic is not None
-                and field_name in partition.hydro.magnetic
-            ):
-                found_field = True
-                break
+        found_field = in_primitives
 
         if not found_field:
             # try derived fields
@@ -321,11 +347,6 @@ class SimData:
             if field_name in partition.hydro.primitives:
                 field = partition.hydro.primitives[field_name]
                 field_data = field.interior(halo).data
-            elif (
-                partition.hydro.magnetic is not None
-                and field_name in partition.hydro.magnetic
-            ):
-                field_data = partition.hydro.magnetic[field_name].data
 
             if field_data is not None:
                 result[slices] = field_data

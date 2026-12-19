@@ -95,8 +95,11 @@ class FieldData:
 class HydroFields:
     """hydrodynamic fields for one partition."""
 
-    primitives: dict[str, FieldData]  # rho, p, v1, v2, v3, chi
-    magnetic: Optional[dict[str, FieldData]]  # b1, b2, b3 (face-centered)
+    # rho, p, v1, v2, v3, chi and the cell-centered magnetic components b1, b2, b3
+    primitives: dict[str, FieldData]
+    # the staggered face components, keyed b1, b2, b3 by their normal axis; the accessors
+    # publish them as b1_face, b2_face, b3_face
+    magnetic: Optional[dict[str, FieldData]]
 
     @property
     def has_magnetic(self) -> bool:
@@ -184,6 +187,100 @@ class Checkpoint:
 # =============================================================================
 
 
+# =============================================================================
+# stored regions: which part of a dataset is the physical grid
+# =============================================================================
+
+MAGNETIC_COMPONENTS = ("b1", "b2", "b3")
+
+
+def face_name(component: str) -> str:
+    """the accessor name of the staggered face array of a cell component name."""
+    return f"{component}_face"
+
+
+def staggered_axis(component: str, ndim: int) -> int:
+    """the storage axis normal to the faces of a component: b1 on the last axis, b2 on the
+    one before it, b3 on the one before that."""
+    axis = ndim - int(component[1])
+    if axis < 0:
+        raise ValueError(f"{component} has no face on a grid of {ndim} axes")
+    return axis
+
+
+def physical_region(
+    shape: tuple[int, ...],
+    cells: tuple[int, ...],
+    halo: int,
+    name: str,
+    staggered: Optional[int] = None,
+) -> tuple[slice, ...]:
+    """
+    the slices of a stored array that hold the physical grid, decided from the stored shape.
+
+    `cells` is the cell count of the level in storage order and `staggered` the axis that
+    carries one face more than cells. a dataset the size of the physical grid is returned
+    whole; one that is `halo` wider on both ends of every axis loses that halo; any other
+    shape is refused by name.
+    """
+    want = tuple(n + (1 if ax == staggered else 0) for ax, n in enumerate(cells))
+    if tuple(shape) == want:
+        return tuple(slice(None) for _ in shape)
+    if halo > 0 and tuple(shape) == tuple(n + 2 * halo for n in want):
+        return tuple(slice(halo, -halo) for _ in shape)
+    raise ValueError(
+        f"field '{name}' is stored with shape {tuple(shape)}; the grid holds {want} "
+        f"and with its halo of {halo} holds {tuple(n + 2 * halo for n in want)}"
+    )
+
+
+def cell_values(field: FieldData, cells: tuple[int, ...], halo: int) -> NDArray:
+    """the physical cells of a stored cell-centered field."""
+    return field.data[physical_region(field.shape, cells, halo, field.name)]
+
+
+def face_values(field: FieldData, cells: tuple[int, ...], halo: int) -> NDArray:
+    """
+    the physical faces of a stored staggered component, first face to last face.
+
+    a stored domain, written with the first grid axis first, must span the dataset.
+    """
+    extent = tuple(int(n) for n in field.domain.shape)
+    if extent not in (field.shape, field.shape[::-1]):
+        raise ValueError(
+            f"face field '{field.name}' is stored with shape {field.shape} and a "
+            f"domain of extent {extent}"
+        )
+    axis = staggered_axis(field.name, field.ndim)
+    return field.data[
+        physical_region(field.shape, cells, halo, face_name(field.name), axis)
+    ]
+
+
+def faces_to_cells(faces: NDArray, axis: int) -> NDArray:
+    """the mean of the two faces of each cell along the staggered axis."""
+    low = [slice(None)] * faces.ndim
+    high = [slice(None)] * faces.ndim
+    low[axis], high[axis] = slice(0, -1), slice(1, None)
+    return 0.5 * (faces[tuple(low)] + faces[tuple(high)])
+
+
+def cell_centered_b(
+    hydro: "HydroFields", component: str, cells: tuple[int, ...], halo: int
+) -> Optional[NDArray]:
+    """
+    the cell-centered magnetic component over the physical cells: the stored cell
+    field, or the mean of the two stored faces of each cell in a file that holds the
+    faces alone. `None` when the file holds neither.
+    """
+    if component in hydro.primitives:
+        return cell_values(hydro.primitives[component], cells, halo)
+    if hydro.magnetic is not None and component in hydro.magnetic:
+        faces = face_values(hydro.magnetic[component], cells, halo)
+        return faces_to_cells(faces, staggered_axis(component, faces.ndim))
+    return None
+
+
 def read_domain(group: h5py.Group) -> Result[Domain, str]:
     """read domain/start and domain/fin datasets."""
     try:
@@ -225,6 +322,12 @@ def read_face_field(
             return Err(f"magnetic field '{cpp_name}' not found")
 
         b_group = mag_group[cpp_name]
+
+        # a face component stored as one dataset spans the dataset
+        if isinstance(b_group, h5py.Dataset):
+            data = np.asarray(b_group[()])
+            domain = Domain(start=tuple([0] * data.ndim), fin=tuple(data.shape))
+            return Ok(FieldData(data=data, domain=domain, name=py_name))
 
         # read domain
         domain_result = read_domain(b_group)
@@ -630,14 +733,27 @@ def read_checkpoint(filename: str) -> Result[Checkpoint, str]:
 
 
 def get_base_fields(
-    checkpoint: Checkpoint, unpad: bool = True
+    checkpoint: Checkpoint, unpad: bool = True, magnetic: str = "cell"
 ) -> dict[str, NDArray]:
     """
-    extract base-level primitive fields as simple dict[str, array].
+    extract base-level fields as simple dict[str, array].
 
     useful for visualization and analysis that works from whole fields.
     assumes single partition at level 0.
+
+    magnetic field names:
+      b1, b2, b3                 cell-centered components, shaped like rho. with
+                                 `unpad=True` a file that stores the faces alone gives
+                                 the mean of the two faces of each cell.
+      b1_face, b2_face, b3_face  the staggered face arrays, first physical face to last,
+                                 one entry more than cells along the normal axis. the
+                                 faces are stored without halo, so `unpad` leaves them
+                                 whole.
+    `magnetic="face"` keeps the earlier naming for a caller written against it: b1, b2,
+    b3 hold the staggered face arrays where the file stores them.
     """
+    if magnetic not in ("cell", "face"):
+        raise ValueError(f"magnetic must be 'cell' or 'face', got {magnetic!r}")
     base = checkpoint.base_level()
     if base.num_partitions != 1:
         raise ValueError(
@@ -646,21 +762,20 @@ def get_base_fields(
         )
 
     partition = base.partitions[0]
-    halo = base.mesh.halo_radius if unpad else 0
+    cells = tuple(base.mesh.global_cells)
+    halo = base.mesh.halo_radius
 
     fields = {}
     for name, field in partition.hydro.primitives.items():
-        if unpad:
-            fields[name] = field.interior(halo).data
-        else:
-            fields[name] = field.data
+        fields[name] = cell_values(field, cells, halo) if unpad else field.data
 
-    # add face-centered magnetic fields if present
     if partition.hydro.has_magnetic:
         for name, field in partition.hydro.magnetic.items():
-            if unpad:
-                fields[name] = field.interior(halo).data
-            else:
-                fields[name] = field.data
+            faces = face_values(field, cells, halo) if unpad else field.data
+            fields[face_name(name)] = faces
+            if magnetic == "face":
+                fields[name] = faces
+            elif name not in fields and unpad:
+                fields[name] = cell_centered_b(partition.hydro, name, cells, halo)
 
     return fields

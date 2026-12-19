@@ -447,20 +447,22 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
             mesh = MeshAdapter(level_data.mesh, owned_domain=owned_domain)
             halo = mesh.halo_radius
 
-            # build base field mapping from FieldData objects:
-            # - primitives: use interior(halo).data to remove ghost/halo cells
-            # - magnetic: use raw face-centered .data
+            # build base field mapping from FieldData objects, every entry over the
+            # physical cells: the primitives, with b1, b2, b3 the cell-centered magnetic
+            # components
+            from simbi.reader.io import cell_centered_b, cell_values
+
+            cells = tuple(level_data.mesh.global_cells)
             mapping: dict[str, Array] = {}
 
-            # primitives (cell-centered)
             for name, field in partition.hydro.primitives.items():
-                mapping[name] = field.interior(halo).data
+                mapping[name] = cell_values(field, cells, halo)
 
-            # magnetic fields (face-centered) - keep raw data; viz will handle centering/averaging
-            # magnetic fields (face-centered) - guard against missing magnetic dict
-            if partition.hydro.magnetic is not None:
-                for name, field in partition.hydro.magnetic.items():
-                    mapping[name] = field.data
+            # a file that stores the staggered faces alone gives the mean of the two
+            # faces of each cell
+            for name in partition.hydro.magnetic or {}:
+                if name not in mapping:
+                    mapping[name] = cell_centered_b(partition.hydro, name, cells, halo)
 
             # the local closure field includes halos, just like the primitives.
             # older checkpoints carry only a constant sound speed in metadata.
@@ -1124,9 +1126,8 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
         base_pipeline[f"m{ii}"] = compute_momentum_component(ii - 1)
 
     if data.metadata.is_mhd:
-        # cell-centered lab-frame magnetic field b1_mean / b2_mean / b3_mean (the plain b1/b2/b3
-        # names resolve to the raw face-centered fields, so the cell-centered form carries the
-        # _mean suffix).
+        # cell-centered lab-frame magnetic field under the names b1_mean / b2_mean / b3_mean,
+        # equal to the plain b1 / b2 / b3; the staggered faces are b1_face / b2_face / b3_face.
         for ii in range(1, vector_dof + 1):
             base_pipeline[f"b{ii}_mean"] = compute_b_labframe_component(ii - 1)
         # spatial components of the comoving magnetic four-vector, defined only for the
