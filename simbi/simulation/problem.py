@@ -1258,7 +1258,9 @@ class SimbiProblem(BaseModel):
         worker of a launch evaluate the cells and faces of its own tiles. such a config
         builds its `initial_primitive_state` from the same two callables
         (`simbi.simulation.cellwise.magnetized_state_from_points`). None, the default, for a
-        field stated as iterators over the whole grid."""
+        field stated as iterators over the whole grid. the value a face expects on a flat
+        spherical grid, its units and its weight are stated under
+        `initial_primitive_state`."""
         return None
 
     def initial_reduced_state(self):
@@ -1283,6 +1285,31 @@ class SimbiProblem(BaseModel):
         returns:
             for hydro: a callable that returns a generator yielding (rho, v1, [v2, v3,] p)
             for mhd: a tuple of (gas_gen, bx_gen, by_gen, bz_gen)
+
+        staggered field values on a flat spherical grid (r, theta, phi):
+            each generator yields one float per face, first axis fastest, the component
+            along a grid axis on the faces across it (one more face than cells along that
+            axis). the float is the physical (orthonormal) component B_r, B_theta or B_phi
+            in the units where the magnetic pressure is B^2 / 2. the induction step keeps,
+            to rounding, the sum over the six faces of a cell of weight times face value,
+            with the weights
+                radial face     r^2 sin(theta_mid) dtheta dphi
+                polar face      r_mid dr sin(theta) dphi
+                azimuthal face  r_mid dr dtheta
+            theta_mid and r_mid the arithmetic midpoints of the cell. a divergence-free
+            seed gives each face the circulation of a vector potential around the face
+            over that weight. for the uniform field B_0 along the axis, A_phi =
+            B_0 r sin(theta) / 2:
+                B_r     = B_0 (sin^2(theta_hi) - sin^2(theta_lo)) / (2 sin(theta_mid) dtheta)
+                B_theta = -B_0 sin(theta)
+                B_phi   = 0
+            the radial weight is the exact face area r^2 (cos(theta_lo) - cos(theta_hi)) dphi
+            over kappa = sin(dtheta / 2) / (dtheta / 2). a divergence computed from a
+            checkpoint with exact radial areas therefore reads (kappa - 1), about
+            -dtheta^2 / 24, times the radial term of a field whose weighted sum is zero, and
+            a radial face seeded with the flux over its exact area carries a weighted sum of
+            that size, which the run accepts and the induction step then conserves.
+            `simbi_configs/examples/newtonian/nmhd_polar_shell_3d.py` seeds this way.
         """
         raise NotImplementedError(
             "subclasses must implement initial_primitive_state"
