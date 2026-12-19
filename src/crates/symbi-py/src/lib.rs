@@ -13441,6 +13441,22 @@ fn validate_config_preflight(cfg: &Config) -> Result<(), String> {
     validate_config_checks(cfg)
 }
 
+/// every refusal the configuration by itself decides, in the order a run meets them: the device
+/// request and the checks ahead of the initial state, the scope of the run, and the scope of
+/// the tiled march on several devices. the validation entry applies exactly this, so a
+/// configuration it accepts is refused by a run for one of three reasons alone: the rows of
+/// the materialized initial state (their width, a drained dye or tracer cohort), the contents
+/// of a restart checkpoint, or the kernel coverage the dispatch reads once the grid exists
+fn validate_configuration(cfg: &Config) -> Result<(), String> {
+    validate_config_preflight(cfg)?;
+    validate_run(cfg)?;
+    if cfg.n_gpus > 1 {
+        validate_tiled_march(cfg)?;
+        validate_tiled_balance(cfg)?;
+    }
+    Ok(())
+}
+
 /// the configuration checks every entry point applies before draining the initial state; the
 /// single-process entry adds its device request on top
 fn validate_config_checks(cfg: &Config) -> Result<(), String> {
@@ -13547,7 +13563,7 @@ fn validate_config_checks(cfg: &Config) -> Result<(), String> {
 #[pyfunction]
 fn validate_simulation(sim_info: &Bound<'_, PyDict>) -> PyResult<()> {
     let cfg = parse_config(sim_info)?;
-    validate_config_preflight(&cfg).map_err(PyValueError::new_err)
+    validate_configuration(&cfg).map_err(PyValueError::new_err)
 }
 
 /// read-only live monitor: poll `<rundir>/.simbi-live/snapshot.bin` (written by a
