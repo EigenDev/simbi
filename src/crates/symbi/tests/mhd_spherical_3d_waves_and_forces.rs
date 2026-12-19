@@ -389,12 +389,25 @@ fn expected_step(q: usize) -> (f64, f64) {
     (CFL / single, CFL * summed / single)
 }
 
+/// `value` after asserting it a finite number; the failure names the component, the cell and
+/// the solver. `f64::max` and `f64::min` return their other argument when one is NaN, so every
+/// sample of a run and every quantity entering an extremum over its cells passes through here
+#[track_caller]
+fn finite(value: f64, component: &str, cell: [isize; 3], solver: Solver) -> f64 {
+    assert!(value.is_finite(), "{solver:?}: {component} at cell {cell:?} is {value}");
+    value
+}
+
+/// the stored face fields by axis
+const FACE_NAMES: [&str; 3] = ["B_r on its face", "B_theta on its face", "B_phi on its face"];
+
 /// a cell read: its index, its coordinates, the eight fields with the velocity and the field
 /// turned into the wave frame, the stored cell-centered field (B_r, B_theta, B_phi), and the
 /// values of its three low faces
 type Cell = ([isize; 3], [f64; 3], [f64; FIELDS], [f64; 3], [f64; 3]);
 
 struct Run {
+    solver: Solver,
     cells: Vec<Cell>,
     /// the normalized face divergence over the interior before the first step and at the end
     divergence: [f64; 2],
@@ -459,12 +472,12 @@ macro_rules! runner {
                         below[dd] -= 0.5 * h[dd];
                         above[dd] += 0.5 * h[dd];
                         let (low, high) = (*mhd.bface[dd].view().at(cc), *mhd.bface[dd].view().at(up));
-                        assert!(low.is_finite() && high.is_finite(), "{solver:?}: face {dd} of cell {cc:?} holds {low} and {high}");
+                        let (low, high) = (finite(low, FACE_NAMES[dd], cc, solver), finite(high, FACE_NAMES[dd], up, solver));
                         let measure: fn(usize, [f64; 3], [f64; 3]) -> f64 = if exact_area { area } else { weight };
                         let through = measure(dd, above, h) * high - measure(dd, below, h) * low;
                         sum += if dd == 2 { through / stretch } else { through };
                     }
-                    worst = worst.max((sum / volume(x, h)).abs());
+                    worst = worst.max(finite((sum / volume(x, h)).abs(), "face divergence", cc, solver));
                 }
                 worst * h[0] / (BN * BN + BT1 * BT1 + BT2 * BT2).sqrt()
             };
@@ -518,15 +531,16 @@ macro_rules! runner {
                 .filter_map(|cc| {
                     let x = sim.geom.cell_coord(cc);
                     inside(x).then(|| {
-                        let field: [f64; 3] = std::array::from_fn(|kk| *mhd.bcell[kk].view().at(cc));
-                        let v = to_wave(cartesian(std::array::from_fn(|kk| *sim.fields.prim.vel[kk].view().at(cc)), x));
+                        let read = |value: f64, component: &str| finite(value, component, cc, solver);
+                        let field: [f64; 3] = std::array::from_fn(|kk| read(*mhd.bcell[kk].view().at(cc), ["B_r", "B_theta", "B_phi"][kk]));
+                        let v = to_wave(cartesian(std::array::from_fn(|kk| read(*sim.fields.prim.vel[kk].view().at(cc), ["v_r", "v_theta", "v_phi"][kk])), x));
                         let b = to_wave(cartesian(field, x));
-                        let faces: [f64; 3] = std::array::from_fn(|kk| *mhd.bface[kk].view().at(cc));
-                        (cc, x, [*sim.fields.prim.rho.view().at(cc), v[0], v[1], v[2], pressure(&sim, cc), b[0], b[1], b[2]], field, faces)
+                        let faces: [f64; 3] = std::array::from_fn(|kk| read(*mhd.bface[kk].view().at(cc), FACE_NAMES[kk]));
+                        (cc, x, [read(*sim.fields.prim.rho.view().at(cc), "rho"), v[0], v[1], v[2], read(pressure(&sim, cc), "p"), b[0], b[1], b[2]], field, faces)
                     })
                 })
                 .collect();
-            Run { cells: read, divergence: [seeded_divergence, divergence(&sim, 1.0, false)], divergence_with_wrong_width, divergence_with_exact_area, step, steps: sim.iteration - first, end: sim.time, flagged_at_step_end: flagged }
+            Run { solver, cells: read, divergence: [seeded_divergence, divergence(&sim, 1.0, false)], divergence_with_wrong_width, divergence_with_exact_area, step, steps: sim.iteration - first, end: sim.time, flagged_at_step_end: flagged }
         }
     };
 }
@@ -670,13 +684,14 @@ fn uniform_state_off(q: usize, base: &Run) -> [f64; 5] {
     let (w0, h) = (background(), spacing(q));
     let norm = |which: [usize; 3]| which.iter().map(|&ff| w0[ff] * w0[ff]).sum::<f64>().sqrt();
     let mut off = [0.0f64; 5];
-    for (_, x, w, _, faces) in &base.cells {
+    for (cell, x, w, _, faces) in &base.cells {
         let apart = |which: [usize; 3]| which.iter().map(|&ff| (w[ff] - w0[ff]).powi(2)).sum::<f64>().sqrt() / norm(which);
-        off = [off[0].max(apart(VELOCITY)), off[1].max(apart(MAGNETIC)), off[2].max((w[0] / RHO - 1.0).abs()), off[3].max((w[4] / PRE - 1.0).abs()), off[4]];
+        let read = |value: f64, component: &str| finite(value, component, *cell, base.solver);
+        off = [off[0].max(read(apart(VELOCITY), "velocity of the uniform state")), off[1].max(read(apart(MAGNETIC), "cell field of the uniform state")), off[2].max(read((w[0] / RHO - 1.0).abs(), "density of the uniform state")), off[3].max(read((w[4] / PRE - 1.0).abs(), "pressure of the uniform state")), off[4]];
         for kk in 0..3 {
             let mut face = *x;
             face[kk] -= 0.5 * h[kk];
-            off[4] = off[4].max((faces[kk] - uniform_face(q, kk, face)).abs() / norm(MAGNETIC));
+            off[4] = off[4].max(read((faces[kk] - uniform_face(q, kk, face)).abs() / norm(MAGNETIC), FACE_NAMES[kk]));
         }
     }
     off
@@ -688,7 +703,7 @@ fn variation(wave: &Run, base: &Run, r: &[f64; FIELDS]) -> [[f64; 2]; 3] {
     std::array::from_fn(|axis| {
         let mut lines: HashMap<[isize; 2], (f64, f64, usize)> = HashMap::new();
         for (w, b) in wave.cells.iter().zip(&base.cells) {
-            let on: f64 = (0..FIELDS).map(|ff| r[ff] * (w.2[ff] - b.2[ff]) / EPS).sum();
+            let on = finite((0..FIELDS).map(|ff| r[ff] * (w.2[ff] - b.2[ff]) / EPS).sum(), "seeded wave on its polarization", w.0, wave.solver);
             let key = [w.0[(axis + 1) % 3], w.0[(axis + 2) % 3]];
             let line = lines.entry(key).or_insert((f64::MAX, f64::MIN, 0));
             *line = (line.0.min(on), line.1.max(on), line.2 + 1);
@@ -871,7 +886,9 @@ fn the_open_faces_reach_the_cells_read_far_below_the_errors_measured() {
                         wave_apart = (wave(0) - wave(1)).abs();
                         at = here;
                     }
-                    state_apart = state_apart.max((pair[0].0.cells[ii].2[ff] - pair[1].0.cells[ii].2[ff]).abs());
+                    let cell = pair[0].0.cells[ii].0;
+                    finite(wave(0) - wave(1), "wave field between the two wedges", cell, Solver::Hlld);
+                    state_apart = state_apart.max(finite((pair[0].0.cells[ii].2[ff] - pair[1].0.cells[ii].2[ff]).abs(), "uniform state between the two wedges", cell, Solver::Hlld));
                 }
             }
             let moved = [(parts[0].l1 / parts[1].l1 - 1.0).abs(), (parts[0].frequency[0] - parts[1].frequency[0]).abs(), (parts[0].frequency[2] - parts[1].frequency[2]).abs(), (parts[0].amplitude - parts[1].amplitude).abs()];
@@ -1143,17 +1160,17 @@ macro_rules! forces {
                     below[dd] -= 0.5 * h[dd];
                     above[dd] += 0.5 * h[dd];
                     let (low, high) = (*mhd.bface[dd].view().at(cc), *mhd.bface[dd].view().at(up));
-                    assert!(low.is_finite() && high.is_finite(), "{solver:?}: face {dd} of cell {cc:?} holds {low} and {high}");
+                    let (low, high) = (finite(low, FACE_NAMES[dd], cc, solver), finite(high, FACE_NAMES[dd], up, solver));
                     sum += weight(dd, above, h) * high - weight(dd, below, h) * low;
                 }
-                out.divergence = out.divergence.max((sum / volume(x, h)).abs() * h[0] / TOROIDAL);
+                out.divergence = out.divergence.max(finite((sum / volume(x, h)).abs() * h[0] / TOROIDAL, "face divergence", cc, solver));
                 if x[0] > FORCE_R[0] && x[0] < FORCE_R[1] && x[1] > FORCE_POLAR[0] && x[1] < FORCE_POLAR[1] {
-                    let v: [f64; 3] = std::array::from_fn(|kk| *sim.fields.prim.vel[kk].view().at(cc));
+                    let v: [f64; 3] = std::array::from_fn(|kk| finite(*sim.fields.prim.vel[kk].view().at(cc), ["v_r", "v_theta", "v_phi"][kk], cc, solver));
                     let scale = TOROIDAL * TOROIDAL * t_end / (RHO * x[0]);
                     let want = if current_free { [0.0, 0.0] } else { [-scale, -scale / x[1].tan()] };
-                    out.radial = out.radial.max((v[0] - want[0]).abs() / scale);
-                    out.polar = out.polar.max((v[1] - want[1]).abs() / scale);
-                    out.azimuthal = out.azimuthal.max(v[2].abs() / scale);
+                    out.radial = out.radial.max(finite((v[0] - want[0]).abs() / scale, "departure of v_r", cc, solver));
+                    out.polar = out.polar.max(finite((v[1] - want[1]).abs() / scale, "departure of v_theta", cc, solver));
+                    out.azimuthal = out.azimuthal.max(finite(v[2].abs() / scale, "v_phi over the scale", cc, solver));
                     counted += 1;
                 }
             }
@@ -1211,6 +1228,20 @@ fn check_forces(closure: Closure, solver: Solver) {
         }
     }
     assert!(failures.is_empty(), "{} departures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// a sample that is not a finite number fails with its component, cell and solver
+#[test]
+#[should_panic(expected = "Hllc: B_theta at cell [3, 4, 5] is NaN")]
+fn a_nan_sample_fails_with_its_component_cell_and_solver() {
+    finite(f64::NAN, "B_theta", [3, 4, 5], Solver::Hllc);
+}
+
+/// an infinite sample fails the same way
+#[test]
+#[should_panic(expected = "Hlle: p at cell [0, 7, 1] is -inf")]
+fn an_infinite_sample_fails_with_its_component_cell_and_solver() {
+    finite(f64::NEG_INFINITY, "p", [0, 7, 1], Solver::Hlle);
 }
 
 /// the two components of the force are a sizable part of B_1^2 / (rho r) in the cells read

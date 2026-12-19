@@ -124,6 +124,16 @@ fn kernels(sim: &Sim, solver: Solver) -> RmhdSubstrateKernelSet<HostMemory, f64,
     RmhdSubstrateKernelSet::<HostMemory, f64, 2>::new(GAMMA, CFL, THETA, &sim.geom.allocated).with_solver(solver).expect("solver/regime mismatch")
 }
 
+/// `value` after asserting it a finite number; the failure names the component, the cell and
+/// the solver. `f64::max` and `f64::min` return their other argument when one is NaN, so every
+/// sample and every quantity entering an extremum passes through here first. a quantity of a
+/// whole radial row is named by the first cell of the row
+#[track_caller]
+fn finite(value: f64, component: &str, cell: [isize; 2], solver: Solver) -> f64 {
+    assert!(value.is_finite(), "{solver:?}: {component} at cell {cell:?} is {value}");
+    value
+}
+
 /// what a run recorded besides its fields
 #[derive(Clone, Copy, Debug, Default)]
 struct Record {
@@ -218,25 +228,28 @@ fn measure(sign: f64, n: usize, solver: Solver, amplitude: f64) -> Measured {
         let [r, phi] = sim.geom.cell_coord(c);
         let row = c[0] as usize;
         radius[row] = r;
-        let got = [*sim.fields.prim.vel[2].view().at(c) * inertia(r).sqrt() / EPS, *mhd.bcell[2].view().at(c) / EPS];
+        let read = |value: f64, component: &str| finite(value, component, c, solver);
+        let v: [f64; 3] = std::array::from_fn(|kk| read(*sim.fields.prim.vel[kk].view().at(c), ["v_r", "v_phi", "v_z"][kk]));
+        let (rho, p) = (read(*sim.fields.prim.rho.view().at(c), "rho"), read(*pre.view().at(c), "p"));
+        let got = [v[2] * inertia(r).sqrt() / EPS, read(*mhd.bcell[2].view().at(c), "B_z") / EPS];
         for (ff, value) in got.iter().enumerate() {
             coefficient[row][ff][0] += 2.0 / n as f64 * value * (M * phi).sin();
             coefficient[row][ff][1] += 2.0 / n as f64 * value * (M * phi).cos();
         }
         let (r_lo, r_hi) = (r - 0.5 * dr, r + 0.5 * dr);
-        let radial = (r_hi * *mhd.bface[0].view().at([c[0] + 1, c[1]]) - r_lo * *mhd.bface[0].view().at(c)) / (r * dr);
-        let azimuthal = (*mhd.bface[1].view().at([c[0], c[1] + 1]) - *mhd.bface[1].view().at(c)) / (r * dphi);
-        out.divergence = out.divergence.max((radial + azimuthal).abs() * dr / B0);
+        let face = |axis: usize, at: [isize; 2]| finite(*mhd.bface[axis].view().at(at), ["B_r on its face", "B_phi on its face"][axis], at, solver);
+        let radial = (r_hi * face(0, [c[0] + 1, c[1]]) - r_lo * face(0, c)) / (r * dr);
+        let azimuthal = (face(1, [c[0], c[1] + 1]) - face(1, c)) / (r * dphi);
+        out.divergence = out.divergence.max(read((radial + azimuthal).abs() * dr / B0, "face divergence"));
         if r > R_READ.0 && r < R_READ.1 {
             let exact = (M * (phi - sign * omega(r) * t_end)).sin();
             out.l1 += (got[0] + sign * exact).abs() + (got[1] - exact).abs();
-            let speed = sim.fields.prim.vel[0].view().at(c).abs().max(sim.fields.prim.vel[1].view().at(c).abs());
-            out.in_plane = out.in_plane.max(speed / (omega(r) * r));
-            out.gas = out.gas.max((*sim.fields.prim.rho.view().at(c) / RHO - 1.0).abs()).max((*pre.view().at(c) / PRE - 1.0).abs());
+            out.in_plane = out.in_plane.max(read(v[0].abs().max(v[1].abs()) / (omega(r) * r), "in-plane speed"));
+            out.gas = out.gas.max(read((rho / RHO - 1.0).abs(), "density change")).max(read((p / PRE - 1.0).abs(), "pressure change"));
             counted += 1;
         }
     }
-    out.l1 /= counted as f64;
+    out.l1 = finite(out.l1 / counted as f64, "l1 error over the rows read", [0, 0], solver);
     let read: Vec<usize> = (0..nr).filter(|&row| radius[row] > R_READ.0 && radius[row] < R_READ.1).collect();
     assert!(read.len() >= nr / 4, "{} rows read", read.len());
     for (nth, &row) in read.iter().enumerate() {
@@ -245,8 +258,9 @@ fn measure(sign: f64, n: usize, solver: Solver, amplitude: f64) -> Measured {
         let from_velocity = (sign * v[1]).atan2(-sign * v[0]) / (M * t_end);
         let from_field = (-b[1]).atan2(b[0]) / (M * t_end);
         let want = sign * omega(radius[row]);
-        out.speed_off = [out.speed_off[0].max((from_velocity / want - 1.0).abs()), out.speed_off[1].max((from_field / want - 1.0).abs())];
-        out.amplitude = [out.amplitude[0].min(v[0].hypot(v[1])), out.amplitude[1].min(b[0].hypot(b[1]))];
+        let of_row = |value: f64, component: &str| finite(value, component, [row as isize, 0], solver);
+        out.speed_off = [out.speed_off[0].max(of_row((from_velocity / want - 1.0).abs(), "angular phase speed from v_z")), out.speed_off[1].max(of_row((from_field / want - 1.0).abs(), "angular phase speed from B_z"))];
+        out.amplitude = [out.amplitude[0].min(of_row(v[0].hypot(v[1]), "amplitude of v_z")), out.amplitude[1].min(of_row(b[0].hypot(b[1]), "amplitude of B_z"))];
         if nth == 0 {
             out.ends[0] = from_velocity;
             out.end_radii[0] = radius[row];
@@ -338,11 +352,25 @@ fn check(solver: Solver) {
             // the wave leaves the gas and the in-plane velocity as the field by itself does: its
             // own contribution is of second order in the amplitude, 1e-12
             require((m.in_plane - rest[level].in_plane).abs() < 1.0e-9, format!("in-plane speed {} of the alfven speed against {} without the wave", m.in_plane, rest[level].in_plane));
-            // under hllc the wave turns radial faces to the two-wave flux, which the field by
-            // itself leaves on the null-field flux, and the truncation error of the radial
-            // balance follows the flux: the gas changes by 3.63e-7, 9.2e-8, 2.54e-8 with the wave
-            // against 4.56e-7, 1.05e-7, 2.49e-8 without it, and 3.65e-7, 9.3e-8, 2.34e-8 under hlle
-            require(m.gas < REST_BOUNDS[level][0] && (solver == Solver::Hllc || (m.gas - rest[level].gas).abs() < 1.0e-9), format!("density or pressure changed by {} against {} without the wave", m.gas, rest[level].gas));
+            // the gas change equals the one under the field by itself to 1e-9 while the radial
+            // faces keep the flux the field by itself gives them. the replay grants the one
+            // exception: radial faces on the two-wave flux with the wave and none without it,
+            // where the truncation error of the radial balance follows the two-wave flux.
+            // measured under hllc: 88%, 65%, 42% of the replayed radial faces with the wave, the
+            // gas changing by 3.63e-7, 9.2e-8, 2.54e-8 against 4.56e-7, 1.05e-7, 2.49e-8 without
+            // it, and 3.65e-7, 9.3e-8, 2.34e-8 under hlle
+            let radial_two_wave = |of: &Measured| of.record.tally.map(|[radial, _]| (radial.hll, radial.faces()));
+            let fallback_observed = match (radial_two_wave(m), radial_two_wave(&rest[level])) {
+                (Some((with_wave, faces)), Some((alone, faces_alone))) => {
+                    require(faces > 0 && faces_alone > 0, format!("{faces} radial faces replayed with the wave and {faces_alone} without it"));
+                    with_wave > 0 && alone == 0
+                }
+                _ => false,
+            };
+            if solver == Solver::Hllc {
+                println!("PREMISE sign = {sign:+} n = {}: radial faces on the two-wave flux with the wave and without it {:?} {:?}; exception {fallback_observed}", GRIDS[level], radial_two_wave(m), radial_two_wave(&rest[level]));
+            }
+            require(m.gas < REST_BOUNDS[level][0] && (fallback_observed || (m.gas - rest[level].gas).abs() < 1.0e-9), format!("density or pressure changed by {} against {} without the wave; radial two-wave faces {:?} against {:?}", m.gas, rest[level].gas, radial_two_wave(m), radial_two_wave(&rest[level])));
             require(m.divergence < 1.0e-13, format!("face divergence {}", m.divergence));
             require(m.record.flagged_at_step_end == 0, format!("{} flagged cells at the ends of the steps", m.record.flagged_at_step_end));
             if let Some([radial, azimuthal]) = m.record.tally {
@@ -375,6 +403,20 @@ fn check(solver: Solver) {
         }
     }
     assert!(failures.is_empty(), "{} departures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// a sample that is not a finite number fails with its component, cell and solver
+#[test]
+#[should_panic(expected = "Hllc: v_z at cell [3, 4] is NaN")]
+fn a_nan_sample_fails_with_its_component_cell_and_solver() {
+    finite(f64::NAN, "v_z", [3, 4], Solver::Hllc);
+}
+
+/// an infinite sample fails the same way
+#[test]
+#[should_panic(expected = "Hlld: p at cell [0, 7] is inf")]
+fn an_infinite_sample_fails_with_its_component_cell_and_solver() {
+    finite(f64::INFINITY, "p", [0, 7], Solver::Hlld);
 }
 
 #[test]
@@ -418,8 +460,9 @@ fn pushed(current_free: bool, nr: usize, t: f64, solver: Solver) -> ([f64; 2], R
         if r > 1.3 && r < 1.7 {
             let scale = field(r) * field(r) / (r * (enthalpy(1.0, 1.0) + field(r) * field(r))) * t;
             let want = if current_free { 0.0 } else { -scale };
-            worst[0] = worst[0].max((*sim.fields.prim.vel[0].view().at(c) - want).abs() / scale);
-            worst[1] = worst[1].max(sim.fields.prim.vel[1].view().at(c).abs().max(sim.fields.prim.vel[2].view().at(c).abs()) / scale);
+            let v: [f64; 3] = std::array::from_fn(|kk| finite(*sim.fields.prim.vel[kk].view().at(c), ["v_r", "v_phi", "v_z"][kk], c, solver));
+            worst[0] = worst[0].max(finite((v[0] - want).abs() / scale, "departure of v_r", c, solver));
+            worst[1] = worst[1].max(finite(v[1].abs().max(v[2].abs()) / scale, "speed along phi or z", c, solver));
             counted += 1;
         }
     }
