@@ -66,6 +66,9 @@ use symbi_xpu::{CpuSpace, HostMemory};
 
 #[path = "support/rmhd_face_replay.rs"]
 mod rmhd_face_replay;
+#[path = "support/row_extrema.rs"]
+mod row_extrema;
+use row_extrema::RowExtrema;
 use rmhd_face_replay::Tally;
 
 type Sim = SimStateGeneric<Rmhd, 2, 3, Spherical, IdealGas<f64>, CpuSpace, HostMemory, f64>;
@@ -461,9 +464,9 @@ struct Waved {
     /// the speeds of the innermost and outermost rows read, from the velocity, and their radii
     ends: [f64; 2],
     end_radii: [f64; 2],
-    /// the smallest amplitude over the rows read of sqrt(W_0) v_phi / sin(theta) and of
-    /// sin(theta) B_phi, over the seeded one
-    amplitude: [f64; 2],
+    /// the least and the greatest amplitude over the rows read of sqrt(W_0) v_phi / sin(theta)
+    /// and of sin(theta) B_phi, over the seeded one, each with the radius of its row
+    amplitude: [RowExtrema; 2],
     /// the l1 error of those two fields over the cells read, in units of `EPS`
     l1: f64,
     /// the largest in-plane speed over the cells read, over the alfven speed there
@@ -499,7 +502,7 @@ fn wave(sign: f64, n: usize, solver: Solver, amplitude: f64) -> Waved {
     // (-sign sqrt(W_0) v_phi / sin, sin B_phi) over the two central wavelengths, in units of `EPS`
     let mut sums = vec![[[0.0_f64; 5]; 2]; nr];
     let mut radius = vec![0.0; nr];
-    let mut out = Waved { speed_off: [0.0; 2], ends: [0.0; 2], end_radii: [0.0; 2], amplitude: [f64::MAX; 2], l1: 0.0, in_plane: 0.0, gas: 0.0, divergence: divergence(&sim, dr, dth, solver) / B0, record };
+    let mut out = Waved { speed_off: [0.0; 2], ends: [0.0; 2], end_radii: [0.0; 2], amplitude: [RowExtrema::default(); 2], l1: 0.0, in_plane: 0.0, gas: 0.0, divergence: divergence(&sim, dr, dth, solver) / B0, record };
     let mut counted = 0;
     for (c, [r, th], w) in cells(&sim, solver) {
         let row = c[0] as usize;
@@ -541,7 +544,7 @@ fn wave(sign: f64, n: usize, solver: Solver, amplitude: f64) -> Waved {
             let (on_sin, on_cos) = fit(&sums[row][ff]);
             speeds[ff] = (-on_cos).atan2(on_sin) / (M * t_end);
             out.speed_off[ff] = out.speed_off[ff].max(of_row((speeds[ff] / want - 1.0).abs(), ["speed from v_phi", "speed from B_phi"][ff]));
-            out.amplitude[ff] = out.amplitude[ff].min(of_row(on_sin.hypot(on_cos), ["amplitude of v_phi", "amplitude of B_phi"][ff]));
+            out.amplitude[ff].take(of_row(on_sin.hypot(on_cos), ["amplitude of v_phi", "amplitude of B_phi"][ff]), radius[row]);
         }
         if nth_row == 0 {
             out.ends[0] = speeds[0];
@@ -641,7 +644,12 @@ fn check_wave(solver: Solver) {
             let fall = m.ends[0] / m.ends[1];
             let (exact, newtonian) = (speed(m.end_radii[0]) / speed(m.end_radii[1]), newtonian_speed(m.end_radii[0]) / newtonian_speed(m.end_radii[1]));
             require(m.ends.iter().all(|speed| speed * sign > 0.0) && (fall / exact - 1.0).abs() < 2.0 * off && newtonian / exact - 1.0 > 0.09, format!("speeds {:?} at the two ends of the rows read fall by {fall}, exact {exact}, newtonian {newtonian}", m.ends));
-            require(m.amplitude[0] > kept && m.amplitude[1] > kept && m.amplitude[0] < 1.0 + 1.0e-6 && m.amplitude[1] < 1.0 + 1.0e-6, format!("amplitudes {:?}", m.amplitude));
+            // every row keeps its amplitude above the floor and below the seeded one: the least
+            // row holds the floor and the greatest row the ceiling
+            for (of, name) in m.amplitude.iter().zip(["amplitude of sqrt(W_0) v_phi / sin(theta)", "amplitude of sin(theta) B_phi"]) {
+                let left = of.outside(kept, AMPLITUDE_CEILING, name);
+                require(left.is_none(), left.unwrap_or_default());
+            }
             // the wave leaves the in-plane velocity as the field by itself does: its own
             // contribution is of second order in the amplitude, 1e-12
             require((m.in_plane - rest[level].in_plane).abs() < 1.0e-9, format!("in-plane speed {} of the alfven speed against {} without the wave", m.in_plane, rest[level].in_plane));
@@ -705,6 +713,31 @@ fn hllc_carries_the_torsional_alfven_wave_at_each_radius_relativistic_speed() {
 #[test]
 fn hlld_carries_the_torsional_alfven_wave_at_each_radius_relativistic_speed() {
     check_wave(Solver::Hlld);
+}
+
+/// the ceiling of the amplitude over the seeded one: a wave that gains nothing stays at one
+const AMPLITUDE_CEILING: f64 = 1.0 + 1.0e-6;
+
+/// one row far above the seeded amplitude among rows that kept theirs: the least amplitude
+/// over the rows lies inside both bounds, and the judgment of both extrema fails on the
+/// ceiling with the radius of that row
+#[test]
+fn one_amplified_row_fails_the_ceiling_with_its_radius() {
+    let mut amplitude = RowExtrema::default();
+    for row in 0..31 {
+        let radius = (135 + row) as f64 / 100.0;
+        amplitude.take(if row == 17 { 1.25 } else { 0.9997 }, radius);
+    }
+    let kept = AMPLITUDE_BOUNDS[1];
+    assert!(amplitude.least > kept && amplitude.least < AMPLITUDE_CEILING, "the least amplitude {} must lie inside both bounds for the row to hide behind it", amplitude.least);
+    let text = amplitude.outside(kept, AMPLITUDE_CEILING, "amplitude of the velocity").expect("the amplified row passes");
+    assert!(text.contains("1.25 at r = 1.52 lies at or above") && !text.contains("below"), "{text}");
+    // a row that lost its amplitude fails the floor with its own radius, and a judgment over
+    // zero rows fails
+    amplitude.take(0.5, 1.4);
+    let text = amplitude.outside(kept, AMPLITUDE_CEILING, "amplitude of the velocity").expect("the damped row passes");
+    assert!(text.contains("0.5 at r = 1.4 lies at or below") && text.contains("1.25 at r = 1.52"), "{text}");
+    assert!(RowExtrema::default().outside(kept, AMPLITUDE_CEILING, "amplitude").is_some());
 }
 
 /// a sample that is not a finite number fails with its component, cell and solver
