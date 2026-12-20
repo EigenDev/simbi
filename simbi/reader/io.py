@@ -616,6 +616,80 @@ def conserved_momenta(level_group: h5py.Group) -> Optional[tuple[str, ...]]:
     return tuple(name for name in ("m1", "m2", "m3") if name in level_group["conserved"])
 
 
+def admitted_velocity_counts(metadata: Metadata) -> tuple[int, ...]:
+    """
+    the numbers of velocity components a level of this regime, grid and background
+    stores, as the run dispatches them: three for a magnetized gas and on three grid
+    axes; one for a gas on a line; for a gas on a plane two (one per grid axis) or three
+    (with the velocity off the plane), except that the curved cylindrical (R, z) plane
+    and the kerr spherical (r, theta) plane carry the azimuthal momentum and store three.
+    """
+    ndim, regime = metadata.dimensions, metadata.regime
+    if "mhd" in regime or ndim == 3:
+        return (3,)
+    if ndim == 1:
+        return (1,)
+    spacetime = metadata.spacetime or "minkowski"
+    chart = chart_of(ndim, metadata.coord_system, metadata.cyl_plane or "")
+    if chart is not None and spacetime != "minkowski":
+        if (chart.system, chart.grid_axes) == ("cylindrical", (0, 2)):
+            return (3,)
+        if chart.system == "spherical" and spacetime == "kerr_ks":
+            return (3,)
+    return (2, 3)
+
+
+def velocity_layout(level: "LevelData", metadata: Metadata) -> tuple[int, Optional[str]]:
+    """
+    the number of velocity components a level stores, and why its datasets contradict
+    one another (None where they agree).
+
+    a level stores its velocity as v1..vk in every partition and conserves one momentum
+    component per velocity component, m1..mk, with k one of `admitted_velocity_counts`.
+
+    the count is read from four pieces together: the momentum names, the velocity names
+    of each partition, the regime and the admitted layouts. a velocity vector that stops
+    short of an admitted count the momenta name is a level with a missing primitive: the
+    count is the one the momenta name and the absent component is reported when a
+    quantity reads it. every other disagreement is a contradiction, returned with the
+    names found, and the count is the largest any piece names so that each component a
+    caller might ask for exists as a name.
+    """
+    regime, ndim = metadata.regime, metadata.dimensions
+    admitted = admitted_velocity_counts(metadata)
+    stored = [
+        tuple(name for name in ("v1", "v2", "v3") if name in partition.hydro.primitives)
+        for partition in level.partitions
+    ]
+    velocity = stored[0] if stored else ()
+    momenta = level.conserved_momenta
+    prefix = lambda names, stem: names == tuple(f"{stem}{ii + 1}" for ii in range(len(names)))
+    found = f"level {level.level_id} stores {', '.join(velocity) or 'no velocity component'}"
+    if momenta is not None:
+        found += f" and conserves {', '.join(momenta) or 'no momentum component'}"
+    largest = max([len(velocity), len(momenta or ()), min(admitted)])
+    rule = (
+        f"a {regime} level on {ndim} grid ax{'is' if ndim == 1 else 'es'} stores"
+        f" {' or '.join(str(n) for n in admitted)} velocity components, v1 onward, and"
+        f" conserves one momentum component for each"
+    )
+    if any(names != velocity for names in stored):
+        return largest, f"the partitions of level {level.level_id} store different velocity components {stored}; {rule}"
+    if not prefix(velocity, "v") or (momenta is not None and not prefix(momenta, "m")):
+        return largest, f"{found}; {rule}"
+    if momenta is None:
+        # a file without conserved datasets: the admitted layouts and the primitives
+        # decide. where one layout is admitted, a shorter vector lacks a primitive
+        if len(velocity) in admitted:
+            return len(velocity), None
+        if len(admitted) == 1 and len(velocity) < admitted[0]:
+            return admitted[0], None
+        return largest, f"{found}; {rule}"
+    if len(momenta) not in admitted or len(velocity) > len(momenta):
+        return largest, f"{found}; {rule}"
+    return len(momenta), None
+
+
 # attributes the writer records on every checkpoint and began to record after
 # `spacetime` (2026-07-12): the element type of the field datasets (2026-11-22)
 RECORDED_AFTER_SPACETIME = ("field_precision",)

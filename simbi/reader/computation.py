@@ -22,7 +22,7 @@ import numpy as np
 
 from ..types import Array
 from .chart import chart_of, coordinates, curl, divergence, embed, gradient, vector_slots
-from .io import MAGNETIC_COMPONENTS, Checkpoint
+from .io import MAGNETIC_COMPONENTS, Checkpoint, velocity_layout
 
 ComputeFunc = Callable[[dict[str, Any]], Any]
 
@@ -36,6 +36,11 @@ class FieldComputationError(ValueError):
     it derives from ValueError, which keeps it clear of the KeyError that
     callers swallow when skipping fields absent from a level, so this
     surfaces as a hard failure."""
+
+
+class CheckpointIntegrityError(FieldComputationError):
+    """the datasets a derived field reads are absent from the checkpoint or contradict
+    one another. the quantity is defined on this checkpoint; the file is incomplete."""
 
 
 # =============================================================================
@@ -587,20 +592,21 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
                 return getattr(self.mesh, name)
             raise AttributeError(name)
 
-    def stored_velocity_count(level: int = 0) -> int:
-        """the number of velocity components a level stores: one per momentum component
-        it conserves. a file without conserved datasets gives three for a magnetized gas
-        and one per grid axis for a gas, more where the further components are stored."""
+    def stored_velocity(level: int = 0) -> tuple[int, str | None]:
+        """the number of velocity components a level stores and, where its velocity and
+        momentum datasets contradict one another, the reason: `io.velocity_layout`."""
         levels = getattr(data, "levels", None) or []
-        level_data = levels[level] if level < len(levels) else None
-        momenta = getattr(level_data, "conserved_momenta", None)
-        if momenta:
-            return len(momenta)
-        count = _vector_dof(regime, ndim)
-        primitives = level_data.partitions[0].hydro.primitives if level_data and level_data.partitions else {}
-        while count < 3 and f"v{count + 1}" in primitives:
-            count += 1
-        return count
+        if level >= len(levels):
+            return _vector_dof(regime, ndim), None
+        return velocity_layout(levels[level], data.metadata)
+
+    def stored_velocity_count(level: int = 0) -> int:
+        return stored_velocity(level)[0]
+
+    def reads_velocity(spec: derived_t) -> bool:
+        """whether a declaration reads the stored velocity vector or one of its
+        components."""
+        return any(need == VELOCITY or need in ("v1", "v2", "v3") for need in spec.needs)
 
     def needed_fields(needs: tuple[str, ...], level: int = 0) -> list[str]:
         """the stored field names a declaration reads on this regime and dimension."""
@@ -706,7 +712,7 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
                         f" (the level conserves {', '.join(momenta)}, one momentum"
                         f" component per stored velocity component)"
                     )
-                error = FieldComputationError(
+                error = CheckpointIntegrityError(
                     f"derived field '{self._name}' needs base field"
                     f" '{name}', which this {regime} checkpoint does not"
                     f" store; available: {sorted(mapping)}{hint}"
@@ -714,6 +720,12 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
                 error.__cause__ = cause
                 return error
 
+            contradiction = stored_velocity(level)[1]
+            if contradiction is not None and reads_velocity(self.spec):
+                raise CheckpointIntegrityError(
+                    f"derived field '{self._name}' reads the stored velocity, whose layout"
+                    f" this checkpoint contradicts: {contradiction}"
+                )
             for name in needed_fields(self.spec.needs, level):
                 if name not in mapping:
                     raise missing(name, None)

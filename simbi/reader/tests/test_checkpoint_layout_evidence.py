@@ -3,11 +3,14 @@
 #
 # a checkpoint whose contents contradict each other is refused by name, and a
 # checkpoint of an earlier writer keeps its reading.
-# - velocity layout: a level conserves one momentum component per stored
-#   velocity component. a gas on the (R, z) plane legitimately stores two
-#   components or three; the conserved datasets m1, m2, m3 say which, and a
-#   velocity component they imply and the file lacks fails every quantity that
-#   reads the velocity, by the name of the component
+# - velocity layout: a level stores v1..vk and conserves m1..mk, with k a count
+#   the run dispatches for the regime, grid and background (io.velocity_layout).
+#   a velocity component the momenta imply and the file lacks fails every
+#   quantity that reads the velocity as a missing base field; momenta that
+#   disagree with an intact velocity vector, names with a gap, and counts the
+#   layout does not admit fail those quantities with the names found, on the
+#   level that holds them. the stored fields and the quantities that read no
+#   velocity keep their values
 # - background: the writer records `spacetime` on every checkpoint since
 #   2026-07-12, with `schwarzschild_mass` (and `kerr_spin` on kerr) on a curved
 #   one, a zero mass included. a curved file without its mass, a file of a later
@@ -29,8 +32,8 @@ import numpy as np
 import pytest
 
 from simbi.reader.adapter import SimData
-from simbi.reader.computation import FieldComputationError
-from simbi.reader.io import read_checkpoint
+from simbi.reader.computation import CheckpointIntegrityError, FieldComputationError
+from simbi.reader.io import read_checkpoint, velocity_layout
 from simbi.reader.tests.analytic_checkpoint import grid, write_state
 from simbi.reader.tests.test_magnetic_accessors import write
 from simbi.viz.pipeline.transforms import load_data
@@ -61,52 +64,180 @@ def load(path):
 # -----------------------------------------------------------------------------
 # velocity layout
 # -----------------------------------------------------------------------------
+# kind: regime, coordinate system, bounds, attributes. the curved (R, z) plane stores
+# three velocity components; the schwarzschild (r, theta) plane and the flat (R, z) plane
+# store two or three; a magnetized gas stores three
+KINDS = {
+    "curved (R, z)": ("rhd", "cylindrical", BOUNDS, dict(cyl_plane="rz", spacetime="schwarzschild_ks", mass=MASS)),
+    "curved (r, theta)": ("rhd", "spherical", [(3.0, 9.0), (0.6, 2.4)], dict(spacetime="schwarzschild_ks", mass=MASS)),
+    "flat (R, z)": ("newtonian", "cylindrical", BOUNDS, dict(cyl_plane="rz", spacetime="minkowski")),
+    "magnetized (x, y)": ("rmhd", "cartesian", BOUNDS, dict(spacetime="minkowski")),
+}
+ALL_V, ALL_M = ("v1", "v2", "v3"), ("m1", "m2", "m3")
+
+
+def layout_file(tmp_path, kind, velocity, momenta, name):
+    """a level of `kind` with the given velocity primitives and conserved momentum
+    datasets; `momenta` None leaves the conserved group out."""
+    regime, system, bounds, attributes = KINDS[kind]
+    fields = {"rho": 1.0, "p": 0.1, **{key: VELOCITY[key] for key in velocity}}
+    if "mhd" in regime:
+        fields.update(b1=0.03, b2=0.07, b3=0.05)
+    conserved = None if momenta is None else {key: 1.0 for key in ("den", *momenta, "nrg")}
+    return write_state(
+        tmp_path, regime, system, bounds, CELLS, fields, conserved=conserved,
+        gamma=4.0 / 3.0, name=name, **attributes,
+    )
+
+
+def contradicted(sim, name, pattern):
+    """a velocity-reading quantity fails with the layout contradiction through get_field
+    and dictionary access; the refusal of its declaration stays None, the quantity being
+    defined on this checkpoint."""
+    for read in (sim.get_field, sim.__getitem__):
+        with pytest.raises(CheckpointIntegrityError, match=rf"'{name}' reads the stored velocity.*{pattern}"):
+            read(name)
+    assert sim.derived_refusal(name) is None
+
+
+def unaffected(sim, whole, names):
+    for name in names:
+        assert np.array_equal(sim.get_field(name), whole.get_field(name)), name
+        assert np.array_equal(sim[name], whole[name]), name
+
+
 def test_a_velocity_component_the_conserved_momenta_imply_is_required_by_name(tmp_path):
-    whole = load(plane(tmp_path, ("v1", "v2", "v3"), ("m1", "m2", "m3"), name="whole.h5"))
-    damaged_path = plane(tmp_path, ("v1", "v2"), ("m1", "m2", "m3"), name="damaged.h5")
+    whole = load(layout_file(tmp_path, "curved (R, z)", ALL_V, ALL_M, "whole.h5"))
+    damaged_path = layout_file(tmp_path, "curved (R, z)", ("v1", "v2"), ALL_M, "damaged.h5")
     damaged = load(damaged_path)
-    # the premise: read as a two-component layout, the same two arrays give another state
-    reduced = load(plane(tmp_path, ("v1", "v2"), ("m1", "m2"), name="reduced.h5"))
-    assert np.max(np.abs(reduced.get_field("m2") / whole.get_field("m2") - 1.0)) > 0.5
-    for name in READS_VELOCITY:
-        with pytest.raises(FieldComputationError, match=rf"'{name}' needs base field 'v3'.*conserves m1, m2, m3"):
+    for name in READS_VELOCITY + ("m3", "u"):
+        with pytest.raises(CheckpointIntegrityError, match=rf"'{name}' needs base field 'v3'.*conserves m1, m2, m3"):
             damaged.get_field(name)
-        with pytest.raises(FieldComputationError, match=r"needs base field 'v3'"):
+        with pytest.raises(CheckpointIntegrityError, match=r"needs base field 'v3'"):
             damaged[name]
-    # the third momentum component is declared and fails alike
     assert "m3" in damaged.list_derived_fields() and "u3" in damaged.list_derived_fields()
-    with pytest.raises(FieldComputationError, match=r"'m3' needs base field 'v3'"):
-        damaged.get_field("m3")
-    # the stored fields and the quantities that read no velocity keep their values
-    assert np.array_equal(damaged.get_field("v1"), whole.get_field("v1"))
-    assert np.array_equal(damaged["rho"], whole["rho"])
-    assert np.array_equal(damaged.get_field("enthalpy"), whole.get_field("enthalpy"))
+    unaffected(damaged, whole, ("v1", "v2", "rho", "p", "enthalpy"))
     # the loader of the visualization returns the same refusal
     viewed = load_data(str(damaged_path))
-    with pytest.raises(FieldComputationError, match=r"'W' needs base field 'v3'"):
+    with pytest.raises(CheckpointIntegrityError, match=r"'W' needs base field 'v3'"):
         viewed.get_field("W")
     assert get_dimensionality([str(damaged_path)]) == 2
 
 
-def test_both_velocity_layouts_of_the_plane_read_with_their_conserved_momenta(tmp_path):
-    three = load(plane(tmp_path, ("v1", "v2", "v3"), ("m1", "m2", "m3"), name="three.h5"))
-    two = load(plane(tmp_path, ("v1", "v2"), ("m1", "m2"), name="two.h5"))
-    assert [name for name in three.list_derived_fields() if name in ("m1", "m2", "m3")] == ["m1", "m2", "m3"]
-    assert [name for name in two.list_derived_fields() if name in ("m1", "m2", "m3")] == ["m1", "m2"]
-    for sim in (three, two):
-        for name in READS_VELOCITY:
-            assert np.all(np.isfinite(sim.get_field(name))), name
-    # two components are (v_R, v_z); three are (v_R, v^phi, v_z), so the second differs
-    assert np.max(np.abs(two.get_field("W") / three.get_field("W") - 1.0)) > 1e-4
+@pytest.mark.parametrize("kind", ("curved (R, z)", "curved (r, theta)", "flat (R, z)", "magnetized (x, y)"))
+@pytest.mark.parametrize("momenta", (("m1", "m2"), ("m1", "m3"), ("m2", "m3"), ("m1",), ()))
+def test_a_missing_momentum_component_leaves_an_intact_velocity_uninterpreted(tmp_path, kind, momenta):
+    whole = load(layout_file(tmp_path, kind, ALL_V, ALL_M, "whole.h5"))
+    damaged_path = layout_file(tmp_path, kind, ALL_V, momenta, "damaged.h5")
+    damaged = load(damaged_path)
+    for name in ALL_V:
+        assert np.array_equal(damaged.get_field(name), whole.get_field(name))
+    conserves = ", ".join(momenta) or "no momentum component"
+    for name in ("W", "v", "u", "D", "energy", "mach", "m1", "m2", "m3", "div_v" if "curved" not in kind else "ptot"):
+        contradicted(damaged, name, rf"stores v1, v2, v3 and conserves {conserves};")
+    contradicted(load_data(str(damaged_path)), "W", "stores v1, v2, v3")
+    # the fields that read no velocity keep their values
+    unaffected(damaged, whole, ("rho", "p", "enthalpy") + (("b1", "b2", "b3", "emag", "sigma") if "magnetized" in kind else ()))
 
 
-def test_a_file_without_conserved_datasets_keeps_the_layout_of_its_primitives(tmp_path):
-    for velocity, count in ((("v1", "v2"), 2), (("v1", "v2", "v3"), 3)):
-        sim = load(plane(tmp_path, velocity, None, name=f"bare{count}.h5"))
-        with_evidence = load(plane(tmp_path, velocity, tuple(f"m{ii + 1}" for ii in range(count)), name=f"full{count}.h5"))
-        assert sim._checkpoint.levels[0].conserved_momenta is None
+def test_the_two_component_reading_of_three_stored_components_differs(tmp_path):
+    # the premise of the contradiction: on a plane that admits both layouts, the first two
+    # arrays of (v_r, v_theta, v^phi) read as (v_r, v_theta) give another state
+    three = load(layout_file(tmp_path, "curved (r, theta)", ALL_V, ALL_M, "three.h5"))
+    two = load(layout_file(tmp_path, "curved (r, theta)", ("v1", "v2"), ("m1", "m2"), "two.h5"))
+    assert np.max(np.abs(two.get_field("W") / three.get_field("W") - 1.0)) > 1e-3
+    assert np.max(np.abs(two.get_field("v") / three.get_field("v") - 1.0)) > 0.1
+
+
+@pytest.mark.parametrize(
+    "kind, velocity, momenta, found",
+    [
+        # a middle component absent from the primitives, with and without the momenta
+        ("curved (R, z)", ("v1", "v3"), ALL_M, "stores v1, v3 and conserves m1, m2, m3"),
+        ("flat (R, z)", ("v1", "v3"), None, "stores v1, v3;"),
+        ("magnetized (x, y)", ("v2", "v3"), ALL_M, "stores v2, v3 and conserves m1, m2, m3"),
+        # the velocity and its momentum lost together on a plane that stores three
+        ("curved (R, z)", ("v1", "v2"), ("m1", "m2"), "stores v1, v2 and conserves m1, m2;.*stores 3 velocity components"),
+        ("magnetized (x, y)", ("v1", "v2"), ("m1", "m2"), "stores v1, v2 and conserves m1, m2;.*stores 3 velocity components"),
+        # more velocity components than momenta
+        ("flat (R, z)", ALL_V, ("m1", "m2"), "stores v1, v2, v3 and conserves m1, m2;"),
+        # one component on a plane
+        ("flat (R, z)", ("v1",), ("m1",), "stores v1 and conserves m1;.*stores 2 or 3 velocity components"),
+    ],
+)
+def test_contradictory_layouts_are_refused_with_the_names_found(tmp_path, kind, velocity, momenta, found):
+    sim = load(layout_file(tmp_path, kind, velocity, momenta, "contradiction.h5"))
+    for name in ("W", "v", "m1"):
+        contradicted(sim, name, found)
+    assert np.all(sim.get_field("rho") == 1.0) and np.all(sim["p"] == 0.1)
+
+
+@pytest.mark.parametrize(
+    "kind, velocity, momenta",
+    [
+        ("curved (R, z)", ALL_V, ALL_M),
+        ("curved (r, theta)", ALL_V, ALL_M),
+        ("curved (r, theta)", ("v1", "v2"), ("m1", "m2")),
+        ("flat (R, z)", ALL_V, ALL_M),
+        ("flat (R, z)", ("v1", "v2"), ("m1", "m2")),
+        ("magnetized (x, y)", ALL_V, ALL_M),
+    ],
+)
+def test_admitted_layouts_read_with_and_without_conserved_datasets(tmp_path, kind, velocity, momenta):
+    with_evidence = load_data(str(layout_file(tmp_path, kind, velocity, momenta, "evidence.h5")))
+    bare = load(layout_file(tmp_path, kind, velocity, None, "bare.h5"))
+    assert bare._checkpoint.levels[0].conserved_momenta is None
+    count = len(velocity)
+    for sim in (with_evidence, bare):
+        assert [name for name in sim.list_derived_fields() if name in ALL_M] == list(ALL_M[:count])
         for name in READS_VELOCITY:
-            assert np.array_equal(sim.get_field(name), with_evidence.get_field(name)), name
+            values = sim.get_field(name)
+            assert np.all(np.isfinite(values)), name
+            assert np.array_equal(values, sim[name]), name
+    for name in READS_VELOCITY:
+        assert np.array_equal(bare.get_field(name), with_evidence.get_field(name)), name
+
+
+def test_a_magnetized_file_without_conserved_datasets_requires_its_third_component(tmp_path):
+    sim = load(layout_file(tmp_path, "magnetized (x, y)", ("v1", "v2"), None, "bare.h5"))
+    with pytest.raises(CheckpointIntegrityError, match=r"'W' needs base field 'v3'"):
+        sim.get_field("W")
+    assert np.all(sim.get_field("emag") > 0.0)
+
+
+def test_a_refined_level_is_judged_by_its_own_datasets(tmp_path):
+    path = layout_file(tmp_path, "curved (r, theta)", ALL_V, ALL_M, "levels.h5")
+    with h5py.File(path, "a") as file:
+        file.copy("level_0", "level_1")
+        del file["level_1/conserved/m2"]
+        file.copy("level_0", "level_2")
+        del file["level_2/partition_0/hydro/primitives/v3"]
+    sim = load(path)
+    assert sim._checkpoint.num_levels == 3
+    assert np.all(np.isfinite(sim.get_field("W", level=0)))
+    with pytest.raises(CheckpointIntegrityError, match=r"'W' reads the stored velocity.*level 1 stores v1, v2, v3 and conserves m1, m3"):
+        sim.get_field("W", level=1)
+    with pytest.raises(CheckpointIntegrityError, match=r"'W' needs base field 'v3'.*conserves m1, m2, m3"):
+        sim.get_field("W", level=2)
+    assert np.array_equal(sim.get_field("rho", level=1), sim.get_field("rho", level=0))
+
+
+def test_partitions_of_a_level_store_the_same_velocity_components(tmp_path):
+    path, stored = write(tmp_path, (4, 7), partitions=[(0, 3), (3, 7)], regime="nmhd")
+    whole = read_checkpoint(str(path)).unwrap()
+    assert velocity_layout(whole.levels[0], whole.metadata) == (3, None)
+    with h5py.File(path, "a") as file:
+        del file["level_0/partition_1/hydro/primitives/v2"]
+    damaged = read_checkpoint(str(path)).unwrap()
+    count, reason = velocity_layout(damaged.levels[0], damaged.metadata)
+    assert count == 3
+    assert re.search(r"partitions of level 0 store different velocity components \[\('v1', 'v2', 'v3'\), \('v1', 'v3'\)\]", reason), reason
+    sim = SimData(damaged)
+    # the stitch names the partition that lacks the component, and the other fields stitch
+    with pytest.raises(ValueError, match=r"field 'v2' is absent from partition 1 of level 0"):
+        sim.get_field("v2")
+    assert np.array_equal(sim.get_field("rho"), stored["cell"]["rho"])
+    assert np.array_equal(sim["v1"], stored["cell"]["v1"])
 
 
 # -----------------------------------------------------------------------------
