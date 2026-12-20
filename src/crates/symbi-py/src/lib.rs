@@ -12669,9 +12669,21 @@ fn check_horizon_containment(
             "GR spacetime '{spacetime}' requires a positive mass; got M = {mass}"
         ));
     }
+    // a NaN mass compares false against zero and an infinite one is positive:
+    // both reach this test, and neither places a horizon.
+    if !mass.is_finite() {
+        return Err(format!(
+            "GR spacetime '{spacetime}' requires a finite mass; got M = {mass}"
+        ));
+    }
     let r_plus = match spacetime {
         "schwarzschild" | "schwarzschild_ks" => 2.0 * mass,
         "kerr_ks" => {
+            // a NaN spin compares false against the mass, so the finiteness
+            // test precedes the comparison.
+            if !spin.is_finite() {
+                return Err(format!("kerr spin a = {spin} is not finite"));
+            }
             if spin.abs() > mass {
                 return Err(format!(
                     "kerr spin |a| = {} exceeds mass M = {mass}: no horizon (a naked \
@@ -13168,6 +13180,94 @@ mod horizon_gate_tests {
     fn gr_chart_requires_positive_mass() {
         assert!(check_horizon_containment("schwarzschild_ks", 0.0, 0.0, "spherical", 1.0).is_err());
         assert!(check_horizon_containment("schwarzschild", -1.0, 0.0, "spherical", 3.0).is_err());
+    }
+
+    const CURVED: [&str; 3] = ["schwarzschild", "schwarzschild_ks", "kerr_ks"];
+
+    #[test]
+    fn a_curved_background_requires_a_finite_mass() {
+        for spacetime in CURVED {
+            for (mass, shown) in [(f64::NAN, "NaN"), (f64::INFINITY, "inf")] {
+                for chart in ["spherical", "cartesian", "cylindrical"] {
+                    let refusal = check_horizon_containment(spacetime, mass, 0.0, chart, 3.0)
+                        .expect_err("a mass that is not finite has no horizon radius");
+                    assert_eq!(
+                        refusal,
+                        format!("GR spacetime '{spacetime}' requires a finite mass; got M = {shown}")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn kerr_requires_a_finite_spin() {
+        for (spin, shown) in [
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "inf"),
+            (f64::NEG_INFINITY, "-inf"),
+        ] {
+            for mass in [1.0, 2.5] {
+                let refusal = check_horizon_containment("kerr_ks", mass, spin, "cartesian", 5.0)
+                    .expect_err("a spin that is not finite has no horizon radius");
+                assert_eq!(refusal, format!("kerr spin a = {shown} is not finite"));
+            }
+        }
+    }
+
+    #[test]
+    fn the_positive_mass_and_naked_singularity_refusals_keep_their_text() {
+        for spacetime in CURVED {
+            for (mass, shown) in [(0.0, "0"), (-1.0, "-1"), (f64::NEG_INFINITY, "-inf")] {
+                assert_eq!(
+                    check_horizon_containment(spacetime, mass, 0.0, "spherical", 3.0).unwrap_err(),
+                    format!("GR spacetime '{spacetime}' requires a positive mass; got M = {shown}")
+                );
+            }
+        }
+        for (mass, spin, size) in [(1.0, 1.001, "1.001"), (2.5, -2.6, "2.6")] {
+            assert_eq!(
+                check_horizon_containment("kerr_ks", mass, spin, "cartesian", 5.0).unwrap_err(),
+                format!(
+                    "kerr spin |a| = {size} exceeds mass M = {mass}: no horizon (a naked \
+                     singularity), the accretion certificate is undefined"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn finite_positive_masses_and_spins_up_to_extremal_pass() {
+        for mass in [f64::MIN_POSITIVE, 1.0e-3, 1.0, 2.5, 1.0e12, f64::MAX] {
+            for chart in ["spherical", "cartesian", "cylindrical"] {
+                assert!(check_horizon_containment("schwarzschild_ks", mass, 0.0, chart, 3.0).is_ok());
+                for fraction in [0.0, 0.5, -0.5, 0.9, -0.9, 1.0, -1.0] {
+                    let spin = fraction * mass;
+                    assert!(
+                        check_horizon_containment("kerr_ks", mass, spin, chart, 3.0).is_ok(),
+                        "M = {mass}, a = {spin}, {chart}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_flat_background_reads_neither_mass_nor_spin() {
+        for mass in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            for spin in [0.0, 3.0, f64::NAN, f64::NEG_INFINITY] {
+                assert!(check_horizon_containment("minkowski", mass, spin, "cartesian", 0.5).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn a_schwarzschild_background_reads_the_mass_alone() {
+        for spacetime in ["schwarzschild", "schwarzschild_ks"] {
+            for spin in [0.0, 3.0, f64::NAN, f64::INFINITY] {
+                assert!(check_horizon_containment(spacetime, 1.0, spin, "spherical", 3.0).is_ok());
+            }
+        }
     }
 }
 
