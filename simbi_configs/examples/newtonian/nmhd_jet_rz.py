@@ -40,8 +40,9 @@ class NewtonianJetRz(SimbiProblem):
     end_time: Annotated[float, ProblemParam(0.1, cli=True, checkpoint_safe=True, description="simulation end time")]
 
     def initial_primitive_state(self) -> InitialStateType:
-        """(rho, v_r, v_z, v_phi, p) = (10, 0, 0.5, 0.3 r / R0, 1) inside r < R0 and (1, 0, 0, 0, 1)
-        outside; B_r = b_r R_IN / r on the radial faces, B_z = b_z on the axial faces, B_phi = b_phi"""
+        """(rho, v_r, v_phi, v_z, p) = (10, 0, 0.3 r / R0, 0.5, 1) inside r < R0 and (1, 0, 0, 0, 1)
+        outside, the velocity columns in coordinate order; B_r = b_r R_IN / r on the radial faces,
+        B_z = b_z on the axial faces, B_phi = b_phi at the cell centers"""
 
         def gas_state() -> GasStateGenerator:
             nr, nz, _ = self.resolution
@@ -51,7 +52,7 @@ class NewtonianJetRz(SimbiProblem):
                 for ii in range(nr):
                     r = r_lo + (ii + 0.5) * dr
                     core = r < R0
-                    yield (10.0 if core else 1.0, 0.0, 0.5 if core else 0.0, 0.3 * r / R0 if core else 0.0, 1.0)
+                    yield (10.0 if core else 1.0, 0.0, 0.3 * r / R0 if core else 0.0, 0.5 if core else 0.0, 1.0)
 
         def b_field(bn: str) -> StaggeredBFieldGenerator:
             nr, nz, nk = self.resolution
