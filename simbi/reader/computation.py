@@ -477,8 +477,11 @@ class derived_t:
     the whole stored vector) and its basis, one of SCALAR, CONTRACTION, FLAT_COMPONENT,
     CHART, CARTESIAN. `composite` marks a quantity defined on the base level alone.
     `undefined` lists the grids inside its basis that leave the quantity without a
-    definition, each as (coordinate system or ANY_SYSTEM, number of grid axes, reason);
-    `refusal_of` turns the basis and this list into the refusal a checkpoint gets."""
+    definition, each as (coordinate system or ANY_SYSTEM, number of grid axes, reason),
+    and `undefined_regimes` the regimes whose closure leaves it without one, each as
+    (regimes, reason). `refusal_of` turns the basis and the two lists into the refusal a
+    checkpoint gets: the one reason a caller reads before evaluating the quantity and
+    the reason the evaluation raises."""
 
     name: str
     compute: Callable[..., Any]
@@ -486,15 +489,20 @@ class derived_t:
     basis: str
     composite: bool = False
     undefined: tuple[tuple[str, int, str], ...] = ()
+    undefined_regimes: tuple[tuple[tuple[str, ...], str], ...] = ()
 
 
 ANY_SYSTEM = "any"
 
 
-def refusal_of(spec: derived_t, chart: Any, spacetime: str) -> str | None:
-    """why a declared quantity is undefined on a chart and background; None where it is
-    defined. `chart` is None for a two-axis cylindrical file that records no plane."""
+def refusal_of(spec: derived_t, chart: Any, spacetime: str, regime: str) -> str | None:
+    """why a declared quantity is undefined on a chart, background and regime; None
+    where it is defined. `chart` is None for a two-axis cylindrical file that records no
+    plane."""
     curved = spacetime != "minkowski"
+    for regimes, reason in spec.undefined_regimes:
+        if regime in regimes:
+            return f"derived field '{spec.name}' is undefined in the {regime} regime: {reason}"
     if spec.basis in (FLAT_COMPONENT, CHART, CARTESIAN) and curved:
         reason = {
             FLAT_COMPONENT: (
@@ -507,6 +515,13 @@ def refusal_of(spec: derived_t, chart: Any, spacetime: str) -> str | None:
         return (
             f"derived field '{spec.name}' is defined on a flat background; this"
             f" checkpoint is on {spacetime}, where {reason}"
+        )
+    if spec.basis == CONTRACTION and spacetime not in frames.SUPPORTED:
+        return (
+            f"derived field '{spec.name}' contracts stored vectors with the spatial"
+            f" metric, which this reader builds for {', '.join(frames.SUPPORTED)}; this"
+            f" checkpoint is on {spacetime}, whose spin-dependent spatial metric and shift"
+            f" it does not build"
         )
     if spec.basis in (CHART, CARTESIAN, CONTRACTION) and chart is None and (
         curved or spec.basis != CONTRACTION
@@ -630,7 +645,7 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
 
         def refusal(self) -> str | None:
             """why this quantity is undefined on this checkpoint; None where it is defined."""
-            return refusal_of(self.spec, chart, spacetime)
+            return refusal_of(self.spec, chart, spacetime, regime)
 
         def evaluate(self, level: int) -> Array:
             # check if this field requires composite/base-level-only computation
@@ -732,17 +747,9 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
 
             def metric_factory() -> "frames.Adm":
                 sample = METRIC_SAMPLE.get(regime, "midpoint")
-                try:
-                    return frames.adm_decomposition(
-                        spacetime, mass, coordinates(chart, mesh, sample), system=chart.system
-                    )
-                except frames.UnsupportedSpacetime as exc:
-                    raise FieldComputationError(
-                        f"derived field '{self._name}' contracts stored vectors with the"
-                        f" spatial metric, which this reader builds for"
-                        f" {', '.join(frames.SUPPORTED)}; this checkpoint is on {spacetime},"
-                        f" whose spin-dependent spatial metric and shift it does not build"
-                    ) from exc
+                return frames.adm_decomposition(
+                    spacetime, mass, coordinates(chart, mesh, sample), system=chart.system
+                )
 
             # provide context to compute function
             ctx = level_context_t(mapping, mesh, metric_factory, stored_velocity_count(level))
@@ -1243,12 +1250,15 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
         (ANY_SYSTEM, 1, "it is built from the velocity gradients across a plane"),
     )
 
+    no_energy_equation = ((ISOTHERMAL_REGIMES, "its closure has no energy equation"),)
+
     declarations: list[derived_t] = [
         derived_t("W", compute_W, (VELOCITY,), CONTRACTION),
         derived_t("D", compute_D, ("rho", VELOCITY), CONTRACTION),
         derived_t("v", compute_velocity_magnitude, (VELOCITY,), CONTRACTION),
         derived_t("u", compute_four_velocity_magnitude, (VELOCITY,), CONTRACTION),
-        derived_t("energy", compute_energy, gas + magnetic_with_energy, CONTRACTION),
+        derived_t("energy", compute_energy, gas + magnetic_with_energy, CONTRACTION,
+                  undefined_regimes=no_energy_equation),
         derived_t("enthalpy", compute_enthalpy, ("rho", "p"), SCALAR),
         derived_t("enthalpy_density", compute_enthalpy_density, gas + magnetic_in_rmhd, CONTRACTION),
         derived_t("sigma", compute_magnetization, ("rho", MAGNETIC), CONTRACTION),

@@ -3,7 +3,8 @@
 #
 # every declared derived quantity on one grid axis: the cartesian line, the
 # cylindrical radial line and the spherical radial line, for the gas (one stored
-# velocity component) and the magnetized gas (three), newtonian and relativistic.
+# velocity component) and the magnetized gas (three): newtonian, relativistic
+# and isothermal.
 # each quantity returns a finite array over the cells or fails with
 # FieldComputationError and a reason; the reason is the one its declaration
 # reports. the quantities with a closed form on a line are checked against it:
@@ -30,7 +31,7 @@ from simbi.viz.utility import FIELD_MAP
 CELLS = 9
 BOUNDS = [(1.0, 3.0)]
 SYSTEMS = ("cartesian", "cylindrical", "spherical")
-REGIMES = ("newtonian", "nmhd", "rhd", "rmhd")
+REGIMES = ("newtonian", "nmhd", "rhd", "rmhd", "isothermal", "imhd")
 # rounding of sums and products of order-one numbers over a few operations
 ROUNDING = 5e-13
 
@@ -59,7 +60,7 @@ def velocity_of(fields):
 
 
 def lorentz(regime, fields):
-    if regime in ("newtonian", "nmhd"):
+    if regime not in ("rhd", "rmhd"):
         return 1.0
     return 1.0 / np.sqrt(1.0 - sum(v**2 for v in velocity_of(fields)))
 
@@ -84,8 +85,11 @@ def test_every_declared_quantity_gives_cell_values_or_its_declared_refusal(tmp_p
             with pytest.raises(FieldComputationError):
                 sim[name]
             refused.append(name)
-    # the plane diagnostic has no line; the gradient tensor is cartesian
+    # the plane diagnostic has no line; the gradient tensor is cartesian; the isothermal
+    # closures have no energy equation
     expected = ["okubo_weiss"] if system == "cartesian" else ["okubo_weiss", "q_criterion"]
+    if regime in ("isothermal", "imhd"):
+        expected = ["energy"] + expected
     assert refused == expected
     # the audit covers the components of each stored vector
     count = 3 if "mhd" in regime else 1
@@ -172,7 +176,7 @@ def test_radial_line_positions_and_operators(tmp_path, regime, system):
     close(rotating.get_field("div_v"), -0.1 * (2.0 if system == "cylindrical" else 3.0))
 
 
-@pytest.mark.parametrize("regime", ("newtonian", "nmhd"))
+@pytest.mark.parametrize("regime", ("newtonian", "nmhd", "isothermal", "imhd"))
 def test_a_quantity_that_is_one_number_fills_the_cells(tmp_path, regime):
     sim, _, _ = line(tmp_path, regime, "cartesian")
     for name in ("W", "enthalpy"):
