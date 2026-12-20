@@ -506,99 +506,31 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
 
     def get_b_fields(fields: dict[str, Array]) -> list[Array]:
         """
-        convert face-centered magnetic fields to cell-centered components.
+        the cell-centered magnetic vector [b1, b2, b3] of a magnetized checkpoint, each
+        shaped like fields['rho'], in coordinate order.
 
-        input:
-          fields: mapping that may contain 'b1', 'b2', 'b3' which are face-centered.
-        returns:
-          list of cell-centered arrays [b1c, b2c, b3c] each shaped like fields['rho'].
-        note:
-          face-centered convention:
-            b1 shape differs from rho by +1 along the x1-normal axis (fastest varying / last axis)
-            b2 differs by +1 along x2-normal (middle axis)
-            b3 differs by +1 along x3-normal (slowest / first axis)
-          the field is a 3-vector: in a 2.5D / 1.75D run the out-of-plane component (the toroidal
-          b_phi) is cell-centered (no face in the missing axis) and is accepted as-is below.
+        the mapping holds each component over the physical cells: the stored cell field,
+        or the mean of the faces that carry it. a component the file determines by
+        neither raises KeyError with its name, which the caller reports as the base field
+        the derived quantity needs. a gas without a field gives zeros, one an axis.
         """
-        # gather the full 3-component magnetic vector DOF for mhd: missing entries resolve to
-        # zeros. reading only b1..b_ndim drops the out-of-plane b_phi, which zeros the magnetic
-        # pressure of a purely toroidal field.
-        raw = [fields.get(f"b{ii}", None) for ii in range(1, _vector_dof(regime, ndim) + 1)]
         rho_shape = tuple(np.asarray(fields["rho"]).shape)
-
-        def _average_faces_to_cells(face_arr: Array, axis: int) -> Array:
-            """
-            average neighboring face values along `axis` to produce cell-centered values.
-            expects face_arr to have length rho_shape[axis] + 1 along `axis`.
-            returns array with one fewer element along that axis (i.e., matches rho_shape).
-            """
-            # build slicers for left and right neighbors
-            slicer_left = [slice(None)] * face_arr.ndim
-            slicer_right = [slice(None)] * face_arr.ndim
-            slicer_left[axis] = slice(0, -1)
-            slicer_right[axis] = slice(1, None)
-            left = face_arr[tuple(slicer_left)]
-            right = face_arr[tuple(slicer_right)]
-            return 0.5 * (left + right)
-
+        if "mhd" not in regime:
+            return [np.zeros(rho_shape, dtype=float).squeeze() for _ in range(ndim)]
         out: list[Array] = []
-        for comp, view in enumerate(raw):
-            # missing component -> zeros
-            if view is None:
-                out.append(np.zeros(rho_shape, dtype=float))
-                continue
+        for ii in range(1, 4):
+            arr = np.asarray(fields[f"b{ii}"])
+            if arr.shape != rho_shape:
+                raise FieldComputationError(
+                    f"magnetic component 'b{ii}' has shape {arr.shape}; the density"
+                    f" has shape {rho_shape}"
+                )
+            out.append(arr.squeeze())
+        return out
 
-            arr = np.asarray(view)
-
-            # if already cell-centered, accept as-is when shapes match
-            if arr.shape == rho_shape:
-                out.append(arr)
-                continue
-
-            # compute expected axis for this component:
-            # b1 normal -> last axis, b2 -> second-to-last, b3 -> third-to-last
-            axis = arr.ndim - 1 - comp
-            if axis < 0 or axis >= arr.ndim:
-                out.append(np.zeros(rho_shape, dtype=float))
-                continue
-
-            # if face dimension equals rho dimension + 1 along axis, average
-            if arr.shape[axis] == rho_shape[axis] + 1:
-                try:
-                    cell = _average_faces_to_cells(arr, axis)
-                    # sometimes result may have singleton dimensions; attempt to squeeze safely
-                    cell = np.squeeze(cell)
-                    # if shape matches, accept, otherwise try to broadcast/reshape fallback
-                    if tuple(cell.shape) == rho_shape:
-                        out.append(cell)
-                        continue
-                    # try to pad/truncate to exact shape if possible (best-effort)
-                    # fallthrough to general attempt below
-                except Exception:
-                    # fall back to zeros for this component
-                    out.append(np.zeros(rho_shape, dtype=float))
-                    continue
-
-            # best-effort: try averaging along the computed axis even if sizes don't match exactly
-            try:
-                slicer_left = [slice(None)] * arr.ndim
-                slicer_right = [slice(None)] * arr.ndim
-                slicer_left[axis] = slice(0, -1)
-                slicer_right[axis] = slice(1, None)
-                left = arr[tuple(slicer_left)]
-                right = arr[tuple(slicer_right)]
-                cell = 0.5 * (left + right)
-                if tuple(cell.shape) == rho_shape:
-                    out.append(cell)
-                else:
-                    # the face average landed on a shape other than the density
-                    # grid: return zeros at the density shape so the result stays
-                    # conformable
-                    out.append(np.zeros(rho_shape, dtype=float))
-            except Exception:
-                out.append(np.zeros(rho_shape, dtype=float))
-
-        return [b.squeeze() for b in out]
+    def get_b_fields_of(needed: bool, fields: dict[str, Array]) -> list[Array]:
+        """the magnetic vector where the quantity reads it, and no field where it does not."""
+        return get_b_fields(fields) if needed else []
 
     # basic derived fields (functions unchanged, they accept a mapping-like ctx)
     def compute_W(fields: dict[str, Array]) -> Array | float:
@@ -633,7 +565,7 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
                 fields["rho"],
                 fields["p"],
                 get_velocities(fields),
-                get_b_fields(fields),
+                get_b_fields_of(regime == "rmhd", fields),
                 eos,
                 regime,
                 VectorComponent(component),
@@ -675,7 +607,7 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
             fields["rho"],
             fields["p"],
             get_velocities(fields),
-            get_b_fields(fields),
+            get_b_fields_of(regime in ("nmhd", "rmhd"), fields),
             eos,
             regime,
         )
@@ -687,7 +619,7 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
         return enthalpy_density(
             fields["rho"],
             fields["p"],
-            get_b_fields(fields),
+            get_b_fields_of(regime == "rmhd", fields),
             get_velocities(fields),
             eos,
             regime,
@@ -698,7 +630,7 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
 
     def compute_total_pressure(fields: dict[str, Array]) -> Array:
         return total_pressure(
-            fields["p"], get_b_fields(fields), get_velocities(fields), regime
+            fields["p"], get_b_fields_of("mhd" in regime, fields), get_velocities(fields), regime
         )
 
     def compute_magnetic_pressure(fields: dict[str, Array]) -> Array:
@@ -752,7 +684,7 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
             level_data["rho"],
             level_data["p"],
             get_velocities(level_data),
-            get_b_fields(level_data),
+            get_b_fields_of(regime == "rmhd", level_data),
             eos,
             regime,
             VectorComponent(0),
@@ -761,7 +693,7 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
             level_data["rho"],
             level_data["p"],
             get_velocities(level_data),
-            get_b_fields(level_data),
+            get_b_fields_of(regime == "rmhd", level_data),
             eos,
             regime,
             VectorComponent(1),
@@ -776,7 +708,7 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
             level_data["rho"],
             level_data["p"],
             get_velocities(level_data),
-            get_b_fields(level_data),
+            get_b_fields_of(regime == "rmhd", level_data),
             eos,
             regime,
             VectorComponent(0),
@@ -785,7 +717,7 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
             level_data["rho"],
             level_data["p"],
             get_velocities(level_data),
-            get_b_fields(level_data),
+            get_b_fields_of(regime == "rmhd", level_data),
             eos,
             regime,
             VectorComponent(1),

@@ -70,6 +70,8 @@ class FieldData:
     data: NDArray
     domain: Domain
     name: str
+    # the storage axis normal to the faces of a staggered component; None at cell centers
+    staggered: Optional[int] = None
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -88,6 +90,7 @@ class FieldData:
             data=self.data[slices],
             domain=self.domain.interior(halo),
             name=self.name,
+            staggered=self.staggered,
         )
 
 
@@ -97,9 +100,12 @@ class HydroFields:
 
     # rho, p, v1, v2, v3, chi and the cell-centered magnetic components b1, b2, b3
     primitives: dict[str, FieldData]
-    # the staggered face components, keyed b1, b2, b3 by their normal axis; the accessors
-    # publish them as b1_face, b2_face, b3_face
+    # the staggered face arrays, keyed by the cell component each carries (b1, b2, b3 in
+    # coordinate order); the accessors publish them as b1_face, b2_face, b3_face
     magnetic: Optional[dict[str, FieldData]]
+    # why the stored face arrays are unnamed: a two-axis cylindrical file that records no
+    # plane leaves the component of its second face array undecided
+    face_refusal: Optional[str] = None
 
     @property
     def has_magnetic(self) -> bool:
@@ -199,6 +205,23 @@ def face_name(component: str) -> str:
     return f"{component}_face"
 
 
+def face_components(
+    dimensions: int, coord_system: str, cyl_plane: str
+) -> Optional[tuple[str, ...]]:
+    """
+    the cell component each stored face array carries, for B1, B2, B3 in order.
+
+    a face array is stored under the number of its grid axis and a cell component under
+    its coordinate. the two agree on every grid but the cylindrical (R, z) plane, whose
+    second grid axis is z: there B2 carries b3, and b2, the azimuthal component, lives at
+    the cell centers alone. `None` for a two-axis cylindrical file that records no plane.
+    """
+    if dimensions == 2 and "cylindrical" in coord_system:
+        plane = cyl_plane or ("rphi" if coord_system == "planar_cylindrical" else "")
+        return {"rz": ("b1", "b3"), "rphi": ("b1", "b2")}.get(plane)
+    return MAGNETIC_COMPONENTS[:dimensions]
+
+
 def staggered_axis(component: str, ndim: int) -> int:
     """the storage axis normal to the faces of a component: b1 on the last axis, b2 on the
     one before it, b3 on the one before that."""
@@ -251,7 +274,9 @@ def face_values(field: FieldData, cells: tuple[int, ...], halo: int) -> NDArray:
             f"face field '{field.name}' is stored with shape {field.shape} and a "
             f"domain of extent {extent}"
         )
-    axis = staggered_axis(field.name, field.ndim)
+    axis = field.staggered
+    if axis is None:
+        axis = staggered_axis(field.name, field.ndim)
     return field.data[
         physical_region(field.shape, cells, halo, face_name(field.name), axis)
     ]
@@ -271,13 +296,18 @@ def cell_centered_b(
     """
     the cell-centered magnetic component over the physical cells: the stored cell
     field, or the mean of the two stored faces of each cell in a file that holds the
-    faces alone. `None` when the file holds neither.
+    faces alone, the faces being those that carry this component. `None` when the file
+    holds neither; a file whose face arrays are unnamed is refused with its reason.
     """
     if component in hydro.primitives:
         return cell_values(hydro.primitives[component], cells, halo)
+    if hydro.face_refusal is not None:
+        raise ValueError(hydro.face_refusal)
     if hydro.magnetic is not None and component in hydro.magnetic:
-        faces = face_values(hydro.magnetic[component], cells, halo)
-        return faces_to_cells(faces, staggered_axis(component, faces.ndim))
+        field = hydro.magnetic[component]
+        faces = face_values(field, cells, halo)
+        axis = field.staggered
+        return faces_to_cells(faces, staggered_axis(component, faces.ndim) if axis is None else axis)
     return None
 
 
@@ -380,36 +410,56 @@ def read_primitives(
     for cpp_name, py_name in field_map.items():
         if cpp_name in prim_group:
             field_result = read_scalar_field(prim_group, cpp_name, py_name)
-            if field_result.is_ok():
-                fields[py_name] = field_result.value
+            if field_result.is_err():
+                return Err(field_result.error)
+            fields[py_name] = field_result.value
 
     return Ok(fields) if fields else Err("no primitive fields found")
 
 
 def read_magnetic_fields(
     hydro_group: h5py.Group,
+    components: Optional[tuple[str, ...]] = MAGNETIC_COMPONENTS,
 ) -> Result[Optional[dict[str, FieldData]], str]:
-    """read face-centered magnetic fields."""
+    """
+    read the staggered face arrays B1, B2, B3, keyed by the cell component each carries.
+
+    `components` names that component for each grid axis in order (`face_components`).
+    a face array that is present and unreadable is an error. `None` components, a file
+    that leaves the naming undecided, reads no face.
+    """
     if "magnetic" not in hydro_group:
         return Ok(None)  # not MHD, no error
 
     mag_group = hydro_group["magnetic"]
 
-    # read B1, B2, B3 (face-centered with explicit domains)
-    field_map = {"B1": "b1", "B2": "b2", "B3": "b3"}
-
     fields = {}
-    for cpp_name, py_name in field_map.items():
-        if cpp_name in mag_group:
-            field_result = read_face_field(mag_group, cpp_name, py_name)
-            if field_result.is_ok():
-                fields[py_name] = field_result.value
+    for grid_axis, cpp_name in enumerate(("B1", "B2", "B3")):
+        if cpp_name not in mag_group or components is None:
+            continue
+        if grid_axis >= len(components):
+            return Err(
+                f"magnetic field '{cpp_name}' is stored on a grid of {len(components)} axes"
+            )
+        field_result = read_face_field(mag_group, cpp_name, components[grid_axis])
+        if field_result.is_err():
+            return Err(field_result.error)
+        field = field_result.value
+        # the storage order reverses the grid axes: grid axis 0 is the last storage axis
+        fields[field.name] = FieldData(
+            data=field.data,
+            domain=field.domain,
+            name=field.name,
+            staggered=field.ndim - 1 - grid_axis,
+        )
 
     return Ok(fields) if fields else Ok(None)
 
 
 def read_partition(
-    part_group: h5py.Group, partition_id: int
+    part_group: h5py.Group,
+    partition_id: int,
+    components: Optional[tuple[str, ...]] = MAGNETIC_COMPONENTS,
 ) -> Result[PartitionData, str]:
     """read complete partition data."""
     # read owned domain
@@ -430,12 +480,22 @@ def read_partition(
     if prims_result.is_err():
         return Err(f"failed to read primitives: {prims_result.error}")
 
-    mag_result = read_magnetic_fields(hydro_group)
+    mag_result = read_magnetic_fields(hydro_group, components)
     if mag_result.is_err():
         return Err(f"failed to read magnetic fields: {mag_result.error}")
 
+    face_refusal = None
+    if components is None and "magnetic" in hydro_group:
+        face_refusal = (
+            "this two-axis cylindrical checkpoint records no plane (metadata attribute "
+            "'cyl_plane', 'rz' or 'rphi'), so the cell component its second face array "
+            "carries is undecided; the stored cell components are available"
+        )
+
     hydro = HydroFields(
-        primitives=prims_result.value, magnetic=mag_result.value
+        primitives=prims_result.value,
+        magnetic=mag_result.value,
+        face_refusal=face_refusal,
     )
 
     device_id = int(part_group.attrs.get("device_id", 0))
@@ -522,7 +582,9 @@ def read_mesh_geometry(mesh_group: h5py.Group, level_group: h5py.Group = None) -
 
 
 def read_level(
-    level_group: h5py.Group, level_id: int
+    level_group: h5py.Group,
+    level_id: int,
+    components: Optional[tuple[str, ...]] = MAGNETIC_COMPONENTS,
 ) -> Result[LevelData, str]:
     """read complete level data."""
     # read mesh
@@ -540,16 +602,15 @@ def read_level(
     partition_id = 0
     while f"partition_{partition_id}" in level_group:
         part_result = read_partition(
-            level_group[f"partition_{partition_id}"], partition_id
+            level_group[f"partition_{partition_id}"], partition_id, components
         )
-        if part_result.is_ok():
-            partitions.append(part_result.value)
-        else:
-            # a corrupt partition is dropped and the drop is logged: the stitched
-            # field would otherwise show unexplained zero holes.
-            logger.warning(
-                "dropping corrupt partition_%d: %s", partition_id, part_result.error
+        # a partition that is present and unreadable fails the read with its reason: a
+        # stitched field with the partition left out would show zero holes
+        if part_result.is_err():
+            return Err(
+                f"level_{level_id} partition_{partition_id}: {part_result.error}"
             )
+        partitions.append(part_result.value)
         partition_id += 1
 
     if not partitions:
@@ -696,19 +757,21 @@ def read_checkpoint(filename: str) -> Result[Checkpoint, str]:
             if meta_result.is_err():
                 return Err(f"failed to read metadata: {meta_result.error}")
 
-            # read all levels
+            metadata = meta_result.value
+            components = face_components(
+                metadata.dimensions, metadata.coord_system, metadata.cyl_plane
+            )
+
+            # read all levels. a level that is present and unreadable fails the read
+            # with its reason: a refined plot with its fine level left out looks like
+            # missing physics
             levels = []
             level_id = 0
             while f"level_{level_id}" in f:
-                level_result = read_level(f[f"level_{level_id}"], level_id)
-                if level_result.is_ok():
-                    levels.append(level_result.value)
-                else:
-                    # a corrupt level is dropped and the drop is logged: an AMR
-                    # plot missing its fine level looks like missing physics.
-                    logger.warning(
-                        "dropping corrupt level_%d: %s", level_id, level_result.error
-                    )
+                level_result = read_level(f[f"level_{level_id}"], level_id, components)
+                if level_result.is_err():
+                    return Err(level_result.error)
+                levels.append(level_result.value)
                 level_id += 1
 
             if not levels:
@@ -741,16 +804,18 @@ def get_base_fields(
     useful for visualization and analysis that works from whole fields.
     assumes single partition at level 0.
 
-    magnetic field names:
+    magnetic field names, in coordinate order ((B_R, B_phi, B_z) on every cylindrical grid):
       b1, b2, b3                 cell-centered components, shaped like rho. with
                                  `unpad=True` a file that stores the faces alone gives
                                  the mean of the two faces of each cell.
-      b1_face, b2_face, b3_face  the staggered face arrays, first physical face to last,
-                                 one entry more than cells along the normal axis. the
-                                 faces are stored without halo, so `unpad` leaves them
-                                 whole.
+      b1_face, b2_face, b3_face  the staggered face arrays of the same components, first
+                                 physical face to last, one entry more than cells along
+                                 the normal axis. the faces are stored without halo, so
+                                 `unpad` leaves them whole. on the cylindrical (R, z)
+                                 plane the axial faces, stored as B2, are b3_face, and
+                                 b2, the azimuthal component, has no faces.
     `magnetic="face"` keeps the earlier naming for a caller written against it: b1, b2,
-    b3 hold the staggered face arrays where the file stores them.
+    b3 hold the staggered face arrays where the file stores them, numbered by grid axis.
     """
     if magnetic not in ("cell", "face"):
         raise ValueError(f"magnetic must be 'cell' or 'face', got {magnetic!r}")
@@ -774,7 +839,9 @@ def get_base_fields(
             faces = face_values(field, cells, halo) if unpad else field.data
             fields[face_name(name)] = faces
             if magnetic == "face":
-                fields[name] = faces
+                # the earlier naming follows the grid axis of the stored array
+                grid_name = name if field.staggered is None else f"b{field.ndim - field.staggered}"
+                fields[grid_name] = faces
             elif name not in fields and unpad:
                 fields[name] = cell_centered_b(partition.hydro, name, cells, halo)
 

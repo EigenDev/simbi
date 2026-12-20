@@ -49,10 +49,14 @@ def write(
     faces="group",
     regime="nmhd",
     partitions=None,
+    coord_system="cartesian",
+    cyl_plane=None,
+    omit=(),
 ):
     """
     one level of a version 2 checkpoint in storage order (x3, x2, x1). returns the
-    path, the physical cell arrays and the face arrays that were stored.
+    path, the physical cell arrays and the face arrays that were stored. `omit` names
+    the cell components (b1, b2, b3) and the face arrays (B1, B2, B3) left out of the file.
     """
     ndim = len(cells)
     cell_halo = halo if cell_halo is None else cell_halo
@@ -66,15 +70,19 @@ def write(
             stored["cell"][f"b{comp}"] = coded(cells, 10.0 * comp)
         if faces and comp <= ndim:
             stored["face"][f"B{comp}"] = coded(face_shape(cells, comp), 100.0 * comp)
+    for name in omit:
+        stored["face" if name.startswith("B") else "cell"].pop(name)
     with h5py.File(path, "w") as file:
         file.attrs["format_version"] = "2.0"
         file.create_group("metadata").attrs.update(
             time=0.0, dt=0.01, dlogt=0.0, tend=1.0, iteration=0,
             checkpoint_index=0, gamma=GAMMA, cfl=0.3, plm_theta=1.5,
-            dimensions=ndim, coord_system="cartesian", halo_radius=halo,
-            is_mhd=True, regime=regime, eos="ideal",
+            dimensions=ndim, coord_system=coord_system, halo_radius=halo,
+            is_mhd="mhd" in regime, regime=regime, eos="ideal",
             solver="hlle", reconstruction="plm", timestepping="rk2",
         )
+        if cyl_plane is not None:
+            file["metadata"].attrs["cyl_plane"] = cyl_plane
         level = file.create_group("level_0")
         mesh = level.create_group("mesh")
         mesh["global_cells"] = cells

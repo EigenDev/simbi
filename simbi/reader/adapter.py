@@ -13,6 +13,7 @@ from simbi.reader.computation import create_computation_pipeline
 from .io import (
     Checkpoint,
     MeshGeometry,
+    MAGNETIC_COMPONENTS,
     cell_centered_b,
     cell_values,
     face_name,
@@ -255,9 +256,12 @@ class SimData:
 
             # get field data
             field_data = None
+            magnetic_names = {*MAGNETIC_COMPONENTS, *map(face_name, MAGNETIC_COMPONENTS)}
             if field_name in partition.hydro.primitives:
                 field = partition.hydro.primitives[field_name]
                 field_data = cell_values(field, cells, halo)
+            elif field_name in magnetic_names and partition.hydro.face_refusal:
+                raise ValueError(f"field '{field_name}': {partition.hydro.face_refusal}")
             elif field_name in staggered:
                 # a file that stores the faces alone: the mean of the two faces of a cell
                 field_data = cell_centered_b(partition.hydro, field_name, cells, halo)
