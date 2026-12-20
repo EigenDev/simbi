@@ -712,6 +712,11 @@ def background_refusal(attrs: Any) -> Optional[str]:
     and reads as flat. a file that carries a later attribute and no `spacetime`, a
     curved file without one of its scalars, and a flat file with a nonzero one are each
     refused with the name of the attribute.
+
+    the mass is a finite number, zero or positive: zero is the massless curved chart.
+    the spin is the specific angular momentum a = J / M in the units of the mass, a
+    finite number of either sign (the sign is the sense of rotation about +z); the run
+    places no bound on its size, so none is placed here.
     """
     if "spacetime" not in attrs:
         later = [name for name in RECORDED_AFTER_SPACETIME if name in attrs]
@@ -729,6 +734,18 @@ def background_refusal(attrs: Any) -> Optional[str]:
             return (
                 f"metadata records spacetime '{spacetime}' and no '{name}'; a checkpoint"
                 f" on that background records it, a zero value included"
+            )
+    for name in BACKGROUND_SCALARS.get(spacetime, ()):
+        value = float(attrs[name])
+        if not np.isfinite(value):
+            return (
+                f"metadata records {name} = {value!r} on spacetime '{spacetime}'; the"
+                f" scalars of a background are finite numbers"
+            )
+        if name == "schwarzschild_mass" and value < 0.0:
+            return (
+                f"metadata records schwarzschild_mass = {value!r} on spacetime"
+                f" '{spacetime}'; the mass of a background is zero or positive"
             )
     if spacetime == "minkowski":
         for name in ("schwarzschild_mass", "kerr_spin"):
@@ -876,6 +893,7 @@ def read_metadata(meta_group: h5py.Group) -> Result[Metadata, str]:
                 ),
                 spacetime=decode_str(attrs.get("spacetime", "minkowski")),
                 schwarzschild_mass=float(attrs.get("schwarzschild_mass", 0.0)),
+                kerr_spin=float(attrs.get("kerr_spin", 0.0)),
                 equilibrium_target=decode_str(attrs.get("equilibrium_target", "")),
                 ct_method=decode_str(attrs.get("ct_method", "")),
                 ppm_flatten_onset=(

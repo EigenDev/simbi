@@ -396,6 +396,9 @@ class Metadata:
     spacetime: str = "minkowski"
     # the schwarzschild geometric mass M (G=c=1); 0 on a flat background.
     schwarzschild_mass: float = 0.0
+    # the kerr specific angular momentum a = J / M, in the units of the mass, positive
+    # for rotation about +z; 0 off a kerr background.
+    kerr_spin: float = 0.0
 
     # the equation-of-state closure the run was written with ("ideal" / "synge").
     # empty means the checkpoint predates the attribute, which is a different fact

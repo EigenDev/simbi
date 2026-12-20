@@ -320,6 +320,38 @@ def test_a_kerr_checkpoint_without_its_spin_fails_the_read_by_name(tmp_path):
     refused_everywhere(path, "spacetime 'kerr_ks' and no 'kerr_spin'")
 
 
+@pytest.mark.parametrize(
+    "spacetime, mass, spin, pattern",
+    [
+        ("schwarzschild_ks", np.nan, None, r"schwarzschild_mass = nan on spacetime 'schwarzschild_ks'.*finite"),
+        ("schwarzschild_ks", np.inf, None, r"schwarzschild_mass = inf on spacetime 'schwarzschild_ks'.*finite"),
+        ("schwarzschild_ks", -1.0, None, r"schwarzschild_mass = -1.0 on spacetime 'schwarzschild_ks'.*zero or positive"),
+        ("kerr_ks", -1.0, 0.5, r"schwarzschild_mass = -1.0 on spacetime 'kerr_ks'.*zero or positive"),
+        ("kerr_ks", 1.0, np.nan, r"kerr_spin = nan on spacetime 'kerr_ks'.*finite"),
+        ("kerr_ks", 1.0, -np.inf, r"kerr_spin = -inf on spacetime 'kerr_ks'.*finite"),
+        ("minkowski", np.nan, None, r"spacetime 'minkowski' and schwarzschild_mass = nan"),
+    ],
+)
+def test_a_nonfinite_scalar_and_a_negative_mass_fail_the_read_by_name(tmp_path, spacetime, mass, spin, pattern):
+    path = plane(tmp_path, ("v1", "v2", "v3"), ("m1", "m2", "m3"), spacetime=spacetime, mass=mass, spin=spin)
+    refused_everywhere(path, pattern)
+
+
+def test_a_negative_mass_read_as_the_massless_chart_before(tmp_path):
+    # the premise of the refusal: a mass below zero gave the values of mass zero, which
+    # differ from those of the mass the file should hold
+    zero = load(plane(tmp_path, ("v1", "v2", "v3"), ("m1", "m2", "m3"), mass=0.0, name="zero.h5"))
+    massive = load(plane(tmp_path, ("v1", "v2", "v3"), ("m1", "m2", "m3"), name="massive.h5"))
+    assert np.max(np.abs(zero.get_field("v") / massive.get_field("v") - 1.0)) > 0.05
+
+
+@pytest.mark.parametrize("mass, spin", [(1.0, 0.5), (1.0, -0.5), (2.5, -0.9), (0.0, 0.7), (1.0, 0.0), (1.0, 1.5)])
+def test_zero_mass_and_signed_spin_are_read_as_recorded(tmp_path, mass, spin):
+    path = plane(tmp_path, ("v1", "v2", "v3"), ("m1", "m2", "m3"), spacetime="kerr_ks", mass=mass, spin=spin)
+    metadata = load_data(str(path)).metadata
+    assert (metadata.spacetime, metadata.schwarzschild_mass, metadata.kerr_spin) == ("kerr_ks", mass, spin)
+
+
 # -----------------------------------------------------------------------------
 # partitioned cell datasets
 # -----------------------------------------------------------------------------
