@@ -15,7 +15,13 @@
 #   alpha = 1 / sqrt(1 + H),  beta^i = H / (1 + H) d_i r / flat_ii,  H = 2M / r
 #   sqrt(det gamma) = sqrt(1 + H) times 1, R or r^2 sin(theta)
 # every state moves along each stored velocity component, and the magnetized
-# ones carry each field component.
+# ones carry each field component. each case is compared twice: on the initial
+# checkpoint and on the checkpoint after one step, which holds a later time and
+# a changed conserved state.
+#
+# on a flat line of magnetized relativistic gas the stored D and rho give the
+# lorentz factor W = D / rho, and the reader's u is sqrt(W^2 - 1) for a state
+# whose normal velocity is negative and whose transverse velocity is nonzero.
 #
 # run: pytest -m simulation simbi/simulation/tests/test_reader_conserved_consistency.py
 # =============================================================================
@@ -48,7 +54,9 @@ TOLERANCE = 5e-12
 
 
 class _Uniform(SimbiProblem):
-    """a uniform row and uniform magnetic generators on any chart."""
+    """a uniform row and uniform magnetic generators on any chart. `ramp` raises the
+    density linearly along the cell order, by that fraction over the grid, for a
+    cartesian line, which a uniform state leaves at rest in its own frame."""
 
     adiabatic_index: Annotated[float, ProblemParam(4.0 / 3.0)]
     spacetime: Annotated[Spacetime, ProblemParam(Spacetime.SCHWARZSCHILD_KS)]
@@ -61,11 +69,13 @@ class _Uniform(SimbiProblem):
 
     row: tuple = ()
     field: tuple = ()
+    ramp: float = 0.0
 
     def initial_primitive_state(self):
         cells = tuple(self.resolution) if isinstance(self.resolution, (tuple, list)) else (self.resolution,)
         total = int(np.prod(cells))
-        gas = lambda: itertools.repeat(self.row, total)
+        density, rest = self.row[0], self.row[1:]
+        gas = lambda: ((density * (1.0 + self.ramp * nth / total), *rest) for nth in range(total))
         if not self.field:
             return gas
         # the magnetic generators follow the grid: the faces across each grid axis, then
@@ -159,6 +169,7 @@ def run_case(case, spacetime, directory):
     problem.spacetime = spacetime
     problem.row = (RHO, *case["velocity"], PRE)
     problem.field = case["field"]
+    problem.ramp = case.get("ramp", 0.0)
     problem.data_directory = str(directory) + "/"
     runner.run(problem, compute_mode="cpu", max_steps=1)
     first = sorted(directory.glob("*000_000.h5"))
@@ -166,11 +177,36 @@ def run_case(case, spacetime, directory):
     return first[0]
 
 
-def raw_conserved(path, ndim):
+# the smallest change of a conserved field over the step, relative to its size, that
+# counts as an evolved state: ten orders above the rounding of a stored field and
+# below the largest change of every case, the smallest of which is 1.9e-3 (the density
+# of the cartesian line)
+ADVANCED = 1e-6
+
+
+def stages(case, spacetime, directory):
+    """the initial checkpoint and the one after a step, as (stage, path, conserved)
+    pairs. the second holds iteration 1, a later time, and a conserved state that
+    differs from the first."""
+    initial = run_case(case, spacetime, directory)
+    final = sorted(directory.glob("*final*.h5"))
+    assert len(final) == 1, sorted(directory.iterdir())
+    ndim = len(case["axes"])
+    before, after = raw_conserved(initial, ndim, 0), raw_conserved(final[0], ndim, 1)
+    with h5py.File(final[0], "r") as fh:
+        assert float(fh["level_0"].attrs["time"]) > 0.0
+    assert sorted(before) == sorted(after)
+    change = {name: departure(before[name], after[name]) for name in before}
+    print("change over the step", change)
+    assert max(change.values()) > ADVANCED, change
+    return [("initial", initial, before), ("evolved", final[0], after)]
+
+
+def raw_conserved(path, ndim, iteration):
     with h5py.File(path, "r") as fh:
         halo = int(fh["level_0/mesh"].attrs["halo_width"])
         inner = (slice(halo, -halo),) * ndim
-        assert int(fh["level_0"].attrs["iteration"]) == 0
+        assert int(fh["level_0"].attrs["iteration"]) == iteration
         return {name: np.asarray(fh["level_0/conserved"][name][()])[inner] for name in fh["level_0/conserved"]}
 
 
@@ -223,14 +259,9 @@ def departure(stored, built):
     return float(np.max(np.abs(stored - built)) / np.max(np.abs(stored)))
 
 
-@pytest.mark.parametrize("label", sorted(CASES))
-def test_curved_conserved_state_is_rebuilt_from_the_reader(tmp_path, label):
-    case = CASES[label]
-    path = run_case(case, Spacetime.SCHWARZSCHILD_KS, tmp_path)
-    ndim = len(case["axes"])
-    cons = raw_conserved(path, ndim)
-    sim = SimData(read_checkpoint(str(path)).unwrap())
-    assert sim.metadata.spacetime == "schwarzschild_ks" and sim.metadata.regime == case["regime"].value
+def curved_departures(case, sim, cons):
+    """the departure of each stored conserved field of a curved run from the field
+    built from the reader, and the reader's momentum components."""
     alpha, shift, root = lapse_shift_measure(case)
     measure = 1.0 if case["regime"] == Regime.RMHD else root
     density = sim.get_field("D")
@@ -242,26 +273,66 @@ def test_curved_conserved_state_is_rebuilt_from_the_reader(tmp_path, label):
     departures = {"den": departure(cons["den"], measure * density), "nrg": departure(cons["nrg"], measure * energy)}
     for nth, component in enumerate(momentum):
         departures[f"m{nth + 1}"] = departure(cons[f"m{nth + 1}"], measure * component)
-    print(label, departures)
-    assert max(departures.values()) < TOLERANCE, departures
-    # the state exercises the metric: every momentum component is nonzero, and the plain
-    # sum of squares gives a lorentz factor that differs from the reader's
-    assert all(np.min(np.abs(component)) > 0.0 for component in momentum)
-    plain = 1.0 / np.sqrt(1.0 - sum(v**2 for v in case["velocity"]))
-    assert np.max(np.abs(sim.get_field("W") / plain - 1.0)) > 1e-3
+    return departures, momentum
+
+
+@pytest.mark.parametrize("label", sorted(CASES))
+def test_curved_conserved_state_is_rebuilt_from_the_reader(tmp_path, label):
+    case = CASES[label]
+    for stage, path, cons in stages(case, Spacetime.SCHWARZSCHILD_KS, tmp_path):
+        sim = SimData(read_checkpoint(str(path)).unwrap())
+        assert sim.metadata.spacetime == "schwarzschild_ks" and sim.metadata.regime == case["regime"].value
+        departures, momentum = curved_departures(case, sim, cons)
+        print(label, stage, departures)
+        assert max(departures.values()) < TOLERANCE, (stage, departures)
+        # the state exercises the metric: every momentum component is nonzero, and the
+        # plain sum of squares gives a lorentz factor that differs from the reader's
+        assert all(np.min(np.abs(component)) > 0.0 for component in momentum), stage
+        plain = 1.0 / np.sqrt(1.0 - sum(sim.get_field(f"v{nth + 1}") ** 2 for nth in range(len(case["slots"]))))
+        assert np.max(np.abs(sim.get_field("W") / plain - 1.0)) > 1e-3, stage
 
 
 @pytest.mark.parametrize("label", sorted(FLAT))
 def test_flat_conserved_state_is_rebuilt_from_the_reader(tmp_path, label):
     # the flat background stores physical components: D, the momentum and tau as they are
     case = FLAT[label]
-    path = run_case(case, Spacetime.MINKOWSKI, tmp_path)
-    cons = raw_conserved(path, len(case["axes"]))
-    sim = SimData(read_checkpoint(str(path)).unwrap())
-    departures = {"den": departure(cons["den"], sim.get_field("D")), "nrg": departure(cons["nrg"], sim.get_field("energy"))}
-    for nth in range(len(case["slots"])):
-        departures[f"m{nth + 1}"] = departure(cons[f"m{nth + 1}"], sim.get_field(f"m{nth + 1}"))
-    print(label, departures)
-    assert max(departures.values()) < TOLERANCE, departures
-    plain = 1.0 / np.sqrt(1.0 - sum(v**2 for v in case["velocity"]))
-    assert np.max(np.abs(sim.get_field("W") / plain - 1.0)) < 1e-12
+    for stage, path, cons in stages(case, Spacetime.MINKOWSKI, tmp_path):
+        sim = SimData(read_checkpoint(str(path)).unwrap())
+        departures = {"den": departure(cons["den"], sim.get_field("D")), "nrg": departure(cons["nrg"], sim.get_field("energy"))}
+        for nth in range(len(case["slots"])):
+            departures[f"m{nth + 1}"] = departure(cons[f"m{nth + 1}"], sim.get_field(f"m{nth + 1}"))
+        print(label, stage, departures)
+        assert max(departures.values()) < TOLERANCE, (stage, departures)
+        plain = 1.0 / np.sqrt(1.0 - sum(sim.get_field(f"v{nth + 1}") ** 2 for nth in range(len(case["slots"]))))
+        assert np.max(np.abs(sim.get_field("W") / plain - 1.0)) < 1e-12, stage
+
+
+# flat lines of magnetized relativistic gas: the normal velocity is negative and both
+# transverse components are stored
+LINES = {
+    "rmhd cartesian x": dict(
+        CASES["rmhd spherical r"], coord_system=CoordSystem.CARTESIAN, system="cartesian",
+        velocity=(-0.4, 0.3, 0.1), field=(0.03, 0.01, 0.008), ramp=0.5,
+    ),
+    "rmhd spherical r": dict(CASES["rmhd spherical r"], velocity=(-0.4, 0.3, 0.1), field=(0.03, 0.01, 0.008)),
+}
+
+
+@pytest.mark.parametrize("label", sorted(LINES))
+def test_four_velocity_magnitude_of_a_flat_line_follows_the_stored_lorentz_factor(tmp_path, label):
+    case = LINES[label]
+    for stage, path, cons in stages(case, Spacetime.MINKOWSKI, tmp_path):
+        sim = SimData(read_checkpoint(str(path)).unwrap())
+        assert sim.metadata.regime == "rmhd" and sim.metadata.dimensions == 1
+        # W from the stored conserved density and the stored rest-mass density
+        stored_w = cons["den"] / sim.get_field("rho")
+        magnitude = np.sqrt(stored_w**2 - 1.0)
+        u = sim.get_field("u")
+        assert departure(magnitude, u) < TOLERANCE, (stage, departure(magnitude, u))
+        components = [sim.get_field(f"u{nth + 1}") for nth in range(3)]
+        assert departure(magnitude, np.sqrt(sum(c**2 for c in components))) < TOLERANCE, stage
+        # the premise: the normal component is negative, and its size is well below the
+        # magnitude because of the transverse motion
+        assert np.all(components[0] < 0.0) and np.all(u > 0.0), stage
+        assert np.min(u - np.abs(components[0])) > 0.05, stage
+        assert np.array_equal(u, sim["u"]), stage
