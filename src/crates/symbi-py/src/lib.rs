@@ -11317,11 +11317,9 @@ macro_rules! single_precision_mhd {
     }};
 }
 
-/// a run whose fields are single precision, on the charts `single_precision_refusal` admits
+/// a run whose fields are single precision, on the charts `single_precision_refusal` admits;
+/// `validate_precision` has refused every other
 fn single_precision_run(cfg: &Config, prims: &[Vec<f64>], bufs: &[Vec<f64>]) -> Result<symbi_sim::run_diagnostics::RunDiagnostics, String> {
-    if let Some(refusal) = single_precision_refusal(cfg) {
-        return Err(refusal);
-    }
     let (mass, spin) = (cfg.schwarzschild_mass as f32, cfg.kerr_spin as f32);
     macro_rules! of_regime {
         ($regime:expr, $regime_ty:ty) => {
@@ -11396,6 +11394,7 @@ fn dispatch_and_run(
         validate_tiled_march(cfg)?;
         validate_tiled_balance(cfg)?;
     }
+    validate_precision(cfg)?;
     // the run boundary: the compiled scalar variant is selected here, once
     if field_precision_of(cfg)? == FieldPrecision::Single {
         return single_precision_run(cfg, prims, bfields);
@@ -13496,8 +13495,8 @@ fn validate_config_preflight(cfg: &Config) -> Result<(), String> {
 }
 
 /// every refusal the configuration by itself decides, in the order a run meets them: the device
-/// request and the checks ahead of the initial state, the scope of the run, and the scope of
-/// the tiled march on several devices. the validation entry applies exactly this, so a
+/// request and the checks ahead of the initial state, the scope of the run, the scope of
+/// the tiled march on several devices, and the field precision. the validation entry applies exactly this, so a
 /// configuration it accepts is refused by a run for one of three reasons alone: the rows of
 /// the materialized initial state (their width, a drained dye or tracer cohort), the contents
 /// of a restart checkpoint, or the kernel coverage the dispatch reads once the grid exists
@@ -13507,6 +13506,20 @@ fn validate_configuration(cfg: &Config) -> Result<(), String> {
     if cfg.n_gpus > 1 {
         validate_tiled_march(cfg)?;
         validate_tiled_balance(cfg)?;
+    }
+    validate_precision(cfg)
+}
+
+/// the refusal of the field precision the configuration decides: a single-precision request
+/// on a combination `single_precision_refusal` leaves to double precision. the precision is
+/// the configured one, or on a resumed run that leaves it unset the element type of the
+/// checkpoint's fields, read from the file's header. the run and the validation entry both
+/// apply this ahead of the single-precision march
+fn validate_precision(cfg: &Config) -> Result<(), String> {
+    if field_precision_of(cfg)? == FieldPrecision::Single {
+        if let Some(refusal) = single_precision_refusal(cfg) {
+            return Err(refusal);
+        }
     }
     Ok(())
 }

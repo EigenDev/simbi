@@ -12,11 +12,16 @@
 #   refused alike
 # - validation writes no file and allocates no grid: a grid of 1e12 cells
 #   validates
+# - single-precision fields on a grid the single-precision march leaves to
+#   double precision, the spherical three-axis newtonian magnetized shell and
+#   the magnetized (r, z) plane, are refused alike; the same grids in double
+#   precision and the flat magnetized box in either are accepted and stepped
 # =============================================================================
 
 import sys
 from pathlib import Path
 
+import h5py
 import pytest
 
 from simbi.simulation import runner
@@ -24,6 +29,9 @@ from simbi.simulation.tests.process_guard import run_reaped
 from simbi.types import Solver, Spacetime
 from simbi_configs.examples.grhd.gr_michel import GrMichel
 from simbi_configs.examples.grmhd.gr_michel_magnetized import GrMichelMagnetized
+from simbi_configs.examples.newtonian.nmhd_jet_rz import NewtonianJetRz
+from simbi_configs.examples.newtonian.nmhd_orszag_tang_3d import NewtonianOrszagTang3D
+from simbi_configs.examples.newtonian.nmhd_polar_shell_3d import NewtonianPolarShell3D
 from simbi_configs.examples.newtonian.sod import SodProblem
 from simbi_configs.examples.srmhd.flat_srmhd_monopole import FlatSrmhdMonopole
 
@@ -150,4 +158,78 @@ def test_the_command_line_validation_refuses_the_curved_solver_and_accepts_its_c
     flat = _cli("simbi_configs/examples/srmhd/flat_srmhd_monopole.py", "--nr", "16", "--npolar", "8", "--solver", "hllc", cwd=tmp_path)
     assert flat.returncode == 0 and "validation passed" in flat.stdout, flat.stdout + flat.stderr
     # no command wrote a checkpoint or a run directory
+    assert not list(tmp_path.rglob("*.h5")), list(tmp_path.rglob("*"))
+
+
+def _polar_shell(precision, directory):
+    p = NewtonianPolarShell3D.from_cli([])
+    p.field_precision = precision
+    p.data_directory = str(directory) + "/"
+    return p
+
+
+def _flat_box(precision, directory):
+    p = NewtonianOrszagTang3D.from_cli([])
+    p.resolution = (8, 8, 8)
+    p.field_precision = precision
+    p.data_directory = str(directory) + "/"
+    return p
+
+
+def _rz_jet(precision, directory):
+    p = NewtonianJetRz.from_cli([])
+    p.resolution = (16, 16, 1)
+    p.field_precision = precision
+    p.data_directory = str(directory) + "/"
+    return p
+
+
+@pytest.mark.parametrize(
+    ("build", "reason"),
+    [
+        (_polar_shell, "field_precision = f32 with the spherical chart in 3 dimensions with the nmhd regime"),
+        (_rz_jet, "field_precision = f32 with the cylindrical chart in 2 dimensions with the nmhd regime"),
+    ],
+)
+def test_validation_refuses_single_precision_where_the_run_does(build, reason, tmp_path):
+    validated, ran = tmp_path / "validated", tmp_path / "ran"
+    with pytest.raises(ValueError) as caught:
+        runner.validate_problem(build("f32", validated))
+    from_validation = str(caught.value)
+    assert from_validation.startswith(reason), from_validation
+    assert "this combination runs in f64" in from_validation
+    assert not validated.exists()
+    from_run = _refusal_of(lambda: runner.run(build("f32", ran), compute_mode="cpu", max_steps=1))
+    assert from_validation == from_run, (from_validation, from_run)
+    assert not list(ran.glob("*.h5"))
+
+
+@pytest.mark.parametrize(
+    ("build", "precision"),
+    [(_polar_shell, "f64"), (_polar_shell, None), (_rz_jet, "f64"), (_flat_box, "f32"), (_flat_box, "f64")],
+)
+def test_validation_accepts_the_precisions_the_run_takes_a_step_in(build, precision, tmp_path, capsys):
+    validated, ran = tmp_path / "validated", tmp_path / "ran"
+    runner.validate_problem(build(precision, validated))
+    assert "validation passed" in capsys.readouterr().out
+    assert not validated.exists()
+    runner.run(build(precision, ran), compute_mode="cpu", max_steps=1)
+    written = sorted(ran.glob("*final*.h5"))
+    assert written and not list(ran.glob("*crashed*"))
+    with h5py.File(written[-1], "r") as fh:
+        assert fh["metadata"].attrs["field_precision"] == (precision or "f64")
+        assert fh["level_0/conserved/den"].dtype == ("float32" if precision == "f32" else "float64")
+
+
+def test_the_command_line_validation_refuses_single_precision_on_the_polar_shell(tmp_path):
+    shell = "simbi_configs/examples/newtonian/nmhd_polar_shell_3d.py"
+    refused = _cli(shell, "--field-precision", "f32", cwd=tmp_path)
+    text = " ".join((refused.stdout + refused.stderr).split())
+    assert refused.returncode != 0, text
+    assert "field_precision = f32 with the spherical chart in 3 dimensions with the nmhd regime" in text, text
+    assert "this combination runs in f64" in text, text
+    accepted = _cli(shell, "--field-precision", "f64", cwd=tmp_path)
+    assert accepted.returncode == 0 and "validation passed" in accepted.stdout, accepted.stdout + accepted.stderr
+    box = _cli("simbi_configs/examples/newtonian/nmhd_orszag_tang_3d.py", "--field-precision", "f32", cwd=tmp_path)
+    assert box.returncode == 0 and "validation passed" in box.stdout, box.stdout + box.stderr
     assert not list(tmp_path.rglob("*.h5")), list(tmp_path.rglob("*"))
