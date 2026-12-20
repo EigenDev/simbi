@@ -26,6 +26,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from simbi.functional import Err, Ok, Result
+from simbi.reader.chart import chart_of
 from simbi.reader.logging import logger
 from simbi.types.input import Metadata, normalize_regime
 
@@ -216,10 +217,12 @@ def face_components(
     second grid axis is z: there B2 carries b3, and b2, the azimuthal component, lives at
     the cell centers alone. `None` for a two-axis cylindrical file that records no plane.
     """
-    if dimensions == 2 and "cylindrical" in coord_system:
-        plane = cyl_plane or ("rphi" if coord_system == "planar_cylindrical" else "")
-        return {"rz": ("b1", "b3"), "rphi": ("b1", "b2")}.get(plane)
-    return MAGNETIC_COMPONENTS[:dimensions]
+    if "cylindrical" not in coord_system:
+        return MAGNETIC_COMPONENTS[:dimensions]
+    chart = chart_of(dimensions, coord_system, cyl_plane)
+    if chart is None:
+        return None
+    return tuple(MAGNETIC_COMPONENTS[coordinate] for coordinate in chart.grid_axes)
 
 
 def staggered_axis(component: str, ndim: int) -> int:

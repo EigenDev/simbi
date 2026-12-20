@@ -11,7 +11,8 @@ from typing import Any, Callable, Sequence
 import numpy as np
 
 from ..types import Array
-from .io import Checkpoint
+from .chart import chart_of, coordinates, curl, divergence, embed, gradient
+from .io import MAGNETIC_COMPONENTS, Checkpoint
 
 ComputeFunc = Callable[[dict[str, Any]], Any]
 
@@ -343,8 +344,43 @@ def magnetization(rho: Array, bfields: Sequence[Array]) -> Array:
 
 
 # =============================================================================
-# computation pipeline factory
+# derived quantities
+#
+# a derived quantity is one `derived_t` entry in the table at the end of
+# create_computation_pipeline: a name, the function that computes it, the stored
+# fields it reads and the way it treats vectors and positions.
 # =============================================================================
+VELOCITY = "velocity"
+MAGNETIC = "magnetic"
+
+# reads scalars and stored components as they are: every chart, every background
+SCALAR = "scalar"
+# sums of products of stored vector components: every chart
+CONTRACTION = "contraction"
+# a component of a relativistic four-vector in the stored basis: flat backgrounds
+FLAT_COMPONENT = "flat component"
+# a differential operator of the flat chart or a quantity built from the position:
+# every chart on a flat background
+CHART = "chart"
+# the velocity-gradient tensor in cartesian components: the cartesian chart on a flat
+# background
+CARTESIAN = "cartesian"
+
+
+@dataclass(frozen=True)
+class derived_t:
+    """one derived quantity: its name, the function that computes it from the fields of
+    a level, the stored fields it reads (names of primitives, or VELOCITY / MAGNETIC for
+    the whole stored vector) and its basis, one of SCALAR, CONTRACTION, FLAT_COMPONENT,
+    CHART, CARTESIAN. `composite` marks a quantity defined on the base level alone."""
+
+    name: str
+    compute: Callable[..., Any]
+    needs: tuple[str, ...]
+    basis: str
+    composite: bool = False
+
+
 def _broadcast_cell_centers(mesh: Any, ndim: int) -> tuple[Array, ...]:
     """cell-center coordinate arrays reshaped to broadcast along their storage axis.
 
@@ -374,6 +410,15 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
     ndim = data.metadata.dimensions
     regime = data.metadata.regime
     eos = closure_of(data.metadata)
+    spacetime = str(getattr(data.metadata, "spacetime", "minkowski") or "minkowski")
+    mass = float(getattr(data.metadata, "schwarzschild_mass", 0.0) or 0.0)
+    curved = spacetime != "minkowski"
+    # None for a two-axis cylindrical file that records no plane
+    chart = chart_of(
+        ndim,
+        str(getattr(data.metadata, "coord_system", "cartesian") or "cartesian"),
+        str(getattr(data.metadata, "cyl_plane", "") or ""),
+    )
 
     # level context object passed into compute functions.
     # it behaves like a mapping for field access and exposes mesh as attribute.
@@ -403,17 +448,54 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
                 return getattr(self.mesh, name)
             raise AttributeError(name)
 
+    def needed_fields(needs: tuple[str, ...]) -> list[str]:
+        """the stored field names a declaration reads on this regime and dimension."""
+        names: list[str] = []
+        for need in needs:
+            if need == VELOCITY:
+                names += [f"v{ii}" for ii in range(1, _vector_dof(regime, ndim) + 1)]
+            elif need == MAGNETIC:
+                names += list(MAGNETIC_COMPONENTS) if "mhd" in regime else []
+            else:
+                names.append(need)
+        return names
+
+    def refusal(spec: derived_t) -> str | None:
+        """why a quantity is undefined on the chart and background of this checkpoint."""
+        if spec.basis in (FLAT_COMPONENT, CHART, CARTESIAN) and curved:
+            reason = {
+                FLAT_COMPONENT: (
+                    "the component of the four-vector in the coordinate basis carries a"
+                    " shift term whose inclusion is undecided"
+                ),
+                CHART: "its flat operator or position formula leaves out the spatial metric",
+                CARTESIAN: "its flat operator leaves out the spatial metric",
+            }[spec.basis]
+            return (
+                f"derived field '{spec.name}' is defined on a flat background; this"
+                f" checkpoint is on {spacetime}, where {reason}"
+            )
+        if spec.basis in (CHART, CARTESIAN) and chart is None:
+            return (
+                f"derived field '{spec.name}' needs the coordinate of each grid axis; this"
+                f" two-axis cylindrical checkpoint records no plane (metadata attribute"
+                f" 'cyl_plane', 'rz' or 'rphi')"
+            )
+        if spec.basis == CARTESIAN and chart.system != "cartesian":
+            return (
+                f"derived field '{spec.name}' is defined on the cartesian chart; this"
+                f" checkpoint is on the {chart.describe()} chart, where the velocity-gradient"
+                f" tensor carries connection terms this reader does not build"
+            )
+        return None
+
     # simple wrapper representing a derived field
     class derived_field_t:
-        def __init__(
-            self,
-            name: str,
-            func: Callable[..., Array],
-            requires_composite: bool = False,
-        ):
-            self._name = name
-            self._func = func
-            self._requires_composite = requires_composite
+        def __init__(self, spec: derived_t):
+            self.spec = spec
+            self._name = spec.name
+            self._func = spec.compute
+            self._requires_composite = spec.composite
 
         def evaluate(self, level: int) -> Array:
             # check if this field requires composite/base-level-only computation
@@ -422,6 +504,9 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
                     f"field '{self._func.__name__}' requires base level computation. "
                     f"use level=0 or enable composite view"
                 )
+            refused = refusal(self.spec)
+            if refused is not None:
+                raise FieldComputationError(refused)
 
             # assemble fields and mesh for the requested level
             from simbi.reader.adapter import MeshAdapter
@@ -478,31 +563,45 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
                 elif data.metadata.sound_speed is not None:
                     mapping["p"] = data.metadata.sound_speed**2 * mapping["rho"]
 
-            # provide context to compute function
-            ctx = level_context_t(mapping, mesh)
-            try:
-                result = self._func(ctx)
-            except KeyError as exc:
-                missing = exc.args[0] if exc.args else "?"
+            def missing(name: str, cause: BaseException | None) -> FieldComputationError:
                 hint = ""
-                if missing == "p" and regime in ISOTHERMAL_REGIMES:
+                if name == "p" and regime in ISOTHERMAL_REGIMES:
                     hint = (
                         " (this isothermal checkpoint has neither 'iso_cs2'"
                         " nor 'sound_speed' metadata, so p = cs^2 rho cannot"
                         " be reconstructed)"
                     )
-                raise FieldComputationError(
+                error = FieldComputationError(
                     f"derived field '{self._name}' needs base field"
-                    f" '{missing}', which this {regime} checkpoint does not"
+                    f" '{name}', which this {regime} checkpoint does not"
                     f" store; available: {sorted(mapping)}{hint}"
-                ) from exc
+                )
+                error.__cause__ = cause
+                return error
+
+            for name in needed_fields(self.spec.needs):
+                if name not in mapping:
+                    raise missing(name, None)
+
+            # provide context to compute function
+            ctx = level_context_t(mapping, mesh)
+            try:
+                result = self._func(ctx)
+            except KeyError as exc:
+                raise missing(exc.args[0] if exc.args else "?", exc) from exc
             return np.asarray(result)
 
+    # -------------------------------------------------------------------------
+    # stored vectors
+    # -------------------------------------------------------------------------
     def get_velocities(fields: dict[str, Array]) -> list[Array]:
-        # gather the full 3-component vector DOF for mhd: the out-of-plane v_phi is a stored,
-        # evolved field in 2.5D / 1.75D runs and enters the lorentz factor and v.B. callers that
-        # need a fixed 3-vector zero-pad the (genuinely absent) tail.
-        return [fields[f"v{ii}"] for ii in range(1, _vector_dof(regime, ndim) + 1)]
+        """the stored velocity in stored order. a magnetized gas stores three components
+        on every grid and a gas one per grid axis, or three where it carries the
+        azimuthal momentum of an axisymmetric plane."""
+        count = _vector_dof(regime, ndim)
+        while count < 3 and f"v{count + 1}" in fields:
+            count += 1
+        return [fields[f"v{ii}"] for ii in range(1, count + 1)]
 
     def get_b_fields(fields: dict[str, Array]) -> list[Array]:
         """
@@ -532,22 +631,43 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
         """the magnetic vector where the quantity reads it, and no field where it does not."""
         return get_b_fields(fields) if needed else []
 
-    # basic derived fields (functions unchanged, they accept a mapping-like ctx)
+    def momentum(fields: Any) -> Array | list[Array]:
+        """the momentum density in stored component order: rho v in the newtonian
+        regimes and the relativistic S."""
+        return labframe_momentum(
+            fields["rho"],
+            fields["p"],
+            get_velocities(fields),
+            get_b_fields_of(regime == "rmhd", fields),
+            eos,
+            regime,
+            VectorMode.All,
+        )
+
+    def flat_vector(components: Sequence[Array]) -> list[Array]:
+        """a stored vector of a flat background as three physical components in
+        coordinate order."""
+        return embed(chart, list(components))
+
+    # -------------------------------------------------------------------------
+    # scalars and contractions
+    # -------------------------------------------------------------------------
     def compute_W(fields: dict[str, Array]) -> Array | float:
         return lorentz_factor(get_velocities(fields), regime)
 
     def compute_D(fields: dict[str, Array]) -> Array:
-        return fields["rho"] * lorentz_factor(get_velocities(fields), regime)
+        return fields["rho"] * compute_W(fields)
 
     def compute_velocity_magnitude(fields: dict[str, Array]) -> Array:
+        """the speed against the normal observer, sqrt(v.v)."""
         return np.sqrt(sum(v**2 for v in get_velocities(fields)))
 
     def compute_four_velocity_magnitude(fields: dict[str, Array]) -> Array:
+        """W |v|, the norm of the spatial part of the four-velocity in the frame of the
+        normal observer."""
         if ndim == 1:
             return four_velocity(get_velocities(fields), regime, 0)
-        v_mag = compute_velocity_magnitude(fields)
-        W = lorentz_factor(get_velocities(fields), regime)
-        return v_mag * W
+        return compute_velocity_magnitude(fields) * compute_W(fields)
 
     def compute_u_component(
         component: int,
@@ -561,15 +681,7 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
         component: int,
     ) -> Callable[[dict[str, Array]], Array]:
         def _compute(fields: dict[str, Array]) -> Array:
-            return labframe_momentum(
-                fields["rho"],
-                fields["p"],
-                get_velocities(fields),
-                get_b_fields_of(regime == "rmhd", fields),
-                eos,
-                regime,
-                VectorComponent(component),
-            )
+            return np.asarray(momentum(fields)[component])
 
         return _compute
 
@@ -588,7 +700,7 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
     def compute_b_four_component(
         component: int,
     ) -> Callable[[dict[str, Array]], Array]:
-        """spatial component of the comoving magnetic four-vector,
+        """spatial component of the comoving magnetic four-vector on a flat background,
         b^i = B^i / W + W (v.B) v^i, with B the cell-centered lab-frame field, v the
         three-velocity, and W the lorentz factor. its norm b_mu b^mu = |B|^2 / W^2 +
         (v.B)^2 equals twice the relativistic magnetic pressure."""
@@ -630,7 +742,10 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
 
     def compute_total_pressure(fields: dict[str, Array]) -> Array:
         return total_pressure(
-            fields["p"], get_b_fields_of("mhd" in regime, fields), get_velocities(fields), regime
+            fields["p"],
+            get_b_fields_of("mhd" in regime, fields),
+            get_velocities(fields),
+            regime,
         )
 
     def compute_magnetic_pressure(fields: dict[str, Array]) -> Array:
@@ -645,6 +760,7 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
         return np.asarray(0.5 * _dot_product(b, b))
 
     def compute_mach_number(fields: dict[str, Array]) -> Array:
+        """the speed against the normal observer over the sound speed."""
         v_mag = compute_velocity_magnitude(fields)
         cs = sound_speed(fields["rho"], fields["p"], eos, regime)
         return np.asanyarray(v_mag / cs)
@@ -658,9 +774,7 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
         there and never reaches its own sound speed, while the surface it does cross is
         where this field reads unity. NaN at and inside the horizon, where no static
         observer exists. identical to `mach` on a flat background."""
-        spacetime = str(getattr(data.metadata, "spacetime", "minkowski") or "minkowski")
-        mass = float(getattr(data.metadata, "schwarzschild_mass", 0.0) or 0.0)
-        if spacetime == "minkowski" or mass <= 0.0:
+        if not curved or mass <= 0.0:
             return compute_mach_number(fields)
         coords = _broadcast_cell_centers(getattr(fields, "mesh"), ndim)
         adm = frames.adm_decomposition(spacetime, mass, coords)
@@ -670,59 +784,47 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
         return np.asanyarray(speed / cs)
 
     def compute_chi_density(fields: dict[str, Array]) -> Array:
-        return (
-            fields["rho"]
-            * fields["chi"]
-            * lorentz_factor(get_velocities(fields), regime)
-        )
+        return fields["rho"] * fields["chi"] * compute_W(fields)
+
+    # -------------------------------------------------------------------------
+    # positions on a flat chart
+    # -------------------------------------------------------------------------
+    def axis_angular_momentum(level_data: Any) -> Array:
+        """the density of angular momentum about the z axis: x S_y - y S_x on the
+        cartesian chart, R S_phi on the cylindrical one and r sin(theta) S_phi on the
+        spherical one. a gas that stores no azimuthal component on an axisymmetric plane
+        has none."""
+        mesh = getattr(level_data, "mesh")
+        mom = momentum(level_data)
+        if chart.system == "cartesian":
+            coords = _broadcast_cell_centers(mesh, ndim)
+            x, y = coords[0], coords[1]
+            return np.asarray(x * mom[1] - y * mom[0])
+        q = coordinates(chart, mesh)
+        s3 = flat_vector(mom)
+        if chart.system == "cylindrical":
+            return np.asarray(q[0] * s3[1])
+        return np.asarray(q[0] * np.sin(q[1]) * s3[2])
 
     def angular_momentum_density(level_data: dict[str, Array]) -> Array:
-        mesh = getattr(level_data, "mesh")
-        coords = _broadcast_cell_centers(mesh, ndim)
-        x, y = coords[0], coords[1]
-        Sx = labframe_momentum(
-            level_data["rho"],
-            level_data["p"],
-            get_velocities(level_data),
-            get_b_fields_of(regime == "rmhd", level_data),
-            eos,
-            regime,
-            VectorComponent(0),
-        )
-        Sy = labframe_momentum(
-            level_data["rho"],
-            level_data["p"],
-            get_velocities(level_data),
-            get_b_fields_of(regime == "rmhd", level_data),
-            eos,
-            regime,
-            VectorComponent(1),
-        )
-        return np.asarray(x * Sy - y * Sx)
+        return axis_angular_momentum(level_data)
+
+    def column_refusal(name: str) -> None:
+        """the column integral runs along z, the first storage axis of a three-axis
+        cartesian or cylindrical grid."""
+        if ndim == 3 and chart.system == "spherical":
+            raise FieldComputationError(
+                f"derived field '{name}' integrates along z; the third axis of this"
+                f" spherical grid is the azimuth, and the column of a spherical grid is"
+                f" undecided"
+            )
 
     def specific_angular_momentum(level_data: dict[str, Array]) -> Array:
+        """angular momentum about the z axis per unit mass: the ratio of the two
+        densities on a line or plane, and of their integrals along z on three axes."""
+        column_refusal("j_spec")
         mesh = getattr(level_data, "mesh")
-        coords = _broadcast_cell_centers(mesh, ndim)
-        x, y = coords[0], coords[1]
-        Sx = labframe_momentum(
-            level_data["rho"],
-            level_data["p"],
-            get_velocities(level_data),
-            get_b_fields_of(regime == "rmhd", level_data),
-            eos,
-            regime,
-            VectorComponent(0),
-        )
-        Sy = labframe_momentum(
-            level_data["rho"],
-            level_data["p"],
-            get_velocities(level_data),
-            get_b_fields_of(regime == "rmhd", level_data),
-            eos,
-            regime,
-            VectorComponent(1),
-        )
-        Lz = x * Sy - y * Sx
+        Lz = axis_angular_momentum(level_data)
         den = level_data["rho"]
 
         if den.ndim == 3:
@@ -733,6 +835,8 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
         return np.asarray(Lz / (den + np.finfo(float).tiny))
 
     def surface_density(level_data: dict[str, Any]) -> Array:
+        """the density integrated along z on three axes; the density itself on fewer."""
+        column_refusal("Sigma")
         den = level_data["rho"]
         if den.ndim == 3:
             mesh = getattr(level_data, "mesh")
@@ -741,7 +845,20 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
         return np.asarray(den)
 
     def mass_flux(level_data: dict[str, Any]) -> Array:
+        """4 pi r^2 rho v_r, with r the distance from the origin and v_r the velocity
+        along it: the mass a spherically symmetric flow carries through the sphere of
+        each cell."""
         mesh = getattr(level_data, "mesh")
+        if chart.system != "cartesian":
+            q = coordinates(chart, mesh)
+            vel = flat_vector(get_velocities(level_data))
+            if chart.system == "spherical":
+                r, vr = q[0], vel[0]
+            else:
+                r = np.sqrt(q[0] ** 2 + q[2] ** 2)
+                vr = (q[0] * vel[0] + q[2] * vel[2]) / (r + np.finfo(float).tiny)
+            return np.asarray(4.0 * np.pi * r**2 * level_data["rho"] * vr)
+
         coords = _broadcast_cell_centers(mesh, ndim)
         vx, vy = level_data["v1"], level_data["v2"]
 
@@ -757,96 +874,47 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
 
         return np.asarray(4.0 * np.pi * r**2 * level_data["rho"] * vr)
 
+    # -------------------------------------------------------------------------
+    # differential operators of the flat chart
+    # -------------------------------------------------------------------------
     def compute_divergence(level_data: dict[str, Array]) -> Array:
+        """the divergence of the velocity, `chart.divergence`."""
         mesh = getattr(level_data, "mesh")
-        vx, vy = level_data["v1"], level_data["v2"]
-        x = 0.5 * (mesh.x1v[1:] + mesh.x1v[:-1])
-        y = 0.5 * (mesh.x2v[1:] + mesh.x2v[:-1])
+        return divergence(chart, mesh, flat_vector(get_velocities(level_data)))
 
-        dvx_dx = np.gradient(vx, x, axis=ndim - 1)
-        dvy_dy = np.gradient(vy, y, axis=ndim - 2)
+    def vorticity_vector(level_data: dict[str, Array]) -> list[Array]:
+        """the three physical components of curl v in coordinate order, `chart.curl`."""
+        mesh = getattr(level_data, "mesh")
+        return curl(chart, mesh, flat_vector(get_velocities(level_data)))
 
-        if ndim == 3:
-            vz = level_data["v3"]
-            z = 0.5 * (mesh.x3v[1:] + mesh.x3v[:-1])
-            dvz_dz = np.gradient(vz, z, axis=0)
-            return np.asarray(dvx_dx + dvy_dy + dvz_dz)
-        return np.asarray(dvx_dx + dvy_dy)
+    def compute_vorticity_component(
+        component: int,
+    ) -> Callable[[dict[str, Array]], Array]:
+        def _compute(level_data: dict[str, Array]) -> Array:
+            return vorticity_vector(level_data)[component]
+
+        return _compute
 
     def compute_vorticity_z(level_data: dict[str, Array]) -> Array:
-        mesh = getattr(level_data, "mesh")
-        vx, vy = level_data["v1"], level_data["v2"]
-        x = 0.5 * (mesh.x1v[1:] + mesh.x1v[:-1])
-        y = 0.5 * (mesh.x2v[1:] + mesh.x2v[:-1])
-
-        dvy_dx = np.gradient(vy, x, axis=ndim - 1)
-        dvx_dy = np.gradient(vx, y, axis=ndim - 2)
-        return np.asarray(dvy_dx - dvx_dy)
+        """the component of curl v along z: the third component on the cartesian chart,
+        on the cylindrical (R, phi) disk and on three cylindrical axes."""
+        along_z = chart.system == "cartesian" or (
+            chart.system == "cylindrical" and chart.grid_axes in ((0,), (0, 1), (0, 1, 2))
+        )
+        if not along_z:
+            raise FieldComputationError(
+                f"derived field 'vorticity' is the component of curl v along z; on the"
+                f" {chart.describe()} chart the component it should name is undecided."
+                f" vorticity1, vorticity2, vorticity3 are the components in coordinate"
+                f" order and vorticity_magnitude their norm"
+            )
+        return vorticity_vector(level_data)[2]
 
     def compute_vorticity_magnitude(level_data: dict[str, Array]) -> Array:
-        """
-        vorticity magnitude: |\nabla \times \\mathbf{v}|
-
-        computes all three components:
-        \\omega_x = \\partial v_z / \\partial y - \\partial v_y / \\partial z
-        \\omega_y = \\partial v_x / \\partial z - \\partial v_z / \\partial x
-        \\omega_z = \\partial v_y / \\partial x - \\partial v_x / \\partial y
-
-        returns: sqrt(\\omega_x^2 + \\omega_y^2 + \\omega_z^2)
-        """
-        mesh = getattr(level_data, "mesh")
-        # get_velocities returns ndim entries: pad the out-of-plane components
-        # with zeros so the 2d (and 1d) branches below unpack a full 3-vector;
-        # unpacking fewer than three would raise a bare ValueError.
-        vels = get_velocities(level_data)
-        while len(vels) < 3:
-            vels.append(np.zeros_like(vels[0]))
-        vx, vy, vz = vels
-
-        # cell-centered coordinates
-        coords = []
-        if ndim >= 1:
-            x = 0.5 * (mesh.x1v[1:] + mesh.x1v[:-1])
-            coords.append(x)
-        if ndim >= 2:
-            y = 0.5 * (mesh.x2v[1:] + mesh.x2v[:-1])
-            coords.append(y)
-        if ndim >= 3:
-            z = 0.5 * (mesh.x3v[1:] + mesh.x3v[:-1])
-            coords.append(z)
-
-        # compute vorticity components based on dimensionality
-        omega_x = np.zeros_like(vx)
-        omega_y = np.zeros_like(vx)
-        omega_z = np.zeros_like(vx)
-
-        if ndim == 2:
-            # 2d case: only omega_z is non-zero
-            # omega_z = dv_y/dx - dv_x/dy
-            dvy_dx = np.gradient(vy, coords[0], axis=ndim - 1)
-            dvx_dy = np.gradient(vx, coords[1], axis=ndim - 2)
-            omega_z = dvy_dx - dvx_dy
-
-        elif ndim == 3:
-            # 3d case: all three components
-            # omega_x = dv_z/dy - dv_y/dz
-            dvz_dy = np.gradient(vz, coords[1], axis=ndim - 2)
-            dvy_dz = np.gradient(vy, coords[2], axis=ndim - 3)
-            omega_x = dvz_dy - dvy_dz
-
-            # omega_y = dv_x/dz - dv_z/dx
-            dvx_dz = np.gradient(vx, coords[2], axis=ndim - 3)
-            dvz_dx = np.gradient(vz, coords[0], axis=ndim - 1)
-            omega_y = dvx_dz - dvz_dx
-
-            # omega_z = dv_y/dx - dv_x/dy
-            dvy_dx = np.gradient(vy, coords[0], axis=ndim - 1)
-            dvx_dy = np.gradient(vx, coords[1], axis=ndim - 2)
-            omega_z = dvy_dx - dvx_dy
-
-        # magnitude
-        omega_mag = np.sqrt(omega_x**2 + omega_y**2 + omega_z**2)
-        return np.asarray(omega_mag)
+        """the norm of curl v over its three components. a velocity component stored out
+        of the plane of a two-axis grid contributes its in-plane curl."""
+        omega_x, omega_y, omega_z = vorticity_vector(level_data)
+        return np.asarray(np.sqrt(omega_x**2 + omega_y**2 + omega_z**2))
 
     def compute_q_criterion(level_data: dict[str, Array]) -> Array:
         """
@@ -988,102 +1056,85 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
 
     def compute_schlieren(level_data: dict[str, Array]) -> Array:
         """
-        numerical schlieren: gradient magnitude of log(density).
-        highlights shocks and contact discontinuities.
+        numerical schlieren: the norm of the gradient of log(density) in the flat metric
+        of the chart, `chart.gradient`. highlights shocks and contact discontinuities.
         """
         mesh = getattr(level_data, "mesh")
-        rho = level_data["rho"]
+        log_rho = np.log(level_data["rho"] + 1e-20)  # avoid log(0)
+        grads = gradient(chart, mesh, log_rho)
+        return np.asarray(np.sqrt(sum(g**2 for g in grads)))
 
-        # work with log(density) for better shock sensitivity
-        log_rho = np.log(rho + 1e-20)  # avoid log(0)
+    # -------------------------------------------------------------------------
+    # declarations
+    # -------------------------------------------------------------------------
+    magnetic_in_mhd = (MAGNETIC,) if "mhd" in regime else ()
+    magnetic_in_rmhd = (MAGNETIC,) if regime == "rmhd" else ()
+    magnetic_with_energy = (MAGNETIC,) if regime in ("nmhd", "rmhd") else ()
+    gas = ("rho", "p", VELOCITY)
 
-        # compute gradient components
-        grads = []
-        coords = []
+    declarations: list[derived_t] = [
+        derived_t("W", compute_W, (VELOCITY,), CONTRACTION),
+        derived_t("D", compute_D, ("rho", VELOCITY), CONTRACTION),
+        derived_t("v", compute_velocity_magnitude, (VELOCITY,), CONTRACTION),
+        derived_t("u", compute_four_velocity_magnitude, (VELOCITY,), CONTRACTION),
+        derived_t("energy", compute_energy, gas + magnetic_with_energy, CONTRACTION),
+        derived_t("enthalpy", compute_enthalpy, ("rho", "p"), SCALAR),
+        derived_t("enthalpy_density", compute_enthalpy_density, gas + magnetic_in_rmhd, CONTRACTION),
+        derived_t("sigma", compute_magnetization, ("rho", MAGNETIC), CONTRACTION),
+        derived_t("ptot", compute_total_pressure, ("p", VELOCITY) + magnetic_in_mhd, CONTRACTION),
+        derived_t("pmag", compute_magnetic_pressure, (VELOCITY, MAGNETIC), CONTRACTION),
+        derived_t("emag", compute_magnetic_energy, (MAGNETIC,), CONTRACTION),
+        derived_t("mach", compute_mach_number, gas, CONTRACTION),
+        derived_t("mach_static", compute_static_mach_number, gas, CONTRACTION),
+        derived_t("chi_dens", compute_chi_density, ("rho", "chi", VELOCITY), CONTRACTION),
+        # positions: integrals and coordinate formulas that hold on the base level
+        derived_t("j", angular_momentum_density, gas + magnetic_in_rmhd, CHART, composite=True),
+        derived_t("j_spec", specific_angular_momentum, gas + magnetic_in_rmhd, CHART, composite=True),
+        derived_t("mass_flux", mass_flux, ("rho", VELOCITY), CHART, composite=True),
+        derived_t("Sigma", surface_density, ("rho",), CHART, composite=True),
+        # operators of the flat chart
+        derived_t("div_v", compute_divergence, (VELOCITY,), CHART),
+        derived_t("vorticity", compute_vorticity_z, (VELOCITY,), CHART),
+        derived_t("vorticity_magnitude", compute_vorticity_magnitude, (VELOCITY,), CHART),
+        derived_t("schlieren", compute_schlieren, ("rho",), CHART),
+        derived_t("q_criterion", compute_q_criterion, (VELOCITY,), CARTESIAN),
+        derived_t("okubo_weiss", compute_okubo_weiss, ("v1", "v2"), CARTESIAN),
+    ]
+    declarations += [
+        derived_t(f"vorticity{ii + 1}", compute_vorticity_component(ii), (VELOCITY,), CHART)
+        for ii in range(3)
+    ]
 
-        if ndim >= 1:
-            x = 0.5 * (mesh.x1v[1:] + mesh.x1v[:-1])
-            coords.append(x)
-        if ndim >= 2:
-            y = 0.5 * (mesh.x2v[1:] + mesh.x2v[:-1])
-            coords.append(y)
-        if ndim >= 3:
-            z = 0.5 * (mesh.x3v[1:] + mesh.x3v[:-1])
-            coords.append(z)
-
-        # gradient along each active dimension
-        for axis in range(ndim):
-            grad = np.gradient(log_rho, coords[axis], axis=ndim - 1 - axis)
-            grads.append(grad)
-
-        # magnitude: sqrt(sum of squares)
-        grad_mag = np.sqrt(sum(g**2 for g in grads))
-
-        return np.asarray(grad_mag)
-
-    # build base pipeline of functions
-    base_pipeline: dict[str, Callable[..., Any]] = {
-        "W": compute_W,
-        "D": compute_D,
-        "v": compute_velocity_magnitude,
-        "u": compute_four_velocity_magnitude,
-        "energy": compute_energy,
-        "enthalpy": compute_enthalpy,
-        "enthalpy_density": compute_enthalpy_density,
-        "sigma": compute_magnetization,
-        "ptot": compute_total_pressure,
-        "pmag": compute_magnetic_pressure,
-        "emag": compute_magnetic_energy,
-        "mach": compute_mach_number,
-        "mach_static": compute_static_mach_number,
-        "chi_dens": compute_chi_density,
-        "j": angular_momentum_density,
-        "mass_flux": mass_flux,
-        "j_spec": specific_angular_momentum,
-        "Sigma": surface_density,
-        "vorticity": compute_vorticity_z,
-        "vorticity_magnitude": compute_vorticity_magnitude,
-        "q_criterion": compute_q_criterion,
-        "okubo_weiss": compute_okubo_weiss,
-        "div_v": compute_divergence,
-        "schlieren": compute_schlieren,
-    }
-
-    # add component fields. an mhd velocity / momentum is a 3-vector regardless of the spatial
+    # component fields. an mhd velocity / momentum is a 3-vector regardless of the spatial
     # dimensionality (a 2.5d / 1.75d run still evolves the out-of-plane component), so the
-    # component count follows the stored vector dof: 3 for mhd, ndim for hydro.
+    # component count follows the stored vector dof: 3 for mhd, ndim for hydro, and 3 for
+    # a gas that stores the azimuthal velocity of an axisymmetric plane.
     vector_dof = _vector_dof(regime, ndim)
-    for ii in range(1, vector_dof + 1):
-        base_pipeline[f"u{ii}"] = compute_u_component(ii - 1)
-        base_pipeline[f"m{ii}"] = compute_momentum_component(ii - 1)
+    levels = getattr(data, "levels", None) or []
+    base_primitives = levels[0].partitions[0].hydro.primitives if levels and levels[0].partitions else {}
+    while vector_dof < 3 and f"v{vector_dof + 1}" in base_primitives:
+        vector_dof += 1
+    for ii in range(vector_dof):
+        declarations.append(derived_t(f"u{ii + 1}", compute_u_component(ii), (VELOCITY,), FLAT_COMPONENT))
+        declarations.append(
+            derived_t(f"m{ii + 1}", compute_momentum_component(ii), gas + magnetic_in_rmhd, CONTRACTION)
+        )
 
     if data.metadata.is_mhd:
         # cell-centered lab-frame magnetic field under the names b1_mean / b2_mean / b3_mean,
         # equal to the plain b1 / b2 / b3; the staggered faces are b1_face / b2_face / b3_face.
-        for ii in range(1, vector_dof + 1):
-            base_pipeline[f"b{ii}_mean"] = compute_b_labframe_component(ii - 1)
+        for ii in range(vector_dof):
+            declarations.append(
+                derived_t(f"b{ii + 1}_mean", compute_b_labframe_component(ii), (MAGNETIC,), SCALAR)
+            )
         # spatial components of the comoving magnetic four-vector, defined only for the
         # relativistic mhd regime.
         if regime == "rmhd":
-            for ii in range(1, vector_dof + 1):
-                base_pipeline[f"bmu{ii}"] = compute_b_four_component(ii - 1)
+            for ii in range(vector_dof):
+                declarations.append(
+                    derived_t(
+                        f"bmu{ii + 1}", compute_b_four_component(ii), (VELOCITY, MAGNETIC), FLAT_COMPONENT
+                    )
+                )
 
-    # fields requiring composite/base-level computation
-    # these involve spatial integration or coordinate transformations that are
-    # meaningless when computed on partial refined domains
-    composite_required = {
-        "Sigma",  # surface_density: integrates over z-column
-        "j",  # angular_momentum_density: uses cross(r, v) with coordinates
-        "j_spec",  # specific_angular_momentum: same
-        "mass_flux",  # uses coordinate radius
-    }
-
-    # wrap functions into derived-field objects exposing evaluate(level)
-    pipeline: dict[str, Any] = {
-        name: derived_field_t(
-            name, func, requires_composite=(name in composite_required)
-        )
-        for name, func in base_pipeline.items()
-    }
-
-    return pipeline
+    return {spec.name: derived_field_t(spec) for spec in declarations}
