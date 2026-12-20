@@ -117,7 +117,7 @@ def embed(chart: chart_t, components: Sequence[Array]) -> list[Array]:
 
 def _edges(chart: chart_t, mesh: Any, coordinate: int) -> Array:
     """the cell edges along a gridded coordinate."""
-    return (mesh.x1v, mesh.x2v, mesh.x3v)[chart.grid_axes.index(coordinate)]
+    return getattr(mesh, ("x1v", "x2v", "x3v")[chart.grid_axes.index(coordinate)])
 
 
 def _along(chart: chart_t, values: Array, coordinate: int) -> Array:

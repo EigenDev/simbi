@@ -12,7 +12,12 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from simbi.reader.computation import _broadcast_cell_centers
+from simbi.reader.chart import chart_of, coordinates
+
+
+def _broadcast_cell_centers(mesh, ndim):
+    """the gridded cartesian cell midpoints the derived quantities multiply against."""
+    return coordinates(chart_of(ndim, "cartesian"), mesh)[:ndim]
 
 
 def _mesh(nx: int, ny: int | None = None, nz: int | None = None) -> SimpleNamespace:

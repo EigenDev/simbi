@@ -198,9 +198,8 @@ def test_cylindrical_rigid_rotation_on_the_meridional_plane(tmp_path):
     close(sim.get_field("vorticity_magnitude"), 2.0 * omega)
     close(sim.get_field("j"), RHO * omega * (mid[0] ** 2 + zero), scale=16.0)
     close(sim.get_field("j_spec"), omega * (mid[0] ** 2 + zero), scale=16.0)
-    # the plane holds two candidates for an unnamed component: along z and out of the plane
-    with pytest.raises(FieldComputationError, match=r"'vorticity' is the component of curl v along z.*cylindrical \(R, z\)"):
-        sim.get_field("vorticity")
+    # the component along z is the third in the order (R, phi, z): the curl of the swirl
+    close(sim.get_field("vorticity"), 2.0 * omega)
 
 
 @pytest.mark.parametrize(
@@ -272,8 +271,11 @@ def test_spherical_rigid_rotation(tmp_path):
     edge_error = float(np.max(np.abs(radial - 2.0 * omega * np.cos(theta))))
     assert 1e-3 < edge_error < 0.5 * omega * (mid[1][1] - mid[1][0]) * 2.0, edge_error
     close(sim.get_field("j"), RHO * omega * (r * np.sin(theta)) ** 2 + zero, scale=16.0)
-    with pytest.raises(FieldComputationError, match=r"'vorticity' is the component of curl v along z.*spherical \(r, theta\)"):
-        sim.get_field("vorticity")
+    # the component along z is cos(theta) omega_r - sin(theta) omega_theta = 2 Omega, with
+    # the first-order error of omega_r on the two edge rows of theta
+    along_z = sim.get_field("vorticity")
+    close(along_z[inner], 2.0 * omega)
+    assert float(np.max(np.abs(along_z - 2.0 * omega))) <= edge_error
 
 
 def test_mass_flux_of_a_radial_expansion_on_the_meridional_plane(tmp_path):
@@ -325,7 +327,7 @@ def test_quantities_without_a_definition_on_the_chart_are_refused_by_name(tmp_pa
     zero3 = np.zeros((4, 5, 7))
     spherical = state(tmp_path, "newtonian", "spherical", [(1.0, 4.0), (0.4, 2.2), (0.0, 1.5)], (7, 5, 4), (zero3, zero3, zero3))
     for name in ("j_spec", "Sigma"):
-        with pytest.raises(FieldComputationError, match=rf"'{name}' integrates along z"):
+        with pytest.raises(FieldComputationError, match=rf"'{name}' is undefined on the spherical \(r, theta, phi\) grid.*integrates along z"):
             spherical.get_field(name)
     zero = np.zeros(RZ_CELLS[::-1])
     plane = state(tmp_path, "newtonian", "cylindrical", RZ_BOUNDS, RZ_CELLS, (zero, zero), cyl_plane="rz")

@@ -196,6 +196,11 @@ class SimData:
         """return sorted list of available derived field names."""
         return sorted(self._derived_names)
 
+    def derived_refusal(self, field_name: str) -> str | None:
+        """why a declared derived field is undefined on the chart and background of this
+        checkpoint, from its declaration; None where it is defined."""
+        return self._derived_fields[field_name].refusal()
+
     def available_fields(self, level: int = 0) -> set[str]:
         """
         return set of available field names at a given level.

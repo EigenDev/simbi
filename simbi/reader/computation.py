@@ -470,32 +470,62 @@ class derived_t:
     """one derived quantity: its name, the function that computes it from the fields of
     a level, the stored fields it reads (names of primitives, or VELOCITY / MAGNETIC for
     the whole stored vector) and its basis, one of SCALAR, CONTRACTION, FLAT_COMPONENT,
-    CHART, CARTESIAN. `composite` marks a quantity defined on the base level alone."""
+    CHART, CARTESIAN. `composite` marks a quantity defined on the base level alone.
+    `undefined` lists the grids inside its basis that leave the quantity without a
+    definition, each as (coordinate system or ANY_SYSTEM, number of grid axes, reason);
+    `refusal_of` turns the basis and this list into the refusal a checkpoint gets."""
 
     name: str
     compute: Callable[..., Any]
     needs: tuple[str, ...]
     basis: str
     composite: bool = False
+    undefined: tuple[tuple[str, int, str], ...] = ()
 
 
-def _broadcast_cell_centers(mesh: Any, ndim: int) -> tuple[Array, ...]:
-    """cell-center coordinate arrays reshaped to broadcast along their storage axis.
+ANY_SYSTEM = "any"
 
-    field arrays are stored in (x3, x2, x1) = (z, y, x) order, so x1 varies along
-    the last array axis, x2 the second-to-last, and x3 the first. a bare 1d
-    coordinate array broadcasts against the last axis only: correct for x1, but it
-    transposes x2/x3 against the data — silent on a square grid, a shape error on a
-    non-square one. each returned array carries singleton axes so it multiplies
-    against its own storage axis."""
-    x = 0.5 * (mesh.x1v[1:] + mesh.x1v[:-1])
-    if ndim == 1:
-        return (x,)
-    y = 0.5 * (mesh.x2v[1:] + mesh.x2v[:-1])
-    if ndim == 2:
-        return x[None, :], y[:, None]
-    z = 0.5 * (mesh.x3v[1:] + mesh.x3v[:-1])
-    return x[None, None, :], y[None, :, None], z[:, None, None]
+
+def refusal_of(spec: derived_t, chart: Any, spacetime: str) -> str | None:
+    """why a declared quantity is undefined on a chart and background; None where it is
+    defined. `chart` is None for a two-axis cylindrical file that records no plane."""
+    curved = spacetime != "minkowski"
+    if spec.basis in (FLAT_COMPONENT, CHART, CARTESIAN) and curved:
+        reason = {
+            FLAT_COMPONENT: (
+                "the component of the four-vector in the coordinate basis carries a"
+                " shift term whose inclusion is undecided"
+            ),
+            CHART: "its flat operator or position formula leaves out the spatial metric",
+            CARTESIAN: "its flat operator leaves out the spatial metric",
+        }[spec.basis]
+        return (
+            f"derived field '{spec.name}' is defined on a flat background; this"
+            f" checkpoint is on {spacetime}, where {reason}"
+        )
+    if spec.basis in (CHART, CARTESIAN, CONTRACTION) and chart is None and (
+        curved or spec.basis != CONTRACTION
+    ):
+        return (
+            f"derived field '{spec.name}' needs the coordinate of each grid axis; this"
+            f" two-axis cylindrical checkpoint records no plane (metadata attribute"
+            f" 'cyl_plane', 'rz' or 'rphi')"
+        )
+    if chart is None:
+        return None
+    if spec.basis == CARTESIAN and chart.system != "cartesian":
+        return (
+            f"derived field '{spec.name}' is defined on the cartesian chart; this"
+            f" checkpoint is on the {chart.describe()} chart, where the velocity-gradient"
+            f" tensor carries connection terms this reader does not build"
+        )
+    for system, axes, reason in spec.undefined:
+        if system in (ANY_SYSTEM, chart.system) and axes == chart.ndim:
+            return (
+                f"derived field '{spec.name}' is undefined on the {chart.describe()}"
+                f" grid of this checkpoint: {reason}"
+            )
+    return None
 
 
 def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
@@ -568,37 +598,6 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
                 names.append(need)
         return names
 
-    def refusal(spec: derived_t) -> str | None:
-        """why a quantity is undefined on the chart and background of this checkpoint."""
-        if spec.basis in (FLAT_COMPONENT, CHART, CARTESIAN) and curved:
-            reason = {
-                FLAT_COMPONENT: (
-                    "the component of the four-vector in the coordinate basis carries a"
-                    " shift term whose inclusion is undecided"
-                ),
-                CHART: "its flat operator or position formula leaves out the spatial metric",
-                CARTESIAN: "its flat operator leaves out the spatial metric",
-            }[spec.basis]
-            return (
-                f"derived field '{spec.name}' is defined on a flat background; this"
-                f" checkpoint is on {spacetime}, where {reason}"
-            )
-        if spec.basis in (CHART, CARTESIAN, CONTRACTION) and chart is None and (
-            curved or spec.basis != CONTRACTION
-        ):
-            return (
-                f"derived field '{spec.name}' needs the coordinate of each grid axis; this"
-                f" two-axis cylindrical checkpoint records no plane (metadata attribute"
-                f" 'cyl_plane', 'rz' or 'rphi')"
-            )
-        if spec.basis == CARTESIAN and chart.system != "cartesian":
-            return (
-                f"derived field '{spec.name}' is defined on the cartesian chart; this"
-                f" checkpoint is on the {chart.describe()} chart, where the velocity-gradient"
-                f" tensor carries connection terms this reader does not build"
-            )
-        return None
-
     # simple wrapper representing a derived field
     class derived_field_t:
         def __init__(self, spec: derived_t):
@@ -607,6 +606,10 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
             self._func = spec.compute
             self._requires_composite = spec.composite
 
+        def refusal(self) -> str | None:
+            """why this quantity is undefined on this checkpoint; None where it is defined."""
+            return refusal_of(self.spec, chart, spacetime)
+
         def evaluate(self, level: int) -> Array:
             # check if this field requires composite/base-level-only computation
             if level > 0 and self._requires_composite:
@@ -614,7 +617,7 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
                     f"field '{self._func.__name__}' requires base level computation. "
                     f"use level=0 or enable composite view"
                 )
-            refused = refusal(self.spec)
+            refused = self.refusal()
             if refused is not None:
                 raise FieldComputationError(refused)
 
@@ -713,7 +716,12 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
                 result = self._func(ctx)
             except KeyError as exc:
                 raise missing(exc.args[0] if exc.args else "?", exc) from exc
-            return np.asarray(result)
+            result = np.asarray(result)
+            # a quantity that is one number on every cell (the lorentz factor of a
+            # newtonian gas) fills the cells of the level
+            if result.ndim == 0:
+                result = np.full(mapping["rho"].shape, float(result))
+            return result
 
     # -------------------------------------------------------------------------
     # stored vectors
@@ -813,8 +821,6 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
     def compute_four_velocity_magnitude(fields: dict[str, Array]) -> Array:
         """W |v|, the norm of the spatial part of the four-velocity in the frame of the
         normal observer."""
-        if ndim == 1 and not curved:
-            return four_velocity(get_velocities(fields), regime, 0)
         return compute_velocity_magnitude(fields) * compute_W(fields)
 
     def compute_u_component(
@@ -942,16 +948,14 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
     def axis_angular_momentum(level_data: Any) -> Array:
         """the density of angular momentum about the z axis: x S_y - y S_x on the
         cartesian chart, R S_phi on the cylindrical one and r sin(theta) S_phi on the
-        spherical one. a gas that stores no azimuthal component on an axisymmetric plane
-        has none."""
+        spherical one, with the coordinates off the grid at y = 0, z = 0 and the equator.
+        a gas that stores no component across its line or its axisymmetric plane has
+        none."""
         mesh = getattr(level_data, "mesh")
-        mom = momentum(level_data)
-        if chart.system == "cartesian":
-            coords = _broadcast_cell_centers(mesh, ndim)
-            x, y = coords[0], coords[1]
-            return np.asarray(x * mom[1] - y * mom[0])
         q = coordinates(chart, mesh)
-        s3 = flat_vector(mom)
+        s3 = flat_vector(momentum(level_data))
+        if chart.system == "cartesian":
+            return np.asarray(q[0] * s3[1] - q[1] * s3[0])
         if chart.system == "cylindrical":
             return np.asarray(q[0] * s3[1])
         return np.asarray(q[0] * np.sin(q[1]) * s3[2])
@@ -959,20 +963,9 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
     def angular_momentum_density(level_data: dict[str, Array]) -> Array:
         return axis_angular_momentum(level_data)
 
-    def column_refusal(name: str) -> None:
-        """the column integral runs along z, the first storage axis of a three-axis
-        cartesian or cylindrical grid."""
-        if ndim == 3 and chart.system == "spherical":
-            raise FieldComputationError(
-                f"derived field '{name}' integrates along z; the third axis of this"
-                f" spherical grid is the azimuth, and the column of a spherical grid is"
-                f" undecided"
-            )
-
     def specific_angular_momentum(level_data: dict[str, Array]) -> Array:
         """angular momentum about the z axis per unit mass: the ratio of the two
         densities on a line or plane, and of their integrals along z on three axes."""
-        column_refusal("j_spec")
         mesh = getattr(level_data, "mesh")
         Lz = axis_angular_momentum(level_data)
         den = level_data["rho"]
@@ -986,7 +979,6 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
 
     def surface_density(level_data: dict[str, Any]) -> Array:
         """the density integrated along z on three axes; the density itself on fewer."""
-        column_refusal("Sigma")
         den = level_data["rho"]
         if den.ndim == 3:
             mesh = getattr(level_data, "mesh")
@@ -996,32 +988,21 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
 
     def mass_flux(level_data: dict[str, Any]) -> Array:
         """4 pi r^2 rho v_r, with r the distance from the origin and v_r the velocity
-        along it: the mass a spherically symmetric flow carries through the sphere of
-        each cell."""
+        along it, at the position of each cell (coordinates off the grid at zero, or at
+        the equator): the rate at which a newtonian spherically symmetric flow carries
+        mass through the sphere of each cell. the density is the stored rest-mass
+        density rho in every regime."""
         mesh = getattr(level_data, "mesh")
-        if chart.system != "cartesian":
-            q = coordinates(chart, mesh)
-            vel = flat_vector(get_velocities(level_data))
-            if chart.system == "spherical":
-                r, vr = q[0], vel[0]
-            else:
-                r = np.sqrt(q[0] ** 2 + q[2] ** 2)
-                vr = (q[0] * vel[0] + q[2] * vel[2]) / (r + np.finfo(float).tiny)
-            return np.asarray(4.0 * np.pi * r**2 * level_data["rho"] * vr)
-
-        coords = _broadcast_cell_centers(mesh, ndim)
-        vx, vy = level_data["v1"], level_data["v2"]
-
-        if vx.ndim == 3:
-            x, y, z = coords
-            r = np.sqrt(x**2 + y**2 + z**2)
-            vz = level_data["v3"]
-            vr = (x * vx + y * vy + z * vz) / (r + np.finfo(float).tiny)
+        q = coordinates(chart, mesh)
+        vel = flat_vector(get_velocities(level_data))
+        if chart.system == "spherical":
+            r, vr = q[0], vel[0]
+        elif chart.system == "cylindrical":
+            r = np.sqrt(q[0] ** 2 + q[2] ** 2)
+            vr = (q[0] * vel[0] + q[2] * vel[2]) / (r + np.finfo(float).tiny)
         else:
-            x, y = coords[0], coords[1]
-            r = np.sqrt(x**2 + y**2)
-            vr = (x * vx + y * vy) / (r + np.finfo(float).tiny)
-
+            r = np.sqrt(q[0] ** 2 + q[1] ** 2 + q[2] ** 2)
+            vr = (q[0] * vel[0] + q[1] * vel[1] + q[2] * vel[2]) / (r + np.finfo(float).tiny)
         return np.asarray(4.0 * np.pi * r**2 * level_data["rho"] * vr)
 
     # -------------------------------------------------------------------------
@@ -1046,19 +1027,14 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
         return _compute
 
     def compute_vorticity_z(level_data: dict[str, Array]) -> Array:
-        """the component of curl v along z: the third component on the cartesian chart,
-        on the cylindrical (R, phi) disk and on three cylindrical axes."""
-        along_z = chart.system == "cartesian" or (
-            chart.system == "cylindrical" and chart.grid_axes in ((0,), (0, 1), (0, 1, 2))
-        )
-        if not along_z:
-            raise FieldComputationError(
-                f"derived field 'vorticity' is the component of curl v along z; on the"
-                f" {chart.describe()} chart the component it should name is undecided."
-                f" vorticity1, vorticity2, vorticity3 are the components in coordinate"
-                f" order and vorticity_magnitude their norm"
-            )
-        return vorticity_vector(level_data)[2]
+        """the physical component of curl v along the z axis: the third component on the
+        cartesian and cylindrical charts, and cos(theta) omega_r - sin(theta) omega_theta
+        on the spherical one, with theta = pi / 2 on a radial line."""
+        omega = vorticity_vector(level_data)
+        if chart.system != "spherical":
+            return omega[2]
+        theta = coordinates(chart, getattr(level_data, "mesh"))[1]
+        return np.asarray(np.cos(theta) * omega[0] - np.sin(theta) * omega[1])
 
     def compute_vorticity_magnitude(level_data: dict[str, Array]) -> Array:
         """the norm of curl v over its three components. a velocity component stored out
@@ -1157,8 +1133,9 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
 
             q = 0.5 * (omega_norm_sq - s_norm_sq)
         else:
-            # 1d: no vorticity or shear
-            q = np.zeros_like(vx)
+            # one axis: the gradient tensor holds d v_i / dx alone, of which the normal
+            # strain d v_x / dx is the one term on the diagonal of its square
+            q = -0.5 * np.gradient(vx, coords[0]) ** 2
 
         return np.asarray(q)
 
@@ -1222,6 +1199,18 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
     magnetic_with_energy = (MAGNETIC,) if regime in ("nmhd", "rmhd") else ()
     gas = ("rho", "p", VELOCITY)
 
+    # the column of a spherical grid and the plane of a line have no definition here
+    no_spherical_column = (
+        (
+            "spherical",
+            3,
+            "it integrates along z, and the third axis of a spherical grid is the azimuth",
+        ),
+    )
+    needs_a_plane = (
+        (ANY_SYSTEM, 1, "it is built from the velocity gradients across a plane"),
+    )
+
     declarations: list[derived_t] = [
         derived_t("W", compute_W, (VELOCITY,), CONTRACTION),
         derived_t("D", compute_D, ("rho", VELOCITY), CONTRACTION),
@@ -1239,16 +1228,19 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
         derived_t("chi_dens", compute_chi_density, ("rho", "chi", VELOCITY), CONTRACTION),
         # positions: integrals and coordinate formulas that hold on the base level
         derived_t("j", angular_momentum_density, gas + magnetic_in_rmhd, CHART, composite=True),
-        derived_t("j_spec", specific_angular_momentum, gas + magnetic_in_rmhd, CHART, composite=True),
+        derived_t("j_spec", specific_angular_momentum, gas + magnetic_in_rmhd, CHART, composite=True,
+                  undefined=no_spherical_column),
         derived_t("mass_flux", mass_flux, ("rho", VELOCITY), CHART, composite=True),
-        derived_t("Sigma", surface_density, ("rho",), CHART, composite=True),
+        derived_t("Sigma", surface_density, ("rho",), CHART, composite=True,
+                  undefined=no_spherical_column),
         # operators of the flat chart
         derived_t("div_v", compute_divergence, (VELOCITY,), CHART),
         derived_t("vorticity", compute_vorticity_z, (VELOCITY,), CHART),
         derived_t("vorticity_magnitude", compute_vorticity_magnitude, (VELOCITY,), CHART),
         derived_t("schlieren", compute_schlieren, ("rho",), CHART),
         derived_t("q_criterion", compute_q_criterion, (VELOCITY,), CARTESIAN),
-        derived_t("okubo_weiss", compute_okubo_weiss, ("v1", "v2"), CARTESIAN),
+        derived_t("okubo_weiss", compute_okubo_weiss, ("v1", "v2"), CARTESIAN,
+                  undefined=needs_a_plane),
     ]
     declarations += [
         derived_t(f"vorticity{ii + 1}", compute_vorticity_component(ii), (VELOCITY,), CHART)
