@@ -422,6 +422,26 @@ def valencia_momentum(
 # a derived quantity is one `derived_t` entry in the table at the end of
 # create_computation_pipeline: a name, the function that computes it, the stored
 # fields it reads and the way it treats vectors and positions.
+#
+# worked example, the lab-frame magnetic energy density `emag` = B^2 / 2:
+# - definition: half the squared norm of the field the normal observer measures.
+#   B^2 is an inner product of the stored vector with itself, so it goes through
+#   `dot`, which is the plain sum on a flat background and gamma_ij B^i B^j on a
+#   curved one. a quantity that squares stored components by hand is right on a
+#   flat background alone.
+# - function:     def compute_magnetic_energy(fields):
+#                     b = get_b_fields(fields)
+#                     return 0.5 * dot(fields, b, b)
+# - declaration:  derived_t("emag", compute_magnetic_energy, (MAGNETIC,), CONTRACTION)
+#   `needs` names every stored field the function reads; a checkpoint that lacks
+#   one fails with the name of the quantity and of the field. `basis` is one of
+#   the constants below and decides where the quantity is defined.
+# - verification: write a state whose answer is known in closed form and assert
+#   it. test_derived_quantity_example.py does this for `emag`: a uniform field on
+#   a cartesian box gives the sum of squares, and a toroidal field B^phi on the
+#   schwarzschild (R, z) plane gives g_phiphi (B^phi)^2 / 2 = R^2 (B^phi)^2 / 2.
+#   include a state that separates the definition from its nearest wrong form
+#   (here the curved one, where the plain sum is R^2 times too small).
 # =============================================================================
 VELOCITY = "velocity"
 MAGNETIC = "magnetic"
