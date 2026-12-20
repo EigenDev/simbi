@@ -19,7 +19,7 @@ structure mirrors C++ serialization exactly:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
 import h5py
 import numpy as np
@@ -163,6 +163,9 @@ class LevelData:
     mesh: MeshGeometry
     partitions: list[PartitionData]
     iso_cs2: Optional[FieldData] = None
+    # the momentum components the level conserves (m1, m2, m3 in stored order), one per
+    # stored velocity component; None for a file without conserved datasets
+    conserved_momenta: Optional[tuple[str, ...]] = None
 
     @property
     def num_partitions(self) -> int:
@@ -606,6 +609,63 @@ def read_mesh_geometry(mesh_group: h5py.Group, level_group: h5py.Group = None) -
         return Err(f"failed to read mesh geometry: {e}")
 
 
+def conserved_momenta(level_group: h5py.Group) -> Optional[tuple[str, ...]]:
+    """the names of the momentum datasets a level conserves; None without the group."""
+    if "conserved" not in level_group:
+        return None
+    return tuple(name for name in ("m1", "m2", "m3") if name in level_group["conserved"])
+
+
+# attributes the writer records on every checkpoint and began to record after
+# `spacetime` (2026-07-12): the element type of the field datasets (2026-11-22)
+RECORDED_AFTER_SPACETIME = ("field_precision",)
+# the scalars a curved background records beside its name, zero values included
+BACKGROUND_SCALARS = {
+    "minkowski": (),
+    "schwarzschild_ks": ("schwarzschild_mass",),
+    "kerr_ks": ("schwarzschild_mass", "kerr_spin"),
+}
+
+
+def background_refusal(attrs: Any) -> Optional[str]:
+    """
+    why the background metadata of a checkpoint contradicts itself; None where it is
+    whole.
+
+    the writer records `spacetime` on every checkpoint since 2026-07-12 and, on a curved
+    background, the scalars of its metric (`schwarzschild_mass`, and `kerr_spin` on
+    kerr), a zero mass included. a file from before that date records none of the three
+    and reads as flat. a file that carries a later attribute and no `spacetime`, a
+    curved file without one of its scalars, and a flat file with a nonzero one are each
+    refused with the name of the attribute.
+    """
+    if "spacetime" not in attrs:
+        later = [name for name in RECORDED_AFTER_SPACETIME if name in attrs]
+        scalars = [name for name in ("schwarzschild_mass", "kerr_spin") if name in attrs]
+        if later or scalars:
+            return (
+                f"metadata records no 'spacetime' beside {(later + scalars)!r}; the writer"
+                f" records the background on every checkpoint that carries those"
+            )
+        return None
+    value = attrs["spacetime"]
+    spacetime = value.decode("utf-8") if isinstance(value, bytes) else str(value)
+    for name in BACKGROUND_SCALARS.get(spacetime, ()):
+        if name not in attrs:
+            return (
+                f"metadata records spacetime '{spacetime}' and no '{name}'; a checkpoint"
+                f" on that background records it, a zero value included"
+            )
+    if spacetime == "minkowski":
+        for name in ("schwarzschild_mass", "kerr_spin"):
+            if name in attrs and float(attrs[name]) != 0.0:
+                return (
+                    f"metadata records spacetime 'minkowski' and {name} ="
+                    f" {float(attrs[name])!r}; a flat checkpoint records no such scalar"
+                )
+    return None
+
+
 def read_level(
     level_group: h5py.Group,
     level_id: int,
@@ -655,6 +715,7 @@ def read_level(
             mesh=mesh_result.value,
             partitions=partitions,
             iso_cs2=iso_cs2,
+            conserved_momenta=conserved_momenta(level_group),
         )
     )
 
@@ -663,6 +724,9 @@ def read_metadata(meta_group: h5py.Group) -> Result[Metadata, str]:
     """read simulation metadata."""
     try:
         attrs = meta_group.attrs
+        refused = background_refusal(attrs)
+        if refused is not None:
+            return Err(refused)
 
         # helper to decode bytes to str
         def decode_str(val):

@@ -551,8 +551,9 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
     # level context object passed into compute functions.
     # it behaves like a mapping for field access and exposes mesh as attribute.
     class level_context_t:
-        def __init__(self, fields: dict[str, Array], mesh, metric_factory):
+        def __init__(self, fields: dict[str, Array], mesh, metric_factory, velocity_count):
             self._fields = fields
+            self.velocity_count = velocity_count
             self.mesh = mesh
             self._metric_factory = metric_factory
             self._metric: Any = None
@@ -586,12 +587,27 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
                 return getattr(self.mesh, name)
             raise AttributeError(name)
 
-    def needed_fields(needs: tuple[str, ...]) -> list[str]:
+    def stored_velocity_count(level: int = 0) -> int:
+        """the number of velocity components a level stores: one per momentum component
+        it conserves. a file without conserved datasets gives three for a magnetized gas
+        and one per grid axis for a gas, more where the further components are stored."""
+        levels = getattr(data, "levels", None) or []
+        level_data = levels[level] if level < len(levels) else None
+        momenta = getattr(level_data, "conserved_momenta", None)
+        if momenta:
+            return len(momenta)
+        count = _vector_dof(regime, ndim)
+        primitives = level_data.partitions[0].hydro.primitives if level_data and level_data.partitions else {}
+        while count < 3 and f"v{count + 1}" in primitives:
+            count += 1
+        return count
+
+    def needed_fields(needs: tuple[str, ...], level: int = 0) -> list[str]:
         """the stored field names a declaration reads on this regime and dimension."""
         names: list[str] = []
         for need in needs:
             if need == VELOCITY:
-                names += [f"v{ii}" for ii in range(1, _vector_dof(regime, ndim) + 1)]
+                names += [f"v{ii}" for ii in range(1, stored_velocity_count(level) + 1)]
             elif need == MAGNETIC:
                 names += list(MAGNETIC_COMPONENTS) if "mhd" in regime else []
             else:
@@ -684,6 +700,12 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
                         " nor 'sound_speed' metadata, so p = cs^2 rho cannot"
                         " be reconstructed)"
                     )
+                momenta = level_data.conserved_momenta
+                if momenta and name in tuple(f"v{ii + 1}" for ii in range(len(momenta))):
+                    hint = (
+                        f" (the level conserves {', '.join(momenta)}, one momentum"
+                        f" component per stored velocity component)"
+                    )
                 error = FieldComputationError(
                     f"derived field '{self._name}' needs base field"
                     f" '{name}', which this {regime} checkpoint does not"
@@ -692,7 +714,7 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
                 error.__cause__ = cause
                 return error
 
-            for name in needed_fields(self.spec.needs):
+            for name in needed_fields(self.spec.needs, level):
                 if name not in mapping:
                     raise missing(name, None)
 
@@ -711,7 +733,7 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
                     ) from exc
 
             # provide context to compute function
-            ctx = level_context_t(mapping, mesh, metric_factory)
+            ctx = level_context_t(mapping, mesh, metric_factory, stored_velocity_count(level))
             try:
                 result = self._func(ctx)
             except KeyError as exc:
@@ -732,9 +754,7 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
         an axisymmetric plane. on a flat background the list is the stored components in
         stored order; on a curved one it is three components in coordinate order, zero
         where none is stored, ready for the metric."""
-        count = _vector_dof(regime, ndim)
-        while count < 3 and f"v{count + 1}" in fields:
-            count += 1
+        count = fields.velocity_count
         stored = [fields[f"v{ii}"] for ii in range(1, count + 1)]
         return embed(chart, stored) if curved else stored
 
@@ -785,7 +805,7 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
                 regime,
                 fields.metric,
             )
-            count = sum(f"v{ii}" in fields for ii in (1, 2, 3))
+            count = fields.velocity_count
             return [s3[slot] for slot in vector_slots(chart, count)]
         return labframe_momentum(
             fields["rho"],
@@ -1251,11 +1271,7 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
     # dimensionality (a 2.5d / 1.75d run still evolves the out-of-plane component), so the
     # component count follows the stored vector dof: 3 for mhd, ndim for hydro, and 3 for
     # a gas that stores the azimuthal velocity of an axisymmetric plane.
-    vector_dof = _vector_dof(regime, ndim)
-    levels = getattr(data, "levels", None) or []
-    base_primitives = levels[0].partitions[0].hydro.primitives if levels and levels[0].partitions else {}
-    while vector_dof < 3 and f"v{vector_dof + 1}" in base_primitives:
-        vector_dof += 1
+    vector_dof = stored_velocity_count()
     for ii in range(vector_dof):
         declarations.append(derived_t(f"u{ii + 1}", compute_u_component(ii), (VELOCITY,), FLAT_COMPONENT))
         declarations.append(

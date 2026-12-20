@@ -349,7 +349,7 @@ def test_four_vector_components_are_refused_on_a_curved_background(tmp_path):
 def test_a_kerr_background_refuses_contractions_by_name(tmp_path):
     case = CASES["cartesian (x, y, z) rmhd"]
     fields, _, _, _ = moving_state(case)
-    path = write_state(tmp_path, "rmhd", "cartesian", case["bounds"], case["cells"], fields, spacetime="kerr_ks", mass=MASS, gamma=GAMMA)
+    path = write_state(tmp_path, "rmhd", "cartesian", case["bounds"], case["cells"], fields, spacetime="kerr_ks", mass=MASS, spin=0.5, gamma=GAMMA)
     sim = simdata(path)
     for name in ("pmag", "ptot", "emag", "energy", "W", "v", "mach", "sigma", "m1"):
         with pytest.raises(FieldComputationError, match=rf"'{name}' contracts stored vectors.*kerr_ks.*spin-dependent"):

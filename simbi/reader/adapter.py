@@ -379,12 +379,16 @@ class SimData:
                 for ii in range(owned.ndim)
             )
 
-            field_data = partition.hydro.primitives[field_name].interior(halo).data
-            if field_data.shape != owned.shape:
-                raise ValueError(
-                    f"field '{field_name}' of {where} holds {field_data.shape} cells "
-                    f"inside its halo of {halo}; the partition owns {owned.shape}"
+            # the stored shape decides the halo, as on a level stored as one partition:
+            # the owned block itself, or the block with the halo on every side
+            try:
+                field_data = cell_values(
+                    partition.hydro.primitives[field_name],
+                    tuple(int(n) for n in owned.shape),
+                    halo,
                 )
+            except ValueError as exc:
+                raise ValueError(f"{where} owns {block}: {exc}") from exc
             if np.any(owners[slices]):
                 raise ValueError(
                     f"{where} owns {block}, which overlaps the cells of an earlier "
@@ -442,6 +446,9 @@ class SimData:
 
     def __getitem__(self, field_name: str) -> NDArray:
         """dict-like access to base level fields."""
+        # a base level stored as several partitions is stitched field by field
+        if self._checkpoint.base_level().num_partitions != 1:
+            return self.get_field(field_name, level=0)
         if self._base_fields is None:
             # load and cache base-level primitives (unpad)
             self._base_fields = get_base_fields(self._checkpoint, unpad=True)

@@ -51,13 +51,17 @@ def write_state(
     spacing=None,
     spacetime=None,
     mass=None,
+    spin=None,
+    conserved=None,
     gamma=GAMMA,
     name="state.h5",
 ):
     """
     one level, one partition. `bounds` and `cells` are in grid order; every array of
     `fields` has the storage shape `cells[::-1]`. names: rho, p, v1, v2, v3, b1, b2, b3,
-    chi. `spacetime` and `mass` are recorded as the writer of a curved run records them.
+    chi. `spacetime`, `mass` and `spin` are recorded as the writer of a curved run
+    records them. `conserved` holds the cell arrays of the conserved datasets of the
+    level (den, m1, m2, m3, nrg), stored with the same halo.
     """
     ndim = len(cells)
     shape = tuple(cells[::-1])
@@ -80,6 +84,8 @@ def write_state(
             metadata.attrs["spacetime"] = spacetime
         if mass is not None:
             metadata.attrs["schwarzschild_mass"] = mass
+        if spin is not None:
+            metadata.attrs["kerr_spin"] = spin
         level = file.create_group("level_0")
         mesh = level.create_group("mesh")
         # the level stores its cell counts in storage order and its axes in that order too
@@ -99,4 +105,9 @@ def write_state(
         for field, values in fields.items():
             values = np.broadcast_to(np.asarray(values, dtype=float), shape)
             primitives[STORED_NAME.get(field, field)] = np.pad(values, HALO, constant_values=SENTINEL)
+        if conserved is not None:
+            group = level.create_group("conserved")
+            for field, values in conserved.items():
+                values = np.broadcast_to(np.asarray(values, dtype=float), shape)
+                group[field] = np.pad(values, HALO, constant_values=SENTINEL)
     return path
