@@ -16,7 +16,9 @@
 #   one, a zero mass included. a curved file without its mass, a file of a later
 #   writer without `spacetime`, and a flat file with a nonzero mass fail the
 #   read by the name of the attribute; a file that records none of them reads
-#   as flat; a stored zero mass reads as the massless curved chart
+#   as flat; a stored zero mass reads as the massless curved chart. a mass or a
+#   spin that is not finite, a negative mass, and a kerr spin larger in size than
+#   the mass (a run starts with |a| <= M) fail the read by name
 # - partitions: a cell dataset of a partition is its owned block, or the block
 #   with the halo on every side, decided from its stored shape
 # each case goes through get_field, dictionary access, the derived quantities
@@ -345,7 +347,26 @@ def test_a_negative_mass_read_as_the_massless_chart_before(tmp_path):
     assert np.max(np.abs(zero.get_field("v") / massive.get_field("v") - 1.0)) > 0.05
 
 
-@pytest.mark.parametrize("mass, spin", [(1.0, 0.5), (1.0, -0.5), (2.5, -0.9), (0.0, 0.7), (1.0, 0.0), (1.0, 1.5)])
+@pytest.mark.parametrize(
+    "mass, spin, pattern",
+    [
+        (1.0, 1.5, r"kerr_spin = 1.5 beside schwarzschild_mass = 1.0 on spacetime 'kerr_ks'.*\|kerr_spin\| <= schwarzschild_mass"),
+        (1.0, -1.0000001, r"kerr_spin = -1.0000001 beside schwarzschild_mass = 1.0"),
+        (2.5, -2.6, r"kerr_spin = -2.6 beside schwarzschild_mass = 2.5"),
+        (0.0, 0.7, r"kerr_spin = 0.7 beside schwarzschild_mass = 0.0"),
+    ],
+)
+def test_a_spin_larger_than_the_mass_fails_the_read_by_name(tmp_path, mass, spin, pattern):
+    # a run starts on kerr with |a| <= M and a positive mass, so a checkpoint that
+    # records a larger spin holds a scalar no run wrote
+    path = plane(tmp_path, ("v1", "v2", "v3"), ("m1", "m2", "m3"), spacetime="kerr_ks", mass=mass, spin=spin)
+    refused_everywhere(path, pattern)
+
+
+# spins of either sign up to the mass, the extremal values included, and the massless chart
+@pytest.mark.parametrize(
+    "mass, spin", [(1.0, 0.5), (1.0, -0.5), (2.5, -0.9), (1.0, 0.0), (1.0, 1.0), (2.5, -2.5), (0.0, 0.0)]
+)
 def test_zero_mass_and_signed_spin_are_read_as_recorded(tmp_path, mass, spin):
     path = plane(tmp_path, ("v1", "v2", "v3"), ("m1", "m2", "m3"), spacetime="kerr_ks", mass=mass, spin=spin)
     metadata = load_data(str(path)).metadata

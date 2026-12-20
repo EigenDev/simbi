@@ -713,10 +713,11 @@ def background_refusal(attrs: Any) -> Optional[str]:
     curved file without one of its scalars, and a flat file with a nonzero one are each
     refused with the name of the attribute.
 
-    the mass is a finite number, zero or positive: zero is the massless curved chart.
-    the spin is the specific angular momentum a = J / M in the units of the mass, a
-    finite number of either sign (the sign is the sense of rotation about +z); the run
-    places no bound on its size, so none is placed here.
+    the mass is a finite number, zero or positive. a run starts on a curved background
+    with a positive mass; zero is kept as the massless curved chart, flat space in the
+    coordinate basis. the spin is the specific angular momentum a = J / M in the units
+    of the mass, a finite number of either sign (the sign is the sense of rotation about
+    +z) with |a| <= M, the range a run starts with: a horizon exists.
     """
     if "spacetime" not in attrs:
         later = [name for name in RECORDED_AFTER_SPACETIME if name in attrs]
@@ -746,6 +747,14 @@ def background_refusal(attrs: Any) -> Optional[str]:
             return (
                 f"metadata records schwarzschild_mass = {value!r} on spacetime"
                 f" '{spacetime}'; the mass of a background is zero or positive"
+            )
+    if spacetime == "kerr_ks":
+        mass, spin = float(attrs["schwarzschild_mass"]), float(attrs["kerr_spin"])
+        if abs(spin) > mass:
+            return (
+                f"metadata records kerr_spin = {spin!r} beside schwarzschild_mass ="
+                f" {mass!r} on spacetime 'kerr_ks'; a run starts with |kerr_spin| <="
+                f" schwarzschild_mass, the range in which the hole has a horizon"
             )
     if spacetime == "minkowski":
         for name in ("schwarzschild_mass", "kerr_spin"):
