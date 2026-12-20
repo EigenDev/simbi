@@ -1,28 +1,37 @@
 # =============================================================================
 # gr_accretion.py
 #
-# the GR accretion well-posedness certificate: the rest-mass accretion rate as a
-# surface flux on coordinate spheres, extracted at several radii. in steady state
-# a well-posed black-hole flow has Mdot(r_ex) independent of r_ex — the causal
-# analog of the Newtonian "Mdot independent of r_mask" gate. the inter-radius
-# spread is the error bar.
+# the rest-mass accretion rate of a black-hole flow as a surface flux, extracted
+# at several radii. in steady state the rate is the same through every surface
+# outside the horizon; the spread between extraction radii is the error bar.
 #
 #   Mdot(r_ex) = - oint rho u^r sqrt(-g) dtheta dphi,   sqrt(-g) = r^2 sin(theta)
 #
-# velocity convention: the substrate stores the valencia contravariant 3-velocity
-# v^i (the eulerian-observer velocity, = u^i/W + beta^i/alpha); the physical
-# orthonormal V^ihat differs by the spatial-metric scale factors. the lorentz
-# factor and coordinate 4-velocity are then
-#   W   = 1/sqrt(1 - gamma_ij v^i v^j),   u^r = W (v^r - beta^r/alpha).
-# getting this conversion wrong (e.g. treating v^r as orthonormal) produces a flux
-# that looks right at large r, where the metric flattens, and is garbage near the
-# horizon — validate against the exact michel/bondi Mdot.
+# conventions:
+# - the stored velocity is the contravariant valencia velocity v^i in the
+#   coordinate basis, measured by the normal observer. the lorentz factor and the
+#   coordinate four-velocity are
+#     W = 1 / sqrt(1 - gamma_ij v^i v^j),   u^i = W (v^i - beta^i / alpha)
+#   with every stored component in the norm. the metric and both formulas are
+#   those of frames.py (`adm_decomposition`, `eulerian_lorentz`,
+#   `four_velocity_from_valencia`).
+# - a checkpoint is read through `computation.stored_valencia_frame`: the
+#   complete stored velocity vector of the layout, and the metric at the point of
+#   each cell where the run evaluates it (the volume centroid for the magnetized
+#   gas, the midpoint for the gas). the current rho u^r built this way equals
+#   D (v^r - beta^r / alpha) of the stored conserved density D.
+# - quadrature of the spherical reducer: the area r^2 sin(theta) dtheta dphi is
+#   taken at the volume-centroid radius of each radial cell and the midpoint of
+#   each polar cell.
+# - charts: schwarzschild_ks (ingoing kerr-schild, the chart a run evolves) and
+#   the areal schwarzschild chart, in which analytic solutions are stated. both
+#   have sqrt(-g) = r^2 sin(theta). kerr has its own area element and frame
+#   dragging and is refused.
 #
-# supported diagonal spherically-symmetric charts (both have sqrt(-g) = r^2 sin(theta)):
-#   schwarzschild  f = 1 - 2M/r,   gamma_rr = 1/f,  beta^r = 0,        alpha = sqrt(f)
-#   schwarzschild_ks  h = 1 + 2M/r, gamma_rr = h, beta^r = 2M/(r+2M), alpha = 1/sqrt(h)
-# kerr sits outside this pair: its spatial metric carries off-diagonal terms and
-# frame dragging, which this reducer leaves to a dedicated chart.
+# usage:
+#   mdot, cert = accretion_from_checkpoint(read_simulation("sph.h5"), radii=[4, 6, 8])
+#   mdot, cert = ring_accretion_from_checkpoint(read_simulation("slice.h5"))
+#   ledger = horizon_ledger("box.h5")
 # =============================================================================
 
 from __future__ import annotations
@@ -31,26 +40,38 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from . import frames
+from .computation import stored_valencia_frame
+
 Array = np.ndarray
 
-_SUPPORTED_CHARTS = ("schwarzschild", "schwarzschild_ks")
+_SUPPORTED_CHARTS = (frames.AREAL, "schwarzschild_ks")
 
 
-def _radial_metric(r: Array, mass: float, spacetime: str) -> tuple[Array, Array]:
-    """(gamma_rr, beta^r/alpha) for a diagonal spherically-symmetric background at
-    coordinate radius r. beta^r/alpha is the only shift combination the u^r
-    conversion needs. raises on an unsupported chart."""
-    if spacetime == "schwarzschild":
-        f = 1.0 - 2.0 * mass / r
-        return 1.0 / f, np.zeros_like(np.asarray(r, dtype=float))
-    if spacetime == "schwarzschild_ks":
-        h = 1.0 + 2.0 * mass / r
-        beta_r = 2.0 * mass / (r + 2.0 * mass)
-        return h, beta_r * np.sqrt(h)  # beta^r/alpha = beta^r sqrt(h)
-    raise ValueError(
-        f"gr_accretion: unsupported spacetime '{spacetime}'; "
-        f"expected one of {_SUPPORTED_CHARTS}"
-    )
+def _require_chart(spacetime: str, who: str) -> None:
+    if spacetime not in _SUPPORTED_CHARTS:
+        raise ValueError(
+            f"{who}: unsupported spacetime '{spacetime}'; expected one of {_SUPPORTED_CHARTS}"
+        )
+
+
+def _require_mass(mass: float, who: str) -> None:
+    if not (np.isfinite(mass) and mass > 0.0):
+        raise ValueError(
+            f"{who}: black-hole mass must be positive and finite; got {mass}"
+            " (pass mass=... for a checkpoint without the attr)"
+        )
+
+
+def _coordinate_four_velocity(
+    velocity: Sequence[Array], adm: "frames.Adm"
+) -> tuple[tuple[Array, ...], Array]:
+    """(u^i, W) of a stored valencia velocity of three components under the metric
+    `adm`; a velocity at or above the speed of light is refused."""
+    if np.any(frames.inner(velocity, velocity, adm) >= 1.0):
+        raise ValueError("valencia 3-velocity is superluminal: gamma_ij v^i v^j >= 1")
+    _, u_space = frames.four_velocity_from_valencia(velocity, adm)
+    return u_space, frames.eulerian_lorentz(velocity, adm)
 
 
 def coordinate_u_r(
@@ -60,25 +81,47 @@ def coordinate_u_r(
     spacetime: str,
     theta: Array | None = None,
 ) -> tuple[Array, Array]:
-    """the coordinate radial 4-velocity u^r and lorentz factor W from the stored
-    CONTRAVARIANT valencia velocity components (v^r, [v^theta], [v^phi]) at radius r.
-    the polar component is contracted with gamma_thetatheta = r^2, the azimuthal with
-    gamma_phiphi = r^2 sin^2(theta) (theta required when v^phi is present)."""
-    gamma_rr, beta_over_alpha = _radial_metric(r, mass, spacetime)
-    v_r = np.asarray(v_contra[0], dtype=float)
-    vv = gamma_rr * v_r * v_r
-    if len(v_contra) >= 2:
-        vv = vv + (r * r) * np.asarray(v_contra[1], dtype=float) ** 2
-    if len(v_contra) >= 3:
-        if theta is None:
-            raise ValueError("coordinate_u_r: v^phi present but theta not supplied")
-        sin_sq = np.sin(theta) ** 2
-        vv = vv + (r * r * sin_sq) * np.asarray(v_contra[2], dtype=float) ** 2
-    if np.any(vv >= 1.0):
-        raise ValueError("valencia 3-velocity is superluminal: gamma_ij v^i v^j >= 1")
-    w = 1.0 / np.sqrt(1.0 - vv)
-    u_r = w * (v_r - beta_over_alpha)
-    return u_r, w
+    """the coordinate radial 4-velocity u^r and lorentz factor W from the contravariant
+    valencia velocity components (v^r, [v^theta], [v^phi]) at radius r. a component the
+    list leaves out is zero. `theta` is the polar angle, the equator where none is
+    given; it is required beside v^phi, whose norm carries sin^2(theta)."""
+    _require_chart(spacetime, "gr_accretion")
+    components = [np.asarray(c, dtype=float) for c in v_contra]
+    if len(components) >= 3 and theta is None:
+        raise ValueError("coordinate_u_r: v^phi present but theta not supplied")
+    polar = 0.5 * np.pi if theta is None else theta
+    velocity = components + [np.zeros_like(components[0])] * (3 - len(components))
+    adm = frames.adm_decomposition(spacetime, mass, (r, polar, 0.0), system="spherical")
+    u_space, lorentz = _coordinate_four_velocity(velocity, adm)
+    return u_space[0], lorentz
+
+
+def shell_integral(
+    current: Array,
+    r: Array,
+    theta: Array | None = None,
+    dtheta: Array | float | None = None,
+    dphi: float = 2.0 * np.pi,
+) -> Array:
+    """- oint current r^2 sin(theta) dtheta dphi on every radial shell.
+
+    `current` is rho u^r shaped `(nr,)` or `(nr, ntheta)`; `r` the radius of each shell
+    and `theta`, `dtheta` the center and width of each polar cell. one axis integrates
+    the whole sphere, 4 pi r^2."""
+    current = np.asarray(current, dtype=float)
+    r = np.asarray(r, dtype=float)
+    if current.ndim == 1:
+        return -4.0 * np.pi * r * r * current
+    if current.ndim != 2:
+        raise ValueError(f"shell_integral: expected a current of ndim 1 or 2, got {current.ndim}")
+    if theta is None:
+        raise ValueError("shell_integral: a 2D current requires theta cell centers")
+    theta = np.asarray(theta, dtype=float)
+    if dtheta is None:
+        dtheta = np.gradient(theta)
+    widths = np.broadcast_to(np.asarray(dtheta, dtype=float), theta.shape)
+    integrand = current * (r * r)[:, None] * np.sin(theta)[None, :]
+    return -np.sum(integrand * widths[None, :], axis=1) * dphi
 
 
 def accretion_rate(
@@ -95,39 +138,29 @@ def accretion_rate(
     """the rest-mass accretion rate Mdot(r_ex) at every radial shell.
 
     `rho` has shape `(nr, ntheta)` (axisymmetric) or `(nr,)` (spherical 1D). `v_contra`
-    is the list of CONTRAVARIANT valencia velocity component arrays with the same shape.
-    `r` is the radial cell centers `(nr,)`; `theta` the polar cell centers `(ntheta,)`
-    or None for 1D. `dtheta`/`dphi` are the coordinate cell widths (1D uses the full
-    sphere). `spacetime` selects the chart. Returns `Mdot` of shape `(nr,)`.
+    is the list of contravariant valencia velocity component arrays with the same shape,
+    every stored component included. `r` is the radial cell centers `(nr,)`; `theta` the
+    polar cell centers `(ntheta,)` or None for 1D. `dtheta`/`dphi` are the coordinate
+    cell widths (1D uses the full sphere). `spacetime` selects the chart. the metric and
+    the area are both taken at `r`. Returns `Mdot` of shape `(nr,)`.
     """
     rho = np.asarray(rho, dtype=float)
     r = np.asarray(r, dtype=float)
     if rho.ndim == 1:
-        # spherical 1D: the full-sphere surface integral is 4 pi r^2.
-        u_r, _ = coordinate_u_r([np.asarray(v_contra[0], dtype=float)], r, mass, spacetime)
-        return -4.0 * np.pi * r * r * rho * u_r
+        u_r, _ = coordinate_u_r(v_contra, r, mass, spacetime)
+        return shell_integral(rho * u_r, r)
     if rho.ndim != 2:
         raise ValueError(f"accretion_rate: expected rho of ndim 1 or 2, got {rho.ndim}")
     if theta is None:
         raise ValueError("accretion_rate: 2D rho requires theta cell centers")
     theta = np.asarray(theta, dtype=float)
-    if dtheta is None:
-        dtheta = np.gradient(theta)
-    dtheta_arr = np.broadcast_to(np.asarray(dtheta, dtype=float), theta.shape)
-
-    r_col = r[:, None]  # (nr, 1)
-    comps = [np.asarray(c, dtype=float) for c in v_contra]
-    u_r, _ = coordinate_u_r(comps, r_col, mass, spacetime, theta=theta[None, :])
-    # integrand rho u^r sqrt(-g), sqrt(-g) = r^2 sin(theta).
-    integrand = rho * u_r * (r_col * r_col) * np.sin(theta)[None, :]
-    # oint dtheta dphi over the polar band (phi integrated as dphi).
-    shell = np.sum(integrand * dtheta_arr[None, :], axis=1) * dphi
-    return -shell
+    u_r, _ = coordinate_u_r(v_contra, r[:, None], mass, spacetime, theta=theta[None, :])
+    return shell_integral(rho * u_r, r, theta, dtheta, dphi)
 
 
 def _radial_centroids(x1v: Array) -> Array:
-    """volume-weighted radial cell centroids from vertices — the radius at which the
-    backend samples the primitives: r_vw = (3/4)(rh^4 - rl^4)/(rh^3 - rl^3)."""
+    """the volume-weighted radius of each radial cell from its edges,
+    r_vw = (3/4)(rh^4 - rl^4)/(rh^3 - rl^3): the radius of the area element."""
     rl = x1v[:-1]
     rh = x1v[1:]
     return 0.75 * (rh**4 - rl**4) / (rh**3 - rl**3)
@@ -150,13 +183,14 @@ def shell_accretion(
     radii: Sequence[float] | None = None,
 ) -> tuple[Array, dict[str, Any]]:
     """the accretion certificate from mesh-native arrays: `rho`/`v_contra` in checkpoint
-    STORAGE order (radial = last axis), `x1v`/`x2v` the radial/polar vertex coordinates.
-    computes the cell centroids, reduces the shell flux, and samples r_ex-invariance.
-    Returns `(mdot_per_shell, certificate)`."""
+    storage order (radial = last axis), `x1v`/`x2v` the radial/polar vertex coordinates.
+    the metric and the area are taken at the volume-centroid radius of each radial cell
+    and the midpoint of each polar cell. Returns `(mdot_per_shell, certificate)`."""
     rho = np.asarray(rho, dtype=float)
-    r = _radial_centroids(np.asarray(x1v, dtype=float))
+    x1v = np.asarray(x1v, dtype=float)
+    r = _radial_centroids(x1v)
     if rho.ndim == 1:
-        mdot = accretion_rate(rho, [v_contra[0]], r, None, mass, spacetime=spacetime)
+        mdot = accretion_rate(rho, v_contra, r, None, mass, spacetime=spacetime)
     elif rho.ndim == 2:
         if x2v is None:
             raise ValueError("shell_accretion: 2D field requires polar vertices x2v")
@@ -176,6 +210,37 @@ def shell_accretion(
     return mdot, cert
 
 
+def _spherical_background(
+    data: Any, mass: float | None, spacetime: str | None, who: str
+) -> tuple[str, float]:
+    """the chart and mass of a checkpoint, from its metadata or the overrides; any other
+    background is refused by name."""
+    meta = data.metadata
+    chart = spacetime if spacetime is not None else meta.spacetime
+    if chart not in _SUPPORTED_CHARTS:
+        raise ValueError(
+            f"{who}: chart '{chart}' unsupported; the certificate needs a diagonal GR"
+            f" chart {_SUPPORTED_CHARTS}"
+        )
+    bh_mass = float(mass if mass is not None else meta.schwarzschild_mass)
+    _require_mass(bh_mass, who)
+    return chart, bh_mass
+
+
+def radial_mass_current(
+    data: Any, *, mass: float | None = None, spacetime: str | None = None
+) -> Array:
+    """rho u^r on the cells of a spherical checkpoint (`SimData`), in storage order.
+
+    u^r = W (v^r - beta^r / alpha) with W from the complete stored velocity vector and
+    the metric at the point where the run evaluates it, so the current equals
+    D (v^r - beta^r / alpha) of the stored conserved density D = rho W."""
+    chart, bh_mass = _spherical_background(data, mass, spacetime, "radial_mass_current")
+    velocity, adm = stored_valencia_frame(data, spacetime=chart, mass=bh_mass)
+    u_space, _ = _coordinate_four_velocity(velocity, adm)
+    return np.asarray(data.get_field("rho"), dtype=float) * u_space[0]
+
+
 def accretion_from_checkpoint(
     data: Any,
     *,
@@ -183,34 +248,22 @@ def accretion_from_checkpoint(
     spacetime: str | None = None,
     radii: Sequence[float] | None = None,
 ) -> tuple[Array, dict[str, Any]]:
-    """the accretion certificate from an opened checkpoint (`SimData`). the chart and
-    black-hole mass default to the self-describing metadata; pass them to override an
-    older checkpoint that predates those attrs. reduces v1 (radial) plus v2 (polar,
-    2D) — the contravariant valencia components the substrate stores."""
-    meta = data.metadata
-    chart = spacetime if spacetime is not None else meta.spacetime
-    bh_mass = mass if mass is not None else meta.schwarzschild_mass
-    if chart not in _SUPPORTED_CHARTS:
-        raise ValueError(
-            f"accretion_from_checkpoint: chart '{chart}' unsupported; the certificate "
-            f"needs a diagonal GR chart {_SUPPORTED_CHARTS}"
-        )
-    if bh_mass <= 0.0:
-        raise ValueError(
-            "accretion_from_checkpoint: black-hole mass must be positive; got "
-            f"{bh_mass} (pass mass=... for a checkpoint without the attr)"
-        )
-
+    """the accretion certificate from an opened spherical checkpoint (`SimData`). the chart and black-hole mass default to the metadata; pass them for
+    a checkpoint that records none. the current is `radial_mass_current`; the area is
+    taken at the volume-centroid radius of each radial cell and the midpoint of each
+    polar cell."""
+    current = radial_mass_current(data, mass=mass, spacetime=spacetime)
     mesh = data.mesh
     x1v = np.asarray(mesh.x1v, dtype=float)
-    rho = data.get_field("rho")
-    v_contra = [data.get_field("v1")]
-    x2v = None
-    if rho.ndim >= 2:
+    r = _radial_centroids(x1v)
+    if current.ndim == 1:
+        mdot = shell_integral(current, r)
+    else:
         x2v = np.asarray(mesh.x2v, dtype=float)
-        if "v2" in data.available_fields():
-            v_contra.append(data.get_field("v2"))
-    return shell_accretion(rho, v_contra, x1v, x2v, bh_mass, chart, radii=radii)
+        # storage (ntheta, nr) -> reducer (nr, ntheta)
+        mdot = shell_integral(current.T, r, 0.5 * (x2v[:-1] + x2v[1:]), np.diff(x2v))
+    cert = rex_invariance(mdot, r, list(radii) if radii is not None else _default_radii(r))
+    return mdot, cert
 
 
 def cartesian_ks_u_xy(
@@ -219,28 +272,17 @@ def cartesian_ks_u_xy(
     x: Array,
     y: Array,
     mass: float,
+    v_z: Array | None = None,
 ) -> tuple[Array, Array, Array]:
     """(u^x, u^y, W) from the stored contravariant valencia velocity on the cartesian
-    kerr-schild equatorial slice. the spatial metric is NON-diagonal,
+    kerr-schild slice z = 0. the spatial metric is non-diagonal,
     gamma_ij = delta_ij + 2H l_i l_j with H = M/r and l = x_i/r, so the norm carries
-    the cross term; the shift is beta^i = (2H/(1+2H)) l^i and alpha = 1/sqrt(1+2H)."""
-    x = np.asarray(x, dtype=float)
-    y = np.asarray(y, dtype=float)
+    the cross term; `v_z`, where the slice stores it, enters the norm."""
     v_x = np.asarray(v_x, dtype=float)
-    v_y = np.asarray(v_y, dtype=float)
-    r = np.sqrt(x * x + y * y)
-    two_h = 2.0 * mass / r
-    lx, ly = x / r, y / r
-    v_dot_l = v_x * lx + v_y * ly
-    vv = v_x * v_x + v_y * v_y + two_h * v_dot_l * v_dot_l
-    if np.any(vv >= 1.0):
-        raise ValueError("valencia 3-velocity is superluminal: gamma_ij v^i v^j >= 1")
-    w = 1.0 / np.sqrt(1.0 - vv)
-    # beta^i/alpha = (2H/(1+2H)) l^i sqrt(1+2H) = 2H l^i / sqrt(1+2H).
-    beta_over_alpha = two_h / np.sqrt(1.0 + two_h)
-    u_x = w * (v_x - beta_over_alpha * lx)
-    u_y = w * (v_y - beta_over_alpha * ly)
-    return u_x, u_y, w
+    velocity = [v_x, np.asarray(v_y, dtype=float), np.zeros_like(v_x) if v_z is None else np.asarray(v_z, dtype=float)]
+    adm = frames.adm_decomposition("schwarzschild_ks", mass, (x, y), system="cartesian")
+    u_space, lorentz = _coordinate_four_velocity(velocity, adm)
+    return u_space[0], u_space[1], lorentz
 
 
 def _bilinear(field: Array, xc: Array, yc: Array, xs: Array, ys: Array) -> Array:
@@ -270,31 +312,33 @@ def ring_accretion_rate(
     radii: Sequence[float],
     *,
     n_phi: int = 256,
+    v_z: Array | None = None,
 ) -> Array:
     """the rest-mass flux through coordinate circles on the cartesian kerr-schild
-    equatorial slice (per unit z-length, the 2D surrogate of Mdot):
+    slice z = 0, per unit length of z (the two-axis surrogate of Mdot):
 
         Mdot(r_ex) = - oint sqrt(gamma) alpha rho W (v^i - beta^i/alpha) n_i dl
                    = - oint rho (u^x x + u^y y) dphi
 
-    the second form uses the det-g-flat identity alpha sqrt(gamma) = 1 of the
-    kerr-schild chart and n_i dl = x_i dphi on a coordinate circle — no
-    densitization factors survive. fields are sampled onto each ring by bilinear
-    interpolation from the cell-center grid (`xc`/`yc` the axis coordinates,
-    storage (ny, nx) with x fastest). in steady state the continuity equation
-    makes the result r_ex-independent for every ring outside the horizon."""
+    the second form uses alpha sqrt(gamma) = 1 of the kerr-schild chart and
+    n_i dl = x_i dphi on a coordinate circle. fields are sampled onto each ring by
+    bilinear interpolation between the cell centers (`xc`/`yc` the axis coordinates,
+    storage (ny, nx) with x fastest). in steady state the continuity equation makes the
+    result the same for every ring outside the horizon."""
     rho = np.asarray(rho, dtype=float)
+    xc, yc = np.asarray(xc, dtype=float), np.asarray(yc, dtype=float)
+    fields = {"rho": rho, "v_x": np.asarray(v_x, dtype=float), "v_y": np.asarray(v_y, dtype=float)}
+    if v_z is not None:
+        fields["v_z"] = np.asarray(v_z, dtype=float)
     phi = (np.arange(n_phi) + 0.5) * (2.0 * np.pi / n_phi)
     dphi = 2.0 * np.pi / n_phi
     out = np.empty(len(radii))
     for kk, r_ex in enumerate(radii):
         xs = r_ex * np.cos(phi)
         ys = r_ex * np.sin(phi)
-        rho_s = _bilinear(rho, xc, yc, xs, ys)
-        vx_s = _bilinear(np.asarray(v_x, dtype=float), xc, yc, xs, ys)
-        vy_s = _bilinear(np.asarray(v_y, dtype=float), xc, yc, xs, ys)
-        u_x, u_y, _ = cartesian_ks_u_xy(vx_s, vy_s, xs, ys, mass)
-        out[kk] = -np.sum(rho_s * (u_x * xs + u_y * ys)) * dphi
+        sampled = {name: _bilinear(field, xc, yc, xs, ys) for name, field in fields.items()}
+        u_x, u_y, _ = cartesian_ks_u_xy(sampled["v_x"], sampled["v_y"], xs, ys, mass, sampled.get("v_z"))
+        out[kk] = -np.sum(sampled["rho"] * (u_x * xs + u_y * ys)) * dphi
     return out
 
 
@@ -305,36 +349,32 @@ def ring_accretion_from_checkpoint(
     radii: Sequence[float] | None = None,
     n_phi: int = 256,
 ) -> tuple[Array, dict[str, Any]]:
-    """the excision certificate from an opened cartesian kerr-schild checkpoint
-    (`SimData`): ring fluxes at `radii` (default: four radii between the horizon
-    and half the domain edge) + the r_ex-invariance summary. fails loud off the
-    cartesian kerr-schild chart or on a massless background."""
+    """the ring fluxes of an opened cartesian kerr-schild checkpoint (`SimData`), the
+    slice (x, y) through the hole: fluxes per unit length of z at `radii` (default: four
+    radii between the horizon and half the domain edge) and the r_ex-invariance summary.
+    a checkpoint on another chart or background is refused."""
     meta = data.metadata
     if meta.spacetime != "schwarzschild_ks" or meta.coord_system != "cartesian":
         raise ValueError(
             "ring_accretion_from_checkpoint: needs the cartesian kerr-schild slice; "
             f"got (coords={meta.coord_system}, spacetime={meta.spacetime})"
         )
-    bh_mass = mass if mass is not None else meta.schwarzschild_mass
-    if bh_mass <= 0.0:
-        raise ValueError(
-            "ring_accretion_from_checkpoint: black-hole mass must be positive; got "
-            f"{bh_mass} (pass mass=... for a checkpoint without the attr)"
-        )
+    bh_mass = float(mass if mass is not None else meta.schwarzschild_mass)
+    _require_mass(bh_mass, "ring_accretion_from_checkpoint")
     mesh = data.mesh
     x1v = np.asarray(mesh.x1v, dtype=float)
     x2v = np.asarray(mesh.x2v, dtype=float)
     xc = 0.5 * (x1v[:-1] + x1v[1:])
     yc = 0.5 * (x2v[:-1] + x2v[1:])
     rho = data.get_field("rho")
-    v_x = data.get_field("v1")
-    v_y = data.get_field("v2")
+    # the complete stored velocity in coordinate order, v_z included where stored
+    (v_x, v_y, v_z), _ = stored_valencia_frame(data, mass=bh_mass)
 
     r_plus = 2.0 * bh_mass
     if radii is None:
         r_edge = 0.5 * min(abs(x1v[0]), x1v[-1], abs(x2v[0]), x2v[-1])
         radii = list(np.linspace(1.25 * r_plus, max(r_edge, 1.5 * r_plus), 4))
-    mdot = ring_accretion_rate(rho, v_x, v_y, xc, yc, bh_mass, radii, n_phi=n_phi)
+    mdot = ring_accretion_rate(rho, v_x, v_y, xc, yc, bh_mass, radii, n_phi=n_phi, v_z=v_z)
     cert = rex_invariance(mdot, np.asarray(radii, dtype=float), list(radii))
     return mdot, cert
 

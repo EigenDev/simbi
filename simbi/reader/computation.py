@@ -552,6 +552,55 @@ def refusal_of(spec: derived_t, chart: Any, spacetime: str, regime: str) -> str 
     return None
 
 
+def stored_valencia_frame(
+    data: Any, *, spacetime: str | None = None, mass: float | None = None
+) -> tuple[list[Array], "frames.Adm"]:
+    """
+    the stored velocity of the base level of an opened checkpoint (`SimData`) with the
+    lapse, shift and spatial metric it is measured against.
+
+    the velocity is the complete stored vector as three contravariant components in
+    coordinate order, zero where the layout stores none (`io.velocity_layout` and
+    `chart.embed`, the reading every derived quantity uses). the metric is evaluated at
+    the point of each cell where the run evaluates it (METRIC_SAMPLE), so
+    `frames.eulerian_lorentz(velocity, adm)` is the derived quantity `W`. `spacetime`
+    and `mass` replace the recorded background for a checkpoint that records none.
+
+    a velocity layout the checkpoint contradicts and a stored component the layout
+    names and the file lacks raise CheckpointIntegrityError with the names.
+    """
+    meta = data.metadata
+    chart = chart_of(meta.dimensions, meta.coord_system, getattr(meta, "cyl_plane", "") or "")
+    if chart is None:
+        raise FieldComputationError(
+            "the stored velocity needs the coordinate of each grid axis; this two-axis"
+            " cylindrical checkpoint records no cyl_plane"
+        )
+    count, contradiction = velocity_layout(data.checkpoint.levels[0], meta)
+    if contradiction is not None:
+        raise CheckpointIntegrityError(
+            f"the stored velocity has a layout this checkpoint contradicts: {contradiction}"
+        )
+    names = [f"v{ii}" for ii in range(1, count + 1)]
+    available = data.available_fields()
+    for name in names:
+        if name not in available:
+            raise CheckpointIntegrityError(
+                f"the stored velocity needs base field '{name}', which this {meta.regime}"
+                f" checkpoint does not store; its layout holds {', '.join(names)}"
+            )
+    velocity = embed(chart, [np.asarray(data.get_field(name), dtype=float) for name in names])
+    background = spacetime if spacetime is not None else (meta.spacetime or "minkowski")
+    adm = frames.adm_decomposition(
+        background,
+        float(mass if mass is not None else meta.schwarzschild_mass),
+        coordinates(chart, data.mesh, METRIC_SAMPLE.get(meta.regime, "midpoint")),
+        system=chart.system,
+        spin=float(getattr(meta, "kerr_spin", 0.0) or 0.0),
+    )
+    return velocity, adm
+
+
 def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
     """
     create a pipeline of derived field computations.

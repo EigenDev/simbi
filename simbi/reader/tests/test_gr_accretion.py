@@ -10,6 +10,8 @@
 #      reproduces the analytic Mdot = 4 pi jm across the sonic point. this is the
 #      convention gate: it fails loudly if the stored velocity is mis-interpreted
 #      (orthonormal vs contravariant), which only shows up near the horizon.
+# the checkpoint entry points read synthetic checkpoints through SimData;
+# test_gr_accretion_checkpoints.py holds their velocity cases.
 # =============================================================================
 
 import math
@@ -17,6 +19,7 @@ import math
 import numpy as np
 import pytest
 
+from simbi.reader.adapter import SimData
 from simbi.reader.gr_accretion import (
     accretion_from_checkpoint,
     accretion_rate,
@@ -26,6 +29,8 @@ from simbi.reader.gr_accretion import (
     ring_accretion_rate,
     shell_accretion,
 )
+from simbi.reader.io import read_checkpoint
+from simbi.reader.tests.analytic_checkpoint import write_state
 
 
 def _conserved_ks_inflow(r, mass, mdot, v_r):
@@ -149,65 +154,46 @@ def test_shell_accretion_is_rex_invariant_2d_storage_order():
     assert abs(cert["mean"] - mdot_true) < 1e-3
 
 
-class _FakeMesh:
-    def __init__(self, x1v, x2v=None):
-        self.x1v = x1v
-        self.x2v = x2v if x2v is not None else np.array([0.0, np.pi])
+def _line_checkpoint(directory, x1v_bounds, cells, rho, v_r, spacetime, mass, name="line.h5"):
+    """a magnetized gas at rest in its transverse directions on a logarithmic spherical
+    line, without a field. the magnetized gas evaluates its metric at the volume centroid
+    of each cell, the radius at which the test constructs its flow."""
+    zero = np.zeros(cells)
+    fields = {"rho": rho, "p": 0.1 + zero, "v1": v_r, "v2": zero, "v3": zero, "b1": zero, "b2": zero, "b3": zero}
+    path = write_state(
+        directory, "rmhd", "spherical", [x1v_bounds], (cells,), fields,
+        spacing=["log"], spacetime=spacetime, mass=mass, gamma=4.0 / 3.0, name=name,
+    )
+    return SimData(read_checkpoint(str(path)).unwrap())
 
 
-class _FakeMeta:
-    def __init__(self, spacetime, mass):
-        self.spacetime = spacetime
-        self.schwarzschild_mass = mass
-
-
-class _FakeData:
-    """a duck-typed SimData exposing only what the wrapper reads."""
-
-    def __init__(self, fields, mesh, meta):
-        self._fields = fields
-        self.mesh = mesh
-        self.metadata = meta
-
-    def get_field(self, name):
-        return self._fields[name]
-
-    def available_fields(self):
-        return set(self._fields)
-
-
-def test_accretion_from_checkpoint_uses_self_describing_metadata():
+def test_accretion_from_checkpoint_uses_self_describing_metadata(tmp_path):
     mass = 1.0
     x1v = _log_vertices(2.5, 50.0, 64)
     r = _radial_centroids(x1v)
     mdot_true = 0.31
     v_r = -0.18 * np.ones_like(r)
     rho, v_r = _conserved_ks_inflow(r, mass, mdot_true, v_r)
-    data = _FakeData(
-        {"rho": rho, "v1": v_r},
-        _FakeMesh(x1v),
-        _FakeMeta("schwarzschild_ks", mass),
-    )
+    data = _line_checkpoint(tmp_path, (2.5, 50.0), 64, rho, v_r, "schwarzschild_ks", mass)
 
     mdot, cert = accretion_from_checkpoint(data)  # chart + mass from metadata
     assert np.allclose(mdot, mdot_true, rtol=1e-12)
     assert cert["relative_spread"] < 1e-12
 
 
-def test_accretion_from_checkpoint_rejects_flat_and_massless():
-    x1v = _log_vertices(2.5, 50.0, 8)
+def test_accretion_from_checkpoint_rejects_flat_and_massless(tmp_path):
     rho = np.ones(8)
     v1 = -0.1 * np.ones(8)
     # a flat (minkowski) chart has no horizon: the certificate is meaningless.
-    flat = _FakeData({"rho": rho, "v1": v1}, _FakeMesh(x1v), _FakeMeta("minkowski", 0.0))
-    with pytest.raises(ValueError):
+    flat = _line_checkpoint(tmp_path, (2.5, 50.0), 8, rho, v1, "minkowski", None, name="flat.h5")
+    with pytest.raises(ValueError, match="chart 'minkowski' unsupported"):
         accretion_from_checkpoint(flat)
-    # a GR chart with no mass attr must be overridable but fail loud when absent.
-    massless = _FakeData(
-        {"rho": rho, "v1": v1}, _FakeMesh(x1v), _FakeMeta("schwarzschild_ks", 0.0)
-    )
-    with pytest.raises(ValueError):
+    # a massless curved chart is overridable and fails where no mass is given.
+    massless = _line_checkpoint(tmp_path, (2.5, 50.0), 8, rho, v1, "schwarzschild_ks", 0.0, name="massless.h5")
+    with pytest.raises(ValueError, match="mass must be positive"):
         accretion_from_checkpoint(massless)
+    mdot, _ = accretion_from_checkpoint(massless, mass=1.0)
+    assert np.all(np.isfinite(mdot))
 
 
 def _cartesian_ks_grid(n, half_width):
@@ -281,38 +267,27 @@ def test_ring_superluminal_is_rejected():
         )
 
 
-class _FakeCartMeta:
-    def __init__(self, spacetime, coord_system, mass):
-        self.spacetime = spacetime
-        self.coord_system = coord_system
-        self.schwarzschild_mass = mass
-
-
-def test_ring_accretion_from_checkpoint_wrapper():
+def test_ring_accretion_from_checkpoint_wrapper(tmp_path):
     mass = 1.0
     n, half = 256, 8.0
     xc, yc = _cartesian_ks_grid(n, half)
     dx = 2.0 * half / n
-    x1v = np.linspace(-half, half, n + 1)
     mdot_true = 0.42
     rho, v_x, v_y = _conserved_cartesian_ks_inflow(xc, yc, mass, mdot_true, -0.2)
     assert abs((xc[1] - xc[0]) - dx) < 1e-14
 
-    data = _FakeData(
-        {"rho": rho, "v1": v_x, "v2": v_y},
-        _FakeMesh(x1v, x1v),
-        _FakeCartMeta("schwarzschild_ks", "cartesian", mass),
+    fields = {"rho": rho, "p": 0.1 + 0.0 * rho, "v1": v_x, "v2": v_y}
+    path = write_state(
+        tmp_path, "rhd", "cartesian", [(-half, half), (-half, half)], (n, n), fields,
+        spacetime="schwarzschild_ks", mass=mass, gamma=4.0 / 3.0,
     )
+    data = SimData(read_checkpoint(str(path)).unwrap())
     mdot, cert = ring_accretion_from_checkpoint(data, radii=[2.5, 3.5, 5.0, 6.5])
     assert np.allclose(mdot, mdot_true, rtol=2e-3)
     assert cert["relative_spread"] < 5e-3
 
     # a spherical-chart checkpoint must be rejected (the ring form is cartesian-only).
-    sph = _FakeData(
-        {"rho": rho, "v1": v_x, "v2": v_y},
-        _FakeMesh(x1v, x1v),
-        _FakeCartMeta("schwarzschild_ks", "spherical", mass),
-    )
+    sph = _line_checkpoint(tmp_path, (2.5, 50.0), 8, np.ones(8), -0.1 * np.ones(8), "schwarzschild_ks", mass)
     with pytest.raises(ValueError):
         ring_accretion_from_checkpoint(sph)
 

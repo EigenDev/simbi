@@ -73,8 +73,13 @@ from numpy.typing import NDArray
 
 Array = NDArray[np.floating]
 
-# the backgrounds whose metric this module builds; any other name is refused
+# the backgrounds of a checkpoint whose metric this module builds; a contraction on any
+# other name is refused
 SUPPORTED = ("minkowski", "schwarzschild_ks", "kerr_ks")
+# the areal schwarzschild chart (t, r, theta, phi): alpha = sqrt(1 - 2M/r), zero shift,
+# gamma = diag(1 / (1 - 2M/r), r^2, r^2 sin^2(theta)), singular at r = 2M. analytic
+# solutions are stated in it (michel 1972); a run evolves the kerr-schild charts
+AREAL = "schwarzschild"
 
 
 class UnsupportedSpacetime(ValueError):
@@ -144,7 +149,8 @@ def adm_decomposition(
     the lapse, shift and spatial metric of `spacetime` at the coordinates `coords` of
     the chart `system`: cartesian (x, y, z), cylindrical (R, phi, z) or spherical
     (r, theta, phi). `spin` is read on kerr_ks; schwarzschild_ks is its zero-spin case
-    and minkowski its zero-mass, zero-spin case.
+    and minkowski its zero-mass, zero-spin case. the areal chart `AREAL` is built on
+    the spherical chart, outside r = 2M.
 
     the forms are those of the run (the kerr-schild metric of each chart):
 
@@ -163,6 +169,20 @@ def adm_decomposition(
     the spherical coordinates are the kerr-schild spheroidal ones:
     x + i y = (r + i a) sin(theta) exp(i phi), z = r cos(theta).
     """
+    if spacetime == AREAL:
+        if system != "spherical":
+            raise UnsupportedSpacetime(
+                f"frames: the areal schwarzschild chart is spherical; got the {system} chart"
+            )
+        r, theta, _ = np.broadcast_arrays(*[np.asanyarray(c, dtype=float) for c in coords])
+        f = 1.0 - 2.0 * mass / r
+        zero = np.zeros(r.shape)
+        gamma = (
+            (1.0 / f, zero, zero),
+            (zero, r * r, zero),
+            (zero, zero, (r * np.sin(theta)) ** 2),
+        )
+        return Adm(np.sqrt(f), (zero, zero, zero), gamma, 1.0 - f, r)
     if spacetime not in SUPPORTED:
         raise UnsupportedSpacetime(
             f"frames: no ADM decomposition for spacetime {spacetime!r}; "
