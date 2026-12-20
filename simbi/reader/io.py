@@ -311,6 +311,28 @@ def cell_centered_b(
     return None
 
 
+def numbered_groups(parent: h5py.Group, prefix: str) -> Result[list[int], str]:
+    """
+    the numbers of the subgroups named `prefix`_N, which run from 0 without a gap.
+
+    a file that holds partition_0 and partition_2 has lost partition_1: the number of a
+    partition or a level is its place in the sequence, so a gap is an error with the
+    absent name.
+    """
+    numbers = sorted(
+        int(name[len(prefix) + 1 :])
+        for name in parent.keys()
+        if name.startswith(prefix + "_") and name[len(prefix) + 1 :].isdigit()
+    )
+    for expected, found in enumerate(numbers):
+        if found != expected:
+            return Err(
+                f"{prefix}_{expected} is absent while {prefix}_{found} is present; the "
+                f"file holds {', '.join(f'{prefix}_{n}' for n in numbers)}"
+            )
+    return Ok(numbers)
+
+
 def read_domain(group: h5py.Group) -> Result[Domain, str]:
     """read domain/start and domain/fin datasets."""
     try:
@@ -598,9 +620,11 @@ def read_level(
         )
 
     # read all partitions
+    numbers = numbered_groups(level_group, "partition")
+    if numbers.is_err():
+        return Err(f"level_{level_id}: {numbers.error}")
     partitions = []
-    partition_id = 0
-    while f"partition_{partition_id}" in level_group:
+    for partition_id in numbers.value:
         part_result = read_partition(
             level_group[f"partition_{partition_id}"], partition_id, components
         )
@@ -611,7 +635,6 @@ def read_level(
                 f"level_{level_id} partition_{partition_id}: {part_result.error}"
             )
         partitions.append(part_result.value)
-        partition_id += 1
 
     if not partitions:
         return Err(f"no valid partitions in level_{level_id}")
@@ -765,14 +788,15 @@ def read_checkpoint(filename: str) -> Result[Checkpoint, str]:
             # read all levels. a level that is present and unreadable fails the read
             # with its reason: a refined plot with its fine level left out looks like
             # missing physics
+            numbers = numbered_groups(f, "level")
+            if numbers.is_err():
+                return Err(numbers.error)
             levels = []
-            level_id = 0
-            while f"level_{level_id}" in f:
+            for level_id in numbers.value:
                 level_result = read_level(f[f"level_{level_id}"], level_id, components)
                 if level_result.is_err():
                     return Err(level_result.error)
                 levels.append(level_result.value)
-                level_id += 1
 
             if not levels:
                 return Err("no valid levels found")
@@ -816,6 +840,8 @@ def get_base_fields(
                                  b2, the azimuthal component, has no faces.
     `magnetic="face"` keeps the earlier naming for a caller written against it: b1, b2,
     b3 hold the staggered face arrays where the file stores them, numbered by grid axis.
+    a two-axis cylindrical file that records no plane refuses that request with its
+    reason, the component of its second face array being undecided.
     """
     if magnetic not in ("cell", "face"):
         raise ValueError(f"magnetic must be 'cell' or 'face', got {magnetic!r}")
@@ -829,6 +855,8 @@ def get_base_fields(
     partition = base.partitions[0]
     cells = tuple(base.mesh.global_cells)
     halo = base.mesh.halo_radius
+    if magnetic == "face" and partition.hydro.face_refusal is not None:
+        raise ValueError(f"get_base_fields(magnetic='face'): {partition.hydro.face_refusal}")
 
     fields = {}
     for name, field in partition.hydro.primitives.items():

@@ -292,8 +292,10 @@ class SimData:
         """
         stitch together multi-partition field data for a given level.
 
-        returns full mesh-sized array with refined regions populated
-        and unrefined regions filled with zeros (or ambient values).
+        every partition holds the field over its owned cells, the owned blocks lie
+        inside the level and share no cell, and on the base level they cover it. a
+        refined level keeps zeros over the cells no partition owns, which are the
+        cells that level leaves unrefined.
         """
         level_data = self._checkpoint.levels[level]
         halo = level_data.mesh.halo_radius
@@ -335,10 +337,36 @@ class SimData:
                 )
             raise KeyError(f"field '{field_name}' not found in any partition")
 
+        holders = [
+            partition.partition_id
+            for partition in level_data.partitions
+            if field_name in partition.hydro.primitives
+        ]
+        # the number of partitions that own each cell
+        owners = np.zeros(global_shape, dtype=np.int64)
+
         # stitch each partition into global array
         for partition in level_data.partitions:
+            where = f"partition {partition.partition_id} of level {level}"
+            if field_name not in partition.hydro.primitives:
+                raise ValueError(
+                    f"field '{field_name}' is absent from {where}; partitions "
+                    f"{holders} hold it, and a stitched field covers every partition"
+                )
             # get owned domain (the interior cells)
             owned = partition.owned_domain
+            block = (
+                f"cells {tuple(int(n) for n in owned.start)} to "
+                f"{tuple(int(n) for n in owned.fin)}"
+            )
+            if owned.ndim != len(global_shape) or any(
+                owned.start[ii] < 0 or owned.fin[ii] > global_shape[ii] or owned.fin[ii] < owned.start[ii]
+                for ii in range(owned.ndim)
+            ):
+                raise ValueError(
+                    f"{where} owns {block}, outside the level grid "
+                    f"{tuple(int(n) for n in global_shape)}"
+                )
 
             # create slice for global array
             slices = tuple(
@@ -346,14 +374,27 @@ class SimData:
                 for ii in range(owned.ndim)
             )
 
-            # get field data from this partition
-            field_data = None
-            if field_name in partition.hydro.primitives:
-                field = partition.hydro.primitives[field_name]
-                field_data = field.interior(halo).data
+            field_data = partition.hydro.primitives[field_name].interior(halo).data
+            if field_data.shape != owned.shape:
+                raise ValueError(
+                    f"field '{field_name}' of {where} holds {field_data.shape} cells "
+                    f"inside its halo of {halo}; the partition owns {owned.shape}"
+                )
+            if np.any(owners[slices]):
+                raise ValueError(
+                    f"{where} owns {block}, which overlaps the cells of an earlier "
+                    f"partition; each cell of a level has one owner"
+                )
+            owners[slices] += 1
+            result[slices] = field_data
 
-            if field_data is not None:
-                result[slices] = field_data
+        if level == 0 and not np.all(owners):
+            hole = tuple(int(ii) for ii in np.argwhere(owners == 0)[0])
+            raise ValueError(
+                f"field '{field_name}': the partitions of level 0 leave "
+                f"{int(np.sum(owners == 0))} of {owners.size} cells without an owner, "
+                f"the first at index {hole}; the base level is covered whole"
+            )
 
         return result
 
