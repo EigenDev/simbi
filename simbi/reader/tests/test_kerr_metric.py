@@ -249,4 +249,3 @@ def test_the_radius_is_held_at_half_the_mass_as_the_run_holds_it():
     cylindrical = reader_metric("cylindrical", (near, zero, zero), mass, 0.0, spacetime="schwarzschild_ks")
     assert np.array_equal(cylindrical.radius, near)
     assert np.all(np.isfinite(cartesian.alpha)) and np.all(np.isfinite(cylindrical_kerr.alpha))
-
