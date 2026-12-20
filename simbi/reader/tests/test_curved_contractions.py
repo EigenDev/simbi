@@ -26,6 +26,8 @@
 # the grid. the cylindrical and cartesian metrics carry off-diagonal terms.
 # =============================================================================
 
+import re
+
 import numpy as np
 import pytest
 
@@ -177,8 +179,9 @@ def moving_state(case):
     return fields, velocity, field, q
 
 
-def reference(case, fields, velocity, field, q, mass):
-    gamma, h = spatial_metric(case["system"], q, mass)
+def reference(case, fields, velocity, field, gamma):
+    """every contracted quantity of the state under the spatial metric `gamma`, an array
+    (..., 3, 3) at the sample points of the case."""
     vsq, bsq, vdb = contract(gamma, velocity, velocity), contract(gamma, field, field), contract(gamma, velocity, field)
     lorentz = 1.0 / np.sqrt(1.0 - vsq)
     rho, pre = fields["rho"], fields["p"]
@@ -222,13 +225,13 @@ def test_moving_state_on_the_schwarzschild_background(tmp_path, label):
         cyl_plane=case["plane"], spacetime="schwarzschild_ks", mass=MASS, gamma=GAMMA,
     )
     sim = simdata(path)
-    expected = reference(case, fields, velocity, field, q, MASS)
+    gamma, _ = spatial_metric(case["system"], q, MASS)
+    expected = reference(case, fields, velocity, field, gamma)
     for name, values in expected.items():
         close(sim.get_field(name), values, name)
     # the state exercises the metric: the plain sum of squares differs by more than 1%
     plain = 1.0 / np.sqrt(1.0 - sum(v**2 for v in velocity))
     assert np.min(np.abs(plain / expected["W"] - 1.0)) > 1e-4, label
-    gamma, _ = spatial_metric(case["system"], q, MASS)
     if case["system"] == "cartesian" or case["axes"] == (0, 2):
         # the off-diagonal part of the metric enters: dropping it changes v.v. the
         # spherical charts and the disk z = 0 are diagonal
@@ -285,7 +288,7 @@ def test_a_massless_curved_chart_keeps_the_coordinate_basis(tmp_path):
     case = CASES["cylindrical (R, z) rmhd"]
     fields, velocity, field, q = moving_state(case)
     path = write_state(tmp_path, "rmhd", "cylindrical", case["bounds"], case["cells"], fields, cyl_plane="rz", spacetime="schwarzschild_ks", mass=0.0, gamma=GAMMA)
-    expected = reference(case, fields, velocity, field, q, 0.0)
+    expected = reference(case, fields, velocity, field, spatial_metric("cylindrical", q, 0.0)[0])
     sim = simdata(path)
     for name in ("W", "pmag", "emag", "energy", "m1", "m2", "m3"):
         close(sim.get_field(name), expected[name], name)
@@ -346,13 +349,17 @@ def test_four_vector_components_are_refused_on_a_curved_background(tmp_path):
     assert np.array_equal(sim.get_field("b2"), fields["b2"])
 
 
-def test_a_kerr_background_refuses_contractions_by_name(tmp_path):
+def test_a_background_outside_the_supported_list_refuses_contractions_by_name(tmp_path):
+    # a background whose metric the reader has no form for: every contraction is refused
+    # with the backgrounds it builds, and the quantities that read no metric keep values
     case = CASES["cartesian (x, y, z) rmhd"]
     fields, _, _, _ = moving_state(case)
-    path = write_state(tmp_path, "rmhd", "cartesian", case["bounds"], case["cells"], fields, spacetime="kerr_ks", mass=MASS, spin=0.5, gamma=GAMMA)
+    path = write_state(tmp_path, "rmhd", "cartesian", case["bounds"], case["cells"], fields, spacetime="kerr_newman_ks", gamma=GAMMA)
     sim = simdata(path)
     for name in ("pmag", "ptot", "emag", "energy", "W", "v", "mach", "sigma", "m1"):
-        with pytest.raises(FieldComputationError, match=rf"'{name}' contracts stored vectors.*kerr_ks.*spin-dependent"):
+        reason = rf"'{name}' contracts stored vectors.*minkowski, schwarzschild_ks, kerr_ks; this checkpoint is on kerr_newman_ks"
+        assert re.search(reason, sim.derived_refusal(name)), sim.derived_refusal(name)
+        with pytest.raises(FieldComputationError, match=reason):
             sim.get_field(name)
     enthalpy = 1.0 + GAMMA / (GAMMA - 1.0) * fields["p"] / fields["rho"]
     close(sim.get_field("enthalpy"), enthalpy, "enthalpy")

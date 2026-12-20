@@ -23,10 +23,21 @@
 # lorentz factor W = D / rho, and the reader's u is sqrt(W^2 - 1) for a state
 # whose normal velocity is negative and whose transverse velocity is nonzero.
 #
+# the kerr background runs on its five layouts (gas: cartesian box, cylindrical
+# box, spherical (r, theta) with three velocity components; magnetized gas:
+# cartesian box, spherical (r, theta)), with both signs of the spin and masses
+# other than one, and at spin zero (a run starts on a curved background with a
+# positive mass). its lapse, shift and sqrt(det gamma) come from
+# kerr_reference.py: the cartesian kerr-schild four-metric pulled back to the
+# chart and split by linear algebra. as a control, a copy of each kerr
+# checkpoint that records the opposite spin is read against the same stored
+# conserved state.
+#
 # run: pytest -m simulation simbi/simulation/tests/test_reader_conserved_consistency.py
 # =============================================================================
 
 import itertools
+import shutil
 from typing import Annotated
 
 import h5py
@@ -36,6 +47,7 @@ import pytest
 from simbi import ProblemParam, SimbiProblem
 from simbi.reader.adapter import SimData
 from simbi.reader.io import read_checkpoint
+from simbi.reader.tests import kerr_reference as kerr
 from simbi.simulation import runner
 from simbi.types import BoundaryCondition, CoordSystem, Regime, Solver, Spacetime
 
@@ -170,6 +182,8 @@ def run_case(case, spacetime, directory):
     problem.row = (RHO, *case["velocity"], PRE)
     problem.field = case["field"]
     problem.ramp = case.get("ramp", 0.0)
+    if "mass" in case:
+        problem.schwarzschild_mass, problem.kerr_spin = case["mass"], case["spin"]
     problem.data_directory = str(directory) + "/"
     runner.run(problem, compute_mode="cpu", max_steps=1)
     first = sorted(directory.glob("*000_000.h5"))
@@ -259,10 +273,19 @@ def departure(stored, built):
     return float(np.max(np.abs(stored - built)) / np.max(np.abs(stored)))
 
 
-def curved_departures(case, sim, cons):
+def kerr_lapse_shift_measure(case, spin):
+    """alpha, beta^i in coordinate order and sqrt(det gamma) of the kerr reference of
+    the mass of the case and the given spin, at the sample points."""
+    q = sample_points(case)
+    alpha, beta, gamma = kerr.three_plus_one(kerr.four_metric(case["system"], q, case["mass"], spin))
+    return alpha, [beta[..., ii] for ii in range(3)], np.sqrt(np.linalg.det(gamma))
+
+
+def curved_departures(case, sim, cons, pieces=None):
     """the departure of each stored conserved field of a curved run from the field
-    built from the reader, and the reader's momentum components."""
-    alpha, shift, root = lapse_shift_measure(case)
+    built from the reader, and the reader's momentum components. `pieces` is the lapse,
+    shift and sqrt(det gamma); the schwarzschild closed forms without it."""
+    alpha, shift, root = pieces or lapse_shift_measure(case)
     measure = 1.0 if case["regime"] == Regime.RMHD else root
     density = sim.get_field("D")
     momentum = [sim.get_field(f"m{nth + 1}") for nth in range(len(case["slots"]))]
@@ -305,6 +328,72 @@ def test_flat_conserved_state_is_rebuilt_from_the_reader(tmp_path, label):
         assert max(departures.values()) < TOLERANCE, (stage, departures)
         plain = 1.0 / np.sqrt(1.0 - sum(sim.get_field(f"v{nth + 1}") ** 2 for nth in range(len(case["slots"]))))
         assert np.max(np.abs(sim.get_field("W") / plain - 1.0)) < 1e-12, stage
+
+
+# the layouts a kerr run stores, each with its own mass and spin (|a| < M). the gas on
+# the spherical (r, theta) plane carries its azimuthal momentum
+_GAS_PLANE = dict(CASES["rhd spherical (r, theta)"], slots=(0, 1, 2), velocity=(0.1, 0.02, 0.01))
+_MAGNETIZED_PLANE = dict(_GAS_PLANE, regime=Regime.RMHD, field=(0.03, 0.01, 0.008))
+KERR = {
+    "rhd cartesian (x, y, z)": dict(CASES["rhd cartesian (x, y, z)"], mass=1.0, spin=0.5),
+    "rmhd cartesian (x, y, z)": dict(CASES["rmhd cartesian (x, y, z)"], mass=1.0, spin=-0.5),
+    "rhd cylindrical (R, phi, z)": dict(
+        regime=Regime.RHD, coord_system=CoordSystem.CYLINDRICAL, system="cylindrical",
+        bounds=[(4.0, 10.0), (0.0, 2.0 * np.pi), (-3.0, 3.0)], resolution=(8, 6, 5), axes=(0, 1, 2), slots=(0, 1, 2),
+        velocity=(0.1, 0.02, -0.05), field=(), periodic=(1,), mass=1.5, spin=1.2,
+    ),
+    "rhd spherical (r, theta)": dict(_GAS_PLANE, mass=1.5, spin=-1.2),
+    "rmhd spherical (r, theta)": dict(_MAGNETIZED_PLANE, mass=1.0, spin=0.9),
+    "rmhd spherical (r, theta), zero spin": dict(_MAGNETIZED_PLANE, mass=1.0, spin=0.0),
+}
+# the smallest departure of a stored conserved field from the field the reader builds
+# on a copy of the checkpoint that records the opposite spin, for the spins to count as
+# told apart: seven orders above TOLERANCE. measured: 0.14 or more in a momentum
+# component for the opposite spin, and 1.9e-2 or more in the energy for the lapse,
+# shift and measure of zero spin
+WRONG_SPIN = 1e-5
+
+
+def with_opposite_spin(path):
+    """a copy of the checkpoint whose metadata records the spin with its sign reversed."""
+    copy = path.with_name("opposite_spin_" + path.name)
+    shutil.copyfile(path, copy)
+    with h5py.File(copy, "r+") as fh:
+        fh["metadata"].attrs["kerr_spin"] = -float(fh["metadata"].attrs["kerr_spin"])
+    return copy
+
+
+@pytest.mark.parametrize("label", sorted(KERR))
+def test_kerr_conserved_state_is_rebuilt_from_the_reader(tmp_path, label):
+    case = KERR[label]
+    for stage, path, cons in stages(case, Spacetime.KERR_KS, tmp_path):
+        sim = SimData(read_checkpoint(str(path)).unwrap())
+        meta = sim.metadata
+        assert meta.spacetime == "kerr_ks" and meta.regime == case["regime"].value
+        assert meta.schwarzschild_mass == case["mass"] and meta.kerr_spin == case["spin"]
+        assert len(case["slots"]) == 3
+        pieces = kerr_lapse_shift_measure(case, case["spin"])
+        departures, momentum = curved_departures(case, sim, cons, pieces)
+        print(label, stage, departures)
+        assert max(departures.values()) < TOLERANCE, (stage, departures)
+        assert all(np.min(np.abs(component)) > 0.0 for component in momentum), stage
+        if case["spin"] == 0.0:
+            # the schwarzschild closed forms hold at zero spin
+            schwarzschild, _ = curved_departures(case, sim, cons)
+            assert max(schwarzschild.values()) < TOLERANCE, (stage, schwarzschild)
+            continue
+        # the spin reaches the stored state: the lapse, shift and measure of zero spin
+        # leave a departure in the energy
+        spinless, _ = curved_departures(case, sim, cons, kerr_lapse_shift_measure(case, 0.0))
+        # control: the reader on a copy that records the opposite spin lowers the
+        # velocity with off-diagonal terms of the wrong sign, and its momentum departs
+        # from the stored one
+        mirrored = SimData(read_checkpoint(str(with_opposite_spin(path))).unwrap())
+        assert mirrored.metadata.kerr_spin == -case["spin"]
+        wrong, _ = curved_departures(case, mirrored, cons, pieces)
+        print(label, stage, "zero spin", spinless, "opposite spin", wrong)
+        assert spinless["nrg"] > WRONG_SPIN, (stage, spinless)
+        assert max(wrong[f"m{nth + 1}"] for nth in range(3)) > WRONG_SPIN, (stage, wrong)
 
 
 # flat lines of magnetized relativistic gas: the normal velocity is negative and both

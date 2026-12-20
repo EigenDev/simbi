@@ -446,7 +446,12 @@ def valencia_momentum(
 #   a cartesian box gives the sum of squares, and a toroidal field B^phi on the
 #   schwarzschild (R, z) plane gives g_phiphi (B^phi)^2 / 2 = R^2 (B^phi)^2 / 2.
 #   include a state that separates the definition from its nearest wrong form
-#   (here the curved one, where the plain sum is R^2 times too small).
+#   (here the curved one, where the plain sum is R^2 times too small). on the
+#   kerr (r, theta) plane the same function picks up the cross term
+#   2 gamma_r_phi B^r B^phi, with the sign of the spin, through `dot` alone.
+# a quantity that needs the lapse or the shift reads `fields.metric`, the
+# frames.Adm of the level (`mach_static` does); the header of frames.py walks
+# through adding a background.
 # =============================================================================
 VELOCITY = "velocity"
 MAGNETIC = "magnetic"
@@ -520,8 +525,7 @@ def refusal_of(spec: derived_t, chart: Any, spacetime: str, regime: str) -> str 
         return (
             f"derived field '{spec.name}' contracts stored vectors with the spatial"
             f" metric, which this reader builds for {', '.join(frames.SUPPORTED)}; this"
-            f" checkpoint is on {spacetime}, whose spin-dependent spatial metric and shift"
-            f" it does not build"
+            f" checkpoint is on {spacetime}"
         )
     if spec.basis in (CHART, CARTESIAN, CONTRACTION) and chart is None and (
         curved or spec.basis != CONTRACTION
@@ -560,6 +564,7 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
     eos = closure_of(data.metadata)
     spacetime = str(getattr(data.metadata, "spacetime", "minkowski") or "minkowski")
     mass = float(getattr(data.metadata, "schwarzschild_mass", 0.0) or 0.0)
+    spin = float(getattr(data.metadata, "kerr_spin", 0.0) or 0.0)
     curved = spacetime != "minkowski"
     # None for a two-axis cylindrical file that records no plane
     chart = chart_of(
@@ -748,7 +753,7 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
             def metric_factory() -> "frames.Adm":
                 sample = METRIC_SAMPLE.get(regime, "midpoint")
                 return frames.adm_decomposition(
-                    spacetime, mass, coordinates(chart, mesh, sample), system=chart.system
+                    spacetime, mass, coordinates(chart, mesh, sample), system=chart.system, spin=spin
                 )
 
             # provide context to compute function

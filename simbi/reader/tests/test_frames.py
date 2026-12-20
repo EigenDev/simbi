@@ -146,8 +146,8 @@ def test_no_static_observer_inside_the_horizon():
         )
 
 
-def test_an_unsupported_background_is_refused_by_name():
-    # a kerr shift carries an azimuthal component this module does not build; treating
-    # it as flat would report the valencia frame under a static observer's label.
-    with pytest.raises(ValueError, match="kerr"):
-        frames.adm_decomposition("kerr_ks", 1.0, [np.array([5.0])] * 3)
+def test_a_background_outside_the_supported_list_is_refused_by_name():
+    # a background this module has no forms for; reading it as flat would report the
+    # valencia frame under the label of a static observer
+    with pytest.raises(frames.UnsupportedSpacetime, match="kerr_newman_ks"):
+        frames.adm_decomposition("kerr_newman_ks", 1.0, [np.array([5.0])] * 3)

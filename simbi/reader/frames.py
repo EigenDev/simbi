@@ -1,41 +1,69 @@
 # =============================================================================
 # frames.py
 #
-# the observer a stored field is measured against, and the transformations
-# between observers on a curved background.
+# the metric of a curved background at the cells of a checkpoint, and the
+# observers a stored field is measured against.
 #
-# simbi stores the valencia velocity: the fluid three-velocity as measured by the
-# EULERIAN (normal) observer, the one whose worldline is orthogonal to the
-# constant-time slices. on a flat background that observer is at rest and every
-# frame-dependent field means what it looks like it means. on a horizon-penetrating
-# chart it is not: the normal observer of ingoing kerr-schild falls inward, and a
-# pressure-supported accretion flow always falls SLOWER than free fall, so its speed
-# relative to that observer stays small however fast it is moving in any frame an
-# observer at infinity would recognize. a michel solution onto a schwarzschild hole
-# peaks near mach 0.2 in the valencia frame and never reaches its own sound speed,
-# while the transonic surface it does cross is where a STATIC observer measures unity.
+# conventions, which are those of the run:
+# - a curved background is the kerr geometry in ingoing kerr-schild
+#   coordinates, g = eta + 2H l l with l_mu = (1, l_i) null, mass M and spin
+#   a = J / M about +z in the units of M (a > 0 rotates from +x toward +y).
+#   schwarzschild_ks is a = 0; minkowski is M = 0, a = 0
+# - three charts of the same geometry: cartesian (x, y, z), cylindrical
+#   (R, phi, z) and spherical (r, theta, phi). the spherical coordinates are the
+#   kerr-schild spheroidal ones, x + i y = (r + i a) sin(theta) exp(i phi),
+#   z = r cos(theta), with r the kerr-schild radius; at a = 0 they are the
+#   ordinary spherical coordinates
+# - stored vector components on a curved background are contravariant
+#   components in the coordinate basis of the chart: v^i is the valencia
+#   velocity, measured by the normal observer n = (1 / alpha, -beta^i / alpha),
+#   and B^i the field of the same observer. their inner product is
+#   gamma_ij a^i b^j
+# - on a flat background the stored components are orthonormal and the inner
+#   product is the plain sum, which `inner(a, b, None)` returns
 #
-# this module carries the ADM pieces (lapse, shift, spatial metric) each supported
-# background needs, the inner product of stored vectors, and the observer changes
-# built on them. it reads only the metric parameters a checkpoint already records,
-# so a derived field can ask for a quantity in a named frame instead of inheriting
-# whichever frame the storage happens to use.
+# one function, `adm_decomposition`, builds the lapse, the shift and the spatial
+# metric for every background and chart; every contraction in the reader goes
+# through `lower` and `inner`. the normal observer of a horizon-penetrating
+# chart falls inward, so a pressure-supported inflow moves slowly against it
+# (a michel inflow peaks near mach 0.2 there); `static_lorentz` gives the
+# lorentz factor a static observer measures, where one exists.
 #
-# stored vector components on a curved background are contravariant components in
-# the coordinate basis of the chart: (x, y, z), (R, phi, z) or (r, theta, phi). the
-# spatial metric of ingoing kerr-schild is gamma_ij = flat_ij + H l_i l_j on each
-# chart, with flat_ij the diagonal metric of the flat chart, diag(1, R^2, 1) or
-# diag(1, r^2, r^2 sin^2 theta), and l_i = d_i r the radial covector. on a flat
-# background the stored components are orthonormal and the inner product is the
-# plain sum, which `inner(a, b, None)` returns.
+# extending the reader with a background, with kerr_ks as the worked example:
+# - the forms: copy the lapse, shift and spatial metric of each chart from the
+#   metric the run evaluates (symbi-geometry, metric.rs), with its coordinate
+#   order, its radius and its clamps, into `adm_decomposition`, and add the name
+#   to SUPPORTED. kerr_ks shares the rank-one form of schwarzschild_ks on the
+#   cartesian and cylindrical charts (`_rank_one` with the spinning r, H and l)
+#   and has its own closed form on the spheroidal chart. every derived quantity
+#   declared CONTRACTION in computation.py then reads the background through
+#   `inner` and `lower`, with no change of its own; `refusal_of` there refuses
+#   a contraction on any name outside SUPPORTED.
+# - the metadata: list the scalars the writer records for the background in
+#   io.BACKGROUND_SCALARS (kerr_ks: schwarzschild_mass, kerr_spin), state the
+#   range a run starts with in io.background_refusal (|a| <= M), and pass each
+#   scalar from the metadata to `adm_decomposition` in computation.py.
+# - the stored layout: io.admitted_velocity_counts lists the velocity components
+#   a run stores on each grid of the background (the kerr (r, theta) plane
+#   stores three).
+# - the evidence: a reference built by a separate route. tests/kerr_reference.py
+#   holds one cartesian four-metric, pulls it back through the jacobian of each
+#   chart and splits it by linear algebra; test_kerr_metric.py compares every
+#   piece and the closed forms g_tt, g_t_phi, g^rr; test_kerr_contractions.py
+#   reads synthetic checkpoints; test_reader_conserved_consistency.py rebuilds
+#   the conserved state a run stored, which fixes the point of the cell where
+#   the run evaluates its metric and whether it stores sqrt(det gamma). include
+#   a control that reads the same state with a wrong parameter (the opposite
+#   spin) and fails.
 #
 # usage:
-#   adm = adm_decomposition("schwarzschild_ks", mass=1.0, coords=(x, y, z))
-#   adm = adm_decomposition("schwarzschild_ks", 1.0, (R, phi, z), system="cylindrical")
+#   adm = adm_decomposition("kerr_ks", 1.0, (R, phi, z), system="cylindrical", spin=0.5)
+#   adm = adm_decomposition("schwarzschild_ks", 1.0, (x, y, z))
 #   vsq = inner(v, v, adm)                # gamma_ij v^i v^j
-#   W   = eulerian_lorentz(valencia_velocity, adm)
-#   u   = four_velocity_from_valencia(valencia_velocity, adm)
-#   Ws  = static_lorentz(u, adm)          # NaN where no static observer exists
+#   v_i = lower(v, adm)                   # gamma_ij v^j
+#   W   = eulerian_lorentz(v, adm)
+#   ut, ui = four_velocity_from_valencia(v, adm)
+#   Ws  = static_lorentz(ut, ui, adm)     # NaN where no static observer exists
 # =============================================================================
 from dataclasses import dataclass
 from typing import Sequence
@@ -45,10 +73,8 @@ from numpy.typing import NDArray
 
 Array = NDArray[np.floating]
 
-# the backgrounds whose ADM pieces this module carries. a chart outside this set is
-# refused by name rather than silently treated as flat, which would report the
-# valencia frame under a static observer's label.
-SUPPORTED = ("minkowski", "schwarzschild_ks")
+# the backgrounds whose metric this module builds; any other name is refused
+SUPPORTED = ("minkowski", "schwarzschild_ks", "kerr_ks")
 
 
 class UnsupportedSpacetime(ValueError):
@@ -57,85 +83,153 @@ class UnsupportedSpacetime(ValueError):
 
 @dataclass(frozen=True)
 class Adm:
-    """the 3+1 pieces of a background, broadcast against the field arrays.
+    """the 3+1 pieces of a background at the cells of a level, each broadcast against
+    the field arrays.
 
-    `alpha` is the lapse, `beta` the contravariant shift `beta^i`, and the spatial metric
-    is `gamma_ij = flat_ij + h l_i l_j`: `flat` the diagonal of the flat metric of the
-    chart, `l` the radial covector `l_i = d_i r` and `h = 2M/r`. every chart here is a
-    flat chart plus that rank-one radial term, so the three pieces are exact and avoid
-    materializing a full tensor per cell. `f` is `-g_tt`, which is what a static observer
-    normalizes against and what vanishes at the horizon."""
+    `alpha` is the lapse, `beta` the contravariant shift `beta^i`, `gamma` the covariant
+    spatial metric `gamma_ij` as three rows of three arrays, `h` the kerr-schild scalar
+    2H (2M/r on a schwarzschild background), and `radius` the kerr-schild radius r.
+    indices follow the coordinate order of the chart."""
 
     alpha: Array
-    beta: tuple[Array, ...]
-    l: tuple[Array, ...]
+    beta: tuple[Array, Array, Array]
+    gamma: tuple[tuple[Array, Array, Array], ...]
     h: Array
-    f: Array
     radius: Array
-    flat: tuple[Array, ...] = ()
+
+    @property
+    def beta_low(self) -> tuple[Array, ...]:
+        """the covariant shift `beta_i = gamma_ij beta^j`, which is `g_ti`."""
+        return lower(self.beta, self)
+
+    @property
+    def f(self) -> Array:
+        """`-g_tt = 1 - 2H`: what a static observer normalizes against. positive where a
+        static observer exists, outside the horizon of a schwarzschild hole and outside
+        the ergosphere of a kerr one."""
+        return 1.0 - self.h
 
 
-def _chart_pieces(
-    system: str, coords: Sequence[Array]
-) -> tuple[Array, tuple[Array, ...], tuple[Array, ...]]:
-    """the areal radius, the radial covector `l_i = d_i r` and the diagonal of the flat
-    metric at the coordinates of a chart."""
-    q = [np.asanyarray(c, dtype=float) for c in coords]
-    if system == "cartesian":
-        r = np.sqrt(sum(c**2 for c in q))
-        # the origin is a coordinate singularity of the radial covector; the excised
-        # interior is masked downstream, so leaving it NaN keeps it out of the arithmetic.
-        r_safe = np.where(r > 0.0, r, np.nan)
-        return r, tuple(c / r_safe for c in q), tuple(np.ones_like(r) for _ in q)
-    if len(q) != 3:
-        raise ValueError(f"the {system} chart takes its three coordinates, got {len(q)}")
-    if system == "cylindrical":
-        big_r, _, z = q
-        r = np.sqrt(big_r**2 + z**2)
-        r_safe = np.where(r > 0.0, r, np.nan)
-        zero, one = np.zeros_like(r), np.ones_like(r)
-        return r, (big_r / r_safe, zero, z / r_safe), (one, big_r**2 * one, one)
-    if system == "spherical":
-        r = q[0] * np.ones_like(q[1])
-        zero, one = np.zeros_like(r), np.ones_like(r)
-        return r, (one, zero, zero), (one, r**2, (r * np.sin(q[1])) ** 2)
-    raise ValueError(f"frames: unknown coordinate system {system!r}")
+def kerr_schild_radius(rho_sq: Array, z: Array, spin: float) -> Array:
+    """the kerr-schild radius r of a point at distance^2 `rho_sq` = x^2 + y^2 + z^2 from
+    the origin and height z: the positive root of r^4 - (rho^2 - a^2) r^2 - a^2 z^2 = 0,
+    which is the distance itself at zero spin."""
+    half = 0.5 * (rho_sq - spin * spin)
+    return np.sqrt(half + np.sqrt(half * half + (spin * z) ** 2))
+
+
+def _rank_one(base: Sequence[Array], l: Sequence[Array], two_h: Array) -> tuple:
+    """lapse, shift and spatial metric of `gamma_ij = base_i delta_ij + 2H l_i l_j`, with
+    `base` the diagonal of the flat metric of the chart and `l` a covector:
+    alpha^2 = 1 / (1 + 2H |l|^2), beta^i = alpha^2 2H l_i / base_i, |l|^2 = l_i^2 / base_i.
+    the forms keep the measured |l|^2, which is 1 wherever l is null."""
+    norm = sum(li * li / bi for li, bi in zip(l, base))
+    alpha_sq = 1.0 / (1.0 + two_h * norm)
+    beta = tuple(alpha_sq * two_h * li / bi for li, bi in zip(l, base))
+    gamma = tuple(
+        tuple((base[ii] if ii == jj else 0.0) + two_h * l[ii] * l[jj] for jj in range(3))
+        for ii in range(3)
+    )
+    return np.sqrt(alpha_sq), beta, gamma
 
 
 def adm_decomposition(
-    spacetime: str, mass: float, coords: Sequence[Array], system: str = "cartesian"
+    spacetime: str,
+    mass: float,
+    coords: Sequence[Array],
+    system: str = "cartesian",
+    spin: float = 0.0,
 ) -> Adm:
-    """the lapse, shift and spatial metric of `spacetime` at the coordinates `coords` of
+    """
+    the lapse, shift and spatial metric of `spacetime` at the coordinates `coords` of
     the chart `system`: cartesian (x, y, z), cylindrical (R, phi, z) or spherical
-    (r, theta, phi).
+    (r, theta, phi). `spin` is read on kerr_ks; schwarzschild_ks is its zero-spin case
+    and minkowski its zero-mass, zero-spin case.
 
-    ingoing kerr-schild for a schwarzschild hole is `g = eta + H l l` with `H = 2M/r`
-    and `l_mu = (1, d_i r)`, giving `alpha = 1/sqrt(1+H)`, `beta^i = H l^i/(1+H)` and
-    `gamma_ij = flat_ij + H l_i l_j`, with `l^i = l_i / flat_ii`.
-    the chart is regular across `r = 2M`, which is what lets the grid carry the horizon."""
+    the forms are those of the run (the kerr-schild metric of each chart):
+
+    cartesian and cylindrical, `gamma_ij = flat_ij + 2H l_i l_j` on the flat metric of
+    the chart, diag(1, 1, 1) or diag(1, R^2, 1), with r the kerr-schild radius and
+        2H = 2 M r^3 / (r^4 + a^2 z^2)
+        l  = ((r x + a y) / (r^2 + a^2), (r y - a x) / (r^2 + a^2), z / r)   cartesian
+        l  = (r R / (r^2 + a^2), -a R^2 / (r^2 + a^2), z / r)                cylindrical
+    the radius is held at r >= M / 2 on the cartesian chart and on the cylindrical kerr
+    chart, deep inside the horizon, as the run holds it.
+
+    spherical, with Sigma = r^2 + a^2 cos^2(theta) and b = 2 M r / Sigma:
+        alpha = 1 / sqrt(1 + b),  beta^i = (b / (1 + b), 0, 0)
+        gamma_rr = 1 + b,  gamma_r_phi = -a sin^2(theta) (1 + b),  gamma_theta_theta = Sigma
+        gamma_phi_phi = sin^2(theta) (Sigma + a^2 sin^2(theta) (1 + b))
+    the spherical coordinates are the kerr-schild spheroidal ones:
+    x + i y = (r + i a) sin(theta) exp(i phi), z = r cos(theta).
+    """
     if spacetime not in SUPPORTED:
         raise UnsupportedSpacetime(
             f"frames: no ADM decomposition for spacetime {spacetime!r}; "
-            f"supported: {', '.join(SUPPORTED)}. a kerr background needs the "
-            "spin-dependent kerr-schild form, whose shift carries an azimuthal "
-            "component this module does not build"
+            f"supported: {', '.join(SUPPORTED)}"
         )
-    r, l, flat = _chart_pieces(system, coords)
-    if spacetime == "minkowski" or mass <= 0.0:
-        zero = np.zeros_like(r)
-        one = np.ones_like(r)
-        return Adm(one, tuple(zero for _ in l), l, zero, one, r, flat)
-    h = 2.0 * mass / np.where(r > 0.0, r, np.nan)
-    alpha = 1.0 / np.sqrt(1.0 + h)
-    beta = tuple(h * li / fi / (1.0 + h) for li, fi in zip(l, flat))
-    return Adm(alpha, beta, l, h, 1.0 - h, r, flat)
+    if spacetime == "minkowski":
+        mass = 0.0
+    if spacetime != "kerr_ks":
+        spin = 0.0
+    q = [np.asanyarray(c, dtype=float) for c in coords]
+    # a cartesian line or plane is the slice of the box at zero along its other axes
+    q += [np.zeros_like(q[0])] * (3 - len(q)) if system == "cartesian" else []
+    if len(q) != 3:
+        raise ValueError(f"the {system} chart takes its three coordinates, got {len(q)}")
+    shape = np.broadcast_shapes(*(c.shape for c in q))
+    one = np.ones(shape)
+
+    if system == "spherical":
+        r, theta = q[0] * one, q[1] * one
+        sin_sq = np.sin(theta) ** 2
+        sigma = r * r + (spin * np.cos(theta)) ** 2
+        hb = 1.0 + 2.0 * mass * r / sigma
+        zero = np.zeros(shape)
+        g_rp = -spin * sin_sq * hb
+        gamma = (
+            (hb, zero, g_rp),
+            (zero, sigma, zero),
+            (g_rp, zero, sin_sq * (sigma + spin * spin * sin_sq * hb)),
+        )
+        return Adm(1.0 / np.sqrt(hb), ((hb - 1.0) / hb, zero, zero), gamma, hb - 1.0, r)
+
+    if system == "cartesian":
+        x, y, z = (c * one for c in q)
+        rho_sq = x * x + y * y + z * z
+        clamped = True
+    elif system == "cylindrical":
+        big_r, z = q[0] * one, q[2] * one
+        rho_sq = big_r * big_r + z * z
+        clamped = spacetime == "kerr_ks"
+    else:
+        raise ValueError(f"frames: unknown coordinate system {system!r}")
+    r = kerr_schild_radius(rho_sq, z, spin)
+    if clamped:
+        r = np.maximum(r, 0.5 * mass)
+    # the origin of a massless chart keeps a finite, flat metric: 2H = 0 there
+    r_safe = np.where(r > 0.0, r, np.nan)
+    two_h = np.where(mass > 0.0, 2.0 * mass * r_safe**3 / (r_safe**4 + (spin * z) ** 2), 0.0)
+    denominator = r * r + spin * spin
+    with np.errstate(invalid="ignore", divide="ignore"):
+        if system == "cartesian":
+            l = ((r * x + spin * y) / denominator, (r * y - spin * x) / denominator, z / r_safe)
+            base = (one, one, one)
+        else:
+            l = (r * big_r / denominator, -spin * big_r * big_r / denominator, z / r_safe)
+            base = (one, big_r * big_r, one)
+    if mass == 0.0:
+        # no kerr-schild term: the flat metric of the chart, at the origin too
+        l = tuple(np.where(np.isfinite(li), li, 0.0) for li in l)
+    alpha, beta, gamma = _rank_one(base, l, two_h)
+    return Adm(alpha, beta, gamma, two_h * one, r)
 
 
 def lower(v: Sequence[Array], adm: Adm) -> tuple[Array, ...]:
-    """the covariant components `gamma_ij v^j` of a stored contravariant vector."""
-    vl = sum(vi * li for vi, li in zip(v, adm.l))
-    flat = adm.flat or tuple(1.0 for _ in adm.l)
-    return tuple(fi * vi + adm.h * li * vl for vi, li, fi in zip(v, adm.l, flat))
+    """the covariant components `gamma_ij v^j` of a stored contravariant vector. a vector
+    of fewer than three components holds the leading coordinates and is zero along the
+    rest."""
+    return tuple(sum(adm.gamma[ii][jj] * v[jj] for jj in range(len(v))) for ii in range(3))
 
 
 def inner(a: Sequence[Array], b: Sequence[Array], adm: "Adm | None" = None) -> Array:
@@ -174,21 +268,21 @@ def four_velocity_from_valencia(
 def static_lorentz(
     ut: Array, ui: Sequence[Array], adm: Adm
 ) -> Array:
-    """the lorentz factor a STATIC observer measures, `W_s = -u_t / sqrt(f)`.
+    """the lorentz factor a static observer measures, `W_s = -u_t / sqrt(f)`.
 
     the static observer follows the timelike killing vector, so `u_static^mu` is
-    `(1/sqrt(f), 0, 0, 0)` and the contraction reduces to the conserved `u_t`. in
-    kerr-schild that is `u_t = -(1 - H) u^t + H l_i u^i`, the off-diagonal term being
-    the chart's own; in schwarzschild coordinates the same quantity is `-f u^t`.
+    `(1 / sqrt(f), 0, 0, 0)` with `f = -g_tt`, and the contraction reduces to the
+    conserved `u_t = g_tt u^t + g_ti u^i = -f u^t + beta_i u^i`.
 
-    static observers exist only outside the horizon: `f <= 0` at and inside `r = 2M`,
-    where the killing vector is null or spacelike and no worldline stays at fixed r.
-    the factor is NaN there rather than continued, so a field built on it reports the
-    absence of the frame instead of a number belonging to no observer."""
-    u_t = -(1.0 - adm.h) * ut + adm.h * sum(li * uii for li, uii in zip(adm.l, ui))
+    static observers exist where `f > 0`: outside the horizon r = 2M of a schwarzschild
+    hole and outside the ergosphere r = M + sqrt(M^2 - a^2 cos^2(theta)) of a kerr one.
+    the factor is NaN elsewhere, so a field built on it reports the absence of the frame
+    in place of a number belonging to no observer."""
+    f = adm.f
+    u_t = -f * ut + sum(bi * uii for bi, uii in zip(adm.beta_low, ui))
     with np.errstate(invalid="ignore", divide="ignore"):
-        w_static = -u_t / np.sqrt(adm.f)
-    return np.asanyarray(np.where(adm.f > 0.0, w_static, np.nan))
+        w_static = -u_t / np.sqrt(f)
+    return np.asanyarray(np.where(f > 0.0, w_static, np.nan))
 
 
 def speed_from_lorentz(w: Array) -> Array:
