@@ -21,11 +21,33 @@
 # gate forbids (a fine patch would evolve the excised cells and restrict them back over
 # the fill).
 #
-# the accretion diagnostic is the rest-mass flux through a coordinate sphere,
-# well-posed outside the horizon; its r-invariance once steady is the certificate:
-#   from simbi.reader import read_simulation
-#   from simbi.reader.gr_accretion import ring_accretion_from_checkpoint
-#   mdot, cert = ring_accretion_from_checkpoint(read_simulation("...h5"))
+# accretion diagnostic. the accretion rate of this box is the rest-mass flux
+# through a sphere around the hole. the reader's post-hoc reducers cover other
+# layouts: accretion_from_checkpoint integrates spheres of a spherical
+# checkpoint on (r) or (r, theta), and ring_accretion_from_checkpoint integrates
+# circles of a two-axis cartesian slice, a flux per unit length of z. both
+# refuse a checkpoint of this box by name; a circle of the plane z = 0 is a
+# different surface from a sphere, and the reader holds no sphere integral for
+# a cartesian box.
+#
+# the rate this box provides is the horizon ledger of the run. a problem that
+# sets `horizon_ledger = True`,
+#   class Ledgered(GrBondiCartesian):
+#       horizon_ledger: Annotated[bool, ProblemParam(True, description="ledger")]
+# books, once per accepted step, the rest mass and the
+# covariant (killing) energy that crossed into the cells whose kerr-schild
+# radius is below 3 M = 1.5 r_+: the sum of the run's own densitized numerical
+# fluxes of the last stage of the step through the cell faces that bound that
+# set, times the step. the surface is the stair-step of cell faces around the
+# sphere r = 3 M, and its radius is fixed. the checkpoint carries the running
+# totals:
+#   from simbi.reader.gr_accretion import horizon_ledger, horizon_ledger_series
+#   ledger = horizon_ledger("...h5")
+#   ledger["total_accreted_mass"], ledger["total_accreted_energy"]
+# the rate over an interval is the difference of the totals of two checkpoints
+# over the time between them. on a 24^3 box of half width 6 M excised at
+# 1.6 M, the first step of gas at rest books 9.06 where
+# 4 pi r^2 rho beta^r / alpha at r = 3 M times the step is 8.76.
 #
 # usage:
 #   simbi run gr_bondi_cartesian.py --resolution 192,192,192 --end-time 300

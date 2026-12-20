@@ -476,24 +476,29 @@ def rex_invariance(
 
 
 # =============================================================================
-# the runtime horizon ledger (the first-class immersed-boundary diagnostic)
+# the horizon ledger of a run
 #
-# the excision horizon is auto-created as a first-class BodyKind::Horizon for a
-# cartesian kerr-schild excision run. each step the substrate reduces the shell
-# flux (a GPU Add-reduction of the outward boundary flux through a coordinate
-# sphere at diagnostic_radius) into the body's ledger, checkpointed under the
-# `bodies` group. unlike `accretion_rate` above (a post-hoc surface integral),
-# this is the flux the scheme actually applied, and -- because the code evolves
-# the covariant (killing) energy -- Edot is diagnostic_radius-invariant to
-# roundoff at steady state.
+# an excised cartesian kerr-schild box that asks for its horizon ledger
+# (`horizon_ledger`) carries one massless body, the horizon, in the `bodies`
+# group of its checkpoints. once per accepted step the run sums its own
+# densitized numerical fluxes of rest mass and of covariant (killing) energy, as
+# the last stage of the step left them, through the cell faces that bound the
+# cells with kerr-schild radius below 3 M = 1.5 r_+, and adds the inward sum
+# times the step to the totals of that body. the surface is the stair-step of
+# cell faces around the sphere r = 3 M; a positive mass total is accretion.
+# this is a flux through a closed surface of a box on three axes, booked while
+# the run advances; the reducers earlier in this file integrate stored
+# primitives of spherical checkpoints and two-axis slices after the run.
 # =============================================================================
 
 
 def horizon_ledger(checkpoint: str) -> dict[str, float]:
-    """the GR horizon's runtime accretion ledger from a checkpoint's `bodies` group:
-    the shell-flux rest-mass rate `mdot` and covariant (killing) energy rate `edot`,
-    plus their cumulative totals. the horizon is the MASSLESS body (its gravity is the
-    fixed metric, so `mass == 0` distinguishes it from any newtonian sink)."""
+    """the horizon ledger from the `bodies` group of a checkpoint: the running totals
+    `total_accreted_mass` and `total_accreted_energy` (covariant energy) booked through
+    the diagnostic surface since the start of the run, and the stored rates `mdot`,
+    `edot` of the body. the rate over an interval is the difference of the totals of two
+    checkpoints over the time between them. the horizon is the massless body (its
+    gravity is the fixed metric, so `mass == 0` tells it from a newtonian sink)."""
     import h5py
 
     with h5py.File(checkpoint, "r") as f:
