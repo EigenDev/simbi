@@ -2366,17 +2366,45 @@ fn tile_magnetic<'a, const D: usize>(
     }
 }
 
-/// the magnetic field of the cell at interior index `idx` of a tile of `m` cells, from the
-/// tile's three components: the mean of the cell's two faces for a component along a grid
-/// axis, the cell-centered value for a component out of the grid
-fn tile_cell_b<const D: usize>(magnetic: &[Vec<f64>], idx: [isize; D], m: [usize; D]) -> [f64; 3] {
-    std::array::from_fn(|component| {
-        if component < D {
-            face_avg_cell_b::<D, f64>(&magnetic[component], component, idx, m)
-        } else {
-            magnetic[component][global_lin::<D>(&[0; D], &idx, &m)]
-        }
-    })
+/// the physical component each of the three magnetic generators of a configuration holds, in
+/// generator order. the generator of grid axis `d` holds the component along that axis on the
+/// faces across it, and the generators out of the grid hold the remaining components at the
+/// cell centers in ascending order. on the cylindrical (r, z) plane the generators hold
+/// (B_r, B_z, B_phi), the components (0, 2, 1) of the cell vector (B_r, B_phi, B_z); on every
+/// other grid generator `k` holds component `k`
+fn magnetic_components<const D: usize>(cfg: &Config) -> [usize; 3] {
+    let axes: [usize; D] = if cfg.coord_system == "cylindrical" {
+        symbi_sim::state::cyl_plane_axes::<D>(cfg.cyl_plane)
+    } else {
+        std::array::from_fn(|axis| axis)
+    };
+    symbi_sim::state::magnetic_source_components(&axes)
+}
+
+/// the magnetic vector of a cell in physical component order from the cell's value of each
+/// generator: the value of generator `k` is component `components[k]`
+fn cell_field<T: Copy>(components: [usize; 3], generated: [T; 3]) -> [T; 3] {
+    let mut field = generated;
+    for (source, &component) in components.iter().enumerate() {
+        field[component] = generated[source];
+    }
+    field
+}
+
+/// the magnetic vector of the cell at interior index `idx` of a tile of `m` cells, in physical
+/// component order, from the tile's three generators: the mean of the cell's two faces for a
+/// generator along a grid axis, the cell-centered value for a generator out of the grid
+fn tile_cell_b<const D: usize>(components: [usize; 3], magnetic: &[Vec<f64>], idx: [isize; D], m: [usize; D]) -> [f64; 3] {
+    cell_field(
+        components,
+        std::array::from_fn(|source| {
+            if source < D {
+                face_avg_cell_b::<D, f64>(&magnetic[source], source, idx, m)
+            } else {
+                magnetic[source][global_lin::<D>(&[0; D], &idx, &m)]
+            }
+        }),
+    )
 }
 
 impl OwnedRows {
@@ -2897,7 +2925,10 @@ mod tile_magnetic_tests {
                     face_avg_cell_b::<2, f64>(&bufs[1], 1, global, n),
                     bufs[2][global_lin::<2>(&lo, &[ii, jj], &n)],
                 ];
-                assert_eq!(tile_cell_b::<2>(&own, [ii, jj], m), want, "cell ({ii}, {jj})");
+                assert_eq!(tile_cell_b::<2>([0, 1, 2], &own, [ii, jj], m), want, "cell ({ii}, {jj})");
+                // on the (r, z) plane the axial faces are the third component of the cell
+                // vector and the cell-centered generator is the second
+                assert_eq!(tile_cell_b::<2>([0, 2, 1], &own, [ii, jj], m), [want[0], want[2], want[1]], "cell ({ii}, {jj}) on the (r, z) plane");
             }
         }
         // a tile evaluated one index off along either axis holds other points
@@ -2905,6 +2936,29 @@ mod tile_magnetic_tests {
             let off = held(displaced, m);
             let other = tile_magnetic::<2>(Some(&off), &[], 3, n, m, lo);
             assert!((0..3).all(|component| other[component] != sliced[component]), "a tile at {displaced:?} holds the points of the tile at {lo:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod magnetic_component_tests {
+    use super::cell_field;
+    use symbi_sim::state::{CylPlane, cyl_plane_axes, magnetic_source_components};
+
+    /// the generators of the (r, z) plane, radial faces, axial faces and the cell-centered
+    /// azimuthal field, land in the cell vector (B_r, B_phi, B_z); every other grid keeps the
+    /// generator order
+    #[test]
+    fn the_axial_faces_of_the_rz_plane_are_the_third_cell_component() {
+        let rz = magnetic_source_components(&cyl_plane_axes::<2>(CylPlane::Rz));
+        assert_eq!(rz, [0, 2, 1]);
+        assert_eq!(cell_field(rz, [1.0, 2.0, 3.0]), [1.0, 3.0, 2.0]);
+        let rphi = magnetic_source_components(&cyl_plane_axes::<2>(CylPlane::RPhi));
+        assert_eq!(rphi, [0, 1, 2]);
+        assert_eq!(cell_field(rphi, [1.0, 2.0, 3.0]), [1.0, 2.0, 3.0]);
+        for plane in [CylPlane::Rz, CylPlane::RPhi] {
+            assert_eq!(magnetic_source_components(&cyl_plane_axes::<1>(plane)), [0, 1, 2]);
+            assert_eq!(magnetic_source_components(&cyl_plane_axes::<3>(plane)), [0, 1, 2]);
         }
     }
 }
@@ -8515,9 +8569,9 @@ macro_rules! build_and_run_magnetized_decomposed_refined {
                     .set_initial_indexed(|idx, _x| {
                         let lin = global_lin::<$d>(&tile_lo, &idx, &n);
                         let gidx: [isize; $d] = std::array::from_fn(|ax| tile_lo[ax] as isize + idx[ax]);
-                        let mag: [f64; 3] = std::array::from_fn(|k| {
+                        let mag: [f64; 3] = cell_field(magnetic_components::<$d>(cfg), std::array::from_fn(|k| {
                             if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, gidx, n) } else { bufs[k][lin] }
-                        });
+                        }));
                         $prim(&prims[lin], mag)
                     })
                     .seed_faces_indexed(&tile_faces)
@@ -8586,9 +8640,9 @@ macro_rules! build_and_run_magnetized_decomposed_refined {
                     .map_err(|e| format!("global seeding allocate: {e:?}"))?
                     .set_initial_indexed(|idx, _x| {
                         let lin = global_lin::<$d>(&[0; $d], &idx, &n);
-                        let mag: [f64; 3] = std::array::from_fn(|k| {
+                        let mag: [f64; 3] = cell_field(magnetic_components::<$d>(cfg), std::array::from_fn(|k| {
                             if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, idx, n) } else { bufs[k][lin] }
-                        });
+                        }));
                         $prim(&prims[lin], mag)
                     })
                     .seed_faces_indexed(&bufs[0..$d])
@@ -9183,13 +9237,13 @@ macro_rules! magnetized_state {
                 // state carries every magnetic term from step zero. seeding a zero cell B instead
                 // drops the relativistic momentum's B^2 v - (v.B) B block, and the stage-1
                 // bcell_from_bface energy heal recovers it only at v = 0 (and euclidean-only).
-                let mag_arr: [$sc; 3] = std::array::from_fn(|k| {
+                let mag_arr: [$sc; 3] = cell_field(magnetic_components::<$d>(cfg), std::array::from_fn(|k| {
                     if k < $d {
                         face_avg_cell_b::<$d, $sc>(&tile_faces[k], k, idx, m)
                     } else {
                         magnetic[k][global_lin::<$d>(&[0; $d], &idx, &m)] as $sc
                     }
-                });
+                }));
                 MhdPrim::new(
                     Prim::adiabatic(
                         Density(row[0] as $sc),
@@ -9303,13 +9357,13 @@ macro_rules! build_and_run_imhd {
             .set_initial_indexed(|idx, _x| {
                 let lin = lin_index!(idx, n, $d);
                 let row = &prims[lin];
-                let mag_arr: [f64; 3] = std::array::from_fn(|k| {
+                let mag_arr: [f64; 3] = cell_field(magnetic_components::<$d>(cfg), std::array::from_fn(|k| {
                     if k < $d {
                         face_avg_cell_b::<$d, f64>(&bufs[k], k, idx, n)
                     } else {
                         bufs[k][lin]
                     }
-                });
+                }));
                 MhdPrimG::<f64, 3, IsoModel>::new(
                     PrimG::isothermal(Density(row[0]), Tensor::new([row[1], row[2], row[3]])),
                     Tensor::new(mag_arr),
@@ -9457,9 +9511,9 @@ macro_rules! build_and_run_mhd_decomposed {
                         let row = &prims[lin];
                         let gidx: [isize; $d] =
                             std::array::from_fn(|ax| tile_lo[ax] as isize + idx[ax]);
-                        let mag_arr: [f64; 3] = std::array::from_fn(|k| {
+                        let mag_arr: [f64; 3] = cell_field(magnetic_components::<$d>(cfg), std::array::from_fn(|k| {
                             if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, gidx, n) } else { bufs[k][lin] }
-                        });
+                        }));
                         MhdPrim::new(Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])), Tensor::new(mag_arr))
                     })
                     .seed_faces_indexed(&tile_faces)
@@ -9506,9 +9560,9 @@ macro_rules! build_and_run_mhd_decomposed {
                     stride *= n[ax];
                 }
                 let row = &prims[lin];
-                let mag_arr: [f64; 3] = std::array::from_fn(|k| {
+                let mag_arr: [f64; 3] = cell_field(magnetic_components::<$d>(cfg), std::array::from_fn(|k| {
                     if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, idx, n) } else { bufs[k][lin] }
-                });
+                }));
                 MhdPrim::new(Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])), Tensor::new(mag_arr))
             })
             .seed_faces_indexed(&bufs[0..$d])
@@ -9614,9 +9668,9 @@ macro_rules! build_and_run_imhd_decomposed {
                         let row = &prims[lin];
                         let gidx: [isize; $d] =
                             std::array::from_fn(|ax| tile_lo[ax] as isize + idx[ax]);
-                        let mag_arr: [f64; 3] = std::array::from_fn(|k| {
+                        let mag_arr: [f64; 3] = cell_field(magnetic_components::<$d>(cfg), std::array::from_fn(|k| {
                             if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, gidx, n) } else { bufs[k][lin] }
-                        });
+                        }));
                         MhdPrimG::<f64, 3, IsoModel>::new(PrimG::isothermal(Density(row[0]), Tensor::new([row[1], row[2], row[3]])), Tensor::new(mag_arr))
                     })
                     .seed_faces_indexed(&tile_faces)
@@ -9661,9 +9715,9 @@ macro_rules! build_and_run_imhd_decomposed {
                     stride *= n[ax];
                 }
                 let row = &prims[lin];
-                let mag_arr: [f64; 3] = std::array::from_fn(|k| {
+                let mag_arr: [f64; 3] = cell_field(magnetic_components::<$d>(cfg), std::array::from_fn(|k| {
                     if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, idx, n) } else { bufs[k][lin] }
-                });
+                }));
                 MhdPrimG::<f64, 3, IsoModel>::new(PrimG::isothermal(Density(row[0]), Tensor::new([row[1], row[2], row[3]])), Tensor::new(mag_arr))
             })
             .seed_faces_indexed(&bufs[0..$d])
@@ -15017,7 +15071,7 @@ fn run_refined_worker_process(
                                 let lin = global_lin::<$d>(&tile_lo, &idx, &n);
                                 let row = &prims[lin];
                                 let gidx: [isize; $d] = std::array::from_fn(|ax| tile_lo[ax] as isize + idx[ax]);
-                                let mag: [f64; 3] = std::array::from_fn(|k| if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, gidx, n) } else { bufs[k][lin] });
+                                let mag: [f64; 3] = cell_field(magnetic_components::<$d>(cfg), std::array::from_fn(|k| if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, gidx, n) } else { bufs[k][lin] }));
                                 MhdPrim::new(Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])), Tensor::new(mag))
                             })
                             .seed_faces_indexed(&tile_faces)
@@ -15037,7 +15091,7 @@ fn run_refined_worker_process(
                             .set_initial_indexed(|idx, _x| {
                                 let lin = global_lin::<$d>(&[0; $d], &idx, &n);
                                 let row = &prims[lin];
-                                let mag: [f64; 3] = std::array::from_fn(|k| if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, idx, n) } else { bufs[k][lin] });
+                                let mag: [f64; 3] = cell_field(magnetic_components::<$d>(cfg), std::array::from_fn(|k| if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, idx, n) } else { bufs[k][lin] }));
                                 MhdPrim::new(Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])), Tensor::new(mag))
                             })
                             .seed_faces_indexed(&bufs[0..$d])
@@ -15175,7 +15229,7 @@ fn run_refined_worker_process(
                                 let lin = global_lin::<$d>(&tile_lo, &idx, &n);
                                 let row = &prims[lin];
                                 let gidx: [isize; $d] = std::array::from_fn(|ax| tile_lo[ax] as isize + idx[ax]);
-                                let mag: [f64; 3] = std::array::from_fn(|k| if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, gidx, n) } else { bufs[k][lin] });
+                                let mag: [f64; 3] = cell_field(magnetic_components::<$d>(cfg), std::array::from_fn(|k| if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, gidx, n) } else { bufs[k][lin] }));
                                 MhdPrimG::<f64, 3, IsoModel>::new(PrimG::isothermal(Density(row[0]), Tensor::new([row[1], row[2], row[3]])), Tensor::new(mag))
                             })
                             .seed_faces_indexed(&tile_faces)
@@ -15207,7 +15261,7 @@ fn run_refined_worker_process(
                             .set_initial_indexed(|idx, _x| {
                                 let lin = global_lin::<$d>(&[0; $d], &idx, &n);
                                 let row = &prims[lin];
-                                let mag: [f64; 3] = std::array::from_fn(|k| if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, idx, n) } else { bufs[k][lin] });
+                                let mag: [f64; 3] = cell_field(magnetic_components::<$d>(cfg), std::array::from_fn(|k| if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, idx, n) } else { bufs[k][lin] }));
                                 MhdPrimG::<f64, 3, IsoModel>::new(PrimG::isothermal(Density(row[0]), Tensor::new([row[1], row[2], row[3]])), Tensor::new(mag))
                             })
                             .seed_faces_indexed(&bufs[0..$d])
@@ -16280,7 +16334,7 @@ fn run_worker_process(
                         };
                         MhdPrim::new(
                             Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])),
-                            Tensor::new(tile_cell_b::<$d>(&magnetic, idx, m)),
+                            Tensor::new(tile_cell_b::<$d>(magnetic_components::<$d>(cfg), &magnetic, idx, m)),
                         )
                     })
                     .seed_faces_indexed(&magnetic[0..$d])
@@ -16322,7 +16376,7 @@ fn run_worker_process(
                         idx,
                         &MhdPrim::new(
                             Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])),
-                            Tensor::new(tile_cell_b::<$d>(&magnetic, idx, m)),
+                            Tensor::new(tile_cell_b::<$d>(magnetic_components::<$d>(cfg), &magnetic, idx, m)),
                         ),
                     );
                 }
@@ -16366,7 +16420,7 @@ fn run_worker_process(
                         };
                         MhdPrim::new(
                             Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])),
-                            Tensor::new(tile_cell_b::<$d>(&magnetic, idx, m)),
+                            Tensor::new(tile_cell_b::<$d>(magnetic_components::<$d>(cfg), &magnetic, idx, m)),
                         )
                     })
                     .seed_faces_indexed(&magnetic[0..$d])
@@ -16414,7 +16468,7 @@ fn run_worker_process(
                         idx,
                         &MhdPrim::new(
                             Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])),
-                            Tensor::new(tile_cell_b::<$d>(&magnetic, idx, m)),
+                            Tensor::new(tile_cell_b::<$d>(magnetic_components::<$d>(cfg), &magnetic, idx, m)),
                         ),
                     );
                 }
@@ -16546,9 +16600,9 @@ fn run_worker_process(
                         let row = &prims[lin];
                         let gidx: [isize; $d] =
                             std::array::from_fn(|ax| tile_lo[ax] as isize + idx[ax]);
-                        let mag: [f64; 3] = std::array::from_fn(|k| {
+                        let mag: [f64; 3] = cell_field(magnetic_components::<$d>(cfg), std::array::from_fn(|k| {
                             if k < $d { face_avg_cell_b::<$d, f64>(&bufs[k], k, gidx, n) } else { bufs[k][lin] }
-                        });
+                        }));
                         MhdPrimG::<f64, 3, IsoModel>::new(
                             PrimG::isothermal(Density(row[0]), Tensor::new([row[1], row[2], row[3]])),
                             Tensor::new(mag),

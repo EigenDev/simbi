@@ -648,10 +648,12 @@ pub struct MhdStaggeredFields<
     pub exterior_veto: Option<Field<Sc, D, M>>,
 
     /// cell-centered B: bcell[c] on the allocated domain (same as cons/prim), one
-    /// per DOF vector component. the D in-plane components [0..D) are interpolated
-    /// from bface after CT; the (dof-d) out-of-plane components [D..DOF) have no
-    /// face to stagger on and are carried/evolved cell-centered directly (1.5D /
-    /// 2.5D MHD). at D=DOF this is the fully interpolated B.
+    /// per DOF vector component, in coordinate order. the component `axes[d]` of grid
+    /// axis `d` is interpolated from bface[d] after CT; the (dof-d) components out of the
+    /// grid have no face to stagger on and are carried/evolved cell-centered directly
+    /// (1.5D / 2.5D MHD): on the cylindrical (r, z) plane, `axes = [0, 2]`, component 2
+    /// follows the axial faces and component 1 is the cell-centered azimuthal field. at
+    /// D=DOF this is the fully interpolated B.
     pub bcell: BcellFields<D, DOF, M, Sc>,
 
     /// RK2 snapshot of bcell at the start of a step (bcell^n). the godunov
@@ -1285,6 +1287,31 @@ impl<const D: usize> PartitionGeometry<D> {
 pub enum CylPlane {
     Rz,
     RPhi,
+}
+
+/// the coordinate each grid axis of a cylindrical grid runs along: (r, z) is `[0, 2]` and
+/// (r, phi) is `[0, 1]` on a plane; a line and a three-axis grid run along the coordinates in
+/// order
+pub fn cyl_plane_axes<const D: usize>(plane: CylPlane) -> [usize; D] {
+    match plane {
+        CylPlane::Rz if D == 2 => std::array::from_fn(|d| if d == 0 { 0 } else { 2 }),
+        _ => std::array::from_fn(|d| d),
+    }
+}
+
+/// the physical component each of the three magnetic sources of an initial state holds, in
+/// source order, on a grid whose axes run along the coordinates `axes`. source `d` of a grid
+/// axis holds the component `axes[d]` on the faces across that axis; the sources after them
+/// hold the components out of the grid at the cell centers, in ascending order. the cell
+/// vector is in coordinate order, so on the cylindrical (r, z) plane, `axes = [0, 2]`, the
+/// sources (B_r, B_z, B_phi) are the components (0, 2, 1)
+pub fn magnetic_source_components<const D: usize>(axes: &[usize; D]) -> [usize; 3] {
+    let mut components = [0usize; 3];
+    let mut ungridded = (0..3).filter(|component| !axes.contains(component));
+    for (source, component) in components.iter_mut().enumerate() {
+        *component = if source < D { axes[source] } else { ungridded.next().expect("three components over three sources") };
+    }
+    components
 }
 
 /// the default grid-axis -> coordinate map: identity everywhere except the cylindrical 2D grid,
@@ -3701,10 +3728,7 @@ where
     /// seeding / evolving (it picks which `_cyl_rz` / `_cyl_rphi` kernels dispatch).
     pub fn with_cyl_plane(mut self, plane: CylPlane) -> Self {
         if self.geom.coords == symbi_geometry::Geometry::Cylindrical && D == 2 {
-            self.geom.axes = match plane {
-                CylPlane::Rz => std::array::from_fn(|d| if d == 0 { 0 } else { 2 }),
-                CylPlane::RPhi => std::array::from_fn(|d| d), // [0, 1]
-            };
+            self.geom.axes = cyl_plane_axes::<D>(plane);
             self.geom.plane_declared = true;
         }
         self

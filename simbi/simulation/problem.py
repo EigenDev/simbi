@@ -1254,7 +1254,9 @@ class SimbiProblem(BaseModel):
         and a global index (ii[, jj[, kk]]) and returning that component there. a component
         along a grid axis is asked on the faces across that axis, index ii along it naming
         the lower face of cell ii and running one past the last cell; a component out of the
-        grid is asked at the cell centers. together with `initial_primitive_cell` it lets each
+        grid is asked at the cell centers. the component number is the number of the
+        generator of `initial_primitive_state`: the grid axes first, so on the cylindrical
+        (r, z) plane 0 is B_r, 1 is B_z and 2 is B_phi. together with `initial_primitive_cell` it lets each
         worker of a launch evaluate the cells and faces of its own tiles. such a config
         builds its `initial_primitive_state` from the same two callables
         (`simbi.simulation.cellwise.magnetized_state_from_points`). None, the default, for a
@@ -1285,6 +1287,20 @@ class SimbiProblem(BaseModel):
         returns:
             for hydro: a callable that returns a generator yielding (rho, v1, [v2, v3,] p)
             for mhd: a tuple of (gas_gen, bx_gen, by_gen, bz_gen)
+
+        component order of a magnetized state:
+            the velocity columns v1, v2, v3 of a gas row are in coordinate order, the
+            order the checkpoint stores them in: (v_x, v_y, v_z), (v_r, v_theta, v_phi),
+            and (v_r, v_phi, v_z) on every cylindrical grid, the (r, z) plane included.
+            the three magnetic generators follow the grid: one for each grid axis, in
+            axis order, yielding the component along that axis on the faces across it,
+            then the components out of the grid at the cell centers, in coordinate
+            order. on the cylindrical (r, z) plane the generators are B_r on the radial
+            faces, B_z on the axial faces and B_phi at the cell centers; on the (r, phi)
+            disk they are B_r, B_phi on faces and B_z at the cell centers. the cell
+            field a checkpoint stores as b1, b2, b3 is in coordinate order, so the
+            (r, z) plane stores (B_r, B_phi, B_z): b3 is the mean of the axial faces and
+            b2 is the cell-centered generator.
 
         staggered field values on a flat spherical grid (r, theta, phi):
             each generator yields one float per face, first axis fastest, the component
