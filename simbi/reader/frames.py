@@ -16,12 +16,23 @@
 # while the transonic surface it does cross is where a STATIC observer measures unity.
 #
 # this module carries the ADM pieces (lapse, shift, spatial metric) each supported
-# background needs, and the observer changes built on them. it reads only the metric
-# parameters a checkpoint already records, so a derived field can ask for a quantity
-# in a named frame instead of inheriting whichever frame the storage happens to use.
+# background needs, the inner product of stored vectors, and the observer changes
+# built on them. it reads only the metric parameters a checkpoint already records,
+# so a derived field can ask for a quantity in a named frame instead of inheriting
+# whichever frame the storage happens to use.
+#
+# stored vector components on a curved background are contravariant components in
+# the coordinate basis of the chart: (x, y, z), (R, phi, z) or (r, theta, phi). the
+# spatial metric of ingoing kerr-schild is gamma_ij = flat_ij + H l_i l_j on each
+# chart, with flat_ij the diagonal metric of the flat chart, diag(1, R^2, 1) or
+# diag(1, r^2, r^2 sin^2 theta), and l_i = d_i r the radial covector. on a flat
+# background the stored components are orthonormal and the inner product is the
+# plain sum, which `inner(a, b, None)` returns.
 #
 # usage:
 #   adm = adm_decomposition("schwarzschild_ks", mass=1.0, coords=(x, y, z))
+#   adm = adm_decomposition("schwarzschild_ks", 1.0, (R, phi, z), system="cylindrical")
+#   vsq = inner(v, v, adm)                # gamma_ij v^i v^j
 #   W   = eulerian_lorentz(valencia_velocity, adm)
 #   u   = four_velocity_from_valencia(valencia_velocity, adm)
 #   Ws  = static_lorentz(u, adm)          # NaN where no static observer exists
@@ -40,16 +51,20 @@ Array = NDArray[np.floating]
 SUPPORTED = ("minkowski", "schwarzschild_ks")
 
 
+class UnsupportedSpacetime(ValueError):
+    """the background of a checkpoint has no ADM decomposition in this module."""
+
+
 @dataclass(frozen=True)
 class Adm:
     """the 3+1 pieces of a background, broadcast against the field arrays.
 
-    `alpha` is the lapse, `beta` the contravariant shift `beta^i`, and `gamma` the
-    spatial metric as the pair `(delta_ij part, l_i l_j coefficient)` — every chart
-    here is conformally flat plus a rank-one radial term, `gamma_ij = delta_ij + H l_i l_j`,
-    so storing `H` and the radial unit covector is exact and avoids materializing a
-    full tensor per cell. `f` is `-g_tt`, which is what a static observer normalizes
-    against and what vanishes at the horizon."""
+    `alpha` is the lapse, `beta` the contravariant shift `beta^i`, and the spatial metric
+    is `gamma_ij = flat_ij + h l_i l_j`: `flat` the diagonal of the flat metric of the
+    chart, `l` the radial covector `l_i = d_i r` and `h = 2M/r`. every chart here is a
+    flat chart plus that rank-one radial term, so the three pieces are exact and avoid
+    materializing a full tensor per cell. `f` is `-g_tt`, which is what a static observer
+    normalizes against and what vanishes at the horizon."""
 
     alpha: Array
     beta: tuple[Array, ...]
@@ -57,50 +72,86 @@ class Adm:
     h: Array
     f: Array
     radius: Array
+    flat: tuple[Array, ...] = ()
+
+
+def _chart_pieces(
+    system: str, coords: Sequence[Array]
+) -> tuple[Array, tuple[Array, ...], tuple[Array, ...]]:
+    """the areal radius, the radial covector `l_i = d_i r` and the diagonal of the flat
+    metric at the coordinates of a chart."""
+    q = [np.asanyarray(c, dtype=float) for c in coords]
+    if system == "cartesian":
+        r = np.sqrt(sum(c**2 for c in q))
+        # the origin is a coordinate singularity of the radial covector; the excised
+        # interior is masked downstream, so leaving it NaN keeps it out of the arithmetic.
+        r_safe = np.where(r > 0.0, r, np.nan)
+        return r, tuple(c / r_safe for c in q), tuple(np.ones_like(r) for _ in q)
+    if len(q) != 3:
+        raise ValueError(f"the {system} chart takes its three coordinates, got {len(q)}")
+    if system == "cylindrical":
+        big_r, _, z = q
+        r = np.sqrt(big_r**2 + z**2)
+        r_safe = np.where(r > 0.0, r, np.nan)
+        zero, one = np.zeros_like(r), np.ones_like(r)
+        return r, (big_r / r_safe, zero, z / r_safe), (one, big_r**2 * one, one)
+    if system == "spherical":
+        r = q[0] * np.ones_like(q[1])
+        zero, one = np.zeros_like(r), np.ones_like(r)
+        return r, (one, zero, zero), (one, r**2, (r * np.sin(q[1])) ** 2)
+    raise ValueError(f"frames: unknown coordinate system {system!r}")
 
 
 def adm_decomposition(
-    spacetime: str, mass: float, coords: Sequence[Array]
+    spacetime: str, mass: float, coords: Sequence[Array], system: str = "cartesian"
 ) -> Adm:
-    """the lapse, shift and spatial metric of `spacetime` at cartesian `coords`.
+    """the lapse, shift and spatial metric of `spacetime` at the coordinates `coords` of
+    the chart `system`: cartesian (x, y, z), cylindrical (R, phi, z) or spherical
+    (r, theta, phi).
 
-    ingoing kerr-schild for a schwarzschild hole, in cartesian coordinates, is
-    `g = eta + H l l` with `H = 2M/r` and `l_mu = (1, x/r, y/r, z/r)`, giving
-    `alpha = 1/sqrt(1+H)`, `beta^i = H l^i/(1+H)` and `gamma_ij = delta_ij + H l_i l_j`.
+    ingoing kerr-schild for a schwarzschild hole is `g = eta + H l l` with `H = 2M/r`
+    and `l_mu = (1, d_i r)`, giving `alpha = 1/sqrt(1+H)`, `beta^i = H l^i/(1+H)` and
+    `gamma_ij = flat_ij + H l_i l_j`, with `l^i = l_i / flat_ii`.
     the chart is regular across `r = 2M`, which is what lets the grid carry the horizon."""
     if spacetime not in SUPPORTED:
-        raise ValueError(
+        raise UnsupportedSpacetime(
             f"frames: no ADM decomposition for spacetime {spacetime!r}; "
             f"supported: {', '.join(SUPPORTED)}. a kerr background needs the "
             "spin-dependent kerr-schild form, whose shift carries an azimuthal "
             "component this module does not build"
         )
-    r = np.sqrt(sum(np.asanyarray(c) ** 2 for c in coords))
-    # the origin is a coordinate singularity of the radial covector; the excised
-    # interior is masked downstream, so leaving it NaN keeps it out of the arithmetic.
-    r_safe = np.where(r > 0.0, r, np.nan)
-    l = tuple(np.asanyarray(c) / r_safe for c in coords)
+    r, l, flat = _chart_pieces(system, coords)
     if spacetime == "minkowski" or mass <= 0.0:
         zero = np.zeros_like(r)
         one = np.ones_like(r)
-        return Adm(one, tuple(zero for _ in coords), l, zero, one, r)
-    h = 2.0 * mass / r_safe
+        return Adm(one, tuple(zero for _ in l), l, zero, one, r, flat)
+    h = 2.0 * mass / np.where(r > 0.0, r, np.nan)
     alpha = 1.0 / np.sqrt(1.0 + h)
-    beta = tuple(h * li / (1.0 + h) for li in l)
-    return Adm(alpha, beta, l, h, 1.0 - h, r)
+    beta = tuple(h * li / fi / (1.0 + h) for li, fi in zip(l, flat))
+    return Adm(alpha, beta, l, h, 1.0 - h, r, flat)
 
 
-def _lower(v: Sequence[Array], adm: Adm) -> tuple[Array, ...]:
-    """`gamma_ij v^j` for the rank-one-plus-flat spatial metric."""
+def lower(v: Sequence[Array], adm: Adm) -> tuple[Array, ...]:
+    """the covariant components `gamma_ij v^j` of a stored contravariant vector."""
     vl = sum(vi * li for vi, li in zip(v, adm.l))
-    return tuple(vi + adm.h * li * vl for vi, li in zip(v, adm.l))
+    flat = adm.flat or tuple(1.0 for _ in adm.l)
+    return tuple(fi * vi + adm.h * li * vl for vi, li, fi in zip(v, adm.l, flat))
+
+
+def inner(a: Sequence[Array], b: Sequence[Array], adm: "Adm | None" = None) -> Array:
+    """the inner product of two stored vectors: `gamma_ij a^i b^j` on a curved
+    background, and the plain sum of products for the orthonormal components of a flat
+    one (`adm` None)."""
+    if adm is None:
+        return np.sum([a[ii] * b[ii] for ii in range(len(a))], axis=0)
+    return np.asanyarray(sum(ai * bi for ai, bi in zip(a, lower(b, adm))))
 
 
 def eulerian_lorentz(v: Sequence[Array], adm: Adm) -> Array:
     """the lorentz factor of the stored valencia velocity against the normal observer,
     `W = 1/sqrt(1 - gamma_ij v^i v^j)`. the spatial metric is what makes this differ from
     the flat expression: a radial velocity is stretched by `sqrt(1 + H)` in proper length."""
-    v_low = _lower(v, adm)
+    v_low = lower(v, adm)
     vsq = sum(a * b for a, b in zip(v, v_low))
     return np.asanyarray(1.0 / np.sqrt(np.maximum(1.0 - vsq, 1.0e-300)))
 

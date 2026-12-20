@@ -2,7 +2,17 @@
 # computation.py
 #
 # derived field computation for simulation data.
-# contains all physics calculations needed for post-processing.
+# - the closures and the physics formulas (lorentz factor, energy, momentum,
+#   magnetic pressure), each taking the spatial metric of a curved background
+# - create_computation_pipeline: the functions of the derived quantities and
+#   the table that declares, for each, the stored fields it reads and its basis
+# the chart of a checkpoint (grid axes, stored component order, coordinates,
+# flat operators) is in chart.py; the spatial metric and the observers of a
+# curved background are in frames.py.
+#
+# usage:
+#   pipeline = create_computation_pipeline(checkpoint)
+#   pmag = pipeline["pmag"].evaluate(level=0)
 # =============================================================================
 from dataclasses import dataclass
 from enum import Enum, IntEnum
@@ -11,7 +21,7 @@ from typing import Any, Callable, Sequence
 import numpy as np
 
 from ..types import Array
-from .chart import chart_of, coordinates, curl, divergence, embed, gradient
+from .chart import chart_of, coordinates, curl, divergence, embed, gradient, vector_slots
 from .io import MAGNETIC_COMPONENTS, Checkpoint
 
 ComputeFunc = Callable[[dict[str, Any]], Any]
@@ -45,9 +55,20 @@ class VectorMode(Enum):
 from simbi.reader import frames
 
 
-def _dot_product(a: Sequence[Array], b: Sequence[Array]) -> Array:
-    """dot product of two vector fields."""
-    return np.sum([a[ii] * b[ii] for ii in range(len(a))], axis=0)
+def _dot_product(
+    a: Sequence[Array], b: Sequence[Array], metric: "frames.Adm | None" = None
+) -> Array:
+    """inner product of two stored vector fields: the plain sum for the orthonormal
+    components of a flat background, gamma_ij a^i b^j with the spatial metric of a
+    curved one."""
+    return frames.inner(a, b, metric)
+
+
+def _norm_sq(v: Sequence[Array], metric: "frames.Adm | None" = None) -> Array:
+    """the squared norm of a stored vector field under the same inner product."""
+    if metric is None:
+        return sum(c**2 for c in v)
+    return frames.inner(v, v, metric)
 
 
 def _vector_dof(regime: str, ndim: int) -> int:
@@ -60,12 +81,15 @@ def _vector_dof(regime: str, ndim: int) -> int:
 
 
 def lorentz_factor(
-    velocity: Sequence[Array], regime: str, using_gamma_beta: bool = False
+    velocity: Sequence[Array],
+    regime: str,
+    using_gamma_beta: bool = False,
+    metric: "frames.Adm | None" = None,
 ) -> Array | float:
     """compute lorentz factor from velocity."""
     if regime in NEWTONIAN_REGIMES:
         return 1.0
-    vsquared = _dot_product(velocity, velocity)
+    vsquared = _dot_product(velocity, velocity, metric)
     if np.any(vsquared >= 1.0):
         raise ValueError("velocity exceeds speed of light")
 
@@ -78,7 +102,7 @@ def lorentz_factor(
 def four_velocity(
     velocity: Sequence[Array], regime: str, component: int
 ) -> Array:
-    """compute four-velocity component."""
+    """the lorentz factor times a stored velocity component, W v_i, on a flat background."""
     W = lorentz_factor(velocity, regime)
     return np.asarray(velocity[component] * W)
 
@@ -207,10 +231,13 @@ def sound_speed(rho: Array, pre: Array, eos: closure_t, regime: str) -> Array:
 
 
 def labframe_density(
-    rho: Array, velocity: Sequence[Array], regime: str
+    rho: Array,
+    velocity: Sequence[Array],
+    regime: str,
+    metric: "frames.Adm | None" = None,
 ) -> Array:
     """compute lab-frame density."""
-    return rho * lorentz_factor(velocity, regime)
+    return rho * lorentz_factor(velocity, regime, metric=metric)
 
 
 def labframe_energy_density(
@@ -220,13 +247,18 @@ def labframe_energy_density(
     bfield: Sequence[Array],
     eos: closure_t,
     regime: str = "newtonian",
+    metric: "frames.Adm | None" = None,
 ) -> Array:
-    """compute lab-frame energy density."""
+    """the energy density the normal observer measures, less the rest mass in the
+    relativistic regimes: tau = rho h W^2 - p - D, plus the field energy
+    B^2 - b^2 / 2 with b^2 = B^2 / W^2 + (v.B)^2 in rmhd. every inner product goes
+    through `metric` on a curved background. the conserved energy a curved run stores is
+    a different quantity, alpha tau + (alpha - 1) D - beta^i S_i."""
     if regime in ISOTHERMAL_REGIMES:
         raise FieldComputationError(
             f"'energy' is unavailable: the {regime} regime has no energy equation"
         )
-    vsq = sum(v**2 for v in vel)
+    vsq = _norm_sq(vel, metric)
 
     if regime in NEWTONIAN_REGIMES:
         gamma = _newtonian_gamma(eos)
@@ -244,8 +276,8 @@ def labframe_energy_density(
         return np.asarray(rho * W**2 * h - pre - rho * W)
 
     if regime == "rmhd":
-        bsq = sum(b**2 for b in bfield)
-        vdb = _dot_product(vel, bfield)
+        bsq = _norm_sq(bfield, metric)
+        vdb = _dot_product(vel, bfield, metric)
         return np.asarray(
             rho * W**2 * h - pre - rho * W + 0.5 * (bsq + vsq * bsq - vdb**2)
         )
@@ -298,24 +330,36 @@ def labframe_momentum(
 
 
 def magnetic_pressure(
-    bfields: Sequence[Array], velocity: Sequence[Array], regime: str
+    bfields: Sequence[Array],
+    velocity: Sequence[Array],
+    regime: str,
+    metric: "frames.Adm | None" = None,
 ) -> Array:
-    """compute magnetic pressure."""
-    bsq: Array = np.sum([b**2 for b in bfields], axis=0)
+    """the magnetic pressure: B^2 / 2 in the newtonian regimes and b^2 / 2 with
+    b^2 = B^2 / W^2 + (v.B)^2, the norm of the comoving field, in rmhd. B^2, v^2 and v.B
+    are inner products through `metric` on a curved background."""
+    if metric is None:
+        bsq: Array = np.sum([b**2 for b in bfields], axis=0)
+    else:
+        bsq = _norm_sq(bfields, metric)
     if regime == "rmhd":
-        W = 1.0 / np.sqrt(1.0 - _dot_product(velocity, velocity))
-        vdb = _dot_product(velocity, bfields)
+        W = 1.0 / np.sqrt(1.0 - _dot_product(velocity, velocity, metric))
+        vdb = _dot_product(velocity, bfields, metric)
         bsq = bsq / W**2 + vdb**2
     return 0.5 * bsq
 
 
 def total_pressure(
-    pre: Array, bfields: Sequence[Array], velocity: Sequence[Array], regime: str
+    pre: Array,
+    bfields: Sequence[Array],
+    velocity: Sequence[Array],
+    regime: str,
+    metric: "frames.Adm | None" = None,
 ) -> Array:
     """compute total pressure (gas + magnetic)."""
     if "mhd" not in regime:
         return pre
-    return pre + magnetic_pressure(bfields, velocity, regime)
+    return pre + magnetic_pressure(bfields, velocity, regime, metric)
 
 
 def enthalpy_density(
@@ -325,6 +369,7 @@ def enthalpy_density(
     velocity: Sequence[Array],
     eos: closure_t,
     regime: str = "newtonian",
+    metric: "frames.Adm | None" = None,
 ) -> Array:
     """compute enthalpy density."""
     if regime in NEWTONIAN_REGIMES:
@@ -334,13 +379,41 @@ def enthalpy_density(
     elif regime == "rmhd":
         return rho * _enthalpy(
             rho, pre, eos, regime
-        ) + 2.0 * magnetic_pressure(bfields, velocity, regime)
+        ) + 2.0 * magnetic_pressure(bfields, velocity, regime, metric)
     raise NotImplementedError(f"regime '{regime}' not implemented")
 
 
-def magnetization(rho: Array, bfields: Sequence[Array]) -> Array:
-    """compute magnetization sigma = b^2 / rho."""
-    return np.asarray(_dot_product(bfields, bfields) / rho)
+def magnetization(
+    rho: Array, bfields: Sequence[Array], metric: "frames.Adm | None" = None
+) -> Array:
+    """the magnetization B^2 / rho of the field the normal observer measures."""
+    return np.asarray(_dot_product(bfields, bfields, metric) / rho)
+
+
+def valencia_momentum(
+    rho: Array,
+    pre: Array,
+    vel: Sequence[Array],
+    bfield: Sequence[Array],
+    eos: closure_t,
+    regime: str,
+    metric: "frames.Adm",
+) -> list[Array]:
+    """the covariant momentum density of a relativistic gas on a curved background, in
+    coordinate order: S_i = rho h W^2 v_i, and S_i = (rho h W^2 + B^2) v_i - (v.B) B_i
+    in rmhd, with v_i = gamma_ij v^j and B_i = gamma_ij B^j. `vel` and `bfield` hold the
+    three stored contravariant components. this is the momentum a curved run conserves."""
+    W = lorentz_factor(vel, regime, metric=metric)
+    inertia = rho * eos.specific_enthalpy(rho, pre) * W**2
+    v_low = frames.lower(vel, metric)
+    if regime == "rhd":
+        return [np.asarray(inertia * v) for v in v_low]
+    if regime == "rmhd":
+        bsq = _norm_sq(bfield, metric)
+        vdb = _dot_product(vel, bfield, metric)
+        b_low = frames.lower(bfield, metric)
+        return [np.asarray((inertia + bsq) * v - vdb * b) for v, b in zip(v_low, b_low)]
+    raise NotImplementedError(f"regime '{regime}' has no curved background")
 
 
 # =============================================================================
@@ -355,7 +428,8 @@ MAGNETIC = "magnetic"
 
 # reads scalars and stored components as they are: every chart, every background
 SCALAR = "scalar"
-# sums of products of stored vector components: every chart
+# inner products of stored vectors through `dot`: every chart, and the backgrounds
+# frames.py builds a metric for
 CONTRACTION = "contraction"
 # a component of a relativistic four-vector in the stored basis: flat backgrounds
 FLAT_COMPONENT = "flat component"
@@ -365,6 +439,10 @@ CHART = "chart"
 # the velocity-gradient tensor in cartesian components: the cartesian chart on a flat
 # background
 CARTESIAN = "cartesian"
+
+# the point of each cell at which a curved run evaluates its metric: the volume centroid
+# for the magnetized gas and the midpoint for the gas
+METRIC_SAMPLE = {"rmhd": "centroid", "rhd": "midpoint"}
 
 
 @dataclass(frozen=True)
@@ -423,9 +501,19 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
     # level context object passed into compute functions.
     # it behaves like a mapping for field access and exposes mesh as attribute.
     class level_context_t:
-        def __init__(self, fields: dict[str, Array], mesh):
+        def __init__(self, fields: dict[str, Array], mesh, metric_factory):
             self._fields = fields
             self.mesh = mesh
+            self._metric_factory = metric_factory
+            self._metric: Any = None
+
+        @property
+        def metric(self) -> "frames.Adm | None":
+            """the spatial metric at the cells of this level on a curved background;
+            None on a flat one, whose stored components are orthonormal."""
+            if curved and self._metric is None:
+                self._metric = self._metric_factory()
+            return self._metric
 
         def __getitem__(self, key: str) -> Array:
             return self._fields[key]
@@ -475,7 +563,9 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
                 f"derived field '{spec.name}' is defined on a flat background; this"
                 f" checkpoint is on {spacetime}, where {reason}"
             )
-        if spec.basis in (CHART, CARTESIAN) and chart is None:
+        if spec.basis in (CHART, CARTESIAN, CONTRACTION) and chart is None and (
+            curved or spec.basis != CONTRACTION
+        ):
             return (
                 f"derived field '{spec.name}' needs the coordinate of each grid axis; this"
                 f" two-axis cylindrical checkpoint records no plane (metadata attribute"
@@ -583,8 +673,22 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
                 if name not in mapping:
                     raise missing(name, None)
 
+            def metric_factory() -> "frames.Adm":
+                sample = METRIC_SAMPLE.get(regime, "midpoint")
+                try:
+                    return frames.adm_decomposition(
+                        spacetime, mass, coordinates(chart, mesh, sample), system=chart.system
+                    )
+                except frames.UnsupportedSpacetime as exc:
+                    raise FieldComputationError(
+                        f"derived field '{self._name}' contracts stored vectors with the"
+                        f" spatial metric, which this reader builds for"
+                        f" {', '.join(frames.SUPPORTED)}; this checkpoint is on {spacetime},"
+                        f" whose spin-dependent spatial metric and shift it does not build"
+                    ) from exc
+
             # provide context to compute function
-            ctx = level_context_t(mapping, mesh)
+            ctx = level_context_t(mapping, mesh, metric_factory)
             try:
                 result = self._func(ctx)
             except KeyError as exc:
@@ -595,13 +699,16 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
     # stored vectors
     # -------------------------------------------------------------------------
     def get_velocities(fields: dict[str, Array]) -> list[Array]:
-        """the stored velocity in stored order. a magnetized gas stores three components
-        on every grid and a gas one per grid axis, or three where it carries the
-        azimuthal momentum of an axisymmetric plane."""
+        """the stored velocity. a magnetized gas stores three components on every grid
+        and a gas one per grid axis, or three where it carries the azimuthal momentum of
+        an axisymmetric plane. on a flat background the list is the stored components in
+        stored order; on a curved one it is three components in coordinate order, zero
+        where none is stored, ready for the metric."""
         count = _vector_dof(regime, ndim)
         while count < 3 and f"v{count + 1}" in fields:
             count += 1
-        return [fields[f"v{ii}"] for ii in range(1, count + 1)]
+        stored = [fields[f"v{ii}"] for ii in range(1, count + 1)]
+        return embed(chart, stored) if curved else stored
 
     def get_b_fields(fields: dict[str, Array]) -> list[Array]:
         """
@@ -631,9 +738,27 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
         """the magnetic vector where the quantity reads it, and no field where it does not."""
         return get_b_fields(fields) if needed else []
 
+    def dot(fields: Any, a: Sequence[Array], b: Sequence[Array]) -> Array:
+        """the inner product of two stored vectors of this level: the plain sum on a flat
+        background, gamma_ij a^i b^j on a curved one."""
+        return _dot_product(a, b, fields.metric)
+
     def momentum(fields: Any) -> Array | list[Array]:
         """the momentum density in stored component order: rho v in the newtonian
-        regimes and the relativistic S."""
+        regimes, the relativistic S on a flat background, and the covariant S_i of
+        `valencia_momentum` on a curved one."""
+        if curved:
+            s3 = valencia_momentum(
+                fields["rho"],
+                fields["p"],
+                get_velocities(fields),
+                get_b_fields_of(regime == "rmhd", fields),
+                eos,
+                regime,
+                fields.metric,
+            )
+            count = sum(f"v{ii}" in fields for ii in (1, 2, 3))
+            return [s3[slot] for slot in vector_slots(chart, count)]
         return labframe_momentum(
             fields["rho"],
             fields["p"],
@@ -653,19 +778,22 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
     # scalars and contractions
     # -------------------------------------------------------------------------
     def compute_W(fields: dict[str, Array]) -> Array | float:
-        return lorentz_factor(get_velocities(fields), regime)
+        return lorentz_factor(get_velocities(fields), regime, metric=fields.metric)
 
     def compute_D(fields: dict[str, Array]) -> Array:
         return fields["rho"] * compute_W(fields)
 
     def compute_velocity_magnitude(fields: dict[str, Array]) -> Array:
         """the speed against the normal observer, sqrt(v.v)."""
-        return np.sqrt(sum(v**2 for v in get_velocities(fields)))
+        vel = get_velocities(fields)
+        if fields.metric is None:
+            return np.sqrt(sum(v**2 for v in vel))
+        return np.sqrt(dot(fields, vel, vel))
 
     def compute_four_velocity_magnitude(fields: dict[str, Array]) -> Array:
         """W |v|, the norm of the spatial part of the four-velocity in the frame of the
         normal observer."""
-        if ndim == 1:
+        if ndim == 1 and not curved:
             return four_velocity(get_velocities(fields), regime, 0)
         return compute_velocity_magnitude(fields) * compute_W(fields)
 
@@ -722,6 +850,7 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
             get_b_fields_of(regime in ("nmhd", "rmhd"), fields),
             eos,
             regime,
+            fields.metric,
         )
 
     def compute_enthalpy(fields: dict[str, Array]) -> Array | float:
@@ -735,10 +864,11 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
             get_velocities(fields),
             eos,
             regime,
+            fields.metric,
         )
 
     def compute_magnetization(fields: dict[str, Array]) -> Array:
-        return magnetization(fields["rho"], get_b_fields(fields))
+        return magnetization(fields["rho"], get_b_fields(fields), fields.metric)
 
     def compute_total_pressure(fields: dict[str, Array]) -> Array:
         return total_pressure(
@@ -746,18 +876,19 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
             get_b_fields_of("mhd" in regime, fields),
             get_velocities(fields),
             regime,
+            fields.metric,
         )
 
     def compute_magnetic_pressure(fields: dict[str, Array]) -> Array:
         return magnetic_pressure(
-            get_b_fields(fields), get_velocities(fields), regime
+            get_b_fields(fields), get_velocities(fields), regime, fields.metric
         )
 
     def compute_magnetic_energy(fields: dict[str, Array]) -> Array:
         """lab-frame magnetic energy density 1/2 |B|^2 (cell-centered B). distinct from `pmag`,
         which carries the relativistic (comoving) magnetic pressure for rmhd."""
         b = get_b_fields(fields)
-        return np.asarray(0.5 * _dot_product(b, b))
+        return np.asarray(0.5 * dot(fields, b, b))
 
     def compute_mach_number(fields: dict[str, Array]) -> Array:
         """the speed against the normal observer over the sound speed."""
@@ -776,8 +907,7 @@ def create_computation_pipeline(data: Checkpoint) -> dict[str, Any]:
         observer exists. identical to `mach` on a flat background."""
         if not curved or mass <= 0.0:
             return compute_mach_number(fields)
-        coords = _broadcast_cell_centers(getattr(fields, "mesh"), ndim)
-        adm = frames.adm_decomposition(spacetime, mass, coords)
+        adm = fields.metric
         ut, ui = frames.four_velocity_from_valencia(get_velocities(fields), adm)
         speed = frames.speed_from_lorentz(frames.static_lorentz(ut, ui, adm))
         cs = sound_speed(fields["rho"], fields["p"], eos, regime)
