@@ -11,7 +11,8 @@
 #      convention gate: it fails loudly if the stored velocity is mis-interpreted
 #      (orthonormal vs contravariant), which only shows up near the horizon.
 # the checkpoint entry points read synthetic checkpoints through SimData;
-# test_gr_accretion_checkpoints.py holds their velocity cases.
+# test_gr_accretion_checkpoints.py holds their layout, velocity and certificate
+# cases.
 # =============================================================================
 
 import math
@@ -288,7 +289,7 @@ def test_ring_accretion_from_checkpoint_wrapper(tmp_path):
 
     # a spherical-chart checkpoint must be rejected (the ring form is cartesian-only).
     sph = _line_checkpoint(tmp_path, (2.5, 50.0), 8, np.ones(8), -0.1 * np.ones(8), "schwarzschild_ks", mass)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="two-axis cartesian kerr-schild slice"):
         ring_accretion_from_checkpoint(sph)
 
 

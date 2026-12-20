@@ -12,7 +12,11 @@
 #   Mdot = -4 pi r_c^2 rho u^r on a line: the metric sample and the quadrature
 #   are separate, each asserted on its own
 # - a stored component the layout names and the file lacks fails by name
-# - the ring reducer carries the velocity component across its slice
+# - layouts: the spherical reducer takes (r) or (r, theta) on a spherical
+#   chart, the ring reducer a two-axis cartesian slice; every other layout is
+#   refused before a field is read or interpolated
+# - certificates: finite radii inside the grid, two or more shells, each
+#   selected once, with the requested and the actual radii reported
 # =============================================================================
 
 import numpy as np
@@ -25,8 +29,10 @@ from simbi.reader.gr_accretion import (
     accretion_from_checkpoint,
     cartesian_ks_u_xy,
     radial_mass_current,
+    rex_invariance,
     ring_accretion_from_checkpoint,
     ring_accretion_rate,
+    shell_accretion,
 )
 from simbi.reader.io import read_checkpoint
 from simbi.reader.tests.analytic_checkpoint import grid, write_state
@@ -245,13 +251,192 @@ def test_a_contradicted_velocity_layout_fails_with_the_names_found(tmp_path):
 
 
 # -----------------------------------------------------------------------------
-# the ring reducer
+# layouts
+# -----------------------------------------------------------------------------
+def cartesian_box(tmp_path, cells, name="box.h5"):
+    half = 8.0
+    shape = cells[::-1]
+    fields = {"rho": varying(shape, 1.0, 1), "p": 0.1, "v1": 0.01, "v2": -0.01, "v3": 0.02}
+    path = write_state(
+        tmp_path, "rhd", "cartesian", [(-half, half)] * 3, cells, fields,
+        spacetime="schwarzschild_ks", mass=MASS, gamma=GAMMA, name=name,
+    )
+    return load(path)
+
+
+@pytest.mark.parametrize("n_phi, cells", [(256, (8, 8, 8)), (8, (8, 8, 8)), (12, (12, 10, 8))])
+def test_the_ring_reducer_refuses_a_box_on_three_axes(tmp_path, n_phi, cells):
+    # the sample count equal to the leading array dimension broadcasts against the
+    # stored arrays; the refusal comes from the layout, before any field is read
+    data = cartesian_box(tmp_path, cells)
+    assert data.get_field("rho").shape == cells[::-1]
+    with pytest.raises(ValueError, match=r"two-axis cartesian kerr-schild slice \(x, y\).*grid axes=3"):
+        ring_accretion_from_checkpoint(data, n_phi=n_phi)
+    with pytest.raises(ValueError, match=r"two-axis cartesian kerr-schild slice \(x, y\).*grid axes=3"):
+        ring_accretion_from_checkpoint(data, n_phi=n_phi, radii=[2.5, 3.5])
+
+
+def test_the_ring_arrays_are_a_two_axis_slice():
+    centers = (np.arange(8) + 0.5) * 2.0 - 8.0
+    cube = np.ones((8, 8, 8))
+    with pytest.raises(ValueError, match=r"rho has shape \(8, 8, 8\).*two-axis cartesian slice"):
+        ring_accretion_rate(cube, cube, cube, centers, centers, MASS, [2.5, 3.5], n_phi=8)
+    square = np.ones((8, 8))
+    with pytest.raises(ValueError, match=r"v_y has shape \(8, 8, 8\)"):
+        ring_accretion_rate(square, square, cube, centers, centers, MASS, [2.5, 3.5], n_phi=8)
+
+
+def test_the_spherical_reducer_refuses_other_charts_and_three_axes(tmp_path):
+    cells = (7, 5)
+    fields = {"rho": 1.0, "p": 0.1, "v1": -0.1, "v2": 0.01, "v3": 0.02}
+    cylindrical = write_state(
+        tmp_path, "rhd", "cylindrical", [(4.0, 10.0), (-3.0, 3.0)], cells, fields,
+        cyl_plane="rz", spacetime="schwarzschild_ks", mass=MASS, gamma=GAMMA, name="cyl.h5",
+    )
+    for reducer in (accretion_from_checkpoint, radial_mass_current):
+        with pytest.raises(ValueError, match=r"spherical checkpoint on \(r\) or \(r, theta\).*coords=cylindrical, grid axes=2"):
+            reducer(load(cylindrical))
+    with pytest.raises(ValueError, match=r"spherical checkpoint on \(r\) or \(r, theta\).*coords=cartesian, grid axes=3"):
+        accretion_from_checkpoint(cartesian_box(tmp_path, (8, 8, 8)))
+    shell = write_state(
+        tmp_path, "rhd", "spherical", [BOUNDS_R, BOUNDS_THETA, (0.0, 2.0 * np.pi)], (6, 5, 4), fields,
+        spacetime="schwarzschild_ks", mass=MASS, gamma=GAMMA, name="shell.h5",
+    )
+    with pytest.raises(ValueError, match=r"coords=spherical, grid axes=3"):
+        accretion_from_checkpoint(load(shell))
+
+
+def test_a_kerr_checkpoint_stays_outside_the_reducers(tmp_path):
+    cells = (12, 10)
+    fields = {"rho": 1.0, "p": 0.1, "v1": -0.1, "v2": 0.02, "v3": 0.001}
+    path = write_state(
+        tmp_path, "rhd", "spherical", [BOUNDS_R, BOUNDS_THETA], cells, fields,
+        spacetime="kerr_ks", mass=MASS, spin=0.5, gamma=GAMMA,
+    )
+    with pytest.raises(ValueError, match="chart 'kerr_ks' unsupported"):
+        accretion_from_checkpoint(load(path))
+    with pytest.raises(ValueError, match="two-axis cartesian kerr-schild slice"):
+        ring_accretion_from_checkpoint(load(path))
+
+
+# -----------------------------------------------------------------------------
+# certificates
+# -----------------------------------------------------------------------------
+def test_a_certificate_reports_requested_and_actual_radii(tmp_path):
+    data, _, edges = line(tmp_path, "rhd", (-0.1,))
+    centroid = centroid_r(edges)
+    mdot, cert = accretion_from_checkpoint(data, radii=[4.0, 6.1, 8.9])
+    assert cert["requested_radii"] == [4.0, 6.1, 8.9]
+    shells = [int(np.argmin(np.abs(centroid - radius))) for radius in (4.0, 6.1, 8.9)]
+    assert cert["actual_radii"] == [float(centroid[shell]) for shell in shells]
+    assert list(cert["samples"].values()) == [float(mdot[shell]) for shell in shells]
+    # each actual radius is the centroid of the cell that holds the requested one
+    for requested, shell in zip(cert["requested_radii"], shells):
+        assert edges[shell] <= requested <= edges[shell + 1]
+    values = np.array(list(cert["samples"].values()))
+    assert cert["relative_spread"] == (values.max() - values.min()) / abs(values.mean())
+    # the default request selects four shells, each once
+    _, default = accretion_from_checkpoint(data)
+    assert len(set(default["actual_radii"])) == 4 and default["requested_radii"] == default["actual_radii"]
+
+
+@pytest.mark.parametrize(
+    "radii, pattern",
+    [
+        ([20.0, 25.0, 30.0], r"extraction radius 20.0 lies outside the measurable domain \[3.0, 9.0\]"),
+        ([4.0, 9.5], r"extraction radius 9.5 lies outside the measurable domain"),
+        ([2.9, 5.0], r"extraction radius 2.9 lies outside the measurable domain"),
+        ([5.001, 5.002, 5.003], r"extraction radii 5.001 and 5.002 select the same shell"),
+        ([4.0, 6.0, 4.01], r"extraction radii 4.0 and 4.01 select the same shell"),
+        ([4.0, np.nan], r"extraction radius nan is not finite"),
+        ([np.inf, 5.0], r"extraction radius inf is not finite"),
+        ([5.0], r"compares two or more shells"),
+        ([], r"compares two or more shells"),
+    ],
+)
+def test_a_request_without_two_independent_shells_inside_the_grid_is_refused(tmp_path, radii, pattern):
+    data, fields, edges = line(tmp_path, "rhd", (-0.1,))
+    with pytest.raises(ValueError, match=pattern):
+        accretion_from_checkpoint(data, radii=radii)
+    with pytest.raises(ValueError, match=pattern):
+        shell_accretion(fields["rho"], [fields["v1"]], edges, None, MASS, "schwarzschild_ks", radii=radii)
+
+
+def test_duplicate_shells_gave_a_zero_spread_before():
+    # the premise of the refusal: three radii inside one cell select one shell, whose
+    # spread against itself is zero whatever the flow
+    r = np.linspace(3.2, 8.8, 16)
+    mdot = 100.0 * r
+    shells = {int(np.argmin(np.abs(r - radius))) for radius in (5.001, 5.002, 5.003)}
+    assert len(shells) == 1
+    assert (mdot.max() - mdot.min()) / mdot.mean() > 0.9
+    with pytest.raises(ValueError, match="select the same shell"):
+        rex_invariance(mdot, r, [5.001, 5.002, 5.003])
+
+
+def test_a_grid_of_one_shell_has_no_default_certificate(tmp_path):
+    data, _, _ = line(tmp_path, "rhd", (-0.1,), cells=1)
+    with pytest.raises(ValueError, match="compares two or more shells"):
+        accretion_from_checkpoint(data)
+    # three shells give three default radii, each once
+    data, _, _ = line(tmp_path, "rhd", (-0.1,), cells=3, name="three.h5")
+    _, cert = accretion_from_checkpoint(data)
+    assert len(cert["actual_radii"]) == len(set(cert["actual_radii"])) >= 2
+
+
+# -----------------------------------------------------------------------------
+# rings
 # -----------------------------------------------------------------------------
 def slice_fields(n=64, half=8.0):
     centers = (np.arange(n) + 0.5) * (2.0 * half / n) - half
     x, y = centers[None, :], centers[:, None]
     r = np.sqrt(x * x + y * y)
     return centers, {"rho": 1.0 + 0.1 * np.cos(x) * np.cos(y), "v1": -0.1 * x / r, "v2": -0.1 * y / r}
+
+
+@pytest.mark.parametrize(
+    "radii, pattern",
+    [
+        ([5.0, 6.5, 10.0, 20.0], r"ring of radius 10.0 leaves the cell centers.*largest ring about the origin has radius 7.875"),
+        ([5.0, 7.9], r"ring of radius 7.9 leaves the cell centers"),
+        ([5.0, np.nan], r"ring radius nan is not finite and positive"),
+        ([np.inf, 5.0], r"ring radius inf is not finite and positive"),
+        ([0.0, 5.0], r"ring radius 0.0 is not finite and positive"),
+        ([-3.0, 5.0], r"ring radius -3.0 is not finite and positive"),
+    ],
+)
+def test_a_ring_outside_the_cell_centers_is_refused(tmp_path, radii, pattern):
+    centers, fields = slice_fields()
+    with pytest.raises(ValueError, match=pattern):
+        ring_accretion_rate(fields["rho"], fields["v1"], fields["v2"], centers, centers, MASS, radii)
+    path = write_state(
+        tmp_path, "rhd", "cartesian", [(-8.0, 8.0)] * 2, (64, 64), {**fields, "p": 0.1},
+        spacetime="schwarzschild_ks", mass=MASS, gamma=GAMMA,
+    )
+    with pytest.raises(ValueError, match=pattern):
+        ring_accretion_from_checkpoint(load(path), radii=radii)
+
+
+def test_the_largest_ring_is_sampled_and_duplicate_rings_are_refused(tmp_path):
+    centers, fields = slice_fields()
+    path = write_state(
+        tmp_path, "rhd", "cartesian", [(-8.0, 8.0)] * 2, (64, 64), {**fields, "p": 0.1},
+        spacetime="schwarzschild_ks", mass=MASS, gamma=GAMMA,
+    )
+    data = load(path)
+    mdot, cert = ring_accretion_from_checkpoint(data, radii=[3.0, 7.875])
+    assert np.all(np.isfinite(mdot)) and cert["requested_radii"] == cert["actual_radii"] == [3.0, 7.875]
+    with pytest.raises(ValueError, match="extraction radii 3.0 and 3.0 select the same shell"):
+        ring_accretion_from_checkpoint(data, radii=[3.0, 3.0, 5.0])
+    with pytest.raises(ValueError, match="compares two or more shells"):
+        ring_accretion_from_checkpoint(data, radii=[3.0])
+    # the default rings of a box whose half width is below three horizon radii leave it
+    small = write_state(
+        tmp_path, "rhd", "cartesian", [(-2.5, 2.5)] * 2, (64, 64), {**fields, "p": 0.1},
+        spacetime="schwarzschild_ks", mass=MASS, gamma=GAMMA, name="small.h5",
+    )
+    with pytest.raises(ValueError, match="leaves the cell centers"):
+        ring_accretion_from_checkpoint(load(small))
 
 
 def test_the_ring_lorentz_factor_carries_the_velocity_across_the_slice(tmp_path):

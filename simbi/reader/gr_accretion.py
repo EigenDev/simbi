@@ -27,9 +27,17 @@
 #   the areal schwarzschild chart, in which analytic solutions are stated. both
 #   have sqrt(-g) = r^2 sin(theta). kerr has its own area element and frame
 #   dragging and is refused.
+# - the spherical reducer takes a spherical checkpoint on (r) or (r, theta); the
+#   ring reducer takes a two-axis cartesian slice (x, y) through the hole and
+#   measures a flux per unit length of z. a checkpoint on three grid axes has no
+#   reducer here.
+# - a certificate states the radii asked for and the radii of the shells used.
+#   every radius is finite and inside the grid, and the request selects two or
+#   more shells, each once.
 #
 # usage:
 #   mdot, cert = accretion_from_checkpoint(read_simulation("sph.h5"), radii=[4, 6, 8])
+#   cert["requested_radii"], cert["actual_radii"], cert["relative_spread"]
 #   mdot, cert = ring_accretion_from_checkpoint(read_simulation("slice.h5"))
 #   ledger = horizon_ledger("box.h5")
 # =============================================================================
@@ -167,9 +175,10 @@ def _radial_centroids(x1v: Array) -> Array:
 
 
 def _default_radii(r: Array, n: int = 4) -> list[float]:
-    """n sample radii spanning the interior, biased off the boundary cells."""
+    """up to n shell radii spanning the interior, biased off the boundary cells, each
+    shell once."""
     idx = np.linspace(0.1, 0.9, n) * (len(r) - 1)
-    return [float(r[int(round(ii))]) for ii in idx]
+    return [float(r[ii]) for ii in sorted({int(round(value)) for value in idx})]
 
 
 def shell_accretion(
@@ -206,21 +215,28 @@ def shell_accretion(
         raise NotImplementedError(
             f"shell_accretion: {rho.ndim}D reduction not supported (1D/2D only)"
         )
-    cert = rex_invariance(mdot, r, list(radii) if radii is not None else _default_radii(r))
+    cert = rex_invariance(
+        mdot, r, list(radii) if radii is not None else _default_radii(r), domain=(x1v[0], x1v[-1])
+    )
     return mdot, cert
 
 
 def _spherical_background(
     data: Any, mass: float | None, spacetime: str | None, who: str
 ) -> tuple[str, float]:
-    """the chart and mass of a checkpoint, from its metadata or the overrides; any other
-    background is refused by name."""
+    """the chart and mass of a spherical checkpoint on (r) or (r, theta), from its
+    metadata or the overrides; any other layout or background is refused by name."""
     meta = data.metadata
     chart = spacetime if spacetime is not None else meta.spacetime
     if chart not in _SUPPORTED_CHARTS:
         raise ValueError(
             f"{who}: chart '{chart}' unsupported; the certificate needs a diagonal GR"
             f" chart {_SUPPORTED_CHARTS}"
+        )
+    if meta.coord_system != "spherical" or meta.dimensions not in (1, 2):
+        raise ValueError(
+            f"{who}: needs a spherical checkpoint on (r) or (r, theta); got"
+            f" (coords={meta.coord_system}, grid axes={meta.dimensions})"
         )
     bh_mass = float(mass if mass is not None else meta.schwarzschild_mass)
     _require_mass(bh_mass, who)
@@ -248,7 +264,8 @@ def accretion_from_checkpoint(
     spacetime: str | None = None,
     radii: Sequence[float] | None = None,
 ) -> tuple[Array, dict[str, Any]]:
-    """the accretion certificate from an opened spherical checkpoint (`SimData`). the chart and black-hole mass default to the metadata; pass them for
+    """the accretion certificate from an opened spherical checkpoint (`SimData`) on (r)
+    or (r, theta). the chart and black-hole mass default to the metadata; pass them for
     a checkpoint that records none. the current is `radial_mass_current`; the area is
     taken at the volume-centroid radius of each radial cell and the midpoint of each
     polar cell."""
@@ -262,7 +279,9 @@ def accretion_from_checkpoint(
         x2v = np.asarray(mesh.x2v, dtype=float)
         # storage (ntheta, nr) -> reducer (nr, ntheta)
         mdot = shell_integral(current.T, r, 0.5 * (x2v[:-1] + x2v[1:]), np.diff(x2v))
-    cert = rex_invariance(mdot, r, list(radii) if radii is not None else _default_radii(r))
+    cert = rex_invariance(
+        mdot, r, list(radii) if radii is not None else _default_radii(r), domain=(x1v[0], x1v[-1])
+    )
     return mdot, cert
 
 
@@ -323,13 +342,32 @@ def ring_accretion_rate(
     the second form uses alpha sqrt(gamma) = 1 of the kerr-schild chart and
     n_i dl = x_i dphi on a coordinate circle. fields are sampled onto each ring by
     bilinear interpolation between the cell centers (`xc`/`yc` the axis coordinates,
-    storage (ny, nx) with x fastest). in steady state the continuity equation makes the
-    result the same for every ring outside the horizon."""
+    storage (ny, nx) with x fastest), so every ring lies inside the rectangle of cell
+    centers; a ring that leaves it, a radius that is not finite and positive, and a
+    field that is not a two-axis array on that grid are refused. in steady state the
+    continuity equation makes the result the same for every ring outside the horizon."""
     rho = np.asarray(rho, dtype=float)
     xc, yc = np.asarray(xc, dtype=float), np.asarray(yc, dtype=float)
     fields = {"rho": rho, "v_x": np.asarray(v_x, dtype=float), "v_y": np.asarray(v_y, dtype=float)}
     if v_z is not None:
         fields["v_z"] = np.asarray(v_z, dtype=float)
+    for name, field in fields.items():
+        if field.shape != (len(yc), len(xc)):
+            raise ValueError(
+                f"ring_accretion_rate: {name} has shape {field.shape}; the ring reducer"
+                f" takes a two-axis cartesian slice of shape (ny, nx) = {(len(yc), len(xc))}"
+            )
+    radii = np.asarray(list(radii), dtype=float)
+    reach = float(min(-xc[0], xc[-1], -yc[0], yc[-1]))
+    for r_ex in radii:
+        if not (np.isfinite(r_ex) and r_ex > 0.0):
+            raise ValueError(f"ring_accretion_rate: ring radius {r_ex} is not finite and positive")
+        if r_ex > reach:
+            raise ValueError(
+                f"ring_accretion_rate: the ring of radius {r_ex} leaves the cell centers"
+                f" of the grid, x in [{xc[0]}, {xc[-1]}], y in [{yc[0]}, {yc[-1]}];"
+                f" the largest ring about the origin has radius {reach}"
+            )
     phi = (np.arange(n_phi) + 0.5) * (2.0 * np.pi / n_phi)
     dphi = 2.0 * np.pi / n_phi
     out = np.empty(len(radii))
@@ -349,15 +387,18 @@ def ring_accretion_from_checkpoint(
     radii: Sequence[float] | None = None,
     n_phi: int = 256,
 ) -> tuple[Array, dict[str, Any]]:
-    """the ring fluxes of an opened cartesian kerr-schild checkpoint (`SimData`), the
-    slice (x, y) through the hole: fluxes per unit length of z at `radii` (default: four
-    radii between the horizon and half the domain edge) and the r_ex-invariance summary.
-    a checkpoint on another chart or background is refused."""
+    """the ring fluxes of an opened two-axis cartesian kerr-schild checkpoint
+    (`SimData`), the slice (x, y) through the hole: fluxes per unit length of z at
+    `radii` (default: four radii between the horizon and half the domain edge) and the
+    r_ex-invariance summary. a checkpoint on any other chart, background or number of
+    grid axes is refused before a field is read; a box on three axes has a sphere for
+    its extraction surface, which this reducer does not integrate."""
     meta = data.metadata
-    if meta.spacetime != "schwarzschild_ks" or meta.coord_system != "cartesian":
+    if meta.spacetime != "schwarzschild_ks" or meta.coord_system != "cartesian" or meta.dimensions != 2:
         raise ValueError(
-            "ring_accretion_from_checkpoint: needs the cartesian kerr-schild slice; "
-            f"got (coords={meta.coord_system}, spacetime={meta.spacetime})"
+            "ring_accretion_from_checkpoint: needs a two-axis cartesian kerr-schild slice"
+            f" (x, y); got (coords={meta.coord_system}, spacetime={meta.spacetime},"
+            f" grid axes={meta.dimensions})"
         )
     bh_mass = float(mass if mass is not None else meta.schwarzschild_mass)
     _require_mass(bh_mass, "ring_accretion_from_checkpoint")
@@ -379,19 +420,59 @@ def ring_accretion_from_checkpoint(
     return mdot, cert
 
 
-def rex_invariance(mdot: Array, r: Array, radii: Sequence[float]) -> dict[str, Any]:
-    """the certificate: sample Mdot at `radii`, report the relative spread. a
-    well-posed steady flow has a spread near truncation error. `mdot`/`r` are the
-    per-shell arrays from `accretion_rate`."""
+def rex_invariance(
+    mdot: Array,
+    r: Array,
+    radii: Sequence[float],
+    *,
+    domain: tuple[float, float] | None = None,
+) -> dict[str, Any]:
+    """the certificate: the rate at the shell nearest each requested radius and the
+    relative spread between them. a well-posed steady flow has a spread near truncation
+    error. `mdot`/`r` are the per-shell arrays from `accretion_rate`.
+
+    `domain` is the radial extent a request may fall in, the first to the last shell
+    radius where none is given. a radius that is not finite or lies outside it, two
+    radii that select one shell, and a request that leaves fewer than two shells are
+    refused: a certificate holds two or more independent samples. the result states the
+    requested radii beside the radii of the shells used (`actual_radii`), in the order
+    of the request."""
     r = np.asarray(r, dtype=float)
-    samples = {}
-    for r_ex in radii:
-        idx = int(np.argmin(np.abs(r - r_ex)))
-        samples[float(r[idx])] = float(mdot[idx])
-    vals = np.array(list(samples.values()))
+    mdot = np.asarray(mdot, dtype=float)
+    requested = [float(value) for value in radii]
+    lo, hi = (float(np.min(r)), float(np.max(r))) if domain is None else (float(domain[0]), float(domain[1]))
+    for r_ex in requested:
+        if not np.isfinite(r_ex):
+            raise ValueError(f"rex_invariance: extraction radius {r_ex} is not finite; requested {requested}")
+        if not lo <= r_ex <= hi:
+            raise ValueError(
+                f"rex_invariance: extraction radius {r_ex} lies outside the measurable"
+                f" domain [{lo}, {hi}]; requested {requested}"
+            )
+    shells = [int(np.argmin(np.abs(r - r_ex))) for r_ex in requested]
+    for position, shell in enumerate(shells):
+        if shell in shells[:position]:
+            first = requested[shells.index(shell)]
+            raise ValueError(
+                f"rex_invariance: extraction radii {first} and {requested[position]} select"
+                f" the same shell, r = {float(r[shell])}; each requested radius needs its"
+                f" own shell"
+            )
+    if len(shells) < 2:
+        raise ValueError(
+            f"rex_invariance: a certificate compares two or more shells; requested {requested}"
+        )
+    actual = [float(r[shell]) for shell in shells]
+    vals = mdot[shells]
     mean = float(np.mean(vals))
     spread = float((np.max(vals) - np.min(vals)) / abs(mean)) if mean != 0.0 else float("inf")
-    return {"samples": samples, "mean": mean, "relative_spread": spread}
+    return {
+        "requested_radii": requested,
+        "actual_radii": actual,
+        "samples": {radius: float(value) for radius, value in zip(actual, vals)},
+        "mean": mean,
+        "relative_spread": spread,
+    }
 
 
 # =============================================================================

@@ -164,7 +164,7 @@ def test_radial_current_follows_the_stored_conserved_density(tmp_path, label):
             # the quadrature: the centroid area exceeds the midpoint area the gas stores
             assert np.max(area_ratio - 1.0) > 1e-4, stage
             assert departure(raw_rate, mdot) > 1e-4, stage
-        assert len(cert["samples"]) == 4
+        assert len(cert["actual_radii"]) == 4 and cert["requested_radii"] == cert["actual_radii"]
 
         # the lorentz factor of the radial (and, on a plane, polar) motion alone, at the
         # metric sample of the run: what a reading without the other components gives
