@@ -11,6 +11,14 @@
 # - the area of the spherical reducer is taken at the volume-centroid radius, so
 #   Mdot = -4 pi r_c^2 rho u^r on a line: the metric sample and the quadrature
 #   are separate, each asserted on its own
+# - a line lies on the equator: the array reducer takes its three components
+#   without a polar angle
+# - the ring reducer interpolates between the actual cell centers of each axis,
+#   uniform or graded; an axis that is no ascending line of two or more finite
+#   centers and a sample count that is no integer of three or more are refused
+# - the horizon of a ledger is the body the file records as one, or the only
+#   body of a kerr-schild cartesian file that records no kinds; every other
+#   file is refused by name, through the series reader too
 # - a stored component the layout names and the file lacks fails by name
 # - layouts: the spherical reducer takes (r) or (r, theta) on a spherical
 #   chart, the ring reducer a two-axis cartesian slice; every other layout is
@@ -27,7 +35,12 @@ from simbi.reader.adapter import SimData
 from simbi.reader.computation import CheckpointIntegrityError, stored_valencia_frame
 from simbi.reader.gr_accretion import (
     accretion_from_checkpoint,
+    accretion_rate,
     cartesian_ks_u_xy,
+    coordinate_u_r,
+    horizon_identity,
+    horizon_ledger,
+    horizon_ledger_series,
     radial_mass_current,
     rex_invariance,
     ring_accretion_from_checkpoint,
@@ -465,3 +478,220 @@ def test_the_ring_lorentz_factor_carries_the_velocity_across_the_slice(tmp_path)
     )
     assert np.array_equal(three, direct)
     assert np.min(three / two - 1.0) > 0.1
+
+
+# -----------------------------------------------------------------------------
+# a spherical line through the array reducer
+# -----------------------------------------------------------------------------
+def test_a_line_takes_its_three_components_on_the_equator():
+    r = np.array([3.0, 4.5, 6.0, 8.0])
+    rho = np.array([1.0, 0.8, 0.7, 0.5])
+    v = [np.array([-0.2, -0.15, -0.1, -0.05]), np.array([0.05, 0.04, 0.03, 0.02]), np.array([0.06, 0.05, 0.02, 0.03])]
+    # by hand at theta = pi / 2: gamma_rr = 1 + 2M/r, gamma_thth = gamma_phph = r^2
+    h = 1.0 + 2.0 * MASS / r
+    lorentz = 1.0 / np.sqrt(1.0 - h * v[0] ** 2 - r**2 * v[1] ** 2 - r**2 * v[2] ** 2)
+    current = rho * lorentz * (v[0] - 2.0 * MASS / (r * np.sqrt(h)))
+    expected = -4.0 * np.pi * r**2 * current
+    close(accretion_rate(rho, v, r, None, MASS), expected, "three components")
+    close(accretion_rate(rho, v, r, 0.5 * np.pi, MASS), expected, "the equator named")
+    # the transverse motion carries 2.4% to 4.4% of the rate on these shells, eleven
+    # orders above the rounding the agreement is held to
+    radial_only = accretion_rate(rho, v[:1], r, None, MASS)
+    slow = 1.0 / np.sqrt(1.0 - h * v[0] ** 2)
+    close(radial_only, -4.0 * np.pi * r**2 * rho * slow * (v[0] - 2.0 * MASS / (r * np.sqrt(h))), "one component")
+    assert np.min(np.abs(radial_only / expected - 1.0)) > 0.02
+    # vanishing transverse components leave the one-component rate, with two and with three
+    zero = np.zeros_like(r)
+    assert np.array_equal(accretion_rate(rho, [v[0], zero], r, None, MASS), radial_only)
+    assert np.array_equal(accretion_rate(rho, [v[0], zero, zero], r, None, MASS), radial_only)
+    # the vertex form of the same line
+    edges = np.linspace(3.0, 9.0, 5)
+    rate, _ = shell_accretion(rho, v, edges, None, MASS, "schwarzschild_ks")
+    centroid = centroid_r(edges)
+    hc = 1.0 + 2.0 * MASS / centroid
+    wc = 1.0 / np.sqrt(1.0 - hc * v[0] ** 2 - centroid**2 * (v[1] ** 2 + v[2] ** 2))
+    close(rate, -4.0 * np.pi * centroid**2 * rho * wc * (v[0] - 2.0 * MASS / (centroid * np.sqrt(hc))), "vertex form")
+
+
+def test_the_polar_angle_stays_required_where_the_layout_is_open():
+    r = np.array([3.0, 4.0])
+    v = [np.full(2, -0.1), np.zeros(2), np.full(2, 0.05)]
+    # the generic conversion knows no layout: v^phi without its polar angle is refused
+    with pytest.raises(ValueError, match="v\\^phi present but theta not supplied"):
+        coordinate_u_r(v, r, MASS, "schwarzschild_ks")
+    # a plane without its polar centers is refused
+    plane_v = [np.full((2, 3), -0.1), np.zeros((2, 3)), np.full((2, 3), 0.05)]
+    with pytest.raises(ValueError, match="2D rho requires theta cell centers"):
+        accretion_rate(np.ones((2, 3)), plane_v, r, None, MASS)
+    # a plane with them: the rate of each shell by hand, sin^2(theta) in the norm
+    theta, dtheta = np.array([0.9, 1.5, 2.1]), 0.6
+    rate = accretion_rate(np.ones((2, 3)), plane_v, r, theta, MASS, dtheta=dtheta)
+    h = (1.0 + 2.0 * MASS / r)[:, None]
+    lorentz = 1.0 / np.sqrt(1.0 - h * 0.01 - (r[:, None] * np.sin(theta)[None, :]) ** 2 * 0.0025)
+    u_r = lorentz * (-0.1 - 2.0 * MASS / (r[:, None] * np.sqrt(h)))
+    close(rate, -2.0 * np.pi * np.sum(u_r * r[:, None] ** 2 * np.sin(theta)[None, :] * dtheta, axis=1), "plane")
+
+
+# -----------------------------------------------------------------------------
+# rings on graded axes
+# -----------------------------------------------------------------------------
+UNIFORM = np.arange(-6.0, 7.0)
+GRADED = np.array([-6.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 6.0])
+# gas at rest against the normal observer with a density linear in one coordinate: the
+# linear part integrates to zero around the ring, leaving 4 pi M / sqrt(1 + 2M/r) r / M
+RING_AT_REST = 4.0 * np.pi / np.sqrt(1.0 + 2.0 / 3.0)
+
+
+@pytest.mark.parametrize("graded", ["x", "y", "both", "neither"])
+@pytest.mark.parametrize("slope", ["x", "y"])
+def test_a_ring_interpolates_between_the_actual_centers(graded, slope):
+    xc = GRADED if graded in ("x", "both") else UNIFORM
+    yc = GRADED if graded in ("y", "both") else UNIFORM
+    assert np.ptp(np.diff(GRADED)) == 1.0 and np.ptp(np.diff(UNIFORM)) == 0.0
+    xx, yy = np.meshgrid(xc, yc)
+    rho = 1.0 + (xx if slope == "x" else yy) / 10.0
+    zero = np.zeros_like(rho)
+    assert rho.shape == (len(yc), len(xc))
+    rate = ring_accretion_rate(rho, zero, zero, xc, yc, 1.0, [3.0])[0]
+    assert abs(rate / RING_AT_REST - 1.0) < 1e-13, (graded, slope, rate)
+    # the first spacing of the graded axis taken for every interval puts the point x = 3
+    # at index 4.5, between the centers -1 and 0: the field read at -0.5
+    assert (3.0 - GRADED[0]) / (GRADED[1] - GRADED[0]) == 4.5 and np.interp(4.5, np.arange(len(GRADED)), GRADED) == -0.5
+
+
+def test_a_ring_through_the_final_center_reads_the_final_cells():
+    # the largest ring touches the last center of each axis at phi = 0 and pi / 2 with an
+    # even sample count shifted by half a step, so sample the helper there directly
+    from simbi.reader.gr_accretion import _bilinear, _bracket
+
+    lower, fraction = _bracket(GRADED, np.array([6.0, -6.0, 5.0, 4.0, 3.5]))
+    assert lower.tolist() == [9, 0, 9, 9, 8] and fraction.tolist() == [1.0, 0.0, 0.5, 0.0, 0.5]
+    xx, yy = np.meshgrid(GRADED, UNIFORM)
+    field = 2.0 * xx - 3.0 * yy + 0.5 * xx * yy
+    xs, ys = np.array([6.0, -6.0, 5.0, 6.0]), np.array([6.0, -6.0, 6.0, -5.5])
+    assert np.array_equal(_bilinear(field, GRADED, UNIFORM, xs, ys), 2.0 * xs - 3.0 * ys + 0.5 * xs * ys)
+    # the ring of the largest radius on a graded grid
+    rho = 1.0 + xx / 10.0
+    zero = np.zeros_like(rho)
+    rate = ring_accretion_rate(rho, zero, zero, GRADED, UNIFORM, 1.0, [6.0])[0]
+    assert abs(rate / (4.0 * np.pi / np.sqrt(1.0 + 2.0 / 6.0)) - 1.0) < 1e-13
+
+
+@pytest.mark.parametrize(
+    "xc, yc, pattern",
+    [
+        (np.array([-6.0, np.nan, 6.0]), np.array([-6.0, 0.0, 6.0]), "xc holds a center that is not finite"),
+        (np.array([-6.0, 0.0, 6.0]), np.array([-6.0, 0.0, np.inf]), "yc holds a center that is not finite"),
+        (np.array([6.0, 0.0, -6.0]), np.array([-6.0, 0.0, 6.0]), "xc does not ascend strictly"),
+        (np.array([-6.0, 0.0, 6.0]), np.array([-6.0, 6.0, 6.0]), "yc does not ascend strictly"),
+        (np.array([-6.0, 3.0, 0.0, 6.0]), np.array([-6.0, 0.0, 6.0]), "xc does not ascend strictly"),
+        (np.array([0.0]), np.array([-6.0, 0.0, 6.0]), "xc has shape \\(1,\\)"),
+        (np.array([-6.0, 0.0, 6.0]), np.array([]), "yc has shape \\(0,\\)"),
+        (np.array([[-6.0, 0.0, 6.0]]), np.array([-6.0, 0.0, 6.0]), "xc has shape \\(1, 3\\)"),
+    ],
+)
+def test_an_axis_that_is_no_ascending_line_of_centers_is_refused(xc, yc, pattern):
+    shape = (yc.shape[-1] if yc.ndim else 0, xc.shape[-1] if xc.ndim else 0)
+    field = np.ones(shape)
+    with pytest.raises(ValueError, match=pattern):
+        ring_accretion_rate(field, field, field, xc, yc, 1.0, [3.0])
+
+
+@pytest.mark.parametrize("n_phi", [0, 1, 2, -8, 8.0, 2.5, True, "16", None])
+def test_a_ring_takes_an_integer_count_of_three_or_more_samples(n_phi):
+    xx, _ = np.meshgrid(UNIFORM, UNIFORM)
+    field = np.ones_like(xx)
+    with pytest.raises(ValueError, match="integer count of three or more samples"):
+        ring_accretion_rate(field, 0.0 * field, 0.0 * field, UNIFORM, UNIFORM, 1.0, [3.0], n_phi=n_phi)
+    # three samples and a numpy integer count are counts
+    for count in (3, np.int64(64)):
+        assert np.isfinite(ring_accretion_rate(field, 0.0 * field, 0.0 * field, UNIFORM, UNIFORM, 1.0, [3.0], n_phi=count)[0])
+
+
+# -----------------------------------------------------------------------------
+# the identity of the horizon of a ledger
+# -----------------------------------------------------------------------------
+def ledger_file(tmp_path, name="ledger.h5", *, spacetime="schwarzschild_ks", coords="cartesian", mass=(0.0,), kinds=None,
+                position=None, drop=(), short=(), metadata=True, bodies=True, **columns):
+    """a file with the `bodies` group and the metadata the ledger reader consults. body
+    ii holds the rates (60 + ii, -4 - ii) and the totals (9 + ii, -0.6 - ii)."""
+    import h5py
+
+    count = len(mass)
+    path = tmp_path / name
+    values = {
+        "mass": np.asarray(mass, dtype=float),
+        "accretion_rate": 60.0 + np.arange(count),
+        "accretion_energy_rate": -4.0 - np.arange(count),
+        "total_accreted_mass": 9.0 + np.arange(count),
+        "total_accreted_energy": -0.6 - np.arange(count),
+        "position": np.zeros((count, 3)) if position is None else np.asarray(position, dtype=float),
+        "velocity": np.zeros((count, 3)),
+    }
+    values.update({key: np.asarray(value, dtype=float) for key, value in columns.items()})
+    with h5py.File(path, "w") as fh:
+        if metadata:
+            meta = fh.create_group("metadata")
+            if spacetime is not None:
+                meta.attrs["spacetime"] = spacetime
+            meta.attrs["coord_system"] = coords
+        if bodies:
+            group = fh.create_group("bodies")
+            group.attrs["n_bodies"] = np.uint64(count)
+            for key, value in values.items():
+                if key not in drop:
+                    group.create_dataset(key, data=value[:-1] if key in short else value)
+            for index, kind in enumerate(kinds or ()):
+                if kind is not None:
+                    group.attrs[f"kind_{index}"] = kind
+    return str(path)
+
+
+def test_a_recorded_horizon_is_read_by_its_kind(tmp_path):
+    path = ledger_file(tmp_path, kinds=["horizon"])
+    assert horizon_identity(path) == {
+        "index": 0, "basis": "recorded", "mdot": 60.0, "edot": -4.0, "total_accreted_mass": 9.0, "total_accreted_energy": -0.6,
+    }
+    assert horizon_ledger(path) == {"mdot": 60.0, "edot": -4.0, "total_accreted_mass": 9.0, "total_accreted_energy": -0.6}
+    # the horizon behind another massless body: the kind selects it, where the least mass
+    # selects body 0
+    path = ledger_file(tmp_path, "second.h5", mass=(0.0, 0.0), kinds=["passive", "horizon"], spacetime="kerr_ks")
+    assert int(np.argmin([0.0, 0.0])) == 0
+    assert horizon_identity(path)["index"] == 1 and horizon_ledger(path)["mdot"] == 61.0
+    series = horizon_ledger_series([ledger_file(tmp_path, "first.h5", kinds=["horizon"]), path])
+    assert series["mdot"].tolist() == [60.0, 61.0] and series["total_accreted_energy"].tolist() == [-0.6, -1.6]
+
+
+def test_a_file_without_recorded_kinds_holds_its_horizon_as_its_only_body(tmp_path):
+    identity = horizon_identity(ledger_file(tmp_path))
+    assert (identity["index"], identity["basis"], identity["total_accreted_mass"]) == (0, "legacy", 9.0)
+
+
+@pytest.mark.parametrize(
+    "options, error, pattern",
+    [
+        (dict(bodies=False), ValueError, "has no bodies group"),
+        (dict(spacetime="minkowski", mass=(2.0 / 3.0, 1.0 / 3.0)), ValueError, "records the background 'minkowski' on the 'cartesian' chart"),
+        (dict(spacetime="minkowski", kinds=["horizon"]), ValueError, "records the background 'minkowski'"),
+        (dict(spacetime=None), ValueError, "records the background 'unrecorded'"),
+        (dict(metadata=False), ValueError, "records the background 'unrecorded'"),
+        (dict(coords="spherical"), ValueError, "on the 'spherical' chart"),
+        (dict(mass=(0.0, 0.0)), ValueError, "records no body kinds and holds 2 bodies"),
+        (dict(mass=(1.0,)), ValueError, "body 0 has mass 1.0; a horizon is massless"),
+        (dict(position=[[0.5, 0.0, 0.0]]), ValueError, "only body has the position \\[0.5, 0.0, 0.0\\]"),
+        (dict(velocity=[[0.0, 0.1, 0.0]]), ValueError, "only body has the velocity"),
+        (dict(kinds=["black_hole"]), ValueError, "0 of them a horizon"),
+        (dict(mass=(0.0, 0.0), kinds=["horizon", "horizon"]), ValueError, "2 of them a horizon"),
+        (dict(mass=(0.5,), kinds=["horizon"]), ValueError, "body 0 has mass 0.5"),
+        (dict(mass=(0.0, 0.0), kinds=["horizon", None]), CheckpointIntegrityError, "records the kind of some bodies only"),
+        (dict(drop=("accretion_energy_rate",)), CheckpointIntegrityError, "lacks the bodies datasets \\['accretion_energy_rate'\\]"),
+        (dict(mass=(0.0, 0.0), kinds=["passive", "horizon"], short=("total_accreted_mass",)), CheckpointIntegrityError, "unequal length"),
+        (dict(kinds=["horizon"], accretion_rate=[np.nan]), CheckpointIntegrityError, "accretion_rate of the horizon is nan"),
+        (dict(mass=()), ValueError, "holds no body"),
+    ],
+)
+def test_a_file_without_an_identified_horizon_is_refused_by_name(tmp_path, options, error, pattern):
+    path = ledger_file(tmp_path, **options)
+    for reader in (horizon_identity, horizon_ledger, lambda name: horizon_ledger_series([ledger_file(tmp_path, "good.h5", kinds=["horizon"]), name])):
+        with pytest.raises(error, match=pattern):
+            reader(path)

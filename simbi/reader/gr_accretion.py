@@ -23,6 +23,8 @@
 # - quadrature of the spherical reducer: the area r^2 sin(theta) dtheta dphi is
 #   taken at the volume-centroid radius of each radial cell and the midpoint of
 #   each polar cell.
+# - a spherical line lies on the equator: the array reducer takes its three
+#   velocity components without a polar angle.
 # - charts: schwarzschild_ks (ingoing kerr-schild, the chart a run evolves) and
 #   the areal schwarzschild chart, in which analytic solutions are stated. both
 #   have sqrt(-g) = r^2 sin(theta). kerr has its own area element and frame
@@ -49,7 +51,7 @@ from typing import Any, Sequence
 import numpy as np
 
 from . import frames
-from .computation import stored_valencia_frame
+from .computation import CheckpointIntegrityError, stored_valencia_frame
 
 Array = np.ndarray
 
@@ -150,12 +152,14 @@ def accretion_rate(
     every stored component included. `r` is the radial cell centers `(nr,)`; `theta` the
     polar cell centers `(ntheta,)` or None for 1D. `dtheta`/`dphi` are the coordinate
     cell widths (1D uses the full sphere). `spacetime` selects the chart. the metric and
-    the area are both taken at `r`. Returns `Mdot` of shape `(nr,)`.
+    the area are both taken at `r`. a 1D line lies on the equator, theta = pi / 2, where
+    its transverse components v^theta and v^phi enter the lorentz factor. Returns `Mdot`
+    of shape `(nr,)`.
     """
     rho = np.asarray(rho, dtype=float)
     r = np.asarray(r, dtype=float)
     if rho.ndim == 1:
-        u_r, _ = coordinate_u_r(v_contra, r, mass, spacetime)
+        u_r, _ = coordinate_u_r(v_contra, r, mass, spacetime, theta=0.5 * np.pi if theta is None else theta)
         return shell_integral(rho * u_r, r)
     if rho.ndim != 2:
         raise ValueError(f"accretion_rate: expected rho of ndim 1 or 2, got {rho.ndim}")
@@ -304,21 +308,38 @@ def cartesian_ks_u_xy(
     return u_space[0], u_space[1], lorentz
 
 
+def _bracket(centers: Array, points: Array) -> tuple[Array, Array]:
+    """the index of the lower of the two centers that bracket each point and the
+    fraction of that interval the point has crossed; a point on the last center takes
+    the last interval at fraction one. `centers` ascends."""
+    lower = np.clip(np.searchsorted(centers, points, side="right") - 1, 0, len(centers) - 2)
+    return lower, (points - centers[lower]) / (centers[lower + 1] - centers[lower])
+
+
 def _bilinear(field: Array, xc: Array, yc: Array, xs: Array, ys: Array) -> Array:
-    """bilinear sample of `field` (storage (ny, nx), x fastest) at points (xs, ys),
-    given the cell-center coordinate axes xc (nx,) and yc (ny,)."""
-    fx = np.clip((xs - xc[0]) / (xc[1] - xc[0]), 0.0, len(xc) - 1.0 - 1e-9)
-    fy = np.clip((ys - yc[0]) / (yc[1] - yc[0]), 0.0, len(yc) - 1.0 - 1e-9)
-    i0 = fx.astype(int)
-    j0 = fy.astype(int)
-    tx = fx - i0
-    ty = fy - j0
+    """bilinear sample of `field` (storage (ny, nx), x fastest) at points (xs, ys)
+    between the cell centers xc (nx,) and yc (ny,), each interval with its own width."""
+    i0, tx = _bracket(xc, xs)
+    j0, ty = _bracket(yc, ys)
     return (
         field[j0, i0] * (1 - tx) * (1 - ty)
         + field[j0, i0 + 1] * tx * (1 - ty)
         + field[j0 + 1, i0] * (1 - tx) * ty
         + field[j0 + 1, i0 + 1] * tx * ty
     )
+
+
+def _require_centers(name: str, centers: Array) -> None:
+    """an axis of cell centers: one dimension, two or more values, finite, ascending."""
+    if centers.ndim != 1 or len(centers) < 2:
+        raise ValueError(
+            f"ring_accretion_rate: {name} has shape {centers.shape}; an axis of cell centers"
+            " holds two or more values along one dimension"
+        )
+    if not np.all(np.isfinite(centers)):
+        raise ValueError(f"ring_accretion_rate: {name} holds a center that is not finite")
+    if not np.all(np.diff(centers) > 0.0):
+        raise ValueError(f"ring_accretion_rate: {name} does not ascend strictly")
 
 
 def ring_accretion_rate(
@@ -342,12 +363,18 @@ def ring_accretion_rate(
     the second form uses alpha sqrt(gamma) = 1 of the kerr-schild chart and
     n_i dl = x_i dphi on a coordinate circle. fields are sampled onto each ring by
     bilinear interpolation between the cell centers (`xc`/`yc` the axis coordinates,
-    storage (ny, nx) with x fastest), so every ring lies inside the rectangle of cell
-    centers; a ring that leaves it, a radius that is not finite and positive, and a
-    field that is not a two-axis array on that grid are refused. in steady state the
+    storage (ny, nx) with x fastest), each interval with its own width, so every ring
+    lies inside the rectangle of cell centers; a ring that leaves it, a radius that is
+    not finite and positive, and a field that is not a two-axis array on that grid are
+    refused. each axis holds two or more finite ascending centers, uniform or graded,
+    and a ring takes `n_phi` samples, an integer of three or more. in steady state the
     continuity equation makes the result the same for every ring outside the horizon."""
     rho = np.asarray(rho, dtype=float)
     xc, yc = np.asarray(xc, dtype=float), np.asarray(yc, dtype=float)
+    _require_centers("xc", xc)
+    _require_centers("yc", yc)
+    if isinstance(n_phi, bool) or not isinstance(n_phi, (int, np.integer)) or n_phi < 3:
+        raise ValueError(f"ring_accretion_rate: n_phi = {n_phi!r}; a ring takes an integer count of three or more samples")
     fields = {"rho": rho, "v_x": np.asarray(v_x, dtype=float), "v_y": np.asarray(v_y, dtype=float)}
     if v_z is not None:
         fields["v_z"] = np.asarray(v_z, dtype=float)
@@ -489,37 +516,131 @@ def rex_invariance(
 # this is a flux through a closed surface of a box on three axes, booked while
 # the run advances; the reducers earlier in this file integrate stored
 # primitives of spherical checkpoints and two-axis slices after the run.
+#
+# the two stored rates are the inward sums of the last accepted step, so each
+# rate times that step is the step's change of its total; both read zero in a
+# checkpoint that precedes the first step. a rate over an interval between two
+# checkpoints is the difference of their totals over the time between them, an
+# average over every accepted step of the interval, which the last step's rate
+# equals for a steady flow alone. a checkpoint written by a build that zeroed
+# the rates after booking them holds 0.0 in both rate datasets beside growing
+# totals; the stored values are returned as they are, and the difference of
+# totals is the rate such a file supports.
+#
+# identity of the horizon: a checkpoint records the kind of every body in the
+# attributes `kind_<index>` of its `bodies` group, and the horizon is the one
+# body of kind "horizon". a checkpoint without those attributes records no
+# kind; its horizon is then identified from what the file does record: a
+# kerr-schild background on a cartesian chart, where a run admits the horizon
+# as its only body, holding exactly one body, massless, at rest at the origin.
+# every other file is refused by name.
 # =============================================================================
 
+LEDGER_BACKGROUNDS = ("schwarzschild_ks", "kerr_ks")
+_LEDGER_DATASETS = ("mass", "accretion_rate", "accretion_energy_rate", "total_accreted_mass", "total_accreted_energy")
 
-def horizon_ledger(checkpoint: str) -> dict[str, float]:
-    """the horizon ledger from the `bodies` group of a checkpoint: the running totals
-    `total_accreted_mass` and `total_accreted_energy` (covariant energy) booked through
-    the diagnostic surface since the start of the run, and the stored rates `mdot`,
-    `edot` of the body. the rate over an interval is the difference of the totals of two
-    checkpoints over the time between them. the horizon is the massless body (its
-    gravity is the fixed metric, so `mass == 0` tells it from a newtonian sink)."""
+
+def _text(value: Any) -> str:
+    return value.decode() if isinstance(value, bytes) else str(value)
+
+
+def horizon_identity(checkpoint: str) -> dict[str, Any]:
+    """the body of a checkpoint that is the horizon of its ledger: its `index` in the
+    `bodies` datasets and the `basis` of the identification, "recorded" where the file
+    names the kind of every body and "legacy" where it names none.
+
+    required of every file: a `bodies` group whose ledger datasets hold one finite value
+    per body, and a recorded kerr-schild background on a cartesian chart. a recorded
+    identity is the one body of kind "horizon", massless. a legacy identity is the only
+    body of the file, massless, at rest at the origin. a file that fails a requirement
+    is refused with the requirement named: ValueError where it holds no horizon the
+    rules identify, CheckpointIntegrityError where its datasets contradict each other."""
     import h5py
 
+    who = f"horizon_ledger: '{checkpoint}'"
     with h5py.File(checkpoint, "r") as f:
         if "bodies" not in f:
-            raise ValueError(f"horizon_ledger: '{checkpoint}' has no bodies group")
+            raise ValueError(f"{who} has no bodies group; the run booked no horizon ledger")
         g = f["bodies"]
-        mass = np.asarray(g["mass"], dtype=float)
-        if mass.size == 0:
-            raise ValueError("horizon_ledger: no bodies in the checkpoint")
-        h = int(np.argmin(mass))  # the massless horizon (metric gravity)
+        missing = [name for name in _LEDGER_DATASETS if name not in g]
+        if missing:
+            raise CheckpointIntegrityError(f"{who} lacks the bodies datasets {missing}")
+        columns = {name: np.asarray(g[name], dtype=float) for name in _LEDGER_DATASETS}
+        count = len(columns["mass"])
+        if count == 0:
+            raise ValueError(f"{who} holds no body")
+        shapes = {name: column.shape for name, column in columns.items()}
+        declared = int(g.attrs["n_bodies"]) if "n_bodies" in g.attrs else count
+        if any(shape != (count,) for shape in shapes.values()) or declared != count:
+            raise CheckpointIntegrityError(
+                f"{who} holds bodies datasets of unequal length: {shapes}, n_bodies = {declared}"
+            )
+        meta = f["metadata"].attrs if "metadata" in f else {}
+        spacetime = _text(meta["spacetime"]) if "spacetime" in meta else "unrecorded"
+        coords = _text(meta["coord_system"]) if "coord_system" in meta else "unrecorded"
+        if spacetime not in LEDGER_BACKGROUNDS or coords != "cartesian":
+            raise ValueError(
+                f"{who} records the background '{spacetime}' on the '{coords}' chart; a horizon"
+                f" ledger exists on a cartesian chart of {LEDGER_BACKGROUNDS}, and the {count}"
+                " bodies of this file are none of them a horizon"
+            )
+        kinds = [_text(g.attrs[f"kind_{ii}"]) if f"kind_{ii}" in g.attrs else None for ii in range(count)]
+        if all(kind is not None for kind in kinds):
+            horizons = [ii for ii, kind in enumerate(kinds) if kind == "horizon"]
+            if len(horizons) != 1:
+                raise ValueError(
+                    f"{who} records the body kinds {kinds}: {len(horizons)} of them a horizon;"
+                    " the ledger belongs to exactly one"
+                )
+            index, basis = horizons[0], "recorded"
+        elif any(kind is not None for kind in kinds):
+            raise CheckpointIntegrityError(f"{who} records the kind of some bodies only: {kinds}")
+        else:
+            if count != 1:
+                raise ValueError(
+                    f"{who} records no body kinds and holds {count} bodies; the horizon of a"
+                    " file without recorded kinds is its only body"
+                )
+            index, basis = 0, "legacy"
+            for name in ("position", "velocity"):
+                if name in g and np.any(np.asarray(g[name], dtype=float)[0] != 0.0):
+                    raise ValueError(
+                        f"{who} records no body kinds and its only body has the {name}"
+                        f" {np.asarray(g[name], dtype=float)[0].tolist()}; a horizon rests at the origin"
+                    )
+        if columns["mass"][index] != 0.0:
+            raise ValueError(
+                f"{who}: body {index} has mass {columns['mass'][index]}; a horizon is massless,"
+                " its gravity the fixed metric"
+            )
+        for name in _LEDGER_DATASETS[1:]:
+            if not np.isfinite(columns[name][index]):
+                raise CheckpointIntegrityError(f"{who}: {name} of the horizon is {columns[name][index]}")
         return {
-            "mdot": float(np.asarray(g["accretion_rate"])[h]),
-            "edot": float(np.asarray(g["accretion_energy_rate"])[h]),
-            "total_accreted_mass": float(np.asarray(g["total_accreted_mass"])[h]),
-            "total_accreted_energy": float(np.asarray(g["total_accreted_energy"])[h]),
+            "index": index,
+            "basis": basis,
+            "mdot": float(columns["accretion_rate"][index]),
+            "edot": float(columns["accretion_energy_rate"][index]),
+            "total_accreted_mass": float(columns["total_accreted_mass"][index]),
+            "total_accreted_energy": float(columns["total_accreted_energy"][index]),
         }
 
 
+def horizon_ledger(checkpoint: str) -> dict[str, float]:
+    """the horizon ledger from the `bodies` group of a checkpoint, as stored: the running
+    totals `total_accreted_mass` and `total_accreted_energy` (covariant energy) booked
+    through the diagnostic surface since the start of the run, and the rates `mdot`,
+    `edot` of the last accepted step. the horizon is the body `horizon_identity`
+    identifies; a checkpoint without one is refused by name. the rate over an interval
+    is the difference of the totals of two checkpoints over the time between them."""
+    identity = horizon_identity(checkpoint)
+    return {key: identity[key] for key in ("mdot", "edot", "total_accreted_mass", "total_accreted_energy")}
+
+
 def horizon_ledger_series(checkpoints: Sequence[str]) -> dict[str, Array]:
-    """the horizon accretion time series `(mdot, edot, totals)` over an ORDERED list of
-    checkpoint files -- the Mdot(t) / Edot(t) record for the steady-state approach."""
+    """the horizon ledger `(mdot, edot, totals)` over an ordered list of checkpoint files:
+    the stored rates of the last accepted step before each file and the running totals.
+    every file passes the identification of `horizon_ledger`."""
     keys = ("mdot", "edot", "total_accreted_mass", "total_accreted_energy")
     rows = [horizon_ledger(cp) for cp in checkpoints]
     return {k: np.array([r[k] for r in rows], dtype=float) for k in keys}
