@@ -55,7 +55,10 @@
 //   width over the stepper's bound: the magnetosonic speed
 //   sqrt(1 - (1 - c_s^2)(1 - c_A^2)) of the comoving state combined with the
 //   velocity along the axis; the number of accepted steps is asserted against
-//   it
+//   it. each axis's bound exceeds the two fast roots along that grid axis,
+//   (-0.4951, 0.9164), (-0.8156, 0.7064) and (-0.7431, 0.7202) along x, y, z
+//   against the bounds 1.0385, 0.8918 and 0.8885; the fast root along x
+//   exceeds the fast speed along the wave
 // - under hllc the face pairs of every eighth accepted step are rebuilt on the
 //   host from the recovered primitives and asked which flux they take; every
 //   replayed face takes the three-wave flux of a nonzero normal field
@@ -398,6 +401,24 @@ fn step_speed(axis: usize) -> f64 {
     let cf2 = 1.0 - (1.0 - GAMMA * PRE / w) * (1.0 - bsq / (w + bsq));
     let root = ((1.0 - v2) * cf2).sqrt();
     ((v[axis] * (1.0 - cf2) + root).abs()).max((v[axis] * (1.0 - cf2) - root).abs()) / (1.0 - v2 * cf2)
+}
+
+/// the two fast roots, backward and forward, along each grid unit vector
+fn axis_fast_pairs() -> [(f64, f64); 3] {
+    std::array::from_fn(|axis| {
+        let k: [f64; 3] = std::array::from_fn(|kk| if kk == axis { 1.0 } else { 0.0 });
+        (lab_speed(Mode::Fast, -1.0, k, grid_velocity(), grid_field()), lab_speed(Mode::Fast, 1.0, k, grid_velocity(), grid_field()))
+    })
+}
+
+/// whether each axis's bound exceeds the larger size of the two roots along that axis
+fn bounds_each_axis(bound: [f64; 3], pairs: [(f64, f64); 3]) -> bool {
+    (0..3).all(|axis| bound[axis] > pairs[axis].1.max(-pairs[axis].0))
+}
+
+/// whether every axis's bound exceeds one speed
+fn bounds_one_speed(bound: [f64; 3], speed: f64) -> bool {
+    bound.iter().all(|x| *x > speed)
 }
 
 /// the courant number handed to the stepper: `SUMMED_COURANT` times the largest over the axes
@@ -818,12 +839,26 @@ fn the_two_routes_to_the_boosted_modes_agree_and_leave_the_unboosted_speeds() {
     for solver in [Solver::Hlle, Solver::Hllc, Solver::Hlld] {
         assert!(bounds(solver).0.iter().all(|of| of.0 < 0.5 * WRONG_SPEED.min(WITHOUT_AN_AXIS)), "{solver:?}: speed bounds {:?}", bounds(solver).0);
     }
-    // the stepper's speed along each axis exceeds the fast speeds and its courant number is
-    // the same on every grid
+    // the stepper's speed along each grid axis bounds the two fast roots along that axis, the
+    // signals its step has to hold; its courant number is the same on every grid
     let bound: [f64; 3] = std::array::from_fn(step_speed);
+    let fast = axis_fast_pairs();
     let cfl = GRIDS.map(courant);
-    println!("step speeds {bound:?}, courant numbers {cfl:?}, steps {:?}", GRIDS.map(step));
-    assert!(bound.iter().all(|x| *x > speed(Mode::Fast, 1.0).max(-speed(Mode::Fast, -1.0))), "step speeds {bound:?}");
+    println!("step speeds {bound:?}, fast pairs along x, y, z {fast:?}, courant numbers {cfl:?}, steps {:?}", GRIDS.map(step));
+    for (axis, pair) in fast.iter().enumerate() {
+        assert!(pair.0 < 0.0 && pair.1 > 0.0 && (pair.0 + pair.1).abs() > 0.01, "fast pair along {}: {pair:?}", AXES[axis]);
+    }
+    assert!(bounds_each_axis(bound, fast), "step speeds {bound:?} against the fast pairs {fast:?}");
+    // a separate premise of this state: every bound also exceeds the fast pair along the wave
+    let oblique = speed(Mode::Fast, 1.0).max(-speed(Mode::Fast, -1.0));
+    assert!(bounds_one_speed(bound, oblique), "step speeds {bound:?} against the fast speed {oblique} along the wave");
+    // the two comparisons differ on this state: the fast root along x exceeds the fast speed
+    // along the wave, so a bound of 0.85 along x holds the oblique wave and loses the axis
+    let short = [0.85, bound[1], bound[2]];
+    let along_x = fast[0].1.max(-fast[0].0);
+    assert!(oblique < 0.85 && 0.85 < along_x, "0.85 lies between {oblique} and {along_x}");
+    assert!(bounds_one_speed(short, oblique), "the comparison with the wave's pair takes {short:?}");
+    assert!(!bounds_each_axis(short, fast), "the comparison along each axis takes {short:?}");
     assert!(cfl.iter().all(|x| (x - cfl[0]).abs() < 1.0e-14 && *x > 0.2 && *x < 0.35), "courant numbers {cfl:?}");
 }
 
