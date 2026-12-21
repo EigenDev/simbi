@@ -45,7 +45,13 @@
 #   ledger = horizon_ledger("...h5")
 #   ledger["total_accreted_mass"], ledger["total_accreted_energy"]
 # the rate over an interval is the difference of the totals of two checkpoints
-# over the time between them. on a 24^3 box of half width 6 M excised at
+# over the time between them, an average over every accepted step of the
+# interval. the checkpoint also carries the two rates of its last accepted
+# step, ledger["mdot"] and ledger["edot"]: each times that step is the step's
+# change of its total, and both are zero before the first step. the two rates
+# agree for a steady flow alone. a checkpoint of an earlier build holds 0.0 in
+# both rates beside growing totals; the difference of totals is the rate such
+# a file supports. on a 24^3 box of half width 6 M excised at
 # 1.6 M, the first step of gas at rest books 9.06 where
 # 4 pi r^2 rho beta^r / alpha at r = 3 M times the step is 8.76.
 #

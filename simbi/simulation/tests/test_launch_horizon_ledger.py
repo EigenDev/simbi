@@ -129,7 +129,11 @@ def _launched(tmp_path: Path, script: Path, out: Path, workers: int, cuts, **kwa
 
 
 def _ledger(path: Path) -> tuple[float, float]:
+    """the totals of the horizon; the two rates of the last accepted step, which every
+    bit-for-bit comparison of the bodies group covers, are nonzero beside them"""
     with h5py.File(path, "r") as f:
+        rates = float(f["bodies/accretion_rate"][-1]), float(f["bodies/accretion_energy_rate"][-1])
+        assert rates[0] != 0.0 and rates[1] != 0.0, f"{path}: the rates of the last step read {rates}"
         return float(f["bodies/total_accreted_mass"][-1]), float(f["bodies/total_accreted_energy"][-1])
 
 

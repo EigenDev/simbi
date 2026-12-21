@@ -12,7 +12,8 @@
 # shell, its ledger the same bits on both; a patch across the shell is refused
 # by name before any output. the ledger continues across a restart: two steps
 # resumed after one book the uninterrupted run's totals, on one device and on
-# host tiles.
+# host tiles. every comparison of ledgers covers the two rates of the last
+# accepted step, which are nonzero in every final checkpoint.
 #
 # run: pytest -m simulation simbi/simulation/tests/test_horizon_ledger.py
 # =============================================================================
@@ -89,28 +90,32 @@ def _final(done: subprocess.CompletedProcess, out: Path, label: str) -> Path:
     return final
 
 
-def _ledger(path: Path) -> tuple[float, float]:
-    """the horizon body's (accreted mass, accreted energy): the run's only body"""
+def _ledger(path: Path) -> tuple[float, float, float, float]:
+    """the horizon body's (accreted mass, accreted energy, mdot, edot): the run's only
+    body, its two rates the receipt of the last accepted step, nonzero beside its totals"""
     import h5py
 
     with h5py.File(path, "r") as f:
         bodies = f["bodies"]
-        return float(bodies["total_accreted_mass"][-1]), float(bodies["total_accreted_energy"][-1])
+        assert bodies["mass"].shape == (1,) and bodies.attrs["kind_0"] == "horizon"
+        ledger = tuple(float(bodies[name][-1]) for name in ("total_accreted_mass", "total_accreted_energy", "accretion_rate", "accretion_energy_rate"))
+    assert ledger[2] != 0.0 and ledger[3] != 0.0, f"{path}: the rates of the last step read ({ledger[2]}, {ledger[3]}) beside the totals {ledger[:2]}"
+    return ledger
 
 
 @pytest.mark.parametrize("gpus", [1, 2])
 def test_an_excised_run_asked_for_its_ledger_books_it(tmp_path: Path, fixture: Path, gpus: int) -> None:
     final = _final(_run(fixture, "ExcisedLedger", tmp_path / "out", gpus), tmp_path / "out", f"the excised run with its ledger on {gpus} device(s)")
-    mass, energy = _ledger(final)
+    mass, energy, _, _ = _ledger(final)
     assert mass != 0.0 and energy != 0.0, f"the horizon booked ({mass}, {energy}); its ledger is empty"
 
 
 def test_a_refined_excised_run_books_the_roots_ledger_on_every_driver(tmp_path: Path, fixture: Path) -> None:
     single = _final(_run(fixture, "ExcisedRefinedLedger", tmp_path / "single", 1), tmp_path / "single", "the refined run on one device")
-    mass, energy = _ledger(single)
+    mass, energy, _, _ = _ledger(single)
     assert mass != 0.0 and energy != 0.0, f"the refined run booked ({mass}, {energy}); its ledger is empty"
     tiles = _final(_run(fixture, "ExcisedRefinedLedger", tmp_path / "tiles", 2), tmp_path / "tiles", "the refined run on two host tiles")
-    assert _ledger(tiles) == (mass, energy), f"two host tiles book {_ledger(tiles)} against the single grid's {(mass, energy)}"
+    assert _ledger(tiles) == _ledger(single), f"two host tiles book {_ledger(tiles)} against the single grid's {_ledger(single)}"
 
 
 @pytest.mark.parametrize("gpus", [1, 2])
