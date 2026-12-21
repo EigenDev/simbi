@@ -8,9 +8,15 @@
 #   are closed forms written here,
 #     h = 1 + 2M/r,  W = 1 / sqrt(1 - h v_r^2 - r^2 v_theta^2 - r^2 sin^2(theta) v_phi^2)
 #     u^r = W (v^r - 2M / (r sqrt(h)))
-# - the area of the spherical reducer is taken at the volume-centroid radius, so
-#   Mdot = -4 pi r_c^2 rho u^r on a line: the metric sample and the quadrature
-#   are separate, each asserted on its own
+# - the area of a checkpoint is taken at the radius where the run evaluates the
+#   metric and the conserved state: the arithmetic midpoint of each radial cell
+#   for the gas, Mdot = -4 pi r_m^2 rho u^r on a line, and the volume centroid
+#   for the magnetized gas. the area at the other radius differs by
+#   (r_c / r_m)^2, more than 1e-4 on the innermost cell, the negative control
+# - shell selection, default radii and the reported radii use the same radius:
+#   a requested radius between the half-way point of two midpoints and that of
+#   the two centroids selects the outer shell of a gas file and the inner
+#   shell of a magnetized one
 # - a line lies on the equator: the array reducer takes its three components
 #   without a polar angle
 # - the ring reducer interpolates between the actual cell centers of each axis,
@@ -154,7 +160,7 @@ def test_magnetized_line_uses_both_transverse_components(tmp_path, spacing, tran
 
 
 @pytest.mark.parametrize("spacing", ["linear", "log"])
-def test_gas_line_reads_its_metric_at_the_midpoint_and_its_area_at_the_centroid(tmp_path, spacing):
+def test_gas_line_reads_its_metric_and_its_area_at_the_midpoint(tmp_path, spacing):
     data, fields, edges = line(tmp_path, "rhd", (-0.1,), spacing)
     middle, centroid = 0.5 * (edges[:-1] + edges[1:]), centroid_r(edges)
     u_r, lorentz = u_r_closed_form(stored(fields), middle, 0.5 * np.pi)
@@ -164,11 +170,27 @@ def test_gas_line_reads_its_metric_at_the_midpoint_and_its_area_at_the_centroid(
     # metric sample: the current at the centroid radius departs by more than 1e-5
     elsewhere, _ = u_r_closed_form(stored(fields), centroid, 0.5 * np.pi)
     assert np.max(np.abs(elsewhere / u_r - 1.0)) > 1e-5
-    # quadrature: the area 4 pi r^2 at the centroid radius, which is larger than the
-    # area at the midpoint by more than 1e-4 on the innermost cell
+    # quadrature: the area 4 pi r^2 at the midpoint, the radius of the metric sample
     mdot, _ = accretion_from_checkpoint(data)
-    close(mdot, -4.0 * np.pi * centroid**2 * current, "mdot")
+    close(mdot, -4.0 * np.pi * middle**2 * current, "mdot")
+    # negative control: the area at the centroid radius is larger by more than 1e-4 on
+    # the innermost cell, and the rate departs from that reading by the area ratio
+    at_centroid = -4.0 * np.pi * centroid**2 * current
     assert (centroid[0] / middle[0]) ** 2 - 1.0 > 1e-4
+    assert np.max(np.abs(mdot / at_centroid - 1.0)) > 1e-4
+    close(mdot / at_centroid, (middle / centroid) ** 2, "area ratio")
+
+
+@pytest.mark.parametrize("spacing", ["linear", "log"])
+def test_magnetized_line_keeps_its_area_at_the_volume_centroid(tmp_path, spacing):
+    data, fields, edges = line(tmp_path, "rmhd", (-0.1, 0.055, 0.045), spacing)
+    middle, centroid = 0.5 * (edges[:-1] + edges[1:]), centroid_r(edges)
+    mdot, cert = accretion_from_checkpoint(data)
+    close(mdot, -4.0 * np.pi * centroid**2 * radial_mass_current(data), "mdot")
+    assert np.max(np.abs(mdot / (-4.0 * np.pi * middle**2 * radial_mass_current(data)) - 1.0)) > 1e-4
+    # each reported radius is a centroid, to the rounding of the stored log edges
+    for radius in cert["actual_radii"]:
+        assert np.min(np.abs(centroid / radius - 1.0)) <= ROUNDING and np.min(np.abs(middle / radius - 1.0)) > 1e-5
 
 
 @pytest.mark.parametrize("velocity", [(-0.1, 0.02), (-0.1, 0.02, 0.065), (-0.1, 0.0, 0.0)])
@@ -182,8 +204,11 @@ def test_gas_plane_uses_every_stored_component(tmp_path, velocity):
     close(current, fields["rho"] * u_r, "current")
     close(data.get_field("W"), lorentz, "W")
     mdot, _ = accretion_from_checkpoint(data)
-    area = centroid_r(edges[0])[None, :] ** 2 * np.sin(middle_theta) * np.diff(edges[1])[:, None]
+    area = middle_r**2 * np.sin(middle_theta) * np.diff(edges[1])[:, None]
     close(mdot, -2.0 * np.pi * np.sum(area * current, axis=0), "mdot")
+    # negative control: the centroid area reads another rate on every shell
+    other = centroid_r(edges[0])[None, :] ** 2 * np.sin(middle_theta) * np.diff(edges[1])[:, None]
+    assert np.min(np.abs(-2.0 * np.pi * np.sum(other * current, axis=0) / mdot - 1.0)) > 1e-4
     if len(velocity) == 3 and velocity[2]:
         # the azimuthal motion carries more than 10% of the rate
         without, _ = u_r_closed_form([fields["v1"], fields["v2"], 0.0], middle_r, middle_theta)
@@ -337,13 +362,13 @@ def test_a_kerr_checkpoint_stays_outside_the_reducers(tmp_path):
 # -----------------------------------------------------------------------------
 def test_a_certificate_reports_requested_and_actual_radii(tmp_path):
     data, _, edges = line(tmp_path, "rhd", (-0.1,))
-    centroid = centroid_r(edges)
+    middle = 0.5 * (edges[:-1] + edges[1:])
     mdot, cert = accretion_from_checkpoint(data, radii=[4.0, 6.1, 8.9])
     assert cert["requested_radii"] == [4.0, 6.1, 8.9]
-    shells = [int(np.argmin(np.abs(centroid - radius))) for radius in (4.0, 6.1, 8.9)]
-    assert cert["actual_radii"] == [float(centroid[shell]) for shell in shells]
+    shells = [int(np.argmin(np.abs(middle - radius))) for radius in (4.0, 6.1, 8.9)]
+    assert cert["actual_radii"] == [float(middle[shell]) for shell in shells]
     assert list(cert["samples"].values()) == [float(mdot[shell]) for shell in shells]
-    # each actual radius is the centroid of the cell that holds the requested one
+    # each actual radius is the midpoint of the cell that holds the requested one
     for requested, shell in zip(cert["requested_radii"], shells):
         assert edges[shell] <= requested <= edges[shell + 1]
     values = np.array(list(cert["samples"].values()))
@@ -385,6 +410,32 @@ def test_duplicate_shells_gave_a_zero_spread_before():
     assert (mdot.max() - mdot.min()) / mdot.mean() > 0.9
     with pytest.raises(ValueError, match="select the same shell"):
         rex_invariance(mdot, r, [5.001, 5.002, 5.003])
+
+
+def test_a_radius_between_the_two_conventions_selects_the_shell_of_the_regime(tmp_path):
+    cells, inner = 6, 1
+    edges = np.linspace(*BOUNDS_R, cells + 1)
+    middle, centroid = 0.5 * (edges[:-1] + edges[1:]), centroid_r(edges)
+    # nearest midpoint changes at the half-way point of two midpoints, a cell edge on a
+    # linear grid; nearest centroid changes farther out
+    turn = 0.5 * (middle[inner] + middle[inner + 1]), 0.5 * (centroid[inner] + centroid[inner + 1])
+    assert turn[1] - turn[0] > 1e-3, turn
+    radius = 0.5 * (turn[0] + turn[1])
+    assert int(np.argmin(np.abs(middle - radius))) == inner + 1 and int(np.argmin(np.abs(centroid - radius))) == inner
+    far = float(middle[-1])
+    gas, _, _ = line(tmp_path, "rhd", (-0.1,), cells=cells, name="gas.h5")
+    mdot, cert = accretion_from_checkpoint(gas, radii=[radius, far])
+    assert cert["requested_radii"] == [radius, far]
+    assert cert["actual_radii"] == [float(middle[inner + 1]), float(middle[-1])]
+    assert cert["samples"][float(middle[inner + 1])] == float(mdot[inner + 1])
+    magnetized, _, _ = line(tmp_path, "rmhd", (-0.1, 0.055, 0.045), cells=cells, name="magnetized.h5")
+    mdot, cert = accretion_from_checkpoint(magnetized, radii=[radius, far])
+    assert cert["requested_radii"] == [radius, far]
+    assert cert["actual_radii"] == [float(centroid[inner]), float(centroid[-1])]
+    assert cert["samples"][float(centroid[inner])] == float(mdot[inner])
+    # the default radii of each file are radii of its own convention
+    assert set(accretion_from_checkpoint(gas)[1]["actual_radii"]) <= {float(value) for value in middle}
+    assert set(accretion_from_checkpoint(magnetized)[1]["actual_radii"]) <= {float(value) for value in centroid}
 
 
 def test_a_grid_of_one_shell_has_no_default_certificate(tmp_path):

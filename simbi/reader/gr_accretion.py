@@ -20,11 +20,18 @@
 #   each cell where the run evaluates it (the volume centroid for the magnetized
 #   gas, the midpoint for the gas). the current rho u^r built this way equals
 #   D (v^r - beta^r / alpha) of the stored conserved density D.
-# - quadrature of the spherical reducer: the area r^2 sin(theta) dtheta dphi is
-#   taken at the volume-centroid radius of each radial cell and the midpoint of
-#   each polar cell.
-# - a spherical line lies on the equator: the array reducer takes its three
-#   velocity components without a polar angle.
+# - quadrature of a spherical checkpoint: the area r^2 sin(theta) dtheta dphi is
+#   taken at the radius where the run evaluates the metric and the conserved
+#   state of the cell, the arithmetic midpoint of each radial cell for the gas
+#   and its volume centroid for the magnetized gas, and at the midpoint of each
+#   polar cell. shell selection, default radii and the reported radii use the
+#   same radius. the rate then equals the surface integral of the stored
+#   conserved density, -oint D (alpha v^r - beta^r) sqrt(gamma) dtheta dphi.
+#   the gas rate of a checkpoint read with the centroid radius differs from this
+#   one by the area ratio (r_centroid / r_midpoint)^2.
+# - the array reducers (`accretion_rate`, `shell_accretion`) take the radius
+#   their caller hands them; `shell_accretion` uses the volume centroid of its
+#   vertices. a spherical line lies on the equator.
 # - charts: schwarzschild_ks (ingoing kerr-schild, the chart a run evolves) and
 #   the areal schwarzschild chart, in which analytic solutions are stated. both
 #   have sqrt(-g) = r^2 sin(theta). kerr has its own area element and frame
@@ -51,7 +58,7 @@ from typing import Any, Sequence
 import numpy as np
 
 from . import frames
-from .computation import CheckpointIntegrityError, stored_valencia_frame
+from .computation import METRIC_SAMPLE, CheckpointIntegrityError, stored_valencia_frame
 
 Array = np.ndarray
 
@@ -178,6 +185,15 @@ def _radial_centroids(x1v: Array) -> Array:
     return 0.75 * (rh**4 - rl**4) / (rh**3 - rl**3)
 
 
+def _sample_radii(x1v: Array, regime: str) -> Array:
+    """the radius of each radial cell at which a run of `regime` evaluates its metric and
+    conserved state (METRIC_SAMPLE): the arithmetic midpoint for the gas, the volume
+    centroid for the magnetized gas."""
+    if METRIC_SAMPLE.get(regime, "midpoint") == "centroid":
+        return _radial_centroids(x1v)
+    return 0.5 * (x1v[:-1] + x1v[1:])
+
+
 def _default_radii(r: Array, n: int = 4) -> list[float]:
     """up to n shell radii spanning the interior, biased off the boundary cells, each
     shell once."""
@@ -271,12 +287,14 @@ def accretion_from_checkpoint(
     """the accretion certificate from an opened spherical checkpoint (`SimData`) on (r)
     or (r, theta). the chart and black-hole mass default to the metadata; pass them for
     a checkpoint that records none. the current is `radial_mass_current`; the area is
-    taken at the volume-centroid radius of each radial cell and the midpoint of each
-    polar cell."""
+    taken at the radius where the run evaluates the metric and the conserved state of
+    the cell (`_sample_radii`: the arithmetic radial midpoint for the gas, the volume
+    centroid for the magnetized gas) and at the midpoint of each polar cell. shell
+    selection, the default radii and `actual_radii` use that radius."""
     current = radial_mass_current(data, mass=mass, spacetime=spacetime)
     mesh = data.mesh
     x1v = np.asarray(mesh.x1v, dtype=float)
-    r = _radial_centroids(x1v)
+    r = _sample_radii(x1v, data.metadata.regime)
     if current.ndim == 1:
         mdot = shell_integral(current, r)
     else:

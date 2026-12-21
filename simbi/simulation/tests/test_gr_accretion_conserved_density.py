@@ -17,11 +17,18 @@
 # one: the reducer agrees only where its W carries every stored component.
 #
 # the rate integrates the current over r^2 sin(theta) dtheta dphi. the reducer
-# takes that area at the volume-centroid radius r_c of each radial cell. for the
-# magnetized gas this is the radius of its metric; for the gas the conserved
-# density carries the area at the midpoint r_m, and the reducer's rate is the
-# raw rate times (r_c / r_m)^2. both statements are asserted, which separates
-# the metric sample from the quadrature.
+# takes that area at the radius where the run evaluates the metric and the
+# conserved state of the cell: the volume centroid r_c for the magnetized gas,
+# the arithmetic midpoint r_m for the gas, whose conserved density carries the
+# area at r_m. the reference rate is built from the raw `den` and `v1` alone,
+#   -oint den (alpha v^r - beta^r) dtheta dphi   for the gas (den = sqrt(det gamma) D),
+#   -oint den (v^r - beta^r / alpha) r_c^2 sin(theta) dtheta dphi   for the magnetized gas,
+# 4 pi on the line, which lies on the equator. the reducer equals it to
+# rounding. negative control on the same files: the gas rate with the area at
+# the centroid differs by (r_c / r_m)^2, more than 1e-4. a requested radius
+# between the half-way points of two midpoints and of two centroids selects the
+# outer shell of a gas file and the inner shell of a magnetized one, and the
+# certificate reports the radius asked for beside the radius used.
 #
 # cases: gas on the spherical line and on the (r, theta) plane with two and with
 # three stored velocity components, magnetized gas on the spherical line with
@@ -145,6 +152,11 @@ def test_radial_current_follows_the_stored_conserved_density(tmp_path, label):
         v_r = raw_primitive(path, "v1", ndim)
         density = den if magnetized else den / (np.sqrt(h) * r**2 * sine)
         current = density * (v_r - shift_over_lapse)
+        # the gas rate from the raw fields with no area of the test's own: the conserved
+        # density is densitized, alpha = 1 / sqrt(h) and beta^r = (2M / r) / h
+        if not magnetized:
+            integrand = den * (v_r / np.sqrt(h) - 2.0 * MASS / (r * h))
+            densitized = -2.0 * np.pi * np.sum(width * integrand, axis=0) if plane else -4.0 * np.pi * integrand
 
         measured = radial_mass_current(data)
         mdot, cert = accretion_from_checkpoint(data)
@@ -154,17 +166,34 @@ def test_radial_current_follows_the_stored_conserved_density(tmp_path, label):
             raw_rate = -2.0 * np.pi * np.sum(width * r**2 * sine * current, axis=0)
         else:
             raw_rate = -4.0 * np.pi * r**2 * current
-        area_ratio = (centroid / r) ** 2
-        errors["rate"] = departure(raw_rate * area_ratio, mdot)
-        print(label, stage, errors, "area ratio - 1", float(np.max(area_ratio - 1.0)))
+        errors["rate"] = departure(raw_rate, mdot)
+        if not magnetized:
+            errors["densitized rate"] = departure(densitized, mdot)
+        # the area at the other radius of the cell: the centroid for the gas, the midpoint
+        # for the magnetized gas
+        other = middle if magnetized else centroid
+        area_ratio = (other / r) ** 2
+        print(label, stage, errors, "other area ratio - 1", float(np.max(np.abs(area_ratio - 1.0))))
         assert max(errors.values()) < TOLERANCE, (stage, errors)
-        if magnetized:
-            assert np.all(area_ratio == 1.0)
-        else:
-            # the quadrature: the centroid area exceeds the midpoint area the gas stores
-            assert np.max(area_ratio - 1.0) > 1e-4, stage
-            assert departure(raw_rate, mdot) > 1e-4, stage
+        # negative control: the rate with the area at the other radius misses on every shell
+        assert np.min(np.abs(area_ratio - 1.0)) > 1e-4, stage
+        assert departure(raw_rate * area_ratio, mdot) > 1e-4, stage
         assert len(cert["actual_radii"]) == 4 and cert["requested_radii"] == cert["actual_radii"]
+        assert all(np.min(np.abs(r / radius - 1.0)) < 1e-14 for radius in cert["actual_radii"]), cert["actual_radii"]
+
+        # a radius between the half-way point of two midpoints and that of two centroids:
+        # the nearest midpoint is the outer cell, the nearest centroid the inner one
+        inner = 1
+        turn = 0.5 * (middle[inner] + middle[inner + 1]), 0.5 * (centroid[inner] + centroid[inner + 1])
+        asked = 0.5 * (turn[0] + turn[1])
+        assert turn[1] - turn[0] > 1e-4 * asked, turn
+        assert int(np.argmin(np.abs(middle - asked))) == inner + 1 and int(np.argmin(np.abs(centroid - asked))) == inner
+        chosen = inner if magnetized else inner + 1
+        far = float(r[-2])
+        _, asked_cert = accretion_from_checkpoint(data, radii=[asked, far])
+        assert asked_cert["requested_radii"] == [asked, far]
+        assert abs(asked_cert["actual_radii"][0] / r[chosen] - 1.0) < 1e-14, (asked_cert["actual_radii"], r[chosen])
+        assert asked_cert["samples"][asked_cert["actual_radii"][0]] == float(mdot[chosen])
 
         # the lorentz factor of the radial (and, on a plane, polar) motion alone, at the
         # metric sample of the run: what a reading without the other components gives
