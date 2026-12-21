@@ -518,7 +518,8 @@ where
     })
 }
 
-/// book one accepted diagnostic-shell flux receipt onto a horizon body.
+/// book one accepted diagnostic-shell flux receipt onto a horizon body: the receipt owns the
+/// body's accreted totals and its two rates, which hold the last accepted step's flux.
 pub fn book_horizon_receipt<const D: usize, const DOF: usize, Mem>(
     state: &mut FieldStore<D, DOF, Mem, f64>,
     index: usize,
@@ -531,19 +532,7 @@ pub fn book_horizon_receipt<const D: usize, const DOF: usize, Mem>(
     let Some(immersed) = state.immersed.as_mut() else {
         return;
     };
-    if let symbi_ib::BodyKind::Horizon {
-        total_accreted_mass,
-        total_accreted_energy,
-        mdot: mass_rate,
-        edot: energy_rate,
-        ..
-    } = &mut immersed.bodies.get_mut(index).kind
-    {
-        *total_accreted_mass += mdot * dt;
-        *total_accreted_energy += edot * dt;
-        *mass_rate = mdot;
-        *energy_rate = edot;
-    }
+    immersed.bodies.get_mut(index).book_shell_receipt(mdot, edot, dt);
 }
 
 /// map a stage index to the `post_godunov` semantic tag that the constrained-transport hook

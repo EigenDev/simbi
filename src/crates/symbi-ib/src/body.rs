@@ -679,6 +679,26 @@ impl<S: Scalar, const D: usize> Body<S, D> {
         )
     }
 
+    /// book one accepted diagnostic-shell receipt onto a horizon: `mdot` and `edot` are the fluxes of
+    /// rest mass and covariant energy into the hole over the step `dt`. the totals grow by rate
+    /// times step and the two rates hold this receipt until the next one replaces them, so a
+    /// receipt of zero flux sets both rates to zero. every other body kind is left as it is.
+    pub fn book_shell_receipt(&mut self, mdot: S, edot: S, dt: S) {
+        if let BodyKind::Horizon {
+            total_accreted_mass,
+            total_accreted_energy,
+            mdot: mass_rate,
+            edot: energy_rate,
+            ..
+        } = &mut self.kind
+        {
+            *total_accreted_mass += mdot * dt;
+            *total_accreted_energy += edot * dt;
+            *mass_rate = mdot;
+            *energy_rate = edot;
+        }
+    }
+
     pub fn has_accretion(&self) -> bool {
         matches!(
             self.kind,

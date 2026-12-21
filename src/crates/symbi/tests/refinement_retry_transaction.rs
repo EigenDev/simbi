@@ -154,6 +154,11 @@ fn rejected_second_fine_substep_does_not_double_book_horizon_receipts() {
     assert_eq!(hierarchy.levels[0].state.dt, 0.05);
     assert!((total_accreted_mass - 0.05).abs() < 8.0 * f64::EPSILON);
     assert!((total_accreted_energy - 0.10).abs() < 8.0 * f64::EPSILON);
+    // the rates every level holds are the accepted replay's receipt, the fluxes one and two
+    for (index, level) in hierarchy.levels.iter().enumerate() {
+        let BodyKind::Horizon { mdot, edot, .. } = level.state.immersed.as_ref().unwrap().bodies.get(0).kind else { unreachable!() };
+        assert_eq!((mdot, edot), (1.0, 2.0), "level {index}");
+    }
 }
 
 #[test]
@@ -255,6 +260,11 @@ fn decomposed_rejection_rolls_every_tile_back_collectively() {
             "tile {tile} holds {total_accreted_mass}, the accepted steps' receipts are {want}"
         );
         assert!((total_accreted_energy - 2.0 * want).abs() < 8.0 * f64::EPSILON);
+        // the merged fluxes of the last accepted root step, two and four, on every level
+        for (index, level) in hierarchy.levels.iter().enumerate() {
+            let BodyKind::Horizon { mdot, edot, .. } = level.state.immersed.as_ref().unwrap().bodies.get(0).kind else { unreachable!() };
+            assert_eq!((mdot, edot), (2.0, 4.0), "tile {tile} level {index}");
+        }
     }
 }
 

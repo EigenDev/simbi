@@ -140,6 +140,17 @@ fn ledgers(h: &Hier) -> Vec<(f64, f64)> {
         .collect()
 }
 
+/// the horizon body's (mdot, edot) of the last accepted root step on every level, coarsest first
+fn rates(h: &Hier) -> Vec<(f64, f64)> {
+    h.levels
+        .iter()
+        .map(|l| match l.state.immersed.as_ref().expect("bodies").bodies.get(0).kind {
+            BodyKind::Horizon { mdot, edot, .. } => (mdot, edot),
+            _ => panic!("body 0 is no horizon"),
+        })
+        .collect()
+}
+
 fn densities(h: &Hier, level: usize, origin: [isize; 2]) -> Vec<([isize; 2], u64)> {
     let s = &h.levels[level].state;
     let lo = [s.geom.interior.spaces[0].lo, s.geom.interior.spaces[1].lo];
@@ -164,6 +175,11 @@ fn a_refined_run_books_the_roots_shell_flux_on_every_level() {
     for (level, &(m, e)) in levels.iter().enumerate() {
         assert_eq!((m.to_bits(), e.to_bits()), (mass.to_bits(), energy.to_bits()), "level {level} holds another ledger");
     }
+    let (mdot, edot) = rates(&refined)[0];
+    assert!(mdot != 0.0 && edot != 0.0, "the root holds the rates ({mdot:e}, {edot:e}) after its last step");
+    for (level, &(m, e)) in rates(&refined).iter().enumerate() {
+        assert_eq!((m.to_bits(), e.to_bits()), (mdot.to_bits(), edot.to_bits()), "level {level} holds other rates");
+    }
     // the patch sits outside the shell band, far from the shell: the root flow across the shell
     // stays close to the unrefined one, whose ledger the refined one reproduces to the patch's
     // reach. the measured gap is recorded below; it bounds nothing about the method
@@ -177,6 +193,8 @@ fn refined_host_tiles_cut_through_the_shell_book_the_single_hierarchy_ledger() {
     let mut want = single(true);
     want.evolve(T_FINAL).expect("single evolve");
     let (mass, energy) = ledgers(&want)[0];
+    let (mdot, edot) = rates(&want)[0];
+    assert!(mdot != 0.0 && edot != 0.0, "the single hierarchy holds the rates ({mdot:e}, {edot:e}) after its last step");
     let root: std::collections::HashMap<_, _> = densities(&want, 0, [0, 0]).into_iter().collect();
     // x = 16 cuts the shell; 9 and 28 cut the shell and the patch
     for cuts in [[vec![16], vec![]], [vec![9, 28], vec![]]] {
@@ -195,6 +213,9 @@ fn refined_host_tiles_cut_through_the_shell_book_the_single_hierarchy_ledger() {
             }
             for (level, (m, e)) in ledgers(h).into_iter().enumerate() {
                 assert_eq!((m.to_bits(), e.to_bits()), (mass.to_bits(), energy.to_bits()), "cuts {cuts:?}: tile {flat} level {level} ledger ({m:e}, {e:e}) against ({mass:e}, {energy:e})");
+            }
+            for (level, (m, e)) in rates(h).into_iter().enumerate() {
+                assert_eq!((m.to_bits(), e.to_bits()), (mdot.to_bits(), edot.to_bits()), "cuts {cuts:?}: tile {flat} level {level} rates ({m:e}, {e:e}) against ({mdot:e}, {edot:e})");
             }
         }
     }

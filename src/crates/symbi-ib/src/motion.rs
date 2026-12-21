@@ -147,6 +147,7 @@ const KEPLER_MAX_ITERATIONS: usize = 200;
 /// the binary motion is prescribed (Keplerian, independent of the feedback). applying identical deltas
 /// to two identical collections yields identical state -- the property the decomposed loop relies on
 /// to keep every tile's bodies in lockstep (same global delta + same prescribed advance on each tile).
+/// a horizon's accreted totals and rates are owned by its shell receipt and pass through unchanged.
 /// the source prefix is what integrates here: fragments (bodies beyond
 /// `source_count()`) get their ledger fields booked but their motion belongs to
 /// the bonded-fragment subcycle, which consumes the same deltas as frozen
@@ -184,24 +185,18 @@ pub fn apply_body_deltas<const D: usize>(
                 *total_accreted_mass += delta.mass_delta;
                 *accretion_rate = if dt > 0.0 { delta.mass_delta / dt } else { 0.0 };
             }
-            // the GR horizon books the accreted rest mass together with the covariant energy the shell-flux
-            // reduction measured this step (the energy is exactly conserved, so edot is well-defined).
-            if let BodyKind::Horizon {
-                total_accreted_mass,
-                total_accreted_energy,
-                mdot,
-                edot,
-                ..
-            } = &mut body.kind
-            {
-                *total_accreted_mass += delta.mass_delta;
-                *total_accreted_energy += delta.energy_delta;
-                *mdot = if dt > 0.0 { delta.mass_delta / dt } else { 0.0 };
-                *edot = if dt > 0.0 {
-                    delta.energy_delta / dt
-                } else {
-                    0.0
-                };
+            // a horizon's totals and rates belong to its shell receipt (`Body::book_shell_receipt`),
+            // booked once per accepted step: this update leaves them as the receipt set them. a
+            // delta that carries mass or energy for a horizon would be a second booking of the shell.
+            if matches!(body.kind, BodyKind::Horizon { .. }) {
+                assert!(
+                    delta.mass_delta == 0.0 && delta.energy_delta == 0.0,
+                    "body {}: the ledger of a horizon belongs to its shell receipt; the body update was \
+                     handed the mass delta {:e} and the energy delta {:e}",
+                    delta.idx,
+                    delta.mass_delta,
+                    delta.energy_delta
+                );
             }
         }
     }
@@ -703,6 +698,89 @@ mod tests {
             assert_eq!(coll.get(ii).position, *position, "body {ii} moved in its corotating frame");
             assert_eq!(coll.get(ii).velocity, Tensor::zeros(), "body {ii} gained a frame-relative velocity");
         }
+    }
+
+    fn horizon_ledger(coll: &BodyCollection<f64, 3>) -> (f64, f64, f64, f64) {
+        match coll.get(0).kind {
+            BodyKind::Horizon { total_accreted_mass, total_accreted_energy, mdot, edot, .. } => (total_accreted_mass, total_accreted_energy, mdot, edot),
+            _ => panic!("body 0 is the horizon"),
+        }
+    }
+
+    /// the body update of one step of a run whose kernels book nothing onto the horizon: the
+    /// consolidated deltas of an empty accumulator
+    fn update_without_deltas(coll: &mut BodyCollection<f64, 3>, dt: f64) {
+        let deltas = crate::DiagnosticAccumulator::<f64, 3>::new(1).consolidate();
+        assert_eq!((deltas.len(), deltas[0].mass_delta, deltas[0].energy_delta), (1, 0.0, 0.0));
+        apply_body_deltas(coll, &deltas, dt);
+    }
+
+    #[test]
+    fn the_body_update_keeps_the_rates_of_the_accepted_shell_receipt() {
+        let dt = 0.15;
+        let mut coll = BodyCollection::<f64, 3>::new().add(Body::horizon(0, 1.6, 3.0));
+
+        // first accepted step: the receipt, then the body update of the same step
+        coll.get_mut(0).book_shell_receipt(60.0, -4.0, dt);
+        update_without_deltas(&mut coll, dt);
+        let first = horizon_ledger(&coll);
+        assert_eq!(first, (60.0 * dt, -4.0 * dt, 60.0, -4.0), "after the first step");
+
+        // second accepted step with another flux: the rates are the second receipt's, and each
+        // rate times the step is that step's change of its total, the energy with its sign
+        coll.get_mut(0).book_shell_receipt(62.0, -3.5, dt);
+        update_without_deltas(&mut coll, dt);
+        let second = horizon_ledger(&coll);
+        assert_eq!((second.2, second.3), (62.0, -3.5), "after the second step");
+        assert_eq!((second.0, second.1), (first.0 + 62.0 * dt, first.1 + -3.5 * dt));
+        assert!(second.0 - first.0 > 0.0 && second.1 - first.1 < 0.0, "the second step booked nothing");
+        assert!((second.2 * dt - (second.0 - first.0)).abs() < 4.0 * f64::EPSILON * second.0);
+        assert!((second.3 * dt - (second.1 - first.1)).abs() < 4.0 * f64::EPSILON * second.1.abs());
+
+        // third accepted step through a shell that carries no flux: both rates read zero and the
+        // totals stand
+        coll.get_mut(0).book_shell_receipt(0.0, 0.0, dt);
+        let zero = horizon_ledger(&coll);
+        assert_eq!(zero, (second.0, second.1, 0.0, 0.0), "after a receipt of zero flux");
+        update_without_deltas(&mut coll, dt);
+        assert_eq!(horizon_ledger(&coll), zero, "after the body update of the zero step");
+
+        // a body update between receipts leaves the ledger as the last receipt set it
+        coll.get_mut(0).book_shell_receipt(7.0, -0.5, dt);
+        let fourth = horizon_ledger(&coll);
+        for _ in 0..3 {
+            update_without_deltas(&mut coll, dt);
+        }
+        assert_eq!(horizon_ledger(&coll), fourth);
+    }
+
+    #[test]
+    #[should_panic(expected = "belongs to its shell receipt")]
+    fn a_mass_delta_for_a_horizon_is_refused_by_the_body_update() {
+        let mut coll = BodyCollection::<f64, 3>::new().add(Body::horizon(0, 1.6, 3.0));
+        let mut delta = crate::BodyDelta::<f64, 3>::new(0);
+        delta.mass_delta = 9.0;
+        delta.energy_delta = -0.6;
+        apply_body_deltas(&mut coll, &[delta], 0.15);
+    }
+
+    #[test]
+    fn a_sink_books_its_mass_delta_and_its_rate_through_the_body_update() {
+        let mut coll = BodyCollection::<f64, 3>::new().add(Body::black_hole(0, Tensor::zeros(), Tensor::zeros(), 1.0, 0.1, 0.04, 10.0, 0.0, 0.2));
+        let ledger = |coll: &BodyCollection<f64, 3>| match coll.get(0).kind {
+            BodyKind::BlackHole { total_accreted_mass, accretion_rate, .. } => (total_accreted_mass, accretion_rate),
+            _ => panic!("body 0 is the sink"),
+        };
+        let mut delta = crate::BodyDelta::<f64, 3>::new(0);
+        delta.mass_delta = 0.3;
+        apply_body_deltas(&mut coll, &[delta], 0.1);
+        assert_eq!(ledger(&coll), (0.3, 0.3 / 0.1));
+        // a step that removes nothing leaves the total and sets the rate to zero
+        apply_body_deltas(&mut coll, &[crate::BodyDelta::<f64, 3>::new(0)], 0.1);
+        assert_eq!(ledger(&coll), (0.3, 0.0));
+        // a receipt meant for a horizon leaves a sink as it is
+        coll.get_mut(0).book_shell_receipt(60.0, -4.0, 0.1);
+        assert_eq!(ledger(&coll), (0.3, 0.0));
     }
 
     fn eccentric(q: f64, e: f64) -> BodyCollection<f64, 2> {

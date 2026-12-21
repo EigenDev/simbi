@@ -8,7 +8,9 @@
 //   (the tiles carry the whole grid's origin and the index of their first cell);
 // - the accreted mass and the accreted energy equal the single grid's bit for
 //   bit: each tile adds its shell terms into an exact sum, and the four
-//   partials merge into the integer the whole grid's sum holds, rounded once.
+//   partials merge into the integer the whole grid's sum holds, rounded once;
+// - the two rates every tile holds after the last accepted step equal the
+//   single grid's bit for bit and are nonzero.
 // the horizon shell spans all four tiles, so the ledger each tile books is the
 // cross-tile sum of the four shell partials.
 // =============================================================================
@@ -55,6 +57,14 @@ fn make(cells: [usize; 2], lo: [usize; 2], bnd: Boundaries<2>) -> (Sim, Kern) {
 fn ledger(sim: &Sim) -> (f64, f64) {
     match sim.immersed.as_ref().expect("horizon body").bodies.get(0).kind {
         BodyKind::Horizon { total_accreted_mass, total_accreted_energy, .. } => (total_accreted_mass, total_accreted_energy),
+        _ => panic!("test body is not a horizon"),
+    }
+}
+
+/// the rates of the last accepted step's receipt
+fn rates(sim: &Sim) -> (f64, f64) {
+    match sim.immersed.as_ref().expect("horizon body").bodies.get(0).kind {
+        BodyKind::Horizon { mdot, edot, .. } => (mdot, edot),
         _ => panic!("test body is not a horizon"),
     }
 }
@@ -118,9 +128,13 @@ fn four_tiles_meeting_at_the_horizon_book_the_single_grid_ledger() {
 
     let (mass, energy) = ledger(&single);
     assert!(mass.abs() > 1e-12 && energy.abs() > 1e-12, "the horizon booked nothing; the gate is vacuous");
+    let (mdot, edot) = rates(&single);
+    assert!(mdot != 0.0 && edot != 0.0, "the single grid holds the rates ({mdot:e}, {edot:e}) after its last step");
     for (flat, (tile, _)) in tiles.iter().enumerate() {
         let (tile_mass, tile_energy) = ledger(tile);
         assert_eq!(tile_mass.to_bits(), mass.to_bits(), "tile {flat}: accreted mass {tile_mass:e} against {mass:e}");
         assert_eq!(tile_energy.to_bits(), energy.to_bits(), "tile {flat}: accreted energy {tile_energy:e} against {energy:e}");
+        let (tile_mdot, tile_edot) = rates(tile);
+        assert_eq!((tile_mdot.to_bits(), tile_edot.to_bits()), (mdot.to_bits(), edot.to_bits()), "tile {flat}: rates ({tile_mdot:e}, {tile_edot:e}) against ({mdot:e}, {edot:e})");
     }
 }
