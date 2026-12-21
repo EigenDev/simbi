@@ -100,6 +100,20 @@ pub enum BodyKind<S: Scalar> {
     },
 }
 
+impl<S: Scalar> BodyKind<S> {
+    /// the name a checkpoint records for the kind
+    pub fn name(&self) -> &'static str {
+        match self {
+            BodyKind::Passive => "passive",
+            BodyKind::Gravitational { .. } => "gravitational",
+            BodyKind::BlackHole { .. } => "black_hole",
+            BodyKind::Horizon { .. } => "horizon",
+            BodyKind::Planet { .. } => "planet",
+            BodyKind::RigidSphere { .. } => "rigid_sphere",
+        }
+    }
+}
+
 /// the hydrodynamic penalization stack a body's surface runs (the property
 /// algebra). config-static — a parameter set, restored from the config on restart.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -814,6 +828,20 @@ mod tests {
         assert!(b.has_gravity());
         assert!(!b.has_accretion());
         assert_eq!(b.softening(), Some(0.04));
+    }
+
+    #[test]
+    fn every_kind_has_the_name_a_checkpoint_records() {
+        let (zero, one) = (V2::zeros(), 1.0);
+        let names = [
+            Body::<f64, 2>::passive(0, zero, zero, one, 0.1).kind.name(),
+            Body::<f64, 2>::gravitational(0, zero, zero, one, 0.1, 0.04).kind.name(),
+            Body::<f64, 2>::black_hole(0, zero, zero, one, 0.1, 0.04, 10.0, 0.0, 0.2).kind.name(),
+            Body::<f64, 2>::horizon(0, 1.6, 3.0).kind.name(),
+            Body::<f64, 2>::planet(0, zero, zero, one, 0.1, 1.0, true).kind.name(),
+            Body::<f64, 2>::rigid_sphere(0, zero, zero, one, 0.1, 1.0, true).kind.name(),
+        ];
+        assert_eq!(names, ["passive", "gravitational", "black_hole", "horizon", "planet", "rigid_sphere"]);
     }
 
     #[test]

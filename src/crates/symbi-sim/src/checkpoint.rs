@@ -370,6 +370,7 @@ struct BodyStateSnap {
     orientation: Vec<f64>,     // [nb, 3, 3] row-major rotation matrix (evolved spin state)
     omega: Vec<f64>,           // [nb, 3] angular-velocity vector
     shape_json: Vec<String>,   // per-body CSG wire (empty = the analytic sphere), for viz
+    kind: Vec<&'static str>,   // per-body kind name: the horizon of a ledger is the body of kind "horizon"
     nb: usize,
     fragments: Option<FragmentSnap>,
 }
@@ -428,6 +429,7 @@ fn body_state_snap<const D: usize>(im: &ImmersedBodies<D>) -> BodyStateSnap {
         orientation: Vec::with_capacity(nb * 9),
         omega: Vec::with_capacity(nb * 3),
         shape_json: Vec::with_capacity(nb),
+        kind: Vec::with_capacity(nb),
         nb,
         fragments: im.fragment_physics.as_ref().map(fragment_snap),
     };
@@ -441,6 +443,7 @@ fn body_state_snap<const D: usize>(im: &ImmersedBodies<D>) -> BodyStateSnap {
                 .unwrap_or_default(),
         );
         let body = im.bodies.get(b);
+        snap.kind.push(body.kind.name());
         for a in 0..D {
             snap.pos.push(body.position[a]);
             snap.vel.push(body.velocity[a]);
@@ -814,6 +817,11 @@ fn body_state_group<'a, const D: usize>(snap: &'a BodyStateSnap, heat_name: &str
     // body silhouette from it + the position/orientation.
     for (b, wire) in snap.shape_json.iter().enumerate() {
         t.push_attr(format!("shape_{b}"), wire.clone());
+    }
+    // the kind of every body as a string attr: a reader identifies the horizon of the ledger, and
+    // tells a sink from a wall, by name
+    for (b, kind) in snap.kind.iter().enumerate() {
+        t.push_attr(format!("kind_{b}"), kind.to_string());
     }
     if let Some(f) = &snap.fragments {
         let nbond = f.bond_rest.len();
