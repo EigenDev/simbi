@@ -11,7 +11,7 @@ authors = [
 ]
 description = "Python module to solve relativistic (magneto)hydrodynamics with a rust backend"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.13"
 keywords = ["physics", "relativity"]
 license = "MIT"
 license-files = ["LICENSE"]
@@ -27,6 +27,7 @@ dependencies = [
     "numpy",
     "h5py",
     "matplotlib",
+    "pillow>=13.0.0",
     "astropy",
     "halo",
     "rich",

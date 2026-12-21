@@ -15,7 +15,7 @@
 
 [![MIT License](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)](https://opensource.org/licenses/MIT)
 [![Rust](https://img.shields.io/badge/Rust-backend-orange.svg?style=for-the-badge&logo=rust)](https://www.rust-lang.org/)
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg?style=for-the-badge&logo=python)](https://www.python.org/downloads/)
+[![Python 3.13+](https://img.shields.io/badge/Python-3.13%2B-blue.svg?style=for-the-badge&logo=python)](https://www.python.org/downloads/)
 [![CUDA](https://img.shields.io/badge/CUDA-supported-76B900.svg?style=for-the-badge&logo=nvidia)](https://developer.nvidia.com/cuda-toolkit)
 [![ROCm](https://img.shields.io/badge/ROCm-supported-ED1C24.svg?style=for-the-badge&logo=amd)](https://rocm.docs.amd.com/)
 
@@ -114,7 +114,7 @@ Cargo and maturin handle the Rust and Python portions of the build. I still have
 ### What you need
 
 - A Rust toolchain (cargo), the easy way is [rustup](https://rustup.rs)
-- Python 3.10 or newer
+- Python 3.13 or newer
 - HDF5 (it gets linked into the extension)
 - For NVIDIA GPU execution, a driver providing `libcuda` and `libnvrtc`
 - For AMD GPU execution, ROCm providing `libamdhip64` and `libhiprtc`
@@ -1245,7 +1245,7 @@ Found a bug or want a feature? Open an issue at [GitHub Issues](https://github.c
 When an install fails, check the basics first:
 
 ```bash
-python --version   # want 3.10 or newer
+python --version   # want 3.13 or newer
 cargo --version    # the rust toolchain is present
 nvidia-smi         # the GPU and driver are visible (NVIDIA)
 rocminfo           # the GPU and ROCm runtime are visible (AMD)
