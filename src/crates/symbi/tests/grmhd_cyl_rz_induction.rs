@@ -177,7 +177,7 @@ macro_rules! one_step {
                     let face = |ax: usize, at: [isize; 2]| *mhd.bface[ax].view().at(at);
                     let through = [g([big_r - 0.5 * d, z]) * face(0, c), g([big_r + 0.5 * d, z]) * face(0, [c[0] + 1, c[1]]), g([big_r, z - 0.5 * d]) * face(1, c), g([big_r, z + 0.5 * d]) * face(1, [c[0], c[1] + 1])];
                     let scale = through.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-                    worst = worst.max((through[1] - through[0] + through[3] - through[2]).abs() / scale);
+                    worst = largest(worst, (through[1] - through[0] + through[3] - through[2]).abs() / scale);
                 }
                 worst
             };
@@ -214,8 +214,16 @@ fn step(chart: Chart, case: Case, solver: Solver, method: CtMethod, cells: usize
     }
 }
 
-/// (least, mean, largest) of a set of values
+/// the larger of a running largest value and one sample. f64::max returns its other operand
+/// when one is nan, so each sample is required finite before it enters the reduction
+fn largest(so_far: f64, sample: f64) -> f64 {
+    assert!(sample.is_finite(), "a measured sample reads {sample}");
+    so_far.max(sample)
+}
+
+/// (least, mean, largest) of a set of finite values
 fn spread(values: &[f64]) -> [f64; 3] {
+    assert!(values.iter().all(|v| v.is_finite()), "a measured rate reads nan or infinite: {values:?}");
     let (lo, hi) = values.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
     [lo, values.iter().sum::<f64>() / values.len() as f64, hi]
 }
@@ -224,7 +232,7 @@ fn spread(values: &[f64]) -> [f64; 3] {
 /// and the largest face divergence of the four states involved
 fn odd_rate(chart: Chart, make: impl Fn(f64) -> Case, solver: Solver, method: CtMethod, cells: usize) -> (Vec<f64>, f64) {
     let (plus, minus) = (step(chart, make(RATE), solver, method, cells), step(chart, make(-RATE), solver, method, cells));
-    let divergence = plus.divergence.iter().chain(&minus.divergence).fold(0.0f64, |m, v| m.max(*v));
+    let divergence = plus.divergence.iter().chain(&minus.divergence).fold(0.0f64, |m, v| largest(m, *v));
     (plus.rates.iter().zip(&minus.rates).map(|(p, m)| 0.5 * (p - m)).collect(), divergence)
 }
 
@@ -251,7 +259,7 @@ fn follows(name: &str, make: impl Fn(f64) -> Case + Copy, want: f64) {
             for method in METHODS {
                 let (odd, divergence) = odd_rate(chart, make, solver, method, 24);
                 let [lo, mean, hi] = spread(&odd);
-                let distance = |odd: &[f64]| odd.iter().fold(0.0f64, |m, v| m.max((v / want - 1.0).abs()));
+                let distance = |odd: &[f64]| odd.iter().fold(0.0f64, |m, v| largest(m, (v / want - 1.0).abs()));
                 let off = distance(&odd);
                 let finer = distance(&odd_rate(chart, make, solver, method, 48).0);
                 println!("{name} {chart:?} {solver:?} {method:?}: on 48 cells off by {finer:.3e}");
@@ -298,7 +306,7 @@ fn a_velocity_along_the_field_leaves_the_induction_rate_unchanged() {
                     let delta: Vec<f64> = plus.rates.iter().zip(&minus.rates).map(|(p, m)| p - m).collect();
                     let [lo, mean, hi] = spread(&delta);
                     // the difference a flux weighted half a cell off in radius leaves
-                    let misplaced = plus.radius.iter().map(|big_r| RATE * 0.5 * width(cells) / big_r).fold(0.0f64, f64::max);
+                    let misplaced = plus.radius.iter().map(|big_r| RATE * 0.5 * width(cells) / big_r).fold(0.0f64, largest);
                     println!("SLIDING {chart:?} {solver:?} {method:?} {cells} cells: difference least {lo:+.6e} mean {mean:+.6e} largest {hi:+.6e}; half a cell of radius would leave {misplaced:.6e}");
                     assert!(lo.abs().max(hi.abs()) < sliding_bound(chart, cells) && sliding_bound(chart, cells) < 0.05 * misplaced, "SLIDING {chart:?} {solver:?} {method:?} {cells} cells: reversing the velocity along the field moves the rate by {lo:+e} to {hi:+e}");
                 }

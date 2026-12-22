@@ -110,6 +110,13 @@ fn edge(ii: usize, jj: usize) -> f64 {
     0.7 * x - 0.9 * y + 0.05 * x * x + 0.03 * x * y + 0.02 * y * y
 }
 
+/// the larger of a running largest value and one sample. f64::max returns its other operand
+/// when one is nan, so each sample is required finite before it enters the reduction
+fn largest(so_far: f64, sample: f64) -> f64 {
+    assert!(sample.is_finite(), "a measured sample reads {sample}");
+    so_far.max(sample)
+}
+
 fn curl_obeys_faraday(plane: Plane) {
     let s = plane.handedness();
     let (along_0, along_1) = (curl(plane, 0, edge), curl(plane, 1, edge));
@@ -125,7 +132,7 @@ fn curl_obeys_faraday(plane: Plane) {
             assert!(want_0.abs() > 1.0e-6 && want_1.abs() > 1.0e-6, "the edge field has a gradient along both axes at ({ii}, {jj})");
             for (got, want, name) in [(at(&along_0, ii, jj), want_0, "a0"), (at(&along_1, ii, jj), want_1, "a1")] {
                 assert!(got * want > 0.0, "{plane:?}: the {name} face at ({ii}, {jj}) changed by {got:e} where faraday's law gives {want:e}");
-                worst = worst.max((got / want - 1.0).abs());
+                worst = largest(worst, (got / want - 1.0).abs());
             }
         }
     }
@@ -204,10 +211,10 @@ fn contact_weighs_each_flux_at_its_face(plane: Plane) {
     for ii in 1..M - 1 {
         for jj in 1..M - 1 {
             let want = face_terms(plane, ii, jj, false);
-            worst = worst.max((at(&emf, ii, jj) / want - 1.0).abs());
+            worst = largest(worst, (at(&emf, ii, jj) / want - 1.0).abs());
             // the same fluxes weighted on the faces of the other family: the distance the
             // comparison resolves
-            apart = apart.max((face_terms(plane, ii, jj, true) / want - 1.0).abs());
+            apart = largest(apart, (face_terms(plane, ii, jj, true) / want - 1.0).abs());
         }
     }
     println!("CONTACT {:?} axes {:?}: largest relative distance from the face-centered weights {worst:.3e}; the other placement lies up to {apart:.3e} away", plane.coords, plane.axes);
