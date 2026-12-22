@@ -58,15 +58,28 @@
 //   or more from the polar edges of the wedge
 // - the wedge is 3.5 < r < 15.5, 1.1 < theta < 1.9 with open faces. light
 //   leaves the radial faces at (1 - H) / (1 + H) and -1 and stays outside the
-//   cells read until the last reading, asserted
+//   cells read, and outside the reach of the arrival search beyond them, until
+//   the last reading, asserted. the polar faces lie two rows from the cells
+//   read; what they and the radial faces change is measured by repeating the
+//   runs on a wedge padded beyond every face and comparing the same cells
 //
 // - a reading holds, for v^phi and for B^phi separately, the l1 distance from
 //   the linear solution, the projection on it, and the arrival: the
 //   displacement of the linear solution along r that correlates best with the
-//   run over the whole window
+//   run over the whole window. the search samples displacements out to 0.24
+//   either way and reports an arrival when the largest correlation sampled has
+//   a smaller one on each side; otherwise the reading is unbracketed and fails.
+//   a parabola through the three cells about the maximum of the run sits 0.65
+//   of a cell from the linear solution on every grid while the l1 distance is
+//   0.2%; the cause of that offset is unexplained, and the peak of the run is
+//   left out of every bound
+// - a paired reading is a twisted run less its untwisted twin at one place:
+//   two senses x three places, 6 per flux and grid; 12 per grid across the two
+//   fluxes, 18 per flux across the three grids, 36 in all, each holding the two
+//   components v^phi and B^phi, 72 component values
 //
 // measured on 300 x 8, 450 x 12 and 600 x 16 cells, both fluxes alike to four
-// digits, 18 readings per grid: l1 at most 1.83e-2, 8.1e-3, 4.47e-3 with orders
+// digits, 12 paired readings per grid: l1 at most 1.83e-2, 8.1e-3, 4.47e-3 with orders
 // 1.96 or more and 2.07 or more; amplitude within 2.3e-3, 6.9e-4, 2.9e-4 of one;
 // arrival 1.9e-3, 9.3e-4, 5.5e-4 of the distance traveled, ahead; the untwisted
 // atmosphere drifts by 3.1e-4, 1.35e-4, 7.6e-5 at most (its pressure) and holds
@@ -78,8 +91,11 @@
 //
 // the retry guard admits zero rejections, so every run that reaches its end
 // time accepted each step at its first attempt. the first-order fallback flag
-// and the freeze flag are sampled at the end of each accepted step, where they
-// hold the marks of its last stage.
+// and the freeze flag are sampled once at the end of each accepted step, where
+// they hold the marks of its last stage; the marks of the first stage are
+// outside this sample. the driver hands the state of the last step of an
+// evolution to the callback a second time, and the record counts a state by
+// its iteration, so the steps counted equal the iterations taken.
 //
 // run: cargo test -p symbi --test grmhd_sph_rtheta_torsional_alfven
 // =============================================================================
@@ -147,11 +163,16 @@ fn grid(q: usize) -> Grid {
     Grid { cells: [150 * q, 4 * q], lo: [R_SPAN[0], TH_SPAN[0]], hi: [R_SPAN[1], TH_SPAN[1]] }
 }
 
-/// the same widths on a wedge with 10 q radial cells (0.8) and q polar cells (0.2 rad) more
-/// beyond each face
-fn padded(q: usize) -> Grid {
-    Grid { cells: [170 * q, 6 * q], lo: [R_SPAN[0] - 0.8, TH_SPAN[0] - 0.2], hi: [R_SPAN[1] + 0.8, TH_SPAN[1] + 0.2] }
+/// the same widths on a wedge with `inner` q radial cells (0.08 each) more beyond the inner
+/// face, 10 q (0.8) beyond the outer face and q polar cells (0.2 rad) beyond each polar face
+fn padded(q: usize, inner: usize) -> Grid {
+    Grid { cells: [(160 + inner) * q, 6 * q], lo: [R_SPAN[0] - 0.08 * inner as f64, TH_SPAN[0] - 0.2], hi: [R_SPAN[1] + 0.8, TH_SPAN[1] + 0.2] }
 }
+
+/// the inner padding of the wedge compared on the same cells, 0.4 to r = 3.1, and of the wedge
+/// read on all its rows, 0.8 to r = 2.7. the first cell beside the open inner face at r = 2.7
+/// holds a flag once under hlld with the outward pulse
+const INNER_PADS: [usize; 2] = [5, 10];
 
 impl Grid {
     fn widths(&self) -> [f64; 2] {
@@ -205,9 +226,10 @@ enum Law {
     EnthalpyOnly,
     /// the density alone for inertia
     Newtonian,
-    /// the comoving speed carried to the grid as alpha v_A -+ beta^r, the law of a gas at
-    /// rest with respect to the normal observer
-    NormalObserver,
+    /// an intentionally wrong shortcut: alpha v_A -+ beta^r. it takes the gas to be at rest
+    /// for the normal observer, where the static gas moves at H, and it leaves out the
+    /// division by sqrt(gamma_rr) that turns an orthonormal speed into dr/dt
+    Shortcut,
     /// the wave operator of flat space on the same atmosphere
     FlatOperator,
 }
@@ -232,7 +254,7 @@ fn alfven(of: Setup, r: f64, law: Law) -> f64 {
 fn characteristic(of: Setup, r: f64, sign: f64, law: Law) -> f64 {
     let (h, s) = (big_h(of, r), sign * alfven(of, r, law));
     match law {
-        Law::NormalObserver => s / (1.0 + h).sqrt() - h / (1.0 + h),
+        Law::Shortcut => s / (1.0 + h).sqrt() - h / (1.0 + h),
         Law::FlatOperator => s,
         _ => s * (1.0 - h) / (1.0 + h * s),
     }
@@ -435,17 +457,20 @@ fn kernels(alloc: &symbi_algebra::Domain<2>, solver: Solver) -> Kern {
     Kern::new(GAMMA, CFL, THETA, alloc).with_solver(solver).expect("solver/regime mismatch")
 }
 
-/// what a run recorded besides its fields
-#[derive(Clone, Copy, Debug, Default)]
+/// what a run recorded besides its fields, each accepted step counted once
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Record {
+    /// the accepted steps
     steps: u64,
-    /// the cells holding the first-order fallback flag or the freeze flag, summed over the
-    /// ends of the accepted steps
-    flagged_at_step_end: usize,
+    /// the iteration of the last state counted
+    iteration: u64,
+    /// the sum of the accepted steps
+    elapsed: f64,
+    /// the iteration and the (r, theta) of every cell holding the first-order fallback flag
+    /// or the freeze flag at the end of an accepted step
+    flags: Vec<(u64, [f64; 2])>,
     /// the largest and the least step accepted
     step: [f64; 2],
-    /// the largest radius of a flagged cell, zero where no cell is flagged
-    flagged_out_to: f64,
 }
 
 /// builders, evolution and readout for one chart
@@ -460,20 +485,32 @@ macro_rules! chart {
                 // takes at most t / (0.9 cfl dr) steps besides one shortened at each stop
                 let budget = record.steps + ((t - sim.time) / (0.9 * CFL * dr)).ceil() as u64 + 2;
                 let started = std::time::Instant::now();
+                let (first, from) = (sim.iteration, sim.time);
+                assert_eq!(record.iteration, first, "the record follows this evolution from its start");
                 evolve_with_callback(sim, sub, t, 1, |s: &$sim| {
+                    // the state of the last step arrives a second time when the evolution ends
+                    if s.iteration == record.iteration {
+                        return;
+                    }
+                    assert_eq!(s.iteration, record.iteration + 1, "one callback per accepted step");
+                    record.iteration = s.iteration;
                     record.steps += 1;
+                    record.elapsed += s.dt;
                     record.step = [record.step[0].max(s.dt), if record.step[1] == 0.0 { s.dt } else { record.step[1].min(s.dt) }];
                     assert!(record.steps <= budget, "{solver:?}: {} steps taken at t = {} with the step {}", record.steps, s.time, s.dt);
                     assert!(started.elapsed().as_secs() < 900, "{solver:?}: {} steps in {} s at t = {}", record.steps, started.elapsed().as_secs(), s.time);
                     for cc in s.geom.interior.iter() {
                         if *s.workspace.fofc_flag.view().at(cc) > 0.0 || *s.workspace.freeze_applied.view().at(cc) > 0.0 {
-                            record.flagged_at_step_end += 1;
-                            record.flagged_out_to = record.flagged_out_to.max(s.geom.cell_coord(cc)[0]);
+                            record.flags.push((s.iteration, s.geom.cell_coord(cc)));
                         }
                     }
                 })
                 .expect("evolve failed");
                 assert!((sim.time - t).abs() < 1.0e-12, "the run stopped at t = {} of {t}", sim.time);
+                // every accepted step counted once: the count is the iterations taken and the
+                // steps sum to the time evolved
+                assert_eq!(record.steps, sim.iteration, "steps counted against iterations taken since the build");
+                assert!(sim.iteration > first && (record.elapsed - sim.time).abs() < 1.0e-9 * sim.time.max(1.0), "{} steps from t = {from} sum to {} at t = {}", sim.iteration - first, record.elapsed, sim.time);
                 sub.c2p(sim);
             }
 
@@ -546,11 +583,14 @@ fn sqrt_gamma(of: Setup, r: f64, th: f64) -> f64 {
     r * r * th.sin() * (1.0 + big_h(of, r)).sqrt()
 }
 
+/// the index, midpoint and stored fields of every interior cell
+type Rows = Vec<([isize; 2], [f64; 2], [f64; FIELDS])>;
+
 /// one run stopped at each time: the rows at each stop and the record
 struct Run {
     grid: Grid,
-    stops: Vec<Vec<([isize; 2], [f64; 2], [f64; FIELDS])>>,
-    seeded: Vec<([isize; 2], [f64; 2], [f64; FIELDS])>,
+    stops: Vec<Rows>,
+    seeded: Rows,
     /// the face divergence before the first step and at the last stop
     divergence: [f64; 2],
     record: Record,
@@ -586,9 +626,8 @@ struct Reading {
     l1: [f64; 2],
     /// how far the measured v^phi and B^phi lie ahead of the reference along r, over the
     /// distance traveled: the displacement of the reference that correlates best with the run
-    /// over the whole window. the three cells about the maximum are a poor arrival mark, since
-    /// the limiter flattens the reconstruction at an extremum
-    arrival: [f64; 2],
+    /// over the whole window. absent where the reading is taken for its distance alone
+    arrival: Option<[Arrival; 2]>,
     /// the largest change of rho and p, relative, and of v^r, v^theta, B^r, B^theta over the
     /// static velocity and the monopole, over the relative size of the twist
     compressive: f64,
@@ -597,9 +636,89 @@ struct Reading {
     cells: usize,
 }
 
+/// the displacements searched for the arrival: steps of 0.004 out to 0.24 either way, twice
+/// the largest displacement a bound admits at the longest distance traveled
+const SEARCH_STEP: f64 = 0.004;
+const SEARCH_REACH: isize = 60;
+const SEARCH: f64 = SEARCH_STEP * SEARCH_REACH as f64;
+
+/// the displacement at which a correlation is largest
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Arrival {
+    /// the largest correlation sampled has a smaller one on each side: the vertex of the
+    /// parabola through the three, within half a step of the largest sample
+    At(f64),
+    /// the largest correlation sampled lies at this end of the search, or the three samples
+    /// about it bend upward; NaN where a sample is not finite
+    Unbracketed(f64),
+}
+
+impl Arrival {
+    fn over(self, distance: f64) -> Arrival {
+        match self {
+            Arrival::At(d) => Arrival::At(d / distance),
+            Arrival::Unbracketed(d) => Arrival::Unbracketed(d / distance),
+        }
+    }
+
+    /// true for a bracketed arrival of size below the bound
+    fn within(self, bound: f64) -> bool {
+        matches!(self, Arrival::At(d) if d.abs() < bound)
+    }
+
+    /// the bracketed displacement
+    fn at(self) -> f64 {
+        match self {
+            Arrival::At(d) => d,
+            Arrival::Unbracketed(d) => panic!("the search holds no bracketed arrival; its largest correlation lies at {d}"),
+        }
+    }
+}
+
+/// the correlation of the samples (r, value) with want(r - d), over the size of the displaced
+/// reference
+fn correlation(samples: &[(f64, f64)], want: &dyn Fn(f64) -> f64, d: f64) -> f64 {
+    let (mut dot, mut square) = (0.0, 0.0);
+    for (r, got) in samples {
+        let moved = want(r - d);
+        dot += got * moved;
+        square += moved * moved;
+    }
+    dot / square.sqrt()
+}
+
+/// the displacement d of the reference that correlates best with the samples, searched on the
+/// sampled displacements with both ends included
+fn displacement(samples: &[(f64, f64)], want: &dyn Fn(f64) -> f64) -> Arrival {
+    let values: Vec<f64> = (-SEARCH_REACH..=SEARCH_REACH).map(|ii| correlation(samples, want, ii as f64 * SEARCH_STEP)).collect();
+    if values.iter().any(|v| !v.is_finite()) {
+        return Arrival::Unbracketed(f64::NAN);
+    }
+    let best = (0..values.len()).max_by(|x, y| values[*x].total_cmp(&values[*y])).expect("displacements");
+    let at = (best as f64 - SEARCH_REACH as f64) * SEARCH_STEP;
+    if best == 0 || best == values.len() - 1 {
+        return Arrival::Unbracketed(at);
+    }
+    let (l, c, r) = (values[best - 1], values[best], values[best + 1]);
+    let bend = l - 2.0 * c + r;
+    if !(bend < 0.0) {
+        return Arrival::Unbracketed(at);
+    }
+    let offset = 0.5 * (l - r) / bend;
+    assert!(offset.abs() <= 0.5, "the vertex lies {offset} steps from the largest sample");
+    Arrival::At(at + offset * SEARCH_STEP)
+}
+
+/// whether a reading searches for the arrival or is taken for its distance alone
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mark {
+    Arrival,
+    DistanceOnly,
+}
+
 /// reads the twist of `wave` less `base` at stop `which` against `want(r)`, the stored
 /// (v^phi, B^phi) expected at the radius r, in the window about `center`
-fn read(of: Setup, wave: &Run, base: &Run, which: usize, center: f64, traveled: f64, want: impl Fn(f64) -> [f64; 2]) -> Reading {
+fn read(of: Setup, wave: &Run, base: &Run, which: usize, center: f64, traveled: f64, want: impl Fn(f64) -> [f64; 2], mark: Mark) -> Reading {
     let dr = wave.grid.widths()[0];
     let rows = wave.grid.cells[1] as isize;
     let (w, b) = (&wave.stops[which], &base.stops[which]);
@@ -631,30 +750,17 @@ fn read(of: Setup, wave: &Run, base: &Run, which: usize, center: f64, traveled: 
         measured.push((r, got));
     }
     assert!(cells > 8, "the window about {center} holds {cells} cells");
-    // the correlation of the run with the reference displaced by d, normalized by the size of
-    // the displaced reference, on displacements of 0.004 up to 0.12 either way; the best
-    // displacement by a parabola through the largest correlation and its two neighbors
-    let arrival: [f64; 2] = std::array::from_fn(|kk| {
-        let correlation = |d: f64| {
-            let (mut dot, mut square) = (0.0, 0.0);
-            for (r, got) in &measured {
-                let moved = want(r - d)[kk];
-                dot += got[kk] * moved;
-                square += moved * moved;
-            }
-            dot / square.sqrt()
-        };
-        let (step, reach) = (0.004, 30isize);
-        let values: Vec<f64> = (-reach..=reach).map(|ii| correlation(ii as f64 * step)).collect();
-        let best = (1..values.len() - 1).max_by(|x, y| values[*x].total_cmp(&values[*y])).expect("displacements");
-        let (l, c, r) = (values[best - 1], values[best], values[best + 1]);
-        (best as f64 - reach as f64 + 0.5 * (l - r) / (l - 2.0 * c + r)) * step
+    // ahead means further along the sense of travel
+    let arrival = (mark == Mark::Arrival).then(|| {
+        std::array::from_fn(|kk| {
+            let samples: Vec<(f64, f64)> = measured.iter().map(|(r, got)| (*r, got[kk])).collect();
+            displacement(&samples, &|r| want(r)[kk]).over(traveled)
+        })
     });
     Reading {
         amplitude: [dot[0] / square[0], dot[1] / square[1]],
         l1: [off[0] / size[0], off[1] / size[1]],
-        // ahead means further along the sense of travel
-        arrival: arrival.map(|d| d / traveled),
+        arrival,
         compressive: compressive / speed,
         size: speed,
         cells,
@@ -767,7 +873,7 @@ fn the_torsional_characteristic_is_the_alfven_speed_of_the_static_gas_carried_to
     for sense in [OUTWARD, INWARD] {
         let t = stop_times(HOLE, sense)[2];
         let traveled = (sense.to[2] - sense.from).abs();
-        for law in [Law::NormalObserver, Law::EnthalpyOnly, Law::Newtonian, Law::FlatOperator] {
+        for law in [Law::Shortcut, Law::EnthalpyOnly, Law::Newtonian, Law::FlatOperator] {
             let away = (reached(HOLE, sense.from, t, sense.sign, law) - sense.to[2]) / traveled;
             println!("sign {:+}: under {law:?} the characteristic ends {away:+.4} of the distance traveled from the place read", sense.sign);
             assert!(away.abs() > WRONG_LAW_PEAK, "{law:?}: {away}");
@@ -818,13 +924,85 @@ fn light_from_the_open_faces_stays_outside_the_cells_read() {
         for (t, to) in times.iter().zip(sense.to) {
             let (inner, outer) = (light(HOLE, R_SPAN[0], *t, true), light(HOLE, R_SPAN[1], *t, false));
             println!("sign {:+}, t = {t:.4}: light from the radial faces reaches {inner:.3} and {outer:.3}; cells read {:.3} to {:.3}", sense.sign, to - WINDOW, to + WINDOW);
-            assert!(inner < to - WINDOW && outer > to + WINDOW, "light reaches {inner} and {outer} about the window at {to}");
+            assert!(inner < to - WINDOW - SEARCH && outer > to + WINDOW + SEARCH, "light reaches {inner} and {outer} about the window at {to} and the search beyond it");
         }
         // the seeded pulse lies inside the wedge to rounding
         for edge in R_SPAN {
             assert!(pulse(HOLE, edge, sense, WIDTH)[1] < 1.0e-12);
         }
     }
+}
+
+/// the arrival search on a pulse of known shift: a gaussian of the width of the runs sampled
+/// on the cells of the middle grid in the window about r = 8, against the same gaussian
+#[test]
+fn the_arrival_search_returns_a_bracketed_shift_and_reports_the_end_of_its_reach() {
+    let pulse = |r: f64| (-0.5 * ((r - 8.0) / WIDTH).powi(2)).exp();
+    let dr = grid(LEVELS[1]).widths()[0];
+    let cells: Vec<f64> = (0..(2.0 * WINDOW / dr) as usize).map(|ii| 8.0 - WINDOW + (ii as f64 + 0.5) * dr).collect();
+    let shifted = |shift: f64| -> Vec<(f64, f64)> { cells.iter().map(|r| (*r, pulse(r - shift))).collect() };
+    // zero, both signs, fractions of a step of the search and of a cell, 0.14, and the last
+    // displacement nearer an interior sample than the end
+    for shift in [0.0, 0.05, -0.05, 0.001, -0.0027, 0.0133, 0.14, -0.14, 0.237, -0.237] {
+        match displacement(&shifted(shift), &pulse) {
+            Arrival::At(d) => {
+                println!("SEARCH shift {shift}: found {d}, off by {:e}", d - shift);
+                assert!((d - shift).abs() < SEARCH_ERROR, "shift {shift}: found {d}");
+            }
+            other => panic!("shift {shift}: {other:?}"),
+        }
+    }
+    // a shift nearer the end of the search than the last interior sample, and shifts beyond
+    // the reach: the largest correlation sampled is the end, reported as the end
+    for shift in [0.2385, 0.3, -0.3, 0.6] {
+        assert_eq!(displacement(&shifted(shift), &pulse), Arrival::Unbracketed(shift.signum() * SEARCH), "shift {shift}");
+    }
+    // the fractions the readings report keep the kind
+    assert_eq!(Arrival::Unbracketed(SEARCH).over(2.0), Arrival::Unbracketed(0.5 * SEARCH));
+    assert!(Arrival::At(1.0e-3).within(2.0e-3) && !Arrival::At(-3.0e-3).within(2.0e-3) && !Arrival::Unbracketed(0.0).within(2.0e-3));
+    // a window without the signal correlates equally with every displacement
+    let empty: Vec<(f64, f64)> = cells.iter().map(|r| (*r, 0.0)).collect();
+    assert!(matches!(displacement(&empty, &pulse), Arrival::Unbracketed(d) if d.abs() == SEARCH));
+    // a reference that vanishes on the window has no size to normalize by
+    assert!(matches!(displacement(&shifted(0.0), &|_| 0.0), Arrival::Unbracketed(d) if d.is_nan()));
+    // a correlation that rises across the whole search is reported at the end it rises to
+    assert_eq!(displacement(&cells.iter().map(|r| (*r, r - 8.0)).collect::<Vec<_>>(), &|r| r - 8.0 + 100.0), Arrival::Unbracketed(SEARCH));
+}
+
+/// the error of the search on the sampled gaussian. measured 1.7e-8 at most over the shifts
+/// tried, 4e-11 on a whole step of the search
+const SEARCH_ERROR: f64 = 2.0e-8;
+
+/// the driver hands the callback each accepted state once and the last state of an evolution
+/// once more. a run stopped three times counts its steps once each: the count equals the
+/// iterations and the distinct states seen, and the raw callbacks exceed it by one per stop
+#[test]
+fn a_run_stopped_three_times_counts_each_accepted_step_once() {
+    let (wedge, solver, times) = (grid(1), Solver::Hlld, [0.11, 0.26, 0.4]);
+    let twist = Twist { sense: OUTWARD, eps: EPS, width: WIDTH };
+    // the raw callbacks of the driver
+    let mut sim = build(HOLE, wedge, Some(twist));
+    let sub = kernels(&sim.geom.allocated, solver);
+    let (mut raw, mut seen, mut summed) = (0usize, std::collections::BTreeSet::new(), 0.0);
+    for t in times {
+        evolve_with_callback(&mut sim, &sub, t, 1, |s: &Curved| {
+            raw += 1;
+            if seen.insert(s.iteration) {
+                summed += s.dt;
+            }
+        })
+        .expect("evolve failed");
+    }
+    assert_eq!(raw, seen.len() + times.len(), "the driver repeats the last state of each evolution");
+    assert_eq!(seen.len() as u64, sim.iteration);
+    assert!((summed - times[2]).abs() < 1.0e-12, "the distinct steps sum to {summed}");
+    // the record of the same run
+    let counted = run(HOLE, wedge, solver, Some(twist), &times).record;
+    println!("STEPS {raw} callbacks, {} states, record {counted:?}", seen.len());
+    assert_eq!(counted.steps, seen.len() as u64, "steps counted against distinct states");
+    assert!(counted.iteration == counted.steps && (counted.elapsed - times[2]).abs() < 1.0e-12 && counted.flags.is_empty(), "{counted:?}");
+    // the count lies between the time over the largest step and over the least
+    assert!(counted.steps as f64 * counted.step[0] >= times[2] && counted.steps as f64 * counted.step[1] <= times[2], "{counted:?}");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -891,16 +1069,17 @@ fn check(solver: Solver) {
             require(drift[3] < 1.0e-12 && drift[7] < 1.0e-12, format!("the untwisted atmosphere twists by {} and {}", drift[3], drift[7]));
             for (what, one) in [("untwisted", &base), ("twisted", &wave)] {
                 require(one.divergence.iter().all(|d| *d < 1.0e-12), format!("{what}: face divergence {:?}", one.divergence));
-                require(one.record.flagged_at_step_end == 0, format!("{what}: {} cells flagged at a step end", one.record.flagged_at_step_end));
+                require(one.record.flags.is_empty(), format!("{what}: cells flagged at a step end {:?}", one.record.flags));
             }
             require(base.record.steps == wave.record.steps, format!("steps {} and {}", base.record.steps, wave.record.steps));
             for (kk, to) in sense.to.into_iter().enumerate() {
-                let got = read(HOLE, &wave, &base, kk, to, to - sense.from, expected(HOLE, &reference, kk, EPS));
+                let got = read(HOLE, &wave, &base, kk, to, to - sense.from, expected(HOLE, &reference, kk, EPS), Mark::Arrival);
                 println!("WAVE {arm} on {cells:?} at {to}: {got:?}");
+                let arrival = got.arrival.expect("searched");
                 for (ff, name) in ["v^phi", "B^phi"].into_iter().enumerate() {
                     require(got.l1[ff] < allowed[0], format!("at {to}: l1 error of {name} {}", got.l1[ff]));
                     require((got.amplitude[ff] - 1.0).abs() < allowed[1], format!("at {to}: amplitude of {name} {}", got.amplitude[ff]));
-                    require(got.arrival[ff].abs() < allowed[2], format!("at {to}: {name} arrives {} of the distance ahead", got.arrival[ff]));
+                    require(arrival[ff].within(allowed[2]), format!("at {to}: {name} arrives {:?} of the distance ahead", arrival[ff]));
                     worst[gg][ff] = worst[gg][ff].max(got.l1[ff]);
                 }
                 require(got.size > 5.0e-4 && got.size < 2.0e-3, format!("at {to}: twist of size {}", got.size));
@@ -908,7 +1087,7 @@ fn check(solver: Solver) {
                 // on the finest grid the solution of each other law lies far from the run
                 if gg == 2 && kk == 2 {
                     for (law, solution) in &wrong {
-                        let other = read(HOLE, &wave, &base, kk, to, to - sense.from, expected(HOLE, solution, kk, EPS));
+                        let other = read(HOLE, &wave, &base, kk, to, to - sense.from, expected(HOLE, solution, kk, EPS), Mark::DistanceOnly);
                         println!("WRONG {arm} {law:?}: {other:?}");
                         require(other.l1[0] > WRONG_LAW_L1 && other.l1[1] > WRONG_LAW_L1, format!("{law:?} lies {:?} from the run", other.l1));
                     }
@@ -959,48 +1138,146 @@ fn a_weaker_monopole_under_the_same_atmosphere_delays_the_pulse_as_its_alfven_sp
     let twist = Twist { sense, eps: EPS, width: WIDTH };
     let (base, wave) = (run(weak, grid(q), Solver::Hlld, None, &[t]), run(weak, grid(q), Solver::Hlld, Some(twist), &[t]));
     let (own, other) = (linear(weak, sense, WIDTH, Law::Relativistic, &[t], LINEAR_POINTS), linear(HOLE, sense, WIDTH, Law::Relativistic, &[t], LINEAR_POINTS));
-    let got = read(weak, &wave, &base, 0, to, to - sense.from, expected(weak, &own, 0, EPS));
+    let got = read(weak, &wave, &base, 0, to, to - sense.from, expected(weak, &own, 0, EPS), Mark::Arrival);
     // the seeded state is the weaker field's, so the other solution is read as the stronger
     // field's pulse in the weaker field's stored components
-    let missed = read(weak, &wave, &base, 0, to, to - sense.from, expected(weak, &other, 0, EPS));
+    let missed = read(weak, &wave, &base, 0, to, to - sense.from, expected(weak, &other, 0, EPS), Mark::DistanceOnly);
     println!("WEAKER {got:?}\nWEAKER against the stronger field's solution {missed:?}");
-    assert!(got.l1[0] < WEAKER_BOUNDS[0] && got.l1[1] < WEAKER_BOUNDS[0] && got.arrival[0].abs() < WEAKER_BOUNDS[1] && got.arrival[1].abs() < WEAKER_BOUNDS[1], "{got:?}");
+    assert!(got.l1[0] < WEAKER_BOUNDS[0] && got.l1[1] < WEAKER_BOUNDS[0] && got.arrival.expect("searched").iter().all(|a| a.within(WEAKER_BOUNDS[1])), "{got:?}");
     assert!((got.amplitude[0] - 1.0).abs() < BOUNDS[1][1] && (got.amplitude[1] - 1.0).abs() < BOUNDS[1][1], "{got:?}");
     assert!(missed.l1[0] > 0.5 && missed.l1[1] > 0.5, "the stronger field's solution lies {:?} away", missed.l1);
-    assert!(base.divergence.iter().chain(&wave.divergence).all(|d| *d < 1.0e-12) && base.record.flagged_at_step_end + wave.record.flagged_at_step_end == 0, "divergence {:?}, {:?}", base.divergence, wave.divergence);
+    assert!(base.divergence.iter().chain(&wave.divergence).all(|d| *d < 1.0e-12) && base.record.flags.is_empty() && wave.record.flags.is_empty(), "divergence {:?}, {:?}; flags {:?}, {:?}", base.divergence, wave.divergence, base.record.flags, wave.record.flags);
 }
 
 /// the bounds of the weaker field's reading on the middle grid: l1 and arrival. measured
 /// 7.0e-3 and 9.1e-4
 const WEAKER_BOUNDS: [f64; 2] = [8.0e-3, 1.05e-3];
 
-/// what the open faces change in the cells read: the run is repeated on a wedge with 0.8 more
-/// in r and 0.2 rad more in theta beyond each face, at the same widths
+/// the rows of a run on the padded wedge that lie on the cells of `onto`, indexed and placed
+/// as on `onto`: the cell `pad` further along each axis, its midpoint equal to 1e-12
+fn on_the_cells_of(run: &Run, onto: &Run, pad: [isize; 2]) -> Run {
+    let pick = |rows: &Rows, like: &Rows| -> Rows {
+        let by_index: std::collections::HashMap<[isize; 2], &([isize; 2], [f64; 2], [f64; FIELDS])> = rows.iter().map(|row| (row.0, row)).collect();
+        like.iter()
+            .map(|(c, x, _)| {
+                let (_, far, fields) = by_index[&[c[0] + pad[0], c[1] + pad[1]]];
+                assert!((far[0] - x[0]).abs() < 1.0e-12 && (far[1] - x[1]).abs() < 1.0e-12, "cell {c:?} at {x:?} against {far:?} on the padded wedge");
+                (*c, *x, *fields)
+            })
+            .collect()
+    };
+    Run { grid: onto.grid, stops: run.stops.iter().zip(&onto.stops).map(|(rows, like)| pick(rows, like)).collect(), seeded: pick(&run.seeded, &onto.seeded), divergence: run.divergence, record: run.record.clone() }
+}
+
+/// over the cells read about `center` at stop `which`, between two pairs of runs on the same
+/// cells: the largest difference of the twist (v^phi, B^phi of the twisted run less the
+/// untwisted) over the largest twist, and the largest relative difference of rho, v^r, p and
+/// B^r of the untwisted runs
+fn apart(near: [&Run; 2], far: [&Run; 2], which: usize, center: f64) -> ([f64; 2], f64, usize) {
+    let rows = near[0].grid.cells[1] as isize;
+    let (mut twist, mut size, mut background, mut cells) = ([0.0f64; 2], [0.0f64; 2], 0.0f64, 0usize);
+    for ii in 0..near[0].stops[which].len() {
+        let (c, x, base_near) = near[0].stops[which][ii];
+        let (other, place, base_far) = far[0].stops[which][ii];
+        assert!(c == other && x == place && near[1].stops[which][ii].0 == c && far[1].stops[which][ii].0 == c, "the four runs hold the same cells in the same order");
+        if (x[0] - center).abs() > WINDOW || c[1] < EDGE_ROWS || c[1] >= rows - EDGE_ROWS {
+            continue;
+        }
+        cells += 1;
+        for (kk, ff) in [3usize, 7].into_iter().enumerate() {
+            let (here, there) = (near[1].stops[which][ii].2[ff] - base_near[ff], far[1].stops[which][ii].2[ff] - base_far[ff]);
+            twist[kk] = twist[kk].max((here - there).abs());
+            size[kk] = size[kk].max(here.abs());
+        }
+        for ff in [0usize, 1, 4, 5] {
+            background = background.max(((base_near[ff] - base_far[ff]) / base_near[ff]).abs());
+        }
+    }
+    ([twist[0] / size[0], twist[1] / size[1]], background, cells)
+}
+
+/// what the open faces change in the cells read: every run of the middle grid, both fluxes
+/// and both senses, is repeated on a wedge with 0.4 more in r beyond the inner face, 0.8
+/// beyond the outer and 0.2 rad more in theta beyond each polar face at the same widths, and
+/// the two are compared on the same cells at the same times: the readings, the twist cell by
+/// cell and the untwisted atmosphere cell by cell. light bounds the reach of the radial faces
+/// alone; the polar faces lie two rows from the cells read, and this comparison is their
+/// measure. the outward pulse under hlld is also repeated on the wedge padded by 0.8 beyond
+/// the inner face and read on all the rows away from its own polar edges
 #[test]
 fn the_open_faces_reach_the_cells_read_far_below_the_errors_measured() {
-    let (sense, q) = (OUTWARD, LEVELS[1]);
-    let times = stop_times(HOLE, sense);
-    let twist = Twist { sense, eps: EPS, width: WIDTH };
-    let reference = linear(HOLE, sense, WIDTH, Law::Relativistic, &times, LINEAR_POINTS);
-    let readings = [grid(q), padded(q)].map(|wedge| {
-        let (base, wave) = (run(HOLE, wedge, Solver::Hlld, None, &times), run(HOLE, wedge, Solver::Hlld, Some(twist), &times));
-        (read(HOLE, &wave, &base, 2, sense.to[2], sense.to[2] - sense.from, expected(HOLE, &reference, 2, EPS)), wave.record)
-    });
-    println!("PADDED\n    {:?}\n    {:?}", readings[0], readings[1]);
-    let (near, far) = (readings[0].0, readings[1].0);
-    // the wedge of the runs flags no cell; the padded wedge flags one cell once, the first cell
-    // beside its inner face at r = 2.7, inside the padding
-    assert!(readings[0].1.flagged_at_step_end == 0 && readings[1].1.flagged_out_to < R_SPAN[0], "flagged cells: {:?} and {:?}", readings[0].1, readings[1].1);
-    // the padded wedge reads its own rows away from its own polar edges
-    assert!(far.cells > near.cells, "cells read {} and {}", near.cells, far.cells);
-    for ff in 0..2 {
-        assert!((near.l1[ff] - far.l1[ff]).abs() < PADDED[0] && (near.amplitude[ff] - far.amplitude[ff]).abs() < PADDED[1] && (near.arrival[ff] - far.arrival[ff]).abs() < PADDED[2], "{near:?} against {far:?} with the faces further away");
+    let q = LEVELS[1];
+    let pad = [(INNER_PADS[0] * q) as isize, q as isize];
+    let mut worst = [0.0f64; 6];
+    for solver in [Solver::Hlle, Solver::Hlld] {
+        for sense in [OUTWARD, INWARD] {
+            let arm = format!("{solver:?} sign {:+}", sense.sign);
+            let times = stop_times(HOLE, sense);
+            let twist = Twist { sense, eps: EPS, width: WIDTH };
+            let reference = linear(HOLE, sense, WIDTH, Law::Relativistic, &times, LINEAR_POINTS);
+            let [near, far] = [grid(q), padded(q, INNER_PADS[0])].map(|wedge| [run(HOLE, wedge, solver, None, &times), run(HOLE, wedge, solver, Some(twist), &times)]);
+            // the steps of the four runs. the twist keeps the count and moves the largest step
+            // at its second order
+            for (what, pair) in [("wedge", &near), ("padded", &far)] {
+                println!("PADDED {arm} {what}: untwisted {} steps of {:?}, twisted {} steps of {:?}", pair[0].record.steps, pair[0].record.step, pair[1].record.steps, pair[1].record.step);
+                assert!(pair[0].record.steps == pair[1].record.steps && (pair[0].record.step[0] / pair[1].record.step[0] - 1.0).abs() < 1.0e-6, "{arm} {what}: the twist changes the steps");
+            }
+            // the wedge of the runs flags no cell, twisted or untwisted; every flag of the
+            // padded wedge lies in the padding beyond the inner face
+            let in_the_padding = |what: &str, one: &Run| {
+                println!("PADDED {arm} {what}: flags on the padded wedge {:?}", one.record.flags);
+                assert!(one.record.flags.iter().all(|(_, x)| x[0] < R_SPAN[0]), "{arm} {what}: flags {:?}", one.record.flags);
+            };
+            in_the_padding("untwisted", &far[0]);
+            in_the_padding("twisted", &far[1]);
+            assert!(near[0].record.flags.is_empty() && near[1].record.flags.is_empty(), "{arm}: flags {:?} and {:?}", near[0].record.flags, near[1].record.flags);
+            let same = [on_the_cells_of(&far[0], &near[0], pad), on_the_cells_of(&far[1], &near[1], pad)];
+            for (kk, to) in sense.to.into_iter().enumerate() {
+                let [here, there] = [&near, &same].map(|pair| read(HOLE, &pair[1], &pair[0], kk, to, to - sense.from, expected(HOLE, &reference, kk, EPS), Mark::Arrival));
+                let (twist_apart, background_apart, cells) = apart([&near[0], &near[1]], [&same[0], &same[1]], kk, to);
+                assert!(here.cells == there.cells && cells == here.cells, "{arm} at {to}: cells read {}, {} and {cells}", here.cells, there.cells);
+                let (arrival_here, arrival_there) = (here.arrival.expect("searched"), there.arrival.expect("searched"));
+                let moved: [f64; 3] = std::array::from_fn(|mm| (0..2).map(|ff| [(here.l1[ff] - there.l1[ff]).abs(), (here.amplitude[ff] - there.amplitude[ff]).abs(), (arrival_here[ff].at() - arrival_there[ff].at()).abs()][mm]).fold(0.0, f64::max));
+                println!("PADDED {arm} at {to}: on the same {cells} cells l1, amplitude and arrival move by {moved:?}; the twist differs by {twist_apart:?} of its largest value and the untwisted atmosphere by {background_apart:e}");
+                let all = [moved[0], moved[1], moved[2], twist_apart[0], twist_apart[1], background_apart];
+                for mm in 0..6 {
+                    worst[mm] = worst[mm].max(all[mm]);
+                    assert!(all[mm] < SAME_CELLS[mm], "{arm} at {to}: {all:?} against {SAME_CELLS:?}");
+                }
+            }
+            // the padded wedge read on its own rows away from its own polar edges, more rows
+            // than the wedge of the runs holds
+            if solver == Solver::Hlld && sense.sign > 0.0 {
+                let deep = [run(HOLE, padded(q, INNER_PADS[1]), solver, None, &times), run(HOLE, padded(q, INNER_PADS[1]), solver, Some(twist), &times)];
+                in_the_padding("untwisted, padded to r = 2.7", &deep[0]);
+                in_the_padding("twisted, padded to r = 2.7", &deep[1]);
+                // the flag of the first cell beside the inner face at r = 2.7 stays in view
+                assert!(deep[0].record.flags.len() + deep[1].record.flags.len() > 0, "the wedge padded to r = 2.7 holds no flag");
+                let [here, there] = [&near, &deep].map(|pair| read(HOLE, &pair[1], &pair[0], 2, sense.to[2], sense.to[2] - sense.from, expected(HOLE, &reference, 2, EPS), Mark::Arrival));
+                println!("PADDED\n    {here:?}\n    {there:?}");
+                assert!(there.cells > here.cells, "cells read {} and {}", here.cells, there.cells);
+                for ff in 0..2 {
+                    let arrival = (here.arrival.expect("searched")[ff].at() - there.arrival.expect("searched")[ff].at()).abs();
+                    assert!((here.l1[ff] - there.l1[ff]).abs() < PADDED[0] && (here.amplitude[ff] - there.amplitude[ff]).abs() < PADDED[1] && arrival < PADDED[2], "{here:?} against {there:?} with the faces further away");
+                }
+            }
+        }
     }
+    println!("PADDED worst over the fluxes, the senses and the readings: {worst:?}");
 }
 
 /// the largest change of the l1 error, the amplitude and the arrival with the faces further
-/// away. measured 1.4e-5, 1.7e-6, 2.0e-6
+/// away, the padded wedge read on all its rows, outward under hlld at the last reading.
+/// measured 1.4e-5, 1.7e-6, 2.0e-6
 const PADDED: [f64; 3] = [1.6e-5, 2.0e-6, 2.4e-6];
+/// on the same cells, over both fluxes, both senses and the three readings: the largest
+/// change of the l1 error, the amplitude and the arrival, of the twist in v^phi and in B^phi
+/// over its largest value, and of the untwisted atmosphere, relative. measured 1.26e-5,
+/// 2.24e-6, 1.85e-6, 1.64e-5, 2.08e-5, 1.22e-5, each growing from the first reading to the
+/// last. the padded wedge steps 2% shorter (largest step 9.62e-3 against 9.81e-3; 654 steps
+/// against 636 outward, 522 against 508 inward), so these differences hold the change of the
+/// step together with that of the faces
+const SAME_CELLS: [f64; 6] = [1.45e-5, 2.6e-6, 2.15e-6, 1.9e-5, 2.4e-5, 1.41e-5];
 
 /// the reading is the same at a tenth of the amplitude, and the compressive response falls
 /// with the amplitude
@@ -1012,7 +1289,7 @@ fn the_pulse_read_is_the_same_at_a_tenth_of_its_amplitude() {
     let base = run(HOLE, grid(q), Solver::Hlld, None, &times);
     let readings = [EPS, 0.1 * EPS].map(|eps| {
         let wave = run(HOLE, grid(q), Solver::Hlld, Some(Twist { sense, eps, width: WIDTH }), &times);
-        read(HOLE, &wave, &base, 2, sense.to[2], sense.to[2] - sense.from, expected(HOLE, &reference, 2, eps))
+        read(HOLE, &wave, &base, 2, sense.to[2], sense.to[2] - sense.from, expected(HOLE, &reference, 2, eps), Mark::Arrival)
     });
     println!("AMPLITUDE\n    {:?}\n    {:?}", readings[0], readings[1]);
     for ff in 0..2 {
@@ -1066,14 +1343,14 @@ fn at_zero_mass_the_pulse_is_that_of_the_flat_spherical_chart() {
     // stays outside the cells read
     let to = 7.0;
     let t = travel_time(empty, sense.from, to, sense.sign, Law::Relativistic);
-    assert!(R_SPAN[0] + t < to - WINDOW && R_SPAN[1] - t > to + WINDOW, "light from the radial faces reaches {} and {}", R_SPAN[0] + t, R_SPAN[1] - t);
+    assert!(R_SPAN[0] + t < to - WINDOW - SEARCH && R_SPAN[1] - t > to + WINDOW + SEARCH, "light from the radial faces reaches {} and {}", R_SPAN[0] + t, R_SPAN[1] - t);
     let twist = Twist { sense, eps: EPS, width: WIDTH };
     let reference = linear(empty, sense, WIDTH, Law::Relativistic, &[t], LINEAR_POINTS);
     let (base, wave) = (run(empty, grid(q), solver, None, &[t]), run(empty, grid(q), solver, Some(twist), &[t]));
-    let got = read(empty, &wave, &base, 0, to, to - sense.from, expected(empty, &reference, 0, EPS));
+    let got = read(empty, &wave, &base, 0, to, to - sense.from, expected(empty, &reference, 0, EPS), Mark::Arrival);
     println!("ZERO MASS on the kerr-schild kernels: {got:?}");
     for ff in 0..2 {
-        assert!(got.l1[ff] < BOUNDS[1][0] && (got.amplitude[ff] - 1.0).abs() < BOUNDS[1][1] && got.arrival[ff].abs() < BOUNDS[1][2], "{got:?}");
+        assert!(got.l1[ff] < BOUNDS[1][0] && (got.amplitude[ff] - 1.0).abs() < BOUNDS[1][1] && got.arrival.expect("searched")[ff].within(BOUNDS[1][2]), "{got:?}");
     }
     // the flat chart, twisted and untwisted
     let widths = grid(q).widths();
@@ -1083,7 +1360,7 @@ fn at_zero_mass_the_pulse_is_that_of_the_flat_spherical_chart() {
         let mut record = Record::default();
         flat::advance(&mut sim, &sub, solver, t, widths[0], &mut record);
         let divergence = flat::divergence(&sim, widths, [&|r, th| r * r * th.sin(), &|r, th| r * th.sin()], solver);
-        assert!(divergence < 1.0e-12 && record.flagged_at_step_end == 0, "flat chart: divergence {divergence}, {record:?}");
+        assert!(divergence < 1.0e-12 && record.flags.is_empty(), "flat chart: divergence {divergence}, {record:?}");
         flat::rows(&sim, solver)
     });
     // the twist of both charts in orthonormal components, cell by cell
