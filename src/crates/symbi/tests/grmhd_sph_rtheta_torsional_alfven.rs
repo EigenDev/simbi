@@ -113,26 +113,25 @@ use symbi_hydro::rmhd::Rmhd;
 use symbi_hydro::state::Prim;
 use symbi_xpu::{CpuSpace, HostMemory};
 
+#[path = "support/torsional_alfven.rs"]
+mod torsional_alfven;
+use torsional_alfven::{
+    Arrival, GAMMA, Law, Linear, Mark, R_REF, ENTROPY, SEARCH, Sense, Setup, alfven, atmosphere, big_h, centroid, characteristic, characteristic_by_composition, characteristic_by_four_vectors, displacement, light, linear,
+    monopole, operator, polarization, pulse, reached, score, static_velocity, stored_twist, travel_time,
+};
+
 type Curved = SimStateGeneric<Rmhd, 2, 3, KerrKS<f64>, IdealGas<f64>, CpuSpace, HostMemory>;
 type Flat = SimStateGeneric<Rmhd, 2, 3, Spherical, IdealGas<f64>, CpuSpace, HostMemory>;
 type Kern = RmhdSubstrateKernelSet<HostMemory, f64, 2>;
 
-const GAMMA: f64 = 5.0 / 3.0;
-/// K of p = K rho^Gamma
-const ENTROPY: f64 = 0.1;
-/// the radius where rho = 1
-const R_REF: f64 = 8.0;
 const CFL: f64 = 0.3;
 const THETA: f64 = 1.5;
 const FIELDS: usize = 8;
 const NAMES: [&str; FIELDS] = ["rho", "v^r", "v^theta", "v^phi", "p", "B^r", "B^theta", "B^phi"];
 
-/// the mass of the hole and the strength C of the monopole
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Setup {
-    mass: f64,
-    charge: f64,
-}
+/// the points of the fine radial grid of the linear solution over the radial span of the wedge
+const LINEAR_POINTS: usize = 4800;
+
 const HOLE: Setup = Setup { mass: 1.0, charge: 41.3 };
 
 /// the amplitude of Y: vhat = 9e-4 sin(theta) at r = 8
@@ -180,252 +179,12 @@ impl Grid {
     }
 }
 
-/// one sense of travel: the sign of the comoving speed, the center of the seeded pulse and
-/// the three places the characteristic reaches at the three readings
-#[derive(Clone, Copy, Debug)]
-struct Sense {
-    sign: f64,
-    from: f64,
-    to: [f64; 3],
-}
 const OUTWARD: Sense = Sense { sign: 1.0, from: 6.0, to: [6.7, 7.35, 8.0] };
 const INWARD: Sense = Sense { sign: -1.0, from: 9.0, to: [8.35, 7.7, 7.0] };
 
 // ---------------------------------------------------------------------------------------------
-// the chart, the background and the characteristics, in closed form
-// ---------------------------------------------------------------------------------------------
-
-fn big_h(of: Setup, r: f64) -> f64 {
-    2.0 * of.mass / r
-}
-
-/// (rho, p, rho h) of the hydrostatic isentropic atmosphere: h sqrt(1 - H) constant
-fn atmosphere(of: Setup, r: f64) -> [f64; 3] {
-    let h_ref = 1.0 + GAMMA / (GAMMA - 1.0) * ENTROPY;
-    let h = h_ref * ((1.0 - 2.0 * of.mass / R_REF) / (1.0 - big_h(of, r))).sqrt();
-    let rho = ((h - 1.0) * (GAMMA - 1.0) / (GAMMA * ENTROPY)).powf(1.0 / (GAMMA - 1.0));
-    [rho, ENTROPY * rho.powf(GAMMA), rho * h]
-}
-
-/// the stored v^r of gas at rest in the static frame, beta^r / alpha
-fn static_velocity(of: Setup, r: f64) -> f64 {
-    big_h(of, r) / (1.0 + big_h(of, r)).sqrt()
-}
-
-/// the stored B^r of the monopole, C / sqrt(gamma) per sin(theta)
-fn monopole(of: Setup, r: f64) -> f64 {
-    of.charge / (r * r * (1.0 + big_h(of, r)).sqrt())
-}
-
-/// which inertia and which propagation law a wave follows
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Law {
-    /// rho h + b^2 on the kerr-schild chart
-    Relativistic,
-    /// the enthalpy alone for inertia
-    EnthalpyOnly,
-    /// the density alone for inertia
-    Newtonian,
-    /// an intentionally wrong shortcut: alpha v_A -+ beta^r. it takes the gas to be at rest
-    /// for the normal observer, where the static gas moves at H, and it leaves out the
-    /// division by sqrt(gamma_rr) that turns an orthonormal speed into dr/dt
-    Shortcut,
-    /// the wave operator of flat space on the same atmosphere
-    FlatOperator,
-}
-
-/// the inertia per volume of the law: rho h + b^2, rho h or rho
-fn inertia(of: Setup, r: f64, law: Law) -> f64 {
-    let [rho, _, rho_h] = atmosphere(of, r);
-    let b2 = of.charge * of.charge / r.powi(4);
-    match law {
-        Law::EnthalpyOnly => rho_h,
-        Law::Newtonian => rho,
-        _ => rho_h + b2,
-    }
-}
-
-/// the comoving alfven speed, positive
-fn alfven(of: Setup, r: f64, law: Law) -> f64 {
-    of.charge / (r * r * inertia(of, r, law).sqrt())
-}
-
-/// dr/dt of the torsional characteristic of sense `sign` under a law
-fn characteristic(of: Setup, r: f64, sign: f64, law: Law) -> f64 {
-    let (h, s) = (big_h(of, r), sign * alfven(of, r, law));
-    match law {
-        Law::Shortcut => s / (1.0 + h).sqrt() - h / (1.0 + h),
-        Law::FlatOperator => s,
-        _ => s * (1.0 - h) / (1.0 + h * s),
-    }
-}
-
-/// the same speed from the valencia velocity of the wave in the frame of the normal
-/// observer, alpha / sqrt(gamma_rr) (H + s) / (1 + H s) - beta^r
-fn characteristic_by_composition(of: Setup, r: f64, sign: f64) -> f64 {
-    let (h, s) = (big_h(of, r), sign * alfven(of, r, Law::Relativistic));
-    (h + s) / (1.0 + h * s) / (1.0 + h) - h / (1.0 + h)
-}
-
-/// the same speed from the four-vectors of the gas and of the comoving field,
-/// (u^r + s b^r / |b|) / (u^t + s b^t / |b|): u = (1 / sqrt(1 - H), 0), b along the radial
-/// direction orthogonal to u with the metric g_tt = -(1 - H), g_tr = H, g_rr = 1 + H
-fn characteristic_by_four_vectors(of: Setup, r: f64, sign: f64) -> f64 {
-    let h = big_h(of, r);
-    let g = [[-(1.0 - h), h], [h, 1.0 + h]];
-    let dot = |x: [f64; 2], y: [f64; 2]| (0..2).map(|ii| (0..2).map(|jj| g[ii][jj] * x[ii] * y[jj]).sum::<f64>()).sum::<f64>();
-    let u = [1.0 / (1.0 - h).sqrt(), 0.0];
-    assert!((dot(u, u) + 1.0).abs() < 1.0e-13, "u . u = {}", dot(u, u));
-    // b^t from u . b = 0 at b^r = 1, then the unit vector
-    let lowered = [g[0][0] * u[0] + g[0][1] * u[1], g[1][0] * u[0] + g[1][1] * u[1]];
-    let b = [-lowered[1] / lowered[0], 1.0];
-    let size = dot(b, b).sqrt();
-    let unit = [b[0] / size, b[1] / size];
-    let s = sign * alfven(of, r, Law::Relativistic);
-    (u[1] + s * unit[1]) / (u[0] + s * unit[0])
-}
-
-/// the time a characteristic takes from one radius to another
-fn travel_time(of: Setup, from: f64, to: f64, sign: f64, law: Law) -> f64 {
-    let n = 20000;
-    let dr = (to - from) / n as f64;
-    (0..n).map(|ii| dr / characteristic(of, from + (ii as f64 + 0.5) * dr, sign, law)).sum()
-}
-
-/// the radius a characteristic reaches from `from` in the time t, by rk4
-fn reached(of: Setup, from: f64, t: f64, sign: f64, law: Law) -> f64 {
-    let n = 4000;
-    let dt = t / n as f64;
-    let f = |r: f64| characteristic(of, r, sign, law);
-    (0..n).fold(from, |r, _| {
-        let k1 = f(r);
-        let k2 = f(r + 0.5 * dt * k1);
-        let k3 = f(r + 0.5 * dt * k2);
-        let k4 = f(r + dt * k3);
-        r + dt / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
-    })
-}
-
-// ---------------------------------------------------------------------------------------------
-// the linearized torsional equations and their solution on a fine radial grid
-// ---------------------------------------------------------------------------------------------
-
-/// A of U_t = A U_r for U = (X, Y): the inverse of [[1, -C H], [-C H, E r^4]] times
-/// C a^2 [[0, 1], [1, 0]]
-fn operator(of: Setup, r: f64, law: Law) -> [[f64; 2]; 2] {
-    let h = if law == Law::FlatOperator { 0.0 } else { big_h(of, r) };
-    let e = inertia(of, r, law) * r.powi(4);
-    let det = e - (of.charge * h).powi(2);
-    let ca = of.charge * (1.0 - h);
-    [[of.charge * h * ca / det, e * ca / det], [ca / det, of.charge * h * ca / det]]
-}
-
-/// X / Y on the characteristic of sense `sign`: U = e f(r - c t) solves the equations with
-/// constant coefficients when A e = -c e
-fn polarization(of: Setup, r: f64, sign: f64) -> f64 {
-    let a = operator(of, r, Law::Relativistic);
-    (-characteristic(of, r, sign, Law::Relativistic) - a[1][1]) / a[1][0]
-}
-
-/// the seeded (X, Y) over the amplitude: a gaussian on the local polarization
-fn pulse(of: Setup, r: f64, sense: Sense, width: f64) -> [f64; 2] {
-    let g = (-0.5 * ((r - sense.from) / width).powi(2)).exp();
-    [polarization(of, r, sense.sign) * g, g]
-}
-
-/// the stored (v^phi, B^phi) of (X, Y)
-fn stored_twist(of: Setup, r: f64, [x, y]: [f64; 2]) -> [f64; 2] {
-    let h = big_h(of, r);
-    let a = (1.0 - h).sqrt();
-    // the orthonormal static-frame components over sin(theta)
-    let (v_hat, b_hat) = (y * r / a, x / (a * r));
-    let lorentz = 1.0 / (1.0 - h * h).sqrt();
-    [v_hat / (lorentz * r), lorentz * (b_hat - h * of.charge * v_hat / (r * r)) / r]
-}
-
-/// (X, Y) on a uniform radial grid at each of the times asked
-struct Linear {
-    lo: f64,
-    dr: f64,
-    at: Vec<Vec<[f64; 2]>>,
-}
-
-/// the points of the fine radial grid over the radial span of the wedge
-const LINEAR_POINTS: usize = 4800;
-
-fn linear(of: Setup, sense: Sense, width: f64, law: Law, times: &[f64], points: usize) -> Linear {
-    let (lo, n) = (R_SPAN[0], points);
-    let dr = (R_SPAN[1] - lo) / n as f64;
-    let r: Vec<f64> = (0..n).map(|ii| lo + (ii as f64 + 0.5) * dr).collect();
-    let a: Vec<[[f64; 2]; 2]> = r.iter().map(|x| operator(of, *x, law)).collect();
-    let mut u: Vec<[f64; 2]> = r.iter().map(|x| pulse(of, *x, sense, width)).collect();
-    // the fields beyond the ends of the grid count as zero. the characteristics of these
-    // equations are slower than light, and light from the ends stays outside every window read
-    let rhs = |u: &[[f64; 2]]| -> Vec<[f64; 2]> {
-        (0..n as isize)
-            .map(|ii| {
-                let get = |jj: isize| if jj < 0 || jj >= n as isize { [0.0, 0.0] } else { u[jj as usize] };
-                let d: [f64; 2] = std::array::from_fn(|ff| (-get(ii + 2)[ff] + 8.0 * get(ii + 1)[ff] - 8.0 * get(ii - 1)[ff] + get(ii - 2)[ff]) / (12.0 * dr));
-                let a = a[ii as usize];
-                [a[0][0] * d[0] + a[0][1] * d[1], a[1][0] * d[0] + a[1][1] * d[1]]
-            })
-            .collect()
-    };
-    let shifted = |u: &[[f64; 2]], k: &[[f64; 2]], w: f64| -> Vec<[f64; 2]> { u.iter().zip(k).map(|(x, y)| [x[0] + w * y[0], x[1] + w * y[1]]).collect() };
-    let mut out = Vec::new();
-    let mut t = 0.0;
-    for target in times {
-        let steps = ((target - t) / (0.4 * dr)).ceil().max(1.0) as usize;
-        let dt = (target - t) / steps as f64;
-        for _ in 0..steps {
-            let k1 = rhs(&u);
-            let k2 = rhs(&shifted(&u, &k1, 0.5 * dt));
-            let k3 = rhs(&shifted(&u, &k2, 0.5 * dt));
-            let k4 = rhs(&shifted(&u, &k3, dt));
-            for ii in 0..n {
-                for ff in 0..2 {
-                    u[ii][ff] += dt / 6.0 * (k1[ii][ff] + 2.0 * k2[ii][ff] + 2.0 * k3[ii][ff] + k4[ii][ff]);
-                }
-            }
-        }
-        t = *target;
-        out.push(u.clone());
-    }
-    Linear { lo, dr, at: out }
-}
-
-impl Linear {
-    /// (X, Y) of reading `which` at r, by cubic interpolation
-    fn at(&self, which: usize, r: f64) -> [f64; 2] {
-        let u = &self.at[which];
-        let x = (r - self.lo) / self.dr - 0.5;
-        let ii = (x.floor() as isize).clamp(1, u.len() as isize - 3) as usize;
-        let s = x - ii as f64;
-        std::array::from_fn(|ff| {
-            let (p0, p1, p2, p3) = (u[ii - 1][ff], u[ii][ff], u[ii + 1][ff], u[ii + 2][ff]);
-            p1 + 0.5 * s * (p2 - p0 + s * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + s * (3.0 * (p1 - p2) + p3 - p0)))
-        })
-    }
-
-    /// the radius of the largest |Y| of reading `which`, by a parabola through three points
-    fn peak(&self, which: usize) -> f64 {
-        let u = &self.at[which];
-        let ii = (2..u.len() - 2).max_by(|x, y| u[*x][1].abs().total_cmp(&u[*y][1].abs())).expect("points");
-        let (l, c, r) = (u[ii - 1][1].abs(), u[ii][1].abs(), u[ii + 1][1].abs());
-        self.lo + (ii as f64 + 0.5 + 0.5 * (l - r) / (l - 2.0 * c + r)) * self.dr
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
 // runs
 // ---------------------------------------------------------------------------------------------
-
-/// the radius of the volume centroid of a radial cell, where the chart is evaluated for the
-/// cell state
-fn centroid(r_mid: f64, dr: f64) -> f64 {
-    let (lo, hi) = (r_mid - 0.5 * dr, r_mid + 0.5 * dr);
-    0.75 * (hi.powi(4) - lo.powi(4)) / (hi.powi(3) - lo.powi(3))
-}
 
 /// the twist seeded: its sense, amplitude and width
 #[derive(Clone, Copy, Debug)]
@@ -636,86 +395,6 @@ struct Reading {
     cells: usize,
 }
 
-/// the displacements searched for the arrival: steps of 0.004 out to 0.24 either way, twice
-/// the largest displacement a bound admits at the longest distance traveled
-const SEARCH_STEP: f64 = 0.004;
-const SEARCH_REACH: isize = 60;
-const SEARCH: f64 = SEARCH_STEP * SEARCH_REACH as f64;
-
-/// the displacement at which a correlation is largest
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Arrival {
-    /// the largest correlation sampled has a smaller one on each side: the vertex of the
-    /// parabola through the three, within half a step of the largest sample
-    At(f64),
-    /// the largest correlation sampled lies at this end of the search, or the three samples
-    /// about it bend upward; NaN where a sample is not finite
-    Unbracketed(f64),
-}
-
-impl Arrival {
-    fn over(self, distance: f64) -> Arrival {
-        match self {
-            Arrival::At(d) => Arrival::At(d / distance),
-            Arrival::Unbracketed(d) => Arrival::Unbracketed(d / distance),
-        }
-    }
-
-    /// true for a bracketed arrival of size below the bound
-    fn within(self, bound: f64) -> bool {
-        matches!(self, Arrival::At(d) if d.abs() < bound)
-    }
-
-    /// the bracketed displacement
-    fn at(self) -> f64 {
-        match self {
-            Arrival::At(d) => d,
-            Arrival::Unbracketed(d) => panic!("the search holds no bracketed arrival; its largest correlation lies at {d}"),
-        }
-    }
-}
-
-/// the correlation of the samples (r, value) with want(r - d), over the size of the displaced
-/// reference
-fn correlation(samples: &[(f64, f64)], want: &dyn Fn(f64) -> f64, d: f64) -> f64 {
-    let (mut dot, mut square) = (0.0, 0.0);
-    for (r, got) in samples {
-        let moved = want(r - d);
-        dot += got * moved;
-        square += moved * moved;
-    }
-    dot / square.sqrt()
-}
-
-/// the displacement d of the reference that correlates best with the samples, searched on the
-/// sampled displacements with both ends included
-fn displacement(samples: &[(f64, f64)], want: &dyn Fn(f64) -> f64) -> Arrival {
-    let values: Vec<f64> = (-SEARCH_REACH..=SEARCH_REACH).map(|ii| correlation(samples, want, ii as f64 * SEARCH_STEP)).collect();
-    if values.iter().any(|v| !v.is_finite()) {
-        return Arrival::Unbracketed(f64::NAN);
-    }
-    let best = (0..values.len()).max_by(|x, y| values[*x].total_cmp(&values[*y])).expect("displacements");
-    let at = (best as f64 - SEARCH_REACH as f64) * SEARCH_STEP;
-    if best == 0 || best == values.len() - 1 {
-        return Arrival::Unbracketed(at);
-    }
-    let (l, c, r) = (values[best - 1], values[best], values[best + 1]);
-    let bend = l - 2.0 * c + r;
-    if !(bend < 0.0) {
-        return Arrival::Unbracketed(at);
-    }
-    let offset = 0.5 * (l - r) / bend;
-    assert!(offset.abs() <= 0.5, "the vertex lies {offset} steps from the largest sample");
-    Arrival::At(at + offset * SEARCH_STEP)
-}
-
-/// whether a reading searches for the arrival or is taken for its distance alone
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Mark {
-    Arrival,
-    DistanceOnly,
-}
-
 /// reads the twist of `wave` less `base` at stop `which` against `want(r)`, the stored
 /// (v^phi, B^phi) expected at the radius r, in the window about `center`
 fn read(of: Setup, wave: &Run, base: &Run, which: usize, center: f64, traveled: f64, want: impl Fn(f64) -> [f64; 2], mark: Mark) -> Reading {
@@ -723,7 +402,6 @@ fn read(of: Setup, wave: &Run, base: &Run, which: usize, center: f64, traveled: 
     let rows = wave.grid.cells[1] as isize;
     let (w, b) = (&wave.stops[which], &base.stops[which]);
     assert_eq!(w.len(), b.len(), "the two runs hold the same cells");
-    let (mut dot, mut square, mut off, mut size) = ([0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2]);
     let (mut compressive, mut speed, mut cells) = (0.0f64, 0.0f64, 0usize);
     // the twist measured in each cell read, with the radius of its centroid
     let mut measured: Vec<(f64, [f64; 2])> = Vec::new();
@@ -733,13 +411,7 @@ fn read(of: Setup, wave: &Run, base: &Run, which: usize, center: f64, traveled: 
         }
         cells += 1;
         let r = centroid(x[0], dr);
-        let (got, expected) = ([with[3] - without[3], with[7] - without[7]], want(r));
-        for kk in 0..2 {
-            dot[kk] += got[kk] * expected[kk];
-            square[kk] += expected[kk] * expected[kk];
-            off[kk] += (got[kk] - expected[kk]).abs();
-            size[kk] += expected[kk].abs();
-        }
+        let got = [with[3] - without[3], with[7] - without[7]];
         speed = speed.max((got[0] * r / (1.0 - big_h(of, r).powi(2)).sqrt()).abs());
         // the static velocity where there is one, the speed of light without the hole
         let speed_scale = if of.mass > 0.0 { static_velocity(of, r) } else { 1.0 };
@@ -750,21 +422,8 @@ fn read(of: Setup, wave: &Run, base: &Run, which: usize, center: f64, traveled: 
         measured.push((r, got));
     }
     assert!(cells > 8, "the window about {center} holds {cells} cells");
-    // ahead means further along the sense of travel
-    let arrival = (mark == Mark::Arrival).then(|| {
-        std::array::from_fn(|kk| {
-            let samples: Vec<(f64, f64)> = measured.iter().map(|(r, got)| (*r, got[kk])).collect();
-            displacement(&samples, &|r| want(r)[kk]).over(traveled)
-        })
-    });
-    Reading {
-        amplitude: [dot[0] / square[0], dot[1] / square[1]],
-        l1: [off[0] / size[0], off[1] / size[1]],
-        arrival,
-        compressive: compressive / speed,
-        size: speed,
-        cells,
-    }
+    let (amplitude, l1, arrival) = score(&measured, &want, traveled, mark);
+    Reading { amplitude, l1, arrival, compressive: compressive / speed, size: speed, cells }
 }
 
 /// the stored twist of the linear solution of reading `which` at the amplitude eps
@@ -778,20 +437,6 @@ fn expected(of: Setup, reference: &Linear, which: usize, eps: f64) -> impl Fn(f6
 /// the times at which the characteristic of a sense reaches its three places
 fn stop_times(of: Setup, sense: Sense) -> [f64; 3] {
     sense.to.map(|to| travel_time(of, sense.from, to, sense.sign, Law::Relativistic))
-}
-
-/// the radius light reaches from `from` after the time t, outward at (1 - H) / (1 + H) or
-/// inward at -1
-fn light(of: Setup, from: f64, t: f64, outward: bool) -> f64 {
-    if !outward {
-        return from - t;
-    }
-    let n = 4000;
-    let dt = t / n as f64;
-    (0..n).fold(from, |r, _| {
-        let mid = r + 0.5 * dt * (1.0 - big_h(of, r)) / (1.0 + big_h(of, r));
-        r + dt * (1.0 - big_h(of, mid)) / (1.0 + big_h(of, mid))
-    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -891,7 +536,7 @@ fn the_linear_solution_converges_and_its_peak_follows_the_characteristic_to_the_
     for sense in [OUTWARD, INWARD] {
         let times = stop_times(HOLE, sense);
         // the same solution on half the points
-        let (fine, coarse) = (linear(HOLE, sense, WIDTH, Law::Relativistic, &times, LINEAR_POINTS), linear(HOLE, sense, WIDTH, Law::Relativistic, &times, LINEAR_POINTS / 2));
+        let (fine, coarse) = (linear(HOLE, sense, WIDTH, Law::Relativistic, &times, LINEAR_POINTS, R_SPAN), linear(HOLE, sense, WIDTH, Law::Relativistic, &times, LINEAR_POINTS / 2, R_SPAN));
         let mut apart = 0.0f64;
         for ii in 0..200 {
             let r = sense.to[2] - WINDOW + 2.0 * WINDOW * ii as f64 / 199.0;
@@ -903,7 +548,7 @@ fn the_linear_solution_converges_and_its_peak_follows_the_characteristic_to_the_
         // the peak of Y against the place the characteristic reaches, for three widths
         let mut shifts = Vec::new();
         for width in [2.0 * WIDTH, WIDTH, 0.5 * WIDTH] {
-            let solution = linear(HOLE, sense, width, Law::Relativistic, &times, LINEAR_POINTS);
+            let solution = linear(HOLE, sense, width, Law::Relativistic, &times, LINEAR_POINTS, R_SPAN);
             let shift: [f64; 3] = std::array::from_fn(|kk| solution.peak(kk) - sense.to[kk]);
             println!("sign {:+}, width {width}: the peak of Y lies {shift:?} from the characteristic at the three readings", sense.sign);
             shifts.push(shift[2]);
@@ -1037,8 +682,8 @@ fn check(solver: Solver) {
     for sense in [OUTWARD, INWARD] {
         let times = stop_times(HOLE, sense);
         let twist = Twist { sense, eps: EPS, width: WIDTH };
-        let reference = linear(HOLE, sense, WIDTH, Law::Relativistic, &times, LINEAR_POINTS);
-        let wrong = [Law::EnthalpyOnly, Law::FlatOperator].map(|law| (law, linear(HOLE, sense, WIDTH, law, &times, LINEAR_POINTS)));
+        let reference = linear(HOLE, sense, WIDTH, Law::Relativistic, &times, LINEAR_POINTS, R_SPAN);
+        let wrong = [Law::EnthalpyOnly, Law::FlatOperator].map(|law| (law, linear(HOLE, sense, WIDTH, law, &times, LINEAR_POINTS, R_SPAN)));
         let arm = format!("{solver:?} sign {:+}", sense.sign);
         let mut worst = [[0.0f64; 2]; 3];
         for (gg, q) in LEVELS.into_iter().enumerate() {
@@ -1137,7 +782,7 @@ fn a_weaker_monopole_under_the_same_atmosphere_delays_the_pulse_as_its_alfven_sp
     assert!(sense.to[2] - to > WIDTH, "the weaker field reaches {to}");
     let twist = Twist { sense, eps: EPS, width: WIDTH };
     let (base, wave) = (run(weak, grid(q), Solver::Hlld, None, &[t]), run(weak, grid(q), Solver::Hlld, Some(twist), &[t]));
-    let (own, other) = (linear(weak, sense, WIDTH, Law::Relativistic, &[t], LINEAR_POINTS), linear(HOLE, sense, WIDTH, Law::Relativistic, &[t], LINEAR_POINTS));
+    let (own, other) = (linear(weak, sense, WIDTH, Law::Relativistic, &[t], LINEAR_POINTS, R_SPAN), linear(HOLE, sense, WIDTH, Law::Relativistic, &[t], LINEAR_POINTS, R_SPAN));
     let got = read(weak, &wave, &base, 0, to, to - sense.from, expected(weak, &own, 0, EPS), Mark::Arrival);
     // the seeded state is the weaker field's, so the other solution is read as the stronger
     // field's pulse in the weaker field's stored components
@@ -1214,7 +859,7 @@ fn the_open_faces_reach_the_cells_read_far_below_the_errors_measured() {
             let arm = format!("{solver:?} sign {:+}", sense.sign);
             let times = stop_times(HOLE, sense);
             let twist = Twist { sense, eps: EPS, width: WIDTH };
-            let reference = linear(HOLE, sense, WIDTH, Law::Relativistic, &times, LINEAR_POINTS);
+            let reference = linear(HOLE, sense, WIDTH, Law::Relativistic, &times, LINEAR_POINTS, R_SPAN);
             let [near, far] = [grid(q), padded(q, INNER_PADS[0])].map(|wedge| [run(HOLE, wedge, solver, None, &times), run(HOLE, wedge, solver, Some(twist), &times)]);
             // the steps of the four runs. the twist keeps the count and moves the largest step
             // at its second order
@@ -1285,7 +930,7 @@ const SAME_CELLS: [f64; 6] = [1.45e-5, 2.6e-6, 2.15e-6, 1.9e-5, 2.4e-5, 1.41e-5]
 fn the_pulse_read_is_the_same_at_a_tenth_of_its_amplitude() {
     let (sense, q) = (OUTWARD, LEVELS[1]);
     let times = stop_times(HOLE, sense);
-    let reference = linear(HOLE, sense, WIDTH, Law::Relativistic, &times, LINEAR_POINTS);
+    let reference = linear(HOLE, sense, WIDTH, Law::Relativistic, &times, LINEAR_POINTS, R_SPAN);
     let base = run(HOLE, grid(q), Solver::Hlld, None, &times);
     let readings = [EPS, 0.1 * EPS].map(|eps| {
         let wave = run(HOLE, grid(q), Solver::Hlld, Some(Twist { sense, eps, width: WIDTH }), &times);
@@ -1345,7 +990,7 @@ fn at_zero_mass_the_pulse_is_that_of_the_flat_spherical_chart() {
     let t = travel_time(empty, sense.from, to, sense.sign, Law::Relativistic);
     assert!(R_SPAN[0] + t < to - WINDOW - SEARCH && R_SPAN[1] - t > to + WINDOW + SEARCH, "light from the radial faces reaches {} and {}", R_SPAN[0] + t, R_SPAN[1] - t);
     let twist = Twist { sense, eps: EPS, width: WIDTH };
-    let reference = linear(empty, sense, WIDTH, Law::Relativistic, &[t], LINEAR_POINTS);
+    let reference = linear(empty, sense, WIDTH, Law::Relativistic, &[t], LINEAR_POINTS, R_SPAN);
     let (base, wave) = (run(empty, grid(q), solver, None, &[t]), run(empty, grid(q), solver, Some(twist), &[t]));
     let got = read(empty, &wave, &base, 0, to, to - sense.from, expected(empty, &reference, 0, EPS), Mark::Arrival);
     println!("ZERO MASS on the kerr-schild kernels: {got:?}");
