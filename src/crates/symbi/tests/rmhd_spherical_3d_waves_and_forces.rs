@@ -74,7 +74,7 @@
 // time 0.25 (35, 53 and 70 steps), over the three fluxes: 18 wave evolutions
 // and 3 of the uniform state per flux, each read once over the cells read.
 // frequency error over k c at most 2.34e-2, 1.01e-2 and 5.4e-3; amplitude on
-// the mode 0.937, 0.981, 0.992 or more; leakage 1.85e-2, 8.4e-3, 4.7e-3; l1
+// the mode 0.937, 0.980, 0.991 or more; leakage 1.85e-2, 8.4e-3, 4.7e-3; l1
 // 0.126, 0.066, 0.0385 with orders 1.53 or more and 1.86 or more; the uniform
 // state moves at 4.4e-6, 2.1e-6, 1.2e-6 and its cell field departs by 7.3e-5,
 // 3.2e-5, 1.8e-5, both at second order; face divergence 5.7e-14 or less, and
