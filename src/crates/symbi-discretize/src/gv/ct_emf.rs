@@ -656,9 +656,12 @@ pub fn rmhd_ct_curl_2d_sph_gv(dir: SweepAxis, spacing: &[Spacing]) -> KernelProg
 /// then divides back by this face's own weight `w = sqrt(gamma)(face center) x coordinate
 /// length` so the stored value stays the physical B every consumer reads. with the two in-plane
 /// grid axes `axes = [a0, a1]` (spherical [r, theta], cartesian [x, y], cylindrical r-z [R, z]):
-///   dir=0 (B_a0, a0-face):  B_a0 -= dt (Etilde(a1_hi) - Etilde(a1_lo)) / (sqrtg(a0_f, a1_c) da1)
-///   dir=1 (B_a1, a1-face):  B_a1 += dt (Etilde(a0_hi) - Etilde(a0_lo)) / (sqrtg(a0_c, a1_f) da0)
-/// the signs are the 2D-curl antisymmetry (chart-independent). sqrt(gamma) comes from the metric
+///   dir=0 (B_a0, a0-face):  B_a0 -= s dt (Etilde(a1_hi) - Etilde(a1_lo)) / (sqrtg(a0_f, a1_c) da1)
+///   dir=1 (B_a1, a1-face):  B_a1 += s dt (Etilde(a0_hi) - Etilde(a0_lo)) / (sqrtg(a0_c, a1_f) da0)
+/// from d_t Btilde^i = -eps^{ijk} d_j Etilde_k with k the out-of-plane component: s is the
+/// orientation eps(a0, a1, k) of the grid pair, +1 where the grid axes carry the cyclic pair
+/// (spherical [r, theta], cartesian [x, y], the disk [R, phi]) and -1 on the cylindrical [R, z]
+/// plane, whose cyclic in-plane pair is (z, R). sqrt(gamma) comes from the metric
 /// trait at the face center via [`gr_adm_at`] / [`gr_plane_pos`], so one builder serves every
 /// KS-family chart. div preservation for a nontrivial poloidal field is pinned by
 /// tests/rmhd_ct_curl_2d_sph_gr_divb.rs (the w-weighted divergence, machine-zero).
@@ -680,6 +683,8 @@ pub fn rmhd_ct_curl_2d_sph_gr_gv(
         }
         let half = Gv::from_f64(0.5);
         let sqrtg = |p0, p1| gr_adm_at(cx, spacetime, coords, gr_plane_pos(coords, axes, p0, p1)).1;
+        // the grid pair is cyclic when the first cyclic in-plane component lies on grid axis 0
+        let cyclic = gr_ct_plane(axes).2 == 0;
         let b_new = if dir == 0 {
             // B_a0 lives on the low a0-face; a1_lo/a1_hi are the bounding corners of the a1 axis.
             let a0_f = gv_axis_face_at(cx, 0, spacing[0], 0);
@@ -693,7 +698,8 @@ pub fn rmhd_ct_curl_2d_sph_gr_gv(
                 2,
                 &[0, 1],
             );
-            b - dt * (ez_a1p - ez) / w
+            let change = dt * (ez_a1p - ez) / w;
+            if cyclic { b - change } else { b + change }
         } else {
             // B_a1 lives on the low a1-face; a0_lo/a0_hi are the bounding corners of the a0 axis.
             let a0_lo = gv_axis_face_at(cx, 0, spacing[0], 0);
@@ -707,7 +713,8 @@ pub fn rmhd_ct_curl_2d_sph_gr_gv(
                 2,
                 &[1, 0],
             );
-            b + dt * (ez_a0p - ez) / w
+            let change = dt * (ez_a0p - ez) / w;
+            if cyclic { b + change } else { b - change }
         };
         vec![KernelWrite::new(
             "b_new",
