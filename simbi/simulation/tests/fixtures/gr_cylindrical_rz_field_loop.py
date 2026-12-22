@@ -90,10 +90,9 @@ class GrCylindricalRzFieldLoop(SimbiProblem):
             [BoundaryCondition.OUTFLOW] * 4, description="outflow on all four edges"
         ),
     ]
-    # the poloidal (R, z) free-fall converges and piles up at the inner R boundary (unlike the disk,
-    # which infalls only radially at fixed z). the sharp UCT-HLL EMF does not diffuse the pileup, so
-    # |B| there grows quickly past t ~ 0.7 (contact's dissipation smears it); t = 0.7 keeps the loop
-    # clean at both CT methods. the w-weighted div(B) stays machine-zero throughout regardless.
+    # the infalling gas carries the loop inward: on 80 x 80 the largest face field rises 4 percent
+    # by t = 0.7 and 18 percent by t = 2.5 at both CT methods, and the w-weighted div(B) stays
+    # at machine zero throughout.
     end_time: Annotated[
         float, ProblemParam(0.7, cli=True, checkpoint_safe=True, description="end time")
     ]

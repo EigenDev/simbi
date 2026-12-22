@@ -77,9 +77,7 @@ def _run(p, d, ct, end_time=2.5, solver=None):
 
 # the (R, z) 2.5D poloidal chart: the CT (contact + UCT-HLL) addresses the true in-plane axes via
 # gr_ct_plane, so the gapped grid-axis set [0, 2] reconstructs the staggered field along the axis
-# whose transverse halo it carries. t = 0.7 keeps the loop clean at both CT methods — the poloidal
-# free-fall converges and piles B up at the inner R boundary, and the sharp UCT does not diffuse it
-# (a physical/bc effect the disk avoids, infalling only radially at fixed z). div(B) stays machine-zero.
+# whose transverse halo it carries. div(B) stays machine-zero to t = 0.7 at both CT methods.
 @needs_backend
 @pytest.mark.parametrize("ct", [CtMethod.CONTACT, CtMethod.UCT])
 def test_cylindrical_rz_field_loop_preserves_divergence(ct) -> None:
@@ -119,6 +117,44 @@ def test_cylindrical_rz_uct_hlld_preserves_divergence() -> None:
     zf = np.array(p.z_faces())
     md, sc = _w_div_max(sg, rf, zf, B1, B2)
     assert md < 1e-12 * max(sc, 1.0), f"(R,z) UCT-HLLD w-div(B) broke: {md:.3e} (scale {sc:.3e})"
+
+
+# faraday's law on the (R, z) plane, d_t(sqrt(gamma) B^R) = +d_z E_phi and
+# d_t(sqrt(gamma) B^z) = -d_R E_phi, carries the loop inward with the gas: the largest face
+# field rises by the compression of the infall alone. measured at t = 2.5 on 80 x 80: the
+# largest |B^R| over its starting value 1.183 (contact, HLLE), 1.183 (UCT, HLLE), 1.194
+# (UCT, HLLD), the largest |B^z| 0.971, 0.971, 0.969; 188 steps. with both curl signs
+# reversed the same loop grows 2258-fold by t = 1.4 under contact and each run ends
+# inadmissible before t = 1.5.
+@needs_backend
+@pytest.mark.parametrize(
+    "ct, solver",
+    [(CtMethod.CONTACT, None), (CtMethod.UCT, None), (CtMethod.UCT, Solver.HLLD)],
+)
+def test_cylindrical_rz_field_loop_keeps_its_strength(ct, solver) -> None:
+    from simbi.simulation.tests.fixtures.gr_cylindrical_rz_field_loop import (
+        GrCylindricalRzFieldLoop,
+    )
+
+    d = tempfile.mkdtemp() + "/"
+    p = GrCylindricalRzFieldLoop.from_cli(["--nr", "80", "--nz", "80"])
+    B1, B2 = _run(p, d, ct, end_time=2.5, solver=solver)
+
+    first = sorted(glob.glob(os.path.join(d, "*chkpt.000_000*.h5")))[0]
+    with h5py.File(first) as h:
+        start = [
+            float(np.abs(h[f"level_0/partition_0/hydro/magnetic/{name}/data"][:]).max())
+            for name in ("B1", "B2")
+        ]
+    final = glob.glob(os.path.join(d, "*final*.h5"))[0]
+    with h5py.File(final) as h:
+        m = h["metadata"].attrs
+        reached, steps = float(m["time"]), int(m["iteration"])
+    assert abs(reached - 2.5) < 1e-9 and steps < 400, f"stopped at t = {reached} after {steps} steps"
+    assert min(start) > 1.0e-4, f"the loop starts with face fields {start}"
+    grown = [float(np.abs(B1).max()) / start[0], float(np.abs(B2).max()) / start[1]]
+    assert 1.0 < grown[0] < 1.3, f"largest |B^R| over its start at {ct}: {grown[0]:.4f}"
+    assert 0.9 < grown[1] < 1.05, f"largest |B^z| over its start at {ct}: {grown[1]:.4f}"
 
 
 @needs_backend
