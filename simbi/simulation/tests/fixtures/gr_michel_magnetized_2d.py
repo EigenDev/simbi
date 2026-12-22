@@ -3,7 +3,9 @@
 #
 # the 2D (r, theta) magnetized michel monopole — the curved-CT instrument: the
 # exact michel transonic hydro profile on an equatorial wedge, threaded by the
-# theta-uniform radial monopole B^r = C sqrt(f)/r^2. the state is
+# theta-uniform radial monopole of the kerr-schild slice at zero spin,
+# B^r = C / (r^2 sqrt(1 + 2M/r)), which keeps sqrt(gamma) B^r the same on every
+# radial face under sqrt(gamma) = r^2 sin(theta) sqrt(1 + 2M/r). the state is
 # theta-uniform and purely radial, so the out-of-plane EMF
 # E_phi = v_theta B_r - v_r B_theta vanishes pointwise at every gather point of
 # the contact assembly — the staggered field must stay bitwise static through the
@@ -159,11 +161,23 @@ class GrMichelMagnetized2D(SimbiProblem):
         ]
 
     def monopole(self, r: float) -> float:
+        """B^r of the divergence-free radial monopole, equal to b_ref at the inner face.
+
+        the kerr-schild slice at zero spin has gamma = diag(1 + 2M/r, r^2,
+        r^2 sin^2(theta)), so d_r(sqrt(gamma) B^r) = 0 gives
+        B^r = C / (r^2 sqrt(1 + 2M/r)). the measure belongs to the chart: the
+        static schwarzschild slice has r^2 sin(theta) / sqrt(1 - 2M/r), and its
+        monopole C sqrt(1 - 2M/r) / r^2 carries a divergence on this slice.
+        """
+        if self.spacetime != Spacetime.KERR_KS:
+            raise ValueError(
+                "the monopole is written for the kerr-schild slice at zero spin; "
+                f"got {self.spacetime}"
+            )
         mm = self.schwarzschild_mass
         r_in = self.bounds[0][0]
-        f_in = 1.0 - 2.0 * mm / r_in
-        cc = self.b_ref * r_in * r_in / math.sqrt(f_in)
-        return cc * math.sqrt(1.0 - 2.0 * mm / r) / (r * r)
+        cc = self.b_ref * r_in * r_in * math.sqrt(1.0 + 2.0 * mm / r_in)
+        return cc / (r * r * math.sqrt(1.0 + 2.0 * mm / r))
 
     def initial_primitive_state(self) -> InitialStateType:
         sol = self.michel_solution()

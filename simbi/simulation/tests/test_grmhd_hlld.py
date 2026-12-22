@@ -37,6 +37,9 @@ needs_backend = pytest.mark.skipif(
     _BACKEND is None, reason="rust cpu_ext backend not built"
 )
 
+# the step budget of the michel runs; they stop on it, short of their end time.
+_MICHEL_STEPS = 400
+
 
 def _run_michel(solver: Solver, ct: CtMethod):
     from simbi.simulation.tests.fixtures.gr_michel_magnetized_2d import GrMichelMagnetized2D
@@ -48,10 +51,18 @@ def _run_michel(solver: Solver, ct: CtMethod):
     p.end_time = 10.0
     p.data_directory = d
     p.checkpoint_interval = 100.0
-    runner.run(p, compute_mode="cpu", max_steps=400)
+    runner.run(p, compute_mode="cpu", max_steps=_MICHEL_STEPS)
     assert not glob.glob(os.path.join(d, "*crashed*.h5")), f"michel crashed at {solver}/{ct}"
     first = sorted(glob.glob(os.path.join(d, "*chkpt.000_000*.h5")))[0]
     final = glob.glob(os.path.join(d, "*final*.h5"))[0]
+    # a capped run: the step budget ends it before the end time. measured t = 4.337
+    # after the 400 steps.
+    with h5py.File(final) as h:
+        m = h["metadata"].attrs
+        reached, steps = float(m["time"]), int(m["iteration"])
+    assert steps == _MICHEL_STEPS and 4.0 < reached < p.end_time, (
+        f"michel stopped at t = {reached} after {steps} steps"
+    )
     return p, first, final
 
 
@@ -72,11 +83,17 @@ def test_gr_hlld_flux_uct_hlld_emf_holds_the_michel_monopole() -> None:
         b1_0 = h["level_0/partition_0/hydro/magnetic/B1/data"][:]
     assert pre.min() > 0.0, "pressure went non-positive under GR HLLD"
     assert float(np.abs(b1_1 - b1_0).max()) < 1e-8, "staggered B drifted under GR-UCT-HLLD"
+    # the stored seed is the kerr-schild monopole: B^r r^2 sqrt(1 + 2M/r) is the same
+    # on every radial face, at the start and at the end.
+    r_f = np.array(p.radial_faces())
+    for faces in (b1_0, b1_1):
+        flux = faces * r_f**2 * np.sqrt(1.0 + 2.0 * p.schwarzschild_mass / r_f)
+        assert float(np.abs(flux / flux[0, 0] - 1.0).max()) < 1e-8
     sol = p.michel_solution()
     rc = np.array(p.cell_centroids())
     ref = np.array([sol.primitive(r, michel_chart(p.spacetime))[0] for r in rc])
     l1 = float(np.abs(rho[2:14, 2:126] / ref[None, 2:126] - 1.0).mean())
-    assert l1 < 3.6e-4, f"GR HLLD michel hold L1 {l1:.3e} (the 1D gate is 1.19e-4)"
+    assert l1 < 3.6e-4, f"GR HLLD michel hold L1 {l1:.3e} (measured 2.356e-5 at t = 4.337)"
 
 
 @needs_backend
