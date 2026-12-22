@@ -1070,7 +1070,8 @@ pub fn imhd_edge_emf_gv(ndim: usize, g1: usize, g2: usize) -> KernelProgram {
 ///                measure equals the exact coordinate-form flux vtilde^n Btilde^i - vtilde^i Btilde^n,
 ///                so the edge EMF stays flux-consistent (the UCT-checkerboard lesson).
 /// every gather point carries the metric factors at its own position (cells at the arithmetic
-/// centers matching the curl's prefactor convention, faces at (r_f, th_c)/(r_c, th_f)). the
+/// centers matching the curl's prefactor convention, each face flux at the center of the face
+/// that carries it: (r_f, th_c)/(r_c, th_f) on (r, theta), (R_c, z_f)/(R_f, z_c) on (R, z)). the
 /// density fluxes stay raw — the soft-sign blend uses only their signs, and the alpha
 /// sqrt(gamma) measure is positive. baked per (spacetime, spacing) for the (r, theta) grid.
 pub fn rmhd_edge_emf_gr_gv(
@@ -1134,14 +1135,17 @@ pub fn rmhd_edge_emf_gr_gv(
         let enw = cell(&cm(&[g1]));
         let ese = cell(&cm(&[g2]));
         let esw = cell(&cm(&[g1, g2]));
-        // densitized face EMFs: the a0-face fluxes (bflux_a, at (a0_f, a1_c)) and the a1-face fluxes
-        // (bflux_b, at (a0_c, a1_f)), each times alpha sqrt(gamma) at its own face point.
-        let asg = |p0, p1| {
-            let (alpha, sqrtg, ..) = adm(p0, p1);
+        // densitized face EMFs, each flux times alpha sqrt(gamma) at the center of the face that
+        // carries it. bflux_a lies on the faces normal to grid axis g1, at the corner's g1
+        // coordinate and at the cell centers either side along g2; bflux_b lies on the faces normal
+        // to g2, at the cell centers either side along g1. `o` is the cell offset along the other
+        // axis. on (r, theta) g1 is the radial axis; on the cylindrical (R, z) plane g1 is the z axis.
+        let asg = |normal: usize, o: i64| {
+            let (alpha, sqrtg, ..) = if normal == 0 { adm(a0_f, a1_c(o)) } else { adm(a0_c(o), a1_f) };
             alpha * sqrtg
         };
         let en = Gv::ZERO
-            - asg(a0_f, a1_c(0))
+            - asg(g1, 0)
                 * gv_field_at(
                     cx,
                     "edge_bflux_a",
@@ -1150,7 +1154,7 @@ pub fn rmhd_edge_emf_gr_gv(
                     &zero,
                 );
         let es = Gv::ZERO
-            - asg(a0_f, a1_c(-1))
+            - asg(g1, -1)
                 * gv_field_at(
                     cx,
                     "edge_bflux_a",
@@ -1158,7 +1162,7 @@ pub fn rmhd_edge_emf_gr_gv(
                     ndim,
                     &cm(&[g2]),
                 );
-        let ee = asg(a0_c(0), a1_f)
+        let ee = asg(g2, 0)
             * gv_field_at(
                 cx,
                 "edge_bflux_b",
@@ -1166,7 +1170,7 @@ pub fn rmhd_edge_emf_gr_gv(
                 ndim,
                 &zero,
             );
-        let ew = asg(a0_c(-1), a1_f)
+        let ew = asg(g2, -1)
             * gv_field_at(
                 cx,
                 "edge_bflux_b",

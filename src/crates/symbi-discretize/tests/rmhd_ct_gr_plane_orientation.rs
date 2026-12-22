@@ -1,9 +1,9 @@
 // =============================================================================
 // rmhd_ct_gr_plane_orientation.rs
 //
-// the curved two-axis constrained-transport curl on a plane whose grid axes
+// the curved two-axis constrained-transport kernels on a plane whose grid axes
 // are a cyclic pair of components and on one whose grid axes are an anticyclic
-// pair, against faraday's law.
+// pair, against faraday's law and the location of each face flux.
 //
 // with the densitized field Bt^i = sqrt(gamma) B^i and the out-of-plane edge
 // field E_k, induction reads d_t Bt^i = -eps^{ijk} d_j E_k. on grid axes
@@ -16,12 +16,25 @@
 // the curl divides by the weight of its own face, sqrt(gamma) at the face
 // center times the coordinate width across the face.
 //
+// the contact edge field gathers two families of face flux about a corner.
+// with every cell field and every mass flux zero it equals half the sum of
+// the four face terms, each the flux times alpha sqrt(gamma) at the center of
+// the face that carries it:
+// - flux A lies on the faces normal to the grid axis g1 of the first cyclic
+//   in-plane component, at the corner's g1 coordinate and at the centers one
+//   half cell to either side along g2; it enters with a minus sign
+// - flux B lies on the faces normal to g2, at the centers either side along g1
+// on (R, z) the cyclic in-plane pair is (z, R): g1 is the z axis, so A lies on
+// z faces at cell-center radii and B on R faces at the corner radius. on the
+// kerr-schild charts alpha sqrt(gamma) is r^2 sin(theta) and R.
+//
 // run: cargo test -p symbi-discretize --test rmhd_ct_gr_plane_orientation
 // =============================================================================
 
 mod harness;
 use harness::KernelRun;
 
+use symbi_discretize::gv::rmhd_edge_emf_gr_gv;
 use symbi_discretize::{Coords, Spacetime, Spacing, rmhd_ct_curl_2d_sph_gr_gv};
 
 const M: usize = 8;
@@ -130,4 +143,84 @@ fn the_curl_on_a_cyclic_grid_pair_obeys_faraday() {
 fn the_curl_on_the_meridional_cylindrical_plane_obeys_faraday() {
     assert_eq!(MERIDIONAL.handedness(), -1.0);
     curl_obeys_faraday(MERIDIONAL);
+}
+
+/// the two face fluxes, uneven along both axes
+fn flux_a(ii: usize, jj: usize) -> f64 {
+    0.2 + 0.11 * (0.9 * ii as f64 + 0.4 * jj as f64).sin()
+}
+
+fn flux_b(ii: usize, jj: usize) -> f64 {
+    -0.15 + 0.07 * (0.5 * ii as f64 - 1.1 * jj as f64).cos()
+}
+
+/// the contact edge field with the cell fields and the mass fluxes zero
+fn contact(plane: Plane, a: impl Fn(usize, usize) -> f64 + 'static, b: impl Fn(usize, usize) -> f64 + 'static) -> Vec<f64> {
+    KernelRun::new(rmhd_edge_emf_gr_gv(Spacetime::SchwarzschildKS, plane.coords, &[Spacing::Uniform; 2], &plane.axes))
+        .grid([M, M])
+        .compute_window([1, 1], [M - 1, M - 1])
+        .field_with("edge_vp1", |_| 0.0)
+        .field_with("edge_vp2", |_| 0.0)
+        .field_with("edge_bp1", |_| 0.0)
+        .field_with("edge_bp2", |_| 0.0)
+        .field_with("edge_bflux_a", move |c| a(c[0], c[1]))
+        .field_with("edge_bflux_b", move |c| b(c[0], c[1]))
+        .field_with("edge_fden_p1", |_| 0.0)
+        .field_with("edge_fden_p2", |_| 0.0)
+        .scalars(&plane.scalars())
+        .run()
+        .values("emf")
+        .to_vec()
+}
+
+/// half the sum of the four face terms about the corner (ii, jj), each flux weighted at the
+/// center of its own face; `shifted` places each flux on the faces normal to the other axis
+fn face_terms(plane: Plane, ii: usize, jj: usize, shifted: bool) -> f64 {
+    let k = 3 - plane.axes[0] - plane.axes[1];
+    // the grid axis of the first cyclic in-plane component, (k + 1) mod 3
+    let g1 = plane.axes.iter().position(|c| *c == (k + 1) % 3).expect("an in-plane component");
+    let g2 = 1 - g1;
+    let weight = |normal: usize, back: usize| {
+        let normal = if shifted { 1 - normal } else { normal };
+        // on the face normal to `normal` at the corner's coordinate, `back` cells below the
+        // corner along the other axis, at the center of that cell
+        let mut x = [ii as f64, jj as f64];
+        x[1 - normal] += 0.5 - back as f64;
+        let [alpha, sqrt_gamma] = plane.measure(plane.face(0, x[0]), plane.face(1, x[1]));
+        alpha * sqrt_gamma
+    };
+    let below = |axis: usize| {
+        let mut c = [ii, jj];
+        c[axis] -= 1;
+        c
+    };
+    let (a_back, b_back) = (below(g2), below(g1));
+    0.5 * (-weight(g1, 0) * flux_a(ii, jj) - weight(g1, 1) * flux_a(a_back[0], a_back[1]) + weight(g2, 0) * flux_b(ii, jj) + weight(g2, 1) * flux_b(b_back[0], b_back[1]))
+}
+
+fn contact_weighs_each_flux_at_its_face(plane: Plane) {
+    let emf = contact(plane, flux_a, flux_b);
+    let (mut worst, mut apart) = (0.0f64, 0.0f64);
+    for ii in 1..M - 1 {
+        for jj in 1..M - 1 {
+            let want = face_terms(plane, ii, jj, false);
+            worst = worst.max((at(&emf, ii, jj) / want - 1.0).abs());
+            // the same fluxes weighted on the faces of the other family: the distance the
+            // comparison resolves
+            apart = apart.max((face_terms(plane, ii, jj, true) / want - 1.0).abs());
+        }
+    }
+    println!("CONTACT {:?} axes {:?}: largest relative distance from the face-centered weights {worst:.3e}; the other placement lies up to {apart:.3e} away", plane.coords, plane.axes);
+    assert!(apart > 1.0e-3, "{plane:?}: the two placements differ by {apart:e} at the most");
+    assert!(worst < 1.0e-12, "{plane:?}: the contact edge field departs from the face-centered weights by {worst:e}");
+}
+
+#[test]
+fn the_contact_edge_field_on_a_cyclic_grid_pair_weighs_each_flux_at_its_face() {
+    contact_weighs_each_flux_at_its_face(SPHERICAL);
+}
+
+#[test]
+fn the_contact_edge_field_on_the_meridional_cylindrical_plane_weighs_each_flux_at_its_face() {
+    contact_weighs_each_flux_at_its_face(MERIDIONAL);
 }
