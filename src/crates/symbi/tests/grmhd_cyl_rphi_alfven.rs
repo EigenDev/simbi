@@ -725,11 +725,58 @@ fn modulation_spread(rows: usize, angle: f64) -> f64 {
 
 /// the spread of hlle against the swept-angle law, relative. the law leaves out the radial
 /// shape of the pulse, its truncation error and the response of the gas, and fits nothing.
-/// measured over the 18 readings: 5.2e-3 or less
+/// measured over the 18 readings: 2.5e-3 or less in the velocity, 5.2e-3 or less in the field
 const SPREAD: f64 = 1.0e-2;
-/// the least ratio of the spread to that of a weight one power of R short: measured 5.72
-/// or more, and up to 27.3, since the limited slopes change with the profile as it spreads
+/// the least ratio of the spread to that of a weight one power of R short: measured 5.71
+/// or more in either field, and up to 27.3, since the limited slopes change with the profile as it spreads
 const SHORT: f64 = 5.0;
+
+/// what the spread of one field between its crest and trough rays departs from on a grid of
+/// the original ladder: the premise that it lies outside the accuracy bound of that grid, the
+/// swept-angle law, and the distance from a weight one power of R short. the amplitudes are
+/// those read on the two sets of rays, each over its seeded amplitude
+fn spread_departures(level: usize, crest: f64, trough: f64, law: f64, short: f64) -> Vec<String> {
+    let apart = trough - crest;
+    let mut departures = Vec::new();
+    if !(apart > CREST_AND_TROUGH[level]) {
+        departures.push(format!("the rays are {apart:e} apart, within the accuracy bound {:e}", CREST_AND_TROUGH[level]));
+    }
+    if !((law / apart - 1.0).abs() < SPREAD) {
+        departures.push(format!("{apart:e} apart against the law {law:e}"));
+    }
+    if !(apart > SHORT * short) {
+        departures.push(format!("{apart:e} apart against {short:e} of the short weight"));
+    }
+    departures
+}
+
+/// the velocity and the field are held to the law one by one: with the amplitudes read on
+/// 600 x 32 at R = 8.35 going inward and on 300 x 16 at R = 8 going outward, the readings as
+/// they are meet every clause, and a trough moved halfway to its crest in either field, the
+/// other field left alone, departs from the law in that field
+#[test]
+fn half_the_spread_of_either_field_departs_from_the_swept_angle_law() {
+    // (sense, stop, level, [crest, trough] of the velocity, [crest, trough] of the field)
+    let recorded = [
+        (INWARD, 8.35, 2, [0.9989884125557981, 1.0017097532772645], [0.99902569952872, 1.0017503549206561]),
+        (OUTWARD, 8.0, 0, [0.9705457325114203, 1.048531220240615], [0.9699710168003757, 1.0480386334317615]),
+    ];
+    for (sense, to, level, velocity, field) in recorded {
+        let rows = grid(LEVELS[level]).cells[1];
+        let [law, short] = [false, true].map(|short| modulation_spread(rows, angle_swept(HOLE, sense, to, short)));
+        let departs = |[crest, trough]: [f64; 2]| spread_departures(level, crest, trough, law, short);
+        let halved = |[crest, trough]: [f64; 2]| [crest, 0.5 * (crest + trough)];
+        assert!(departs(velocity).is_empty() && departs(field).is_empty(), "{rows} rows at {to}: {:?} {:?}", departs(velocity), departs(field));
+        for (name, moved, kept) in [("velocity", velocity, field), ("field", field, velocity)] {
+            let found = departs(halved(moved));
+            assert!(found.iter().any(|what| what.contains("against the law")), "{rows} rows at {to}: half the {name} spread gives {found:?}");
+            assert!(departs(kept).is_empty(), "{rows} rows at {to}: the other field stands");
+            // the larger of the two spreads is that of the field left alone, which meets the law
+            let larger = (kept[1] - kept[0]).max(0.5 * (moved[1] - moved[0]));
+            assert!((law / larger - 1.0).abs() < SPREAD, "{rows} rows at {to}: the larger spread {larger:e} against the law {law:e}");
+        }
+    }
+}
 
 /// on 16, 24 and 32 cells across the wedge hlle draws the crest and trough rays of the
 /// vertical pulse together by more than the accuracy ladder admits, and by the amount the
@@ -752,22 +799,18 @@ fn hlle_spreads_the_vertical_modulation_by_the_angle_its_azimuthal_fan_sweeps() 
             for (kk, to) in sense.to.into_iter().enumerate() {
                 let want = expected(HOLE, kind, &reference, kk, EPS);
                 let [crest, trough] = [read(HOLE, kind, &wave, &base, kk, to, to - sense.from, |ray| ray > 1.0 + 0.8 * DEPTH, &want, Mark::DistanceOnly), read(HOLE, kind, &wave, &base, kk, to, to - sense.from, |ray| ray < 1.0 - 0.8 * DEPTH, &want, Mark::DistanceOnly)];
-                let apart = (0..2).map(|ff| (crest.amplitude[ff] - trough.amplitude[ff]).abs()).fold(0.0, largest);
                 let [law, short] = [false, true].map(|short| modulation_spread(cells[1], angle_swept(HOLE, sense, to, short)));
-                println!("SPREAD sign {:+} on {cells:?} at {to}: crest {:?} trough {:?}; {apart:.4e} apart; law {law:.4e} ({:+.3e} relative); one power of R short {short:.4e} ({:.3} times less)", sense.sign, crest.amplitude, trough.amplitude, law / apart - 1.0, apart / short);
                 let arm = format!("sign {:+} on {cells:?} at {to}", sense.sign);
-                // the premise: these grids lie outside the bound of the accuracy ladder
-                if !(apart > CREST_AND_TROUGH[level]) {
-                    failures.push(format!("{arm}: the rays are {apart:e} apart, within the accuracy bound {:e}", CREST_AND_TROUGH[level]));
-                }
-                if !(trough.amplitude[0] > crest.amplitude[0] && trough.amplitude[1] > crest.amplitude[1]) {
-                    failures.push(format!("{arm}: crest {:?} and trough {:?} move apart", crest.amplitude, trough.amplitude));
-                }
-                if !((law / apart - 1.0).abs() < SPREAD) {
-                    failures.push(format!("{arm}: {apart:e} apart against the law {law:e}"));
-                }
-                if !(apart > SHORT * short) {
-                    failures.push(format!("{arm}: {apart:e} apart against {short:e} of the short weight"));
+                for (ff, name) in ["velocity", "field"].into_iter().enumerate() {
+                    let (crest, trough) = (crest.amplitude[ff], trough.amplitude[ff]);
+                    let apart = trough - crest;
+                    println!("SPREAD {arm} {name}: crest {crest} trough {trough}; {apart:.4e} apart; law {law:.4e} ({:+.3e} relative); one power of R short {short:.4e} ({:.3} times less)", law / apart - 1.0, apart / short);
+                    failures.extend(spread_departures(level, crest, trough, law, short).into_iter().map(|what| format!("{arm}: {name}: {what}")));
+                    // a trough moved halfway to its crest halves the spread of this field alone
+                    let halved = spread_departures(level, crest, 0.5 * (crest + trough), law, short);
+                    if halved.is_empty() {
+                        failures.push(format!("{arm}: {name}: half the spread, {:e}, is admitted", 0.5 * apart));
+                    }
                 }
                 readings += 1;
             }
