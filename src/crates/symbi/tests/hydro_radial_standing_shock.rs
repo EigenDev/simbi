@@ -58,11 +58,12 @@ fn bernoulli(k: f64, area: f64, u: f64) -> f64 {
 }
 
 /// the exact (rho, u, p) at r on the line of area r^m: the supersonic branch inside the shock
-/// and the subsonic branch outside, each with a downstream pressure `p_out` at the shock
-fn exact_with(m: i32, r: f64, p_out: f64) -> [f64; 3] {
+/// and the subsonic branch outside, the subsonic branch carrying the entropy constant
+/// `k_out` = p / rho^gamma
+fn exact_with(m: i32, r: f64, k_out: f64) -> [f64; 3] {
     let area = r.powi(m);
     let sonic = 3.0f64.sqrt();
-    let (k, mut lo, mut hi) = if r < 1.0 { (UPSTREAM[2] / UPSTREAM[0].powf(GAMMA), sonic, 12.0f64.sqrt()) } else { (p_out / DOWNSTREAM[0].powf(GAMMA), 1.0e-4, sonic) };
+    let (k, mut lo, mut hi) = if r < 1.0 { (UPSTREAM[2] / UPSTREAM[0].powf(GAMMA), sonic, 12.0f64.sqrt()) } else { (k_out, 1.0e-4, sonic) };
     let (f_lo, f_hi) = (bernoulli(k, area, lo), bernoulli(k, area, hi));
     assert!(f_lo * f_hi < 0.0, "the bernoulli root is bracketed at r = {r}: {f_lo} and {f_hi}");
     for _ in 0..200 {
@@ -79,7 +80,19 @@ fn exact_with(m: i32, r: f64, p_out: f64) -> [f64; 3] {
 }
 
 fn exact(m: i32, r: f64) -> [f64; 3] {
-    exact_with(m, r, DOWNSTREAM[2])
+    exact_with(m, r, downstream_entropy())
+}
+
+/// the entropy constant p / rho^gamma behind the shock, 6.6 / 3^gamma
+fn downstream_entropy() -> f64 {
+    DOWNSTREAM[2] / DOWNSTREAM[0].powf(GAMMA)
+}
+
+/// the entropy constant of the control branch, 6 / 3^gamma: with the mass flux 3 and the
+/// bernoulli constant 6 unchanged, the subsonic root at r = 1 is rho = 3.60769, u = 0.83156,
+/// p = 8.15953, whose momentum flux 10.654 exceeds the 9.6 of the upstream side
+fn control_entropy() -> f64 {
+    6.0 / DOWNSTREAM[0].powf(GAMMA)
 }
 
 /// the larger of a running largest value and one sample, the sample required finite
@@ -101,8 +114,8 @@ struct Run {
 macro_rules! runs {
     ($name:ident, $chart:ty, $chart_value:expr, $m:expr) => {
         /// `n` cells over the span plus `pad` cells outside each face at the same spacing, the
-        /// downstream branch seeded for the pressure `p_out` behind the shock
-        fn $name(n: usize, pad: usize, solver: Solver, p_out: f64) -> Run {
+        /// downstream branch seeded with the entropy constant `k_out`
+        fn $name(n: usize, pad: usize, solver: Solver, k_out: f64) -> Run {
             type Sim = SimCpu<Newtonian, 1, $chart, IdealGas<f64>>;
             assert!(n % 2 == 0, "the shock stands on a face of an even grid");
             let dx = (SPAN[1] - SPAN[0]) / n as f64;
@@ -116,7 +129,7 @@ macro_rules! runs {
                 .allocate()
                 .expect("sim construction failed")
                 .set_initial(move |[r]: [f64; 1]| {
-                    let [rho, u, p] = exact_with($m, r, p_out);
+                    let [rho, u, p] = exact_with($m, r, k_out);
                     Prim::adiabatic(Density(rho), Tensor::new([u]), Pressure(p))
                 })
                 .build();
@@ -243,9 +256,18 @@ fn the_reference_is_a_stationary_shock_between_two_steady_branches() {
     assert!(entropy(DOWNSTREAM) > 1.7 * entropy(UPSTREAM), "entropy {} to {}", entropy(UPSTREAM), entropy(DOWNSTREAM));
     let mach = |[rho, u, p]: [f64; 3]| u / (GAMMA * p / rho).sqrt();
     assert!((mach(UPSTREAM) - 3.0).abs() < 1.0e-14 && (mach(DOWNSTREAM) - (3.0f64 / 11.0).sqrt()).abs() < 1.0e-14, "mach {} and {}", mach(UPSTREAM), mach(DOWNSTREAM));
-    // a jump with another downstream pressure leaves the momentum and the energy fluxes
-    let wrong = flux([DOWNSTREAM[0], DOWNSTREAM[1], 6.0]);
-    assert!((wrong[1] - 9.6).abs() > 0.5 && (wrong[2] - 18.0).abs() > 1.0, "the wrong jump carries {wrong:?}");
+    // the control branch at the shock: the mass and the energy fluxes of the upstream side with
+    // a lower entropy constant and a momentum flux 1.05 above 9.6
+    for m in [1, 2] {
+        let control = exact_with(m, 1.0 + 1.0e-12, control_entropy());
+        for (ff, want) in [3.607_69, 0.831_56, 8.159_53].into_iter().enumerate() {
+            assert!((control[ff] - want).abs() < 1.0e-5, "m = {m}: the control branch holds {control:?} at the shock");
+        }
+        let carried = flux(control);
+        assert!((carried[0] - 3.0).abs() < 1.0e-9 && (carried[2] - 18.0).abs() < 1.0e-9, "m = {m}: the control branch carries {carried:?}");
+        assert!(carried[1] - 9.6 > 1.0 && carried[1] - 9.6 < 1.1, "m = {m}: the control branch carries the momentum flux {}", carried[1]);
+        assert!(entropy(control) < 0.92 * entropy(DOWNSTREAM) && entropy(control) > entropy(UPSTREAM), "m = {m}: the control entropy constant {}", entropy(control));
+    }
     for (m, tabulated) in [(1, [2.874_086_92, 0.755_335_66]), (2, [2.696_943_75, 0.586_760_37])] {
         for (r, speed) in [(0.75, tabulated[0]), (1.25, tabulated[1])] {
             let u = exact(m, r)[1];
@@ -290,7 +312,9 @@ fn the_reference_is_a_stationary_shock_between_two_steady_branches() {
 // (within 0.0015 cells) and the downstream branch converges at order 2.1 to 2.2. HLLE
 // spreads the jump over two cells, 0.15 to 0.17 cells inward; the subsonic branch, whose
 // scored cells all lie within the 0.08 a signal from the jump travels by the end time,
-// converges at order 0.80 to 1.10 and its mass flux departs by 1.8 to 3.1 percent.
+// converges at order 0.80 to 1.10. on that branch A rho u formed from the cell primitives
+// lies up to 1.8 to 3.15 percent from 3, a local reading of the cells; the mass crossing the
+// faces is a separate account, left unscored here.
 
 /// per grid and flux `[hlle, hllc]`: the largest distance admitted of the smooth branches
 /// `[upstream, downstream]` from the exact ones
@@ -298,7 +322,8 @@ const BRANCH: [[[f64; 2]; 2]; 3] = [[[8.0e-6, 7.0e-3], [8.0e-6, 1.1e-4]], [[2.0e
 /// per flux: the largest distance of the shock from its face admitted, in cells
 const LOCATION: [f64; 2] = [0.25, 0.005];
 /// per flux and branch: the largest departure admitted of the mass and of the energy flux.
-/// measured at most 7.5e-6 upstream, 0.040 downstream under HLLE and 5.1e-4 under HLLC
+/// measured at most 7.5e-6 upstream, 0.040 downstream under HLLE and 5.1e-4 under HLLC.
+/// both are formed from the primitives of one cell
 const FLUXES: [[f64; 2]; 2] = [[1.5e-5, 0.06], [1.5e-5, 1.0e-3]];
 /// per flux: the largest relative density excursion admitted on the downstream branch.
 /// measured at most 9.9e-3 under HLLE and 1.2e-4 under HLLC
@@ -308,6 +333,10 @@ const SMEARED: [usize; 2] = [2, 0];
 /// the least distance of a smooth branch from the exact branch of the other line; measured
 /// 0.040 to 0.078
 const OTHER_LINE: f64 = 0.03;
+/// per flux: the least convergence order between successive grids of the density error over
+/// the whole scored span, the shock included. measured 0.81 to 1.03 under HLLE and 1.94 to
+/// 2.04 under HLLC
+const WHOLE_ORDER: [f64; 2] = [0.7, 1.9];
 /// per flux and branch: the least convergence order between successive grids
 const ORDER: [[f64; 2]; 2] = [[1.95, 0.7], [1.95, 1.95]];
 
@@ -322,7 +351,7 @@ fn the_shock_stands_on_its_face_between_the_branches_of_its_own_line() {
             let mut branches = [[0.0f64; 2]; 3];
             for (level, n) in GRIDS.into_iter().enumerate() {
                 let name = format!("{line} {solver:?} on {n}");
-                let got = run(n, 0, solver, DOWNSTREAM[2]);
+                let got = run(n, 0, solver, downstream_entropy());
                 let own = measure(&got, m, &|r| exact(m, r));
                 let other = measure(&got, m, &|r| exact(3 - m, r));
                 println!("SHOCK {name}: {} steps, reach {:.3} of the {:.3} to the open faces, {} cells flagged; {own:?}", got.steps, got.reach * T_END, SCORED[0] - SPAN[0], got.flagged);
@@ -351,6 +380,10 @@ fn the_shock_stands_on_its_face_between_the_branches_of_its_own_line() {
             let order = |a: f64, b: f64| (a / b).log2();
             let orders = [0, 1].map(|side| [order(branches[0][side], branches[1][side]), order(branches[1][side], branches[2][side])]);
             println!("ORDER {line} {solver:?}: whole span {:?}; upstream {:?}; downstream {:?}", [order(whole[0], whole[1]), order(whole[1], whole[2])], orders[0], orders[1]);
+            let spans = [order(whole[0], whole[1]), order(whole[1], whole[2])];
+            if spans.iter().any(|got| !(*got > WHOLE_ORDER[ss])) {
+                failed.push(format!("{line} {solver:?}: the whole scored span converges at orders {spans:?}"));
+            }
             for side in 0..2 {
                 if orders[side].iter().any(|got| !(*got > ORDER[ss][side])) {
                     failed.push(format!("{line} {solver:?}: branch {side} converges at orders {:?}", orders[side]));
@@ -370,7 +403,7 @@ fn a_padded_line_leaves_the_scored_cells_unchanged() {
     for (line, _, run) in LINES {
         for solver in SOLVERS {
             let n = GRIDS[1];
-            let (bare, padded) = (run(n, 0, solver, DOWNSTREAM[2]), run(n, 16, solver, DOWNSTREAM[2]));
+            let (bare, padded) = (run(n, 0, solver, downstream_entropy()), run(n, 16, solver, downstream_entropy()));
             let mut moved = 0.0f64;
             let mut count = 0;
             for (ii, cell) in bare.cells.iter().enumerate() {
@@ -389,17 +422,18 @@ fn a_padded_line_leaves_the_scored_cells_unchanged() {
     }
 }
 
-/// a jump seeded with the downstream pressure 6 in place of 6.6 leaves its face: measured
-/// 5.4 to 5.6 cells inward on 512 cells by the end time, against at most 0.16 for the
-/// stationary jump
+/// a downstream branch seeded with the entropy constant 6 / 3^gamma in place of 6.6 / 3^gamma
+/// meets the upstream branch with a momentum flux of 10.654 against 9.6, and the shock moves
+/// inward: measured 5.4 to 5.6 cells on 512 cells by the end time, against at most 0.16 for
+/// the stationary jump
 #[test]
-fn a_wrong_jump_leaves_its_face() {
+fn a_downstream_branch_of_lower_entropy_drives_the_shock_inward() {
     for (line, m, run) in LINES {
         for solver in SOLVERS {
             let n = GRIDS[2];
-            let (right, wrong) = (run(n, 0, solver, DOWNSTREAM[2]), run(n, 0, solver, 6.0));
-            let (held, left) = (measure(&right, m, &|r| exact(m, r)), measure(&wrong, m, &|r| exact_with(m, r, 6.0)));
-            println!("WRONG JUMP {line} {solver:?}: the shock stands {:.3} cells from its face; with the downstream pressure 6 it stands {:.3} cells away, branches {:?}", held.location, left.location, left.branch);
+            let (right, control) = (run(n, 0, solver, downstream_entropy()), run(n, 0, solver, control_entropy()));
+            let (held, left) = (measure(&right, m, &|r| exact(m, r)), measure(&control, m, &|r| exact_with(m, r, control_entropy())));
+            println!("ENTROPY CONTROL {line} {solver:?}: the shock stands {:.3} cells from its face; with the downstream entropy constant 6 / 3^gamma it stands {:.3} cells away, branches {:?}", held.location, left.location, left.branch);
             assert!(held.location.abs() < 0.25 && left.location < -3.0, "{line} {solver:?}: {} and {} cells", held.location, left.location);
         }
     }
