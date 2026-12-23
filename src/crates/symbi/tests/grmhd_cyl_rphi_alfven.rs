@@ -31,9 +31,14 @@
 //   of each cell is read over the amplitude of its ray. the chart is the planar
 //   reduction, with the metric of the plane z = 0 at every height, so the
 //   vertical momentum is conserved and the wave obeys the azimuthal law with
-//   the metric norm R^2 replaced by 1. hlle spreads the modulation across the
-//   rays at the order of the scheme; under hlld the amplitudes read on the
-//   crest and trough rays, each over its seeded amplitude, differ by 5.8e-8
+//   the metric norm R^2 replaced by 1. the linear law carries each ray alone.
+//   across phi the gas is at rest and the fan of hlle is symmetric, so its phi
+//   flux of v^z and B^z is minus half the azimuthal fast speed times the
+//   reconstructed jump: hlle spreads the modulation across the rays at a rate
+//   set by the cells across the wedge. its accuracy ladder takes 40, 60 and 80
+//   of them; on 16, 24 and 32 the spread is read against that law. under hlld
+//   the amplitudes read on the crest and trough rays, each over its seeded
+//   amplitude, differ by 3.2e-8
 // the analytic seed of the azimuthal run and of every atmosphere is uniform in
 // phi. the evolved run stays uniform to rounding under hlle. under hlld a
 // variation across phi grows from rounding with the resolution; it is printed
@@ -126,6 +131,13 @@ const ARC: f64 = 0.4;
 
 fn grid(q: usize) -> Grid {
     Grid { cells: [150 * q, 8 * q], lo: [R_SPAN[0], 0.0], hi: [R_SPAN[1], ARC] }
+}
+
+/// the same radial cells with 40, 60 and 80 cells across the wedge, azimuthal widths 0.01,
+/// 0.0067 and 0.005 rad: the grids on which the azimuthal dissipation of hlle leaves the
+/// modulation of the vertical pulse within the bounds of the rays
+fn resolved_across(q: usize) -> Grid {
+    Grid { cells: [150 * q, 20 * q], ..grid(q) }
 }
 
 /// the same widths with 5 q radial cells (0.4) more beyond the inner face and 10 q (0.8)
@@ -492,7 +504,9 @@ fn the_linear_solution_follows_the_characteristic_of_its_own_operator() {
 /// per grid: the l1 distance of the pulse from the linear solution, the departure of its
 /// amplitude from one, the arrival over the distance traveled, and the drift of the
 /// atmosphere without the pulse in the cells read. measured over both polarizations, both
-/// senses and both fluxes on 300, 450 and 600 radial cells: l1 2.17e-2, 1.02e-2, 5.81e-3;
+/// senses and both fluxes on 300, 450 and 600 radial cells, the vertical pulse under hlle on
+/// 40, 60 and 80 cells across the wedge and every other run on 16, 24 and 32: l1 2.16e-2,
+/// 1.02e-2, 5.77e-3;
 /// amplitude 2.80e-3, 8.1e-4, 3.33e-4; arrival 1.87e-3, 9.2e-4, 5.44e-4 ahead; drift
 /// 7.8e-5, 3.37e-5, 1.87e-5
 const BOUNDS: [[f64; 4]; 3] = [[2.5e-2, 3.2e-3, 2.2e-3, 9.0e-5], [1.18e-2, 9.3e-4, 1.06e-3, 3.9e-5], [6.7e-3, 3.8e-4, 6.3e-4, 2.2e-5]];
@@ -502,8 +516,8 @@ const L1_ORDERS: [f64; 2] = [1.8, 1.9];
 /// the compressive response over the pulse: measured 6.8e-3 or less
 const COMPRESSIVE: f64 = 8.0e-3;
 /// per grid, the amplitudes read on the rays of the largest and of the least seeded
-/// amplitude, apart. hlle spreads the modulation across the rays: measured 1.19e-2, 7.8e-3,
-/// 1.86e-3 on 16, 24 and 32 cells across the wedge; hlld 5.8e-8 or less
+/// amplitude, apart. hlle spreads the modulation across the rays: measured 8.44e-3, 1.45e-3,
+/// 2.44e-4 on 40, 60 and 80 cells across the wedge; hlld 3.2e-8 or less on 16, 24 and 32
 const CREST_AND_TROUGH: [f64; 3] = [1.4e-2, 9.0e-3, 2.2e-3];
 /// the face divergence admitted at the start and at the end: measured 1.4e-14 or less
 const DIVERGENCE: f64 = 1.0e-12;
@@ -532,7 +546,7 @@ fn sphere(sense: Sense) -> Setup {
 /// both senses of one polarization on the three grids under one flux: 6 runs with the pulse
 /// and 6 without, 18 paired readings, each with a velocity and a field value. every departure
 /// is collected and reported together
-fn ladder(solver: Solver, kind: Wave) {
+fn ladder(solver: Solver, kind: Wave, on: fn(usize) -> Grid) {
     let mut failures: Vec<String> = Vec::new();
     for sense in [OUTWARD, INWARD] {
         let times = stop_times(HOLE, sense);
@@ -549,8 +563,8 @@ fn ladder(solver: Solver, kind: Wave) {
         let arm = format!("{solver:?} {kind:?} sign {:+}", sense.sign);
         let mut worst = [[0.0f64; 2]; 3];
         for (level, q) in LEVELS.into_iter().enumerate() {
-            let (base, wave) = (run(HOLE, grid(q), solver, None, &times), run(HOLE, grid(q), solver, Some(twist), &times));
-            let cells = grid(q).cells;
+            let (base, wave) = (run(HOLE, on(q), solver, None, &times), run(HOLE, on(q), solver, Some(twist), &times));
+            let cells = on(q).cells;
             let mut require = |holds: bool, what: String| {
                 if !holds {
                     failures.push(format!("{arm} on {cells:?}: {what}"));
@@ -631,22 +645,141 @@ fn ladder(solver: Solver, kind: Wave) {
 
 #[test]
 fn hlle_carries_the_azimuthal_pulse_both_ways_across_the_disk_at_the_characteristic_speed() {
-    ladder(Solver::Hlle, Wave::Azimuthal);
+    ladder(Solver::Hlle, Wave::Azimuthal, grid);
 }
 
 #[test]
 fn hlld_carries_the_azimuthal_pulse_both_ways_across_the_disk_at_the_characteristic_speed() {
-    ladder(Solver::Hlld, Wave::Azimuthal);
+    ladder(Solver::Hlld, Wave::Azimuthal, grid);
 }
 
 #[test]
 fn hlle_carries_the_vertical_pulse_of_each_ray_both_ways_at_the_characteristic_speed() {
-    ladder(Solver::Hlle, Wave::Vertical);
+    ladder(Solver::Hlle, Wave::Vertical, resolved_across);
+}
+
+/// the azimuthal fast speed of the atmosphere in radians per coordinate time, alpha a / R:
+/// the fast wave along phi, across the radial field, seen by the normal observer past whom
+/// the gas moves radially at the speed H (lorentz factor 1 / sqrt(1 - H^2)).
+/// a^2 = (rho h c_s^2 + q) / (rho h (c_s^2 + (1 - c_s^2) / (1 - H^2)) + q) with
+/// q = b^2 (1 - c_s^2 H^2) and b = C / R
+fn azimuthal_fast_speed(of: Setup, big_r: f64) -> f64 {
+    let [_, p, gas] = atmosphere(of, big_r);
+    let hh = big_h(of, big_r);
+    let cs2 = GAMMA * p / gas;
+    let q = (of.charge / big_r).powi(2) * (1.0 - cs2 * hh * hh);
+    let fast2 = (gas * cs2 + q) / (gas * (cs2 + (1.0 - cs2) / (1.0 - hh * hh)) + q);
+    (fast2 / (1.0 + hh)).sqrt() / big_r
+}
+
+/// the angle the azimuthal fast wave covers while the pulse rides its radial characteristic
+/// from one radius to another, by the midpoint rule on 1000 steps; `short` divides the speed
+/// by R, the rate of a phi-face weight one power of R short
+fn angle_swept(of: Setup, sense: Sense, to: f64, short: bool) -> f64 {
+    let dr = (to - sense.from) / 1000.0;
+    (0..1000)
+        .map(|ii| {
+            let big_r = sense.from + (ii as f64 + 0.5) * dr;
+            azimuthal_fast_speed(of, big_r) / characteristic(of, big_r, sense.sign, Law::Relativistic) * dr / if short { big_r } else { 1.0 }
+        })
+        .sum()
+}
+
+/// the limited slope of the reconstruction from the two one-sided differences of a cell
+fn limited(a: f64, b: f64) -> f64 {
+    if a * b <= 0.0 { 0.0 } else { (THETA * a.abs()).min(THETA * b.abs()).min(0.5 * (a + b).abs()) * a.signum() }
+}
+
+/// the modulation 1 + DEPTH cos across `rows` periodic cells after the symmetric fan has
+/// swept `angle`: u_t = (a / 2 dphi) (J_hi - J_lo) with J the jump of the limited linear
+/// states at a face, by 500 steps of the two-stage scheme. returns the amplitude of the
+/// trough rays less that of the crest rays, each ray over its seeded amplitude, the rays
+/// chosen as the fixture reads them
+fn modulation_spread(rows: usize, angle: f64) -> f64 {
+    let change = |u: &[f64]| -> Vec<f64> {
+        let at = |jj: usize| u[jj % rows];
+        let slopes: Vec<f64> = (0..rows).map(|jj| limited(at(jj) - at(jj + rows - 1), at(jj + 1) - at(jj))).collect();
+        // the jump at the high face of each cell
+        let jumps: Vec<f64> = (0..rows).map(|jj| at(jj + 1) - at(jj) - 0.5 * (slopes[jj] + slopes[(jj + 1) % rows])).collect();
+        (0..rows).map(|jj| jumps[jj] - jumps[(jj + rows - 1) % rows]).collect()
+    };
+    let seeded: Vec<f64> = (0..rows).map(|jj| profile(Wave::Vertical, (jj as f64 + 0.5) * ARC / rows as f64)).collect();
+    let steps = 500;
+    let dt = angle * rows as f64 / (2.0 * ARC * steps as f64);
+    let mut u = seeded.clone();
+    for _ in 0..steps {
+        let first = change(&u);
+        let half: Vec<f64> = u.iter().zip(&first).map(|(a, b)| a + dt * b).collect();
+        let second = change(&half);
+        for jj in 0..rows {
+            u[jj] += 0.5 * dt * (first[jj] + second[jj]);
+        }
+    }
+    let mean_over = |keep: &dyn Fn(f64) -> bool| {
+        let picked: Vec<f64> = seeded.iter().zip(&u).filter(|(a, _)| keep(**a)).map(|(a, b)| b / a).collect();
+        assert!(!picked.is_empty(), "{rows} rows hold a crest and a trough ray");
+        picked.iter().sum::<f64>() / picked.len() as f64
+    };
+    mean_over(&|ray| ray < 1.0 - 0.8 * DEPTH) - mean_over(&|ray| ray > 1.0 + 0.8 * DEPTH)
+}
+
+/// the spread of hlle against the swept-angle law, relative. the law leaves out the radial
+/// shape of the pulse, its truncation error and the response of the gas, and fits nothing.
+/// measured over the 18 readings: 5.2e-3 or less
+const SPREAD: f64 = 1.0e-2;
+/// the least ratio of the spread to that of a weight one power of R short: measured 5.72
+/// or more, and up to 27.3, since the limited slopes change with the profile as it spreads
+const SHORT: f64 = 5.0;
+
+/// on 16, 24 and 32 cells across the wedge hlle draws the crest and trough rays of the
+/// vertical pulse together by more than the accuracy ladder admits, and by the amount the
+/// symmetric fan gives for the angle swept at the covariant rate: both senses, three stops,
+/// three grids, with no flag
+#[test]
+fn hlle_spreads_the_vertical_modulation_by_the_angle_its_azimuthal_fan_sweeps() {
+    let (solver, kind) = (Solver::Hlle, Wave::Vertical);
+    let mut failures: Vec<String> = Vec::new();
+    let mut readings = 0;
+    for sense in [OUTWARD, INWARD] {
+        let times = stop_times(HOLE, sense);
+        let twist = Twist { wave: kind, sense, eps: EPS, width: WIDTH };
+        let reference = linear(HOLE, kind, sense, WIDTH, Law::Relativistic, &times, LINEAR_POINTS, R_SPAN);
+        for (level, q) in LEVELS.into_iter().enumerate() {
+            let (base, wave) = (run(HOLE, grid(q), solver, None, &times), run(HOLE, grid(q), solver, Some(twist), &times));
+            let cells = grid(q).cells;
+            assert!(base.record.flags.is_empty() && wave.record.flags.is_empty(), "{cells:?}: cells flagged at a step end");
+            assert_eq!(base.record.steps, wave.record.steps, "{cells:?}: the two runs take the same steps");
+            for (kk, to) in sense.to.into_iter().enumerate() {
+                let want = expected(HOLE, kind, &reference, kk, EPS);
+                let [crest, trough] = [read(HOLE, kind, &wave, &base, kk, to, to - sense.from, |ray| ray > 1.0 + 0.8 * DEPTH, &want, Mark::DistanceOnly), read(HOLE, kind, &wave, &base, kk, to, to - sense.from, |ray| ray < 1.0 - 0.8 * DEPTH, &want, Mark::DistanceOnly)];
+                let apart = (0..2).map(|ff| (crest.amplitude[ff] - trough.amplitude[ff]).abs()).fold(0.0, largest);
+                let [law, short] = [false, true].map(|short| modulation_spread(cells[1], angle_swept(HOLE, sense, to, short)));
+                println!("SPREAD sign {:+} on {cells:?} at {to}: crest {:?} trough {:?}; {apart:.4e} apart; law {law:.4e} ({:+.3e} relative); one power of R short {short:.4e} ({:.3} times less)", sense.sign, crest.amplitude, trough.amplitude, law / apart - 1.0, apart / short);
+                let arm = format!("sign {:+} on {cells:?} at {to}", sense.sign);
+                // the premise: these grids lie outside the bound of the accuracy ladder
+                if !(apart > CREST_AND_TROUGH[level]) {
+                    failures.push(format!("{arm}: the rays are {apart:e} apart, within the accuracy bound {:e}", CREST_AND_TROUGH[level]));
+                }
+                if !(trough.amplitude[0] > crest.amplitude[0] && trough.amplitude[1] > crest.amplitude[1]) {
+                    failures.push(format!("{arm}: crest {:?} and trough {:?} move apart", crest.amplitude, trough.amplitude));
+                }
+                if !((law / apart - 1.0).abs() < SPREAD) {
+                    failures.push(format!("{arm}: {apart:e} apart against the law {law:e}"));
+                }
+                if !(apart > SHORT * short) {
+                    failures.push(format!("{arm}: {apart:e} apart against {short:e} of the short weight"));
+                }
+                readings += 1;
+            }
+        }
+    }
+    assert_eq!(readings, 18, "both senses, three grids, three stops");
+    assert!(failures.is_empty(), "{} departures:\n{}", failures.len(), failures.join("\n"));
 }
 
 #[test]
 fn hlld_carries_the_vertical_pulse_of_each_ray_both_ways_at_the_characteristic_speed() {
-    ladder(Solver::Hlld, Wave::Vertical);
+    ladder(Solver::Hlld, Wave::Vertical, grid);
 }
 
 /// the seed on the three grids: the face divergence, sqrt(gamma) B^R = C on every R face, and
