@@ -80,3 +80,13 @@ split-debuginfo = "unpacked"
 
 [profile.dev.package."*"]
 debug = false
+
+# optimized profile for long physics test targets: `cargo test --profile sci -p symbi --test NAME`.
+# the generated kernels are generic over the scalar type and are instantiated in symbi-substrate;
+# at opt-level 0 each f64 operation in them is a function call. opt-level 1 inlines those calls and
+# keeps generic instances shared across crates, so a test target links the optimized kernels and
+# rebuilds in seconds; from opt-level 2 up rustc instantiates them again in every dependent crate.
+# debug assertions and overflow checks stay on, inherited from dev. artifacts land in target/sci.
+[profile.sci]
+inherits = "dev"
+opt-level = 1
