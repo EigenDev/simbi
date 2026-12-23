@@ -32,11 +32,15 @@
 // momentum rate is the rate of the state less that of its twin with the same
 // gas and no field, measured and referred alike.
 //
-// the box 2.5 < x < 4.5, 1 < y < 3, 0.5 < z < 2.5 lies outside the hole at
-// 2.9 M and more; the cells read lie within 0.5 of its center, sixteen cells
-// and more from every open face. each rate is read from runs of one step to
-// the times h, h / 2 and h / 4, h = 2e-3: with D(h) = (U(h) - U(0)) / h the
-// combination 2 D(h / 2) - D(h) removes the term linear in h.
+// the box 2.5 < x < 4.5, 1 < y < 3, 0.5 < z < 2.5 lies outside the hole: its
+// low corner has the euclidean radius sqrt(7.5) M = 2.74 M and, at spin 0.9,
+// the kerr radius 2.59 M, against horizons at 2 M and 1.44 M. the cells read
+// lie within 0.5 of its center, a cube 16, 24 and 32 cells wide on the three
+// grids with 8, 12 and 16 cells between it and every open face. the face sum
+// is bounded over every interior cell before and after the step of every run.
+// each rate is read from runs of one step to the times h, h / 2 and h / 4,
+// h = 2e-3: with D(h) = (U(h) - U(0)) / h the combination 2 D(h / 2) - D(h)
+// removes the term linear in h.
 //
 // the retry guard admits zero rejections. the first-order fallback flag and
 // the freeze flag are sampled at the end of the step. a face where the HLLD
@@ -127,8 +131,43 @@ fn largest(so_far: f64, sample: f64) -> f64 {
     so_far.max(sample)
 }
 
+/// the largest face sum of a cell admitted, over the mean size of its six terms, before and
+/// after the step of every run
+const DIVERGENCE: f64 = 1.0e-13;
+
 fn in_window(x: [f64; 3]) -> bool {
     (0..3).all(|kk| (x[kk] - CENTER[kk]).abs() < WINDOW)
+}
+
+/// the sum over the six faces of the cell at `x` of sqrt(gamma) at the face center x B, signed
+/// outward, over the mean size of the six terms. `terms[k]` holds the low and the high face
+/// along axis k. every term, the sum and the scale are required finite. a magnetized cell has
+/// a positive scale; a cell of the gas twin holds six zeros and returns zero
+fn face_sum(x: [f64; 3], terms: [[f64; 2]; 3], magnetized: bool) -> f64 {
+    let (mut sum, mut size) = (0.0, 0.0);
+    for (kk, [below, above]) in terms.into_iter().enumerate() {
+        assert!(below.is_finite(), "the low face along axis {kk} of the cell at {x:?} reads {below}");
+        assert!(above.is_finite(), "the high face along axis {kk} of the cell at {x:?} reads {above}");
+        sum += above - below;
+        size += (above.abs() + below.abs()) / 6.0;
+    }
+    assert!(sum.is_finite() && size.is_finite(), "the cell at {x:?} has the face sum {sum} over the scale {size}");
+    if !magnetized {
+        assert!(terms.iter().flatten().all(|term| *term == 0.0), "the gas twin holds the face terms {terms:?} at {x:?}");
+        return 0.0;
+    }
+    assert!(size > 0.0, "the magnetized cell at {x:?} has the face scale {size}");
+    (sum / size).abs()
+}
+
+/// a nonfinite term on a face of a cell outside the cells read stops the face sum and names
+/// the cell and the axis
+#[test]
+#[should_panic(expected = "the high face along axis 0 of the cell at [4.46875, 1.03125, 0.53125] reads NaN")]
+fn a_nonfinite_face_outside_the_cells_read_stops_the_face_sum() {
+    let x = [4.46875, 1.03125, 0.53125];
+    assert!(!in_window(x), "the cell lies outside the cells read");
+    face_sum(x, [[0.9, f64::NAN], [-0.7, -0.7], [0.8, 0.8]], true);
 }
 
 /// the cells read, in index order: the center, the stored momentum and the stored field of the
@@ -199,19 +238,14 @@ macro_rules! run_on {
             let mut out = Snap { x: Vec::new(), mom: Vec::new(), face: Vec::new(), divergence: 0.0 };
             for c in sim.geom.interior.iter() {
                 let x = sim.geom.cell_coord(c);
-                let (mut sum, mut size) = (0.0, 0.0);
-                for kk in 0..3 {
+                let terms: [[f64; 2]; 3] = std::array::from_fn(|kk| {
                     let (mut lo, mut hi, mut next) = (x, x, c);
                     lo[kk] -= 0.5 * dx;
                     hi[kk] += 0.5 * dx;
                     next[kk] += 1;
-                    let (below, above) = (lapse_shift(hole, lo).2 * *mhd.bface[kk].view().at(c), lapse_shift(hole, hi).2 * *mhd.bface[kk].view().at(next));
-                    sum += above - below;
-                    size += (above.abs() + below.abs()) / 6.0;
-                }
-                if size > 0.0 {
-                    out.divergence = largest(out.divergence, (sum / size).abs());
-                }
+                    [lapse_shift(hole, lo).2 * *mhd.bface[kk].view().at(c), lapse_shift(hole, hi).2 * *mhd.bface[kk].view().at(next)]
+                });
+                out.divergence = largest(out.divergence, face_sum(x, terms, case.field != 0.0));
                 if in_window(x) {
                     out.x.push(x);
                     out.mom.push(std::array::from_fn(|kk| finite(*sim.fields.cons.mom[kk].view().at(c), "a stored momentum")));
@@ -235,7 +269,9 @@ macro_rules! run_on {
         assert!((sim.time - case.t).abs() < 1.0e-15, "{case:?}: stopped at t = {}", sim.time);
         assert_eq!(sim.iteration, 1, "{case:?}: one step to t = {}", case.t);
         assert_eq!(flagged, 0, "{case:?}: cells flagged at the end of the step");
-        Run { before, after: snap(&sim) }
+        let after = snap(&sim);
+        assert!(before.divergence < DIVERGENCE && after.divergence < DIVERGENCE, "{case:?}: face divergence {} at the seed and {} after the step", before.divergence, after.divergence);
+        Run { before, after }
     }};
 }
 
@@ -576,7 +612,7 @@ fn row(chart: Chart, solver: Solver) {
         // the stored momentum is T^t_i / sqrt(gamma) and the stored faces Q / sqrt(gamma)
         require(full.seed[0] < 1.0e-12 && full.seed[1] < 1.0e-13 && gas.seed[0] < 1.0e-12, format!("seed {:?} and {:?}", full.seed, gas.seed));
         // measured 1.4e-15 or less at the seed and after the step
-        require(full.divergence[0] < 1.0e-13 && full.divergence[1] < 1.0e-13, format!("face divergence {:?}", full.divergence));
+        require(full.divergence[0] < DIVERGENCE && full.divergence[1] < DIVERGENCE, format!("face divergence {:?}", full.divergence));
         // the rates hold when the run times are halved (measured 5.5e-8 or less), and the term
         // linear in the time is small (measured 2.6e-4 or less, the same on every grid): the
         // first step carries no jump, which would enter D(h) as the jump over h
