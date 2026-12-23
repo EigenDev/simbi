@@ -33,17 +33,18 @@ use symbi_hydro::eos::IdealGas;
 use symbi_hydro::newtonian::Newtonian;
 use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::state::Prim;
-use symbi_ir::SourceProgram;
 use symbi_source_compile::AdmittedSources;
-use symbi_source_compile::source_spec::source_params::ReadFamily;
-use symbi_source_compile::source_spec::user_params::{UserParam, UserVocabulary};
-use symbi_source_compile::source_spec::{SourceSpec, user_defined_source};
+use symbi_source_compile::source_spec::SourceSpec;
 use symbi_xpu::{CpuSpace, HostMemory};
 
 use crate::regimes::regime_substrate::SimSubstrate;
 use crate::regimes::substrate_newton::AdiabaticSubstrateKernelSet;
 use crate::sim::evolve::evolve;
 use crate::sim::state::{Boundaries as EngineBoundaries, BoundaryType, ConfigError, SimState};
+
+mod gravity;
+
+use gravity::{uniform_gravity_parameters, uniform_gravity_specs};
 
 /// the fluid regime and its closure.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -289,7 +290,7 @@ pub fn realize(problem: &impl Problem) -> Result<Realized, ProblemError> {
             let admitted = AdmittedSources::admit_specs(&refs, &NEWTONIAN_SPEC, 1)
                 .map_err(|verdict| ProblemError::SourceRejected(format!("{verdict:?}")))?;
             sim.substrate()
-                .with_runtime_source(admitted, vec![*acceleration])
+                .with_runtime_source(admitted, uniform_gravity_parameters(*acceleration))
         }
         more => return Err(ProblemError::TooManySources(more.len())),
     };
@@ -306,54 +307,13 @@ fn engine_boundaries(b: Boundaries) -> EngineBoundaries<1> {
     EngineBoundaries::per_axis([[face(b.lo), face(b.hi)]])
 }
 
-/// the runtime knob the acceleration binds to: the first numbered scalar of
-/// the runtime source's parameter vector.
-const ACCELERATION_KNOB: &str = "p0";
-
-/// `S_mom = rho * g` along the line observes the density alone.
-const GRAVITY_MOMENTUM: UserVocabulary = UserVocabulary::Families {
-    reads: &[ReadFamily::Rho],
-    parameters: &[UserParam::Scalar(ACCELERATION_KNOB)],
-};
-
-/// `S_nrg = rho * v * g` observes the density and the velocity.
-const GRAVITY_ENERGY: UserVocabulary = UserVocabulary::Families {
-    reads: &[ReadFamily::Rho, ReadFamily::Vel],
-    parameters: &[UserParam::Scalar(ACCELERATION_KNOB)],
-};
-
-/// the momentum and energy contributions of a uniform acceleration along
-/// axis 0, each carrying the declaration the admission door holds it to.
-fn uniform_gravity_specs() -> [SourceSpec; 2] {
-    [
-        user_defined_source("mom", GRAVITY_MOMENTUM, gravity_momentum_program),
-        user_defined_source("nrg", GRAVITY_ENERGY, gravity_energy_program),
-    ]
-}
-
-fn gravity_momentum_program(d: usize) -> SourceProgram {
-    SourceProgram::trace(|cx| {
-        let rho = cx.scalar("rho");
-        let g = cx.scalar(ACCELERATION_KNOB);
-        (0..d)
-            .map(|k| if k == 0 { rho * g } else { cx.lit(0.0) })
-            .collect()
-    })
-}
-
-fn gravity_energy_program(_d: usize) -> SourceProgram {
-    SourceProgram::trace(|cx| {
-        let rho = cx.scalar("rho");
-        let vel = cx.scalar("vel_0");
-        let g = cx.scalar(ACCELERATION_KNOB);
-        vec![rho * vel * g]
-    })
-}
-
 #[cfg(test)]
 mod tests {
+    use super::gravity::GRAVITY_MOMENTUM;
     use super::*;
+    use symbi_ir::SourceProgram;
     use symbi_source_compile::simulation_laws::CompositionError;
+    use symbi_source_compile::source_spec::user_defined_source;
     use symbi_source_compile::source_spec::source_params::Read;
 
     // the gravity contributions pass the admission door on the newtonian
