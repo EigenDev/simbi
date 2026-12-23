@@ -313,8 +313,8 @@ fn the_reference_is_a_stationary_shock_between_two_steady_branches() {
 // spreads the jump over two cells, 0.15 to 0.17 cells inward; the subsonic branch, whose
 // scored cells all lie within the 0.08 a signal from the jump travels by the end time,
 // converges at order 0.80 to 1.10. on that branch A rho u formed from the cell primitives
-// lies up to 1.8 to 3.15 percent from 3, a local reading of the cells; the mass crossing the
-// faces is a separate account, left unscored here.
+// lies up to 1.8 to 3.15 percent from 3, a local reading of the cells; the mass and the
+// energy held by a span about the shock are accounted by the control-span test.
 
 /// per grid and flux `[hlle, hllc]`: the largest distance admitted of the smooth branches
 /// `[upstream, downstream]` from the exact ones
@@ -437,4 +437,105 @@ fn a_downstream_branch_of_lower_entropy_drives_the_shock_inward() {
             assert!(held.location.abs() < 0.25 && left.location < -3.0, "{line} {solver:?}: {} and {} cells", held.location, left.location);
         }
     }
+}
+
+/// the half width of the control span about the shock: its faces at 1 -+ 3/32 are cell faces
+/// on every grid and lie beyond the 0.08 the fastest signal travels from the shock or from an
+/// open face by the end time
+const CONTROL: f64 = 3.0 / 32.0;
+/// the cells on each side of the shock face counted as the shock layer
+const LAYER: usize = 4;
+
+/// the change of the mass and of the total energy held in the control span since the seed, in
+/// three parts `[upstream, layer, downstream]`, each over the jump of its density across the
+/// shock (2 and 6) times the cell width: the distance in cells the shock would move to hold
+/// that change. a cell holds its density times its exact volume per unit angle,
+/// (r_hi^(m+1) - r_lo^(m+1)) / (m + 1); the seed is the exact state at the cell midpoint
+#[derive(Clone, Copy, Debug)]
+struct Budget {
+    mass: [f64; 3],
+    energy: [f64; 3],
+    /// the largest relative change of rho, u and p in the two cells inside each control face
+    edge: f64,
+    cells: [usize; 3],
+}
+
+fn budget(run: &Run, m: i32) -> Budget {
+    let energy = |[rho, u, p]: [f64; 3]| p / (GAMMA - 1.0) + 0.5 * rho * u * u;
+    let jump = [DOWNSTREAM[0] - UPSTREAM[0], energy(DOWNSTREAM) - energy(UPSTREAM)];
+    let mut out = Budget { mass: [0.0; 3], energy: [0.0; 3], edge: 0.0, cells: [0; 3] };
+    for cell in &run.cells {
+        let r = cell[0];
+        if (r - 1.0).abs() > CONTROL {
+            continue;
+        }
+        let (lo, hi) = (r - 0.5 * run.dx, r + 0.5 * run.dx);
+        let volume = (hi.powi(m + 1) - lo.powi(m + 1)) / (m + 1) as f64;
+        let seed = exact(m, r);
+        let now = [cell[1], cell[2], cell[3]];
+        let part = if (r - 1.0).abs() < LAYER as f64 * run.dx { 1 } else if r < 1.0 { 0 } else { 2 };
+        out.cells[part] += 1;
+        out.mass[part] += (now[0] - seed[0]) * volume / (jump[0] * run.dx);
+        out.energy[part] += (energy(now) - energy(seed)) * volume / (jump[1] * run.dx);
+        if CONTROL - (r - 1.0).abs() < 2.0 * run.dx {
+            for ff in 0..3 {
+                out.edge = largest(out.edge, (now[ff] / seed[ff] - 1.0).abs());
+            }
+        }
+    }
+    out
+}
+
+/// per flux: the band of the mass and of the energy gained by the shock layer, in cells of shock
+/// displacement. HLLE measured 0.120 to 0.224 in mass and 0.148 to 0.187 in energy over both
+/// lines and the three grids: a fraction of one cell at every resolution, so the amount moved
+/// is proportional to the cell width and the downstream branch that lacks it converges at
+/// first order. HLLC measured at most 2.7e-4 and 6.6e-4 in size
+const LAYER_GAIN: [[[f64; 2]; 2]; 2] = [[[0.1, 0.3], [0.12, 0.25]], [[-5.4e-4, 5.4e-4], [-1.3e-3, 1.3e-3]]];
+/// the largest change admitted of the mass and of the energy of the whole control span and of
+/// its upstream part, in cells of shock displacement. the steady fluxes entering and leaving
+/// the span are equal (3 and 18), so the whole changes by the truncation error of the seeded
+/// smooth branches at the two control faces alone: measured at most 4.9e-5 and 2.0e-4, equal
+/// under both fluxes to three digits on 512 cells and halving with the cell width. the
+/// upstream part lies in supersonic flow out of reach of the shock: measured at most 3.5e-5
+/// and 9.7e-5
+const CLOSURE: [f64; 2] = [1.0e-4, 4.0e-4];
+/// the largest relative change admitted in the two cells inside each control face; measured
+/// at most 2.1e-4
+const CONTROL_EDGE: f64 = 5.0e-4;
+
+/// an account of the mass and the energy of a span about the shock, kept apart from the
+/// profile comparison: what the shock layer gains the downstream branch loses, the upstream
+/// branch and the whole span holding their content. under HLLE the layer gains a fraction of
+/// one cell of shock displacement; under HLLC it holds its seeded content
+#[test]
+fn the_shock_layer_gains_what_the_downstream_branch_loses() {
+    let mut failed: Vec<String> = Vec::new();
+    for (line, m, run) in LINES {
+        for (ss, solver) in SOLVERS.into_iter().enumerate() {
+            for n in GRIDS {
+                let name = format!("{line} {solver:?} on {n}");
+                let got = run(n, 0, solver, downstream_entropy());
+                let held = budget(&got, m);
+                let whole = [held.mass.iter().sum::<f64>(), held.energy.iter().sum::<f64>()];
+                println!("BUDGET {name}: {held:?}; whole span {whole:?}");
+                let mut require = |holds: bool, what: String| {
+                    if !holds {
+                        failed.push(format!("{name}: {what}"));
+                    }
+                };
+                // the control faces are cell faces, the layer holds its cells on both sides of
+                // the shock, and the cells inside the control faces hold their seeded state
+                require(held.cells[1] == 2 * LAYER && held.cells[0] >= 20 && held.cells[0] == held.cells[2], format!("the parts hold {:?} cells", held.cells));
+                require(held.edge < CONTROL_EDGE, format!("the cells inside the control faces move by {:e}", held.edge));
+                for (qq, (parts, quantity)) in [(held.mass, "mass"), (held.energy, "energy")].into_iter().enumerate() {
+                    require(whole[qq].abs() < CLOSURE[qq], format!("the {quantity} of the control span changes by {:e} cells", whole[qq]));
+                    require(parts[0].abs() < CLOSURE[qq], format!("the upstream {quantity} changes by {:e} cells", parts[0]));
+                    require(parts[1] > LAYER_GAIN[ss][qq][0] && parts[1] < LAYER_GAIN[ss][qq][1], format!("the layer gains {:e} cells of {quantity}", parts[1]));
+                    require((parts[1] + parts[2]).abs() < 2.0 * CLOSURE[qq], format!("the layer gains {:e} cells of {quantity} and the downstream branch loses {:e}", parts[1], -parts[2]));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{} departures:\n{}", failed.len(), failed.join("\n"));
 }
