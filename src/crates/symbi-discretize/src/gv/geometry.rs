@@ -569,6 +569,26 @@ pub(crate) fn gv_ungridded_slot<'t>(coords: Coords, c: usize) -> Gv<'t> {
     }
 }
 
+/// the momentum slot whose geometric source a planar reduction sets to zero, when the chart is one.
+///
+/// the equatorial (R, phi) disk of a nonrotating hole is a planar reduction: every field is a
+/// function of (t, R, phi) and the metric is that of the plane z = 0 at every height, so d/dz is a
+/// symmetry and the vertical momentum sqrt(-g) T^t_z is conserved, with the fluxes sqrt(-g) T^R_z
+/// and sqrt(-g) T^phi_z alone. the contraction at the full 3D position returns
+/// (1/2) T^{mu nu} d_z g_{mu nu} = (H / R)(T^{tz} + T^{Rz}), H = 2M / R, for that slot: the
+/// z derivative of the hole's metric at z = 0, the rate g_{z mu} u^mu changes as matter leaves the
+/// plane. every Gamma^z_{mu nu} with indices in (t, R, phi) or (z, z) vanishes there, so u^z itself
+/// is constant along the flow and the reduced law carries a zero vertical source. a grid that
+/// resolves z keeps the full contraction.
+pub(crate) fn planar_vertical_slot(
+    spacetime: Spacetime,
+    coords: Coords,
+    axes: &[usize],
+) -> Option<usize> {
+    (spacetime == Spacetime::SchwarzschildKS && coords == Coords::Cylindrical && axes == [0, 1])
+        .then_some(2)
+}
+
 /// per-cell physical inverse widths `1 / (h_d * width_d)` per gridded axis — the metric-
 /// correct CFL length scale (the wave crosses the physical extent `h_d * \Delta coord_d`, the
 /// coordinate width scaled by the lame factor `h_d`), computed in-kernel from the cell index.
@@ -1133,5 +1153,26 @@ mod local_width_tests {
         let width = eval_width(&values);
         let expected = 0.5 * (10.0_f64.powf(8.0 * 0.04) - 10.0_f64.powf(7.0 * 0.04));
         assert!((width - expected).abs() <= 64.0 * f64::EPSILON * expected);
+    }
+
+    /// the planar rule names the vertical slot of the nonrotating equatorial disk alone: a grid
+    /// that resolves z, the meridional plane, a spinning hole, a spherical chart and a flat
+    /// spacetime each keep the full contraction
+    #[test]
+    fn the_planar_vertical_slot_is_that_of_the_nonrotating_equatorial_disk() {
+        use Coords::{Cartesian, Cylindrical, Spherical};
+        use Spacetime::{KerrKS, Minkowski, SchwarzschildKS};
+        assert_eq!(planar_vertical_slot(SchwarzschildKS, Cylindrical, &[0, 1]), Some(2));
+        for (spacetime, coords, axes) in [
+            (SchwarzschildKS, Cylindrical, &[0, 1, 2][..]),
+            (SchwarzschildKS, Cylindrical, &[0, 2]),
+            (SchwarzschildKS, Cylindrical, &[0]),
+            (KerrKS, Cylindrical, &[0, 1]),
+            (SchwarzschildKS, Spherical, &[0, 1]),
+            (SchwarzschildKS, Cartesian, &[0, 1]),
+            (Minkowski, Cylindrical, &[0, 1]),
+        ] {
+            assert_eq!(planar_vertical_slot(spacetime, coords, axes), None, "{spacetime:?} {coords:?} {axes:?}");
+        }
     }
 }

@@ -920,7 +920,16 @@ pub fn rmhd_source_cfl_gr_gv(
             }
             acc
         };
-        let sm_arr: [Gv; 3] = std::array::from_fn(|k| s_mom[k]);
+        // the same momentum source the fused update applies: zero in the vertical slot of the
+        // planar disk
+        let planar_vertical = planar_vertical_slot(spacetime, coords, axes);
+        let sm_arr: [Gv; 3] = std::array::from_fn(|k| {
+            if planar_vertical == Some(k) {
+                Gv::ZERO
+            } else {
+                s_mom[k]
+            }
+        });
         let sm_norm = gamma_norm(&sm_arr).sqrt();
         let state_scale = symbi_hydro::admissible::rmhd_state_scale(
             d_cons,

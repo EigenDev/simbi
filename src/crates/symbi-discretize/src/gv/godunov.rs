@@ -1199,6 +1199,8 @@ pub fn godunov_stage_gv_with_fused_bodies_and_geo_weight(
                 _ => None,
             })
             .flatten();
+        // the planar disk conserves its vertical momentum: that slot takes a zero geometric source
+        let planar_vertical = planar_vertical_slot(spacetime, coords, axes);
         for k in 0..ncomp {
             let u_n_mom = cx.field(&format!("u_n_mom_{k}"), FieldRef::un_mom(k as u8));
             let azimuthal = azimuthal_slot == Some(k);
@@ -1214,6 +1216,7 @@ pub fn godunov_stage_gv_with_fused_bodies_and_geo_weight(
             // geo_src; a suppressed axisymmetric slot's block is identically zero (the metric is
             // independent of phi, so its autodiff tangent vanishes — angular-momentum conservation).
             let mom_src = match mom_gravity {
+                Some(_) if planar_vertical == Some(k) => geo_src,
                 Some(g) => Some(geo_src.map_or(g[k], |s| s + g[k])),
                 None => geo_src,
             };
