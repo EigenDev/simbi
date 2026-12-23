@@ -381,4 +381,206 @@ mod tests {
             other => panic!("expected UndeclaredRead, got {other:?}"),
         }
     }
+
+    /// a periodic column whose density and velocity vary from cell to cell as polynomials of
+    /// the cell center, under a uniform acceleration
+    struct MovingColumn {
+        acceleration: f64,
+        /// the factor on the velocity
+        sense: f64,
+        sources: usize,
+    }
+
+    impl Problem for MovingColumn {
+        fn regime(&self) -> Regime {
+            Regime::newtonian(1.4)
+        }
+        fn geometry(&self) -> Geometry {
+            Geometry::cartesian_line(0.0, 1.0, 64)
+        }
+        fn boundaries(&self) -> Boundaries {
+            Boundaries::uniform(Boundary::Periodic)
+        }
+        fn initial_state(&self, cell: Cell) -> GasState {
+            let bump = cell.center * (1.0 - cell.center);
+            GasState {
+                density: 1.0 + bump,
+                velocity: self.sense * (0.25 + 0.5 * bump),
+                pressure: 1.0,
+            }
+        }
+        fn sources(&self) -> Vec<Source> {
+            vec![Source::UniformGravity { acceleration: self.acceleration }; self.sources]
+        }
+    }
+
+    const STEP: f64 = 1.0e-3;
+
+    /// the conserved density, momentum and energy of every interior cell
+    fn conserved(run: &Realized) -> Vec<[f64; 3]> {
+        run.sim
+            .geom
+            .interior
+            .iter()
+            .map(|c| {
+                [
+                    *run.sim.fields.cons.den.view().at(c),
+                    *run.sim.fields.cons.mom[0].view().at(c),
+                    *run.sim.fields.cons.nrg.as_ref().expect("the adiabatic gas carries an energy").view().at(c),
+                ]
+            })
+            .collect()
+    }
+
+    fn totals(cells: &[[f64; 3]]) -> [f64; 3] {
+        std::array::from_fn(|ff| cells.iter().map(|cell| cell[ff]).sum::<f64>())
+    }
+
+    /// the 64-bit FNV-1a hash of the bit patterns of every value, in cell then field order
+    fn fingerprint(cells: &[[f64; 3]]) -> u64 {
+        cells.iter().flatten().fold(0xcbf2_9ce4_8422_2325u64, |hash, value| {
+            value.to_bits().to_le_bytes().iter().fold(hash, |hash, byte| (hash ^ *byte as u64).wrapping_mul(0x0000_0100_0000_01b3))
+        })
+    }
+
+    /// the acceleration of the column
+    const G: f64 = 0.3;
+
+    fn column(sense: f64, sources: usize) -> MovingColumn {
+        MovingColumn { acceleration: G, sense, sources }
+    }
+
+    /// the body line of a program rendered as source text: the arithmetic and its grouping
+    fn arithmetic(program: &SourceProgram) -> String {
+        let text = program.cuda_source_kernel("program");
+        let line = text.lines().find(|line| line.contains("out_0[i] =")).expect("one output line");
+        line.trim().to_string()
+    }
+
+    // the declaration lowers to two programs, momentum then energy. each lists its inputs in
+    // first-use order and keeps the grouping of its products; the energy program multiplies
+    // density by velocity before the acceleration. the standalone source kernel built from
+    // the admitted pair reads the stage state and adds to the conserved fields in place.
+    #[test]
+    fn uniform_gravity_lowers_to_two_programs_with_a_fixed_input_order() {
+        let specs = uniform_gravity_specs();
+        let refs: Vec<&SourceSpec> = specs.iter().collect();
+        let admitted = AdmittedSources::admit_specs(&refs, &NEWTONIAN_SPEC, 1).expect("declared gravity");
+        let [(momentum_target, momentum), (energy_target, energy)] = admitted.pairs() else {
+            panic!("{} admitted programs", admitted.pairs().len());
+        };
+        assert_eq!((momentum_target.as_str(), energy_target.as_str()), ("mom", "nrg"));
+        assert_eq!(momentum.params(), ["rho", "p0"]);
+        assert_eq!(energy.params(), ["rho", "vel_0", "p0"]);
+        assert_eq!((momentum.outputs().len(), energy.outputs().len()), (1, 1));
+
+        // the evaluator built from the admitted pair keeps that grouping: at (0.1, 0.2, 0.3)
+        // the product (rho vel) g lies one ulp from rho (vel g)
+        let evaluator = symbi_source_compile::SourceEvaluator::from_built(&admitted);
+        assert_eq!(evaluator.params_for("mom").expect("a momentum program"), ["rho", "p0"]);
+        assert_eq!(evaluator.params_for("nrg").expect("an energy program"), ["rho", "vel_0", "p0"]);
+        let (rho, vel, g) = (0.1_f64, 0.2, 0.3);
+        let work = evaluator.eval("nrg", &[("rho", rho), ("vel_0", vel), ("p0", g)]).expect("an energy program");
+        let force = evaluator.eval("mom", &[("rho", rho), ("p0", g)]).expect("a momentum program");
+        assert_eq!(((rho * vel) * g).to_bits().abs_diff((rho * (vel * g)).to_bits()), 1, "the two groupings differ at this point");
+        assert_eq!(work.iter().map(|value| value.to_bits()).collect::<Vec<_>>(), [((rho * vel) * g).to_bits()]);
+        assert_eq!(force.iter().map(|value| value.to_bits()).collect::<Vec<_>>(), [(rho * g).to_bits()]);
+
+        assert_eq!(arithmetic(momentum), "out_0[i] = (rho * p0);");
+        assert_eq!(arithmetic(energy), "out_0[i] = ((rho * vel_0) * p0);");
+
+        let kernel = symbi_discretize::source_apply_gv(symbi_discretize::Coords::Cartesian, &[symbi_discretize::Spacing::Uniform], &[0], 1, 1, true, &admitted);
+        let inputs: Vec<String> = kernel.kernel().field_inputs().iter().map(|(_, bind)| bind.name().to_string()).collect();
+        let writes: Vec<String> = kernel.writes().iter().map(|write| write.destination.name().to_string()).collect();
+        let scalars: Vec<String> = kernel.kernel().scalar_params().iter().map(|name| name.as_str().to_string()).collect();
+        // the velocity enters as the stage momentum over the stage density
+        assert_eq!(inputs, ["u_stage.den", "u_stage.mom_0", "cons.den", "cons.mom_0", "cons.nrg"]);
+        assert_eq!(writes, ["cons.den", "cons.mom_0", "cons.nrg"]);
+        assert_eq!(scalars, ["p0", "dt"]);
+        assert!(symbi_jit::compile_gv_kernel(&kernel, 1).is_ok(), "the standalone source kernel compiles for the host");
+    }
+
+    // one accepted step of the moving column on the path `realize` selects: HLLE, minmod
+    // slopes, two-stage runge-kutta, the source as its own pass after the flux stage.
+    // over a periodic line the fluxes cancel in the sums, and the two stages give
+    //   sum(mom) gains g dt M,   sum(nrg) gains g dt (P + g dt M / 2)
+    // for the mass M and the momentum P of the seed. the energy source enters each stage at
+    // about 4e-5 of the cell energy, so the stored bits absorb a one-ulp change of the
+    // product; its grouping is held on the evaluator of the admitted programs.
+    #[test]
+    fn the_moving_column_takes_one_accepted_step_with_recorded_bits() {
+        let mut run = realize(&column(1.0, 1)).expect("the column realizes");
+        let source = run.kernels.runtime_source.as_ref().expect("a runtime source").clone();
+        assert_eq!(source.params, [G]);
+        assert!(!run.kernels.fuse_runtime, "the source runs as its own pass");
+        assert_eq!(run.kernels.solver, crate::regimes::substrate_kernels::Solver::Hlle);
+        assert_eq!((run.kernels.theta, run.kernels.cfl_number, run.sim.cfl, run.kernels.gamma), (1.0, 0.1, 0.1, 1.4));
+        assert_eq!(run.sim.timestepping, crate::sim::state::Timestepping::Rk2);
+
+        let before = conserved(&run);
+        run.advance_to(STEP).expect("the column advances");
+        assert_eq!((run.steps(), run.time(), run.sim.dt), (1, STEP, STEP));
+        assert_eq!(source.fused_cpu_state(), None, "the fused stage stayed unbuilt");
+        let after = conserved(&run);
+
+        let (seed, stepped) = (totals(&before), totals(&after));
+        let momentum_gain = G * STEP * seed[0];
+        let energy_gain = G * STEP * (seed[1] + 0.5 * G * STEP * seed[0]);
+        assert!((stepped[0] - seed[0]).abs() < 1.0e-13 * seed[0], "mass {} to {}", seed[0], stepped[0]);
+        assert!(((stepped[1] - seed[1]) / momentum_gain - 1.0).abs() < 1.0e-11, "momentum gains {:e} against {momentum_gain:e}", stepped[1] - seed[1]);
+        assert!(((stepped[2] - seed[2]) / energy_gain - 1.0).abs() < 1.0e-10, "energy gains {:e} against {energy_gain:e}", stepped[2] - seed[2]);
+
+        println!("BITS {:#018x}", fingerprint(&after));
+        for ii in [0usize, 1, 31, 32, 63] {
+            println!("CELL {ii}: {:#018x} {:#018x} {:#018x}", after[ii][0].to_bits(), after[ii][1].to_bits(), after[ii][2].to_bits());
+        }
+        assert_eq!(fingerprint(&after), 0x14f3_e735_5cb2_f208, "the conserved state after the step");
+        assert_eq!(after[0].map(f64::to_bits), [0x3ff0_2045_352b_ebe4, 0x3fd0_675f_15e9_0c1e, 0x4004_420c_9991_7c79]);
+        assert_eq!(after[31].map(f64::to_bits), [0x3ff3_ffac_e8c1_e84f, 0x3fde_04e8_635f_2ed9, 0x4004_b433_7b92_cd55]);
+        assert_eq!(after[63].map(f64::to_bits), [0x3ff0_21d3_c49d_2634, 0x3fd0_6a06_010c_7c66, 0x4004_43f1_4045_decf]);
+
+        // the per-cell interpreter in place of the compiled source kernel gives the same bits
+        let mut interpreted = realize(&column(1.0, 1)).expect("the column realizes");
+        assert!(interpreted.kernels.runtime_source.as_ref().expect("a runtime source").interpret_on_host(), "the compiled kernel is withheld before the first step");
+        interpreted.advance_to(STEP).expect("the column advances");
+        assert_eq!(fingerprint(&conserved(&interpreted)), fingerprint(&after));
+
+        // the same column with an empty source list ends elsewhere
+        let mut free = realize(&column(1.0, 0)).expect("the free column realizes");
+        free.advance_to(STEP).expect("the free column advances");
+        assert_eq!(free.steps(), 1);
+        assert_eq!(fingerprint(&conserved(&free)), 0x5490_056f_65e0_037e, "the conserved state of the free column");
+    }
+
+    // the work of the acceleration takes the sign of the velocity: the column moving along
+    // the acceleration gains energy and its mirror loses it, each by g dt (P + g dt M / 2).
+    #[test]
+    fn gravity_work_takes_the_sign_of_the_velocity() {
+        let mut gains = [0.0; 2];
+        for (which, sense) in [1.0, -1.0].into_iter().enumerate() {
+            let mut run = realize(&column(sense, 1)).expect("the column realizes");
+            let seed = totals(&conserved(&run));
+            run.advance_to(STEP).expect("the column advances");
+            assert_eq!(run.steps(), 1);
+            let gain = totals(&conserved(&run))[2] - seed[2];
+            let expected = G * STEP * (seed[1] + 0.5 * G * STEP * seed[0]);
+            assert!(seed[1] * sense > 25.0, "the seed carries the momentum {}", seed[1]);
+            assert!((gain / expected - 1.0).abs() < 1.0e-10, "sense {sense}: energy gains {gain:e} against {expected:e}");
+            gains[which] = gain;
+        }
+        println!("WORK {gains:?}");
+        assert!(gains[0] > 7.0e-3 && gains[1] < -7.0e-3, "energy gains {gains:?}");
+    }
+
+    // a second declared source is refused by the count of declarations, ahead of admission
+    #[test]
+    fn a_second_source_is_refused_at_realization() {
+        match realize(&column(1.0, 2)) {
+            Err(error @ ProblemError::TooManySources(2)) => {
+                assert_eq!(error.to_string(), "2 sources; the slice admits at most one");
+            }
+            Err(other) => panic!("refused as {other:?}"),
+            Ok(_) => panic!("two sources realized"),
+        }
+    }
 }
