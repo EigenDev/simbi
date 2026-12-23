@@ -155,18 +155,18 @@ pub fn characteristic_by_four_vectors(of: Setup, r: f64, sign: f64) -> f64 {
     (u[1] + s * unit[1]) / (u[0] + s * unit[0])
 }
 
-/// the time a characteristic takes from one radius to another
-pub fn travel_time(of: Setup, from: f64, to: f64, sign: f64, law: Law) -> f64 {
+/// the time a signal of the speed dr/dt = `speed(r)` takes from one radius to another
+pub fn travel(speed: &dyn Fn(f64) -> f64, from: f64, to: f64) -> f64 {
     let n = 20000;
     let dr = (to - from) / n as f64;
-    (0..n).map(|ii| dr / characteristic(of, from + (ii as f64 + 0.5) * dr, sign, law)).sum()
+    (0..n).map(|ii| dr / speed(from + (ii as f64 + 0.5) * dr)).sum()
 }
 
-/// the radius a characteristic reaches from `from` in the time t, by rk4
-pub fn reached(of: Setup, from: f64, t: f64, sign: f64, law: Law) -> f64 {
+/// the radius a signal of the speed dr/dt = `speed(r)` reaches from `from` in the time t, by rk4
+pub fn arrive(speed: &dyn Fn(f64) -> f64, from: f64, t: f64) -> f64 {
     let n = 4000;
     let dt = t / n as f64;
-    let f = |r: f64| characteristic(of, r, sign, law);
+    let f = speed;
     (0..n).fold(from, |r, _| {
         let k1 = f(r);
         let k2 = f(r + 0.5 * dt * k1);
@@ -174,6 +174,16 @@ pub fn reached(of: Setup, from: f64, t: f64, sign: f64, law: Law) -> f64 {
         let k4 = f(r + dt * k3);
         r + dt / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
     })
+}
+
+/// the time a characteristic takes from one radius to another
+pub fn travel_time(of: Setup, from: f64, to: f64, sign: f64, law: Law) -> f64 {
+    travel(&|r| characteristic(of, r, sign, law), from, to)
+}
+
+/// the radius a characteristic reaches from `from` in the time t
+pub fn reached(of: Setup, from: f64, t: f64, sign: f64, law: Law) -> f64 {
+    arrive(&|r| characteristic(of, r, sign, law), from, t)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -221,11 +231,17 @@ pub struct Linear {
 }
 
 pub fn linear(of: Setup, sense: Sense, width: f64, law: Law, times: &[f64], points: usize, span: [f64; 2]) -> Linear {
+    integrate(&|r| operator(of, r, law), &|r| pulse(of, r, sense, width), times, points, span)
+}
+
+/// the solution of U_t = A(r) U_r from the seed U(r) at each of the times asked, on a uniform
+/// grid of `points` cells over `span`: fourth-order centered differences and rk4
+pub fn integrate(operator: &dyn Fn(f64) -> [[f64; 2]; 2], seed: &dyn Fn(f64) -> [f64; 2], times: &[f64], points: usize, span: [f64; 2]) -> Linear {
     let (lo, n) = (span[0], points);
     let dr = (span[1] - lo) / n as f64;
     let r: Vec<f64> = (0..n).map(|ii| lo + (ii as f64 + 0.5) * dr).collect();
-    let a: Vec<[[f64; 2]; 2]> = r.iter().map(|x| operator(of, *x, law)).collect();
-    let mut u: Vec<[f64; 2]> = r.iter().map(|x| pulse(of, *x, sense, width)).collect();
+    let a: Vec<[[f64; 2]; 2]> = r.iter().map(|x| operator(*x)).collect();
+    let mut u: Vec<[f64; 2]> = r.iter().map(|x| seed(*x)).collect();
     // the fields beyond the ends of the grid count as zero. the characteristics of these
     // equations are slower than light, and light from the ends stays outside every window read
     let rhs = |u: &[[f64; 2]]| -> Vec<[f64; 2]> {
