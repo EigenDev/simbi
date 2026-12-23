@@ -14,11 +14,11 @@
 //   d_t(sqrt(-g) rho u^t) + d_a(sqrt(-g) rho u^a) = 0
 //   d_t(sqrt(-g) T^t_nu) + d_a(sqrt(-g) T^a_nu) = (1/2) sqrt(-g) T^{mu lam} d_nu g_{mu lam}
 //   d_t(sqrt(gamma) B^i) + d_a(sqrt(gamma) (B^i V^a - B^a V^i)) = 0, V = alpha v - beta
-// with the right side zero for nu = t, phi and z. the vertical momentum
-// sqrt(-g) T^t_z is conserved: its only flux is sqrt(-g) T^R_z, T^phi_z.
-// the same follows on the hole itself: every Gamma^z_{mu nu} with indices in
-// (t, R, phi) or (z, z) vanishes on the equatorial plane, so matter crossing
-// the plane keeps u^z.
+// with the right side zero for nu = t, phi and z: the reduced metric is
+// invariant under translation in t, phi and z. the vertical momentum
+// sqrt(-g) T^t_z changes by its in-plane fluxes sqrt(-g) T^R_z and
+// sqrt(-g) T^phi_z alone; magnetic and pressure stresses move the vertical
+// velocity through those fluxes.
 //
 // states, on the hydrostatic atmosphere of support/torsional_alfven.rs with
 // the radial field sqrt(gamma) B^R = C, a = sqrt(1 - H), vhat and Bhat the
@@ -34,8 +34,10 @@
 // which is H / R for uniform Y alone and 1 / R for uniform X alone.
 // - one step: the stored vertical momentum of uniform Y with X = 0, and of
 //   uniform X with Y = 0, read before and after the step, against that rate
-// - a drift: uniform vhat with a field of negligible strength held to t = 2,
-//   where that source grows it as exp(2 M t / R^2)
+// - a drift: uniform vhat with a field of negligible strength. the gas rests
+//   in the static frame, so the flux -C X of the vertical momentum is
+//   negligible and the drift holds its speed to t = 2, where that source
+//   grows it as exp(2 M t / R^2)
 //
 // run: cargo test --profile sci -p symbi --test grmhd_cyl_rphi_vertical_momentum
 // =============================================================================

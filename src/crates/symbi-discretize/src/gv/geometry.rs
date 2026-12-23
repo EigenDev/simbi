@@ -572,14 +572,12 @@ pub(crate) fn gv_ungridded_slot<'t>(coords: Coords, c: usize) -> Gv<'t> {
 /// the momentum slot whose geometric source a planar reduction sets to zero, when the chart is one.
 ///
 /// the equatorial (R, phi) disk of a nonrotating hole is a planar reduction: every field is a
-/// function of (t, R, phi) and the metric is that of the plane z = 0 at every height, so d/dz is a
-/// symmetry and the vertical momentum sqrt(-g) T^t_z is conserved, with the fluxes sqrt(-g) T^R_z
+/// function of (t, R, phi) and the metric is that of the plane z = 0 at every height. the reduced
+/// metric is invariant under translation in z, so its source (1/2) T^{mu nu} d_z g_{mu nu} is
+/// zero and the vertical momentum sqrt(-g) T^t_z changes by the in-plane fluxes sqrt(-g) T^R_z
 /// and sqrt(-g) T^phi_z alone. the contraction at the full 3D position returns
-/// (1/2) T^{mu nu} d_z g_{mu nu} = (H / R)(T^{tz} + T^{Rz}), H = 2M / R, for that slot: the
-/// z derivative of the hole's metric at z = 0, the rate g_{z mu} u^mu changes as matter leaves the
-/// plane. every Gamma^z_{mu nu} with indices in (t, R, phi) or (z, z) vanishes there, so u^z itself
-/// is constant along the flow and the reduced law carries a zero vertical source. a grid that
-/// resolves z keeps the full contraction.
+/// (H / R)(T^{tz} + T^{Rz}), H = 2M / R, for that slot: the z derivative of the hole's metric
+/// at z = 0, which the reduced metric lacks. a grid that resolves z keeps the full contraction.
 pub(crate) fn planar_vertical_slot(
     spacetime: Spacetime,
     coords: Coords,

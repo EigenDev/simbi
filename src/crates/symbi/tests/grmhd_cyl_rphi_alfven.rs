@@ -32,9 +32,12 @@
 //   reduction, with the metric of the plane z = 0 at every height, so the
 //   vertical momentum is conserved and the wave obeys the azimuthal law with
 //   the metric norm R^2 replaced by 1. hlle spreads the modulation across the
-//   rays at the order of the scheme; hlld keeps each ray to 6e-8
-// a run seeded uniform in phi stays uniform to rounding under hlle; the hlld
-// departure is printed and held far below the pulse.
+//   rays at the order of the scheme; under hlld the amplitudes read on the
+//   crest and trough rays, each over its seeded amplitude, differ by 5.8e-8
+// the analytic seed of the azimuthal run and of every atmosphere is uniform in
+// phi. the evolved run stays uniform to rounding under hlle. under hlld a
+// variation across phi grows from rounding with the resolution; it is printed
+// and held below 1e-6 of the background fields at the same radius.
 //
 // the annular wedge 3.5 < R < 15.5, 0 < phi < 0.4, periodic in phi and open in
 // R. the open faces lie within reach of light from the cells read; a wedge
@@ -421,9 +424,10 @@ fn rows_apart(stop: &Rows) -> f64 {
 /// how far a run seeded uniform in phi may leave that uniformity, over the size of the
 /// background: the R faces from sqrt(gamma) B^R = C, the rows of cells from each other, the
 /// transverse components of the atmosphere from zero. under hlle the departure is rounding
-/// carried through the steps. under hlld it grows from rounding with the resolution; it is
-/// held below a thousandth of the pulse, itself a thousandth of the background, so the
-/// readings of the pulse stand
+/// carried through the steps. under hlld a variation across phi grows from rounding with the
+/// resolution; the ceiling is 1e-6 of the background field of the same slot at the same radius
+/// (density, static velocity, pressure, radial field). the pulse has an orthonormal transverse
+/// speed of 7e-4 to 1e-3 in the azimuthal polarization and 1e-4 to 1.3e-4 in the vertical one
 fn uniformity(solver: Solver) -> f64 {
     match solver {
         Solver::Hlle => ROUNDING,
