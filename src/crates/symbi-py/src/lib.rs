@@ -3602,6 +3602,75 @@ fn convert_seeded_tracers<const D: usize, const DOF: usize, Mem: symbi::symbi_xp
     Ok(())
 }
 
+/// attach a tile's prepared tracer set to its state under the run's scheme: the discrete set
+/// itself, or its continuous form at the resolved ito `order`. every flat decomposed builder
+/// calls this once per tile: a launched worker hands the set of the tile's whole-grid number,
+/// the in-process tiles take the sets in partition order
+fn attach_tracer_set<const D: usize, const DOF: usize, Mem: symbi::symbi_xpu::MemorySpace>(
+    sim: &mut symbi_sim::state::FieldStore<D, DOF, Mem, f64>,
+    set: symbi_sim::tracers::TracerSet<D>,
+    order: Option<symbi_sim::mass_transport::ItoOrder>,
+) -> Result<(), String> {
+    match order {
+        Some(order) => {
+            sim.continuous_tracers = Some(
+                symbi_sim::tracers::ContinuousTracerSet::from_discrete(&set, order)
+                    .map_err(|detail| format!("continuous tracer partition: {detail}"))?,
+            );
+        }
+        None => sim.tracers = Some(set),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tracer_attachment_tests {
+    use super::*;
+    use symbi_sim::mass_transport::ItoOrder;
+
+    const SEEDED: usize = 40;
+
+    type GasSim = SimDefault<Newtonian, 2, Cartesian, EosSelect<f64>>;
+
+    // a periodic 8 x 8 box whose density rises along x, so the seeded tracers spread over its cells
+    fn gas_sim() -> GasSim {
+        GasSim::build(Newtonian, EosSelect::Ideal(IdealGas { gamma: 1.4 }), Cartesian)
+            .cells([8, 8])
+            .ghosts(2)
+            .bounds([0.0, 0.0], [1.0, 1.0])
+            .boundaries(Boundaries([
+                [BoundaryType::Periodic, BoundaryType::Periodic],
+                [BoundaryType::Periodic, BoundaryType::Periodic],
+            ]))
+            .allocate()
+            .expect("gas sim")
+            .set_initial(|x| Prim::adiabatic(Density(1.0 + x[0]), Tensor::new([0.0, 0.0]), Pressure(1.0)))
+            .build()
+    }
+
+    #[test]
+    fn the_discrete_scheme_holds_the_prepared_set() {
+        let mut sim = gas_sim();
+        let set = symbi_sim::tracers::seed_mass_weighted(&sim, SEEDED);
+        assert_eq!(set.len(), SEEDED, "the fixture seeds the population it names");
+        attach_tracer_set(&mut sim, set, None).expect("a discrete set attaches");
+        assert_eq!(sim.tracers.as_ref().map(|held| held.len()), Some(SEEDED));
+        assert!(sim.continuous_tracers.is_none(), "a discrete run holds the discrete set alone");
+    }
+
+    #[test]
+    fn an_ito_scheme_holds_the_continuous_form_at_its_order() {
+        for order in [ItoOrder::Two, ItoOrder::Three] {
+            let mut sim = gas_sim();
+            let set = symbi_sim::tracers::seed_mass_weighted(&sim, SEEDED);
+            attach_tracer_set(&mut sim, set, Some(order)).expect("a continuous set attaches");
+            assert!(sim.tracers.is_none(), "an ito run holds the continuous set alone");
+            let held = sim.continuous_tracers.as_ref().expect("the continuous set");
+            assert_eq!((held.len, held.order), (SEEDED, order));
+        }
+    }
+}
+
 fn partition_configured_tracers<
     const D: usize,
     const DOF: usize,
@@ -8832,22 +8901,18 @@ macro_rules! build_and_run_hydro_decomposed {
         // set the checkpoint gather refills from the tiles each write.
         if cfg.n_tracers > 0 {
             let per_tile = partition_configured_tracers(&global, cfg, &partition);
-            if let Some(order) = configured_ito_order(cfg)? {
-                for ((tile, _), set) in tiles.iter_mut().zip(per_tile) {
-                    tile.continuous_tracers = Some(
-                        symbi_sim::tracers::ContinuousTracerSet::from_discrete(&set, order)
-                            .map_err(|detail| format!("continuous tracer partition: {detail}"))?,
+            let order = configured_ito_order(cfg)?;
+            for ((tile, _), set) in tiles.iter_mut().zip(per_tile) {
+                attach_tracer_set(tile, set, order)?;
+            }
+            match order {
+                Some(order) => {
+                    global.continuous_tracers = Some(
+                        symbi_sim::tracers::ContinuousTracerSet::allocate(0, order)
+                            .map_err(|detail| format!("continuous tracer output: {detail}"))?,
                     );
                 }
-                global.continuous_tracers = Some(
-                    symbi_sim::tracers::ContinuousTracerSet::allocate(0, order)
-                        .map_err(|detail| format!("continuous tracer output: {detail}"))?,
-                );
-            } else {
-                for ((tile, _), set) in tiles.iter_mut().zip(per_tile) {
-                    tile.tracers = Some(set);
-                }
-                global.tracers = Some(symbi_sim::tracers::TracerSet::default());
+                None => global.tracers = Some(symbi_sim::tracers::TracerSet::default()),
             }
         }
 
@@ -9564,22 +9629,18 @@ macro_rules! build_and_run_mhd_decomposed {
 
         if cfg.n_tracers > 0 {
             let per_tile = partition_configured_tracers(&global, cfg, &partition);
-            if let Some(order) = configured_ito_order(cfg)? {
-                for ((tile, _), set) in tiles.iter_mut().zip(per_tile) {
-                    tile.continuous_tracers = Some(
-                        symbi_sim::tracers::ContinuousTracerSet::from_discrete(&set, order)
-                            .map_err(|detail| format!("continuous tracer partition: {detail}"))?,
+            let order = configured_ito_order(cfg)?;
+            for ((tile, _), set) in tiles.iter_mut().zip(per_tile) {
+                attach_tracer_set(tile, set, order)?;
+            }
+            match order {
+                Some(order) => {
+                    global.continuous_tracers = Some(
+                        symbi_sim::tracers::ContinuousTracerSet::allocate(0, order)
+                            .map_err(|detail| format!("continuous tracer output: {detail}"))?,
                     );
                 }
-                global.continuous_tracers = Some(
-                    symbi_sim::tracers::ContinuousTracerSet::allocate(0, order)
-                        .map_err(|detail| format!("continuous tracer output: {detail}"))?,
-                );
-            } else {
-                for ((tile, _), set) in tiles.iter_mut().zip(per_tile) {
-                    tile.tracers = Some(set);
-                }
-                global.tracers = Some(symbi_sim::tracers::TracerSet::default());
+                None => global.tracers = Some(symbi_sim::tracers::TracerSet::default()),
             }
         }
         }
@@ -9719,22 +9780,18 @@ macro_rules! build_and_run_imhd_decomposed {
 
         if cfg.n_tracers > 0 {
             let per_tile = partition_configured_tracers(&global, cfg, &partition);
-            if let Some(order) = configured_ito_order(cfg)? {
-                for ((tile, _), set) in tiles.iter_mut().zip(per_tile) {
-                    tile.continuous_tracers = Some(
-                        symbi_sim::tracers::ContinuousTracerSet::from_discrete(&set, order)
-                            .map_err(|detail| format!("continuous tracer partition: {detail}"))?,
+            let order = configured_ito_order(cfg)?;
+            for ((tile, _), set) in tiles.iter_mut().zip(per_tile) {
+                attach_tracer_set(tile, set, order)?;
+            }
+            match order {
+                Some(order) => {
+                    global.continuous_tracers = Some(
+                        symbi_sim::tracers::ContinuousTracerSet::allocate(0, order)
+                            .map_err(|detail| format!("continuous tracer output: {detail}"))?,
                     );
                 }
-                global.continuous_tracers = Some(
-                    symbi_sim::tracers::ContinuousTracerSet::allocate(0, order)
-                        .map_err(|detail| format!("continuous tracer output: {detail}"))?,
-                );
-            } else {
-                for ((tile, _), set) in tiles.iter_mut().zip(per_tile) {
-                    tile.tracers = Some(set);
-                }
-                global.tracers = Some(symbi_sim::tracers::TracerSet::default());
+                None => global.tracers = Some(symbi_sim::tracers::TracerSet::default()),
             }
         }
         }
@@ -10045,17 +10102,9 @@ macro_rules! build_and_run_iso_decomposed {
                 })
                 .build();
             let per_tile = partition_configured_tracers(&global, cfg, &partition);
-            if let Some(order) = configured_ito_order(cfg)? {
-                for ((tile, _), set) in tiles.iter_mut().zip(per_tile) {
-                    tile.continuous_tracers = Some(
-                        symbi_sim::tracers::ContinuousTracerSet::from_discrete(&set, order)
-                            .map_err(|detail| format!("continuous tracer partition: {detail}"))?,
-                    );
-                }
-            } else {
-                for ((tile, _), set) in tiles.iter_mut().zip(per_tile) {
-                    tile.tracers = Some(set);
-                }
+            let order = configured_ito_order(cfg)?;
+            for ((tile, _), set) in tiles.iter_mut().zip(per_tile) {
+                attach_tracer_set(tile, set, order)?;
             }
         }
 
@@ -15755,16 +15804,7 @@ fn run_worker_process(
                 });
                 let order = configured_ito_order(cfg)?;
                 for ((sim, _), &flat) in tiles.iter_mut().zip(&mine) {
-                    let set = std::mem::take(&mut per_tile[flat]);
-                    match order {
-                        Some(order) => {
-                            sim.continuous_tracers = Some(
-                                symbi_sim::tracers::ContinuousTracerSet::from_discrete(&set, order)
-                                    .map_err(|detail| format!("continuous tracer partition: {detail}"))?,
-                            )
-                        }
-                        None => sim.tracers = Some(set),
-                    }
+                    attach_tracer_set(sim, std::mem::take(&mut per_tile[flat]), order)?;
                 }
             }
             // the declared stationary target, seeded on each tile at its cell centres (t = 0) for the
@@ -15853,16 +15893,7 @@ fn run_worker_process(
                 let mut per_tile = own_tracers!(tiles);
                 let order = configured_ito_order(cfg)?;
                 for ((sim, _), &flat) in tiles.iter_mut().zip(&mine) {
-                    let set = std::mem::take(&mut per_tile[flat]);
-                    match order {
-                        Some(order) => {
-                            sim.continuous_tracers = Some(
-                                symbi_sim::tracers::ContinuousTracerSet::from_discrete(&set, order)
-                                    .map_err(|detail| format!("continuous tracer partition: {detail}"))?,
-                            )
-                        }
-                        None => sim.tracers = Some(set),
-                    }
+                    attach_tracer_set(sim, std::mem::take(&mut per_tile[flat]), order)?;
                 }
             }
             // the write of a tile from the rows and points evaluated under agreed values: the
@@ -15945,16 +15976,7 @@ fn run_worker_process(
                 });
                 let order = configured_ito_order(cfg)?;
                 for ((sim, _), &flat) in tiles.iter_mut().zip(&mine) {
-                    let set = std::mem::take(&mut per_tile[flat]);
-                    match order {
-                        Some(order) => {
-                            sim.continuous_tracers = Some(
-                                symbi_sim::tracers::ContinuousTracerSet::from_discrete(&set, order)
-                                    .map_err(|detail| format!("continuous tracer partition: {detail}"))?,
-                            )
-                        }
-                        None => sim.tracers = Some(set),
-                    }
+                    attach_tracer_set(sim, std::mem::take(&mut per_tile[flat]), order)?;
                 }
             }
             // the write of a tile from the rows and points evaluated under agreed values: the
@@ -16042,16 +16064,7 @@ fn run_worker_process(
                 let mut per_tile = own_tracers!(tiles);
                 let order = configured_ito_order(cfg)?;
                 for ((sim, _), &flat) in tiles.iter_mut().zip(&mine) {
-                    let set = std::mem::take(&mut per_tile[flat]);
-                    match order {
-                        Some(order) => {
-                            sim.continuous_tracers = Some(
-                                symbi_sim::tracers::ContinuousTracerSet::from_discrete(&set, order)
-                                    .map_err(|detail| format!("continuous tracer partition: {detail}"))?,
-                            )
-                        }
-                        None => sim.tracers = Some(set),
-                    }
+                    attach_tracer_set(sim, std::mem::take(&mut per_tile[flat]), order)?;
                 }
             }
             // the declared stationary target, seeded on each tile at its cell centres (t = 0) for the
@@ -16125,16 +16138,7 @@ fn run_worker_process(
                 let mut per_tile = own_tracers!(tiles);
                 let order = configured_ito_order(cfg)?;
                 for ((sim, _), &flat) in tiles.iter_mut().zip(&mine) {
-                    let set = std::mem::take(&mut per_tile[flat]);
-                    match order {
-                        Some(order) => {
-                            sim.continuous_tracers = Some(
-                                symbi_sim::tracers::ContinuousTracerSet::from_discrete(&set, order)
-                                    .map_err(|detail| format!("continuous tracer partition: {detail}"))?,
-                            )
-                        }
-                        None => sim.tracers = Some(set),
-                    }
+                    attach_tracer_set(sim, std::mem::take(&mut per_tile[flat]), order)?;
                 }
             }
             session_over!(IsothermalMhd, 3, tiles)
