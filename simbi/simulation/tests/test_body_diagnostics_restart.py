@@ -20,7 +20,9 @@
 # - a run with bodies and no cadence, and a run with a cadence and no bodies,
 #   keep no table: a file of that name in the output directory keeps its bytes.
 # the two-wall fixture puts two rows in every sample; the refined fixture
-# carries one body under one fine level.
+# carries one body under one fine level. every run is held to the route its
+# case names: one grid or host tiles by the run's plan line, a launched
+# session by each worker's startup line.
 #
 # run: pytest -m simulation simbi/simulation/tests/test_body_diagnostics_restart.py
 #      (SIMBI_PARITY_BACKEND / SIMBI_PARITY_PLACEMENT select the session, parity_harness.py)
@@ -85,6 +87,12 @@ PEER = re.compile(
     r"RuntimeError:fabric:WorkerId\(0\)aborted\(\w+\):(/\S+?)recordst=([-+.e\d]+)beyondtherestartclockt=([-+.e\d]+):appendingwouldsplice"
 )
 
+# the line a run in one process prints for its route under SIMBI_EXPLAIN_PLAN=1, and the line each
+# launched worker prints as its session starts: the session of a refined run ends it with
+# `refined=1`, the session of an unrefined run with its run thread
+PLAN = re.compile(r"SIMBI plan: driver=(\S+) tiles=(\d+) .*? refinement=(\S+)")
+SESSION = re.compile(r"SIMBI launch startup: worker=(\d+)/2 drain=.*? (refined=1|run_thread=\w+)\n")
+
 
 @dataclass(frozen=True)
 class Driver:
@@ -94,6 +102,8 @@ class Driver:
     interval: float
     # one grid (1), host tiles (2), or two launched workers (0)
     tiles: int
+    # whether the fixture carries a fine level
+    refined: bool
     bodies: int
     # a step whose stamp lies above its clock, and one whose stamp lies below it
     up: int
@@ -104,8 +114,8 @@ class Driver:
         return self.tiles == 0
 
 
-WALLS = dict(problem="LoggedWalls", resolution=(32, 32, 1), interval=0.0013, bodies=2, up=1, down=3)
-PRIMARY = dict(problem="LoggedRefinedPrimary", resolution=(64, 64), interval=0.01, bodies=1, up=2, down=1)
+WALLS = dict(problem="LoggedWalls", resolution=(32, 32, 1), interval=0.0013, refined=False, bodies=2, up=1, down=3)
+PRIMARY = dict(problem="LoggedRefinedPrimary", resolution=(64, 64), interval=0.01, refined=True, bodies=1, up=2, down=1)
 DRIVERS = {
     "one-grid": Driver(tiles=1, **WALLS),
     "host-tiles": Driver(tiles=2, **WALLS),
@@ -135,7 +145,8 @@ def variants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def _march(variants: Path, driver: Driver, out: Path, steps: int, checkpoint: Path | None = None, expect_ok: bool = True) -> Outcome:
     """the driver's fixture to root iteration `steps`, fresh or resumed from `checkpoint`, a
-    checkpoint published at every step"""
+    checkpoint published at every step. the run is held to the driver's route, whether it
+    completes or is refused"""
     start = time.monotonic()
     if driver.launched:
         script = variants.parent / f"launched_{driver.problem.lower()}.py"
@@ -145,7 +156,12 @@ def _march(variants: Path, driver: Driver, out: Path, steps: int, checkpoint: Pa
         if checkpoint is not None:
             args += ["--checkpoint", str(checkpoint)]
         run = ph.launch(script, out, workers=2, shape=(2, 1), args=args, env=ph.environment(None), expect_ok=expect_ok, timeout=BOUND)
-        return Outcome(run.returncode, run.stdout + run.stderr, run.exits, time.monotonic() - start)
+        text = run.stdout + run.stderr
+        sessions = sorted((int(worker), ending == "refined=1") for worker, ending in SESSION.findall(text))
+        assert sessions == [(0, driver.refined), (1, driver.refined)], (
+            f"{driver.problem} launched: the sessions (worker, refined) are {sessions}:\n{text[-3000:]}"
+        )
+        return Outcome(run.returncode, text, run.exits, time.monotonic() - start)
     snippet = (
         "import sys\n"
         "from simbi.simulation import runner\n"
@@ -157,10 +173,13 @@ def _march(variants: Path, driver: Driver, out: Path, steps: int, checkpoint: Pa
     )
     argv = [str(out), ph.BACKEND, str(steps)] + ([str(checkpoint)] if checkpoint is not None else [])
     # host tiles beyond the visible devices share them
-    env = dict(os.environ, SYMBI_GPU_OVERSUBSCRIBE="1")
-    done = ph.python(ph.snippet_args(snippet, *argv), f"{driver.problem} on {driver.tiles} device(s)", timeout=BOUND, env=env,
-                     devices=driver.tiles, check=expect_ok)
-    return Outcome(done.returncode, done.stdout + done.stderr, {}, time.monotonic() - start)
+    env = dict(os.environ, SYMBI_GPU_OVERSUBSCRIBE="1", SIMBI_EXPLAIN_PLAN="1")
+    label = f"{driver.problem} on {driver.tiles} device(s)"
+    done = ph.python(ph.snippet_args(snippet, *argv), label, timeout=BOUND, env=env, devices=driver.tiles, check=expect_ok)
+    text = done.stdout + done.stderr
+    route = ("single-grid" if driver.tiles == 1 else "host-tiles", str(driver.tiles), "on" if driver.refined else "off")
+    assert PLAN.findall(text) == [route], f"{label}: the run's plan lines name {PLAN.findall(text)}, the route is {route}:\n{text[-3000:]}"
+    return Outcome(done.returncode, text, {}, time.monotonic() - start)
 
 
 def _clock(path: Path) -> tuple[int, float]:
