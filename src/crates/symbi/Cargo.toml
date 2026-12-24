@@ -49,6 +49,12 @@ symbi-io = { path = "../symbi-io" }
 symbi-jit = { path = "../symbi-jit" }
 # checkpoint files opened directly by two tests
 hdf5-metno = { version = "0.12", features = ["static"] }
+# match the binding's features on shared dependencies so solver tests can
+# reuse the generated kernel build without compiling the terminal renderer.
+bitflags = { version = "2", features = ["std"] }
+either = { version = "1", default-features = false, features = ["use_std"] }
+hashbrown = "0.16"
+serde = { version = "1", features = ["alloc"] }
 # thread counts reported by the benches, a worker pool in one example and one test
 rayon = "1"
 

@@ -1393,8 +1393,12 @@ dependencies = [
 name = "symbi"
 version = "0.1.0"
 dependencies = [
+ "bitflags 2.13.0",
+ "either",
+ "hashbrown 0.16.1",
  "hdf5-metno",
  "rayon",
+ "serde",
  "symbi-algebra",
  "symbi-aot",
  "symbi-carrier",
