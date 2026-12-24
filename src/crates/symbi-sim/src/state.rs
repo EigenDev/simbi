@@ -746,10 +746,13 @@ pub struct MhdStaggeredFields<
     /// returns a converged candidate without mutating the production bface/bcell/cons.nrg.
     pub magnetic_slip: Option<MagneticSlipWorkspace<D, DOF, M, Sc>>,
 
-    /// whether bface has been explicitly initialized.
-    /// set by mhd_init_bface_from_bcell or by direct user writes.
-    /// evolve() uses this to auto-init bface from bcell on first call
-    /// when the user hasn't set face values directly.
+    /// whether a call has written the staggered face field. set by a face seed of any single
+    /// axis (`seed_face_with`, `seed_face`, `seed_face_indexed`; the builder's `seed_faces*`
+    /// seed every axis), by a checkpoint restore that read every face dataset, and by the fill
+    /// of a refined level from its parent's faces. one flag serves all axes: it records that
+    /// such a call ran, and seeding the remaining axes stays with the caller. `evolve` and the
+    /// grid march assert it before the first step, and the checkpoint writers store the face
+    /// datasets when it is set.
     pub bface_initialized: std::sync::atomic::AtomicBool,
 }
 
