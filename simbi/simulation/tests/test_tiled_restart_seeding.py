@@ -7,9 +7,9 @@
 # with 2000 third-order ito tracers seeded in proportion to cell mass and
 # labeled by an initial-material cohort.
 # - four uneven tiles started fresh walk the iterator's 65,536 rows and its
-#   65,536 cohort labels, build the whole grid's state for the seeding and
-#   2000 tracers, and publish one grid's opening, scheduled and final gas and
-#   population
+#   65,536 cohort labels, apportion 2000 tracers over the densities of the rows
+#   they hold with zero cells of whole-grid state built beside them, and
+#   publish one grid's opening, scheduled and final gas and population
 # - their first scheduled checkpoint resumed on three uneven slabs under other
 #   cuts takes its gas and its population from the checkpoint: the run reads
 #   one row of the gas iterator, for the row contract, and no cohort label,
@@ -127,10 +127,11 @@ def test_resumed_tiles_take_the_gas_and_the_population_from_the_checkpoint(tmp_p
     opening, marks, final = _only(whole, "*000_000*.h5"), _scheduled(whole), _only(whole, "*final*.h5")
     assert len(marks) == 2 and 2 < _clock(marks[0])[0] < _clock(marks[1])[0] < _clock(final)[0], f"checkpoints at {[_clock(p) for p in marks]} of {_clock(final)}"
 
-    # four uneven tiles started fresh: the whole grid's rows, labels and seeding, once
+    # four uneven tiles started fresh: the whole grid's rows and labels read once, the densities
+    # taken from the rows the tiles hold with zero cells of whole-grid state built beside them
     fresh = tmp_path / "fresh"
     counts = _counts(_go(script, fresh, CUTS))
-    assert counts == {"rows_read": total, "rows_yielded": total, "labels_yielded": total, "source": "whole-grid-state", "state_cells": total, "densities": total, "labels_read": total, "tracers_built": TRACERS}, f"the fresh tiles' seeding {counts}"
+    assert counts == {"rows_read": total, "rows_yielded": total, "labels_yielded": total, "source": "held-rows", "state_cells": 0, "densities": total, "labels_read": total, "tracers_built": TRACERS}, f"the fresh tiles' seeding {counts}"
     _same(_only(fresh, "*000_000*.h5"), opening, "the opening state of four uneven tiles against one grid")
     handed = _scheduled(fresh)
     assert len(handed) == 2, f"the tiles wrote {[p.name for p in handed]}"

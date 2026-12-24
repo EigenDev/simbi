@@ -3645,25 +3645,160 @@ mod tracer_attachment_tests {
     }
 }
 
-fn partition_configured_tracers<
-    const D: usize,
-    const DOF: usize,
-    Mem: symbi::symbi_xpu::MemorySpace,
->(
-    sim: &symbi_sim::state::FieldStore<D, DOF, Mem, f64>,
-    cfg: &Config,
-    partition: &Partition<D>,
-) -> Vec<symbi_sim::tracers::TracerSet<D>> {
-    if cfg.cohort_ic.is_empty() {
-        symbi_sim::tracers::seed_and_partition(sim, cfg.n_tracers, partition)
-    } else {
-        symbi_sim::tracers::seed_and_partition_with_cohorts(
-            sim,
-            cfg.n_tracers,
-            partition,
-            &cfg.cohort_ic,
-        )
-        .unwrap_or_else(|detail| panic!("tracer cohort partition: {detail}"))
+/// the tracers of the tiles a builder holds, by whole-grid tile number. the whole grid's rows
+/// apportion a population of `n_tracers`: `density` gives the conserved density of the row at a
+/// cell's container address, and each held tile constructs the tracers of its own cells, labeled
+/// by `cohorts` at each cell's container address (an empty list labels every tracer cohort 0).
+/// `held` names a tile by its whole-grid number, its state and its first cell on the whole grid.
+/// the in-process tiles hold every tile of the partition and a launched worker its own; a tile
+/// outside `held` keeps an empty set. the one whole-grid allocation is the apportionment's count
+/// for each cell
+fn seed_held_tiles<'a, const D: usize, const DOF: usize, Mem: symbi::symbi_xpu::MemorySpace + 'a>(
+    whole: &WholeGrid<D>,
+    n_tracers: usize,
+    cohorts: &[u16],
+    n_tiles: usize,
+    held: &mut dyn Iterator<Item = (usize, &'a symbi_sim::state::FieldStore<D, DOF, Mem, f64>, [usize; D])>,
+    density: &dyn Fn(usize) -> f64,
+) -> Result<Vec<symbi_sim::tracers::TracerSet<D>>, String> {
+    let seed = symbi_sim::tracers::WholeGridSeed::of_densities(whole, n_tracers, density);
+    let labels = (!cohorts.is_empty()).then_some(cohorts);
+    let mut per_tile: Vec<_> = (0..n_tiles).map(|_| symbi_sim::tracers::TracerSet::default()).collect();
+    for (flat, sim, tile_lo) in held {
+        per_tile[flat] = seed.tile(sim, tile_lo, labels).map_err(|detail| format!("tracer seeding on tile {flat}: {detail}"))?;
+    }
+    Ok(per_tile)
+}
+
+/// the conserved density of an adiabatic magnetized row: the density of the regime's own
+/// conversion of the row, taken at zero field. newtonian mhd conserves the density the row
+/// states, and relativistic mhd that density times the lorentz factor of the row's velocity,
+/// whatever the field
+macro_rules! zero_field_density {
+    ($regime:expr, $regime_ty:ty, $eos:expr, $row:expr) => {{
+        let row = $row;
+        let prim = MhdPrim::new(Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])), Tensor::new([0.0; 3]));
+        symbi_hydro::state::SeedableCons::hydro_part(&<$regime_ty as Regime<f64, 3>>::to_conserved(&$regime, $eos, &prim)).den()
+    }};
+}
+
+#[cfg(test)]
+mod held_tile_seeding_tests {
+    use super::*;
+    use symbi::sim::decomp::unflatten;
+
+    const CELLS: [usize; 2] = [8, 6];
+    const TOTAL: usize = 48;
+    const SEEDED: usize = 90;
+
+    type GasSim = SimDefault<Newtonian, 2, Cartesian, EosSelect<f64>>;
+
+    // the density a row states at a container address: one distinct value a cell
+    fn stated(address: usize) -> f64 {
+        1.0 + 0.125 * address as f64
+    }
+
+    // one distinct label a cell
+    fn labels() -> Vec<u16> {
+        (0..TOTAL).map(|address| 7 + address as u16).collect()
+    }
+
+    fn whole() -> WholeGrid<2> {
+        WholeGrid { cells: CELLS, origin: [0.0; 2], spacing: [0.125; 2], maps: None, boundaries: Boundaries::uniform(BoundaryType::Outflow) }
+    }
+
+    // three tiles of 3, 2 and 3 cells along x, each holding the rows of its own cells
+    fn tiles(whole: &WholeGrid<2>) -> Vec<(GasSim, [usize; 2])> {
+        let partition = Partition::explicit(CELLS, [vec![3, 5], vec![]]).expect("the cuts lie inside the grid");
+        (0..partition.n_tiles())
+            .map(|flat| {
+                let tile = whole.place(&partition, unflatten(flat, partition.counts()));
+                let lo = tile.offset;
+                let sim = GasSim::build(Newtonian, EosSelect::Ideal(IdealGas { gamma: 1.4 }), Cartesian)
+                    .placed(whole, &tile)
+                    .allocate()
+                    .expect("the tile allocates")
+                    .set_initial_indexed(|idx, _x| Prim::adiabatic(Density(stated(global_lin::<2>(&lo, &idx, &CELLS))), Tensor::new([0.0, 0.0]), Pressure(1.0)))
+                    .build();
+                (sim, lo)
+            })
+            .collect()
+    }
+
+    fn seed(whole: &WholeGrid<2>, tiles: &[(GasSim, [usize; 2])], held: &[usize], cohorts: &[u16]) -> Result<Vec<symbi_sim::tracers::TracerSet<2>>, String> {
+        seed_held_tiles(whole, SEEDED, cohorts, tiles.len(), &mut held.iter().map(|&flat| (flat, &*tiles[flat].0, tiles[flat].1)), &stated)
+    }
+
+    #[test]
+    fn every_held_tile_takes_the_tracers_of_its_own_cells() {
+        let whole = whole();
+        let tiles = tiles(&whole);
+        let cohorts = labels();
+        let all = seed(&whole, &tiles, &[0, 1, 2], &cohorts).expect("the whole partition seeds");
+        let lens: Vec<usize> = all.iter().map(|set| set.len()).collect();
+        assert!(lens.iter().all(|&len| len > 0), "every tile takes tracers: {lens:?}");
+        let mut ids: Vec<u64> = all.iter().flat_map(|set| set.id.iter().copied()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..SEEDED as u64).collect::<Vec<_>>(), "the tiles' ids are the whole population's, each once");
+        for (flat, set) in all.iter().enumerate() {
+            let (sim, lo) = &tiles[flat];
+            let width = sim.geom.interior.spaces[0].size();
+            let (left, right) = (0.125 * lo[0] as f64, 0.125 * (lo[0] + width) as f64);
+            assert!(set.x.iter().all(|x| left <= x[0] && x[0] < right), "tile {flat} holds positions inside its own cells");
+            assert!(
+                set.cohort.iter().zip(&set.owner).all(|(&cohort, owner)| cohort == cohorts[owner.0 as usize]),
+                "tile {flat}: each tracer carries the label of the cell that owns it"
+            );
+        }
+        // a builder holding one tile of the three takes that tile's share and leaves the others empty
+        let one = seed(&whole, &tiles, &[1], &cohorts).expect("one held tile seeds");
+        assert_eq!(one[1].id, all[1].id, "the held tile's ids");
+        assert_eq!(one[1].x, all[1].x, "the held tile's positions");
+        assert_eq!((one[0].len(), one[2].len()), (0, 0), "a tile outside the held ones keeps an empty set");
+        // an empty label list labels every tracer cohort 0
+        let unlabeled = seed(&whole, &tiles, &[0, 1, 2], &[]).expect("an unlabeled population seeds");
+        assert!(unlabeled.iter().all(|set| set.cohort.iter().all(|&cohort| cohort == 0)));
+        assert_eq!(unlabeled.iter().map(|set| set.len()).collect::<Vec<_>>(), lens, "the labels leave the apportionment unchanged");
+    }
+
+    #[test]
+    fn a_label_list_of_another_length_than_the_whole_grid_is_refused_by_tile() {
+        let whole = whole();
+        let tiles = tiles(&whole);
+        for count in [TOTAL - 1, TOTAL + 1] {
+            let cohorts = vec![3u16; count];
+            assert_eq!(
+                seed(&whole, &tiles, &[0, 1, 2], &cohorts).err(),
+                Some(format!("tracer seeding on tile 0: tracer_cohort yielded {count} values for {TOTAL} interior cells")),
+            );
+            assert_eq!(
+                seed(&whole, &tiles, &[2], &cohorts).err(),
+                Some(format!("tracer seeding on tile 2: tracer_cohort yielded {count} values for {TOTAL} interior cells")),
+            );
+        }
+    }
+
+    #[test]
+    fn the_zero_field_conversion_states_the_density_each_magnetized_regime_conserves() {
+        let eos = EosSelect::Ideal(IdealGas { gamma: 5.0 / 3.0 });
+        let row = [1.7, 0.6, -0.3, 0.2, 0.9];
+        // newtonian mhd conserves the density its row states, bit for bit
+        assert_eq!(zero_field_density!(NewtonianMhd, NewtonianMhd, &eos, &row).to_bits(), row[0].to_bits());
+        // relativistic mhd conserves a larger density on a moving row, the one its conversion
+        // stores under any field
+        let relativistic = zero_field_density!(Rmhd, Rmhd, &eos, &row);
+        assert!(relativistic > 1.2 * row[0], "the moving row's lorentz factor raises the conserved density: {relativistic}");
+        let magnetized = MhdPrim::new(Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])), Tensor::new([0.6, -0.4, 0.3]));
+        let under_field = symbi_hydro::state::SeedableCons::hydro_part(&<Rmhd as Regime<f64, 3>>::to_conserved(&Rmhd, &eos, &magnetized)).den();
+        assert_eq!(relativistic.to_bits(), under_field.to_bits(), "the field leaves the conserved density unchanged");
+    }
+
+    #[test]
+    fn the_seed_report_names_where_the_densities_came_from() {
+        assert_eq!(tile_seed_source(true, 1, 0), ("checkpoint", 0));
+        assert_eq!(tile_seed_source(true, 4, 0), ("checkpoint", 0));
+        assert_eq!(tile_seed_source(false, 1, 256), ("whole-grid-state", 256));
+        assert_eq!(tile_seed_source(false, 2, 256), ("held-rows", 0));
     }
 }
 
@@ -7585,8 +7720,8 @@ where
     }
     if cfg.seeds_tracers() {
         reporter.milestone(&format!(
-            "tracers: {} seeded on the whole grid at initialization, a whole-grid allocation that \
-             lives for the seeding alone",
+            "tracers: {} apportioned over the whole grid's densities at initialization, each tile \
+             constructing the tracers of its own cells",
             cfg.n_tracers
         ));
     } else if cfg.n_tracers > 0 {
@@ -8788,50 +8923,29 @@ macro_rules! build_and_run_hydro_decomposed {
 
         let offsets = tile_offsets(&partition);
         let grid = decomposed_grid::<$d>(cfg, tiles[0].0.geom.ng);
-        // the tracer population seeds once from the whole-grid density and splits across the
-        // tiles by position, so the run starts from the particles a single grid would carry;
-        // the whole-grid state lives for that seeding alone.
+        // the tracer population is the single grid's: the conserved densities of the whole
+        // grid's rows apportion it, and each tile constructs the tracers of its own cells. the
+        // conserved density of a row comes through the conversion that seeds a cell's conserved
+        // state: the stated density of a newtonian gas, and of a relativistic gas the stated
+        // density times the lorentz factor of the row's velocity
         if cfg.seeds_tracers() {
-        let global = Sim::build($regime, host_eos(cfg), $geom)
-            .placed(&whole, &whole.single())
-            .ghosts(ghost_width(cfg))
-            .cfl(cfg.cfl)
-            .timestepping(cfg.timestepping)
-            .cyl_plane(cfg.cyl_plane)
-            .allocate()
-            .map_err(|e| format!("global output sim allocate: {e:?}"))?
-            .set_initial_indexed(|idx, _x| {
-                // the whole grid's cell is its own row
-                let row = &prims[global_lin::<$d>(&[0; $d], &idx, &n)];
-                Prim::adiabatic(Density(row[0]), Tensor::new(std::array::from_fn(|k| row[1 + k])), Pressure(row[1 + $dof]))
-            })
-            .build();
-        // a dyed run's whole-grid state holds the dye slot, allocated and left unseeded: of the
-        // fields the apportionment reads the conserved density alone
-        let mut global = if !cfg.dyed() {
-            global
-        } else {
-            global
-                .with_passive_scalar()
-                .map_err(|e| format!("global output dye allocation: {e:?}"))?
-        };
-
-        // lagrangian tracers: seed the population once from the global density (the monolithic
-        // seeding) and split it across the tiles by initial position, so a decomposed run starts
-        // from the identical particles a single-grid run would.
-        let per_tile = partition_configured_tracers(&global, cfg, &partition);
-        let order = configured_ito_order(cfg)?;
-        for ((tile, _), set) in tiles.iter_mut().zip(per_tile) {
-            attach_tracer_set(tile, set, order)?;
-        }
-        // an ito run allocates its empty continuous set on the whole-grid state, and a failed
-        // allocation refuses the run here
-        if let Some(order) = order {
-            global.continuous_tracers = Some(
-                symbi_sim::tracers::ContinuousTracerSet::allocate(0, order)
-                    .map_err(|detail| format!("continuous tracer output: {detail}"))?,
-            );
-        }
+            let eos = host_eos(cfg);
+            let per_tile = seed_held_tiles(
+                &whole,
+                cfg.n_tracers,
+                &cfg.cohort_ic,
+                ntiles,
+                &mut tiles.iter().enumerate().map(|(flat, (sim, _))| (flat, &**sim, offsets[flat].map(|cell| cell as usize))),
+                &|address: usize| {
+                    let row = &prims[address];
+                    let prim = Prim::adiabatic(Density(row[0]), Tensor::new(std::array::from_fn(|k| row[1 + k])), Pressure(row[1 + $dof]));
+                    <$regime_ty as Regime<f64, $dof>>::to_conserved(&$regime, &eos, &prim).den()
+                },
+            )?;
+            let order = configured_ito_order(cfg)?;
+            for ((tile, _), set) in tiles.iter_mut().zip(per_tile) {
+                attach_tracer_set(tile, set, order)?;
+            }
         }
         let residuals = tiled_equilibrium!(tiles, cfg, counts, $d);
         // the declared perturbation over the target, as the single grid lays it after the target
@@ -9349,14 +9463,18 @@ macro_rules! build_and_run_imhd {
 /// staggered faces from its slice of the whole grid's generators, so a face two tiles share
 /// holds one value in both. `$eos` is the regime's closure, `$name` names the regime in the
 /// generator-count refusal, `$prim` builds a cell's primitive from its row and its magnetic
-/// vector, and the closure clause installs a tile's eos closure after its kernels
+/// vector, the density clause gives the conserved density of the row at a container address,
+/// which apportions a tracer population, and the closure clause installs a tile's eos closure
+/// after its kernels
 macro_rules! build_and_run_magnetized_decomposed_flat {
-    ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty, $eos:expr, $eos_ty:ty, $name:literal, $prim:expr) => {
+    ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty, $eos:expr, $eos_ty:ty, $name:literal, $prim:expr,
+     density = $density:expr) => {
         build_and_run_magnetized_decomposed_flat!(
-            $cfg, $prims, $bufs, $regime, $regime_ty, $d, $geom, $geom_ty, $eos, $eos_ty, $name, $prim, closure = |_sim, _tile_lo, _n, _whole| {}
+            $cfg, $prims, $bufs, $regime, $regime_ty, $d, $geom, $geom_ty, $eos, $eos_ty, $name, $prim, density = $density, closure = |_sim, _tile_lo, _n, _whole| {}
         )
     };
     ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty, $eos:expr, $eos_ty:ty, $name:literal, $prim:expr,
+     density = $density:expr,
      closure = |$closure_sim:ident, $closure_lo:ident, $closure_n:ident, $closure_whole:ident| $closure:expr) => {{
         use symbi::sim::decomp::unflatten;
         let cfg: &Config = $cfg;
@@ -9432,38 +9550,22 @@ macro_rules! build_and_run_magnetized_decomposed_flat {
 
         let offsets = tile_offsets(&partition);
         let grid = decomposed_grid::<$d>(cfg, tiles[0].0.geom.ng);
-        // the tracer population seeds once from the whole-grid density and splits across the
-        // tiles by position, so the run starts from the particles a single grid would carry;
-        // the whole-grid state lives for that seeding alone.
+        // the tracer population is the single grid's: the conserved densities of the whole
+        // grid's rows apportion it, and each tile constructs the tracers of its own cells
         if cfg.seeds_tracers() {
-        let mut global = Sim::build($regime, $eos, $geom)
-            .placed(&whole, &whole.single())
-            .cfl(cfg.cfl)
-            .timestepping(cfg.timestepping)
-            .cyl_plane(cfg.cyl_plane)
-            .allocate()
-            .map_err(|e| format!("global output sim allocate: {e:?}"))?
-            .set_initial_indexed(|idx, _x| {
-                let row = &prims[global_lin::<$d>(&[0; $d], &idx, &n)];
-                let mag_arr = cell_magnetic::<$d>(magnetic_components::<$d>(cfg), bufs, &[0; $d], idx, n);
-                $prim(row, mag_arr)
-            })
-            .seed_faces_indexed(&bufs[0..$d])
-            .build();
-
-        let per_tile = partition_configured_tracers(&global, cfg, &partition);
-        let order = configured_ito_order(cfg)?;
-        for ((tile, _), set) in tiles.iter_mut().zip(per_tile) {
-            attach_tracer_set(tile, set, order)?;
-        }
-        // an ito run allocates its empty continuous set on the whole-grid state, and a failed
-        // allocation refuses the run here
-        if let Some(order) = order {
-            global.continuous_tracers = Some(
-                symbi_sim::tracers::ContinuousTracerSet::allocate(0, order)
-                    .map_err(|detail| format!("continuous tracer output: {detail}"))?,
-            );
-        }
+            let density = $density;
+            let per_tile = seed_held_tiles(
+                &whole,
+                cfg.n_tracers,
+                &cfg.cohort_ic,
+                ntiles,
+                &mut tiles.iter().enumerate().map(|(flat, (sim, _))| (flat, &**sim, offsets[flat].map(|cell| cell as usize))),
+                &density,
+            )?;
+            let order = configured_ito_order(cfg)?;
+            for ((tile, _), set) in tiles.iter_mut().zip(per_tile) {
+                attach_tracer_set(tile, set, order)?;
+            }
         }
         run_decomposed_loop(cfg, tiles, offsets, grid, counts, None)
     }};
@@ -9494,7 +9596,11 @@ macro_rules! build_and_run_mhd_decomposed {
             |row: &Vec<f64>, mag: [f64; 3]| MhdPrim::new(
                 Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])),
                 Tensor::new(mag),
-            )
+            ),
+            density = {
+                let eos = host_eos(cfg);
+                move |address: usize| zero_field_density!($regime, $regime_ty, &eos, &prims[address])
+            }
         )
     }};
 }
@@ -9539,6 +9645,7 @@ macro_rules! build_and_run_imhd_decomposed {
                 PrimG::isothermal(Density(row[0]), Tensor::new([row[1], row[2], row[3]])),
                 Tensor::new(mag),
             ),
+            density = |address: usize| prims[address][0],
             closure = |sim, tile_lo, n, whole| seed_mhd_local_cs2!(sim, cfg, prims, tile_lo, n, whole, $d)
         )
     }};
@@ -9818,30 +9925,25 @@ macro_rules! build_and_run_iso_decomposed {
             tiles.push(built);
         }
 
-        // the tracer population seeds once from the whole-grid density and splits across the
-        // tiles by position, so the run starts from the particles a single grid would carry;
-        // the whole-grid state lives for that seeding alone.
+        let offsets = tile_offsets(&partition);
+        // the tracer population is the single grid's: the densities the whole grid's rows
+        // state, which an isothermal gas conserves, apportion it, and each tile constructs the
+        // tracers of its own cells
         if cfg.seeds_tracers() {
-            let global = Sim::build(IsoNewtonian, Isothermal { cs: cfg.cs }, $geom)
-                .placed(&whole, &whole.single())
-                .cfl(cfg.cfl)
-                .timestepping(cfg.timestepping)
-                .cyl_plane(cfg.cyl_plane)
-                .allocate()
-                .map_err(|e| format!("global seeding sim allocate: {e:?}"))?
-                .set_initial_indexed(|idx, _x| {
-                    let row = &prims[global_lin::<$d>(&[0; $d], &idx, &n)];
-                    PrimG::<f64, $dof, IsoModel>::isothermal(Density(row[0]), Tensor::new(std::array::from_fn(|k| row[1 + k])))
-                })
-                .build();
-            let per_tile = partition_configured_tracers(&global, cfg, &partition);
+            let per_tile = seed_held_tiles(
+                &whole,
+                cfg.n_tracers,
+                &cfg.cohort_ic,
+                ntiles,
+                &mut tiles.iter().enumerate().map(|(flat, (sim, _))| (flat, &**sim, offsets[flat].map(|cell| cell as usize))),
+                &|address: usize| prims[address][0],
+            )?;
             let order = configured_ito_order(cfg)?;
             for ((tile, _), set) in tiles.iter_mut().zip(per_tile) {
                 attach_tracer_set(tile, set, order)?;
             }
         }
 
-        let offsets = tile_offsets(&partition);
         let grid = decomposed_grid::<$d>(cfg, tiles[0].0.geom.ng);
         let residuals = tiled_equilibrium!(tiles, cfg, counts, $d);
         // the declared perturbation over the target, as the single grid lays it after the target
@@ -12105,18 +12207,31 @@ fn report_tracer_seed(launch: &WorkerLaunch, source: &str, state_cells: usize, d
 }
 
 /// one line, under SIMBI_EXPLAIN_PLAN=1, for the seeding of a traced run on one grid (one tile)
-/// or on in-process tiles: the root cells of the state built for the seeding, the densities and
-/// cohort labels read, and the tracers the tiles hold as built, ahead of any checkpoint
+/// or on in-process tiles: the source of the densities, the root cells of the whole-grid state
+/// they were read from, the densities and cohort labels read, and the tracers the tiles hold as
+/// built, ahead of any checkpoint
 fn report_tile_tracer_seed(cfg: &Config, tiles: usize, built: usize) {
     use std::io::Write;
     if cfg.n_tracers > 0 && std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1") {
         let cells: usize = if cfg.seeds_tracers() { cfg.n_cells[..cfg.dims.min(3)].iter().product() } else { 0 };
+        let (source, state_cells) = tile_seed_source(cfg.population_restored, tiles, cells);
         let line = format!(
-            "SIMBI initial tracers: tiles={tiles} source={} state_cells_built={cells} densities_read={cells} cohort_values_read={} tracers_built={built}\n",
-            if cfg.population_restored { "checkpoint" } else { "whole-grid-state" },
+            "SIMBI initial tracers: tiles={tiles} source={source} state_cells_built={state_cells} densities_read={cells} cohort_values_read={} tracers_built={built}\n",
             cfg.cohort_ic.len()
         );
         let _ = std::io::stderr().write_all(line.as_bytes());
+    }
+}
+
+/// the source of a traced run's seeding densities and the root cells of the whole-grid state
+/// they were read from: a restored population comes from the checkpoint, one grid reads its own
+/// state of `cells` root cells, and in-process tiles read the rows of the whole grid's cells
+/// directly, which counts zero state cells
+fn tile_seed_source(restored: bool, tiles: usize, cells: usize) -> (&'static str, usize) {
+    match (restored, tiles) {
+        (true, _) => ("checkpoint", 0),
+        (false, 1) => ("whole-grid-state", cells),
+        (false, _) => ("held-rows", 0),
     }
 }
 
@@ -15437,13 +15552,15 @@ fn run_worker_process(
             own_tracers!($tiles, |address: usize| prims[address][0])
         };
         ($tiles:ident, $density:expr) => {{
-            let seed = symbi_sim::tracers::WholeGridSeed::of_densities(&whole, cfg.n_tracers, $density);
-            let labels = (!cfg.cohort_ic.is_empty()).then_some(cfg.cohort_ic.as_slice());
-            let mut per_tile: Vec<_> = (0..partition.n_tiles()).map(|_| symbi_sim::tracers::TracerSet::default()).collect();
-            for ((sim, _), &flat) in $tiles.iter().zip(&mine) {
-                let tile_lo: [usize; $d] = std::array::from_fn(|ax| offsets[flat][ax] as usize);
-                per_tile[flat] = seed.tile(sim, tile_lo, labels).map_err(|detail| format!("tracer seeding on tile {flat}: {detail}"))?;
-            }
+            let density = $density;
+            let per_tile = seed_held_tiles(
+                &whole,
+                cfg.n_tracers,
+                &cfg.cohort_ic,
+                partition.n_tiles(),
+                &mut $tiles.iter().zip(&mine).map(|((sim, _), &flat)| (flat, &**sim, offsets[flat].map(|cell| cell as usize))),
+                &density,
+            )?;
             let kept: usize = per_tile.iter().map(|set| set.len()).sum();
             report_tracer_seed(launch, "held-rows", 0, total, cfg.cohort_ic.len(), kept, kept);
             per_tile
@@ -15651,11 +15768,7 @@ fn run_worker_process(
         ($geom:expr, $geom_ty:ty) => {
             magnetized_gas_tiles!($geom, $geom_ty, Rmhd, Rmhd, {
                 let eos = host_eos(cfg);
-                move |address: usize| {
-                    let row = &prims[address];
-                    let prim = MhdPrim::new(Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])), Tensor::new([0.0; 3]));
-                    symbi_hydro::state::SeedableCons::hydro_part(&<Rmhd as Regime<f64, 3>>::to_conserved(&Rmhd, &eos, &prim)).den()
-                }
+                move |address: usize| zero_field_density!(Rmhd, Rmhd, &eos, &prims[address])
             })
         };
     }
