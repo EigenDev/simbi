@@ -275,8 +275,8 @@ pub fn imhd_hlld_flux_gv(ndim: u8, dir: u8, coord_n: usize) -> KernelProgram {
 
 // =============================================================================
 // face flux — PLM reconstruction (Gv stencil) composed with the carrier-generic
-// `riemann::hlle` (symbi-hydro). the reconstruction is codegen-only (the host uses
-// the compiled kernel in place of a DomainForEach); the HLLE physics has that one source.
+// `riemann::hlle` (symbi-hydro). the reconstruction is codegen-only: the host runs
+// the compiled kernel; the HLLE physics has that one source.
 // =============================================================================
 
 /// the moving-mesh grid velocity at the face this thread owns:

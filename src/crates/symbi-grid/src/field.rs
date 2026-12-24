@@ -5,10 +5,10 @@
 //
 // clone = shallow (shared handle).
 // on a host-dereferenceable space (`MemorySpace`: host or managed memory) reads and
-// writes go through views (view/view_mut) or coord-indexed at/set, which the
-// #[symbi::kernel(coord)] macro lowers to. on every space (`MemoryStorage`, device-
-// local memory included) host code moves values only through the synchronized
-// transfers download/upload/read_one/write_one; kernels bind the raw pointers.
+// writes go through views (view/view_mut) or coord-indexed at/set. on every space
+// (`MemoryStorage`, device-local memory included) host code moves values only through
+// the synchronized transfers download/upload/read_one/write_one; kernels bind the raw
+// pointers.
 //
 // usage:
 //   let f = Field::<f64, 2>::zeros(&domain)?;
@@ -210,9 +210,8 @@ impl<T: Copy + Default + 'static, const D: usize, M: MemorySpace, C: Centering> 
         unsafe { ViewMut::from_domain(ptr, &self.domain) }
     }
 
-    // ---- coord-indexed access (used by #[symbi::kernel(coord)] macro) ----
-    // the macro rewrites field[coord] -> field.at(coord) for reads,
-    // and field[coord] = val -> field.set(coord, val) for writes.
+    // ---- coord-indexed access ----
+    // field.at(coord) reads one cell and field.set(coord, val) writes one.
     // uses interior mutability: &Field can both read and write.
 
     /// flat index from coordinate. delegates to `Domain::flat_index` so

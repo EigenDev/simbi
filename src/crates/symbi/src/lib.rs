@@ -10,9 +10,6 @@
 //   evolve(&mut sim, &sub, t_final)?;
 // =============================================================================
 
-// allow kernel macro to emit ::symbi:: paths within this crate
-extern crate self as symbi;
-
 // simulation framework (state, evolution driver, GPU ops)
 pub mod sim;
 
@@ -23,9 +20,6 @@ pub mod prelude;
 // realized on the engine through the source admission door.
 pub mod problem;
 
-// tiled parallel dispatch (DomainForEach trait for #[symbi::kernel(coord)])
-pub mod dispatch;
-
 // the substrate (KernelSets + regime->KernelSet map + dispatch) and the kernel
 // support utilities live in the `symbi-substrate` crate; re-exported at the
 // `crate::regimes` / `crate::kernels` paths, which is where evolve, refinement,
@@ -34,9 +28,6 @@ pub use symbi_discretize::{EosArm, Recon, WB_CF_CHAIN_MAX};
 pub use symbi_substrate::{kernels, regimes};
 
 // ---- re-exports ----
-pub use dispatch::{
-    DomainForEach, KernelInfo, parallel_reduce_1d, parallel_reduce_2d, parallel_reduce_3d,
-};
 pub use symbi_algebra::*;
 pub use symbi_exec;
 pub use symbi_geometry;

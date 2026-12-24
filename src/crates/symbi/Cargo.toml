@@ -45,7 +45,6 @@ symbi-display = { path = "../symbi-display" }
 symbi-io = { path = "../symbi-io" }
 symbi-fabric = { path = "../symbi-fabric" }
 hdf5-metno = { version = "0.12", features = ["static"] }
-rayon = "1"
 # stack-resident small vectors for the per-dispatch buffer-layout list (bounded
 # by buffer count), so `dispatch_fields_each` doesn't heap-allocate per call.
 smallvec = "1"
@@ -58,6 +57,8 @@ symbi-xpu = { path = "../symbi-xpu" }
 [dev-dependencies]
 hdf5-metno = { version = "0.12", features = ["static"] }
 symbi-display = { path = "../symbi-display" }
+# thread counts reported by the benches, a worker pool in one example and one test
+rayon = "1"
 
 # zone-cycle throughput benches (Mzcps). custom main(), so harness = false.
 # mhd_2p5d_bench runs on device under --features cuda, host cpu otherwise.

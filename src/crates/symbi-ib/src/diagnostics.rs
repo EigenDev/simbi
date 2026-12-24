@@ -5,9 +5,9 @@
 // collects BodyDelta (force, torque, mass change) from all cells across
 // a timestep, then consolidates into per-body totals.
 //
-// cpu: per-tile local accumulation in DomainForEach, merged via mutex.
-//   each tile runs serially (cache-friendly), lock taken once per tile
-//   merge. thread-local accumulation followed by a consolidate step.
+// cpu: the caller sums the cells of a tile or of a reduction into one delta
+//   per body and merges it under the mutex, one lock per merge. a
+//   consolidate step follows the last merge.
 //
 // gpu: per-cell delta field, reduced after the step.
 //   (CPU-only accumulation via unified memory sync)
@@ -15,7 +15,7 @@
 // usage:
 //   let mut acc = DiagnosticAccumulator::<2>::new(2);  // 2 bodies
 //   acc.reset();
-//   // ... inside DomainForEach per-cell loop:
+//   // ... once per body, after the sum over a tile's cells:
 //   acc.accumulate(delta);
 //   // ... after timestep:
 //   let totals = acc.consolidate();
@@ -27,7 +27,7 @@ use symbi_carrier::Scalar;
 
 /// diagnostic accumulator for body-fluid feedback.
 /// thread-safe via interior mutex. the mutex is taken once per tile merge, so
-/// contention stays low under DomainForEach tiled dispatch.
+/// contention stays low while tiles merge in parallel.
 pub struct DiagnosticAccumulator<S: Scalar, const D: usize> {
     // per-body exact sums of every contribution. protected by mutex for cross-tile merging.
     totals: Mutex<Vec<ExactBodyDelta<D>>>,
