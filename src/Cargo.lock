@@ -1395,12 +1395,10 @@ version = "0.1.0"
 dependencies = [
  "hdf5-metno",
  "rayon",
- "smallvec",
  "symbi-algebra",
  "symbi-aot",
  "symbi-carrier",
  "symbi-discretize",
- "symbi-display",
  "symbi-exec",
  "symbi-fabric",
  "symbi-geometry",
