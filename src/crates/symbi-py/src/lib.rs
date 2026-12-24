@@ -7710,9 +7710,9 @@ where
     let mut next_diag = diag_plan.as_ref().map_or(diag_interval, |p| p.next);
 
     // pin every tile's physical clock to the start time (nonzero on restart): the decomposed
-    // loop advances these per step, and the checkpoint writer records the gather target's
-    // clock — synced from tile 0 before every write below. every tile carries the user
-    // timestep clamp the march applies.
+    // loop advances the tiles' clocks in lockstep, and a checkpoint records the first tile's
+    // clock, which every tile shares. every tile carries the user timestep clamp the march
+    // applies.
     for ((s, _), offset) in tiles.iter_mut().zip(&offsets) {
         pin_run_clock(s, cfg);
         // the whole grid's interior in the tile's `index + offset` frame
@@ -7758,8 +7758,9 @@ where
     } else {
         // the decomposed loop owns the tiles by `&mut` (the per-step immersed-body bookkeeping
         // mutates the bodies). build the `&mut` store handles + the `&` kernels from the same tiles
-        // (disjoint tuple fields). the checkpoint callback receives the shared tile slice it needs
-        // for the gather (it cannot capture `stores` while the loop holds them mutably).
+        // (disjoint tuple fields). the checkpoint callback receives the shared tile slice, from
+        // which each tile streams the block it owns into the one file (it cannot capture `stores`
+        // while the loop holds them mutably).
         let mut stores = Vec::with_capacity(ntiles);
         let mut kernels = Vec::with_capacity(ntiles);
         for (s, k) in tiles.iter_mut() {
@@ -11525,9 +11526,6 @@ fn validate_declared_target(cfg: &Config, dof: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// the semantic admission every driver applies before it builds anything: a configured setting
-/// either reaches the kernels the run dispatches or is refused here by name. the single grid, the
-/// host tiles and the launched workers all call it, so a capability decision lives in one place
 /// which workers of a launch put field values in a checkpoint file. SIMBI_CHECKPOINT_WRITERS
 /// names it for every worker alike: `coordinator`, the default, sends every block to worker 0;
 /// `owners` has every worker write the boxes of its own tiles into the one file, which every
@@ -11597,6 +11595,9 @@ fn owner_writes_line(worker: usize, workers: usize) -> Option<String> {
     })
 }
 
+/// the semantic admission every driver applies before it builds anything: a configured setting
+/// either reaches the kernels the run dispatches or is refused here by name. the single grid, the
+/// host tiles and the launched workers all call it, so a capability decision lives in one place
 fn validate_run(cfg: &Config) -> Result<(), String> {
     validate_porous_body_overlaps(&cfg.bodies)?;
     // the relativistic regimes carry no immersed-body operator: their kernel sets have no body
