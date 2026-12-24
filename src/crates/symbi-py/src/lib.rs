@@ -3283,15 +3283,19 @@ fn chart_topology<const D: usize>(cfg: &Config, whole: &WholeGrid<D>, counts: [u
     whole.topology(counts).with_distinct_ends(distinct)
 }
 
+/// the tracer population of one grid: `n_tracers` tracers apportioned over the grid's own
+/// conserved density, each labeled by `cohorts` at the cell that owns it (an empty list labels
+/// every tracer cohort 0). a list of another length than the grid's interior cells is refused
+/// with both counts
 fn seed_configured_tracers<const D: usize, const DOF: usize, Mem: symbi::symbi_xpu::MemorySpace>(
     sim: &symbi_sim::state::FieldStore<D, DOF, Mem, f64>,
-    cfg: &Config,
-) -> symbi_sim::tracers::TracerSet<D> {
-    if cfg.cohort_ic.is_empty() {
-        symbi_sim::tracers::seed_mass_weighted(sim, cfg.n_tracers)
+    n_tracers: usize,
+    cohorts: &[u16],
+) -> Result<symbi_sim::tracers::TracerSet<D>, String> {
+    if cohorts.is_empty() {
+        Ok(symbi_sim::tracers::seed_mass_weighted(sim, n_tracers))
     } else {
-        symbi_sim::tracers::seed_mass_weighted_with_cohorts(sim, cfg.n_tracers, &cfg.cohort_ic)
-            .unwrap_or_else(|detail| panic!("tracer cohort seeding: {detail}"))
+        symbi_sim::tracers::seed_mass_weighted_with_cohorts(sim, n_tracers, cohorts).map_err(|detail| format!("tracer cohort seeding: {detail}"))
     }
 }
 
@@ -3549,7 +3553,7 @@ fn attach_configured_tracers<
     sim: &mut symbi_sim::state::FieldStore<D, DOF, Mem, f64>,
     cfg: &Config,
 ) -> Result<(), String> {
-    let seed = seed_configured_tracers(sim, cfg);
+    let seed = seed_configured_tracers(sim, cfg.n_tracers, &cfg.cohort_ic)?;
     if let Some(order) = configured_ito_order(cfg)? {
         sim.continuous_tracers = Some(
             symbi_sim::tracers::ContinuousTracerSet::from_discrete(&seed, order)
@@ -3642,6 +3646,35 @@ mod tracer_attachment_tests {
             let held = sim.continuous_tracers.as_ref().expect("the continuous set");
             assert_eq!((held.len, held.order), (SEEDED, order));
         }
+    }
+
+    #[test]
+    fn a_label_list_of_another_length_than_the_grids_cells_is_refused_with_both_counts() {
+        let sim = gas_sim();
+        for count in [63usize, 65] {
+            assert_eq!(
+                seed_configured_tracers(&sim, SEEDED, &vec![3u16; count]).err(),
+                Some(format!("tracer cohort seeding: tracer_cohort yielded {count} values for 64 interior cells")),
+            );
+        }
+    }
+
+    #[test]
+    fn the_labels_land_on_the_mass_weighted_population_by_owning_cell() {
+        let sim = gas_sim();
+        let plain = symbi_sim::tracers::seed_mass_weighted(&sim, SEEDED);
+        let unlabeled = seed_configured_tracers(&sim, SEEDED, &[]).expect("an unlabeled population seeds");
+        assert_eq!((unlabeled.len(), &unlabeled.id, &unlabeled.x, &unlabeled.owner), (SEEDED, &plain.id, &plain.x, &plain.owner));
+        assert!(unlabeled.cohort.iter().all(|&cohort| cohort == 0), "an empty list labels every tracer cohort 0");
+        // one distinct label a cell
+        let cohorts: Vec<u16> = (0..64).map(|address| 7 + address as u16).collect();
+        let labeled = seed_configured_tracers(&sim, SEEDED, &cohorts).expect("a list of the grid's cells seeds");
+        assert_eq!((&labeled.id, &labeled.x, &labeled.owner), (&plain.id, &plain.x, &plain.owner), "the labels leave the population unchanged");
+        assert!(labeled.cohort.iter().zip(&labeled.owner).all(|(&cohort, owner)| cohort == cohorts[owner.0 as usize]), "each tracer carries the label of the cell that owns it");
+        let mut carried = labeled.cohort.clone();
+        carried.sort_unstable();
+        carried.dedup();
+        assert!(carried.len() > SEEDED / 4, "the tracers carry {} labels; the placement is unchecked", carried.len());
     }
 }
 

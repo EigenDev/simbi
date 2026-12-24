@@ -2,13 +2,14 @@
 # test_tile_cohort_count.py
 #
 # the count of the tracer cohort labels against the cells of the root grid on
-# two host tiles. a traced flow of each regime the tiles build flat in one
-# process (an adiabatic and an isothermal gas, and a newtonian, a relativistic
-# and an isothermal magnetized gas) labels its root cells by a generator one
-# label short, exact, and one label long:
-# - the short and the long generator are refused by name, stating the tile, the
-#   count yielded and the count of root cells, and leave the output directory
-#   empty;
+# one grid and on two host tiles. a traced flow of each regime the tiles build
+# flat in one process (an adiabatic and an isothermal gas, and a newtonian, a
+# relativistic and an isothermal magnetized gas) labels its root cells by a
+# generator one label short, exact, and one label long:
+# - the short and the long generator are refused by name on both routes, stating
+#   the count yielded and the count of root cells, and on two tiles the tile;
+#   the caller of the run catches the refusal as an ordinary exception, and the
+#   output directory stays empty;
 # - with the exact count the two tiles apportion the population over the whole
 #   grid's rows, with zero cells of whole-grid state built beside them, and
 #   publish at the start the population one grid publishes, tracer by tracer,
@@ -43,6 +44,8 @@ STEPS = 2
 CUT = 13
 # the labels cycle with a period coprime to the row length, so they vary along both axes
 PERIOD = 7
+# the status of a run whose caller caught the run's failure as an ordinary exception
+CAUGHT = 17
 PLAN = re.compile(r"SIMBI plan: driver=(\S+) tiles=(\d+) ")
 SEEDING = re.compile(r"SIMBI initial tracers: tiles=(\d+) source=(\S+) state_cells_built=(\d+) densities_read=(\d+) cohort_values_read=(\d+) tracers_built=(\d+)")
 VARIANTS = (
@@ -94,14 +97,21 @@ def variants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def _run(regime: str, tiles: int, count: int, out: Path) -> tuple[subprocess.CompletedProcess, str]:
     """the traced flow of `regime` on one grid or on two host tiles with a generator of `count`
-    labels; the finished process and what it said. the run is on the driver its plan line names"""
+    labels; the finished process and what it said. the run is on the driver its plan line names.
+    the caller of the run catches an ordinary exception, names its type and its message, and
+    leaves with status CAUGHT; a rust panic reaches python as a base exception and passes the
+    handler by"""
     cuts = [[CUT], []] if tiles == 2 else []
     snippet = (
         "import sys\n"
         "from simbi.simulation import runner\n"
         f"from variants import {PROBLEMS[regime]} as Problem\n"
         f"problem = Problem(resolution=({NX}, {NY}, 1), gpus={tiles}, decompose={cuts!r}, checkpoint_interval=1e9, data_directory=sys.argv[1])\n"
-        f"runner.run(problem, compute_mode=sys.argv[2], max_steps={STEPS})\n"
+        "try:\n"
+        f"    runner.run(problem, compute_mode=sys.argv[2], max_steps={STEPS})\n"
+        "except Exception as refusal:\n"
+        '    print(f"caught {type(refusal).__name__}: {refusal}", file=sys.stderr)\n'
+        f"    sys.exit({CAUGHT})\n"
     )
     env = ph.environment()
     env.update(SIMBI_EXPLAIN_PLAN="1", RAYON_NUM_THREADS="1", COHORT_COUNT=str(count))
@@ -122,16 +132,26 @@ def _opening(out: Path) -> Path:
     return opening[0]
 
 
+# where each route's seeder names the refused list: one grid seeds its own cells, and the tiles
+# name the first tile that read the labels
+ROUTES = {1: "tracer cohort seeding", 2: "tracer seeding on tile 0"}
+
+
 @pytest.mark.parametrize("count", [CELLS - 1, CELLS + 1], ids=["one-short", "one-long"])
+@pytest.mark.parametrize("tiles", list(ROUTES), ids=["one-grid", "two-host-tiles"])
 @pytest.mark.parametrize("regime", list(PROBLEMS))
-def test_cohort_labels_of_another_count_than_the_root_cells_are_refused_by_name_on_two_host_tiles(tmp_path: Path, variants: Path, regime: str, count: int) -> None:
+def test_cohort_labels_of_another_count_than_the_root_cells_are_refused_by_name(tmp_path: Path, variants: Path, regime: str, tiles: int, count: int) -> None:
     out = tmp_path / "out"
-    done, said = _run(regime, 2, count, out)
-    assert done.returncode != 0, f"{regime} ran {count} cohort labels over {CELLS} root cells"
-    assert "panicked" not in said and "PanicException" not in said, f"{regime} panicked:\n{said[-3000:]}"
+    done, said = _run(regime, tiles, count, out)
+    label = f"{regime} on {tiles} tile(s)"
+    assert done.returncode != 0, f"{label} ran {count} cohort labels over {CELLS} root cells"
+    assert "panicked" not in said and "PanicException" not in said, f"{label} panicked:\n{said[-3000:]}"
     # the wrapped lines of the report read as one sentence
-    sentence = f"tracer seeding on tile 0: tracer_cohort yielded {count} values for {CELLS} interior cells"
-    assert sentence in " ".join(said.split()), f"{regime} refused without the tile and the two counts:\n{said[-3000:]}"
+    sentence = f"{ROUTES[tiles]}: tracer_cohort yielded {count} values for {CELLS} interior cells"
+    assert sentence in " ".join(said.split()), f"{label} refused without its route and the two counts:\n{said[-3000:]}"
+    assert f"caught RuntimeError: {sentence}" in " ".join(said.split()) and done.returncode == CAUGHT, (
+        f"{label} left with status {done.returncode}; the run's caller catches a refusal as a RuntimeError:\n{said[-3000:]}"
+    )
     assert list(out.glob("*.h5")) == [], f"the refused run wrote {[path.name for path in out.glob('*.h5')]}"
 
 
