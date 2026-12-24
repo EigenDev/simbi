@@ -11,18 +11,29 @@ HIP implementations share the equations.
 
 ## Dependencies
 
-Uses algebra, geometry, IR, JIT, and the expression language. The discretization
-and simulation crates build on it; it has no runtime dependency on the simulation
-drivers.
+The library depends on algebra, carriers and geometry. Tests also use
+`symbi-ir` to check traced expressions. Checkpoint I/O, kernel generation
+for the full solver and the Python extension build separately.
 
-Before editing the physics, read [WRITING_PHYSICS.md](WRITING_PHYSICS.md). It's a
-short guide to writing code that works with each scalar type.
+## Testing a local change
+
+Test a formula directly with `f64` as described in
+[Writing physics](WRITING_PHYSICS.md). From `src/`, choose the command
+that matches the change.
+
+| Scope | Command |
+|---|---|
+| Equation of state unit tests | `cargo test --locked -p symbi-hydro --lib eos::tests::` |
+| All hydro tests, including integration tests and examples in the docs | `cargo test --locked -p symbi-hydro` |
+
+Replace `eos::tests::` with the relevant module path for another law.
+Check the names in the output since Cargo accepts a filter that selects
+zero tests. When a change affects a solver, also run its simulation checks.
 
 ## Start here
 
 `state.rs` and `regime.rs` define fluid states and regimes. `riemann/` has the
-solvers, `eos.rs` has the closures, and `source_spec.rs` with `expr_bridge.rs`
-connects user expressions to source terms.
+solvers, `eos.rs` has the closures, and `source_term.rs` defines source terms.
 
 `state_law.rs` is a small example of the generic style. It converts primitives
 to conserved variables across regimes and backgrounds. The sponge source uses it

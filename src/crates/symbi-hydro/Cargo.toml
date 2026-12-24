@@ -10,7 +10,6 @@ symbi-geometry = { path = "../symbi-geometry" }
 
 [dev-dependencies]
 symbi-ir = { path = "../symbi-ir" }
-hdf5-metno = { version = "0.12", features = ["static"] }
 
 [lints]
 workspace = true
