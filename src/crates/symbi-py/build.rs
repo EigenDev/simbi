@@ -17,6 +17,8 @@ use std::process::Command;
 
 fn git(repo: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
+        // Cargo watches the index. keep status read-only during source identification.
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(repo)
         .args(args)

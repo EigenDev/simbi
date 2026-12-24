@@ -119,13 +119,41 @@ def stamped_dirty(probe: Path, root: Path, path: str | None = None) -> str:
     return flags[0]
 
 
-def test_the_build_script_stamps_untracked_sources_and_a_failed_status_dirty(tmp_path: Path) -> None:
-    rustc, real_git = shutil.which("rustc"), shutil.which("git")
+@pytest.fixture(scope="module")
+def identity_probe(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    rustc = shutil.which("rustc")
     if rustc is None:
         pytest.skip("the build script is compiled alone; this environment has no rustc")
-    probe = tmp_path / "probe"
+    probe = tmp_path_factory.mktemp("build_identity") / "probe"
     subprocess.run([rustc, "--edition", "2021", "-o", str(probe), str(ph.REPO_ROOT / "src/crates/symbi-py/build.rs")],
                    capture_output=True, text=True, check=True)
+    return probe
+
+
+def test_stamping_a_clean_source_keeps_the_watched_index_unchanged(
+    tmp_path: Path, identity_probe: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    scratch_repository(root)
+    # a restored source can have the original contents and a different timestamp.
+    # refreshing its cached stat data invalidates the next Cargo build.
+    source = root / "src/crates/kernel/src/lib.rs"
+    os.utime(source, (1_600_000_000, 1_600_000_000))
+    index = root / ".git/index"
+    before = index.stat().st_mtime_ns, index.read_bytes()
+    monkeypatch.setenv("GIT_OPTIONAL_LOCKS", "1")
+    assert stamped_dirty(identity_probe, root) == "0"
+    assert (index.stat().st_mtime_ns, index.read_bytes()) == before
+    source.write_text("pub fn changed() {}\n")
+    assert stamped_dirty(identity_probe, root) == "1"
+
+
+def test_the_build_script_stamps_untracked_sources_and_a_failed_status_dirty(
+    tmp_path: Path, identity_probe: Path
+) -> None:
+    probe = identity_probe
+    real_git = shutil.which("git")
     root = tmp_path / "repo"
     root.mkdir()
     scratch_repository(root)
