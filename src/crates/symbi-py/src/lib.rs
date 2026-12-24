@@ -3439,6 +3439,36 @@ macro_rules! with_tile_dye {
     }};
 }
 
+/// the whole grid's dye holds one concentration for each interior cell of the root grid. every
+/// builder passes its dye through here ahead of its first read of a cell's concentration, so a
+/// generator of another length is refused with both counts. an empty buffer is the dye of an
+/// undyed run, and of a worker that holds the concentrations of its own tiles
+fn check_whole_grid_dye(chi_ic: &[f64], root_cells: usize) -> Result<(), String> {
+    if !chi_ic.is_empty() && chi_ic.len() != root_cells {
+        return Err(format!("passive_scalar yielded {} values for {root_cells} interior cells", chi_ic.len()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod whole_grid_dye_tests {
+    use super::check_whole_grid_dye;
+
+    #[test]
+    fn a_dye_of_the_root_cells_count_passes_and_an_empty_buffer_is_undyed() {
+        assert_eq!(check_whole_grid_dye(&[0.5; 12], 12), Ok(()));
+        assert_eq!(check_whole_grid_dye(&[], 12), Ok(()));
+    }
+
+    #[test]
+    fn a_dye_one_value_short_or_long_is_refused_with_both_counts() {
+        for yielded in [11usize, 13] {
+            let refusal = check_whole_grid_dye(&vec![0.5; yielded], 12).expect_err("a dye of another count is refused");
+            assert_eq!(refusal, format!("passive_scalar yielded {yielded} values for 12 interior cells"));
+        }
+    }
+}
+
 /// seed a tile's passive scalar from the concentrations `chi_ic` of a grid of `n` cells, axis 0
 /// fastest: cell by cell, the tile's local cell maps to the grid's cell (`tile_lo` + local
 /// offset) and the conserved dye is rho * chi, the concentration narrowed once to the field
@@ -7116,13 +7146,7 @@ macro_rules! build_and_run_hydro {
             let lo: Vec<isize> = interior.spaces.iter().map(|s| s.lo).collect();
             let ns: Vec<usize> = interior.spaces.iter().map(|s| (s.hi - s.lo) as usize).collect();
             let n_total: usize = ns.iter().product();
-            if cfg.chi_ic.len() != n_total {
-                return Err(format!(
-                    "passive_scalar yielded {} values for {} interior cells",
-                    cfg.chi_ic.len(),
-                    n_total
-                ));
-            }
+            check_whole_grid_dye(&cfg.chi_ic, n_total)?;
             {
                 let cons_chi = sim.fields.cons.chi_field().expect("cons chi");
                 let prim_chi = sim.fields.prim.chi_field().expect("prim chi");
@@ -8227,6 +8251,8 @@ macro_rules! build_and_run_hydro_decomposed_refined {
         if prims.len() != total {
             return Err(format!("prim_gen yielded {} cells, expected {total}", prims.len()));
         }
+        // the dye spans the root grid in the order of the rows; each tile reads its own cells
+        check_whole_grid_dye(&cfg.chi_ic, total)?;
         let partition = tile_partition(n, cfg)?;
         let counts = partition.counts();
         let dx: [f64; $d] = std::array::from_fn(|ax| cfg.dx[ax]);
@@ -8679,12 +8705,7 @@ macro_rules! build_and_run_hydro_decomposed {
         }
         // the dye IC (when present) spans the whole global grid in the same axis-0-fastest order
         // as the prims; each tile reads its own sub-box out of it below.
-        if !cfg.chi_ic.is_empty() && cfg.chi_ic.len() != total {
-            return Err(format!(
-                "passive_scalar yielded {} dye values, expected {total}",
-                cfg.chi_ic.len()
-            ));
-        }
+        check_whole_grid_dye(&cfg.chi_ic, total)?;
         // choose the tile grid (product == n_gpus), validate even divisibility.
         let partition = tile_partition(n, cfg)?;
         let counts = partition.counts();
@@ -9734,12 +9755,7 @@ macro_rules! build_and_run_iso_decomposed {
         if prims.len() != total {
             return Err(format!("prim_gen yielded {} cells, expected {total}", prims.len()));
         }
-        if !cfg.chi_ic.is_empty() && cfg.chi_ic.len() != total {
-            return Err(format!(
-                "passive_scalar yielded {} values for {total} interior cells",
-                cfg.chi_ic.len()
-            ));
-        }
+        check_whole_grid_dye(&cfg.chi_ic, total)?;
         let partition = tile_partition(n, cfg)?;
         let counts = partition.counts();
         let ntiles: usize = counts.iter().product();
@@ -9923,12 +9939,7 @@ macro_rules! build_and_run_iso {
         let sim = if !cfg.dyed() {
             sim
         } else {
-            if cfg.chi_ic.len() != total {
-                return Err(format!(
-                    "passive_scalar yielded {} values for {total} interior cells",
-                    cfg.chi_ic.len()
-                ));
-            }
+            check_whole_grid_dye(&cfg.chi_ic, total)?;
             let sim = sim
                 .with_passive_scalar()
                 .map_err(|e| format!("passive-scalar allocation: {e:?}"))?;
@@ -10964,9 +10975,7 @@ macro_rules! gas_tile {
             })
             .build();
         // the dye of a dyed run, each cell's concentration read at its global index
-        if !cfg.chi_ic.is_empty() && cfg.chi_ic.len() != total {
-            return Err(format!("passive_scalar yielded {} values for {total} interior cells", cfg.chi_ic.len()));
-        }
+        check_whole_grid_dye(&cfg.chi_ic, total)?;
         let sim = with_tile_dye!(sim, cfg, tile_lo, n, flat);
         let settings = KernelSettings::of(cfg, <$regime as Regime<$sc, $d>>::SPEC);
         let kernels = gas_kernels(sim.substrate(), &settings, LevelRole::Root)?;
@@ -14034,9 +14043,7 @@ fn refined_layout<const D: usize>(cfg: &Config, launch: &WorkerLaunch, cells: us
     if cells != total {
         return Err(format!("prim_gen yielded {cells} cells, expected {total}"));
     }
-    if !cfg.chi_ic.is_empty() && cfg.chi_ic.len() != total {
-        return Err(format!("passive_scalar yielded {} values for {total} interior cells", cfg.chi_ic.len()));
-    }
+    check_whole_grid_dye(&cfg.chi_ic, total)?;
     let partition = tile_partition(n, cfg)?;
     let n_root = partition.n_tiles();
     if launch.owner.len() != n_root {
@@ -15370,9 +15377,7 @@ fn run_worker_process(
     if owned.is_none() && prims.len() != total {
         return Err(format!("prim_gen yielded {} cells, expected {total}", prims.len()));
     }
-    if !cfg.chi_ic.is_empty() && cfg.chi_ic.len() != total {
-        return Err(format!("passive_scalar yielded {} values for {total} interior cells", cfg.chi_ic.len()));
-    }
+    check_whole_grid_dye(&cfg.chi_ic, total)?;
     let build_clock = std::time::Instant::now();
     let partition = tile_partition(n, cfg)?;
     let counts = partition.counts();
