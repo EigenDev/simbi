@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/symbi",
+    "crates/symbi-admission",
     "crates/symbi-algebra",
     "crates/symbi-carrier",
     "crates/symbi-geometry",

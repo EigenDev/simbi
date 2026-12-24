@@ -18,7 +18,6 @@
 //                         a=..., adot=...)
 // =============================================================================
 
-mod admission;
 mod afterglow;
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -13020,14 +13019,14 @@ fn validate_config_checks(cfg: &Config) -> Result<(), String> {
     // axis face fails before a queue slot is spent.
     validate_axis_boundaries(cfg)?;
     validate_spherical_origin(cfg)?;
-    admission::check_horizon_containment(
+    symbi_admission::check_horizon_containment(
         &cfg.spacetime,
         cfg.schwarzschild_mass,
         cfg.kerr_spin,
         &cfg.coord_system,
         cfg.x_lo[0],
     )?;
-    admission::check_excision_request(
+    symbi_admission::check_excision_request(
         cfg.excision_radius,
         &cfg.spacetime,
         &cfg.coord_system,

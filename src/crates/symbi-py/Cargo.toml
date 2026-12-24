@@ -18,6 +18,7 @@ cuda = ["gpu", "symbi/cuda"]
 hip = ["gpu", "symbi/hip"]
 
 [dependencies]
+symbi-admission = { path = "../symbi-admission" }
 symbi = { path = "../symbi" }
 symbi-sim = { path = "../symbi-sim" }
 symbi-fabric = { path = "../symbi-fabric" }

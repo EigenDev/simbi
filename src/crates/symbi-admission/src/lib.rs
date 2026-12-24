@@ -1,5 +1,5 @@
 // =============================================================================
-// admission.rs
+// lib.rs
 //
 // spacetime admission rules of a configured run, stated over plain values:
 // - check_horizon_containment: the mass and the spin describe a horizon, and
@@ -10,22 +10,16 @@
 // each returns Ok(()) or the refusal text the caller reports.
 //
 // usage:
-//   admission::check_horizon_containment(spacetime, mass, spin, coords, r_min)?;
-//   admission::check_excision_request(
+//   symbi_admission::check_horizon_containment(spacetime, mass, spin, coords, r_min)?;
+//   symbi_admission::check_excision_request(
 //       r_exc, spacetime, coords, dims, mass, spin, refined, &regions, n_gpus,
 //   )?;
 // =============================================================================
 
-/// the outer horizon r_+ containment gate for a GR accretion run. a well-posed
-/// accretion-rate certificate needs the innermost flux surface to be causally one-way;
-/// the domain's inner radius must sit on the correct side of the horizon for the chart:
-///   schwarzschild  singular at r_+ = 2M (lapse -> 0)  -> r_min > r_+   (stay outside)
-///   schwarzschild_ks  horizon-penetrating, r_+ = 2M      -> r_min < r_+   (swallow it)
-///   kerr_ks           horizon-penetrating, r_+ = M + sqrt(M^2 - a^2)  -> r_min < r_+
-/// the gate is a radial (spherical/cylindrical) condition; the cartesian equatorial
-/// slice places the origin inside the box, a containment condition on the box bounds,
-/// so it is left to those bounds. flat minkowski has no horizon.
-pub(super) fn check_horizon_containment(
+/// validate mass and spin before checking the inner grid radius.
+/// the singular spherical Schwarzschild chart requires r_min > 2M.
+/// a Kerr-Schild grid may cross the horizon or lie entirely outside it.
+pub fn check_horizon_containment(
     spacetime: &str,
     mass: f64,
     spin: f64,
@@ -83,13 +77,10 @@ pub(super) fn check_horizon_containment(
     Ok(())
 }
 
-/// the excision-request gate: a positive excision radius is only meaningful on a
-/// baked combination — the 2d or 3d cartesian kerr-schild chart with the sphere strictly
-/// inside the horizon r_+ = 2M (excising exterior gas would delete causally connected
-/// flow) and strictly above the metric-guard radius M/2 (below it the metric is frozen
-/// and the fill would read constant-metric cells as if they were physical). refinement
-/// and multi-gpu paths do not carry the excision pass.
-pub(super) fn check_excision_request(
+/// a positive excision radius requires a Kerr-Schild chart on a 3D
+/// cartesian box or a 1D or 2D spherical grid. it must lie strictly between
+/// M/2 and the outer horizon. each refined patch must clear the excised region.
+pub fn check_excision_request(
     excision_radius: f64,
     spacetime: &str,
     coord_system: &str,
@@ -168,8 +159,7 @@ pub(super) fn check_excision_request(
         // excised region would evolve its copy of those cells and restrict them back
         // over the fill. the excised spheroid spans +-sqrt(r^2 + a^2) equatorially
         // and +-r on the spin axis; reject any refinement region whose box intersects
-        // it, with one root cell of margin so a box that merely abuts the surface is
-        // rejected too.
+        // it, including a box that touches its boundary.
         let semi_xy = (excision_radius * excision_radius + spin * spin).sqrt();
         for region in refinement_regions {
             if region.len() < 2 * dims {

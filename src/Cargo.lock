@@ -1424,6 +1424,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "symbi-admission"
+version = "0.1.0"
+
+[[package]]
 name = "symbi-afterglow"
 version = "0.1.0"
 dependencies = [
@@ -1600,6 +1604,7 @@ version = "0.1.0"
 dependencies = [
  "pyo3",
  "symbi",
+ "symbi-admission",
  "symbi-afterglow",
  "symbi-algebra",
  "symbi-display",
