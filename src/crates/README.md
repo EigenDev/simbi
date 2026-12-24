@@ -99,6 +99,7 @@ compilation. The kernels generated at build time use the same machinery.
 
 | Crate | What's in it |
 | --- | --- |
+| `symbi-seed` | Placement of generated initial values on cells, faces, and the tiles a worker holds. No dependencies. |
 | `symbi-sim` | Simulation state, shared stepping routines, and checkpoints. |
 | `symbi-refinement` | Fixed mesh refinement and conservative level transfer. |
 | `symbi` | The builder and evolution driver. |

@@ -1,0 +1,8 @@
+[package]
+name = "symbi-seed"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true

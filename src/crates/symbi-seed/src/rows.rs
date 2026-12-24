@@ -1,5 +1,5 @@
 // =============================================================================
-// seed/rows.rs
+// rows.rs
 //
 // the initial values a launched worker holds for the tiles it owns, by
 // whole-grid tile number. a tile's primitive rows lie end to end in generator
@@ -26,7 +26,7 @@ use super::magnetic::{staggered_shape, tile_face_buffer};
 /// the initial primitive rows of the tiles one worker holds, each tile's rows end to end in
 /// the generator order (axis 0 fastest) over the tile's own cells
 #[derive(Default)]
-pub(crate) struct OwnedRows {
+pub struct OwnedRows {
     width: usize,
     /// by whole-grid tile number: the tile's cells per axis and its rows
     tiles: std::collections::HashMap<usize, (Vec<usize>, Vec<f64>)>,
@@ -43,14 +43,14 @@ pub(crate) struct OwnedRows {
 
 impl OwnedRows {
     /// the one row a resumed worker holds, standing in every cell of its tiles
-    pub(crate) fn standing(row: Vec<f64>) -> Self {
+    pub fn standing(row: Vec<f64>) -> Self {
         Self { width: row.len(), standing: Some(row), ..Self::default() }
     }
 
     /// take the rows of tile `flat` of `shape` cells per axis, `width` values a row. the rows
     /// number the tile's cells and share the width of the rows already held; a tile's values
     /// of another count or width are refused with the counts
-    pub(crate) fn hold_rows(&mut self, flat: usize, shape: &[usize], width: usize, rows: Vec<f64>) -> Result<(), String> {
+    pub fn hold_rows(&mut self, flat: usize, shape: &[usize], width: usize, rows: Vec<f64>) -> Result<(), String> {
         let cells = shape.iter().product::<usize>();
         let expected = cells * width;
         if width == 0 || rows.len() != expected || (self.width != 0 && self.width != width) {
@@ -62,22 +62,22 @@ impl OwnedRows {
     }
 
     /// take the three magnetic components evaluated over tile `flat`
-    pub(crate) fn hold_magnetic(&mut self, flat: usize, components: Vec<Vec<f64>>) {
+    pub fn hold_magnetic(&mut self, flat: usize, components: Vec<Vec<f64>>) {
         self.magnetic.insert(flat, components);
     }
 
     /// the values in one row
-    pub(crate) fn width(&self) -> usize {
+    pub fn width(&self) -> usize {
         self.width
     }
 
     /// the rows of each held tile, end to end
-    pub(crate) fn tile_rows(&self) -> impl Iterator<Item = &[f64]> {
+    pub fn tile_rows(&self) -> impl Iterator<Item = &[f64]> {
         self.tiles.values().map(|(_, rows)| rows.as_slice())
     }
 
     /// the row of the cell at interior index `idx` of tile `flat`
-    pub(crate) fn row<const D: usize>(&self, flat: usize, idx: &[isize; D]) -> &[f64] {
+    pub fn row<const D: usize>(&self, flat: usize, idx: &[isize; D]) -> &[f64] {
         if let Some(row) = &self.standing {
             return row;
         }
@@ -88,7 +88,7 @@ impl OwnedRows {
     }
 
     /// the cells whose rows are held
-    pub(crate) fn cells(&self) -> usize {
+    pub fn cells(&self) -> usize {
         if self.standing.is_some() {
             return 1;
         }
@@ -96,7 +96,7 @@ impl OwnedRows {
     }
 
     /// one held row, the rows all being one width
-    pub(crate) fn any_row(&self) -> Vec<f64> {
+    pub fn any_row(&self) -> Vec<f64> {
         if let Some(row) = &self.standing {
             return row.clone();
         }
@@ -109,7 +109,7 @@ impl OwnedRows {
 /// tile's own points: the values the worker evaluated for the tile, or the tile's part of
 /// the whole grid's buffers. a face two tiles share carries one global index, so both hold
 /// one value
-pub(crate) fn tile_magnetic<'a, const D: usize>(
+pub fn tile_magnetic<'a, const D: usize>(
     owned: Option<&'a OwnedRows>,
     bufs: &[Vec<f64>],
     flat: usize,

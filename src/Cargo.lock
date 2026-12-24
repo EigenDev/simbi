@@ -1617,6 +1617,7 @@ dependencies = [
  "symbi-hydro",
  "symbi-ib",
  "symbi-io",
+ "symbi-seed",
  "symbi-sim",
  "symbi-source-compile",
 ]
@@ -1639,6 +1640,10 @@ dependencies = [
  "symbi-substrate",
  "symbi-xpu",
 ]
+
+[[package]]
+name = "symbi-seed"
+version = "0.1.0"
 
 [[package]]
 name = "symbi-sim"

@@ -1,5 +1,5 @@
 // =============================================================================
-// seed/magnetic.rs
+// magnetic.rs
 //
 // placement of the three magnetic generators on a box of cells. a generator
 // along a grid axis holds its component on the faces across that axis, one
@@ -20,7 +20,7 @@ use super::global_lin;
 
 /// the points of magnetic component `component` over a box of `cells` cells per axis: one
 /// more along the component's own axis where that axis is a grid axis
-pub(crate) fn staggered_shape(component: usize, cells: &[usize]) -> Vec<usize> {
+pub fn staggered_shape(component: usize, cells: &[usize]) -> Vec<usize> {
     cells.iter().enumerate().map(|(ax, &count)| count + usize::from(ax == component)).collect()
 }
 
@@ -30,7 +30,7 @@ pub(crate) fn staggered_shape(component: usize, cells: &[usize]) -> Vec<usize> {
 /// conserved state carries the magnetic terms exactly (the flat path's zero-seed +
 /// bcell-from-bface heal applies a euclidean energy patch that is wrong under a metric, and
 /// never installs the -(v.B) B_i momentum block).
-pub(crate) fn face_avg_cell_b<const D: usize, T>(faces: &[T], k: usize, idx: [isize; D], n: [usize; D]) -> T
+pub fn face_avg_cell_b<const D: usize, T>(faces: &[T], k: usize, idx: [isize; D], n: [usize; D]) -> T
 where
     T: Copy + From<f32> + std::ops::Add<Output = T> + std::ops::Mul<Output = T>,
 {
@@ -58,7 +58,7 @@ where
 /// domain is `m` extended +1 on `d`, offset `tile_lo` cells into the global grid. the shared internal face (a tile's hi-`d` face == its
 /// neighbor's lo-`d` face) maps to the same global index in both tiles, so both seed it
 /// identically -- the CT normal-face consistency the decomposition requires, by construction.
-pub(crate) fn tile_face_buffer<const D: usize, T: Copy>(
+pub fn tile_face_buffer<const D: usize, T: Copy>(
     global: &[T],
     n: [usize; D],
     m: [usize; D],
@@ -92,7 +92,7 @@ pub(crate) fn tile_face_buffer<const D: usize, T: Copy>(
 
 /// the magnetic vector of a cell in physical component order from the cell's value of each
 /// generator: the value of generator `k` is component `components[k]`
-pub(crate) fn cell_field<T: Copy>(components: [usize; 3], generated: [T; 3]) -> [T; 3] {
+pub fn cell_field<T: Copy>(components: [usize; 3], generated: [T; 3]) -> [T; 3] {
     let mut field = generated;
     for (source, &component) in components.iter().enumerate() {
         field[component] = generated[source];
@@ -106,7 +106,7 @@ pub(crate) fn cell_field<T: Copy>(components: [usize; 3], generated: [T; 3]) -> 
 /// generator out of the grid. a tile reading the whole grid's generators passes its own first
 /// cell and the whole grid's cells; the whole grid, and a tile holding generators evaluated
 /// over its own cells alone, pass a zero first cell and their own cells
-pub(crate) fn cell_magnetic<const D: usize>(components: [usize; 3], magnetic: &[Vec<f64>], lo: &[usize; D], idx: [isize; D], extent: [usize; D]) -> [f64; 3] {
+pub fn cell_magnetic<const D: usize>(components: [usize; 3], magnetic: &[Vec<f64>], lo: &[usize; D], idx: [isize; D], extent: [usize; D]) -> [f64; 3] {
     let at: [isize; D] = std::array::from_fn(|ax| lo[ax] as isize + idx[ax]);
     cell_field(
         components,
@@ -317,28 +317,5 @@ mod cell_placement_tests {
         check(LINE);
         check(PLANE);
         check(VOLUME);
-    }
-}
-
-#[cfg(test)]
-mod magnetic_component_tests {
-    use super::cell_field;
-    use symbi_sim::state::{CylPlane, cyl_plane_axes, magnetic_source_components};
-
-    /// the generators of the (r, z) plane, radial faces, axial faces and the cell-centered
-    /// azimuthal field, land in the cell vector (B_r, B_phi, B_z); every other grid keeps the
-    /// generator order
-    #[test]
-    fn the_axial_faces_of_the_rz_plane_are_the_third_cell_component() {
-        let rz = magnetic_source_components(&cyl_plane_axes::<2>(CylPlane::Rz));
-        assert_eq!(rz, [0, 2, 1]);
-        assert_eq!(cell_field(rz, [1.0, 2.0, 3.0]), [1.0, 3.0, 2.0]);
-        let rphi = magnetic_source_components(&cyl_plane_axes::<2>(CylPlane::RPhi));
-        assert_eq!(rphi, [0, 1, 2]);
-        assert_eq!(cell_field(rphi, [1.0, 2.0, 3.0]), [1.0, 2.0, 3.0]);
-        for plane in [CylPlane::Rz, CylPlane::RPhi] {
-            assert_eq!(magnetic_source_components(&cyl_plane_axes::<1>(plane)), [0, 1, 2]);
-            assert_eq!(magnetic_source_components(&cyl_plane_axes::<3>(plane)), [0, 1, 2]);
-        }
     }
 }

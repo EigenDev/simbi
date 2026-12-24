@@ -19,11 +19,10 @@
 // =============================================================================
 
 mod afterglow;
-mod seed;
 
-use crate::seed::global_lin;
-use crate::seed::magnetic::{cell_field, cell_magnetic, face_avg_cell_b, staggered_shape, tile_face_buffer};
-use crate::seed::rows::{OwnedRows, tile_magnetic};
+use symbi_seed::global_lin;
+use symbi_seed::magnetic::{cell_field, cell_magnetic, face_avg_cell_b, staggered_shape, tile_face_buffer};
+use symbi_seed::rows::{OwnedRows, tile_magnetic};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
@@ -2338,6 +2337,29 @@ fn magnetic_components<const D: usize>(cfg: &Config) -> [usize; 3] {
         std::array::from_fn(|axis| axis)
     };
     symbi_sim::state::magnetic_source_components(&axes)
+}
+
+#[cfg(test)]
+mod magnetic_component_tests {
+    use super::cell_field;
+    use symbi_sim::state::{CylPlane, cyl_plane_axes, magnetic_source_components};
+
+    /// the generators of the (r, z) plane, radial faces, axial faces and the cell-centered
+    /// azimuthal field, land in the cell vector (B_r, B_phi, B_z); every other grid keeps the
+    /// generator order
+    #[test]
+    fn the_axial_faces_of_the_rz_plane_are_the_third_cell_component() {
+        let rz = magnetic_source_components(&cyl_plane_axes::<2>(CylPlane::Rz));
+        assert_eq!(rz, [0, 2, 1]);
+        assert_eq!(cell_field(rz, [1.0, 2.0, 3.0]), [1.0, 3.0, 2.0]);
+        let rphi = magnetic_source_components(&cyl_plane_axes::<2>(CylPlane::RPhi));
+        assert_eq!(rphi, [0, 1, 2]);
+        assert_eq!(cell_field(rphi, [1.0, 2.0, 3.0]), [1.0, 2.0, 3.0]);
+        for plane in [CylPlane::Rz, CylPlane::RPhi] {
+            assert_eq!(magnetic_source_components(&cyl_plane_axes::<1>(plane)), [0, 1, 2]);
+            assert_eq!(magnetic_source_components(&cyl_plane_axes::<3>(plane)), [0, 1, 2]);
+        }
+    }
 }
 
 /// the rows and, for a magnetized run, the magnetic points of the tiles in `boxes`, asked of
