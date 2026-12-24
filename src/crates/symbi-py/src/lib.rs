@@ -7664,8 +7664,8 @@ macro_rules! tiled_equilibrium {
 /// the regime-agnostic decomposed run loop: evolve N pre-built tiles in
 /// lockstep with the universal `PeerCopy` transport (real peer where a link exists, staged over
 /// managed memory otherwise -- so the same code runs on one card with `--ngpus 2` and on a node
-/// with `--ngpus 8`, no machine-specific branch), gathering into `global` for output through the
-/// existing single-grid checkpoint writer. every regime's decomposed build feeds this one loop;
+/// with `--ngpus 8`, no machine-specific branch), each checkpoint streaming the tiles' owned
+/// blocks into the global grid's datasets. every regime's decomposed build feeds this one loop;
 /// adding a regime is just a tile-build. the checkpoint cadence is the linear `checkpoint_interval`.
 fn run_decomposed_loop<R, const D: usize, const DOF: usize, M, E, S, Mem, K>(
     cfg: &Config,
@@ -8724,8 +8724,6 @@ macro_rules! build_and_run_hydro_decomposed_refined {
             symbi::sim::refinement::prime_decomposed_levels(&mut tiles, counts, &devices, &seed_transport)?;
         }
 
-        // the full-size output hierarchy (root + the full region): gather scatters each level's tile
-        // interiors into it. lives on device 0 (touched only at output).
         let offsets = tile_offsets(&partition);
         let grid = decomposed_grid::<$d>(cfg, tiles[0].levels[0].state.geom.ng);
         // the population seeds once from the whole seeded hierarchy, as the single hierarchy seeds
@@ -8938,8 +8936,8 @@ macro_rules! build_and_run_magnetized_decomposed_refined {
 
 /// the multi-gpu (gpus>1) hydro path. decompose the domain into
 /// `cfg.n_gpus` tiles, bind each tile to a device, evolve them in lockstep with halo exchange
-/// (`decomp::evolve_decomposed`), and for output gather the tiles into one
-/// full-size sim written by the existing single-grid checkpoint path. the scope is single-level
+/// (`decomp::evolve_decomposed`), and for output stream each tile's owned block into the global
+/// grid's datasets. the scope is single-level
 /// hydro: refinement uses the decomposed-hierarchy path above; immersed bodies / user sources are
 /// wired. checkpoint cadence is the linear `checkpoint_interval`; the log cadence + live display
 /// are single-grid only. the correctness contract is decomposed == monolithic.
@@ -9055,8 +9053,6 @@ macro_rules! build_and_run_hydro_decomposed {
             tiles.push(built);
         }
 
-        // one full-size sim as the output view: the gather scatters tile interiors into it and
-        // the existing writer serializes it. lives on device 0 (it is only touched at output).
         let offsets = tile_offsets(&partition);
         let grid = decomposed_grid::<$d>(cfg, tiles[0].0.geom.ng);
         // the tracer population seeds once from the whole-grid density and splits across the
@@ -9072,15 +9068,13 @@ macro_rules! build_and_run_hydro_decomposed {
             .allocate()
             .map_err(|e| format!("global output sim allocate: {e:?}"))?
             .set_initial_indexed(|idx, _x| {
-                // seed the full IC (gather overwrites the interior each checkpoint); local idx
-                // is the global cell for the full-size grid.
+                // the whole grid's cell is its own row
                 let row = &prims[global_lin::<$d>(&[0; $d], &idx, &n)];
                 Prim::adiabatic(Density(row[0]), Tensor::new(std::array::from_fn(|k| row[1 + k])), Pressure(row[1 + $dof]))
             })
             .build();
-        // the gather copies each tile's dye into this output view (data_fields includes chi), so
-        // the destination slot must exist; the interior is overwritten every checkpoint, so it is
-        // allocated but not seeded here.
+        // a dyed run's whole-grid state holds the dye slot, allocated and left unseeded: of the
+        // fields the apportionment reads the conserved density alone
         let mut global = if !cfg.dyed() {
             global
         } else {
@@ -9091,27 +9085,20 @@ macro_rules! build_and_run_hydro_decomposed {
 
         // lagrangian tracers: seed the population once from the global density (the monolithic
         // seeding) and split it across the tiles by initial position, so a decomposed run starts
-        // from the identical particles a single-grid run would. the output view carries an empty
-        // set the checkpoint gather refills from the tiles each write.
-        if cfg.n_tracers > 0 {
-            let per_tile = partition_configured_tracers(&global, cfg, &partition);
-            let order = configured_ito_order(cfg)?;
-            for ((tile, _), set) in tiles.iter_mut().zip(per_tile) {
-                attach_tracer_set(tile, set, order)?;
-            }
-            match order {
-                Some(order) => {
-                    global.continuous_tracers = Some(
-                        symbi_sim::tracers::ContinuousTracerSet::allocate(0, order)
-                            .map_err(|detail| format!("continuous tracer output: {detail}"))?,
-                    );
-                }
-                None => global.tracers = Some(symbi_sim::tracers::TracerSet::default()),
-            }
+        // from the identical particles a single-grid run would.
+        let per_tile = partition_configured_tracers(&global, cfg, &partition);
+        let order = configured_ito_order(cfg)?;
+        for ((tile, _), set) in tiles.iter_mut().zip(per_tile) {
+            attach_tracer_set(tile, set, order)?;
         }
-
-        // hand the built tiles + output sim to the regime-agnostic decomposed loop (evolve +
-        // gather + checkpoint, universal transport). every regime shares this loop.
+        // an ito run allocates its empty continuous set on the whole-grid state, and a failed
+        // allocation refuses the run here
+        if let Some(order) = order {
+            global.continuous_tracers = Some(
+                symbi_sim::tracers::ContinuousTracerSet::allocate(0, order)
+                    .map_err(|detail| format!("continuous tracer output: {detail}"))?,
+            );
+        }
         }
         let residuals = tiled_equilibrium!(tiles, cfg, counts, $d);
         // the declared perturbation over the target, as the single grid lays it after the target
@@ -9776,9 +9763,6 @@ macro_rules! build_and_run_magnetized_decomposed_flat {
             tiles.push(built);
         }
 
-        // the full-size output view: gather scatters tile interiors (cells + cell B) and faces into
-        // it each checkpoint; seed the faces so `bface_initialized` is set (the gather overwrites
-        // the interior). lives on device 0 (touched only at output).
         let offsets = tile_offsets(&partition);
         let grid = decomposed_grid::<$d>(cfg, tiles[0].0.geom.ng);
         // the tracer population seeds once from the whole-grid density and splits across the
@@ -9800,21 +9784,18 @@ macro_rules! build_and_run_magnetized_decomposed_flat {
             .seed_faces_indexed(&bufs[0..$d])
             .build();
 
-        if cfg.n_tracers > 0 {
-            let per_tile = partition_configured_tracers(&global, cfg, &partition);
-            let order = configured_ito_order(cfg)?;
-            for ((tile, _), set) in tiles.iter_mut().zip(per_tile) {
-                attach_tracer_set(tile, set, order)?;
-            }
-            match order {
-                Some(order) => {
-                    global.continuous_tracers = Some(
-                        symbi_sim::tracers::ContinuousTracerSet::allocate(0, order)
-                            .map_err(|detail| format!("continuous tracer output: {detail}"))?,
-                    );
-                }
-                None => global.tracers = Some(symbi_sim::tracers::TracerSet::default()),
-            }
+        let per_tile = partition_configured_tracers(&global, cfg, &partition);
+        let order = configured_ito_order(cfg)?;
+        for ((tile, _), set) in tiles.iter_mut().zip(per_tile) {
+            attach_tracer_set(tile, set, order)?;
+        }
+        // an ito run allocates its empty continuous set on the whole-grid state, and a failed
+        // allocation refuses the run here
+        if let Some(order) = order {
+            global.continuous_tracers = Some(
+                symbi_sim::tracers::ContinuousTracerSet::allocate(0, order)
+                    .map_err(|detail| format!("continuous tracer output: {detail}"))?,
+            );
         }
         }
         run_decomposed_loop(cfg, tiles, offsets, grid, counts, None)
@@ -9822,15 +9803,9 @@ macro_rules! build_and_run_magnetized_decomposed_flat {
 }
 
 /// the multi-gpu (gpus>1) adiabatic MHD path: the MHD analog of `build_and_run_hydro_decomposed`.
-/// decompose the domain into `cfg.n_gpus` tiles, bind each to a device, and evolve them in lockstep
-/// with the staggered-CT halo exchange (`decomp::evolve_decomposed`, which holds
-/// `decomposed == monolithic` to round-off with div(B) exact). cell state seeds `MhdPrim` from the
-/// global prim rows; the staggered face B seeds each tile from its slice of the global
-/// `staggered_bfields` (`tile_face_buffer`), so the shared internal face is identical in both
-/// neighbors by construction. output gathers cell fields + cell B (`gather_interiors`) and the
-/// staggered faces (`gather_faces`) into one global sim written by the existing checkpoint path.
-/// single-level only: refinement with gpus>1 is refused; immersed bodies attach per tile at
-/// their global positions.
+/// a refined run builds tile hierarchies and a single-level run the tiles of
+/// `build_and_run_magnetized_decomposed_flat`. this builder states the adiabatic decisions: the
+/// configured eos and the primitive with its pressure slot
 macro_rules! build_and_run_mhd_decomposed {
     ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty) => {{
         let cfg: &Config = $cfg;
@@ -9857,9 +9832,10 @@ macro_rules! build_and_run_mhd_decomposed {
     }};
 }
 
-/// the multi-gpu (gpus>1) isothermal MHD path: identical tiling/face-seeding/gather to the
-/// adiabatic decomposed macro, but the iso primitive has no pressure slot (`IsoModel` zst) and the
-/// eos closure is `p = cs^2 rho`. single-level only.
+/// the multi-gpu (gpus>1) isothermal MHD path: the adiabatic builder's two branches under the
+/// isothermal decisions. the primitive has no pressure slot (`IsoModel` zst), the eos closure is
+/// `p = cs^2 rho`, and a locally isothermal run installs cs^2 on each tile, on each level under
+/// refinement
 macro_rules! build_and_run_imhd_decomposed {
     ($cfg:expr, $prims:expr, $bufs:expr, $d:literal, $geom:expr, $geom_ty:ty) => {{
         let cfg: &Config = $cfg;
@@ -10076,9 +10052,9 @@ macro_rules! imhd_dispatch {
 }
 
 /// the multi-gpu (gpus>1) isothermal path: the iso sibling of `build_and_run_hydro_decomposed!`.
-/// builds N iso tiles + a global output sim and hands them to the shared `run_decomposed_loop`
-/// (universal transport). the scope is globally isothermal (uniform cs); locally-isothermal cs(x)
-/// needs per-tile cs^2 setup and is refused. same non-AMR / no-bodies / no-source scope.
+/// a refined run builds tile hierarchies; a single-level run builds N iso tiles, each with its
+/// bodies, dye, clock and locally isothermal cs^2, and hands them to the shared
+/// `run_decomposed_loop` (universal transport)
 macro_rules! build_and_run_iso_decomposed {
     ($cfg:expr, $prims:expr, $d:literal, $dof:literal, $geom:expr, $geom_ty:ty) => {{
         use symbi::sim::decomp::unflatten;
