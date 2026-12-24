@@ -15986,9 +15986,12 @@ fn run_worker_process(
             )
         }};
     }
-    macro_rules! nmhd_tiles {
-        ($geom:expr, $geom_ty:ty) => {{
-            type Sim = SimDefaultGeneric<NewtonianMhd, $d, 3, $geom_ty, EosSelect<f64>>;
+    // the tiles of a magnetized adiabatic gas this worker holds and the session over them. the
+    // regime is `$regime`; `$density` gives the conserved density of the whole grid's row at a
+    // container address, the weight that apportions the tracer population
+    macro_rules! magnetized_gas_tiles {
+        ($geom:expr, $geom_ty:ty, $regime:expr, $regime_ty:ty, $density:expr) => {{
+            type Sim = SimDefaultGeneric<$regime_ty, $d, 3, $geom_ty, EosSelect<f64>>;
             if owned.is_none() && bufs.len() < 3 {
                 return Err(format!("mhd needs 3 staggered b-field generators, got {}", bufs.len()));
             }
@@ -16002,7 +16005,7 @@ fn run_worker_process(
                 // the tile's own magnetic points: a face it shares with a neighbor carries one
                 // global index, so both tiles hold one value
                 let magnetic = tile_magnetic::<$d>(owned, bufs, flat, n, m, tile_lo);
-                let sim = Sim::build(NewtonianMhd, host_eos(cfg), $geom)
+                let sim = Sim::build($regime, host_eos(cfg), $geom)
                     .placed(&whole, &tile)
                     .cfl(cfg.cfl)
                     .timestepping(cfg.timestepping)
@@ -16027,14 +16030,14 @@ fn run_worker_process(
                 let sim = if !carries_bodies(cfg) { sim } else { attach_bodies_and_shapes!(sim, cfg, $d) };
                 // the numerics, sources, driven boundaries and gradient walls the single grid
                 // installs, each tile evaluating them at the whole grid's coordinates of its cells
-                let settings = KernelSettings::of(cfg, <NewtonianMhd as Regime<f64, $d>>::SPEC);
+                let settings = KernelSettings::of(cfg, <$regime_ty as Regime<f64, $d>>::SPEC);
                 let sub = mhd_kernels(sim.substrate(), &settings, LevelRole::Root).map_err(|e| format!("tile {flat}: {e}"))?;
                 tiles.push((sim, sub));
             }
-            // the tracer population is the single grid's: the whole grid's densities, which this
-            // regime conserves as stated, apportion it, and each tile constructs its own share
+            // the tracer population is the single grid's: the conserved densities of the whole
+            // grid's rows apportion it, and each tile constructs its own share
             if cfg.seeds_tracers() {
-                let mut per_tile = own_tracers!(tiles);
+                let mut per_tile = own_tracers!(tiles, $density);
                 let order = configured_ito_order(cfg)?;
                 for ((sim, _), &flat) in tiles.iter_mut().zip(&mine) {
                     attach_tracer_set(sim, std::mem::take(&mut per_tile[flat]), order)?;
@@ -16060,91 +16063,29 @@ fn run_worker_process(
                 }
             };
             let floors = agreed_floors(&tiles, cfg.excision_radius);
-            session_over!(NewtonianMhd, 3, tiles, None, None, agreed.map(|seed| (seed, &write as &dyn Fn(&Sim, usize, &OwnedRows), &floors as &dyn Fn(_, f64, f64) -> _)))
+            session_over!($regime_ty, 3, tiles, None, None, agreed.map(|seed| (seed, &write as &dyn Fn(&Sim, usize, &OwnedRows), &floors as &dyn Fn(_, f64, f64) -> _)))
         }};
     }
+    // newtonian mhd conserves the density its rows state
+    macro_rules! nmhd_tiles {
+        ($geom:expr, $geom_ty:ty) => {
+            magnetized_gas_tiles!($geom, $geom_ty, NewtonianMhd, NewtonianMhd, |address: usize| prims[address][0])
+        };
+    }
+    // relativistic mhd conserves the stated density times the lorentz factor of the row's
+    // velocity whatever the field: the density of the regime's own conversion of the row, taken
+    // at zero field
     macro_rules! rmhd_tiles {
-        ($geom:expr, $geom_ty:ty) => {{
-            type Sim = SimDefaultGeneric<Rmhd, $d, 3, $geom_ty, EosSelect<f64>>;
-            if owned.is_none() && bufs.len() < 3 {
-                return Err(format!("mhd needs 3 staggered b-field generators, got {}", bufs.len()));
-            }
-            let mut tiles = Vec::with_capacity(mine.len());
-            for &flat in &mine {
-                let tc = unflatten(flat, counts);
-                // the tile's place on the whole grid, its pole faces on a polar seam made cuts
-                let mut tile = whole.place(&partition, tc);
-                tile.boundaries = seam_faces_as_cuts(tile.boundaries.clone(), seam.as_ref());
-                let (tile_lo, m) = (tile.offset, tile.cells);
-                // the tile's own magnetic points: a face it shares with a neighbor carries one
-                // global index, so both tiles hold one value
-                let magnetic = tile_magnetic::<$d>(owned, bufs, flat, n, m, tile_lo);
-                let sim = Sim::build(Rmhd, host_eos(cfg), $geom)
-                    .placed(&whole, &tile)
-                    .cfl(cfg.cfl)
-                    .timestepping(cfg.timestepping)
-                    .cyl_plane(cfg.cyl_plane)
-                    .allocate()
-                    .map_err(|e| format!("tile {flat} allocate: {e:?}"))?
-                    .set_initial_indexed(|idx, _x| {
-                        // the cell's row: from the rows of this tile's own cells, or from the
-                        // whole grid's rows at the cell's global index
-                        let row: &[f64] = match owned {
-                            Some(held) => held.row::<$d>(flat, &idx),
-                            None => &prims[global_lin::<$d>(&tile_lo, &idx, &n)],
-                        };
-                        MhdPrim::new(
-                            Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])),
-                            Tensor::new(cell_magnetic::<$d>(magnetic_components::<$d>(cfg), &magnetic, &[0; $d], idx, m)),
-                        )
-                    })
-                    .seed_faces_indexed(&magnetic[0..$d])
-                    .build();
-                // the immersed bodies and their shaped walls, every tile holding the whole set
-                let sim = if !carries_bodies(cfg) { sim } else { attach_bodies_and_shapes!(sim, cfg, $d) };
-                // the numerics, sources, driven boundaries and gradient walls the single grid
-                // installs, each tile evaluating them at the whole grid's coordinates of its cells
-                let settings = KernelSettings::of(cfg, <Rmhd as Regime<f64, $d>>::SPEC);
-                let sub = mhd_kernels(sim.substrate(), &settings, LevelRole::Root).map_err(|e| format!("tile {flat}: {e}"))?;
-                tiles.push((sim, sub));
-            }
-            // the tracer population is the single grid's: the conserved density of each row, the
-            // stated density times the lorentz factor of the row's velocity whatever the field,
-            // apportions it, and each worker constructs the tracers of its own tiles
-            if cfg.seeds_tracers() {
+        ($geom:expr, $geom_ty:ty) => {
+            magnetized_gas_tiles!($geom, $geom_ty, Rmhd, Rmhd, {
                 let eos = host_eos(cfg);
-                let mut per_tile = own_tracers!(tiles, |address: usize| {
+                move |address: usize| {
                     let row = &prims[address];
                     let prim = MhdPrim::new(Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])), Tensor::new([0.0; 3]));
                     symbi_hydro::state::SeedableCons::hydro_part(&<Rmhd as Regime<f64, 3>>::to_conserved(&Rmhd, &eos, &prim)).den()
-                });
-                let order = configured_ito_order(cfg)?;
-                for ((sim, _), &flat) in tiles.iter_mut().zip(&mine) {
-                    attach_tracer_set(sim, std::mem::take(&mut per_tile[flat]), order)?;
                 }
-            }
-            // the write of a tile from the rows and points evaluated under agreed values: the
-            // statements of the build above, over the same cells and faces
-            let write = |sim: &Sim, flat: usize, held: &OwnedRows| {
-                let m: [usize; $d] = std::array::from_fn(|ax| (sim.geom.interior.spaces[ax].hi - sim.geom.interior.spaces[ax].lo) as usize);
-                let magnetic = tile_magnetic::<$d>(Some(held), &[], flat, n, m, [0; $d]);
-                for idx in sim.geom.interior.iter() {
-                    let row = held.row::<$d>(flat, &idx);
-                    sim.seed_cell(
-                        idx,
-                        &MhdPrim::new(
-                            Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])),
-                            Tensor::new(cell_magnetic::<$d>(magnetic_components::<$d>(cfg), &magnetic, &[0; $d], idx, m)),
-                        ),
-                    );
-                }
-                for axis in 0..$d {
-                    sim.seed_face_indexed(axis, &magnetic[axis]);
-                }
-            };
-            let floors = agreed_floors(&tiles, cfg.excision_radius);
-            session_over!(Rmhd, 3, tiles, None, None, agreed.map(|seed| (seed, &write as &dyn Fn(&Sim, usize, &OwnedRows), &floors as &dyn Fn(_, f64, f64) -> _)))
-        }};
+            })
+        };
     }
     macro_rules! iso_tiles {
         ($geom:expr, $geom_ty:ty) => {
