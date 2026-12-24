@@ -15,6 +15,7 @@ use std::process::Command;
 
 fn main() {
     if std::env::var("CARGO_FEATURE_CUDA").is_err() {
+        println!("cargo:rerun-if-changed=build.rs");
         return;
     }
 
