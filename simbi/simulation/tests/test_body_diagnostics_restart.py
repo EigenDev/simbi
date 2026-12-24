@@ -78,6 +78,12 @@ BOUND = 60.0
 # the refusal as a run prints it, with all whitespace removed: the launcher's traceback wraps the
 # line at its console width, inside the path and the numbers alike
 REFUSAL = re.compile(r"RuntimeError:(/\S+?)recordst=([-+.e\d]+)beyondtherestartclockt=([-+.e\d]+):appendingwouldsplice")
+# the error the coordinator's peer ends on, in the same form: the fabric names worker zero as the
+# one that aborted and carries its refusal whole. a peer whose coordinator exits without a word
+# reports a disconnection, which holds no path and no clock
+PEER = re.compile(
+    r"RuntimeError:fabric:WorkerId\(0\)aborted\(\w+\):(/\S+?)recordst=([-+.e\d]+)beyondtherestartclockt=([-+.e\d]+):appendingwouldsplice"
+)
 
 
 @dataclass(frozen=True)
@@ -329,7 +335,9 @@ def test_a_table_past_the_restart_clock_is_refused_with_its_bytes_kept(tmp_path:
         assert sorted(run.exits) == [0, 1], f"{driver}: worker exits {run.exits}"
         assert all(code > 0 for code in run.exits.values()), f"{driver}: worker exits {run.exits}"
         assert run.elapsed < BOUND, f"{driver}: the refused launch took {run.elapsed:.1f} s"
-        assert compact.count("beyondtherestartclock") == 2, f"{driver}: the peer does not state the coordinator's reason: {run.text[-3000:]}"
+        peer = PEER.search(compact)
+        assert peer, f"{driver}: the peer does not state the coordinator's reason: {run.text[-3000:]}"
+        assert peer.groups() == refusal.groups(), f"{driver}: the peer states {peer.groups()}, the coordinator {refusal.groups()}"
 
 
 # a table of a later history, as a run that keeps no table finds it
