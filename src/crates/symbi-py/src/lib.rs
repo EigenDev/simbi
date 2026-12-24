@@ -19,7 +19,9 @@
 // =============================================================================
 
 mod afterglow;
+mod diagnostics_table;
 
+use diagnostics_table::{BodyRow, DiagnosticsTable};
 use symbi_seed::global_lin;
 use symbi_seed::magnetic::{cell_field, cell_magnetic, face_avg_cell_b, staggered_shape, tile_face_buffer};
 use symbi_seed::rows::{OwnedRows, tile_magnetic};
@@ -3906,7 +3908,6 @@ where
     <R as Regime<f64, DOF>>::Cons: symbi_hydro::state::SeedableCons<f64, DOF>,
     <R as Regime<f64, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<f64, DOF>,
 {
-    let data_dir = &cfg.data_dir;
     // the run decides its conservation receipts before its first checkpoint, as its march will
     symbi_sim::conservation_ledger::declare(symbi::sim::refinement::hierarchy::receipts_status(1, false, hier.levels.len()));
     let guard = retry_guard_of(cfg);
@@ -4012,21 +4013,11 @@ where
     let cp_width = checkpoint_time_width(cfg);
     // body diagnostics: a separate, user-defined cadence (natural units), only
     // when the run has bodies and a positive interval. one `<dir>diagnostics.dat`
-    // table for the whole run.
-    let diag_path = if cfg.diagnostic_interval > 0.0 && carries_bodies(cfg) {
-        Some(format!("{data_dir}diagnostics.dat"))
-    } else {
-        None
-    };
-    let diag_interval = (cfg.diagnostic_interval * cfg.time_unit).max(f64::MIN_POSITIVE);
-    // the existing diagnostics.dat is the authority for the restart seam: whether the
-    // resume-clock sample is already on disk, and where the cadence resumes so no
-    // historical interval is re-emitted.
-    let diag_plan = diag_path.as_ref().map(|dp| {
-        plan_diagnostics(last_diagnostics_time(dp), cfg.start_time, diag_interval)
-            .unwrap_or_else(|detail| panic!("{detail}"))
-    });
-    let mut next_diag = diag_plan.as_ref().map_or(diag_interval, |p| p.next);
+    // table for the whole run, continued from the file on disk; a table from a later
+    // history ends the run here, ahead of the display and of any checkpoint.
+    let mut body_table = body_diagnostics_table(cfg)?;
+    // the table's path, for the board lines that announce its samples
+    let body_table_path = body_table.as_ref().map(|table| table.path().to_string()).unwrap_or_default();
     let start = std::time::Instant::now();
     // the per-phase profile and the run's wall clock share one window: setup and priming before
     // this instant stay out of both
@@ -4100,16 +4091,12 @@ where
                 Err(e) => table.post_error(&format!("initial checkpoint failed: {e:?}")),
             }
         }
-        if let Some(dp) = &diag_path {
-            if diag_plan.as_ref().is_some_and(|p| p.write_initial) {
-                if let Some(im) = hier.levels.last().and_then(|l| l.state.immersed.as_ref()) {
-                    let _ = append_diagnostics(dp, cfg.start_time, &im.bodies);
-                    table.post_diagnostic(&format!(
-                        "diagnostics {dp}  ({}, initial)",
-                        fmt_time_msg(cfg, cfg.start_time)
-                    ));
-                }
-            }
+        let bodies = hier.levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies);
+        if record_start_sample(body_table.as_ref(), cfg.start_time, bodies) {
+            table.post_diagnostic(&format!(
+                "diagnostics {body_table_path}  ({}, initial)",
+                fmt_time_msg(cfg, cfg.start_time)
+            ));
         }
         set_row(&mut table, i0, t0, d0, t_final, 0.0);
         publish_or_refresh(dash.as_ref(), &mut table);
@@ -4261,14 +4248,10 @@ where
         // post one board line per callback that wrote (not per missed interval, so
         // a dt that spans several intervals collapses to a single notice) and mark
         // the frame dirty so the write is visible the moment it happens.
-        if let Some(dp) = &diag_path {
-            if diagnostics_due(time, &mut next_diag, diag_interval) {
-                if let Some(im) = h.levels.last().and_then(|l| l.state.immersed.as_ref()) {
-                    let _ = append_diagnostics(dp, time, &im.bodies);
-                }
-                table.post_diagnostic(&format!("diagnostics {dp}  ({})", fmt_time_msg(cfg, time)));
-                dirty = true;
-            }
+        let bodies = h.levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies);
+        if record_step_sample(body_table.as_mut(), time, bodies) {
+            table.post_diagnostic(&format!("diagnostics {body_table_path}  ({})", fmt_time_msg(cfg, time)));
+            dirty = true;
         }
 
         // benchmark row cadence: update the live row every 100 root iterations,
@@ -5739,149 +5722,86 @@ fn build_bodies_and_horizon<const D: usize>(cfg: &Config) -> BodyCollection<f64,
     coll
 }
 
-/// append one diagnostics row per body to a whitespace-separated table (with a
-/// `#`-commented header on first write): the instantaneous body state sampled at
-/// the diagnostic cadence — position, velocity, the gas reaction force + torque
-/// (the body-feedback accumulator's per-step consolidation), mass, and for
-/// black-hole sinks the cumulative accreted mass + instantaneous accretion rate.
-/// a plain table (not hdf5): diagnostics are a flat scalar time series, trivially
-/// loaded with `numpy.loadtxt`.
-fn append_diagnostics<const D: usize>(
-    path: &str,
-    time: f64,
-    bodies: &BodyCollection<f64, D>,
-) -> std::io::Result<()> {
-    use std::io::Write;
-    let fresh = !std::path::Path::new(path).exists();
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    // the row is 3-component for every grid dimension (unused axes exactly
-    // zero): one schema serves 1d/2d/3d runs, and a 3d run's z-components are
-    // never dropped. the header line is the schema declaration — readers parse
-    // column names from it, so old 2d-shaped files stay loadable.
-    if fresh {
-        writeln!(
-            f,
-            "# time body x y z vx vy vz fx fy fz torque_x torque_y torque_z \
-             mass accreted_mass accretion_rate"
-        )?;
+/// the body diagnostics table of a run that samples its bodies at a positive cadence, continued
+/// from the file its data directory holds; `None` for every other run, which reads and writes
+/// no table. the cadence is in natural units, as the checkpoint cadence is. every driver opens
+/// its table here, so each refuses a table from a later history the same way.
+fn body_diagnostics_table(cfg: &Config) -> Result<Option<DiagnosticsTable>, String> {
+    if !(cfg.diagnostic_interval > 0.0 && carries_bodies(cfg)) {
+        return Ok(None);
     }
+    let interval = (cfg.diagnostic_interval * cfg.time_unit).max(f64::MIN_POSITIVE);
+    DiagnosticsTable::open(format!("{}diagnostics.dat", cfg.data_dir), interval, cfg.start_time).map(Some)
+}
+
+/// the body diagnostics table on a launch: the coordinator's alone, every worker's bodies
+/// being the same
+fn coordinator_body_table(cfg: &Config, me: symbi_fabric::WorkerId) -> Result<Option<DiagnosticsTable>, String> {
+    if me == symbi_fabric::WorkerId(0) { body_diagnostics_table(cfg) } else { Ok(None) }
+}
+
+/// every body's row of the diagnostics table: the instantaneous body state, position, velocity,
+/// the gas reaction force and torque (the body-feedback accumulator's per-step consolidation),
+/// mass, and for black-hole sinks the cumulative accreted mass and the instantaneous accretion
+/// rate. a row is three-component for every grid dimension, an axis beyond the grid's reading
+/// exactly zero: one schema serves 1d, 2d and 3d runs, and a 3d run keeps its z components.
+fn body_rows<const D: usize>(bodies: &BodyCollection<f64, D>) -> Vec<BodyRow> {
     let comp = |t: &Tensor<f64, D>, ax: usize| if ax < D { t[ax] } else { 0.0 };
-    for bb in 0..bodies.len() {
-        let b = bodies.get(bb);
-        let (accreted, rate) = match b.kind {
-            BodyKind::BlackHole {
-                total_accreted_mass,
-                accretion_rate,
-                ..
-            } => (total_accreted_mass, accretion_rate),
-            _ => (0.0, 0.0),
-        };
-        writeln!(
-            f,
-            "{time:.8e} {bb} {:.8e} {:.8e} {:.8e} {:.8e} {:.8e} {:.8e} {:.8e} {:.8e} {:.8e} \
-             {:.8e} {:.8e} {:.8e} {:.8e} {accreted:.8e} {rate:.8e}",
-            comp(&b.position, 0),
-            comp(&b.position, 1),
-            comp(&b.position, 2),
-            comp(&b.velocity, 0),
-            comp(&b.velocity, 1),
-            comp(&b.velocity, 2),
-            comp(&b.force, 0),
-            comp(&b.force, 1),
-            comp(&b.force, 2),
-            b.torque[0],
-            b.torque[1],
-            b.torque[2],
-            b.mass,
-        )?;
-    }
-    Ok(())
+    (0..bodies.len())
+        .map(|bb| {
+            let b = bodies.get(bb);
+            let (accreted, rate) = match b.kind {
+                BodyKind::BlackHole {
+                    total_accreted_mass,
+                    accretion_rate,
+                    ..
+                } => (total_accreted_mass, accretion_rate),
+                _ => (0.0, 0.0),
+            };
+            [
+                comp(&b.position, 0),
+                comp(&b.position, 1),
+                comp(&b.position, 2),
+                comp(&b.velocity, 0),
+                comp(&b.velocity, 1),
+                comp(&b.velocity, 2),
+                comp(&b.force, 0),
+                comp(&b.force, 1),
+                comp(&b.force, 2),
+                b.torque[0],
+                b.torque[1],
+                b.torque[2],
+                b.mass,
+                accreted,
+                rate,
+            ]
+        })
+        .collect()
 }
 
-/// the clock of the last sample recorded in a `diagnostics.dat` table, or `None` when
-/// the file is absent or carries only its `#`-commented header. the schema puts the
-/// time first on every row, so the final data line's first field is the tail sample's
-/// timestamp; a sample spans one row per body, all sharing that clock.
-fn last_diagnostics_time(path: &str) -> Option<f64> {
-    let text = std::fs::read_to_string(path).ok()?;
-    text.lines()
-        .rev()
-        .find(|l| !l.trim_start().starts_with('#') && !l.trim().is_empty())
-        .and_then(|l| l.split_whitespace().next())
-        .and_then(|field| field.parse::<f64>().ok())
-}
-
-/// two clocks that agree to within the cadence comparator's roundoff tolerance.
-fn same_diagnostic_time(a: f64, b: f64) -> bool {
-    time_at_or_after(a, b) && time_at_or_after(b, a)
-}
-
-/// the diagnostics write plan for a run's start: whether to emit the seam sample at the
-/// resume clock, and the first cadence boundary strictly beyond both the resume clock
-/// and any tail already on disk. the existing `diagnostics.dat` is the authority for
-/// whether the seam sample is already present, so the plan never assumes what a prior
-/// run wrote. the resulting table holds strictly increasing sample times with at most
-/// one sample at `resume_time`.
-#[derive(Debug)]
-struct DiagnosticsPlan {
-    write_initial: bool,
-    next: f64,
-}
-
-/// derive the write plan from the file's recorded tail and the resume clock. a tail
-/// strictly beyond `resume_time` is a restarted branch grafted onto a later timeline
-/// and is rejected — appending would interleave two histories, and trimming the file
-/// is a policy the caller must state. a fresh file (or one whose tail predates the
-/// resume clock) takes the seam sample; a tail already at the resume clock cedes it to
-/// the run that wrote it.
-fn plan_diagnostics(
-    last_written: Option<f64>,
-    resume_time: f64,
-    interval: f64,
-) -> Result<DiagnosticsPlan, String> {
-    let write_initial = match last_written {
-        None => true,
-        Some(last) if same_diagnostic_time(last, resume_time) => false,
-        Some(last) if time_at_or_after(resume_time, last) => true,
-        Some(last) => {
-            return Err(format!(
-                "diagnostics.dat records t = {last:.8e} beyond the restart clock \
-                 t = {resume_time:.8e}: appending would splice a restarted branch into \
-                 a later timeline. trim the file to the restart time to proceed."
-            ));
+/// the sample of the clock a run starts from, written where the table leaves it to this run: a
+/// new table, or one that ends before that clock. reports whether the sample was written.
+fn record_start_sample<const D: usize>(table: Option<&DiagnosticsTable>, time: f64, bodies: Option<&BodyCollection<f64, D>>) -> bool {
+    match (table, bodies) {
+        (Some(table), Some(bodies)) if table.owes_start_sample() => {
+            let _ = table.append(time, &body_rows(bodies));
+            true
         }
-    };
-    // the first cadence multiple strictly beyond both the resume clock and the recorded
-    // tail, so no historical interval is ever re-emitted. the direct estimate lands
-    // within one interval of the boundary; the corrections settle it in O(1) steps.
-    let floor = last_written.map_or(resume_time, |last| last.max(resume_time));
-    let mut next = ((floor / interval).floor().max(0.0) + 1.0) * interval;
-    while time_at_or_after(floor, next) {
-        next += interval;
+        _ => false,
     }
-    while next > interval && !time_at_or_after(floor, next - interval) {
-        next -= interval;
-    }
-    Ok(DiagnosticsPlan {
-        write_initial,
-        next,
-    })
 }
 
-/// advance a cadence cursor past every boundary at or before `time`, reporting whether
-/// a sample is due. one call per callback collapses a step that spans many intervals to
-/// a single sample stamped at `time`, keeping the table's sample times strictly
-/// increasing. both the single-grid and decomposed drivers schedule through this, so
-/// their cadence cannot diverge.
-fn diagnostics_due(time: f64, next: &mut f64, interval: f64) -> bool {
-    if !time_at_or_after(time, *next) {
+/// the sample of a step that reached the table's cadence. every driver samples through this
+/// cursor, so their cadences agree. reports whether the step reached the cadence.
+fn record_step_sample<const D: usize>(table: Option<&mut DiagnosticsTable>, time: f64, bodies: Option<&BodyCollection<f64, D>>) -> bool {
+    let Some(table) = table else {
+        return false;
+    };
+    if !table.due(time) {
         return false;
     }
-    while time_at_or_after(time, *next) {
-        *next += interval;
+    if let Some(bodies) = bodies {
+        let _ = table.append(time, &body_rows(bodies));
     }
     true
 }
@@ -6248,7 +6168,8 @@ mod diagnostics_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("diagnostics.dat");
         let _ = std::fs::remove_file(&path);
-        append_diagnostics(path.to_str().unwrap(), 0.5, &bodies).unwrap();
+        let written = DiagnosticsTable::open(path.to_str().unwrap().to_string(), 1.0, 0.5).unwrap();
+        written.append(0.5, &body_rows(&bodies)).unwrap();
 
         let text = std::fs::read_to_string(&path).unwrap();
         let mut lines = text.lines();
@@ -6293,7 +6214,8 @@ mod diagnostics_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("diagnostics.dat");
         let _ = std::fs::remove_file(&path);
-        append_diagnostics(path.to_str().unwrap(), 0.0, &bodies).unwrap();
+        let written = DiagnosticsTable::open(path.to_str().unwrap().to_string(), 1.0, 0.0).unwrap();
+        written.append(0.0, &body_rows(&bodies)).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let header: Vec<&str> = text
             .lines()
@@ -6346,217 +6268,6 @@ mod diagnostics_tests {
         }];
         let coll = build_bodies::<2>(&params, None);
         assert!(coll.get(0).two_way_coupling);
-    }
-
-    // =====================================================================
-    // diagnostics restart seam: the file on disk is the authority for whether
-    // the resume-clock sample already exists, and the cadence resumes strictly
-    // beyond the recorded tail so no historical interval is re-emitted. the
-    // single-grid and decomposed drivers schedule through the same helpers, so
-    // these unit tests bind both.
-    // =====================================================================
-
-    // a fresh file (or a run at t=0) writes the seam and resumes one interval later.
-    #[test]
-    fn plan_writes_the_seam_on_a_fresh_file() {
-        let dt = 0.25;
-        let plan = plan_diagnostics(None, 0.0, dt).unwrap();
-        assert!(plan.write_initial, "a fresh file must record the initial sample");
-        assert!(
-            (plan.next - dt).abs() < 1e-12,
-            "a fresh run resumes the cadence at the first interval, got {}",
-            plan.next
-        );
-    }
-
-    // a restart with a fresh diagnostics file still records the resume-clock sample,
-    // and the cadence resumes on the first multiple strictly beyond the resume clock.
-    #[test]
-    fn plan_writes_the_seam_when_the_file_is_fresh_on_restart() {
-        let dt = 0.25;
-        let resume = 7.1; // between the 28th and 29th boundary (28*dt = 7.0)
-        let plan = plan_diagnostics(None, resume, dt).unwrap();
-        assert!(plan.write_initial, "a fresh file records the seam even on restart");
-        assert!(plan.next > resume, "cadence resumes past the resume clock");
-        assert!(
-            plan.next <= resume + dt + 1e-12,
-            "cadence resumes on the very next boundary, not further, got {}",
-            plan.next
-        );
-    }
-
-    // a tail already at the resume clock is owned by the run that wrote it: the
-    // resumed run cedes the seam and resumes strictly beyond it.
-    #[test]
-    fn plan_cedes_a_seam_already_present() {
-        let dt = 0.5;
-        let resume = 5.0; // exactly the 10th boundary
-        let plan = plan_diagnostics(Some(resume), resume, dt).unwrap();
-        assert!(!plan.write_initial, "the prior run owns the resume-clock sample");
-        assert!(plan.next > resume, "cadence resumes strictly beyond the seam");
-        assert!((plan.next - (resume + dt)).abs() < 1e-12, "got {}", plan.next);
-    }
-
-    // a tail behind the resume clock leaves the seam missing: the resumed run fills it.
-    #[test]
-    fn plan_fills_a_missing_seam() {
-        let dt = 0.5;
-        let resume = 5.0;
-        let tail = 4.0; // last sample predates the checkpoint we resumed from
-        let plan = plan_diagnostics(Some(tail), resume, dt).unwrap();
-        assert!(plan.write_initial, "a tail behind the resume clock leaves the seam to fill");
-        assert!(plan.next > resume, "cadence resumes past the resume clock, got {}", plan.next);
-    }
-
-    // a tail strictly beyond the resume clock is a restarted branch grafted onto a
-    // later timeline; the plan refuses it rather than interleaving two histories.
-    #[test]
-    fn plan_rejects_a_tail_beyond_the_resume_clock() {
-        let dt = 0.5;
-        let resume = 5.0;
-        let tail = 6.5; // output already past where this restart begins
-        let err = plan_diagnostics(Some(tail), resume, dt)
-            .expect_err("a tail beyond the restart clock must be rejected");
-        assert!(err.contains("beyond the restart clock"), "{err}");
-    }
-
-    // a single step spanning many intervals reports one due sample and advances the
-    // cursor past every crossed boundary — no burst of same-timestamp rows.
-    #[test]
-    fn a_large_step_yields_one_sample_not_a_burst() {
-        let dt = 0.1;
-        let mut next = dt;
-        let jump = 5.05; // spans ~50 intervals in one step
-        assert!(diagnostics_due(jump, &mut next, dt), "the crossed cadence is due");
-        assert!(next > jump, "the cursor advances past the step, got {next}");
-        assert!(
-            !diagnostics_due(jump, &mut next, dt),
-            "the same clock yields no second sample"
-        );
-    }
-
-    // last_diagnostics_time round-trips through the real writer: absent -> None,
-    // header-only -> None, and after writes -> the tail sample's clock.
-    #[test]
-    fn last_recorded_time_reads_the_file_tail() {
-        let bodies = BodyCollection::new().add(symbi_ib::Body::<f64, 2>::gravitational(
-            0,
-            Tensor::new([1.0, 2.0]),
-            Tensor::zeros(),
-            1.0,
-            0.1,
-            0.05,
-        ));
-        let dir = std::env::temp_dir().join(format!("symbi_diag_tail_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("diagnostics.dat");
-        let ps = path.to_str().unwrap();
-        let _ = std::fs::remove_file(&path);
-
-        assert_eq!(last_diagnostics_time(ps), None, "an absent file has no tail");
-        for t in [0.0_f64, 0.5, 1.25] {
-            append_diagnostics(ps, t, &bodies).unwrap();
-        }
-        let tail = last_diagnostics_time(ps).expect("a written file has a tail");
-        assert!((tail - 1.25).abs() < 1e-9, "tail clock is the last sample, got {tail}");
-    }
-
-    // end-to-end over the real file writer: an initial run emits a seam-and-cadence
-    // series, a restart reads the file to decide the seam, and the concatenated
-    // sample clocks are strictly increasing with exactly one sample per cadence point.
-    // the two restart geometries are the seam landing on a boundary (ceded) and
-    // between boundaries (filled).
-    fn replay_across_restart(dt: f64, run1_samples: &[f64], resume: f64, run2_end: f64) -> Vec<f64> {
-        let bodies = BodyCollection::new().add(symbi_ib::Body::<f64, 2>::gravitational(
-            0,
-            Tensor::zeros(),
-            Tensor::zeros(),
-            1.0,
-            0.1,
-            0.05,
-        ));
-        let dir = std::env::temp_dir().join(format!(
-            "symbi_diag_restart_{}_{}",
-            std::process::id(),
-            (resume * 1e6) as u64
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("diagnostics.dat");
-        let ps = path.to_str().unwrap();
-        let _ = std::fs::remove_file(&path);
-
-        // run 1's recorded series: the samples on disk when the run stopped, tail at
-        // or behind the checkpoint the restart resumes from.
-        for &t in run1_samples {
-            append_diagnostics(ps, t, &bodies).unwrap();
-        }
-
-        // run 2: restart at `resume`, letting the file decide the seam, then step the
-        // cadence forward to run2_end.
-        let p2 = plan_diagnostics(last_diagnostics_time(ps), resume, dt).unwrap();
-        if p2.write_initial {
-            append_diagnostics(ps, resume, &bodies).unwrap();
-        }
-        let mut next = p2.next;
-        let mut t = resume;
-        while t < run2_end - 1e-12 {
-            t = (t + dt).min(run2_end);
-            if diagnostics_due(t, &mut next, dt) {
-                append_diagnostics(ps, t, &bodies).unwrap();
-            }
-        }
-
-        // the recorded sample clocks: one distinct value per cadence point (a sample
-        // is one row per body; a single body here makes rows and samples coincide).
-        let text = std::fs::read_to_string(&path).unwrap();
-        text.lines()
-            .filter(|l| !l.trim_start().starts_with('#') && !l.trim().is_empty())
-            .map(|l| l.split_whitespace().next().unwrap().parse::<f64>().unwrap())
-            .collect()
-    }
-
-    fn assert_strictly_increasing_single_seam(times: &[f64], seam: f64) {
-        for w in times.windows(2) {
-            assert!(
-                w[1] > w[0] + 1e-12,
-                "sample clocks must strictly increase across the restart, saw {} then {}",
-                w[0],
-                w[1]
-            );
-        }
-        let at_seam = times.iter().filter(|t| (**t - seam).abs() < 1e-9).count();
-        assert!(at_seam <= 1, "at most one sample at the restart clock, found {at_seam}");
-    }
-
-    // the run ends between boundaries, so the checkpoint we resume from predates the
-    // last-written sample: the resumed run fills the seam once.
-    #[test]
-    fn restart_between_boundaries_fills_the_seam_once() {
-        let dt = 0.5;
-        // run1's tail is the 3.0 boundary; the checkpoint sits between boundaries at 3.2,
-        // so the resume-clock sample is missing and the resumed run fills it.
-        let run1 = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
-        let resume = 3.2;
-        let times = replay_across_restart(dt, &run1, resume, 6.0);
-        assert_strictly_increasing_single_seam(&times, resume);
-        assert!(
-            times.iter().any(|t| (*t - resume).abs() < 1e-9),
-            "the missing seam at {resume} was filled"
-        );
-    }
-
-    // the run ends exactly on a boundary, so the resume-clock sample is already on
-    // disk: the resumed run cedes it, and no duplicate appears at the seam.
-    #[test]
-    fn restart_on_a_boundary_does_not_duplicate_the_seam() {
-        let dt = 0.5;
-        // run1 wrote a sample at exactly the checkpoint clock; the resumed run cedes it.
-        let run1 = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
-        let resume = 3.0;
-        let times = replay_across_restart(dt, &run1, resume, 6.0);
-        assert_strictly_increasing_single_seam(&times, resume);
-        let at_seam = times.iter().filter(|t| (*t - resume).abs() < 1e-9).count();
-        assert_eq!(at_seam, 1, "exactly one sample at the seam, neither dropped nor doubled");
     }
 
     // the softening family must survive `build_bodies` on both capability arms. an accreting body
@@ -7606,24 +7317,12 @@ where
     let mut cadence = CheckpointCadence::of(cfg);
     let cp_width = checkpoint_time_width(cfg);
 
-    // body diagnostics: a separate user-defined cadence (natural units), only when the run has
-    // bodies + a positive interval -- mirrors the single-grid run. the body state is identical on
-    // every tile (`step_bodies_decomposed` applies the cross-tile-summed feedback to all tiles), so
-    // any tile's bodies are the global diagnostic. one `<dir>diagnostics.dat` for the whole run.
-    let diag_path = if cfg.diagnostic_interval > 0.0 && carries_bodies(cfg) {
-        Some(format!("{}diagnostics.dat", cfg.data_dir))
-    } else {
-        None
-    };
-    let diag_interval = (cfg.diagnostic_interval * cfg.time_unit).max(f64::MIN_POSITIVE);
-    // the existing diagnostics.dat is the authority for the restart seam: whether the
-    // resume-clock sample is already on disk, and where the cadence resumes so no
-    // historical interval is re-emitted.
-    let diag_plan = diag_path.as_ref().map(|dp| {
-        plan_diagnostics(last_diagnostics_time(dp), cfg.start_time, diag_interval)
-            .unwrap_or_else(|detail| panic!("{detail}"))
-    });
-    let mut next_diag = diag_plan.as_ref().map_or(diag_interval, |p| p.next);
+    // body diagnostics at their own cadence (natural units), as on the single grid. the body
+    // state is identical on every tile (`step_bodies_decomposed` applies the cross-tile-summed
+    // feedback to all tiles), so any tile's bodies are the global diagnostic. one
+    // `<dir>diagnostics.dat` for the whole run, continued from the file on disk; a table from a
+    // later history ends the run here, ahead of any checkpoint.
+    let mut body_table = body_diagnostics_table(cfg)?;
 
     // pin every tile's physical clock to the start time (nonzero on restart): the decomposed
     // loop advances the tiles' clocks in lockstep, and a checkpoint records the first tile's
@@ -7656,16 +7355,10 @@ where
         .then(|| checkpoint_name(cfg, &cadence.tag(cfg, cp_width, cfg.start_time, cfg.checkpoint_index)));
     let opened: std::cell::Cell<Option<f64>> = std::cell::Cell::new(None);
 
-    // the seam sample rides the plan, independent of the checkpoint guard above: a
-    // fresh file (or a tail behind the resume clock) records the resume-clock sample
-    // even on restart, while a tail already at the resume clock cedes it.
-    if let Some(dp) = &diag_path {
-        if diag_plan.as_ref().is_some_and(|p| p.write_initial) {
-            if let Some(im) = tiles[0].0.immersed.as_ref() {
-                let _ = append_diagnostics(dp, cfg.start_time, &im.bodies);
-            }
-        }
-    }
+    // the starting clock's sample follows the table, independent of the checkpoint guard above:
+    // a new file, or a tail before the starting clock, records it even on restart, while a tail
+    // at the starting clock keeps the sample it holds.
+    record_start_sample(body_table.as_ref(), cfg.start_time, tiles[0].0.immersed.as_ref().map(|im| &im.bodies));
 
     let cp_error: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
     // a run resumed at its step cap takes no step and ends through the same epilogue
@@ -7773,13 +7466,7 @@ where
                 }
                 // body diagnostics at their own cadence: any tile's bodies carry the global
                 // (cross-tile-summed) force/torque/accreted-mass after step_bodies_decomposed.
-                if let Some(dp) = &diag_path {
-                    if diagnostics_due(time, &mut next_diag, diag_interval) {
-                        if let Some(im) = sh[0].immersed.as_ref() {
-                            let _ = append_diagnostics(dp, time, &im.bodies);
-                        }
-                    }
-                }
+                record_step_sample(body_table.as_mut(), time, sh[0].immersed.as_ref().map(|im| &im.bodies));
                 std::ops::ControlFlow::Continue(())
             },
         )
@@ -7953,18 +7640,9 @@ where
     let mut cadence = CheckpointCadence::of(cfg);
     let cp_width = checkpoint_time_width(cfg);
     // body diagnostics at their own cadence, from the finest bodies, as the single hierarchy
-    // records them: every tile's finest bodies carry the cross-tile-summed reaction
-    let diag_path = if cfg.diagnostic_interval > 0.0 && carries_bodies(cfg) {
-        Some(format!("{}diagnostics.dat", cfg.data_dir))
-    } else {
-        None
-    };
-    let diag_interval = (cfg.diagnostic_interval * cfg.time_unit).max(f64::MIN_POSITIVE);
-    let diag_plan = diag_path.as_ref().map(|dp| {
-        plan_diagnostics(last_diagnostics_time(dp), cfg.start_time, diag_interval)
-            .unwrap_or_else(|detail| panic!("{detail}"))
-    });
-    let mut next_diag = diag_plan.as_ref().map_or(diag_interval, |p| p.next);
+    // records them: every tile's finest bodies carry the cross-tile-summed reaction. a table from
+    // a later history ends the run here, ahead of any checkpoint
+    let mut body_table = body_diagnostics_table(cfg)?;
 
     // per refined level: the sub-grid of the tiles carrying it, each tile's offset on the level's
     // global grid, and that grid. a tile's level-l interior starts at 2^l times its root offset
@@ -8144,13 +7822,7 @@ where
         }
     }
 
-    if let Some(dp) = &diag_path {
-        if diag_plan.as_ref().is_some_and(|p| p.write_initial) {
-            if let Some(im) = tiles[0].levels.last().and_then(|l| l.state.immersed.as_ref()) {
-                let _ = append_diagnostics(dp, cfg.start_time, &im.bodies);
-            }
-        }
-    }
+    record_start_sample(body_table.as_ref(), cfg.start_time, tiles[0].levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies));
 
     let cp_error: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
     let guard = retry_guard_of(cfg);
@@ -8202,13 +7874,7 @@ where
                 }
                 cadence.advance(time);
             }
-            if let Some(dp) = &diag_path {
-                if diagnostics_due(time, &mut next_diag, diag_interval) {
-                    if let Some(im) = tiles[0].levels.last().and_then(|l| l.state.immersed.as_ref()) {
-                        let _ = append_diagnostics(dp, time, &im.bodies);
-                    }
-                }
-            }
+            record_step_sample(body_table.as_mut(), time, tiles[0].levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies));
             std::ops::ControlFlow::Continue(())
         },
     )
@@ -15270,25 +14936,13 @@ where
     };
     let write_initial = publishes_opening_checkpoint(cfg);
     // the body diagnostics, written by the coordinator from its first tile's finest bodies, which
-    // carry the cross-tile-summed reaction as every tile's do; one `<dir>diagnostics.dat` per run
-    let diag_path = if me == WorkerId(0) && cfg.diagnostic_interval > 0.0 && carries_bodies(cfg) {
-        Some(format!("{}diagnostics.dat", cfg.data_dir))
-    } else {
-        None
+    // carry the cross-tile-summed reaction as every tile's do; one `<dir>diagnostics.dat` per run.
+    // a table from a later history ends the session ahead of any checkpoint, every peer told why
+    let mut body_table = match coordinator_body_table(cfg, me) {
+        Ok(table) => table,
+        Err(refusal) => return end_launch(cfg, &mut fabric, reporter, start_iteration, Err(refusal)),
     };
-    let diag_interval = (cfg.diagnostic_interval * cfg.time_unit).max(f64::MIN_POSITIVE);
-    let diag_plan = match diag_path.as_ref() {
-        Some(dp) => Some(plan_diagnostics(last_diagnostics_time(dp), cfg.start_time, diag_interval)?),
-        None => None,
-    };
-    let mut next_diag = diag_plan.as_ref().map_or(diag_interval, |p| p.next);
-    if let Some(dp) = &diag_path {
-        if diag_plan.as_ref().is_some_and(|p| p.write_initial) {
-            if let Some(im) = tiles[0].levels.last().and_then(|l| l.state.immersed.as_ref()) {
-                let _ = append_diagnostics(dp, cfg.start_time, &im.bodies);
-            }
-        }
-    }
+    record_start_sample(body_table.as_ref(), cfg.start_time, tiles[0].levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies));
     let guard = retry_guard_of(cfg);
     let exclusion = retry_exclusion_of(cfg);
     for tile in tiles.iter_mut() {
@@ -15332,13 +14986,7 @@ where
             }
             cadence.advance(time);
         }
-        if let Some(dp) = &diag_path {
-            if diagnostics_due(time, &mut next_diag, diag_interval) {
-                if let Some(im) = tiles[0].levels.last().and_then(|l| l.state.immersed.as_ref()) {
-                    let _ = append_diagnostics(dp, time, &im.bodies);
-                }
-            }
-        }
+        record_step_sample(body_table.as_mut(), time, tiles[0].levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies));
         Ok(std::ops::ControlFlow::Continue(()))
     });
     let result: Result<(u64, f64, Option<String>), String> = outcome.map_err(|e| e.to_string()).and_then(|report| {
@@ -16679,20 +16327,11 @@ where
         stores.push(&mut **s);
         kernels.push(&*k);
     }
-    // the body diagnostics, on the coordinator alone: every worker's bodies are the same, at the
-    // cadence the single grid keeps
-    let diag_path = if me == WorkerId(0) && cfg.diagnostic_interval > 0.0 && carries_bodies(cfg) {
-        Some(format!("{}diagnostics.dat", cfg.data_dir))
-    } else {
-        None
-    };
-    let diag_interval = (cfg.diagnostic_interval * cfg.time_unit).max(f64::MIN_POSITIVE);
-    let diag_plan = diag_path.as_ref().map(|dp| {
-        plan_diagnostics(last_diagnostics_time(dp), cfg.start_time, diag_interval)
-            .unwrap_or_else(|detail| panic!("{detail}"))
-    });
-    let mut next_diag = diag_plan.as_ref().map_or(diag_interval, |p| p.next);
     let outcome: Result<(u64, f64, Option<String>), String> = (|| {
+        // the body diagnostics, on the coordinator alone: every worker's bodies are the same, at
+        // the cadence the single grid keeps. a table from a later history ends the session ahead
+        // of any checkpoint, every peer told why
+        let mut body_table = coordinator_body_table(cfg, me)?;
         // a fresh start publishes the state the march starts from once the worker has primed it:
         // the primitives recovered and every halo filled, as the single grid's initial checkpoint
         // carries them. the prime audit certified the shared faces and nothing has touched a face
@@ -16711,14 +16350,8 @@ where
             }
             Ok(())
         };
-        // the start-time body diagnostics row on a fresh file (or a tail behind the resume clock)
-        if let Some(dp) = &diag_path {
-            if diag_plan.as_ref().is_some_and(|p| p.write_initial) {
-                if let Some(im) = stores[0].immersed.as_ref() {
-                    let _ = append_diagnostics(dp, cfg.start_time, &im.bodies);
-                }
-            }
-        }
+        // the starting clock's body diagnostics sample, on a new file or after a tail before that clock
+        record_start_sample(body_table.as_ref(), cfg.start_time, stores[0].immersed.as_ref().map(|im| &im.bodies));
         let worker_cfg = WorkerConfig {
             regime: RegimeKind::of::<f64, D, R>(),
             timestepping: cfg.timestepping,
@@ -16813,13 +16446,7 @@ where
                     }
                     cadence.advance(time);
                 }
-                if let Some(dp) = &diag_path {
-                    if diagnostics_due(time, &mut next_diag, diag_interval) {
-                        if let Some(im) = sh[0].immersed.as_ref() {
-                            let _ = append_diagnostics(dp, time, &im.bodies);
-                        }
-                    }
-                }
+                record_step_sample(body_table.as_mut(), time, sh[0].immersed.as_ref().map(|im| &im.bodies));
                 Ok(std::ops::ControlFlow::Continue(()))
             },
         )
