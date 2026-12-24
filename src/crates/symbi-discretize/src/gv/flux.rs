@@ -535,12 +535,16 @@ fn euler_flux_writes<'t, const D: usize>(flux: &Cons<Gv<'t>, D>) -> KernelWrites
 /// stencil shifts along grid axis `dir`); `coord_n` is the sweep coordinate (the normal
 /// velocity is `vel[coord_n]`, pressure goes on momentum `coord_n`). cartesian: ndim == D,
 /// coord_n == dir. cyl r-z: D = 3, ndim = 2, coord_n = axes[dir] (the swirl is the 3rd comp).
+/// `balanced` selects the reconstruction the solver reads: `None` limits the state, `Some`
+/// limits each cell's pressure departure from the mechanical equilibrium through it.
+#[allow(clippy::too_many_arguments)]
 fn euler_hlle_flux_gv<const D: usize, R>(
     regime: &R,
     ndim: u8,
     dir: u8,
     coord_n: usize,
     recon: Recon,
+    balanced: Option<Balanced<'_>>,
     eos_arm: EosArm,
     motion: FaceMotion,
 ) -> KernelProgram
@@ -561,7 +565,7 @@ where
         let eos = super::gv_eos(eos_arm, gamma);
         // the single-source physics: reconstructed L/R primitives -> canonical HLLE.
         let (left, right, nhat, vface) =
-            euler_reconstruct::<D>(cx, ndim, dir, coord_n, recon, None, motion);
+            euler_reconstruct::<D>(cx, ndim, dir, coord_n, recon, balanced, motion);
         let flux = hlle(regime, &eos, &left, &right, &nhat, vface);
         euler_flux_writes(&flux)
     })
@@ -577,6 +581,7 @@ pub fn adiabatic_flux_gv<const D: usize>(dir: u8, recon: Recon, motion: FaceMoti
         dir,
         dir as usize,
         recon,
+        None,
         EosArm::IdealGamma,
         motion,
     )
@@ -586,7 +591,7 @@ pub fn adiabatic_flux_gv<const D: usize>(dir: u8, recon: Recon, motion: FaceMoti
 /// the plane folding into the kinetic energy. the sweep coordinate is `axes[dir]`: [0, 1] on a
 /// cartesian plane and the spherical (r, theta) plane, [0, 2] on the cylindrical (r, z) plane
 pub fn adiabatic_flux_lifted_gv(dir: u8, axes: &[usize]) -> KernelProgram {
-    euler_hlle_flux_gv::<3, _>(&Newtonian, 2, dir, axes[dir as usize], Recon::Plm, EosArm::IdealGamma, FaceMotion::Moving)
+    euler_hlle_flux_gv::<3, _>(&Newtonian, 2, dir, axes[dir as usize], Recon::Plm, None, EosArm::IdealGamma, FaceMotion::Moving)
 }
 
 /// the RHD (special-relativistic euler) face flux — `euler_hlle_flux_gv` at the `Rhd`
@@ -594,7 +599,7 @@ pub fn adiabatic_flux_lifted_gv(dir: u8, axes: &[usize]) -> KernelProgram {
 /// Expr builder + `rhd_side`. cartesian-only (the rhd arm bakes on the cartesian chart),
 /// ncomp == ndim == D.
 pub fn rhd_flux_gv<const D: usize>(dir: u8, eos_arm: EosArm) -> KernelProgram {
-    euler_hlle_flux_gv::<D, _>(&Rhd, D as u8, dir, dir as usize, Recon::Plm, eos_arm, FaceMotion::Moving)
+    euler_hlle_flux_gv::<D, _>(&Rhd, D as u8, dir, dir as usize, Recon::Plm, None, eos_arm, FaceMotion::Moving)
 }
 
 /// the RHD face flux on a curved spacetime — the `_schw`/`_ks` GR path. PLM-reconstruct the
@@ -1416,8 +1421,8 @@ pub fn rmhd_flux_gr_gv(
 /// one copy had already deviated.
 ///
 /// `balance` is independent of `smoother`: well-balancing is a property of the reconstruction
-/// and the low-mach ramp a property of the solver, so every pairing is expressible -- including
-/// the one the first-order FOFC redo needs, which is HLLE with a balanced reconstruction.
+/// and the low-mach ramp a property of the solver, so every pairing of the two is expressible.
+/// the balanced HLLE flux the first-order FOFC redo runs is `adiabatic_hlle_wb_flux_gv`.
 #[allow(clippy::too_many_arguments)]
 fn adiabatic_hllc_at_arm<const D: usize>(
     dir: u8,
@@ -1626,12 +1631,6 @@ pub fn adiabatic_hllc_flux_gv<const D: usize>(dir: u8, recon: Recon, motion: Fac
     )
 }
 
-/// the adiabatic HLLE face flux with a well-balanced reconstruction: the first-order arm the
-/// FOFC redo runs. HLLE at theta = 0 is piecewise-constant, and a piecewise-constant
-/// reconstruction of departures is exactly balanced -- every departure is zero, so both sides of
-/// a face return the profile evaluated there and agree. the redo therefore holds a stratified
-/// column that the un-balanced redo would have kicked, and the cells most likely to reach it are
-/// the stagnant stratified ones at a solid wall.
 /// classical HLLC with a well-balanced reconstruction: the solver-a/b partner of the
 /// low-mach arm, so a sweep can flip the solver with the balance held fixed and the
 /// comparison stays one-variable.
@@ -1652,19 +1651,34 @@ pub fn adiabatic_hllc_wb_flux_gv<const D: usize>(
     )
 }
 
+/// the adiabatic HLLE face flux with a well-balanced reconstruction: the canonical two-wave
+/// `riemann::hlle` on the hydrostatically reconstructed face states. it is the scheme a balanced
+/// HLLE request evolves with and, at theta = 0, the first-order arm the FOFC redo runs.
+///
+/// at theta = 0 every pressure departure is zero, so on a discretely balanced column both sides
+/// of a face carry the profile pressure there: the momentum flux is that pressure and the energy
+/// flux vanishes, and the redo keeps the pressure balance of a stagnant stratified column. the
+/// density takes the plain reconstruction, so a density jump across the face diffuses at the
+/// two-wave rate `s_l s_r (rho_r - rho_l) / (s_r - s_l)`.
 pub fn adiabatic_hlle_wb_flux_gv<const D: usize>(
     dir: u8,
     recon: Recon,
     coords: Coords,
     axes: &[usize],
 ) -> KernelProgram {
-    adiabatic_hllc_at_arm::<D>(
-        dir,
-        recon,
-        ShockwaveLimiter::Standard,
-        Balance::Hydrostatic,
+    let balanced = Balanced {
+        n_bodies: symbi_ib::MAX_SOURCE_BODIES,
         coords,
         axes,
+    };
+    euler_hlle_flux_gv::<D, _>(
+        &Newtonian,
+        D as u8,
+        dir,
+        axes[dir as usize],
+        recon,
+        Some(balanced),
+        EosArm::IdealGamma,
         FaceMotion::Moving,
     )
 }
