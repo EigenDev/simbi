@@ -834,10 +834,16 @@ def validate_problem(problem: SimbiProblem, compute_mode: str = "cpu") -> None:
     exec_dict = to_execution_dict(problem)
     prim_iterator, bfield_iterators = _get_iterators(problem)
     checked = _check_first_tuple(problem, prim_iterator)
+    row_layout: dict[str, int] = {}
     if exec_dict.get("perturbation_expressions"):
         # the checked iterator replays the row the check read: its first value comes
         # from memory, and the serialized payload is the one the backend will receive
-        _validate_perturbation_against_row(exec_dict, next(checked))
+        first_row = next(checked)
+        _validate_perturbation_against_row(exec_dict, first_row)
+        if not exec_dict.get("checkpoint_file"):
+            # a fresh start lays the perturbation on the layout its rows store; the
+            # backend reads that layout, and its refusals, from the width of a row
+            row_layout["first_row_width"] = len(first_row)
     for name, iterator in zip(("Bx", "By", "Bz"), bfield_iterators):
         _check_first_scalar(type(problem).__name__, name, iterator)
     chi_field = problem.passive_scalar()
@@ -853,7 +859,7 @@ def validate_problem(problem: SimbiProblem, compute_mode: str = "cpu") -> None:
             f"{compute_mode} backend is required for production Rust validation"
         )
     _require_backend_features(problem, backend)
-    backend.validate_simulation(sim_info=exec_dict)
+    backend.validate_simulation(sim_info=exec_dict, **row_layout)
     # the registered binned reductions, reported alongside the validation because every number in
     # them is fixed at registration and each one decides a cost paid for the whole job. the report is
     # a courtesy: the backend has already returned its verdict, so a malformed payload surfaces here

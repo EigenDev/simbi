@@ -25,6 +25,10 @@
 # - every other width: a run refuses it in the frontend where the declaration
 #   fixes the layout and in the backend where the row width selects it;
 #   validation alone refuses it from the first row and writes no file
+# - the (R, z) plane with rows of (v_R, v_z), under both of its names: the
+#   backend refuses a perturbation there by name, in validation from the width
+#   of the first row and on launch from the rows, through the public entry and
+#   through `simbi run --validate`; the unperturbed plane validates and runs
 # - the local sound speed, which keeps the value of the seeded row
 # - a resumed run, which holds the perturbation once
 #
@@ -34,6 +38,7 @@
 
 import json
 import os
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -256,6 +261,33 @@ VALIDATIONS = {
     "(R, phi) disk, four outputs": (layout("newtonian", 2, [D_RHO, *D_VEL[:2], D_PRE], coord="planar_cylindrical"), None),
     "(R, phi) disk, five outputs": (
         layout("newtonian", 2, GAS3, coord="planar_cylindrical"), "perturbation_expressions has 5 outputs; expected 4 primitive components"),
+    "isothermal (R, phi) disk, three outputs": (layout("isothermal", 2, [D_RHO, *D_VEL[:2]], coord="planar_cylindrical"), None),
+    # the isothermal (R, z) plane that declares its third velocity takes the complete and the short payload
+    "isothermal (R, z) three velocities, four outputs": (layout("isothermal", 3, ISO3, coord="cylindrical", declared=3), None),
+    "isothermal (R, z) three velocities, three outputs": (layout("isothermal", 3, [D_RHO, *D_VEL[:2]], coord="cylindrical", declared=3), None),
+    "isothermal (R, z) by its axis name, three velocities, three outputs": (
+        layout("isothermal", 3, [D_RHO, *D_VEL[:2]], coord="axis_cylindrical", declared=3), None),
+}
+
+# the backend's reason for refusing a perturbation on (R, z) rows of two velocities
+TWO_VELOCITY_REASON = "a declared equilibrium or a seeded perturbation with rows of two velocity components (v_r, v_z) on the cylindrical (r, z) plane"
+
+
+def _axial_plane(chart: str, regime: str, mode: str) -> dict:
+    """the (R, z) plane named `chart` with rows of (v_R, v_z): unperturbed (`plain`), or with the
+    complete payload of that row under an inferred count, a declared count of two, or an
+    isothermal row that ends with a closure value"""
+    deltas = None if mode == "plain" else [D_RHO, *D_VEL[:2]] + ([D_PRE] if regime == "newtonian" else [])
+    return layout(regime, 2, deltas, coord=chart, declared=2 if mode == "declared" else None, trailing=1.0 if mode == "closure value" else None)
+
+
+# name: (settings, whether validation and the launch refuse it)
+AXIAL_TWO_VELOCITIES = {
+    f"{chart}, {regime}, {mode}": (_axial_plane(chart, regime, mode), mode != "plain")
+    for chart in ("cylindrical", "axis_cylindrical")
+    for regime in ("newtonian", "isothermal")
+    for mode in ("plain", "inferred", "declared", "closure value")
+    if mode != "closure value" or regime == "isothermal"
 }
 
 
@@ -373,10 +405,9 @@ def test_every_other_width_is_refused(tmp_path: Path, box: Path, name: str) -> N
     assert not list((tmp_path / "refused").glob("*.h5")), f"{name}: a refused run wrote a checkpoint"
 
 
-@ph.local_only
-@pytest.mark.parametrize("name", list(VALIDATIONS))
-def test_validation_gives_the_verdict_of_the_launch(tmp_path: Path, box: Path, name: str) -> None:
-    settings, refusal = VALIDATIONS[name]
+def _validate(settings: dict, tmp_path: Path, name: str) -> subprocess.CompletedProcess:
+    """`runner.validate_problem` of the box of `settings` in a fresh process, which writes nothing
+    into `tmp_path`"""
     before = sorted(path.name for path in tmp_path.iterdir())
     snippet = (
         "import sys\n"
@@ -386,9 +417,17 @@ def test_validation_gives_the_verdict_of_the_launch(tmp_path: Path, box: Path, n
     )
     validated = ph.python(ph.snippet_args(snippet, str(tmp_path / "validated"), ph.BACKEND), f"validation of {name}",
                           env=_environment(settings), check=False)
-    said = validated.stdout + validated.stderr
     written = sorted(path.name for path in tmp_path.iterdir() if path.name != "__pycache__")
     assert written == before, f"{name}: validation wrote {sorted(set(written) - set(before))}"
+    return validated
+
+
+@ph.local_only
+@pytest.mark.parametrize("name", list(VALIDATIONS))
+def test_validation_gives_the_verdict_of_the_launch(tmp_path: Path, box: Path, name: str) -> None:
+    settings, refusal = VALIDATIONS[name]
+    validated = _validate(settings, tmp_path, name)
+    said = validated.stdout + validated.stderr
     launched = _run(settings, tmp_path / "launched", check=False)
     if refusal is None:
         assert validated.returncode == 0 and "validation passed" in said, f"{name}: validation refused\n{said[-2000:]}"
@@ -397,6 +436,49 @@ def test_validation_gives_the_verdict_of_the_launch(tmp_path: Path, box: Path, n
         assert validated.returncode != 0 and refusal in said, f"{name}: validation said\n{said[-2000:]}"
         assert launched.returncode != 0, f"{name}: the launch accepted what validation refused"
         assert not list((tmp_path / "launched").glob("*.h5")), f"{name}: the refused launch wrote a checkpoint"
+
+
+@ph.local_only
+@pytest.mark.parametrize("name", list(AXIAL_TWO_VELOCITIES))
+def test_the_two_velocity_axial_plane_validates_as_it_launches(tmp_path: Path, box: Path, name: str) -> None:
+    settings, refused = AXIAL_TWO_VELOCITIES[name]
+    # the premise: rows of two velocities, and a payload of that row's complete width when perturbed
+    assert settings["stored"] == 2 and settings["coord"] in ("cylindrical", "axis_cylindrical")
+    assert refused == (settings["deltas"] is not None)
+    if refused:
+        assert len(settings["deltas"]) == 3 + (settings["regime"] == "newtonian")
+    validated = _validate(settings, tmp_path, name)
+    launched = _run(settings, tmp_path / "launched", check=False)
+    for stage, done in (("validation", validated), ("launch", launched)):
+        said = done.stdout + done.stderr
+        if refused:
+            assert done.returncode != 0, f"{name}: the {stage} accepted a perturbation on rows of two velocities"
+            assert TWO_VELOCITY_REASON in said, f"{name}: the {stage} said\n{said[-2000:]}"
+            assert "perturbation_expressions has" not in said, f"{name}: the frontend's payload check refused in the {stage}\n{said[-2000:]}"
+        else:
+            assert done.returncode == 0, f"{name}: the {stage} refused the unperturbed plane\n{said[-2000:]}"
+    if refused:
+        assert not list((tmp_path / "launched").glob("*.h5")), f"{name}: the refused launch wrote a checkpoint"
+    else:
+        assert "validation passed" in validated.stdout, f"{name}: validation printed\n{validated.stdout[-1000:]}"
+        assert len(list((tmp_path / "launched").glob("*.h5"))) == 2, f"{name}: the launch published {sorted((tmp_path / 'launched').glob('*.h5'))}"
+
+
+@ph.local_only
+@pytest.mark.parametrize(("mode", "refused"), [("inferred", True), ("plain", False)])
+def test_the_command_line_validation_refuses_the_two_velocity_axial_plane(tmp_path: Path, box: Path, mode: str, refused: bool) -> None:
+    settings = _axial_plane("cylindrical", "newtonian", mode)
+    before = sorted(path.name for path in tmp_path.iterdir())
+    done = ph.python(["-m", "simbi.cli", "run", str(box), "--validate", "--data-directory", str(tmp_path / "validated")],
+                     f"simbi run --validate, {mode}", env=_environment(settings), check=False)
+    # the reason ends a traceback wrapped to the terminal width: read it with its whitespace collapsed
+    said = " ".join((done.stdout + done.stderr).split())
+    written = sorted(path.name for path in tmp_path.iterdir() if path.name != "__pycache__")
+    assert written == before, f"simbi run --validate wrote {sorted(set(written) - set(before))}"
+    if refused:
+        assert done.returncode != 0 and TWO_VELOCITY_REASON in said, f"simbi run --validate said\n{said[-2000:]}"
+    else:
+        assert done.returncode == 0 and "validation passed" in said, f"simbi run --validate refused the unperturbed plane\n{said[-2000:]}"
 
 
 @ph.local_only

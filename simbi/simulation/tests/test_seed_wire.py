@@ -231,8 +231,9 @@ def test_the_row_resolution_leaves_every_other_verdict_to_its_owner() -> None:
 
 
 def _counting_plane(outputs: int, row: tuple[float, ...]):
-    """a flat newtonian (r, theta) plane of uniform `row`s declaring `outputs` constant deltas,
-    with the counts of its payload evaluations, started row iterators and pulled rows"""
+    """a flat newtonian (r, theta) plane of uniform `row`s declaring `outputs` constant deltas, an
+    unperturbed one with zero outputs, with the counts of its payload evaluations, started row
+    iterators and pulled rows"""
     from typing import Annotated, Any
 
     from pydantic import computed_field
@@ -256,6 +257,8 @@ def _counting_plane(outputs: int, row: tuple[float, ...]):
         @property
         def perturbation_expressions(self) -> dict:
             counts["payloads"] += 1
+            if outputs == 0:
+                return {}
             x1, _x2 = expr.coords(2)
             graph = x1._graph
             return graph.compile([expr.constant(0.01, graph) for _ in range(outputs)]).serialize_equilibrium(dim=2)
@@ -303,6 +306,50 @@ def test_validation_passes_the_width_the_rows_take(tmp_path: Path, capsys, outpu
     runner.validate_problem(plane(data_directory=str(tmp_path / "out")))
     assert "validation passed" in capsys.readouterr().out
     assert not (tmp_path / "out").exists() and not list(tmp_path.iterdir()), "validation wrote files"
+
+
+def _recording_backend(monkeypatch) -> list[dict]:
+    """the keyword arguments of each call validation makes to the backend's entry"""
+    from types import SimpleNamespace
+
+    calls: list[dict] = []
+    monkeypatch.setattr(runner, "_load_backend", lambda _mode: SimpleNamespace(validate_simulation=lambda **kwargs: calls.append(kwargs)))
+    return calls
+
+
+@pytest.mark.parametrize(("outputs", "row"), [(4, ROW_OF_TWO), (5, ROW_OF_THREE)])
+def test_validation_hands_the_backend_the_first_row_width_of_a_perturbed_fresh_start(
+    tmp_path: Path, monkeypatch, outputs: int, row: tuple[float, ...]
+) -> None:
+    plane, counts = _counting_plane(outputs, row)
+    problem = plane(data_directory=str(tmp_path / "out"))
+    runner._validate_generator(problem)
+    wire = runner.to_execution_dict(problem)
+    rows, _ = runner._get_iterators(problem)
+    runner._check_first_tuple(problem, rows)
+    read = dict(counts)
+    for key in counts:
+        counts[key] = 0
+    calls = _recording_backend(monkeypatch)
+    runner.validate_problem(problem)
+    # the backend decides the layout of the rows from the width of the one validation read
+    assert calls == [{"sim_info": wire, "first_row_width": len(row)}]
+    assert counts == read, f"validation read {counts} where its existing steps read {read}"
+    assert not list(tmp_path.iterdir()), "validation wrote files"
+
+
+def test_validation_of_an_unperturbed_or_resumed_run_hands_the_backend_the_configuration_alone(tmp_path: Path, monkeypatch) -> None:
+    calls = _recording_backend(monkeypatch)
+    unperturbed, _ = _counting_plane(0, ROW_OF_TWO)
+    problem = unperturbed(data_directory=str(tmp_path / "out"))
+    runner.validate_problem(problem)
+    assert calls == [{"sim_info": runner.to_execution_dict(problem)}]
+    # a resumed run restores its state from the checkpoint and lays no perturbation
+    del calls[:]
+    perturbed, _ = _counting_plane(4, ROW_OF_TWO)
+    resumed = perturbed(data_directory=str(tmp_path / "out"), checkpoint_file=str(tmp_path / "earlier.h5"))
+    runner.validate_problem(resumed)
+    assert calls == [{"sim_info": runner.to_execution_dict(resumed)}]
 
 
 @pytest.mark.parametrize("spacetime", ["minkowski", "schwarzschild_ks", "kerr_ks"])

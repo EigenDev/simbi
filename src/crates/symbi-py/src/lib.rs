@@ -11597,6 +11597,18 @@ fn plane_operator_refusal(cfg: &Config, dof: usize, path: &str) -> Option<String
     }
 }
 
+/// the stored velocity count a primitive row of `width` entries names, for a layout the run's
+/// kernels carry: a width the configuration accepts, and on the cylindrical (r, z) plane with
+/// rows of two velocities a feature set within the two-component kernels of that plane. the run
+/// reads this from its rows and the validation entry from the width it is handed
+fn validate_row_layout(cfg: &Config, width: usize) -> Result<usize, String> {
+    let dof = primitive_row_dof(cfg, width)?;
+    match compact_axial_plane_refusal(cfg, dof) {
+        Some(refusal) => Err(refusal),
+        None => Ok(dof),
+    }
+}
+
 /// every primitive row has one width the configuration's layout accepts; a flat newtonian
 /// rotating plane also keeps to the verified scope
 fn validate_primitive_rows(cfg: &Config, prims: &[Vec<f64>]) -> Result<usize, String> {
@@ -11604,10 +11616,7 @@ fn validate_primitive_rows(cfg: &Config, prims: &[Vec<f64>]) -> Result<usize, St
     if let Some((ii, row)) = prims.iter().enumerate().find(|(_, row)| row.len() != width) {
         return Err(format!("primitive row {ii} has {} entries where row 0 has {width}", row.len()));
     }
-    let dof = primitive_row_dof(cfg, width)?;
-    if let Some(refusal) = compact_axial_plane_refusal(cfg, dof) {
-        return Err(refusal);
-    }
+    let dof = validate_row_layout(cfg, width)?;
     if let Some(refusal) = cfg.restart_path.as_deref().and_then(|path| plane_operator_refusal(cfg, dof, path)) {
         return Err(refusal);
     }
@@ -12964,13 +12973,19 @@ fn validate_config_preflight(cfg: &Config) -> Result<(), String> {
 
 /// every refusal the configuration by itself decides, in the order a run meets them: the device
 /// request and the checks ahead of the initial state, the scope of the run, the scope of
-/// the tiled march on several devices, and the field precision. the validation entry applies exactly this, so a
+/// the tiled march on several devices, and the field precision. with the width of the first
+/// primitive row the caller read, the layout that width selects is checked where a run checks
+/// its rows, after the scope of the run. the validation entry applies exactly this, so a
 /// configuration it accepts is refused by a run for one of three reasons alone: the rows of
-/// the materialized initial state (their width, a drained dye or tracer cohort), the contents
-/// of a restart checkpoint, or the kernel coverage the dispatch reads once the grid exists
-fn validate_configuration(cfg: &Config) -> Result<(), String> {
+/// the materialized initial state (their width where the entry received none, a drained dye or
+/// tracer cohort), the contents of a restart checkpoint, or the kernel coverage the dispatch
+/// reads once the grid exists
+fn validate_configuration(cfg: &Config, first_row_width: Option<usize>) -> Result<(), String> {
     validate_config_preflight(cfg)?;
     validate_run(cfg)?;
+    if let Some(width) = first_row_width {
+        validate_row_layout(cfg, width)?;
+    }
     if cfg.n_gpus > 1 {
         validate_tiled_march(cfg)?;
         validate_tiled_balance(cfg)?;
@@ -13095,10 +13110,14 @@ fn validate_config_checks(cfg: &Config) -> Result<(), String> {
     Ok(())
 }
 
+/// validate a configuration without building its grid. `first_row_width` is the number of
+/// entries in the first primitive row of the initial state, when the caller has read one: the
+/// layout refusals a run reads from its rows then apply here
 #[pyfunction]
-fn validate_simulation(sim_info: &Bound<'_, PyDict>) -> PyResult<()> {
+#[pyo3(signature = (sim_info, first_row_width = None))]
+fn validate_simulation(sim_info: &Bound<'_, PyDict>, first_row_width: Option<usize>) -> PyResult<()> {
     let cfg = parse_config(sim_info)?;
-    validate_configuration(&cfg).map_err(PyValueError::new_err)
+    validate_configuration(&cfg, first_row_width).map_err(PyValueError::new_err)
 }
 
 /// read-only live monitor: poll `<rundir>/.simbi-live/snapshot.bin` (written by a
