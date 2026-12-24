@@ -1132,7 +1132,14 @@ class SimbiProblem(BaseModel):
         override in a subclass returning
         `graph.compile([drho, dv1, ..., dp]).serialize_equilibrium(dim=...)`, with the
         components in that order (no pressure on an isothermal regime, whose slot discards
-        it). default {} = no perturbation.
+        it). `dim` is the grid dimension, which fixes where each expression is evaluated;
+        the velocity deltas number the stored velocity components, in primitive order. on
+        a flat newtonian plane that carries a third velocity the tuple is
+        (drho, dv1, dv2, dv3, dp), which on the cylindrical (R, z) plane reads
+        (drho, dv_R, dv_phi, dv_z, dp). on a flat isothermal plane that carries one it is
+        (drho, dv1, dv2, dv3); such a run also takes the short (drho, dv1, dv2), which
+        writes the first two stored velocities and leaves the third as seeded. default
+        {} = no perturbation.
 
         the delta is applied AFTER the base state is seeded and prolonged, and covered
         coarse cells are re-derived as the restriction of the fine state afterwards, so the

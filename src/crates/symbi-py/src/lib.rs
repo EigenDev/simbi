@@ -3361,10 +3361,13 @@ fn configured_ito_order(
 }
 
 /// lay the declared perturbation over `$target` (a sim or a hierarchy) at its own cell centers: a
-/// delta on density, each velocity component and, on an energy regime, the pressure. a fresh start
-/// only; a restart restores the state wholesale. yields whether a perturbation was laid.
+/// delta on density, on each stored velocity the payload writes and, on an energy regime, on the
+/// pressure. `$d` is the grid dimension, which the expression's coordinates span, and `$dof` the
+/// stored velocity count; the payload's width selects the velocities written, counted from the
+/// first in primitive order (`symbi_admission::perturbed_velocity_count`). a fresh start only; a
+/// restart restores the state wholesale. yields whether a perturbation was laid.
 macro_rules! lay_perturbation {
-    ($target:expr, $cfg:expr, $dof:literal, $has_energy:expr) => {{
+    ($target:expr, $cfg:expr, $d:literal, $dof:literal, $has_energy:expr) => {{
         let cfg: &Config = $cfg;
         match cfg.perturbation_json.as_ref().filter(|_| cfg.restart_path.is_none()) {
             None => false,
@@ -3375,29 +3378,20 @@ macro_rules! lay_perturbation {
                     .to_expression()
                     .map_err(|e| format!("perturbation lower: {e:?}"))?;
                 let has_energy: bool = $has_energy;
-                let expected = 1 + $dof + usize::from(has_energy);
-                if cfg_p.outputs.len() != expected {
-                    return Err(format!(
-                        "perturbation_expressions supplies {} component(s); this run needs \
-                         {expected} — density, {} velocity component(s){}",
-                        cfg_p.outputs.len(),
-                        $dof,
-                        if has_energy { ", and pressure" } else { "" }
-                    ));
-                }
+                let written = symbi_admission::perturbed_velocity_count(cfg_p.outputs.len(), $d, $dof, has_energy)?;
                 $target.perturb_cells(|x, p| {
                     let at = |aa: usize| x.get(aa).copied().unwrap_or(0.0);
                     let d = expression.eval(at(0), at(1), at(2), 0.0);
                     let mut p = p;
                     p = p.with_rho(Density(p.rho() + d[0]));
-                    for ax in 0..$dof {
+                    for ax in 0..written {
                         p.vel_mut()[ax] += d[1 + ax];
                     }
                     // an energy-free regime's slot discards whatever it is handed, so the
                     // pressure delta needs no branch: it is a no-op there by construction.
                     {
                         use symbi_hydro::energy::EnergySlot;
-                        let dp = d.get(1 + $dof).copied().unwrap_or(0.0);
+                        let dp = d.get(1 + written).copied().unwrap_or(0.0);
                         p = p.with_pre(p.pre().add(EnergySlot::from_scalar(dp)));
                     }
                     p
@@ -7182,7 +7176,7 @@ macro_rules! build_and_run_hydro {
         // centers: the cell generator fills only the root, so fine levels otherwise hold nothing
         // the root cannot represent
         let has_energy = hier.levels[0].state.fields.cons.has_energy();
-        if lay_perturbation!(hier, cfg, $dof, has_energy) {
+        if lay_perturbation!(hier, cfg, $d, $dof, has_energy) {
             hier.sync_perturbed();
         }
         run_loop(&mut hier, cfg).map_err(|e| e.to_string())
@@ -8437,7 +8431,7 @@ macro_rules! build_and_run_hydro_decomposed_refined {
                 // the declared perturbation over the seeded levels at their own cell centers,
                 // the covered coarse cells re-restricted, as the single hierarchy lays it
                 let has_energy = h.levels[0].state.fields.cons.has_energy();
-                if lay_perturbation!(h, cfg, $d, has_energy) {
+                if lay_perturbation!(h, cfg, $d, $d, has_energy) {
                     symbi::symbi_xpu::with_device(devices[k], || h.sync_perturbed());
                 }
                 symbi::symbi_xpu::with_device(devices[k], || h.prime());
@@ -8781,7 +8775,7 @@ macro_rules! build_and_run_hydro_decomposed {
                 // declared stationary target it is laid over the target, after the probe
                 let has_energy = sim.fields.cons.has_energy();
                 if cfg.equilibrium_json.is_none() {
-                    lay_perturbation!(sim, cfg, $dof, has_energy);
+                    lay_perturbation!(sim, cfg, $d, $dof, has_energy);
                 }
                 // the numerics, sources, driven boundaries and gradient walls the single grid
                 // installs; each tile evaluates its sources and prescriptions at the whole grid's
@@ -8865,7 +8859,7 @@ macro_rules! build_and_run_hydro_decomposed {
         if cfg.equilibrium_json.is_some() {
             let has_energy = tiles[0].0.fields.cons.has_energy();
             for (sim, _) in tiles.iter_mut() {
-                lay_perturbation!(sim, cfg, $dof, has_energy);
+                lay_perturbation!(sim, cfg, $d, $dof, has_energy);
             }
         }
         run_decomposed_loop(cfg, tiles, offsets, grid, counts, residuals)
@@ -10022,7 +10016,7 @@ macro_rules! build_and_run_iso_decomposed {
                 // the declared perturbation at the tile's own cell centers, the single grid's; with a
                 // declared stationary target it is laid over the target, after the probe
                 if cfg.equilibrium_json.is_none() {
-                    lay_perturbation!(sim, cfg, $d, false);
+                    lay_perturbation!(sim, cfg, $d, $dof, false);
                 }
                 let sim = sim;
                 // the limiter, viscosity, sources, driven boundaries and gradient walls the single
@@ -10072,7 +10066,7 @@ macro_rules! build_and_run_iso_decomposed {
         if cfg.equilibrium_json.is_some() {
             let has_energy = false;
             for (sim, _) in tiles.iter_mut() {
-                lay_perturbation!(sim, cfg, $d, has_energy);
+                lay_perturbation!(sim, cfg, $d, $dof, has_energy);
             }
         }
         run_decomposed_loop(cfg, tiles, offsets, grid, counts, residuals)
@@ -10286,7 +10280,7 @@ macro_rules! build_and_run_iso {
 
         // the declared perturbation at every level's own cell centers, the isothermal gas
         // carrying no pressure delta
-        if lay_perturbation!(hier, cfg, $d, false) {
+        if lay_perturbation!(hier, cfg, $d, $dof, false) {
             hier.sync_perturbed();
         }
 
@@ -14522,7 +14516,7 @@ fn run_refined_worker_process(
                         }
                         // the declared perturbation over the seeded levels, as the single hierarchy lays it
                         let has_energy = h.levels[0].state.fields.cons.has_energy();
-                        if lay_perturbation!(h, cfg, $d, has_energy) {
+                        if lay_perturbation!(h, cfg, $d, $d, has_energy) {
                             h.sync_perturbed();
                         }
                         Ok(())
@@ -14683,7 +14677,7 @@ fn run_refined_worker_process(
                             h.seed_equilibrium();
                         }
                         // the declared perturbation over the seeded levels, as the single hierarchy lays it
-                        if lay_perturbation!(h, cfg, $d, false) {
+                        if lay_perturbation!(h, cfg, $d, $d, false) {
                             h.sync_perturbed();
                         }
                         Ok(())
@@ -15720,7 +15714,7 @@ fn run_worker_process(
                 // declared stationary target the session lays it over the target, after the probe
                 let has_energy = sim.fields.cons.has_energy();
                 if cfg.equilibrium_json.is_none() {
-                    lay_perturbation!(sim, cfg, $dof, has_energy);
+                    lay_perturbation!(sim, cfg, $d, $dof, has_energy);
                 }
                 // the numerics, sources, driven boundaries and gradient walls the single grid
                 // installs, each tile evaluating them at the whole grid's coordinates of its cells
@@ -15767,7 +15761,7 @@ fn run_worker_process(
                 }
             });
             let perturb = |sim: &mut Sim| -> Result<(), String> {
-                lay_perturbation!(sim, cfg, $dof, has_energy);
+                lay_perturbation!(sim, cfg, $d, $dof, has_energy);
                 Ok(())
             };
             // the write of a tile from the rows evaluated once the session has agreed on the
@@ -16014,7 +16008,7 @@ fn run_worker_process(
                 // the declared perturbation at the tile's own cell centers, the single grid's; with a
                 // declared stationary target the session lays it over the target, after the probe
                 if cfg.equilibrium_json.is_none() {
-                    lay_perturbation!(sim, cfg, $d, false);
+                    lay_perturbation!(sim, cfg, $d, $dof, false);
                 }
                 // the numerics, sources, driven boundaries and gradient walls the single grid
                 // installs, each tile evaluating them at the whole grid's coordinates of its cells
@@ -16054,7 +16048,7 @@ fn run_worker_process(
                 }
             });
             let perturb = |sim: &mut Sim| -> Result<(), String> {
-                lay_perturbation!(sim, cfg, $d, false);
+                lay_perturbation!(sim, cfg, $d, $dof, false);
                 Ok(())
             };
             session_over!(IsoNewtonian, $dof, tiles, seed.as_ref().map(|f| f as &dyn Fn(&Sim)), expression.as_ref().map(|_| &perturb as &dyn Fn(&mut Sim) -> Result<(), String>))

@@ -407,13 +407,52 @@ def _validate_equilibrium_payload(model_dict: dict[str, Any]) -> None:
         )
 
 
+def _stored_velocity_counts(
+    model_dict: dict[str, Any], dim: int, has_energy: bool
+) -> list[int]:
+    """the velocity component counts the run may store, as far as the model alone tells.
+
+    the grid dimension, except on a flat two-dimensional newtonian or isothermal grid
+    whose plane can carry a third velocity: the cartesian plane, the spherical
+    (r, theta) plane and the cylindrical (R, z) plane under either of its names. the
+    cylindrical (R, phi) disk stores its two. an isothermal plane and the cartesian
+    newtonian plane store the third velocity exactly when `velocity_components = 3`
+    declares it. a newtonian (r, theta) or (R, z) plane takes its layout from the width
+    of the primitive rows, so both counts stand there unless `velocity_components`
+    names one; `_validate_perturbation_against_row` resolves the pair from a row.
+    """
+    regime, spacetime, coord = (
+        getattr(model_dict.get(key), "value", model_dict.get(key))
+        for key in ("regime", "spacetime", "coord_system")
+    )
+    if dim != 2 or regime not in ("newtonian", "isothermal") or spacetime != "minkowski":
+        return [dim]
+    if coord == "planar_cylindrical":
+        return [dim]
+    declared = model_dict.get("velocity_components")
+    if not has_energy or coord == "cartesian":
+        return [3] if declared == 3 else [2]
+    return [declared] if declared in (2, 3) else [2, 3]
+
+
 def _validate_perturbation_payload(model_dict: dict[str, Any]) -> None:
     """reject a malformed initial-perturbation wire before rust.
 
     the payload is a STATE DELTA, so like the stationary target it carries no `kind`
-    and no conserved-slot `target`; what has to hold is that it supplies exactly the
-    primitive components the regime evolves, since the backend reads positionally and
-    a missing entry silently shifts every component after it.
+    and no conserved-slot `target`. the backend reads it positionally: density, one
+    delta per stored velocity component in primitive order, then the pressure on an
+    energy-evolving gas. the grid dimension fixes where each expression is evaluated
+    and the stored velocity layout fixes what it changes, so a missing entry would
+    silently shift every component after it.
+
+    an isothermal run that stores more velocities than the grid has axes also takes
+    the short tuple of density and one delta per grid axis, which writes the first
+    stored velocities and leaves the rest as seeded. an energy gas has the complete
+    tuple alone: one entry fewer would read as a last velocity or as the pressure.
+
+    where the stored layout follows from the primitive rows, this check admits each
+    complete width such a grid can take; `validate_problem` resolves the one the rows
+    take from the first row it reads, and the backend makes that check on launch.
     """
     payload = model_dict.get("perturbation_expressions")
     if not payload:
@@ -441,12 +480,61 @@ def _validate_perturbation_payload(model_dict: dict[str, Any]) -> None:
             f"run is {run_dim}-dimensional"
         )
     has_energy = not bool(model_dict.get("isothermal", False))
-    expected = 1 + dim + int(has_energy)
+    stored_counts = _stored_velocity_counts(model_dict, dim, has_energy)
+    complete = [1 + stored + int(has_energy) for stored in stored_counts]
+    short = [1 + dim] if not has_energy and stored_counts[-1] > dim else []
+    if len(outputs) in complete + short:
+        return
+    closure = ", and pressure" if has_energy else " (isothermal: no pressure)"
+    if len(complete) > 1:
+        layout = (
+            f"expected {complete[0]} or {complete[1]} primitive components for dim={dim} "
+            f"— density, one delta per stored velocity component "
+            f"({stored_counts[0]} or {stored_counts[1]} on this grid){closure}"
+        )
+    else:
+        layout = (
+            f"expected {complete[0]} primitive components for dim={dim} — density, "
+            f"{stored_counts[0]} velocity component(s){closure}"
+        )
+        if short:
+            layout += (
+                f" — or {short[0]}: density and the first {dim} stored velocity "
+                "component(s)"
+            )
+    raise ValueError(f"perturbation_expressions has {len(outputs)} outputs; {layout}")
+
+
+def _validate_perturbation_against_row(
+    model_dict: dict[str, Any], row: Sequence[float]
+) -> None:
+    """resolve the width of a declared perturbation against one primitive row.
+
+    on a newtonian (r, theta) or (R, z) plane without a `velocity_components`
+    declaration the rows select the stored layout, and the wire check admits the
+    complete width of either. `row` is one such row: rho, the stored velocities, the
+    pressure. its width names the stored velocity count, and the payload must be the
+    complete tuple of that layout, the check the backend makes on launch. a layout the
+    wire check fixed and a row of any other width pass through: the wire check and the
+    backend's row check own those verdicts.
+    """
+    payload = model_dict.get("perturbation_expressions")
+    if not payload:
+        return
+    outputs = payload["outputs"]
+    dim = int(payload.get("dim", model_dict.get("dimensionality", 1)))
+    has_energy = not bool(model_dict.get("isothermal", False))
+    stored_counts = _stored_velocity_counts(model_dict, dim, has_energy)
+    stored = len(row) - 1 - int(has_energy)
+    if len(stored_counts) == 1 or stored not in stored_counts:
+        return
+    expected = 1 + stored + int(has_energy)
     if len(outputs) != expected:
         raise ValueError(
             f"perturbation_expressions has {len(outputs)} outputs; expected {expected} "
-            f"primitive components for dim={dim} — density, {dim} velocity component(s)"
-            + (", and pressure" if has_energy else " (isothermal: no pressure)")
+            f"primitive components for dim={dim} — density, {stored} velocity "
+            f"component(s)" + (", and pressure" if has_energy else "")
+            + f": the primitive rows carry {stored} velocity component(s)"
         )
 
 
@@ -745,7 +833,11 @@ def validate_problem(problem: SimbiProblem, compute_mode: str = "cpu") -> None:
 
     exec_dict = to_execution_dict(problem)
     prim_iterator, bfield_iterators = _get_iterators(problem)
-    _check_first_tuple(problem, prim_iterator)
+    checked = _check_first_tuple(problem, prim_iterator)
+    if exec_dict.get("perturbation_expressions"):
+        # the checked iterator replays the row the check read: its first value comes
+        # from memory, and the serialized payload is the one the backend will receive
+        _validate_perturbation_against_row(exec_dict, next(checked))
     for name, iterator in zip(("Bx", "By", "Bz"), bfield_iterators):
         _check_first_scalar(type(problem).__name__, name, iterator)
     chi_field = problem.passive_scalar()

@@ -7,7 +7,11 @@
 # coordinates; the single grid lays it over every level's own cell centers.
 # host tiles and two launched workers publish the single grid's state, every
 # level bit for bit, at the start and after a few steps. the perturbation
-# changes the run: the unperturbed problem lands elsewhere. every arm runs on
+# changes the run: the unperturbed problem lands elsewhere. the flat blast and
+# the channel also run with a third, out-of-plane stored velocity: the
+# complete payload carries one delta per stored velocity and reaches the
+# third, and the short isothermal payload of two velocity deltas leaves it as
+# seeded. every arm runs on
 # the session's backend and placement (parity_harness), its single-device
 # references and host tiles as fresh processes; the gate on single devices
 # alone involves no launch and runs under the local placement.
@@ -41,10 +45,10 @@ from simbi_configs.examples.isothermal.isothermal_channel import IsothermalChann
 from simbi_configs.examples.newtonian.refined_blast import RefinedBlast
 
 
-def _delta(pressure: bool) -> dict:
+def _delta(pressure: bool, velocities: int = 2) -> dict:
     x1, x2 = expr.coords(2)
     wave = expr.sin(2.0 * math.pi * x1) * expr.cos(2.0 * math.pi * x2)
-    outputs = [0.05 * wave, 0.02 * wave, -0.02 * wave] + ([0.01 * wave] if pressure else [])
+    outputs = [0.05 * wave] + [amplitude * wave for amplitude in (0.02, -0.02, 0.03)[:velocities]] + ([0.01 * wave] if pressure else [])
     graph = x1._graph
     return graph.compile([o if isinstance(o, expr.Expr) else expr.constant(o, graph) for o in outputs]).serialize_equilibrium(dim=2)
 
@@ -69,12 +73,67 @@ class PerturbedChannel(IsothermalChannel):
     @property
     def perturbation_expressions(self) -> dict:
         return _delta(pressure=False)
+
+
+SWIRL = 0.25
+
+
+class SwirlBlast(FlatBlast):
+    velocity_components: Annotated[int | None, ProblemParam(3, description="an out-of-plane velocity")]
+
+    def initial_primitive_state(self):
+        plane = super().initial_primitive_state()
+
+        def gas_state():
+            for rho, vx, vy, pre in plane():
+                yield (rho, vx, vy, SWIRL, pre)
+
+        return gas_state
+
+
+class PerturbedSwirlBlast(SwirlBlast):
+    @computed_field
+    @property
+    def perturbation_expressions(self) -> dict:
+        return _delta(pressure=True, velocities=3)
+
+
+class SwirlChannel(IsothermalChannel):
+    velocity_components: Annotated[int | None, ProblemParam(3, description="an out-of-plane velocity")]
+
+    def initial_primitive_state(self):
+        plane = super().initial_primitive_state()
+
+        def gas_state():
+            for rho, vx, vy in plane():
+                yield (rho, vx, vy, SWIRL)
+
+        return gas_state
+
+
+class PerturbedSwirlChannel(SwirlChannel):
+    @computed_field
+    @property
+    def perturbation_expressions(self) -> dict:
+        return _delta(pressure=False, velocities=3)
+
+
+class ShortPerturbedSwirlChannel(SwirlChannel):
+    @computed_field
+    @property
+    def perturbation_expressions(self) -> dict:
+        return _delta(pressure=False)
 '''
 ARMS = {
     "refined": ("PerturbedBlast", (32, 32, 1)),
     "flat": ("FlatPerturbedBlast", (32, 32, 1)),
     "isothermal": ("PerturbedChannel", (32, 32)),
+    "flat, three velocities": ("PerturbedSwirlBlast", (32, 32, 1)),
+    "isothermal, three velocities": ("PerturbedSwirlChannel", (32, 32)),
+    "isothermal, three velocities, short payload": ("ShortPerturbedSwirlChannel", (32, 32)),
 }
+THIRD = "level_0/partition_0/hydro/primitives/v3"
+SWIRL = 0.25
 
 
 @pytest.fixture
@@ -128,6 +187,29 @@ def test_the_perturbation_changes_the_run(tmp_path: Path, variants: Path) -> Non
     perturbed = _all_levels(_single("FlatPerturbedBlast", (32, 32, 1), tmp_path / "perturbed")[0])
     plain = _all_levels(_single("FlatBlast", (32, 32, 1), tmp_path / "plain")[0])
     assert not np.array_equal(perturbed["level_0/conserved/den"], plain["level_0/conserved/den"]), "the perturbation left the start unchanged"
+
+
+@ph.local_only
+@pytest.mark.parametrize(("problem", "resolution", "reaches_third"), [
+    ("PerturbedSwirlBlast", (32, 32, 1), True),
+    ("PerturbedSwirlChannel", (32, 32), True),
+    ("ShortPerturbedSwirlChannel", (32, 32), False),
+])
+def test_the_complete_payload_reaches_the_third_stored_velocity(tmp_path: Path, variants: Path, problem: str, resolution: tuple,
+                                                                reaches_third: bool) -> None:
+    start = _all_levels(_single(problem, resolution, tmp_path / "single")[0])
+    assert THIRD in start, f"{problem} stores no third velocity"
+    third = start[THIRD]
+    if reaches_third:
+        # the delta 0.03 sin(2 pi x) cos(2 pi y) changes sign over the grid
+        assert third.min() < SWIRL < third.max(), f"{problem}: the third stored velocity spans [{third.min()}, {third.max()}] around the seeded {SWIRL}"
+    else:
+        # the backend reads the cell's primitive back from the conserved state before it adds the
+        # deltas, a reciprocal of the perturbed density and a product, so the untouched slot
+        # agrees with its seed to rounding (measured: half a unit in the last place in 192 of
+        # 1024 cells); the complete payload's delta there is 0.03
+        np.testing.assert_allclose(third, SWIRL, rtol=4.0 * np.finfo(float).eps, atol=0.0,
+                                   err_msg=f"{problem}: the short payload moved the third stored velocity")
 
 
 @pytest.mark.parametrize("arm", list(ARMS))

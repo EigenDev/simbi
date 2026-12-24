@@ -4,6 +4,14 @@
 # the python -> rust initial-perturbation wire. the payload is a state delta
 # carrying one expression per primitive component, read positionally by the
 # backend, so a missing or extra component silently shifts every one after it.
+# a complete payload is density, one delta per stored velocity in primitive
+# order, and the pressure on an energy-evolving gas. a flat newtonian or
+# isothermal plane may store a third velocity: the cartesian, (r, theta) and
+# (R, z) planes; the (R, phi) disk stores its two. where the declaration fixes
+# the layout the wire check is exact. on an (r, theta) or (R, z) newtonian
+# plane the row width selects it: the wire check admits both complete widths,
+# validation resolves the exact one from the first row it already reads, and
+# the backend makes the same check on launch.
 #
 # also the residual gate that stands in for an explicit momentum projection: the
 # backend applies the declared delta and nothing else, so whether the seeded
@@ -21,6 +29,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from simbi.simulation import runner
 from simbi.simulation.runner import _validate_perturbation_payload
 
 _CONFIG = (
@@ -92,6 +101,227 @@ def test_dimension_mismatch_is_rejected() -> None:
 def test_a_non_dict_payload_is_rejected() -> None:
     with pytest.raises(ValueError, match="serialized expression dictionary"):
         _validate_perturbation_payload({"perturbation_expressions": [1, 2, 3]})
+
+
+def plane_payload(
+    outputs: int,
+    *,
+    regime: str,
+    declared: int | None = None,
+    coord: str = "cartesian",
+    spacetime: str = "minkowski",
+    dim: int = 2,
+) -> dict:
+    """a payload of `outputs` constant components on a `dim`-dimensional grid of the named
+    regime, with the keys the frontend's model dictionary carries for the layout"""
+    import simbi.expression as expr
+    from simbi.types.input import CoordSystem, Regime, Spacetime
+
+    graph = expr.ExprGraph()
+    payload = graph.compile([expr.constant(0.0, graph) for _ in range(outputs)]).serialize_equilibrium(dim=dim)
+    return {
+        "perturbation_expressions": payload,
+        "dimensionality": dim,
+        "regime": Regime(regime),
+        "coord_system": CoordSystem(coord),
+        "spacetime": Spacetime(spacetime),
+        "velocity_components": declared,
+        "isothermal": regime == "isothermal",
+        "is_mhd": False,
+    }
+
+
+# the newtonian planes whose rows select the layout: (r, theta), and (R, z) under both of
+# its names
+CURVILINEAR = ["spherical", "cylindrical", "axis_cylindrical"]
+DISK = "planar_cylindrical"
+# rho, the velocities, the pressure
+ROW_OF_TWO = (1.0, 0.1, 0.2, 1.0)
+ROW_OF_THREE = (1.0, 0.1, 0.2, 0.3, 1.0)
+
+
+@pytest.mark.parametrize("coord", ["cartesian", *CURVILINEAR])
+def test_a_newtonian_plane_takes_one_delta_per_stored_velocity(coord: str) -> None:
+    # three stored velocities: (drho, dv1, dv2, dv3, dp)
+    _validate_perturbation_payload(plane_payload(5, regime="newtonian", coord=coord, declared=3))
+    # two stored velocities: (drho, dv1, dv2, dp)
+    _validate_perturbation_payload(plane_payload(4, regime="newtonian", coord=coord, declared=2))
+    _validate_perturbation_payload(plane_payload(4, regime="newtonian", coord=coord))
+
+
+@pytest.mark.parametrize("coord", ["cartesian", *CURVILINEAR])
+def test_a_declared_velocity_count_fixes_the_newtonian_width(coord: str) -> None:
+    # four outputs on three stored velocities read two ways, a third velocity or the pressure
+    with pytest.raises(ValueError, match="has 4 outputs; expected 5 primitive components"):
+        _validate_perturbation_payload(plane_payload(4, regime="newtonian", coord=coord, declared=3))
+    with pytest.raises(ValueError, match="has 5 outputs; expected 4 primitive components"):
+        _validate_perturbation_payload(plane_payload(5, regime="newtonian", coord=coord, declared=2))
+
+
+def test_the_cartesian_newtonian_plane_stores_a_third_velocity_by_declaration_alone() -> None:
+    with pytest.raises(ValueError, match="has 5 outputs; expected 4 primitive components"):
+        _validate_perturbation_payload(plane_payload(5, regime="newtonian"))
+
+
+@pytest.mark.parametrize("coord", CURVILINEAR)
+def test_an_undeclared_curvilinear_newtonian_plane_takes_either_complete_tuple(coord: str) -> None:
+    # the row width selects the layout there and the backend reads it: both complete tuples
+    # cross, and every other width is refused before the rows are read
+    _validate_perturbation_payload(plane_payload(4, regime="newtonian", coord=coord))
+    _validate_perturbation_payload(plane_payload(5, regime="newtonian", coord=coord))
+    for outputs in (0, 1, 2, 3, 6, 7):
+        with pytest.raises(ValueError, match=f"has {outputs} outputs; expected 4 or 5 primitive components"):
+            _validate_perturbation_payload(plane_payload(outputs, regime="newtonian", coord=coord))
+
+
+@pytest.mark.parametrize("coord", ["cartesian", *CURVILINEAR])
+def test_an_isothermal_plane_with_a_third_velocity_takes_the_complete_and_the_short_tuple(coord: str) -> None:
+    # complete: (drho, dv1, dv2, dv3); a pure third-component delta is (0, 0, 0, dv3)
+    _validate_perturbation_payload(plane_payload(4, regime="isothermal", coord=coord, declared=3))
+    # short: (drho, dv1, dv2) writes the first two stored velocities
+    _validate_perturbation_payload(plane_payload(3, regime="isothermal", coord=coord, declared=3))
+    for outputs in (0, 1, 2, 5, 6):
+        with pytest.raises(ValueError, match=f"has {outputs} outputs; expected 4 primitive components"):
+            _validate_perturbation_payload(plane_payload(outputs, regime="isothermal", coord=coord, declared=3))
+
+
+@pytest.mark.parametrize("coord", ["cartesian", *CURVILINEAR])
+def test_an_isothermal_plane_of_two_velocities_takes_the_grid_tuple_alone(coord: str) -> None:
+    for declared in (None, 2):
+        _validate_perturbation_payload(plane_payload(3, regime="isothermal", coord=coord, declared=declared))
+        for outputs in (2, 4, 5):
+            with pytest.raises(ValueError, match=f"has {outputs} outputs; expected 3 primitive components"):
+                _validate_perturbation_payload(plane_payload(outputs, regime="isothermal", coord=coord, declared=declared))
+
+
+def test_the_cylindrical_disk_takes_one_delta_per_grid_axis() -> None:
+    # the (R, phi) disk stores (v_R, v_phi) whatever the run declares
+    for declared in (None, 2, 3):
+        _validate_perturbation_payload(plane_payload(4, regime="newtonian", coord=DISK, declared=declared))
+        _validate_perturbation_payload(plane_payload(3, regime="isothermal", coord=DISK, declared=declared))
+        with pytest.raises(ValueError, match="has 5 outputs; expected 4 primitive components"):
+            _validate_perturbation_payload(plane_payload(5, regime="newtonian", coord=DISK, declared=declared))
+        with pytest.raises(ValueError, match="has 4 outputs; expected 3 primitive components"):
+            _validate_perturbation_payload(plane_payload(4, regime="isothermal", coord=DISK, declared=declared))
+
+
+@pytest.mark.parametrize("coord", CURVILINEAR)
+def test_the_first_row_resolves_the_width_of_an_inferred_layout(coord: str) -> None:
+    resolve = runner._validate_perturbation_against_row
+    # the valid pairs: a row of two velocities with four outputs, of three with five
+    resolve(plane_payload(4, regime="newtonian", coord=coord), ROW_OF_TWO)
+    resolve(plane_payload(5, regime="newtonian", coord=coord), ROW_OF_THREE)
+    with pytest.raises(ValueError, match="has 5 outputs; expected 4 primitive components"):
+        resolve(plane_payload(5, regime="newtonian", coord=coord), ROW_OF_TWO)
+    with pytest.raises(ValueError, match="has 4 outputs; expected 5 primitive components"):
+        resolve(plane_payload(4, regime="newtonian", coord=coord), ROW_OF_THREE)
+
+
+def test_the_row_resolution_leaves_every_other_verdict_to_its_owner() -> None:
+    resolve = runner._validate_perturbation_against_row
+    # a run without a perturbation
+    resolve({}, ROW_OF_THREE)
+    resolve({"perturbation_expressions": {}}, ROW_OF_THREE)
+    # a layout the declaration fixes was checked exactly on the wire
+    resolve(plane_payload(5, regime="newtonian", declared=3), ROW_OF_THREE)
+    resolve(plane_payload(4, regime="isothermal", declared=3), (1.0, 0.1, 0.2, 0.3))
+    resolve(plane_payload(4, regime="newtonian", coord=DISK), ROW_OF_TWO)
+    # a row of a width the layout has no form for is the backend's to refuse by name
+    resolve(plane_payload(5, regime="newtonian", coord="spherical"), (1.0, 0.1, 0.2, 0.3, 0.4, 1.0))
+
+
+def _counting_plane(outputs: int, row: tuple[float, ...]):
+    """a flat newtonian (r, theta) plane of uniform `row`s declaring `outputs` constant deltas,
+    with the counts of its payload evaluations, started row iterators and pulled rows"""
+    from typing import Annotated, Any
+
+    from pydantic import computed_field
+
+    import simbi.expression as expr
+    from simbi import ProblemParam, SimbiProblem
+    from simbi.types import BoundaryCondition, CoordSystem, Regime
+
+    counts = {"payloads": 0, "iterators": 0, "rows": 0}
+
+    class CountingPlane(SimbiProblem):
+        resolution: Annotated[tuple[int, ...], ProblemParam((8, 8), description="grid")]
+        bounds: Annotated[list[tuple[float, float]], ProblemParam([(1.0, 2.0), (0.25, 1.25)], description="box")]
+        coord_system: Annotated[CoordSystem, ProblemParam(CoordSystem.SPHERICAL, description="chart")]
+        regime: Annotated[Regime, ProblemParam(Regime.NEWTONIAN, description="regime")]
+        adiabatic_index: Annotated[float | None, ProblemParam(5.0 / 3.0, description="gamma")]
+        boundary_conditions: Annotated[list[Any], ProblemParam([BoundaryCondition.OUTFLOW], description="walls")]
+        end_time: Annotated[float, ProblemParam(1.0, description="t")]
+
+        @computed_field
+        @property
+        def perturbation_expressions(self) -> dict:
+            counts["payloads"] += 1
+            x1, _x2 = expr.coords(2)
+            graph = x1._graph
+            return graph.compile([expr.constant(0.01, graph) for _ in range(outputs)]).serialize_equilibrium(dim=2)
+
+        def initial_primitive_state(self):
+            def gas():
+                counts["iterators"] += 1
+                for _ in range(64):
+                    counts["rows"] += 1
+                    yield row
+
+            return gas
+
+    return CountingPlane, counts
+
+
+@pytest.mark.parametrize(("outputs", "row", "refusal"), [
+    (4, ROW_OF_THREE, "has 4 outputs; expected 5 primitive components"),
+    (5, ROW_OF_TWO, "has 5 outputs; expected 4 primitive components"),
+])
+def test_validation_refuses_a_width_the_rows_contradict_from_the_row_it_already_read(
+    tmp_path: Path, outputs: int, row: tuple[float, ...], refusal: str
+) -> None:
+    plane, counts = _counting_plane(outputs, row)
+    problem = plane(data_directory=str(tmp_path / "out"))
+    # what validation reads on its way to the first-row check: the generator samples, the
+    # serialized payload, one fresh iterator and its first row
+    runner._validate_generator(problem)
+    runner.to_execution_dict(problem)
+    rows, _ = runner._get_iterators(problem)
+    runner._check_first_tuple(problem, rows)
+    read = dict(counts)
+    assert read["payloads"] >= 1 and read["iterators"] >= 1 and read["rows"] >= 1, f"the fixture counted nothing: {read}"
+    for key in counts:
+        counts[key] = 0
+    with pytest.raises(ValueError, match=refusal):
+        runner.validate_problem(problem)
+    assert counts == read, f"validation read {counts} where its existing steps read {read}"
+    assert not (tmp_path / "out").exists() and not list(tmp_path.iterdir()), "validation wrote files"
+
+
+@pytest.mark.parametrize(("outputs", "row"), [(4, ROW_OF_TWO), (5, ROW_OF_THREE)])
+def test_validation_passes_the_width_the_rows_take(tmp_path: Path, capsys, outputs: int, row: tuple[float, ...]) -> None:
+    plane, _ = _counting_plane(outputs, row)
+    runner.validate_problem(plane(data_directory=str(tmp_path / "out")))
+    assert "validation passed" in capsys.readouterr().out
+    assert not (tmp_path / "out").exists() and not list(tmp_path.iterdir()), "validation wrote files"
+
+
+@pytest.mark.parametrize("spacetime", ["minkowski", "schwarzschild_ks", "kerr_ks"])
+def test_a_relativistic_plane_keeps_one_delta_per_grid_axis(spacetime: str) -> None:
+    _validate_perturbation_payload(plane_payload(4, regime="rhd", spacetime=spacetime))
+    with pytest.raises(ValueError, match="has 5 outputs; expected 4 primitive components"):
+        _validate_perturbation_payload(plane_payload(5, regime="rhd", spacetime=spacetime))
+    with pytest.raises(ValueError, match="has 5 outputs; expected 4 primitive components"):
+        _validate_perturbation_payload(plane_payload(5, regime="rhd", spacetime=spacetime, declared=3))
+
+
+@pytest.mark.parametrize(("regime", "dim", "width"), [("newtonian", 1, 3), ("newtonian", 3, 5), ("isothermal", 1, 2), ("isothermal", 3, 4)])
+def test_a_line_and_a_volume_keep_their_single_width(regime: str, dim: int, width: int) -> None:
+    _validate_perturbation_payload(plane_payload(width, regime=regime, dim=dim))
+    for outputs in (width - 1, width + 1):
+        with pytest.raises(ValueError, match=f"has {outputs} outputs; expected {width} primitive components"):
+            _validate_perturbation_payload(plane_payload(outputs, regime=regime, dim=dim))
+        with pytest.raises(ValueError, match=f"has {outputs} outputs; expected {width} primitive components"):
+            _validate_perturbation_payload(plane_payload(outputs, regime=regime, dim=dim, declared=3))
 
 
 def _problem():

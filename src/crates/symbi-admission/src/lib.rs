@@ -1,19 +1,23 @@
 // =============================================================================
 // lib.rs
 //
-// spacetime admission rules of a configured run, stated over plain values:
+// admission rules of a configured run, stated over plain values:
 // - check_horizon_containment: the mass and the spin describe a horizon, and
 //   a spherical schwarzschild grid starts outside it
 // - check_excision_request: a positive excision radius names an admissible
 //   chart, lies between the metric guard radius M/2 and the outer horizon,
 //   and stays clear of every refinement region
-// each returns Ok(()) or the refusal text the caller reports.
+// - perturbed_velocity_count: the outputs of a declared initial perturbation
+//   match the stored primitive layout, and how many stored velocities they
+//   write
+// each returns its verdict or the refusal text the caller reports.
 //
 // usage:
 //   symbi_admission::check_horizon_containment(spacetime, mass, spin, coords, r_min)?;
 //   symbi_admission::check_excision_request(
 //       r_exc, spacetime, coords, dims, mass, spin, refined, &regions, n_gpus,
 //   )?;
+//   let written = symbi_admission::perturbed_velocity_count(outputs, dims, dof, has_energy)?;
 // =============================================================================
 
 /// validate mass and spin before checking the inner grid radius.
@@ -190,6 +194,47 @@ pub fn check_excision_request(
         }
     }
     Ok(())
+}
+
+/// the stored velocity components a declared initial perturbation of `supplied` outputs writes,
+/// counted from the first in primitive order; every width outside the layout's forms is refused
+/// by name.
+/// the outputs are deltas read by position: density, then one per written velocity, then the
+/// pressure on a gas that evolves an energy. the grid dimension fixes where each output is
+/// evaluated; the stored layout fixes what it changes.
+/// - the complete tuple carries one delta per stored velocity and writes them all.
+/// - an energy-free gas that stores more velocities than the grid has axes also takes the short
+///   tuple of one delta per grid axis, which writes the first `grid_dims` stored velocities and
+///   leaves the rest as seeded. on an energy gas the same count reads two ways, a last velocity
+///   or the pressure, so the complete tuple is its one form.
+pub fn perturbed_velocity_count(
+    supplied: usize,
+    grid_dims: usize,
+    stored_velocities: usize,
+    has_energy: bool,
+) -> Result<usize, String> {
+    let complete = 1 + stored_velocities + usize::from(has_energy);
+    if supplied == complete {
+        return Ok(stored_velocities);
+    }
+    let short = 1 + grid_dims;
+    let takes_short = !has_energy && stored_velocities > grid_dims;
+    if takes_short && supplied == short {
+        return Ok(grid_dims);
+    }
+    Err(if takes_short {
+        format!(
+            "perturbation_expressions supplies {supplied} component(s); this run needs \
+             {complete} — density and {stored_velocities} velocity component(s) — or {short}, \
+             density and the first {grid_dims} stored velocity component(s)"
+        )
+    } else {
+        format!(
+            "perturbation_expressions supplies {supplied} component(s); this run needs \
+             {complete} — density, {stored_velocities} velocity component(s){}",
+            if has_energy { ", and pressure" } else { "" }
+        )
+    })
 }
 
 #[cfg(test)]
@@ -629,5 +674,110 @@ mod horizon_gate_tests {
                 assert!(check_horizon_containment(spacetime, 1.0, spin, "spherical", 3.0).is_ok());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod perturbation_layout_tests {
+    use super::perturbed_velocity_count;
+
+    /// (grid dimension, stored velocities, energy evolved, [(outputs, velocities written)]):
+    /// every layout a gas run stores and every width it takes
+    const LAYOUTS: [(usize, usize, bool, &[(usize, usize)]); 8] = [
+        (1, 1, true, &[(3, 1)]),
+        (2, 2, true, &[(4, 2)]),
+        (2, 3, true, &[(5, 3)]),
+        (3, 3, true, &[(5, 3)]),
+        (1, 1, false, &[(2, 1)]),
+        (2, 2, false, &[(3, 2)]),
+        (2, 3, false, &[(3, 2), (4, 3)]),
+        (3, 3, false, &[(4, 3)]),
+    ];
+
+    #[test]
+    fn a_complete_tuple_writes_every_stored_velocity() {
+        for (grid, stored, energy, _) in LAYOUTS {
+            let complete = 1 + stored + usize::from(energy);
+            assert_eq!(
+                perturbed_velocity_count(complete, grid, stored, energy),
+                Ok(stored),
+                "grid {grid}, {stored} stored velocities, energy {energy}"
+            );
+        }
+        // the plane that stores a third velocity: the pure out-of-plane delta of an energy-free
+        // gas is (0, 0, 0, dv3) and of an energy gas (0, 0, 0, dv3, 0)
+        assert_eq!(perturbed_velocity_count(4, 2, 3, false), Ok(3));
+        assert_eq!(perturbed_velocity_count(5, 2, 3, true), Ok(3));
+    }
+
+    #[test]
+    fn the_short_tuple_of_an_energy_free_gas_writes_one_velocity_per_grid_axis() {
+        assert_eq!(perturbed_velocity_count(3, 2, 3, false), Ok(2));
+        // the complete tuple on the same layout reaches the third component
+        assert_eq!(perturbed_velocity_count(4, 2, 3, false), Ok(3));
+    }
+
+    #[test]
+    fn an_energy_gas_takes_the_complete_tuple_alone() {
+        // four outputs on three stored velocities read two ways, (dv1, dv2, dv3) or (dv1, dv2, dp)
+        assert!(perturbed_velocity_count(4, 2, 3, true).is_err());
+        assert_eq!(perturbed_velocity_count(5, 2, 3, true), Ok(3));
+    }
+
+    #[test]
+    fn every_other_width_is_refused() {
+        for (grid, stored, energy, taken) in LAYOUTS {
+            for supplied in 0..=8 {
+                let verdict = perturbed_velocity_count(supplied, grid, stored, energy);
+                match taken.iter().find(|(width, _)| *width == supplied) {
+                    Some(&(_, written)) => assert_eq!(
+                        verdict,
+                        Ok(written),
+                        "{supplied} outputs on grid {grid}, {stored} stored velocities, energy {energy}"
+                    ),
+                    None => assert!(
+                        verdict.is_err(),
+                        "{supplied} outputs on grid {grid}, {stored} stored velocities, energy {energy}: {verdict:?}"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_written_slot_lies_inside_the_payload() {
+        for (grid, stored, energy, taken) in LAYOUTS {
+            for &(supplied, _) in taken {
+                let written = perturbed_velocity_count(supplied, grid, stored, energy)
+                    .unwrap_or_else(|refusal| panic!("{supplied} outputs on grid {grid}, {stored} stored: {refusal}"));
+                assert!(written <= stored, "writes {written} of {stored} stored velocities");
+                if energy {
+                    // the pressure delta is the output after the last velocity, the last of the tuple
+                    assert_eq!(1 + written, supplied - 1);
+                } else {
+                    assert!(written < supplied);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn refusals_keep_their_text() {
+        assert_eq!(
+            perturbed_velocity_count(4, 2, 3, true).unwrap_err(),
+            "perturbation_expressions supplies 4 component(s); this run needs 5 — density, \
+             3 velocity component(s), and pressure"
+        );
+        assert_eq!(
+            perturbed_velocity_count(4, 2, 2, false).unwrap_err(),
+            "perturbation_expressions supplies 4 component(s); this run needs 3 — density, \
+             2 velocity component(s)"
+        );
+        assert_eq!(
+            perturbed_velocity_count(5, 2, 3, false).unwrap_err(),
+            "perturbation_expressions supplies 5 component(s); this run needs 4 — density \
+             and 3 velocity component(s) — or 3, density and the first 2 stored velocity \
+             component(s)"
+        );
     }
 }
