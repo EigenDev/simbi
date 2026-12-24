@@ -9689,33 +9689,26 @@ macro_rules! build_and_run_imhd {
     }};
 }
 
-/// the multi-gpu (gpus>1) adiabatic MHD path: the MHD analog of `build_and_run_hydro_decomposed`.
-/// decompose the domain into `cfg.n_gpus` tiles, bind each to a device, and evolve them in lockstep
-/// with the staggered-CT halo exchange (`decomp::evolve_decomposed`, which holds
-/// `decomposed == monolithic` to round-off with div(B) exact). cell state seeds `MhdPrim` from the
-/// global prim rows; the staggered face B seeds each tile from its slice of the global
-/// `staggered_bfields` (`tile_face_buffer`), so the shared internal face is identical in both
-/// neighbors by construction. output gathers cell fields + cell B (`gather_interiors`) and the
-/// staggered faces (`gather_faces`) into one global sim written by the existing checkpoint path.
-/// single-level only: refinement with gpus>1 is refused; immersed bodies attach per tile at
-/// their global positions.
-macro_rules! build_and_run_mhd_decomposed {
-    ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty) => {{
+/// the single-level tiles of a magnetized regime built in process, and the run over them: the
+/// domain splits into `cfg.n_gpus` tiles, each bound to a device, which evolve in lockstep under
+/// the staggered-CT halo exchange. a tile seeds its cells from the whole grid's rows and its
+/// staggered faces from its slice of the whole grid's generators, so a face two tiles share
+/// holds one value in both. `$eos` is the regime's closure, `$name` names the regime in the
+/// generator-count refusal, `$prim` builds a cell's primitive from its row and its magnetic
+/// vector, and the closure clause installs a tile's eos closure after its kernels
+macro_rules! build_and_run_magnetized_decomposed_flat {
+    ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty, $eos:expr, $eos_ty:ty, $name:literal, $prim:expr) => {
+        build_and_run_magnetized_decomposed_flat!(
+            $cfg, $prims, $bufs, $regime, $regime_ty, $d, $geom, $geom_ty, $eos, $eos_ty, $name, $prim, closure = |_sim, _tile_lo, _n, _whole| {}
+        )
+    };
+    ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty, $eos:expr, $eos_ty:ty, $name:literal, $prim:expr,
+     closure = |$closure_sim:ident, $closure_lo:ident, $closure_n:ident, $closure_whole:ident| $closure:expr) => {{
         use symbi::sim::decomp::unflatten;
         let cfg: &Config = $cfg;
         let prims: &[Vec<f64>] = $prims;
         let bufs: &[Vec<f64>] = $bufs;
-        type Sim = SimDefaultGeneric<$regime_ty, $d, 3, $geom_ty, EosSelect<f64>>;
-
-        if cfg.refinement_enabled {
-            return build_and_run_magnetized_decomposed_refined!(
-                cfg, prims, bufs, $regime, $regime_ty, $d, $geom, $geom_ty, host_eos(cfg), EosSelect<f64>,
-                |row: &Vec<f64>, mag: [f64; 3]| MhdPrim::new(
-                    Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])),
-                    Tensor::new(mag),
-                )
-            );
-        }
+        type Sim = SimDefaultGeneric<$regime_ty, $d, 3, $geom_ty, $eos_ty>;
 
         let n: [usize; $d] = std::array::from_fn(|ax| cfg.n_cells[ax]);
         let total: usize = n.iter().product();
@@ -9723,7 +9716,7 @@ macro_rules! build_and_run_mhd_decomposed {
             return Err(format!("prim_gen yielded {} cells, expected {total}", prims.len()));
         }
         if bufs.len() < 3 {
-            return Err(format!("mhd needs 3 staggered b-field generators, got {}", bufs.len()));
+            return Err(format!("{} needs 3 staggered b-field generators, got {}", $name, bufs.len()));
         }
         let partition = tile_partition(n, cfg)?;
         let counts = partition.counts();
@@ -9744,7 +9737,7 @@ macro_rules! build_and_run_mhd_decomposed {
                 // domain); the shared internal face reads the same global value in both neighbors.
                 let tile_faces: Vec<Vec<f64>> =
                     (0..$d).map(|d| tile_face_buffer::<$d, f64>(&bufs[d], n, m, tile_lo, d)).collect();
-                let sim = Sim::build($regime, host_eos(cfg), $geom)
+                let sim = Sim::build($regime, $eos, $geom)
                     .placed(&whole, &tile)
                     .cfl(cfg.cfl)
                     .timestepping(cfg.timestepping)
@@ -9756,7 +9749,7 @@ macro_rules! build_and_run_mhd_decomposed {
                         // generators and the single-grid build share, and its magnetic vector
                         let row = &prims[global_lin::<$d>(&tile_lo, &idx, &n)];
                         let mag_arr = cell_magnetic::<$d>(magnetic_components::<$d>(cfg), bufs, &tile_lo, idx, n);
-                        MhdPrim::new(Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])), Tensor::new(mag_arr))
+                        $prim(row, mag_arr)
                     })
                     .seed_faces_indexed(&tile_faces)
                     .build();
@@ -9773,6 +9766,11 @@ macro_rules! build_and_run_mhd_decomposed {
                 // the numerics, sources and driven boundaries the single grid installs, each tile
                 // evaluating its sources and prescriptions at the whole grid's coordinates
                 let sub = mhd_kernels(sim.substrate(), &settings, LevelRole::Root).map_err(|e| format!("tile {flat}: {e}"))?;
+                // the regime's eos closure on the tile, installed after its kernels
+                {
+                    let ($closure_sim, $closure_lo, $closure_n, $closure_whole) = (&sim, tile_lo, n, &whole);
+                    $closure;
+                }
                 Ok((sim, sub))
             })?;
             tiles.push(built);
@@ -9787,7 +9785,7 @@ macro_rules! build_and_run_mhd_decomposed {
         // tiles by position, so the run starts from the particles a single grid would carry;
         // the whole-grid state lives for that seeding alone.
         if cfg.seeds_tracers() {
-        let mut global = Sim::build($regime, host_eos(cfg), $geom)
+        let mut global = Sim::build($regime, $eos, $geom)
             .placed(&whole, &whole.single())
             .cfl(cfg.cfl)
             .timestepping(cfg.timestepping)
@@ -9797,7 +9795,7 @@ macro_rules! build_and_run_mhd_decomposed {
             .set_initial_indexed(|idx, _x| {
                 let row = &prims[global_lin::<$d>(&[0; $d], &idx, &n)];
                 let mag_arr = cell_magnetic::<$d>(magnetic_components::<$d>(cfg), bufs, &[0; $d], idx, n);
-                MhdPrim::new(Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])), Tensor::new(mag_arr))
+                $prim(row, mag_arr)
             })
             .seed_faces_indexed(&bufs[0..$d])
             .build();
@@ -9823,16 +9821,50 @@ macro_rules! build_and_run_mhd_decomposed {
     }};
 }
 
+/// the multi-gpu (gpus>1) adiabatic MHD path: the MHD analog of `build_and_run_hydro_decomposed`.
+/// decompose the domain into `cfg.n_gpus` tiles, bind each to a device, and evolve them in lockstep
+/// with the staggered-CT halo exchange (`decomp::evolve_decomposed`, which holds
+/// `decomposed == monolithic` to round-off with div(B) exact). cell state seeds `MhdPrim` from the
+/// global prim rows; the staggered face B seeds each tile from its slice of the global
+/// `staggered_bfields` (`tile_face_buffer`), so the shared internal face is identical in both
+/// neighbors by construction. output gathers cell fields + cell B (`gather_interiors`) and the
+/// staggered faces (`gather_faces`) into one global sim written by the existing checkpoint path.
+/// single-level only: refinement with gpus>1 is refused; immersed bodies attach per tile at
+/// their global positions.
+macro_rules! build_and_run_mhd_decomposed {
+    ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty) => {{
+        let cfg: &Config = $cfg;
+        let prims: &[Vec<f64>] = $prims;
+        let bufs: &[Vec<f64>] = $bufs;
+
+        if cfg.refinement_enabled {
+            return build_and_run_magnetized_decomposed_refined!(
+                cfg, prims, bufs, $regime, $regime_ty, $d, $geom, $geom_ty, host_eos(cfg), EosSelect<f64>,
+                |row: &Vec<f64>, mag: [f64; 3]| MhdPrim::new(
+                    Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])),
+                    Tensor::new(mag),
+                )
+            );
+        }
+
+        build_and_run_magnetized_decomposed_flat!(
+            cfg, prims, bufs, $regime, $regime_ty, $d, $geom, $geom_ty, host_eos(cfg), EosSelect<f64>, "mhd",
+            |row: &Vec<f64>, mag: [f64; 3]| MhdPrim::new(
+                Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])),
+                Tensor::new(mag),
+            )
+        )
+    }};
+}
+
 /// the multi-gpu (gpus>1) isothermal MHD path: identical tiling/face-seeding/gather to the
 /// adiabatic decomposed macro, but the iso primitive has no pressure slot (`IsoModel` zst) and the
 /// eos closure is `p = cs^2 rho`. single-level only.
 macro_rules! build_and_run_imhd_decomposed {
     ($cfg:expr, $prims:expr, $bufs:expr, $d:literal, $geom:expr, $geom_ty:ty) => {{
-        use symbi::sim::decomp::unflatten;
         let cfg: &Config = $cfg;
         let prims: &[Vec<f64>] = $prims;
         let bufs: &[Vec<f64>] = $bufs;
-        type Sim = SimDefaultGeneric<IsothermalMhd, $d, 3, $geom_ty, Isothermal<f64>>;
 
         if cfg.refinement_enabled {
             // a locally isothermal closure: every level's cs^2 rebuilt from the whole patch, as the
@@ -9856,103 +9888,16 @@ macro_rules! build_and_run_imhd_decomposed {
             );
         }
 
-        let n: [usize; $d] = std::array::from_fn(|ax| cfg.n_cells[ax]);
-        let total: usize = n.iter().product();
-        if prims.len() != total {
-            return Err(format!("prim_gen yielded {} cells, expected {total}", prims.len()));
-        }
-        if bufs.len() < 3 {
-            return Err(format!("imhd needs 3 staggered b-field generators, got {}", bufs.len()));
-        }
-        let partition = tile_partition(n, cfg)?;
-        let counts = partition.counts();
-        let ntiles: usize = counts.iter().product();
-        let settings = KernelSettings::of(cfg, <IsothermalMhd as Regime<f64, $d>>::SPEC);
-        let whole = whole_grid::<$d>(cfg);
-
-        let mut tiles: Vec<(Sim, _)> = Vec::with_capacity(ntiles);
-        for flat in 0..ntiles {
-            let tc = unflatten(flat, counts);
-            // the tile's place on the whole grid: its first cell, its cells and the boundaries its
-            // faces carry; every position it evaluates is the whole grid's bit for bit
-            let tile = whole.place(&partition, tc);
-            let (tile_lo, m) = (tile.offset, tile.cells);
-            let dev = flat as i32;
-            let built = symbi::symbi_xpu::with_device(dev, || -> Result<(Sim, _), String> {
-                let tile_faces: Vec<Vec<f64>> =
-                    (0..$d).map(|d| tile_face_buffer::<$d, f64>(&bufs[d], n, m, tile_lo, d)).collect();
-                let sim = Sim::build(IsothermalMhd, Isothermal { cs: cfg.cs }, $geom)
-                    .placed(&whole, &tile)
-                    .cfl(cfg.cfl)
-                    .timestepping(cfg.timestepping)
-                    .cyl_plane(cfg.cyl_plane)
-                    .allocate()
-                    .map_err(|e| format!("tile {flat} allocate: {e:?}"))?
-                    .set_initial_indexed(|idx, _x| {
-                        let row = &prims[global_lin::<$d>(&tile_lo, &idx, &n)];
-                        let mag_arr = cell_magnetic::<$d>(magnetic_components::<$d>(cfg), bufs, &tile_lo, idx, n);
-                        MhdPrimG::<f64, 3, IsoModel>::new(PrimG::isothermal(Density(row[0]), Tensor::new([row[1], row[2], row[3]])), Tensor::new(mag_arr))
-                    })
-                    .seed_faces_indexed(&tile_faces)
-                    .build();
-                // attach the immersed bodies per tile (gravity + accretion sink). all tiles share the
-                // bodies at their global positions; each applies the source to its own cells. the
-                // decomposed loop sums the backward feedback across tiles + advances the prescribed
-                // binary orbit identically.
-
-                let sim = if !carries_bodies(cfg) {
-                    sim
-                } else {
-                    attach_bodies_and_shapes!(sim, cfg, $d)
-                };
-                // the numerics, sources and driven boundaries the single grid installs, each tile
-                // evaluating its sources and prescriptions at the whole grid's coordinates
-                let sub = mhd_kernels(sim.substrate(), &settings, LevelRole::Root).map_err(|e| format!("tile {flat}: {e}"))?;
-                seed_mhd_local_cs2!(sim, cfg, prims, tile_lo, n, &whole, $d);
-                Ok((sim, sub))
-            })?;
-            tiles.push(built);
-        }
-
-        let offsets = tile_offsets(&partition);
-        let grid = decomposed_grid::<$d>(cfg, tiles[0].0.geom.ng);
-        // the tracer population seeds once from the whole-grid density and splits across the
-        // tiles by position, so the run starts from the particles a single grid would carry;
-        // the whole-grid state lives for that seeding alone.
-        if cfg.seeds_tracers() {
-        let mut global = Sim::build(IsothermalMhd, Isothermal { cs: cfg.cs }, $geom)
-            .placed(&whole, &whole.single())
-            .cfl(cfg.cfl)
-            .timestepping(cfg.timestepping)
-            .cyl_plane(cfg.cyl_plane)
-            .allocate()
-            .map_err(|e| format!("global output sim allocate: {e:?}"))?
-            .set_initial_indexed(|idx, _x| {
-                let row = &prims[global_lin::<$d>(&[0; $d], &idx, &n)];
-                let mag_arr = cell_magnetic::<$d>(magnetic_components::<$d>(cfg), bufs, &[0; $d], idx, n);
-                MhdPrimG::<f64, 3, IsoModel>::new(PrimG::isothermal(Density(row[0]), Tensor::new([row[1], row[2], row[3]])), Tensor::new(mag_arr))
-            })
-            .seed_faces_indexed(&bufs[0..$d])
-            .build();
-
-        if cfg.n_tracers > 0 {
-            let per_tile = partition_configured_tracers(&global, cfg, &partition);
-            let order = configured_ito_order(cfg)?;
-            for ((tile, _), set) in tiles.iter_mut().zip(per_tile) {
-                attach_tracer_set(tile, set, order)?;
-            }
-            match order {
-                Some(order) => {
-                    global.continuous_tracers = Some(
-                        symbi_sim::tracers::ContinuousTracerSet::allocate(0, order)
-                            .map_err(|detail| format!("continuous tracer output: {detail}"))?,
-                    );
-                }
-                None => global.tracers = Some(symbi_sim::tracers::TracerSet::default()),
-            }
-        }
-        }
-        run_decomposed_loop(cfg, tiles, offsets, grid, counts, None)
+        // the constant closure rides in the eos; a locally isothermal one is each tile's cs^2 read
+        // from the whole grid's rows
+        build_and_run_magnetized_decomposed_flat!(
+            cfg, prims, bufs, IsothermalMhd, IsothermalMhd, $d, $geom, $geom_ty, Isothermal { cs: cfg.cs }, Isothermal<f64>, "imhd",
+            |row: &Vec<f64>, mag: [f64; 3]| MhdPrimG::<f64, 3, IsoModel>::new(
+                PrimG::isothermal(Density(row[0]), Tensor::new([row[1], row[2], row[3]])),
+                Tensor::new(mag),
+            ),
+            closure = |sim, tile_lo, n, whole| seed_mhd_local_cs2!(sim, cfg, prims, tile_lo, n, whole, $d)
+        )
     }};
 }
 
