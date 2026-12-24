@@ -122,6 +122,7 @@ pub(crate) fn cell_magnetic<const D: usize>(components: [usize; 3], magnetic: &[
 
 #[cfg(test)]
 mod cell_placement_tests {
+    use super::super::walked;
     use super::{cell_magnetic, global_lin, tile_face_buffer};
     use std::collections::HashMap;
 
@@ -130,25 +131,6 @@ mod cell_placement_tests {
     const LINE: Layout<1> = ([9], [&[4]]);
     const PLANE: Layout<2> = ([7, 5], [&[3], &[2]]);
     const VOLUME: Layout<3> = ([5, 4, 3], [&[2], &[1], &[2]]);
-
-    /// the points of a box of `shape` points in generator order, found by counting: axis 0
-    /// advances first and each completed axis carries into the next
-    fn walked<const D: usize>(shape: [usize; D]) -> Vec<[usize; D]> {
-        let total: usize = shape.iter().product();
-        let mut points = Vec::with_capacity(total);
-        let mut at = [0usize; D];
-        for _ in 0..total {
-            points.push(at);
-            for ax in 0..D {
-                at[ax] += 1;
-                if at[ax] < shape[ax] {
-                    break;
-                }
-                at[ax] = 0;
-            }
-        }
-        points
-    }
 
     fn shifted<const D: usize>(lo: [usize; D], at: [usize; D]) -> [usize; D] {
         std::array::from_fn(|ax| lo[ax] + at[ax])

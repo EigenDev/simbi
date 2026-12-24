@@ -23,6 +23,7 @@ mod seed;
 
 use crate::seed::global_lin;
 use crate::seed::magnetic::{cell_field, cell_magnetic, face_avg_cell_b, staggered_shape, tile_face_buffer};
+use crate::seed::rows::{OwnedRows, tile_magnetic};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
@@ -2324,45 +2325,6 @@ fn drain_prims(prim_gen: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<f64>>> {
     Ok(buf)
 }
 
-/// the initial primitive rows of the tiles one worker holds, each tile's rows end to end in
-/// the generator order (axis 0 fastest) over the tile's own cells
-struct OwnedRows {
-    width: usize,
-    /// by whole-grid tile number: the tile's cells per axis and its rows
-    tiles: std::collections::HashMap<usize, (Vec<usize>, Vec<f64>)>,
-    /// by whole-grid tile number, for a magnetized run: the three magnetic components over
-    /// the tile, each end to end with axis 0 fastest. a component along a grid axis sits on
-    /// the tile's faces across that axis, one more point along it than the tile has cells;
-    /// a component out of the grid sits at the tile's cell centers
-    magnetic: std::collections::HashMap<usize, Vec<Vec<f64>>>,
-    /// on a resumed run: the row of the first cell the worker owns, which stands in every
-    /// cell of its tiles, beside a zero field, until the checkpoint restores the conserved
-    /// state, the saved primitives and the faces over each tile's whole allocation
-    standing: Option<Vec<f64>>,
-}
-
-/// the three magnetic components over one tile of `m` cells whose first cell sits at
-/// `tile_lo` on the whole grid of `n` cells, each end to end with axis 0 fastest over the
-/// tile's own points: the values the worker evaluated for the tile, or the tile's part of
-/// the whole grid's buffers. a face two tiles share carries one global index, so both hold
-/// one value
-fn tile_magnetic<'a, const D: usize>(
-    owned: Option<&'a OwnedRows>,
-    bufs: &[Vec<f64>],
-    flat: usize,
-    n: [usize; D],
-    m: [usize; D],
-    tile_lo: [usize; D],
-) -> std::borrow::Cow<'a, [Vec<f64>]> {
-    match owned {
-        Some(held) if held.standing.is_some() => {
-            std::borrow::Cow::Owned((0..3).map(|component| vec![0.0; staggered_shape(component, &m).iter().product()]).collect())
-        }
-        Some(held) => std::borrow::Cow::Borrowed(held.magnetic[&flat].as_slice()),
-        None => std::borrow::Cow::Owned((0..3).map(|component| tile_face_buffer::<D, f64>(&bufs[component], n, m, tile_lo, component)).collect()),
-    }
-}
-
 /// the physical component each of the three magnetic generators of a configuration holds, in
 /// generator order. the generator of grid axis `d` holds the component along that axis on the
 /// faces across it, and the generators out of the grid hold the remaining components at the
@@ -2378,35 +2340,6 @@ fn magnetic_components<const D: usize>(cfg: &Config) -> [usize; 3] {
     symbi_sim::state::magnetic_source_components(&axes)
 }
 
-impl OwnedRows {
-    /// the row of the cell at interior index `idx` of tile `flat`
-    fn row<const D: usize>(&self, flat: usize, idx: &[isize; D]) -> &[f64] {
-        if let Some(row) = &self.standing {
-            return row;
-        }
-        let (shape, rows) = &self.tiles[&flat];
-        let extent: [usize; D] = std::array::from_fn(|ax| shape[ax]);
-        let at = global_lin::<D>(&[0; D], idx, &extent) * self.width;
-        &rows[at..at + self.width]
-    }
-
-    /// the cells whose rows are held
-    fn cells(&self) -> usize {
-        if self.standing.is_some() {
-            return 1;
-        }
-        self.tiles.values().map(|(_, rows)| rows.len() / self.width).sum()
-    }
-
-    /// one held row, the rows all being one width
-    fn any_row(&self) -> Vec<f64> {
-        if let Some(row) = &self.standing {
-            return row.clone();
-        }
-        self.tiles.values().next().map(|(_, rows)| rows[..self.width].to_vec()).unwrap_or_default()
-    }
-}
-
 /// the rows and, for a magnetized run, the magnetic points of the tiles in `boxes`, asked of
 /// the config's cell callback and point callback by global index, and the points evaluated.
 /// a face on the rim of a tile is asked by each tile it bounds
@@ -2416,7 +2349,7 @@ fn evaluate_owned(
     boxes: &[(usize, Vec<usize>, Vec<usize>)],
     poles: Option<PoleRing>,
 ) -> PyResult<(OwnedRows, usize)> {
-    let mut held = OwnedRows { width: 0, tiles: std::collections::HashMap::new(), magnetic: std::collections::HashMap::new(), standing: None };
+    let mut held = OwnedRows::default();
     let mut points_evaluated = 0usize;
     for (flat, lo, shape) in boxes {
         if let Some(points) = points {
@@ -2455,19 +2388,10 @@ fn evaluate_owned(
                     seat_pole_rows(&ring, &mut components[1], at, m, side, &|ii, kk| around[ii + m[0] * kk]);
                 }
             }
-            held.magnetic.insert(*flat, components);
+            held.hold_magnetic(*flat, components);
         }
         let (width, rows): (usize, Vec<f64>) = cells.call1((lo.clone(), shape.clone()))?.extract()?;
-        let expected = shape.iter().product::<usize>() * width;
-        if width == 0 || rows.len() != expected || (held.width != 0 && held.width != width) {
-            return Err(PyValueError::new_err(format!(
-                "the cells of tile {flat} came back as {} values of rows {width} wide; its {} cells need {expected}",
-                rows.len(),
-                shape.iter().product::<usize>()
-            )));
-        }
-        held.width = width;
-        held.tiles.insert(*flat, (shape.clone(), rows));
+        held.hold_rows(*flat, shape, width, rows).map_err(PyValueError::new_err)?;
     }
     Ok((held, points_evaluated))
 }
@@ -2614,8 +2538,8 @@ impl AgreedSeed {
         .map_err(|e| format!("the initial state of worker {}'s tiles: {e}", self.report.worker))?;
         let scales = if self.excised {
             let (mut rho, mut pre) = (f64::INFINITY, f64::INFINITY);
-            for (_, rows) in held.tiles.values() {
-                let (tile_rho, tile_pre) = positive_minima(rows, held.width);
+            for rows in held.tile_rows() {
+                let (tile_rho, tile_pre) = positive_minima(rows, held.width());
                 (rho, pre) = (rho.min(tile_rho), pre.min(tile_pre));
             }
             let (rho, pre) = (agree(false, rho)?, agree(false, pre)?);
@@ -2846,69 +2770,6 @@ fn initial_excision_scales(prims: &[Vec<f64>]) -> Result<(f64, f64), String> {
 fn device_tiles_walk_the_iterator(device_build: bool, device_asked: bool) -> Option<&'static str> {
     (device_build && !device_asked)
         .then_some("a device worker: the cells of owned tiles are evaluated on device tiles where SIMBI_OWNED_CELLS_DEVICE=1 asks for them")
-}
-
-#[cfg(test)]
-mod tile_magnetic_tests {
-    use super::{OwnedRows, cell_magnetic, face_avg_cell_b, global_lin, staggered_shape, tile_face_buffer, tile_magnetic};
-
-    /// a field whose value names its component and its global index
-    fn point(component: usize, ii: usize, jj: usize) -> f64 {
-        1000.0 * component as f64 + 37.0 * jj as f64 + ii as f64 + 0.25
-    }
-
-    /// one component over the box of `cells` cells at `lo`, axis 0 fastest
-    fn evaluated(component: usize, lo: [usize; 2], cells: [usize; 2]) -> Vec<f64> {
-        let shape = staggered_shape(component, &cells);
-        (0..shape[1]).flat_map(|jj| (0..shape[0]).map(move |ii| point(component, lo[0] + ii, lo[1] + jj))).collect()
-    }
-
-    fn held(lo: [usize; 2], m: [usize; 2]) -> OwnedRows {
-        OwnedRows {
-            width: 0,
-            tiles: std::collections::HashMap::new(),
-            magnetic: std::collections::HashMap::from([(3, (0..3).map(|component| evaluated(component, lo, m)).collect())]),
-            standing: None,
-        }
-    }
-
-    #[test]
-    fn a_tiles_own_points_equal_its_part_of_the_whole_grids_and_average_to_the_same_cell_field() {
-        let (n, lo, m) = ([7usize, 5], [3usize, 2], [4usize, 3]);
-        let bufs: Vec<Vec<f64>> = (0..3).map(|component| evaluated(component, [0, 0], n)).collect();
-        let owned = held(lo, m);
-        let sliced = tile_magnetic::<2>(None, &bufs, 3, n, m, lo);
-        let own = tile_magnetic::<2>(Some(&owned), &[], 3, n, m, lo);
-        assert_eq!(sliced.len(), 3);
-        assert_eq!(sliced.iter().map(Vec::len).collect::<Vec<_>>(), vec![5 * 3, 4 * 4, 4 * 3]);
-        assert_eq!(&*sliced, &*own);
-        // the faces across each grid axis are the whole grid's at the tile's global indices
-        for component in 0..2 {
-            assert_eq!(own[component], tile_face_buffer::<2, f64>(&bufs[component], n, m, lo, component));
-        }
-        // each cell's field is the whole grid's: the mean of its two faces read at the cell's
-        // global index, and the out-of-grid component at its global cell
-        for jj in 0..m[1] as isize {
-            for ii in 0..m[0] as isize {
-                let global = [lo[0] as isize + ii, lo[1] as isize + jj];
-                let want = [
-                    face_avg_cell_b::<2, f64>(&bufs[0], 0, global, n),
-                    face_avg_cell_b::<2, f64>(&bufs[1], 1, global, n),
-                    bufs[2][global_lin::<2>(&lo, &[ii, jj], &n)],
-                ];
-                assert_eq!(cell_magnetic::<2>([0, 1, 2], &own, &[0; 2], [ii, jj], m), want, "cell ({ii}, {jj})");
-                // on the (r, z) plane the axial faces are the third component of the cell
-                // vector and the cell-centered generator is the second
-                assert_eq!(cell_magnetic::<2>([0, 2, 1], &own, &[0; 2], [ii, jj], m), [want[0], want[2], want[1]], "cell ({ii}, {jj}) on the (r, z) plane");
-            }
-        }
-        // a tile evaluated one index off along either axis holds other points
-        for displaced in [[lo[0] + 1, lo[1]], [lo[0], lo[1] + 1]] {
-            let off = held(displaced, m);
-            let other = tile_magnetic::<2>(Some(&off), &[], 3, n, m, lo);
-            assert!((0..3).all(|component| other[component] != sliced[component]), "a tile at {displaced:?} holds the points of the tile at {lo:?}");
-        }
-    }
 }
 
 #[cfg(test)]
@@ -17869,12 +17730,7 @@ fn launch_worker(
                     poles: pole_ring(&cfg),
                 });
             }
-            let held = OwnedRows {
-                width: 5,
-                tiles: std::collections::HashMap::new(),
-                magnetic: std::collections::HashMap::new(),
-                standing: Some(vec![1.0, 0.0, 0.0, 0.0, 1.0]),
-            };
+            let held = OwnedRows::standing(vec![1.0, 0.0, 0.0, 0.0, 1.0]);
             (Vec::new(), Some(held), Vec::new())
         }
         (None, Some(cells), Ok(boxes)) => {
@@ -17886,7 +17742,7 @@ fn launch_worker(
                     if width == 0 || row.len() != width {
                         return Err(PyValueError::new_err(format!("the first owned cell came back as {} values of a row {width} wide", row.len())));
                     }
-                    let held = OwnedRows { width, tiles: std::collections::HashMap::new(), magnetic: std::collections::HashMap::new(), standing: Some(row) };
+                    let held = OwnedRows::standing(row);
                     report.print(["checkpoint", "checkpoint"], 1, 0, "the checkpoint restores every field of the worker's tiles: the first owned cell is evaluated for the row contract");
                     held
                 }
@@ -17908,7 +17764,7 @@ fn launch_worker(
                 Some(row) => row?.extract()?,
                 None => return Err(PyValueError::new_err("the config's initial state iterator yields no row")),
             };
-            let held = OwnedRows { width: row.len(), tiles: std::collections::HashMap::new(), magnetic: std::collections::HashMap::new(), standing: Some(row) };
+            let held = OwnedRows::standing(row);
             report.print(["checkpoint", "checkpoint"], 1, 0, "the checkpoint restores every field of the worker's tiles: the iterator's first row is read for the row contract");
             (Vec::new(), Some(held), Vec::new())
         }
