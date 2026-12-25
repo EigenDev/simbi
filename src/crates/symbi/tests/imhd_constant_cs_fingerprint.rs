@@ -7,8 +7,9 @@
 // closure carries a prescribed sound-speed field; a run whose field is uniform is this run, so
 // the hashes hold across that field's introduction and any later change to the closure. the
 // slip solver's inner products and body heat are exact sums rounded once, which the 3D hash
-// records. the 3D sink's unit mass pulls the gas through the softened body source; the same run
-// with a massless sink hashes to 0x9c1596142a1aee23.
+// records. the 3D sink's unit mass pulls the gas through the softened body source. both hashes
+// record the order of the contact edge field's sums, the four face fields as
+// (E_s + E_n) + (E_w + E_e) and the four upwinded derivatives as (d_w - d_e) + (d_s - d_n).
 // =============================================================================
 
 use symbi::regimes::substrate_isothermal_mhd::IsothermalMhdSubstrateKernelSet;
@@ -135,5 +136,5 @@ fn the_3d_isothermal_slip_sink_fingerprint_holds() {
     assert_eq!(h, FINGERPRINT_3D, "the constant-sound-speed 3D isothermal slip path changed");
 }
 
-const FINGERPRINT_2P5D: u64 = 0x6dfa4ab720c0cd33;
-const FINGERPRINT_3D: u64 = 0x7653944b06cc6926;
+const FINGERPRINT_2P5D: u64 = 0x2f3b02407ba7f695;
+const FINGERPRINT_3D: u64 = 0xad5321c059b820a2;

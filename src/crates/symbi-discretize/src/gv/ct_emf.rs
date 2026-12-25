@@ -102,6 +102,9 @@ fn gr_plane_pos<'t>(coords: Coords, axes: &[usize], p0: Gv<'t>, p1: Gv<'t>) -> T
 /// continuously through f=0 (= a hard 3-way sign in the |f|>>eps limit). div(B) unaffected.
 /// `band`, where given, holds each face's mass-flux roundoff in the order of `dflux`: a face
 /// whose |f| lies within its band takes s = 0 exactly, the centered derivative.
+/// the four face EMFs sum as (south + north) + (west + east) and the four derivatives as
+/// (west - east) + (south - north). a mirror across either in-plane axis sends each pair to plus
+/// or minus itself, so the edge EMFs of mirror-image inputs are mirror images to the last bit.
 fn ct_contact_emf_gv<'t>(face_e: [Gv<'t>; 4], cell_e: [Gv<'t>; 4], dflux: [Gv<'t>; 4], band: Option<[Gv<'t>; 4]>) -> Gv<'t> {
     let [en, es, ee, ew] = face_e;
     let [ene, enw, ese, esw] = cell_e;
@@ -109,7 +112,7 @@ fn ct_contact_emf_gv<'t>(face_e: [Gv<'t>; 4], cell_e: [Gv<'t>; 4], dflux: [Gv<'t
     let two = Gv::from_f64(2.0);
     let flux_scale = fnf.abs().max(fs.abs()).max(fe.abs()).max(fw.abs());
     let eps = Gv::from_f64(32.0 * f64::EPSILON) * flux_scale;
-    let eavg = Gv::from_f64(0.25) * (es + en + ew + ee);
+    let eavg = Gv::from_f64(0.25) * ((es + en) + (ew + ee));
     let soft = |f: Gv<'t>, resolved_above: Option<Gv<'t>>, a: Gv<'t>, b: Gv<'t>| {
         let denominator = f.abs() + eps;
         let nonzero = denominator.cmp_gt(Gv::ZERO);
@@ -129,7 +132,7 @@ fn ct_contact_emf_gv<'t>(face_e: [Gv<'t>; 4], cell_e: [Gv<'t>; 4], dflux: [Gv<'t
     let de_jr = soft(fe, band_e, two * (ese - es), two * (ene - en)); // east
     let de_kl = soft(fs, band_s, two * (ew - esw), two * (ee - ese)); // south
     let de_kr = soft(fnf, band_n, two * (enw - ew), two * (ene - ee)); // north
-    eavg + Gv::from_f64(0.125) * (de_jl - de_jr + de_kl - de_kr)
+    eavg + Gv::from_f64(0.125) * ((de_jl - de_jr) + (de_kl - de_kr))
 }
 
 /// the orthogonal-curl scale-factor weights for the

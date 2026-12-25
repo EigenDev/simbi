@@ -6,7 +6,9 @@
 // slip sink, advanced a few root steps and hashed over every interior conserved value, cell field,
 // and stored face. the refined 2.5D hierarchy composes this step; the single grid is unchanged
 // by that composition. the slip solver's inner products and body heat are exact sums rounded
-// once, which the pinned hash records.
+// once, which the pinned hash records. it records as well the order of the contact edge field's
+// sums, the four face fields as (E_s + E_n) + (E_w + E_e) and the four upwinded derivatives as
+// (d_w - d_e) + (d_s - d_n).
 // =============================================================================
 
 use symbi::regimes::substrate_newtonian_mhd::NewtonianMhdSubstrateKernelSet;
@@ -97,4 +99,4 @@ fn the_2p5d_adiabatic_slip_sink_fingerprint_holds() {
     assert_eq!(h, FINGERPRINT, "the single-grid 2.5D adiabatic slip path changed");
 }
 
-const FINGERPRINT: u64 = 0x40a8c8427adfde02;
+const FINGERPRINT: u64 = 0x4fa275ba3cd27d52;
