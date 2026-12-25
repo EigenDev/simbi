@@ -661,7 +661,8 @@ fn four_workers_with_distinct_neighbors_match_the_reference() {
 /// and equals a clean single worker that merely takes the accepted timestep at that step,
 /// which is the statement that the replay started from the entry. arms: the rejection in
 /// the predictor, in the corrector, and twice in one run; two even workers, four with
-/// distinct neighbors, and three tiles unevenly owned by two workers.
+/// distinct neighbors, and three tiles unevenly owned by two workers, once with the two tiles
+/// of one worker side by side and once with them apart, the other worker's tile between them.
 #[test]
 fn a_rejection_on_one_worker_rolls_back_all() {
     if in_worker_role() {
@@ -741,12 +742,23 @@ fn a_rejection_on_one_worker_rolls_back_all() {
                 },
                 1,
             ),
+            (
+                2,
+                Arm {
+                    cuts0: vec![20, 44],
+                    cuts1: vec![],
+                    periodic: [false, false],
+                    owner: vec![0, 1, 0],
+                },
+                1,
+            ),
         ] {
-            let outcomes = run_arm(test, &format!("{label}_w{workers}_{}", arm.cuts0.len()), &arm, &inject(injected));
+            let owners: String = arm.owner.iter().map(|w| w.to_string()).collect();
+            let outcomes = run_arm(test, &format!("{label}_w{workers}_{owners}"), &arm, &inject(injected));
             assert_all_ok(&outcomes);
-            assert_eq!(global_density(&outcomes), want, "{label}, {workers} workers: density");
+            assert_eq!(global_density(&outcomes), want, "{label}, owners {owners}: density");
             for o in &outcomes {
-                assert_eq!(o.report.as_ref().expect("report"), &single_report, "{label}, {workers} workers: report");
+                assert_eq!(o.report.as_ref().expect("report"), &single_report, "{label}, owners {owners}: report");
             }
         }
     }

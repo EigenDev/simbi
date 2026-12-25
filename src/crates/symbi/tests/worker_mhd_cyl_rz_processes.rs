@@ -16,7 +16,9 @@
 // worker holds it. arms: a cut along z, a cut along r, and a two-by-two
 // layout with the cell in a tile corner, each with the flag in the RK2
 // predictor and in the corrector, under the Contact and under the UCT corner
-// EMF. every arm compares its assembled cells and
+// EMF; and two ragged radial layouts of three tiles on two workers, the two
+// outer tiles held by one worker, with the flag against either cut. every arm
+// compares its assembled cells and
 // faces bit for bit with the one-worker run under the same flag, asserts that
 // the two copies of every shared face agree, that div B in the chart's
 // r-weighted form is at round-off per tile and on the assembled grid, that no
@@ -730,6 +732,20 @@ fn r_cut_two_workers() -> Arm {
     }
 }
 
+/// three radial tiles of 11, 9 and 12 cells on two workers: `outer` holds the two outer tiles,
+/// which share no face, and the other worker holds the middle one, so both cuts join tiles of
+/// different workers
+fn ragged_r_cuts(outer: u32) -> Arm {
+    let arm = Arm {
+        cuts0: vec![11, 20],
+        cuts1: vec![],
+        owner: vec![outer, 1 - outer, outer],
+    };
+    let held: Vec<usize> = (0..arm.owner.len()).filter(|&f| arm.owner[f] == outer).collect();
+    assert_eq!(held, [0, 2], "worker {outer} holds tiles {held:?}");
+    arm
+}
+
 fn four_workers() -> Arm {
     Arm {
         cuts0: vec![16],
@@ -821,6 +837,26 @@ cut_arm!(
     &[1],
     1,
     "uct"
+);
+// worker 0 holds the flagged tile 0 and tile 2 beyond the middle tile; worker 1 corrects
+// across the inner cut
+cut_arm!(
+    trouble_against_the_inner_ragged_r_cut_in_the_predictor,
+    ragged_r_cuts(0),
+    (10, 10),
+    &[1],
+    0,
+    "contact"
+);
+// worker 0 holds the flagged middle tile; worker 1 holds both outer tiles and corrects across
+// the outer cut alone
+cut_arm!(
+    trouble_against_the_outer_ragged_r_cut_in_the_corrector,
+    ragged_r_cuts(1),
+    (19, 10),
+    &[1],
+    1,
+    "contact"
 );
 cut_arm!(
     trouble_in_a_tile_corner_in_the_predictor,
