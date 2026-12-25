@@ -1590,7 +1590,7 @@ fn parse_config(dict: &Bound<'_, PyDict>) -> PyResult<Config> {
             .flatten()
             .and_then(|v| v.extract::<String>().ok())
             .unwrap_or_else(|| "t".to_string()),
-        bodies: parse_bodies(dict),
+        bodies: parse_bodies(dict)?,
         bonded_assembly: parse_bonded_assembly(dict)?,
         n_tracers: dict
             .get_item("n_tracers")
@@ -1765,24 +1765,25 @@ fn parse_bonded_assembly(dict: &Bound<'_, PyDict>) -> PyResult<Option<BondedAsse
     }))
 }
 
-fn parse_bodies(dict: &Bound<'_, PyDict>) -> Vec<BodyParams> {
+fn parse_bodies(dict: &Bound<'_, PyDict>) -> PyResult<Vec<BodyParams>> {
     let mut out: Vec<BodyParams> = Vec::new();
     // the gravitational body-system branch (`body_system.binary_config`): the binary components are
     // gravitating accretors whose initial positions/velocities come from the Keplerian orbit (the
     // config leaves the component positions at the origin, delegating the ICs to the backend). the
     // orbit itself is attached separately via `parse_binary` -> `with_binary_params`.
-    parse_binary_components(dict, &mut out);
+    parse_binary_components(dict, &mut out)?;
     let Ok(Some(obj)) = dict.get_item("immersed_bodies") else {
-        return out;
+        return Ok(out);
     };
     let Ok(list) = obj.extract::<Vec<Bound<'_, PyAny>>>() else {
-        return out;
+        return Ok(out);
     };
     out.reserve(list.len());
-    for item in &list {
+    for (index, item) in list.iter().enumerate() {
         let Ok(b) = item.cast::<PyDict>() else {
             continue;
         };
+        let path = format!("immersed_bodies[{index}]");
         let f = |k: &str| -> f64 {
             b.get_item(k)
                 .ok()
@@ -1830,7 +1831,7 @@ fn parse_bodies(dict: &Bound<'_, PyDict>) -> Vec<BodyParams> {
         let is_rigid = capability & RIGID_BIT != 0;
         let inertia = sub_f64(b, "rigid", "inertia", 0.0);
         let no_slip = sub_bool(b, "rigid", "apply_no_slip", true);
-        let shape_json = get_shape_json(b);
+        let shape_json = get_shape_json(b, &path)?;
         let omega = sub_f64(b, "rigid", "omega", 0.0);
         let spin_axis = sub_vec3(b, "rigid", "spin_axis", [0.0, 0.0, 1.0]);
         // all-zero sentinel = unspecified (isotropic); a valid tensor has all moments > 0.
@@ -1872,36 +1873,46 @@ fn parse_bodies(dict: &Bound<'_, PyDict>) -> Vec<BodyParams> {
             inertia_principal,
             two_way_coupling,
             magnetic_resistivity: sub_f64_opt(b, "magnetic", "resistivity"),
-            magnetic_slip: parse_magnetic_slip(b),
+            magnetic_slip: parse_magnetic_slip(b, &path)?,
         });
     }
-    out
+    Ok(out)
 }
 
 /// the `magnetic.slip` group, when the body declares the magnetic slip. a declared group with a
-/// missing or non-numeric scale is a wire fault and fails here rather than silently defaulting.
-fn parse_magnetic_slip(body: &Bound<'_, PyDict>) -> Option<MagneticSlipParams> {
-    let slip = body
+/// missing or non-numeric scale raises `ValueError` naming `{path}.magnetic.slip.{key}`.
+fn parse_magnetic_slip(
+    body: &Bound<'_, PyDict>,
+    path: &str,
+) -> PyResult<Option<MagneticSlipParams>> {
+    let Some(slip) = body
         .get_item("magnetic")
         .ok()
         .flatten()
         .and_then(|g| g.cast::<PyDict>().ok().cloned())
         .and_then(|gd| gd.get_item("slip").ok().flatten())
-        .and_then(|sl| sl.cast::<PyDict>().ok().cloned())?;
-    let f = |key: &str| -> f64 {
+        .and_then(|sl| sl.cast::<PyDict>().ok().cloned())
+    else {
+        return Ok(None);
+    };
+    let f = |key: &str| -> PyResult<f64> {
         slip.get_item(key)
             .ok()
             .flatten()
             .and_then(|v| v.extract().ok())
-            .unwrap_or_else(|| panic!("immersed body `magnetic.slip.{key}` is missing or not a number"))
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "{path}.magnetic.slip.{key} is missing or not a number"
+                ))
+            })
     };
-    Some(MagneticSlipParams {
-        diffusivity_ratio: f("diffusivity_ratio"),
-        shell_width: f("shell_width"),
-        slip_length_ratio: f("slip_length_ratio"),
-        field_regularization: f("field_regularization"),
-        placement: f("placement"),
-    })
+    Ok(Some(MagneticSlipParams {
+        diffusivity_ratio: f("diffusivity_ratio")?,
+        shell_width: f("shell_width")?,
+        slip_length_ratio: f("slip_length_ratio")?,
+        field_regularization: f("field_regularization")?,
+        placement: f("placement")?,
+    }))
 }
 
 /// the prescribed binary orbit params (`body_system.binary_config`): total mass, semi-major axis,
@@ -2118,10 +2129,10 @@ fn parse_binary(dict: &Bound<'_, PyDict>) -> PyResult<Option<BinaryCfg>> {
 /// append the binary components as gravitating (and, if `is_an_accretor`, accreting) bodies, with
 /// their initial positions/velocities from the circular Keplerian orbit about the com (the config
 /// leaves the component positions at the origin and delegates the ICs to `keplerian_binary`).
-fn parse_binary_components(dict: &Bound<'_, PyDict>, out: &mut Vec<BodyParams>) {
+fn parse_binary_components(dict: &Bound<'_, PyDict>, out: &mut Vec<BodyParams>) -> PyResult<()> {
     const ACCRETION: u64 = 2;
     let Some(bc) = binary_config_dict(dict) else {
-        return;
+        return Ok(());
     };
     let total_mass = get_f64_or(&bc, "total_mass", 1.0);
     let semi_major = get_f64_or(&bc, "semi_major", 1.0);
@@ -2138,10 +2149,10 @@ fn parse_binary_components(dict: &Bound<'_, PyDict>, out: &mut Vec<BodyParams>) 
     };
     let ics = [(p1, v1), (p2, v2)];
     let Ok(Some(comps)) = bc.get_item("components") else {
-        return;
+        return Ok(());
     };
     let Ok(comps) = comps.extract::<Vec<Bound<'_, PyAny>>>() else {
-        return;
+        return Ok(());
     };
     for (i, comp) in comps.iter().enumerate() {
         let Ok(c) = comp.cast::<PyDict>() else {
@@ -2182,9 +2193,13 @@ fn parse_binary_components(dict: &Bound<'_, PyDict>, out: &mut Vec<BodyParams>) 
             inertia_principal: [0.0, 0.0, 0.0],
             two_way_coupling: two_way,
             magnetic_resistivity: sub_f64_opt(c, "magnetic", "resistivity"),
-            magnetic_slip: parse_magnetic_slip(c),
+            magnetic_slip: parse_magnetic_slip(
+                c,
+                &format!("body_system.binary_config.components[{i}]"),
+            )?,
         });
     }
+    Ok(())
 }
 
 /// read `body[group][key]` as f64 (the nested ImmersedBodyConfig sub-dicts like
@@ -2217,26 +2232,38 @@ fn sub_f64_opt(body: &Bound<'_, PyDict>, group: &str, key: &str) -> Option<f64> 
 }
 
 /// read the rigid-wall shape CSG (`body["rigid"]["shape"]["wire"]`) and return it as a json string
-/// ready for `SdfExpr::from_json`; None when no shape is declared (the analytic sphere). the dict
-/// crosses the boundary through `json.dumps`, matching the source-expression wire convention.
-fn get_shape_json(body: &Bound<'_, PyDict>) -> Option<String> {
-    let rigid = body
-        .get_item("rigid")
-        .ok()
-        .flatten()?
+/// that `SdfExpr::from_json` accepts; `None` when the body declares no shape (the analytic sphere).
+/// the dict crosses the boundary through `json.dumps`, matching the source-expression wire
+/// convention. a declared shape that has no wire, fails to serialize, or fails the shape parser
+/// raises `ValueError` naming `{path}.rigid.shape`.
+fn get_shape_json(body: &Bound<'_, PyDict>, path: &str) -> PyResult<Option<String>> {
+    // a key that is present with a value other than python None.
+    fn declared<'py>(dict: &Bound<'py, PyDict>, key: &str) -> Option<Bound<'py, PyAny>> {
+        dict.get_item(key).ok().flatten().filter(|v| !v.is_none())
+    }
+    let Some(rigid) = declared(body, "rigid").and_then(|r| r.cast_into::<PyDict>().ok()) else {
+        return Ok(None);
+    };
+    let Some(shape) = declared(&rigid, "shape") else {
+        return Ok(None);
+    };
+    let field = format!("{path}.rigid.shape");
+    let wire = shape
         .cast::<PyDict>()
-        .ok()?
-        .clone();
-    let shape = rigid
-        .get_item("shape")
         .ok()
-        .flatten()?
-        .cast::<PyDict>()
-        .ok()?
-        .clone();
-    let wire = shape.get_item("wire").ok().flatten()?;
-    let json = wire.py().import("json").ok()?;
-    json.call_method1("dumps", (wire,)).ok()?.extract().ok()
+        .and_then(|s| declared(s, "wire"))
+        .ok_or_else(|| {
+            PyValueError::new_err(format!("{field}: the declared shape is missing its `wire` dict"))
+        })?;
+    let json: String = wire
+        .py()
+        .import("json")?
+        .call_method1("dumps", (&wire,))
+        .and_then(|s| s.extract())
+        .map_err(|e| PyValueError::new_err(format!("{field}: the wire fails to serialize: {e}")))?;
+    symbi_ib::sdf::SdfExpr::<f64, 3>::from_json(&json)
+        .map_err(|e| PyValueError::new_err(format!("{field}: {e}")))?;
+    Ok(Some(json))
 }
 
 /// read a 3-vector from a body sub-block (`body[group][key]` = `[x, y, z]`); absent / wrong-arity
@@ -5289,14 +5316,16 @@ fn host_eos_in<Sc: symbi_hydro::Scalar>(cfg: &Config) -> EosSelect<Sc> {
 /// otherwise it is a fixed-potential gravitating mass. the `two_way_coupling`
 /// feedback flag is carried from config.
 /// parse each body's optional shape wire into an `SdfExpr`, parallel to `build_bodies`. `None` =
-/// the analytic sphere; a malformed shape json fails loud at build, never a silent sphere.
+/// the analytic sphere. `get_shape_json` admits only a wire the shape parser accepts, so every
+/// stored wire parses here.
 fn build_body_shapes(params: &[BodyParams]) -> Vec<Option<symbi_ib::sdf::SdfExpr<f64, 3>>> {
     params
         .iter()
         .map(|b| {
             b.shape_json.as_ref().map(|j| {
-                symbi_ib::sdf::SdfExpr::<f64, 3>::from_json(j)
-                    .unwrap_or_else(|e| panic!("immersed body shape: {e}"))
+                symbi_ib::sdf::SdfExpr::<f64, 3>::from_json(j).unwrap_or_else(|e| {
+                    panic!("immersed body shape admitted at configuration fails to parse: {e}")
+                })
             })
         })
         .collect()

@@ -280,11 +280,14 @@ impl SdfExpr<f64, 3> {
     /// serialized with `json.dumps`). the tree is CSG over 3-space primitives:
     ///   {"kind":"sphere","center":[x,y,z],"radius":r}
     ///   {"kind":"box","center":[x,y,z],"half_extents":[hx,hy,hz]}
+    ///   {"kind":"cylinder","center":[x,y,z],"radius":r,"half_height":h}
     ///   {"kind":"union"|"intersect","a":<shape>,"b":<shape>}
     ///   {"kind":"complement","inner":<shape>}
     ///   {"kind":"translated","inner":<shape>,"offset":[x,y,z]}
+    ///   {"kind":"rotated","inner":<shape>,"rot":[[..],[..],[..]]}
     /// coordinates are the body-local frame; the penalization kernel translates the whole
-    /// tree to the runtime body position. an unknown kind or a malformed field fails loud.
+    /// tree to the runtime body position. an unknown kind or a malformed field fails loud,
+    /// and the unknown-kind message names every kind in `SHAPE_KINDS`.
     pub fn from_json(s: &str) -> Result<Self, String> {
         let v: serde_json::Value =
             serde_json::from_str(s).map_err(|e| format!("shape json: {e}"))?;
@@ -427,11 +430,24 @@ impl SdfExpr<f64, 3> {
                 rot: mat3("rot")?,
             }),
             other => Err(format!(
-                "shape: unknown kind '{other}' (sphere | box | union | intersect | complement | translated)"
+                "shape: unknown kind '{other}' ({})",
+                SHAPE_KINDS.join(" | ")
             )),
         }
     }
 }
+
+/// the `kind` tags of the shape json wire, one per `SdfExpr` variant, in declaration order.
+const SHAPE_KINDS: [&str; 8] = [
+    "sphere",
+    "box",
+    "cylinder",
+    "union",
+    "intersect",
+    "complement",
+    "translated",
+    "rotated",
+];
 
 impl<const D: usize> SdfExpr<f64, D> {
     /// the enclosing ball of the body: every point with `dist(x) <= 0` lies
@@ -846,5 +862,41 @@ mod tests {
         assert!(SdfExpr::<f64, 3>::from_json(r#"{"kind":"sphere","center":[0,0,0]}"#).is_err());
         // missing sub-shape.
         assert!(SdfExpr::<f64, 3>::from_json(r#"{"kind":"complement"}"#).is_err());
+    }
+
+    #[test]
+    fn the_unknown_kind_message_names_exactly_the_kinds_the_parser_reads() {
+        // every variant serializes to a listed kind, and the listed kinds are distinct.
+        let leaf = Sdf3::sphere([0.0, 0.0, 0.0], 1.0);
+        let variants = [
+            leaf.clone(),
+            Sdf3::cuboid([0.0; 3], [1.0; 3]),
+            Sdf3::capped_cylinder([0.0; 3], 1.0, 1.0),
+            leaf.clone().union(leaf.clone()),
+            leaf.clone().intersect(leaf.clone()),
+            leaf.clone().complement(),
+            leaf.clone().translated([1.0, 0.0, 0.0]),
+            leaf.clone().rotated([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+        ];
+        let serialized: Vec<String> = variants
+            .iter()
+            .map(|v| {
+                let wire: serde_json::Value = serde_json::from_str(&v.to_json()).unwrap();
+                wire["kind"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(serialized, SHAPE_KINDS);
+        // every listed kind reaches its own arm: a bare tag fails on a missing field.
+        for kind in SHAPE_KINDS {
+            let err = Sdf3::from_json(&format!(r#"{{"kind":"{kind}"}}"#)).unwrap_err();
+            assert!(err.starts_with(&format!("shape '{kind}': missing")), "{kind}: {err}");
+        }
+        // an unlisted kind is refused with the full list.
+        let err = Sdf3::from_json(r#"{"kind":"torus"}"#).unwrap_err();
+        assert_eq!(
+            err,
+            "shape: unknown kind 'torus' (sphere | box | cylinder | union | intersect \
+             | complement | translated | rotated)"
+        );
     }
 }
