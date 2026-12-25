@@ -27,7 +27,8 @@ use symbi_grid::Field;
 use symbi_sim::state::{BoundaryType, Boundaries, extend_closure_into_ghosts};
 use symbi_xpu::MemorySpace;
 
-use super::hierarchy::{RATIO, RefinementRegion, region_to_domain};
+use super::coverage::region_to_domain;
+use super::hierarchy::{RATIO, RefinementRegion};
 use super::transfer::{ProlongOrder, clip_to_prolongable, prolong_field};
 
 /// one level of the whole hierarchy, in its own global index space

@@ -11,6 +11,7 @@
 // solution-adaptive refinement lies outside this implementation.
 //
 //   hierarchy     — Hierarchy + LevelData + the berger-oliger subcycle driver
+//   coverage      — a refined level's coverage on its parent: snapping, admission, shell
 //   transfer      — cf ghost slabs + prolong/restrict kernel dispatch
 //   flux_register — conservative reflux accumulator
 //   equilibrium   — the numerical flux of a stationary target, per level, so the reflux
@@ -22,6 +23,7 @@
 // =============================================================================
 
 pub mod closure_patch;
+mod coverage;
 pub mod emf_register;
 pub mod equilibrium;
 pub mod flux_register;

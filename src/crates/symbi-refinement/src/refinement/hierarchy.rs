@@ -100,6 +100,7 @@ use symbi_xpu::{ExecutionSpace, MemorySpace};
 
 use symbi_grid::Field;
 
+use super::coverage::{region_to_domain, shell_around, validate_coverage};
 use super::emf_register::EmfRegister;
 use super::equilibrium::{
     EquilibriumFlux, GasState, accumulate as equilibrium_accumulate, imbalance_from_stage,
@@ -1096,7 +1097,7 @@ where
         let mut lvl = 0usize;
         while lvl + 1 < self.levels.len() {
             let cov = match &self.levels[lvl].coverage {
-                Some(c) if domain_contains(c, &idx) => c,
+                Some(c) if c.contains(idx) => c,
                 _ => break,
             };
             let finer = &self.levels[lvl + 1].state.geom.interior;
@@ -1939,7 +1940,7 @@ where
             }
             let unmet: [[bool; 2]; NDIM] =
                 std::array::from_fn(|ax| [real_on_cut[ax][0] && !donated[ax][0], real_on_cut[ax][1] && !donated[ax][1]]);
-            validate_coverage(&coverage, parent, ng, prolong_order, unmet, levels.len() - 1).map_err(|detail| {
+            validate_coverage(&coverage, &parent.geom.interior, &parent.geom.allocated, ng, prolong_order, unmet, levels.len() - 1).map_err(|detail| {
                 symbi_xpu::XpuError { operation: "refinement region", code: 0, detail }
             })?;
             let stencil_domain = donates.then(|| {
@@ -5961,118 +5962,11 @@ fn restore_cons_region<const D: usize, const DOF: usize, Mem: MemorySpace>(
     }
 }
 
-/// whether an absolute index is inside a domain (per-axis half-open [lo, hi)).
-fn domain_contains<const D: usize>(dom: &Domain<D>, idx: &[isize; D]) -> bool {
-    (0..D).all(|ax| idx[ax] >= dom.spaces[ax].lo && idx[ax] < dom.spaces[ax].hi)
-}
-
-/// the coverage extended by one cell per axis, clamped to the interior — the
-/// cells whose faces the restriction + emf reflux changed.
-fn shell_around<const D: usize>(cov: &Domain<D>, interior: &Domain<D>) -> Domain<D> {
-    Domain::new(std::array::from_fn(|ax| Space {
-        name: cov.spaces[ax].name,
-        lo: (cov.spaces[ax].lo - 1).max(interior.spaces[ax].lo),
-        hi: (cov.spaces[ax].hi + 1).min(interior.spaces[ax].hi),
-    }))
-}
-
-/// snap a physical refinement region to parent cells: absolute parent indices
-/// from the shared global origin.
-/// the cells of `region` on a lattice of origin `x_lo` and spacing `dx` whose local cell 0 is
-/// whole-grid cell `offset`, in local indices
-pub(crate) fn region_to_domain<const D: usize>(
-    region: &RefinementRegion<D>,
-    x_lo: &[f64; D],
-    dx: &[f64; D],
-    offset: &[isize; D],
-) -> Domain<D> {
-    Domain::new(std::array::from_fn(|ax| Space {
-        name: axis_name(ax),
-        lo: ((region.x_lo[ax] - x_lo[ax]) / dx[ax]).round() as isize - offset[ax],
-        hi: ((region.x_hi[ax] - x_lo[ax]) / dx[ax]).round() as isize - offset[ax],
-    }))
-}
-
 /// the offset of a level's first cell on the whole grid of its level, per axis: the balanced
 /// kernels place a cell at `x_lo + ((i + offset) + 1/2) dx` with `x_lo` the whole grid's origin,
 /// so a tile's positions are the whole grid's bit for bit
 fn index_offsets<const D: usize>(geom: &symbi_sim::state::PartitionGeometry<D>) -> [f64; D] {
     std::array::from_fn(|ax| geom.index_offset[ax] as f64)
-}
-
-/// the coverage must sit inside the parent interior, and on every coarse-fine
-/// (non-touching) side leave enough parent cells that the prolongation's
-/// deepest read — the parent of the outermost fine ghost minus the stencil
-/// halfwidth — stays inside the parent allocated domain. a violation is a
-/// refusal with the remedy: on a decomposed tile the parent's allocated domain
-/// ends a halo width past the cut, so a patch face closer to a cut than the
-/// stencil's reach beyond that halo is refused by name.
-fn validate_coverage<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    coverage: &Domain<D>,
-    parent: &SimStateGeneric<R, D, DOF, M, E, S, Mem>,
-    fine_ng: usize,
-    order: ProlongOrder,
-    real_on_cut: [[bool; 2]; D],
-    parent_level: usize,
-) -> Result<(), String>
-where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy>,
-    S: ExecutionSpace,
-    Mem: MemorySpace,
-{
-    let reach = (fine_ng.div_ceil(RATIO) + order.ghost_width()) as isize;
-    for ax in 0..D {
-        let (clo, chi) = (coverage.spaces[ax].lo, coverage.spaces[ax].hi);
-        let int = &parent.geom.interior.spaces[ax];
-        let alloc = &parent.geom.allocated.spaces[ax];
-        if !(clo >= int.lo && chi <= int.hi && clo < chi) {
-            return Err(format!(
-                "coverage [{clo}, {chi}) outside parent interior [{}, {}) on axis {ax}",
-                int.lo, int.hi
-            ));
-        }
-        let ng = (int.lo - alloc.lo) as isize;
-        let clearance = reach - ng;
-        // the patch's real face on a cut: its fine ghosts are prolonged from the root halo
-        // alone, so the stencil has to fit inside it
-        if (real_on_cut[ax][0] || real_on_cut[ax][1]) && clearance > 0 {
-            return Err(if parent_level == 0 {
-                format!(
-                    "the refinement patch's real face on axis {ax} lies on a decomposition cut and its \
-                     prolongation stencil reaches {clearance} beyond the root halo; give the root {reach} \
-                     ghost cells or move the face off the cut"
-                )
-            } else {
-                format!(
-                    "the level-{} refinement patch's real face on axis {ax} lies on a cut of level \
-                     {parent_level} and its prolongation stencil reaches {clearance} beyond that level's \
-                     halo of {ng} cells; deepen the halo or move the face off the cut",
-                    parent_level + 1
-                )
-            });
-        }
-        if clo != int.lo && clo - reach < alloc.lo {
-            return Err(format!(
-                "the refinement patch's low face on axis {ax} sits {} parent cell(s) from the \
-                 parent's boundary, and its prolongation stencil reaches {clearance} beyond the \
-                 halo; move the patch face at least {clearance} parent cells from the boundary or \
-                 the decomposition cut, or onto it",
-                clo - int.lo
-            ));
-        }
-        if chi != int.hi && chi + reach > alloc.hi {
-            return Err(format!(
-                "the refinement patch's high face on axis {ax} sits {} parent cell(s) from the \
-                 parent's boundary, and its prolongation stencil reaches {clearance} beyond the \
-                 halo; move the patch face at least {clearance} parent cells from the boundary or \
-                 the decomposition cut, or onto it",
-                int.hi - chi
-            ));
-        }
-    }
-    Ok(())
 }
 
 // =============================================================================
