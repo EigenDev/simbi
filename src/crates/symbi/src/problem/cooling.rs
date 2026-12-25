@@ -10,9 +10,16 @@
 //   receive nothing, so a uniform gas keeps its kinetic energy
 // - the parameter vector binds the law's coefficients once, after checking
 //   their ranges
+// - a law whose depletion rate is uniform over the gas states it; a law whose
+//   depletion rate follows the state supplies its rate Lambda alone, traced
+//   from the expression its contribution lifts and admitted under the same
+//   declaration, for the integrator to divide by e cell by cell
 // the linear law: de/dt = -k e = -(k / (gamma - 1)) p at a finite nonnegative
 // rate k, Lambda = c * pre with c = k / (gamma - 1), so the pressure of a
 // uniform gas decays as exp(-k t) and the depletion rate is k at every cell.
+// the pressure-squared law: Lambda = c * pre^2 at a finite nonnegative c, so
+// the pressure of a uniform gas falls as p0 / (1 + (gamma - 1) c p0 t) and the
+// depletion rate (gamma - 1) c p follows the pressure.
 //
 // usage:
 //   let law = linear_cooling(rate, gamma)?;
@@ -28,10 +35,19 @@ use symbi_source_compile::source_spec::{SourceSpec, user_defined_source};
 /// a cooling law in the vocabulary of its declaration: the contribution to the energy, the
 /// coefficients it binds, and the depletion rate of its draw on the thermal energy.
 pub(super) struct CoolingLaw {
+    pub(super) process: &'static str,
     pub(super) contribution: SourceSpec,
     pub(super) parameters: Vec<f64>,
-    /// lambda = Lambda / e in 1/time, the same at every cell
-    pub(super) depletion: f64,
+    pub(super) depletion: ThermalDepletion,
+}
+
+/// the depletion rate lambda = Lambda / e of a law's draw on the thermal energy, in 1/time.
+pub(super) enum ThermalDepletion {
+    /// the same rate at every cell and every step
+    Uniform(f64),
+    /// a rate that follows the state: the law's rate Lambda alone, traced from the expression its
+    /// contribution lifts and admitted under the same declaration
+    OfState(SourceSpec),
 }
 
 /// the traced rate Lambda of a cooling law, energy per volume per time.
@@ -40,6 +56,11 @@ type Rate = for<'t> fn(TraceCx<'t>) -> Gv<'t>;
 /// the energy contribution of the rate: the cooling lift applied to it.
 fn contribution(rate: Rate) -> SourceProgram {
     SourceProgram::trace(|cx| vec![symbi_hydro::source_term::cooling(rate(cx))])
+}
+
+/// the rate alone, as the one output of its program.
+fn rate_program(rate: Rate) -> SourceProgram {
+    SourceProgram::trace(|cx| vec![rate(cx)])
 }
 
 /// the runtime knob the coefficient k / (gamma - 1) binds to: the first numbered scalar of the
@@ -56,9 +77,10 @@ pub(super) const LINEAR_COOLING: UserVocabulary = UserVocabulary::Families {
 /// by `linear_cooling_parameters`: Lambda = k e, so its depletion rate is `rate` itself.
 pub(super) fn linear_cooling(rate: f64, gamma: f64) -> Result<CoolingLaw, String> {
     Ok(CoolingLaw {
+        process: "linear cooling",
         contribution: user_defined_source("nrg", LINEAR_COOLING, linear_cooling_program),
         parameters: linear_cooling_parameters(rate, gamma)?,
-        depletion: rate,
+        depletion: ThermalDepletion::Uniform(rate),
     })
 }
 
@@ -97,6 +119,48 @@ fn linear_cooling_rate<'t>(cx: TraceCx<'t>) -> Gv<'t> {
 
 fn linear_cooling_program(_d: usize) -> SourceProgram {
     contribution(linear_cooling_rate)
+}
+
+/// `S_nrg = -c * pre^2` observes the pressure alone.
+pub(super) const PRESSURE_SQUARED_COOLING: UserVocabulary = UserVocabulary::Families {
+    reads: &[ReadFamily::Pre],
+    parameters: &[UserParam::Scalar(COEFFICIENT_KNOB)],
+};
+
+/// the pressure-squared cooling at the coefficient `coefficient`, element 0 of its parameter
+/// vector; its depletion rate follows the pressure. the coefficient is finite and nonnegative;
+/// the error names a value outside that range.
+pub(super) fn pressure_squared_cooling(coefficient: f64) -> Result<CoolingLaw, String> {
+    if !(coefficient.is_finite() && coefficient >= 0.0) {
+        return Err(format!(
+            "the pressure-squared cooling coefficient is {coefficient}; the coefficient is finite and nonnegative"
+        ));
+    }
+    Ok(CoolingLaw {
+        process: "pressure-squared cooling",
+        contribution: user_defined_source("nrg", PRESSURE_SQUARED_COOLING, pressure_squared_cooling_program),
+        parameters: vec![coefficient],
+        depletion: ThermalDepletion::OfState(user_defined_source(
+            "nrg",
+            PRESSURE_SQUARED_COOLING,
+            pressure_squared_cooling_rate_program,
+        )),
+    })
+}
+
+/// Lambda = c * pre^2.
+fn pressure_squared_cooling_rate<'t>(cx: TraceCx<'t>) -> Gv<'t> {
+    let pre = cx.scalar("pre");
+    let coefficient = cx.scalar(COEFFICIENT_KNOB);
+    coefficient * pre * pre
+}
+
+fn pressure_squared_cooling_program(_d: usize) -> SourceProgram {
+    contribution(pressure_squared_cooling_rate)
+}
+
+fn pressure_squared_cooling_rate_program(_d: usize) -> SourceProgram {
+    rate_program(pressure_squared_cooling_rate)
 }
 
 #[cfg(test)]
@@ -170,12 +234,15 @@ mod tests {
     fn the_depletion_rate_is_the_contribution_over_the_thermal_energy() {
         let (rate, gamma) = (0.6_f64, 1.4);
         let law = linear_cooling(rate, gamma).expect("an admissible rate");
-        assert_eq!(law.depletion.to_bits(), rate.to_bits());
+        let ThermalDepletion::Uniform(depletion) = law.depletion else {
+            panic!("the linear law depletes uniformly");
+        };
+        assert_eq!(depletion.to_bits(), rate.to_bits());
         let energy = SourceEvaluator::from_built(&admitted());
         for pre in [1.0e-3, 0.75, 3.0, 1.0e3] {
             let lifted = energy.eval("nrg", &[("pre", pre), ("p0", law.parameters[0])]).expect("an energy program");
             let lambda = -lifted[0] * (gamma - 1.0) / pre;
-            assert!((lambda / law.depletion - 1.0).abs() <= 4.0 * f64::EPSILON / 2.0, "pre {pre}: {lambda}");
+            assert!((lambda / depletion - 1.0).abs() <= 4.0 * f64::EPSILON / 2.0, "pre {pre}: {lambda}");
         }
     }
 
@@ -224,6 +291,80 @@ mod tests {
         // gamma - 1 = 2^-40 takes k = 1e300 past the largest finite value
         let reason = refused(1.0e300, 1.0 + 2.0_f64.powi(-40));
         assert!(reason.contains("exceeds the largest finite value"), "{reason}");
+    }
+
+    // the pressure-squared law lowers to one energy program reading the pressure, then the
+    // coefficient; at (pre, c) = (0.75, 2.5) the contribution is -(c pre) pre and the rate its
+    // depletion supplies is (c pre) pre, bit for bit, and the standalone source kernel reads the
+    // stage pressure alone beside the stage density and momentum every stage vocabulary binds
+    #[test]
+    fn pressure_squared_cooling_is_one_energy_program_of_the_pressure_and_its_coefficient() {
+        let law = pressure_squared_cooling(2.5).expect("an admissible coefficient");
+        assert_eq!(law.parameters.iter().map(|value| value.to_bits()).collect::<Vec<_>>(), [2.5_f64.to_bits()]);
+        let admitted = AdmittedSources::admit_specs(&[&law.contribution], &NEWTONIAN_SPEC, 1).expect("declared cooling");
+        let [(target, energy)] = admitted.pairs() else {
+            panic!("{} admitted programs", admitted.pairs().len());
+        };
+        assert_eq!(target.as_str(), "nrg");
+        assert_eq!(energy.params(), ["pre", "p0"]);
+        let text = energy.cuda_source_kernel("program");
+        let line = text.lines().find(|line| line.contains("out_0[i] =")).expect("one output line");
+        assert_eq!(line.trim(), "out_0[i] = (0.0 - ((p0 * pre) * pre));");
+
+        let ThermalDepletion::OfState(rate) = &law.depletion else {
+            panic!("the pressure-squared law depletes with the state");
+        };
+        let rate = AdmittedSources::admit_specs(&[rate], &NEWTONIAN_SPEC, 1).expect("the declared rate");
+        let values = [("pre", 0.75), ("p0", 2.5)];
+        let lifted = SourceEvaluator::from_built(&admitted).eval("nrg", &values).expect("an energy program");
+        let drawn = SourceEvaluator::from_built(&rate).eval("nrg", &values).expect("a rate program");
+        let expected = (2.5_f64 * 0.75 * 0.75).to_bits();
+        assert_eq!(lifted.iter().map(|value| (-value).to_bits()).collect::<Vec<_>>(), [expected]);
+        assert_eq!(drawn.iter().map(|value| value.to_bits()).collect::<Vec<_>>(), [expected]);
+
+        let kernel = symbi_discretize::source_apply_gv(
+            symbi_discretize::Coords::Cartesian,
+            &[symbi_discretize::Spacing::Uniform],
+            &[0],
+            1,
+            1,
+            true,
+            &admitted,
+        );
+        let inputs: Vec<String> = kernel.kernel().field_inputs().iter().map(|(_, bind)| bind.name().to_string()).collect();
+        assert_eq!(inputs, ["u_stage.den", "u_stage.mom_0", "prim.pre", "cons.den", "cons.mom_0", "cons.nrg"]);
+        assert!(symbi_jit::compile_gv_kernel(&kernel, 1).is_ok(), "the standalone source kernel compiles for the host");
+    }
+
+    // a pressure-squared program observing the density is refused by the admission door under
+    // the law's declaration, with the leaf and the target named
+    #[test]
+    fn a_pressure_squared_program_reading_the_density_is_refused() {
+        fn reads_density(_d: usize) -> SourceProgram {
+            SourceProgram::trace(|cx| vec![cx.lit(0.0) - cx.scalar("p0") * cx.scalar("pre") * cx.scalar("rho")])
+        }
+        let off_declaration = user_defined_source("nrg", PRESSURE_SQUARED_COOLING, reads_density);
+        match AdmittedSources::admit_specs(&[&off_declaration], &NEWTONIAN_SPEC, 1) {
+            Err(CompositionError::UndeclaredRead { read, target, .. }) => {
+                assert_eq!(read, Read::Rho);
+                assert_eq!(target, "nrg");
+            }
+            other => panic!("expected UndeclaredRead, got {other:?}"),
+        }
+    }
+
+    // a coefficient outside the finite nonnegative range is refused with the value named; zero
+    // binds zero
+    #[test]
+    fn a_pressure_squared_coefficient_outside_its_range_is_refused_by_name() {
+        for coefficient in [-1.0, -f64::MIN_POSITIVE, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let Err(reason) = pressure_squared_cooling(coefficient) else {
+                panic!("coefficient {coefficient} admitted");
+            };
+            assert!(reason.contains(&format!("coefficient is {coefficient};")), "{reason}");
+        }
+        let law = pressure_squared_cooling(0.0).expect("a zero coefficient is admissible");
+        assert_eq!(law.parameters.iter().map(|value| value.to_bits()).collect::<Vec<_>>(), [0.0_f64.to_bits()]);
     }
 
     // a zero rate binds a zero coefficient, the knob a source that leaves the energy as it is

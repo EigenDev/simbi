@@ -59,7 +59,7 @@ mod cooling;
 mod drains;
 mod gravity;
 
-use cooling::{CoolingLaw, linear_cooling};
+use cooling::{CoolingLaw, linear_cooling, pressure_squared_cooling};
 use drains::ThermalDrains;
 use gravity::{uniform_gravity_parameters, uniform_gravity_specs};
 
@@ -166,6 +166,10 @@ pub enum Source {
     /// the thermal energy per volume `e = p / (gamma - 1)` decays at the finite nonnegative
     /// `rate`: energy gains `-rate * e`; mass and momentum receive nothing.
     LinearCooling { rate: f64 },
+    /// the gas radiates `coefficient * p^2` of thermal energy per volume and time, at a finite
+    /// nonnegative `coefficient`: energy gains `-coefficient * p^2`; mass and momentum receive
+    /// nothing.
+    PressureSquaredCooling { coefficient: f64 },
 }
 
 /// a scientific problem: what the gas is, where it lives, how it starts,
@@ -333,8 +337,13 @@ pub fn realize(problem: &impl Problem) -> Result<Realized, ProblemError> {
             ThermalDrains::none(),
         ),
         [Source::LinearCooling { rate }] => {
-            cooled(&sim, linear_cooling(*rate, gamma).map_err(ProblemError::SourceParameter)?)?
+            cooled(&sim, linear_cooling(*rate, gamma).map_err(ProblemError::SourceParameter)?, gamma)?
         }
+        [Source::PressureSquaredCooling { coefficient }] => cooled(
+            &sim,
+            pressure_squared_cooling(*coefficient).map_err(ProblemError::SourceParameter)?,
+            gamma,
+        )?,
         more => return Err(ProblemError::TooManySources(more.len())),
     };
     // seeding writes the conserved fields; the recovery and ghost fill the march runs at its
@@ -350,10 +359,10 @@ pub fn realize(problem: &impl Problem) -> Result<Realized, ProblemError> {
 }
 
 /// the kernel set carrying the energy contribution of `law`, and the draw of `law` on the thermal
-/// energy.
-fn cooled(sim: &Sim, law: CoolingLaw) -> Result<(Kernels, ThermalDrains), ProblemError> {
+/// energy of a gas of adiabatic index `gamma`.
+fn cooled(sim: &Sim, law: CoolingLaw, gamma: f64) -> Result<(Kernels, ThermalDrains), ProblemError> {
     let admitted = admit(std::slice::from_ref(&law.contribution))?;
-    let drains = ThermalDrains::new(&[&law]);
+    let drains = ThermalDrains::new(&[&law], gamma).map_err(ProblemError::SourceRejected)?;
     Ok((sim.substrate().with_runtime_source(admitted, law.parameters), drains))
 }
 
@@ -766,6 +775,23 @@ mod tests {
         candidates.as_slice().iter().map(|candidate| candidate.process).collect()
     }
 
+    /// the draws of `laws` on a gas at gamma = 1.4
+    fn thermal(laws: &[&CoolingLaw]) -> ThermalDrains {
+        ThermalDrains::new(laws, 1.4).expect("every rate passes admission")
+    }
+
+    /// the one thermal depletion rate `drains` reports on `run`
+    fn thermal_rate(drains: &ThermalDrains, run: &Realized) -> f64 {
+        let seen = depletions(drains, run);
+        assert!(seen.len() == 1 && seen[0].reservoir == "thermal energy", "{seen:?}");
+        seen[0].rate
+    }
+
+    /// the pressure-squared law whose depletion rate is `rate` at p = 2 on a gas at gamma = 1.4
+    fn squared_at_two(rate: f64) -> CoolingLaw {
+        pressure_squared_cooling(rate / (0.4 * 2.0)).expect("an admissible coefficient")
+    }
+
     // two laws drawing on the thermal energy at once add their rates. at the unequal rates 150 and
     // 250 the reservoir empties at 400, which neither rate alone, twice either, nor the larger
     // reaches, so a draw bound to the other law's rate fails; the equal rates 200 and 200 give the
@@ -780,12 +806,12 @@ mod tests {
         };
         for (first, second) in [(150.0, 250.0), (250.0, 150.0), (200.0, 200.0)] {
             let (one, other) = (law(first), law(second));
-            assert_eq!(rates(&ThermalDrains::new(&[&one, &other])), [("thermal energy", 400.0)], "{first} + {second}");
-            assert_eq!(rates(&ThermalDrains::new(&[&one])), [("thermal energy", first)]);
-            assert_eq!(rates(&ThermalDrains::new(&[&other])), [("thermal energy", second)]);
+            assert_eq!(rates(&thermal(&[&one, &other])), [("thermal energy", 400.0)], "{first} + {second}");
+            assert_eq!(rates(&thermal(&[&one])), [("thermal energy", first)]);
+            assert_eq!(rates(&thermal(&[&other])), [("thermal energy", second)]);
         }
         assert!(rates(&ThermalDrains::none()).is_empty(), "no law, no depletion");
-        assert!(rates(&ThermalDrains::new(&[])).is_empty(), "an empty law list, no depletion");
+        assert!(rates(&thermal(&[])).is_empty(), "an empty law list, no depletion");
     }
 
     // a depletion rate outside the positive normal range reaches the record through the method's
@@ -795,16 +821,89 @@ mod tests {
     fn an_overflowing_rate_sum_reports_an_infinite_rate_as_invalid() {
         let run = realize(&translating_line(vec![])).expect("the line realizes");
         let law = linear_cooling(1.0e308, 2.0).expect("an admissible rate");
-        let [depletion] = depletions(&ThermalDrains::new(&[&law, &law]), &run)[..] else {
+        let [depletion] = depletions(&thermal(&[&law, &law]), &run)[..] else {
             panic!("one depletion");
         };
         assert_eq!(depletion.rate, f64::INFINITY);
         let scheme = run.sim.timestepping;
         assert_eq!(scheme.depletion_condition(depletion.rate), Some(StageCondition::InvalidRate(f64::INFINITY)));
-        let [zero] = depletions(&ThermalDrains::new(&[&linear_cooling(0.0, 2.0).expect("a zero rate")]), &run)[..] else {
+        let [zero] = depletions(&thermal(&[&linear_cooling(0.0, 2.0).expect("a zero rate")]), &run)[..] else {
             panic!("one depletion");
         };
         assert_eq!((zero.rate, scheme.depletion_condition(zero.rate)), (0.0, None));
+    }
+
+    // a uniform and a state-dependent law drawing at once add their rates, and the
+    // pressure-squared rate (gamma - 1) c p follows the cell pressure. on a line at p = 2 the
+    // linear rate 150 beside a pressure-squared rate of 250 empties the reservoir at 400, and so
+    // do the swapped rates and the equal pair; neither rate alone, twice either, nor the larger
+    // reaches 400. the pressure-squared draw alone reports its rate at p = 2 and half of it at
+    // p = 1. the state rate is a product over the thermal energy, a few roundings from its value,
+    // so 1e-14 holds with a margin above ten
+    #[test]
+    fn a_uniform_and_a_state_dependent_draw_add_their_rates() {
+        let hot = UniformLine { gas: GasState { density: 1.0, velocity: 0.5, pressure: 2.0 }, sources: vec![] };
+        let (hot, warm) = (realize(&hot).expect("the line realizes"), realize(&translating_line(vec![])).expect("the line realizes"));
+        for (linear, quadratic) in [(150.0, 250.0), (250.0, 150.0), (200.0, 200.0)] {
+            let (one, other) = (linear_cooling(linear, 1.4).expect("an admissible rate"), squared_at_two(quadratic));
+            let both = thermal_rate(&thermal(&[&one, &other]), &hot);
+            assert!((both / (linear + quadratic) - 1.0).abs() < 1.0e-14, "{linear} + {quadratic}: {both}");
+            let alone = thermal(&[&other]);
+            let (at_two, at_one) = (thermal_rate(&alone, &hot), thermal_rate(&alone, &warm));
+            assert!((at_two / quadratic - 1.0).abs() < 1.0e-14, "{quadratic} at p = 2: {at_two}");
+            assert!((at_one / (0.5 * quadratic) - 1.0).abs() < 1.0e-14, "{quadratic} at p = 1: {at_one}");
+        }
+    }
+
+    // two state-dependent laws add their rates cell by cell, each bound to its own coefficient.
+    // on the line at p = 2 the pressure-squared rates 150 and 250 empty the reservoir at 400,
+    // which a draw bound to the other law's coefficient misses (300 or 500); the equal rates 200
+    // and 200 give the same 400 under either binding
+    #[test]
+    fn two_state_dependent_draws_add_their_rates() {
+        let hot = UniformLine { gas: GasState { density: 1.0, velocity: 0.5, pressure: 2.0 }, sources: vec![] };
+        let hot = realize(&hot).expect("the line realizes");
+        for (first, second) in [(150.0, 250.0), (250.0, 150.0), (200.0, 200.0)] {
+            let both = thermal_rate(&thermal(&[&squared_at_two(first), &squared_at_two(second)]), &hot);
+            assert!((both / (first + second) - 1.0).abs() < 1.0e-14, "{first} + {second}: {both}");
+        }
+    }
+
+    // a state-dependent draw reports the largest rate over the cells, and a NaN at any cell stands
+    // in it: a NaN pressure in the first or the last cell gives a NaN rate, and so does a zero
+    // pressure in one cell, whose rate and thermal energy are both zero. the recovery admits
+    // positive finite pressure alone, so a recovered state holds neither. a uniform law reads no
+    // state and keeps its rate
+    #[test]
+    fn a_nan_or_zero_pressure_cell_gives_a_nan_state_rate() {
+        let run = realize(&translating_line(vec![])).expect("the line realizes");
+        let squared = thermal(&[&pressure_squared_cooling(2.5).expect("an admissible coefficient")]);
+        let linear = thermal(&[&linear_cooling(150.0, 1.4).expect("an admissible rate")]);
+        let cells: Vec<[isize; 1]> = run.sim.geom.interior.iter().collect();
+        let pre = run.sim.fields.prim.pre_field().expect("newtonian gas carries pressure");
+        assert!(thermal_rate(&squared, &run).is_finite(), "premise: the seeded line gives a finite rate");
+        for (ii, value) in [(0, f64::NAN), (cells.len() - 1, f64::NAN), (3, 0.0)] {
+            pre.view_mut().set(cells[ii], value);
+            assert!(thermal_rate(&squared, &run).is_nan(), "pressure {value} in cell {ii}");
+            assert_eq!(thermal_rate(&linear, &run), 150.0, "pressure {value} in cell {ii}");
+            pre.view_mut().set(cells[ii], 1.0);
+        }
+    }
+
+    // a pressure-squared coefficient outside its range is refused at realization with the value
+    // named
+    #[test]
+    fn a_pressure_squared_coefficient_outside_its_range_is_refused_at_realization() {
+        for coefficient in [-1.0, f64::NAN, f64::INFINITY] {
+            match realize(&translating_line(vec![Source::PressureSquaredCooling { coefficient }])) {
+                Err(error @ ProblemError::SourceParameter(_)) => {
+                    let prefix = format!("source parameter: the pressure-squared cooling coefficient is {coefficient};");
+                    assert!(error.to_string().starts_with(&prefix), "{error}");
+                }
+                Err(other) => panic!("coefficient {coefficient} refused as {other:?}"),
+                Ok(_) => panic!("coefficient {coefficient} realized"),
+            }
+        }
     }
 
     // a run drawing nothing on the thermal energy records no stage condition beside its step: the

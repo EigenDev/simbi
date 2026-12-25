@@ -16,6 +16,12 @@
 //   rate k: density, velocity, mass and momentum keep their bits, and the
 //   pressure follows the two-stage factor of each step and approaches
 //   p0 exp(-k t) at second order in the step.
+// - the same line under the pressure-squared cooling Lambda = c p^2: the
+//   pressure follows the two-stage factor of each step, approaches
+//   p0 / (1 + (gamma - 1) c p0 t) at second order, and the stage condition the
+//   record holds follows the entry pressure of each step; a rate c p^2 that
+//   overflows is recorded as an invalid rate beside the step the cfl limits
+//   set.
 // - the record of the cooled line's steps: the frozen cells of each stage
 //   where a step overdraws the thermal energy, the limit of each step, the
 //   labeled cfl limit and the thermal stage condition recorded beside it, per
@@ -486,4 +492,200 @@ fn a_seed_pressure_the_recovery_refuses_is_refused_at_realization() {
             Ok(_) => panic!("pressure {pressure:e} realized"),
         }
     }
+}
+
+struct PressureSquaredLine {
+    coefficient: f64,
+}
+
+impl Problem for PressureSquaredLine {
+    fn regime(&self) -> Regime {
+        Regime::newtonian(1.4)
+    }
+    fn geometry(&self) -> Geometry {
+        Geometry::cartesian_line(0.0, 1.0, 16)
+    }
+    fn boundaries(&self) -> Boundaries {
+        Boundaries::uniform(Boundary::Periodic)
+    }
+    fn initial_state(&self, _cell: Cell) -> GasState {
+        CoolingLine::SEED
+    }
+    fn sources(&self) -> Vec<Source> {
+        vec![Source::PressureSquaredCooling { coefficient: self.coefficient }]
+    }
+}
+
+// identical cells exchange no net flux, so the cooling alone acts: de/dt = -c p^2 for
+// e = p / (gamma - 1), and the pressure obeys p' = -a p^2 with a = (gamma - 1) c, falling as
+// p0 / (1 + a p0 t). one two-stage step of h from p multiplies it by 1 - z + z^2 - z^3 / 2 at
+// z = a h p and departs from the exact p / (1 + z) by p z^3 (1 - z) / (2 (1 + z)), inside
+// (0, p z^3 / 2] for 0 < z < 1. the exact flow contracts pressure differences and the scheme keeps
+// the pressure below p0, so n equal steps of h leave an error in (0, n p0 z0^3 / 2] at
+// z0 = a h p0, falling by four as n doubles. each step records the stage condition 1 / (a p) at
+// its entry pressure, which lengthens as the gas cools. a = 50 matches the linear ladder's rate
+// at the seed. the stored pressure and the recorded condition carry a few roundings per stage
+// against the scalar factors, so the bound 1e-13 leaves a wide margin, and the smallest
+// departure from the continuous solution, 1.8e-5 at n = 8, lies far above it
+#[test]
+fn pressure_squared_cooling_decays_the_pressure_of_a_translating_line_at_second_order() {
+    let (gamma_minus_one, t_final) = (1.4_f64 - 1.0, 0.003);
+    let coefficient = 50.0 / gamma_minus_one;
+    let a = gamma_minus_one * coefficient;
+    let mut errors = Vec::new();
+    for steps in [1_u32, 2, 4, 8] {
+        let mut run = realize(&PressureSquaredLine { coefficient }).expect("the cooling passes admission");
+        run.keep_step_history(8);
+        let (mass, momentum) = (run.mass(), run.momentum());
+        let p0 = run.state()[0].pressure;
+        let (mut scheme, mut previous, mut entries) = (p0, 0.0, Vec::new());
+        for nn in 1..=steps {
+            let target = t_final * nn as f64 / steps as f64;
+            run.advance_to(target).expect("the line advances");
+            let z = a * (target - previous) * scheme;
+            entries.push(scheme);
+            scheme *= 1.0 - z + z * z - 0.5 * z * z * z;
+            previous = target;
+        }
+        assert_eq!((run.time(), run.steps()), (t_final, steps as u64), "one step per target");
+
+        let state = run.state();
+        for (ii, gas) in state.iter().enumerate() {
+            assert!(gas.pressure.is_finite(), "cell {ii} holds {gas:?}");
+            assert_eq!(gas, &state[0], "cell {ii} departs from cell 0");
+        }
+        let seed = CoolingLine::SEED;
+        assert_eq!((state[0].density, state[0].velocity), (seed.density, seed.velocity));
+        assert_eq!((run.mass(), run.momentum()), (mass, momentum));
+
+        let pressure = state[0].pressure;
+        let exact = p0 / (1.0 + a * p0 * t_final);
+        let error = pressure - exact;
+        let z0 = a * (t_final / steps as f64) * p0;
+        let bound = steps as f64 * p0 * z0.powi(3) / 2.0;
+        println!(
+            "PRESSURE SQUARED steps {steps} pressure {pressure:.17e} against the stage factors {:e} error {error:e} bound {bound:e}",
+            pressure / scheme - 1.0
+        );
+        assert!((pressure / scheme - 1.0).abs() < 1.0e-13, "pressure {pressure} against the stage factors {scheme}");
+        assert!(error > 0.0 && error <= bound, "error {error:e} against the bound {bound:e}");
+        errors.push(error);
+
+        let history = run.timesteps().history().expect("the history was asked for");
+        assert_eq!(history.len(), steps as usize);
+        let conditions: Vec<f64> = history.iter().map(thermal_bound).collect();
+        for (condition, entry) in conditions.iter().zip(&entries) {
+            assert!((condition * a * entry - 1.0).abs() < 1.0e-13, "condition {condition} at the entry pressure {entry}");
+        }
+        assert!(conditions.windows(2).all(|pair| pair[1] > pair[0]), "the condition lengthens as the gas cools: {conditions:?}");
+        assert_eq!(run.timesteps().frozen_cell_stages(), 0);
+    }
+    for pair in errors.windows(2) {
+        let order = (pair[0] / pair[1]).log2();
+        assert!((1.9..2.2).contains(&order), "observed order {order} between errors {pair:?}");
+    }
+}
+
+// the stage condition of the pressure-squared law is a h p < 1 at the entry pressure. at
+// a = 400 one step of 0.003 from p = 1 takes z = 1.2: the predictor factor 1 - z is negative and
+// freezes the line, and the corrector on the frozen predictor leaves p (1 - z / 2) = 0.4. the
+// record shows the frozen predictor and the bound 1 / 400 below the step, violated, and the march
+// reports success
+#[test]
+fn an_overdrawing_pressure_squared_step_freezes_its_predictor_in_the_record() {
+    let coefficient = 400.0 / (1.4_f64 - 1.0);
+    let mut run = realize(&PressureSquaredLine { coefficient }).expect("the cooling passes admission");
+    let entry = run.state()[0].pressure;
+    run.advance_to(0.003).expect("the march reports success");
+    let record = run.timesteps();
+    assert_eq!((record.steps(), record.frozen_cell_stages(), record.steps_violating_conditions()), (1, 16, 1));
+    let step = record.last().expect("one accepted step");
+    assert_eq!((step.frozen, step.limit), ([16, 0, 0], StepLimit::FinalTime));
+    let bound = thermal_bound(step);
+    assert!((bound * 400.0 * entry - 1.0).abs() < 1.0e-13, "bound {bound}");
+    let pressure = run.state()[0].pressure;
+    assert!((pressure / (0.4 * entry) - 1.0).abs() < 1.0e-13, "pressure {pressure}");
+}
+
+/// a translating line at zero pressure under pressure-squared cooling: its rate and its thermal
+/// energy are both zero, so its depletion rate is 0 / 0
+struct ColdPressureSquaredLine;
+
+impl Problem for ColdPressureSquaredLine {
+    fn regime(&self) -> Regime {
+        Regime::newtonian(1.4)
+    }
+    fn geometry(&self) -> Geometry {
+        Geometry::cartesian_line(0.0, 1.0, 16)
+    }
+    fn boundaries(&self) -> Boundaries {
+        Boundaries::uniform(Boundary::Periodic)
+    }
+    fn initial_state(&self, _cell: Cell) -> GasState {
+        GasState { density: 1.0, velocity: 0.5, pressure: 0.0 }
+    }
+    fn sources(&self) -> Vec<Source> {
+        vec![Source::PressureSquaredCooling { coefficient: 2.5 }]
+    }
+}
+
+// the thermal depletion reads recovered states alone: the recovery admits positive finite
+// pressure, refuses any other seed at realization, and freezes a stage it refuses. a line seeded
+// at zero pressure, whose pressure-squared depletion rate would be 0 / 0, is refused at
+// realization with the recovery's verdict, before its law draws on any state
+#[test]
+fn a_zero_pressure_line_is_refused_at_realization() {
+    match realize(&ColdPressureSquaredLine) {
+        Err(ProblemError::InitialState(verdict)) => assert_eq!(verdict, "invalid_primitive"),
+        Err(other) => panic!("the zero-pressure line refused as {other}"),
+        Ok(_) => panic!("the zero-pressure line realized"),
+    }
+}
+
+/// a translating line at p = 2 under pressure-squared cooling at the largest finite coefficient:
+/// its rate c p^2 overflows to infinity at every cell
+struct OverflowingPressureSquaredLine;
+
+impl Problem for OverflowingPressureSquaredLine {
+    fn regime(&self) -> Regime {
+        Regime::newtonian(1.4)
+    }
+    fn geometry(&self) -> Geometry {
+        Geometry::cartesian_line(0.0, 1.0, 16)
+    }
+    fn boundaries(&self) -> Boundaries {
+        Boundaries::uniform(Boundary::Periodic)
+    }
+    fn initial_state(&self, _cell: Cell) -> GasState {
+        GasState { density: 1.0, velocity: 0.5, pressure: 2.0 }
+    }
+    fn sources(&self) -> Vec<Source> {
+        vec![Source::PressureSquaredCooling { coefficient: f64::MAX }]
+    }
+}
+
+// an infinite depletion rate reaches the record as an invalid rate and leaves the step to the cfl
+// limits: at c = f64::MAX and p = 2 the rate c p^2 overflows, the depletion rate is infinite, and
+// one step of 0.002, below the cfl step, records the invalid rate beside it, counted apart from
+// the violated bounds. the energy contribution is infinite, so both stages freeze every cell and
+// the gas keeps its entry state
+#[test]
+fn an_overflowing_rate_is_recorded_as_an_invalid_thermal_rate() {
+    let mut run = realize(&OverflowingPressureSquaredLine).expect("the line realizes");
+    let entry = run.state()[0].pressure;
+    run.advance_to(0.002).expect("the record-only march takes the step the cfl limits allow");
+    let record = run.timesteps();
+    let step = *record.last().expect("one accepted step");
+    assert_eq!((record.steps(), step.dt, step.limit, step.frozen), (1, 0.002, StepLimit::FinalTime, [16, 16, 0]));
+    let conditions = step.conditions.as_slice();
+    assert!(
+        matches!(conditions, [ReservoirCondition { reservoir: "thermal energy", condition: StageCondition::InvalidRate(rate) }] if *rate == f64::INFINITY),
+        "{conditions:?}"
+    );
+    let [wave] = step.candidates.as_slice() else {
+        panic!("candidates {:?}", step.candidates.as_slice());
+    };
+    assert!(wave.process == "wave speed" && wave.dt > step.dt, "{wave:?}");
+    assert_eq!((record.steps_violating_conditions(), record.steps_with_invalid_rates()), (0, 1));
+    assert_eq!(run.state()[0].pressure.to_bits(), entry.to_bits(), "both stages froze");
 }
