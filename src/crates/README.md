@@ -1,6 +1,6 @@
 # The symbi workspace
 
-The Rust code is split into twenty-two crates. This page is a guide to what's
+The Rust code is split into twenty-seven crates. This page is a guide to what's
 where and how the pieces fit together.
 
 ## Where to begin
@@ -71,6 +71,7 @@ compilation. The kernels generated at build time use the same machinery.
 | Crate | What's in it |
 | --- | --- |
 | `symbi-algebra` | Tensors, domains, and memory layout. No dependencies. |
+| `symbi-carrier` | The scalar algebra the physics is written against, with `f64`, `f32`, and `Dual` evaluation. |
 | `symbi-abi` | Shared names for kernel parameters and buffers. |
 | `symbi-expr` | User expressions and their register machine. |
 | `symbi-xpu` | Memory and execution on CPU, CUDA, and HIP. |
@@ -90,6 +91,7 @@ compilation. The kernels generated at build time use the same machinery.
 
 | Crate | What's in it |
 | --- | --- |
+| `symbi-source-compile` | Source terms turned into programs: user expressions, source declarations, admission against a regime, and host evaluation. |
 | `symbi-discretize` | Stencil graphs traced from the physics at `S = Gv`. |
 | `symbi-aot` | The kernel library generated at build time. |
 | `symbi-exec` | Kernel dispatch and CPU parallelism. |
@@ -99,7 +101,9 @@ compilation. The kernels generated at build time use the same machinery.
 
 | Crate | What's in it |
 | --- | --- |
+| `symbi-admission` | Admission rules of a configured run, stated over plain values. No dependencies. |
 | `symbi-seed` | Placement of generated initial values on cells, faces, and the tiles a worker holds. No dependencies. |
+| `symbi-fabric` | Process-to-process transport beneath a decomposed run. No dependencies. |
 | `symbi-sim` | Simulation state, shared stepping routines, and checkpoints. |
 | `symbi-refinement` | Fixed mesh refinement and conservative level transfer. |
 | `symbi` | The builder and evolution driver. |
