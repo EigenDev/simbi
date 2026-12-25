@@ -369,6 +369,94 @@ fn rmhd_c2p_round_trips_against_native_physics() {
 }
 
 // =============================================================================
+// rmhd c2p status — the verdict the traced recovery writes beside the primitive. every state with
+// rho > 0, p >= 0, |v| < 1 and an ideal-gas index of at most 2 meets, at each trial velocity w
+// with |w| < 1,
+//   tau + D >= S.w + D sqrt(1 - w^2) + [B^2 (1 - w^2) + (B.w)^2] / 2,
+// so a conserved state under that energy at one w has no primitive, and its cell carries a
+// nonzero `c2p_status` and a nonpositive pressure.
+// =============================================================================
+
+const BLAST_GAMMA: f64 = 4.0 / 3.0;
+
+/// conserved states (D, S_x, S_y, tau, B_x, B_y) of one cell of a strongly magnetized blast
+/// (b^2 / rho near 90, plasma beta near 1e-4). the first five pair a gas with a field that
+/// constrained transport advanced through a corner shared with a troubled cell; the last two are
+/// the same cell with the gas and the field of one update.
+const BLAST_STATES: [[f64; 6]; 7] = [
+    [0.00014474299537881556, -0.0002040256329589172, -0.0019192213778856536, 0.00654721784610589, 0.11272057341619593, -0.01116836837535459],
+    [0.00014118093036802418, -0.00018121693319279677, -0.0018011050551755173, 0.0064513229260640455, 0.11272057341619593, -0.01116836837535459],
+    [0.00014280748086289942, -0.00020295428835347416, -0.0019590620494361584, 0.006493813532929956, 0.11264623563807136, -0.011212560557731208],
+    [0.00014662983618592555, -0.00025774724316449365, -0.002304401177331685, 0.0066038058956136856, 0.11341602231697512, -0.011725534309356939],
+    [0.00014668489828036568, -0.0002592111563417392, -0.0023150055518548146, 0.006602808161494179, 0.1134298305170901, -0.011734419521550438],
+    [0.00014118093036802418, -0.00018121693319279677, -0.0018011050551755173, 0.0064513229260640455, 0.11186155572111803, -0.010661457528966752],
+    [0.00014474299537881556, -0.0002040256329589172, -0.0019192213778856536, 0.00654721784610589, 0.11258174603671953, -0.01130719575483098],
+];
+/// the number of leading `BLAST_STATES` under the energy bound
+const BLAST_STATES_UNDER_THE_BOUND: usize = 5;
+
+/// tau + D minus the energy bound at the trial velocity w = S / (D + B^2)
+fn energy_above_bound_at_trial(state: &[f64; 6]) -> f64 {
+    let [den, sx, sy, tau, bx, by] = *state;
+    let b_sq = bx * bx + by * by;
+    let (wx, wy) = (sx / (den + b_sq), sy / (den + b_sq));
+    let w_sq = wx * wx + wy * wy;
+    assert!(w_sq < 1.0, "the trial velocity is subluminal: w^2 = {w_sq}");
+    let b_dot_w = bx * wx + by * wy;
+    tau + den - (sx * wx + sy * wy + den * (1.0 - w_sq).sqrt() + 0.5 * (b_sq * (1.0 - w_sq) + b_dot_w * b_dot_w))
+}
+
+#[test]
+fn rmhd_c2p_status_refuses_a_state_below_the_magnetized_energy_bound() {
+    let column = |slot: usize| move |c: &[usize]| BLAST_STATES[c[0]][slot];
+    let out = KernelRun::new(rmhd_c2p_gv(RMHD_ITERS))
+        .grid([BLAST_STATES.len()])
+        .field_with("cons_den", column(0))
+        .field_with("cons_mom_0", column(1))
+        .field_with("cons_mom_1", column(2))
+        .field_with("cons_mom_2", |_| 0.0)
+        .field_with("cons_nrg", column(3))
+        .field_with("cons_mag_0", column(4))
+        .field_with("cons_mag_1", column(5))
+        .field_with("cons_mag_2", |_| 0.0)
+        .scalars(&[("gamma", BLAST_GAMMA)])
+        .run();
+
+    for (ii, state) in BLAST_STATES.iter().enumerate() {
+        let above = energy_above_bound_at_trial(state);
+        let (status, pre) = (out.get([ii], "c2p_status"), out.get([ii], "prim_pre"));
+        if ii < BLAST_STATES_UNDER_THE_BOUND {
+            // premise: the state lies under the bound by more than 1e-5, which is 1.5e-3 of its
+            // total energy E = tau + D near 6.7e-3 and more than eleven orders above the roundoff
+            // of the bound's evaluation
+            assert!(above < -1.0e-5, "state {ii} sits {above:e} above the energy bound");
+            assert!(status != 0.0, "state {ii}, {above:e} above the energy bound, carries status {status} and pressure {pre:e}");
+            assert!(pre <= 0.0, "state {ii}, {above:e} above the energy bound, carries pressure {pre:e}");
+            continue;
+        }
+        assert_eq!(status, 0.0, "state {ii}, {above:e} above the energy bound, is refused with pressure {pre:e}");
+        // the accepted primitive maps back onto the conserved state it was recovered from
+        let mut vel = Tensor::zeros();
+        vel[0] = out.get([ii], "prim_vel_0");
+        vel[1] = out.get([ii], "prim_vel_1");
+        let mut mag = Tensor::zeros();
+        mag[0] = state[4];
+        mag[1] = state[5];
+        let prim = MhdPrim::new(Prim::adiabatic(Density(out.get([ii], "prim_rho")), vel, Pressure(pre)), mag);
+        let image: MhdCons<f64, 3> = Rmhd.to_conserved(&IdealGas { gamma: BLAST_GAMMA }, &prim);
+        let energy = state[3] + state[0];
+        for (name, got, want) in [
+            ("D", image.den(), state[0]),
+            ("S_x", image.mom()[0], state[1]),
+            ("S_y", image.mom()[1], state[2]),
+            ("tau", image.nrg(), state[3]),
+        ] {
+            assert!((got - want).abs() < 1.0e-10 * energy, "state {ii}: {name} of the recovered primitive {got:e}, of the state {want:e}");
+        }
+    }
+}
+
+// =============================================================================
 // face flux — PLM reconstruction (a stencil) composed with `riemann::hlle`. for a uniform
 // state the reconstruction returns the cell value (zero slope) and HLLE returns the physical
 // flux = the regime's native `to_flux::<f64>(prim, nhat, eos)` along the sweep axis. so: fill

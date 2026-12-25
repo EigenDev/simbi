@@ -94,9 +94,14 @@ fn kkc_fmu44<S: Scalar>(mu: S, r: S, rp_sq: S, bee_sq: S, rdb_sq: S, qq: S, dd: 
 /// makes the paper's interval `(0, 1/h0]` equal to `(0, 1]`; carrying a general `h0` would need the
 /// second bound re-derived on `[0, 1/h0]`.
 ///
-/// `f_a` is smooth and strictly increasing, and returning the upper end guarantees the result is
-/// `>= root(f_a) = mu_+`, hence `f(result) >= 0` and a valid straddle `f(0) < 0 <= f(result)` for
-/// the master false-position.
+/// `f_a` is smooth and strictly increasing, and the search returns its upper end, which lies at or
+/// above `mu_+` and within the tolerance of it: the search ends on an upper trial with
+/// `f_a < tol` or on a bracket narrower than `tol`, and above `mu_+` the slope of `f_a` is at
+/// least `1 / (mu (1 + mu b^2))`. the master function's bound `f(mu_+) >= 0` (KKC Eq. 54) holds at
+/// `mu_+` itself, and an end far above it spans the velocity-cutoff kink, so the tight end is what
+/// hands the false position the straddle `f(0) < 0 <= f(result)` of every state with a recovery.
+/// momentum along the field, or a vanishing field, makes `f_a` linear in `mu`: the first trial
+/// then lands on the root to roundoff, on either side of it.
 fn find_mu_plus<S: Scalar>(bee_sq: S, rdb_sq: S, r: S) -> S {
     let half = S::HALF;
     let eps = S::from_f64(CONVERGENCE_TOL);
@@ -121,7 +126,10 @@ fn find_mu_plus<S: Scalar>(bee_sq: S, rdb_sq: S, r: S) -> S {
             // Illinois: half-damp the retained endpoint's function value (hi when below, else lo).
             let f_lo_n = S::select(below, ff, half * f_lo);
             let f_hi_n = S::select(below, half * f_hi, ff);
-            let conv = ff.abs().min(hi_n - lo_n).cmp_lt(eps);
+            // an upper trial with f_a under the tolerance is itself the tight upper bracket. a lower
+            // trial leaves the upper end where an earlier step placed it, so the search continues
+            // until the bracket closes around the root.
+            let conv = S::select(below, hi_n - lo_n, ff.min(hi_n - lo_n)).cmp_lt(eps);
             let done_n = done.max(S::select(conv, S::ONE, S::ZERO)); // sticky
             [lo_n, hi_n, f_lo_n, f_hi_n, done_n]
         },
@@ -201,16 +209,27 @@ pub fn rmhd_recover<S: Scalar, const D: usize>(
         |s, _next| half.cmp_lt(s[5]), // freeze once `done` was already set last step
         4,                            // result = mu
     );
-    // bracketing guarantee (KKC Sec. ii F, Eqs. 49-54): the false-position needs f_lower0 = kkc(0)
-    // and f_upper0 = kkc(muu0 = mu_+) to straddle zero, where mu_+ = find_mu_plus is the root of
-    // the auxiliary f_a. f_lower0 = -muhat(0) < 0 always (muhat > 0). f_upper0 = f(mu_+) >= 0 by
-    // KKC Eq. 54. crucially the interval is [0, mu_+]: on (0, mu_+] the velocity stays
-    // below v0 < 1 (kkc_fmu49 root definition) so the v_limit cutoff in kkc_fmu44 never binds and
-    // the master function has a unique root (KKC Sec. ii G); beyond mu_+ the cutoff kink can create
-    // a second, spurious superluminal root that the [0, 1] bracket would wrongly select whenever
-    // r >= h0 (a shock-normal field, r.b != 0). a cold/unphysical state whose true root sits at the
-    // ceiling recovers p <= 0, which the post-hoc c2p diagnostic (`relativistic_c2p_code`) flags as
-    // a failure, routing the zone through first-order correction; no silent floor is applied.
+    // bracketing (KKC Sec. ii F, Eqs. 49-54): the false-position needs f_lower0 = kkc(0) and
+    // f_upper0 = kkc(muu0 = mu_+) to straddle zero, where mu_+ = find_mu_plus is the root of the
+    // auxiliary f_a. a state with a recovery has f_lower0 = -muhat(0) < 0 and f_upper0 >= 0 (KKC
+    // Eq. 54, which rests on an enthalpy of at least h0 = 1 at mu_+), so the straddle is a
+    // necessary condition and the pressure verdict below refuses a state that lacks it. the
+    // specific internal energy is floor-free, and a state under the minimum energy of its D, S
+    // and B meets the search in one of two ways. its end values hold one sign: f(mu_+) < 0 while
+    // the denominator nu + mu rbar^2 of muhat is positive at mu_+, or f(0) >= 0 once the
+    // enthalpy at rest turns negative. or, deeper under that energy, the denominator is negative
+    // at mu_+: muhat passes through a pole inside the interval and the end values straddle zero
+    // like those of a state with a recovery. a search that converges then ends on the pole,
+    // where the enthalpy h = -W mu rbar^2 is non-positive, or on a root, where the primitive
+    // reproduces the conserved state with a negative specific internal energy; both carry a
+    // negative pressure, and the sign of the recovered pressure refuses them. the interval is
+    // [0, mu_+]: on (0, mu_+] the velocity stays below v0 < 1 (kkc_fmu49 root definition) so the
+    // v_limit cutoff in kkc_fmu44 never binds and the master function of a state with a recovery
+    // has a unique root (KKC Sec. ii G); beyond mu_+ the cutoff kink can create a second,
+    // spurious superluminal root that the [0, 1] bracket would wrongly select whenever r >= h0
+    // (a shock-normal field, r.b != 0). a state refused here carries p <= 0, which the post-hoc
+    // c2p diagnostic (`relativistic_c2p_code`) flags as a failure, routing the zone through
+    // first-order correction; no silent floor is applied.
 
     // recovery (Eqs. 26/38/39/32/41/42/43/68); use_four_velocity = false.
     let x = S::ONE / (S::ONE + mu * bee_sq);
@@ -238,7 +257,14 @@ pub fn rmhd_recover<S: Scalar, const D: usize>(
     // neighbor's first-order redo -> a freeze. forcing the pressure non-positive when q(U) <= 0
     // routes the zone through first-order correction instead. r_sq is metric-raised (line ~115).
     let cone_ok = crate::c2p_result::relativistic_cone_residual(qq, r_sq).cmp_gt(S::ZERO);
-    let pre = S::select(cone_ok, pre, crate::c2p_result::c2p_cone_fail_pressure(dd));
+    // the false position needs the master function to change sign over [0, mu_+], and every
+    // state with a recovery supplies that. where the end values hold one sign the search ends
+    // wherever its width or residual test first fires, on an iterate that can carry a positive
+    // pressure, so the two end values refuse the state here. the sign change is a necessary
+    // condition: the pole of muhat lends it to states deep under the minimum energy of their D,
+    // S and B, and the sign of the recovered pressure refuses those.
+    let bracketed = f_lower0.cmp_lt(S::ZERO) & f_upper0.cmp_ge(S::ZERO);
+    let pre = S::select(cone_ok & bracketed, pre, crate::c2p_result::c2p_cone_fail_pressure(dd));
     let mu_x = mu * x;
     let rdb_mu = rdb * mu;
     // the contravariant valencia velocity v^i = mu x (gamma^{ij} r_j + mu (r.b) h^i) — the
@@ -894,5 +920,666 @@ mod tests {
         let rp_sq = rperp.dot(&rperp);
         let f = |mu: f64| kkc_fmu44::<f64>(mu, r_mag, rp_sq, bee_sq, rdb_sq, qq, dd, gamma);
         (f(0.0), f(1.0))
+    }
+
+    // =========================================================================
+    // conserved states below the magnetized energy bound
+    //
+    // every state with rho > 0, p >= 0, |v| < 1 and an ideal-gas index of at most 2 satisfies,
+    // for each trial velocity w with |w| < 1,
+    //   tau + D >= S.w + D sqrt(1 - w^2) + [B^2 (1 - w^2) + (B.w)^2] / 2.
+    // the gas part follows from W (1 - v.w) >= sqrt(1 - w^2) for two timelike velocities and
+    // gamma / (gamma - 1) W^2 (1 - v.w) >= 1; the field part leaves |(v - w) x B|^2 / 2 >= 0.
+    // a conserved state that violates the inequality at one w lies outside the image of the
+    // primitive map: its recovery has a physical answer for no pressure, density or velocity.
+    // =========================================================================
+
+    /// the conserved state of a planar cell from its x and y components
+    fn planar(den: f64, mom: [f64; 2], tau: f64, mag: [f64; 2]) -> MhdCons<f64, 3> {
+        MhdCons {
+            hydro: crate::state::Cons {
+                chi: Default::default(),
+                den,
+                mom: Tensor::new([mom[0], mom[1], 0.0]),
+                nrg: tau,
+            },
+            mag: Tensor::new([mag[0], mag[1], 0.0]),
+        }
+    }
+
+    /// the energy a magnetized conserved state holds above the bound: tau + D minus the right
+    /// side at the trial velocity that maximizes it for the state's field, S_par / Z along the
+    /// field and S_perp / (Z + B^2) across it, with Z = D / sqrt(1 - w^2) found by bisection.
+    /// every |w| < 1 gives a valid bound, so a negative return proves the state inadmissible
+    /// whatever trial velocity the bisection lands on.
+    fn energy_above_bound(cons: &MhdCons<f64, 3>) -> f64 {
+        let (den, mom, mag) = (cons.den, cons.mom, cons.mag);
+        let b_sq = mag.dot(&mag);
+        // a field-free state carries its whole momentum across the absent field
+        let along = if b_sq > 0.0 { mag.scale(1.0 / b_sq.sqrt()) } else { mag };
+        let s_par = mom.dot(&along);
+        let across = mom - along.scale(s_par);
+        let s_perp = across.dot(&across).sqrt();
+        // Z solves (D^2 + S_par^2) / Z^2 + S_perp^2 / (Z + B^2)^2 = 1 on [D, sqrt(D^2 + S^2)]
+        let (mut lo, mut hi) = (den, (den * den + mom.dot(&mom)).sqrt());
+        for _ in 0..200 {
+            let z = 0.5 * (lo + hi);
+            if (den * den + s_par * s_par) / (z * z) + (s_perp / (z + b_sq)).powi(2) > 1.0 {
+                lo = z;
+            } else {
+                hi = z;
+            }
+        }
+        let (w_par, w_perp) = (s_par / hi, s_perp / (hi + b_sq));
+        let w_sq = w_par * w_par + w_perp * w_perp;
+        assert!(w_sq < 1.0, "the trial velocity is subluminal: w^2 = {w_sq}");
+        let bound = s_par * w_par + s_perp * w_perp + den * (1.0 - w_sq).sqrt() + 0.5 * b_sq * (1.0 - w_perp * w_perp);
+        cons.nrg + den - bound
+    }
+
+    /// the rescaled invariants of a conserved state on a flat metric, formed in the order the
+    /// recovery forms them
+    struct Rescaled {
+        dd: f64,
+        qq: f64,
+        rvec: Tensor<f64, 3>,
+        r_sq: f64,
+        hvec: Tensor<f64, 3>,
+        bee_sq: f64,
+        rdb: f64,
+        rp_sq: f64,
+        gamma: f64,
+    }
+
+    impl Rescaled {
+        fn of(cons: &MhdCons<f64, 3>, gamma: f64) -> Self {
+            let dd = cons.den;
+            let inv_d = 1.0 / dd;
+            let rvec = cons.mom.scale(inv_d);
+            let hvec = cons.mag.scale(inv_d.sqrt());
+            let bee_sq = hvec.dot(&hvec);
+            let rdb = rvec.dot(&hvec);
+            let across = rvec - hvec.scale(rdb / bee_sq);
+            Self {
+                dd,
+                qq: cons.nrg * inv_d,
+                rvec,
+                r_sq: rvec.dot(&rvec),
+                hvec,
+                bee_sq,
+                rdb,
+                rp_sq: across.dot(&across),
+                gamma,
+            }
+        }
+
+        fn master(&self, mu: f64) -> f64 {
+            kkc_fmu44::<f64>(mu, self.r_sq.sqrt(), self.rp_sq, self.bee_sq, self.rdb * self.rdb, self.qq, self.dd, self.gamma)
+        }
+
+        fn mu_plus(&self) -> f64 {
+            find_mu_plus::<f64>(self.bee_sq, self.rdb * self.rdb, self.r_sq.sqrt())
+        }
+    }
+
+    /// the master function at the two ends of the false position's interval: (mu_+, f(0),
+    /// f(mu_+))
+    fn master_bracket(cons: &MhdCons<f64, 3>, gamma: f64) -> (f64, f64, f64) {
+        let state = Rescaled::of(cons, gamma);
+        let mu_plus = state.mu_plus();
+        (mu_plus, state.master(0.0), state.master(mu_plus))
+    }
+
+    /// the false position of `rmhd_recover` on the host, step for step, with the facts of its
+    /// exit: the first trial, the number of trials, which of the two convergence tests ended
+    /// it, the iterate it returns with that iterate's residual, and the velocity the recovery
+    /// forms from it
+    struct FalsePosition {
+        mu_plus: f64,
+        first_trial: f64,
+        trials: usize,
+        width_fired: bool,
+        residual_fired: bool,
+        mu: f64,
+        residual: f64,
+        vel: Tensor<f64, 3>,
+    }
+
+    fn false_position(cons: &MhdCons<f64, 3>, gamma: f64) -> FalsePosition {
+        let state = Rescaled::of(cons, gamma);
+        let mu_plus = state.mu_plus();
+        let (mut mul, mut muu, mut f_lo, mut f_hi) = (0.0, mu_plus, state.master(0.0), state.master(mu_plus));
+        let (mut mu, mut residual, mut first_trial) = (0.0, f64::NAN, f64::NAN);
+        let (mut trials, mut width_fired, mut residual_fired) = (0, false, false);
+        for step in 0..RMHD_MAX_ITER {
+            mu = (mul * f_hi - muu * f_lo) / (f_hi - f_lo);
+            residual = state.master(mu);
+            if step == 0 {
+                first_trial = mu;
+            }
+            trials = step + 1;
+            let crossed = residual * f_hi < 0.0;
+            (mul, f_lo) = if crossed { (muu, f_hi) } else { (mul, 0.5 * f_lo) };
+            width_fired = (mul - mu).abs() < CONVERGENCE_TOL;
+            residual_fired = residual.abs() < CONVERGENCE_TOL;
+            (muu, f_hi) = (mu, residual);
+            if width_fired || residual_fired {
+                break;
+            }
+        }
+        let x = 1.0 / (1.0 + mu * state.bee_sq);
+        let vel = (state.rvec + state.hvec.scale(state.rdb * mu)).scale(mu * x);
+        FalsePosition {
+            mu_plus,
+            first_trial,
+            trials,
+            width_fired,
+            residual_fired,
+            mu,
+            residual,
+            vel,
+        }
+    }
+
+    /// the three verdicts a recovered state meets: the host audit, the recovery status on the
+    /// carrier, and the rule the first-order correction's freeze select applies to the recovered
+    /// primitive (finite positive density and pressure, finite velocity)
+    fn verdicts(cons: &MhdCons<f64, 3>, gamma: f64) -> (bool, bool, bool) {
+        let eos = IdealGas { gamma };
+        let host = rmhd_to_primitive(&eos, cons).is_ok();
+        let prim = rmhd_recover(&eos, cons, &SpatialMetric::flat(), RMHD_MAX_ITER);
+        let (prim, status) = crate::traced_recovery::relativistic_mhd(prim, &SpatialMetric::flat()).into_parts();
+        let kept = crate::traced_recovery::host_interior_accepts(prim.hydro.rho, Some(prim.hydro.pre), &prim.hydro.vel, Some(&prim.mag));
+        (host, status.accepted(), kept)
+    }
+
+    /// the largest componentwise departure of a recovered primitive's conserved image from the
+    /// state it was recovered from, relative to the state's energy tau + D
+    fn round_trip_departure(cons: &MhdCons<f64, 3>, gamma: f64) -> f64 {
+        let prim = rmhd_recover(&IdealGas { gamma }, cons, &SpatialMetric::flat(), RMHD_MAX_ITER);
+        let image = rmhd_prim_to_cons(&prim, gamma);
+        let scale = cons.nrg + cons.den;
+        let mut worst = ((image.den - cons.den) / scale).abs().max(((image.nrg - cons.nrg) / scale).abs());
+        for kk in 0..3 {
+            worst = worst.max(((image.mom[kk] - cons.mom[kk]) / scale).abs());
+        }
+        worst
+    }
+
+    const BLAST_GAMMA: f64 = 4.0 / 3.0;
+
+    /// conserved states of one cell of a strongly magnetized blast (b^2 / rho near 90, plasma
+    /// beta near 1e-4) whose gas and field left the admissible set together. constrained
+    /// transport advanced the cell field through a corner it shares with a troubled cell while
+    /// the gas stayed where it was, and each state below pairs a gas with that field:
+    /// - the second-order gas update with the field of the first-order redo;
+    /// - the gas of the stage's entry with the same field, the pair a freeze holds;
+    /// - the same cell at the end of that step and of the two steps after it.
+    fn states_without_a_root() -> [(&'static str, MhdCons<f64, 3>); 5] {
+        [
+            (
+                "second-order gas, redo field",
+                planar(
+                    0.00014474299537881556,
+                    [-0.0002040256329589172, -0.0019192213778856536],
+                    0.00654721784610589,
+                    [0.11272057341619593, -0.01116836837535459],
+                ),
+            ),
+            (
+                "entry gas, redo field",
+                planar(
+                    0.00014118093036802418,
+                    [-0.00018121693319279677, -0.0018011050551755173],
+                    0.0064513229260640455,
+                    [0.11272057341619593, -0.01116836837535459],
+                ),
+            ),
+            (
+                "end of the step",
+                planar(
+                    0.00014280748086289942,
+                    [-0.00020295428835347416, -0.0019590620494361584],
+                    0.006493813532929956,
+                    [0.11264623563807136, -0.011212560557731208],
+                ),
+            ),
+            (
+                "one step later",
+                planar(
+                    0.00014662983618592555,
+                    [-0.00025774724316449365, -0.002304401177331685],
+                    0.0066038058956136856,
+                    [0.11341602231697512, -0.011725534309356939],
+                ),
+            ),
+            (
+                "two steps later",
+                planar(
+                    0.00014668489828036568,
+                    [-0.0002592111563417392, -0.0023150055518548146],
+                    0.006602808161494179,
+                    [0.1134298305170901, -0.011734419521550438],
+                ),
+            ),
+        ]
+    }
+
+    /// the same cell where its gas and field belong together: at the entry of the stage, and
+    /// after the second-order update with the field that update produced. both lie above the
+    /// energy bound, by 9.4e-6 and by 1.7e-6 of an energy of 6.6e-3.
+    fn states_beside_the_bound() -> [(&'static str, MhdCons<f64, 3>); 2] {
+        [
+            (
+                "stage entry",
+                planar(
+                    0.00014118093036802418,
+                    [-0.00018121693319279677, -0.0018011050551755173],
+                    0.0064513229260640455,
+                    [0.11186155572111803, -0.010661457528966752],
+                ),
+            ),
+            (
+                "second-order update",
+                planar(
+                    0.00014474299537881556,
+                    [-0.0002040256329589172, -0.0019192213778856536],
+                    0.00654721784610589,
+                    [0.11258174603671953, -0.01130719575483098],
+                ),
+            ),
+        ]
+    }
+
+    /// the neighboring cell the second-order update left below the bound by 1.5e-6: its false
+    /// position ends on an iterate of negative pressure
+    fn state_refused_by_its_pressure() -> MhdCons<f64, 3> {
+        planar(
+            0.00015972262928231137,
+            [-0.0002453398165760921, -0.002003713484845361],
+            0.006576017708155496,
+            [0.1126328017703757, -0.012288344684304056],
+        )
+    }
+
+    #[test]
+    fn a_state_below_the_magnetized_energy_bound_is_refused_by_every_verdict() {
+        let mut refused = states_without_a_root().to_vec();
+        refused.push(("negative pressure", state_refused_by_its_pressure()));
+        for (label, cons) in refused {
+            // premise: the state lies below the bound by more than 1e-6, ten orders above the
+            // roundoff of the bound's own evaluation at an energy of 7e-3
+            let above = energy_above_bound(&cons);
+            assert!(above < -1.0e-6, "{label}: the state sits {above:e} above the energy bound");
+            let (host, status, kept) = verdicts(&cons, BLAST_GAMMA);
+            assert!(!host, "{label}: the host audit accepts a state {above:e} above the energy bound");
+            assert!(!status, "{label}: the recovery status accepts a state {above:e} above the energy bound");
+            assert!(!kept, "{label}: the freeze select would keep a state {above:e} above the energy bound");
+        }
+    }
+
+    /// the six blast states lie under the bound by less than D W_+ / gamma, the depth at which
+    /// the denominator of muhat turns negative at mu_+; their end values hold one sign.
+    #[test]
+    fn the_master_function_keeps_one_sign_at_the_blast_states_below_the_energy_bound() {
+        let mut below = states_without_a_root().to_vec();
+        below.push(("negative pressure", state_refused_by_its_pressure()));
+        for (label, cons) in below {
+            let (mu_plus, at_zero, at_mu_plus) = master_bracket(&cons, BLAST_GAMMA);
+            assert!(
+                at_zero < 0.0 && at_mu_plus < 0.0,
+                "{label}: f(0) = {at_zero:e}, f(mu_+ = {mu_plus}) = {at_mu_plus:e}"
+            );
+            // the false position's first trial then lies outside the interval it searches
+            let trace = false_position(&cons, BLAST_GAMMA);
+            assert!(
+                trace.first_trial < 0.0 || trace.first_trial > mu_plus,
+                "{label}: first trial {} inside [0, {mu_plus}]",
+                trace.first_trial
+            );
+        }
+        for (label, cons) in states_beside_the_bound() {
+            let (mu_plus, at_zero, at_mu_plus) = master_bracket(&cons, BLAST_GAMMA);
+            assert!(
+                at_zero < 0.0 && at_mu_plus >= 0.0,
+                "{label}: f(0) = {at_zero:e}, f(mu_+ = {mu_plus}) = {at_mu_plus:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_false_position_ends_away_from_a_root_when_its_bracket_holds_one_sign() {
+        let mut below = states_without_a_root().to_vec();
+        below.push(("negative pressure", state_refused_by_its_pressure()));
+        for (label, cons) in below {
+            let trace = false_position(&cons, BLAST_GAMMA);
+            // premise: the host replica is the recovery's own search, to the last bit of the
+            // velocity formed from its iterate
+            let prim = rmhd_recover(&IdealGas { gamma: BLAST_GAMMA }, &cons, &SpatialMetric::flat(), RMHD_MAX_ITER);
+            for kk in 0..3 {
+                assert_eq!(trace.vel[kk].to_bits(), prim.hydro.vel[kk].to_bits(), "{label}: velocity component {kk}");
+            }
+            // one of the two convergence tests ends the search before the iteration cap, on an
+            // iterate outside the interval or with a residual far above the tolerance
+            assert!(trace.trials < RMHD_MAX_ITER && (trace.width_fired || trace.residual_fired), "{label}: {} trials", trace.trials);
+            let inside = trace.mu >= 0.0 && trace.mu <= trace.mu_plus;
+            assert!(
+                !inside || trace.residual.abs() > 0.1,
+                "{label}: the search returned mu = {} in [0, {}] with residual {:e}",
+                trace.mu,
+                trace.mu_plus,
+                trace.residual
+            );
+        }
+    }
+
+    #[test]
+    fn states_beside_the_energy_bound_are_accepted_and_reproduce_their_conserved_state() {
+        for (label, cons) in states_beside_the_bound() {
+            let above = energy_above_bound(&cons);
+            assert!(above > 1.0e-6, "{label}: the state sits {above:e} above the energy bound");
+            let (host, status, kept) = verdicts(&cons, BLAST_GAMMA);
+            assert!(host && status && kept, "{label}: verdicts host {host}, status {status}, select {kept}");
+            // the recovered primitive maps back onto the conserved state to roundoff of the
+            // false position's 1e-12 tolerance
+            let departure = round_trip_departure(&cons, BLAST_GAMMA);
+            assert!(departure < 1.0e-10, "{label}: the recovered primitive departs from its state by {departure:e}");
+        }
+    }
+
+    /// unit density with momentum 20 across a field of 10: the zero-pressure state of this D, S
+    /// and B carries E = tau + D = 52.98, and `tau` places the state under or over it
+    fn state_across_a_strong_field(tau: f64) -> MhdCons<f64, 3> {
+        planar(1.0, [0.0, 20.0], tau, [10.0, 0.0])
+    }
+
+    #[test]
+    fn a_state_under_the_bound_whose_end_values_straddle_zero_is_refused_by_every_verdict() {
+        // at E = 51.5 and 52 the specific internal energy at mu_+ lies under -W_+^2 / gamma: the
+        // denominator of muhat is negative there and the end values of the master function
+        // straddle zero, as they do for a state with a recovery. the recovered pressure is
+        // negative and every verdict refuses the state.
+        for tau in [50.5, 51.0] {
+            let cons = state_across_a_strong_field(tau);
+            let above = energy_above_bound(&cons);
+            let (mu_plus, at_zero, at_mu_plus) = master_bracket(&cons, BLAST_GAMMA);
+            // premise: the state lies under the bound and its end values straddle zero
+            assert!(above < -0.9, "tau = {tau}: the state sits {above:e} above the energy bound");
+            assert!(
+                at_zero < 0.0 && at_mu_plus > 0.0,
+                "tau = {tau}: f(0) = {at_zero:e}, f(mu_+ = {mu_plus}) = {at_mu_plus:e}; the end values hold one sign"
+            );
+            let (host, status, kept) = verdicts(&cons, BLAST_GAMMA);
+            assert!(!host && !status && !kept, "tau = {tau}: verdicts host {host}, status {status}, select {kept}");
+            let prim = rmhd_recover(&IdealGas { gamma: BLAST_GAMMA }, &cons, &SpatialMetric::flat(), RMHD_MAX_ITER);
+            assert!(prim.hydro.pre < 0.0, "tau = {tau}: recovered pressure {:e}", prim.hydro.pre);
+        }
+        // E = 52.5, still under the bound: the denominator is positive at mu_+ and the end
+        // values hold one sign
+        let cons = state_across_a_strong_field(51.5);
+        let (mu_plus, at_zero, at_mu_plus) = master_bracket(&cons, BLAST_GAMMA);
+        assert!(energy_above_bound(&cons) < -0.4, "tau = 51.5 sits {:e} above the energy bound", energy_above_bound(&cons));
+        assert!(at_zero < 0.0 && at_mu_plus < 0.0, "tau = 51.5: f(0) = {at_zero:e}, f(mu_+ = {mu_plus}) = {at_mu_plus:e}");
+        let (host, status, kept) = verdicts(&cons, BLAST_GAMMA);
+        assert!(!host && !status && !kept, "tau = 51.5: verdicts host {host}, status {status}, select {kept}");
+        // E = 53 and 53.5, over the bound: accepted, and the recovered primitive maps back onto
+        // the conserved state to roundoff of the false position's 1e-12 tolerance
+        for tau in [52.0, 52.5] {
+            let cons = state_across_a_strong_field(tau);
+            let above = energy_above_bound(&cons);
+            let (mu_plus, at_zero, at_mu_plus) = master_bracket(&cons, BLAST_GAMMA);
+            assert!(above > 0.01, "tau = {tau}: the state sits {above:e} above the energy bound");
+            assert!(at_zero < 0.0 && at_mu_plus >= 0.0, "tau = {tau}: f(0) = {at_zero:e}, f(mu_+ = {mu_plus}) = {at_mu_plus:e}");
+            let (host, status, kept) = verdicts(&cons, BLAST_GAMMA);
+            assert!(host && status && kept, "tau = {tau}: verdicts host {host}, status {status}, select {kept}");
+            let departure = round_trip_departure(&cons, BLAST_GAMMA);
+            assert!(departure < 1.0e-10, "tau = {tau}: the recovered primitive departs from its state by {departure:e}");
+        }
+    }
+
+    /// a primitive of the blast's ambient medium: density 1.4e-4, the field of magnitude 0.113
+    /// at the stated angle to the x axis, the velocity of magnitude `speed` along -y
+    fn magnetized_prim(pre: f64, speed: f64, field_angle: f64) -> MhdPrim<f64, 3> {
+        MhdPrim {
+            hydro: Prim {
+                rho: 1.4e-4,
+                vel: Tensor::new([0.0, -speed, 0.0]),
+                pre,
+            },
+            mag: Tensor::new([0.113 * field_angle.cos(), 0.113 * field_angle.sin(), 0.0]),
+        }
+    }
+
+    #[test]
+    fn low_pressure_strongly_magnetized_states_are_accepted_and_recovered() {
+        // plasma beta from 5e-4 down to 2e-9 at b^2 / rho = 91, with the field along the flow,
+        // across it and oblique, from a tenth of light speed to a lorentz factor of 7
+        for pre in [3.0e-6, 5.0e-7, 1.0e-8, 1.0e-10, 1.0e-11] {
+            for speed in [0.0, 0.14, 0.6, 0.99] {
+                for field_angle in [0.0, -0.1, 0.8, std::f64::consts::FRAC_PI_2] {
+                    let prim = magnetized_prim(pre, speed, field_angle);
+                    let cons = rmhd_prim_to_cons(&prim, BLAST_GAMMA);
+                    let label = format!("p = {pre:e}, v = {speed}, field angle {field_angle}");
+                    let (_, at_zero, at_mu_plus) = master_bracket(&cons, BLAST_GAMMA);
+                    assert!(at_zero < 0.0 && at_mu_plus >= 0.0, "{label}: f(0) = {at_zero:e}, f(mu_+) = {at_mu_plus:e}");
+                    let (host, status, kept) = verdicts(&cons, BLAST_GAMMA);
+                    assert!(host && status && kept, "{label}: verdicts host {host}, status {status}, select {kept}");
+                    let got = rmhd_recover(&IdealGas { gamma: BLAST_GAMMA }, &cons, &SpatialMetric::flat(), RMHD_MAX_ITER);
+                    // the specific internal energy is the difference of terms of size
+                    // W (1 + b^2 / rho), so its roundoff is 1e-16 W (1 + 91) of rho: the
+                    // pressure is resolved to 1e-13 rho W in absolute terms
+                    let resolved = 1.0e-13 * prim.hydro.rho / (1.0 - speed * speed).sqrt();
+                    assert!(
+                        (got.hydro.pre - pre).abs() < 1.0e-6 * pre + resolved,
+                        "{label}: recovered pressure {:e}",
+                        got.hydro.pre
+                    );
+                    assert!(
+                        (got.hydro.vel[1] + speed).abs() < 1.0e-9,
+                        "{label}: recovered velocity {:e}",
+                        got.hydro.vel[1]
+                    );
+                }
+            }
+        }
+    }
+
+    /// a deterministic stream of uniform samples (splitmix64)
+    struct SplitMix(u64);
+
+    impl SplitMix {
+        fn unit(&mut self) -> f64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+        }
+
+        fn decades(&mut self, lo: f64, hi: f64) -> f64 {
+            10f64.powf(lo + (hi - lo) * self.unit())
+        }
+
+        fn direction(&mut self) -> Tensor<f64, 3> {
+            let cz = 2.0 * self.unit() - 1.0;
+            let phi = 2.0 * std::f64::consts::PI * self.unit();
+            let sz = (1.0 - cz * cz).sqrt();
+            Tensor::new([sz * phi.cos(), sz * phi.sin(), cz])
+        }
+    }
+
+    /// the field of a sampled state relative to its flow
+    const GEOMETRIES: [&str; 4] = ["oblique field", "field along the flow", "field across the flow", "no field"];
+
+    /// a primitive state drawn log-uniformly: density over [1e-6, 1e2], p / rho over
+    /// `pressure_decades`, four-speed over [1e-3, 10^max_speed_decade], b^2 / rho over
+    /// [1e-6, 1e4], with the field placed by `geometry`
+    fn sampled_prim(rng: &mut SplitMix, geometry: usize, pressure_decades: (f64, f64), max_speed_decade: f64) -> (MhdPrim<f64, 3>, f64) {
+        let gamma = if rng.unit() < 0.5 { 4.0 / 3.0 } else { 5.0 / 3.0 };
+        let rho = rng.decades(-6.0, 2.0);
+        let pre = rho * rng.decades(pressure_decades.0, pressure_decades.1);
+        let four_speed = rng.decades(-3.0, max_speed_decade);
+        let flow = rng.direction();
+        let vel = flow.scale(four_speed / (1.0 + four_speed * four_speed).sqrt());
+        let field = (rho * rng.decades(-6.0, 4.0)).sqrt();
+        let other = rng.direction();
+        let mag = match geometry {
+            0 => other.scale(field),
+            1 => flow.scale(field),
+            2 => {
+                let across = other - flow.scale(other.dot(&flow));
+                across.scale(field / across.dot(&across).sqrt())
+            }
+            _ => Tensor::new([0.0, 0.0, 0.0]),
+        };
+        (MhdPrim { hydro: Prim { rho, vel, pre }, mag }, gamma)
+    }
+
+    /// the rescaled invariants as the recovery forms them, including a field-free state, whose
+    /// momentum lies wholly across the absent field
+    fn rescaled_as_recovered(cons: &MhdCons<f64, 3>, gamma: f64) -> Rescaled {
+        if cons.mag.dot(&cons.mag) > 0.0 {
+            return Rescaled::of(cons, gamma);
+        }
+        let mut state = Rescaled::of(&MhdCons { hydro: cons.hydro, mag: Tensor::new([1.0, 0.0, 0.0]) }, gamma);
+        state.hvec = Tensor::new([0.0, 0.0, 0.0]);
+        (state.bee_sq, state.rdb, state.rp_sq) = (0.0, 0.0, state.r_sq);
+        state
+    }
+
+    /// mu_+ to the last bit: bisection of the monotone auxiliary function on [0, 1]
+    fn mu_plus_bisected(state: &Rescaled) -> f64 {
+        let (mut lo, mut hi) = (0.0f64, 1.0f64);
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if kkc_fmu49::<f64>(mid, state.bee_sq, state.rdb * state.rdb, state.r_sq.sqrt()) < 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        hi
+    }
+
+    /// the sweep's sample per field geometry
+    const SWEEP: usize = 20_000;
+
+    #[test]
+    fn the_upper_bracket_lies_within_the_tolerance_of_mu_plus() {
+        // the search ends on an upper trial with 0 <= f_a < 1e-12 or on a bracket narrower than
+        // 1e-12. on [mu_+, 1] the slope of f_a is at least 1 / (mu (1 + mu b^2)), from
+        // d(g^2)/dmu >= 2 x g^2 / mu with g = f_a + 1 >= 1 and x = 1 / (1 + mu b^2), so the
+        // returned end exceeds mu_+ by at most 1e-12 max(1, mu (1 + mu b^2)).
+        let mut rng = SplitMix(0x3B5A);
+        for (geometry, name) in GEOMETRIES.iter().enumerate() {
+            let mut linear = 0;
+            for _ in 0..SWEEP {
+                let (prim, gamma) = sampled_prim(&mut rng, geometry, (-6.0, 3.0), 2.0);
+                let state = rescaled_as_recovered(&rmhd_prim_to_cons(&prim, gamma), gamma);
+                let (returned, exact) = (state.mu_plus(), mu_plus_bisected(&state));
+                let allowed = 1.0e-12 * (1.0 + returned * (1.0 + returned * state.bee_sq));
+                assert!(
+                    returned - exact >= -1.0e-15 && returned - exact <= allowed,
+                    "{name}: the search returned {returned} for mu_+ = {exact}, r = {}, b^2 = {}",
+                    state.r_sq.sqrt(),
+                    state.bee_sq
+                );
+                // momentum along the field, or no field, leaves rbar^2 = r^2 for every mu: the
+                // auxiliary function is linear and the first trial lands on its root. the momentum
+                // S = v (rho h W^2 + B^2) - B (v.B) of an aligned state is a difference of terms
+                // of relative size b^2, so its part across the field is roundoff of that size.
+                let aligned = state.rp_sq <= 1.0e-30 * (1.0 + state.bee_sq).powi(2) * state.r_sq;
+                linear += (aligned || state.bee_sq == 0.0) as usize;
+            }
+            // premise: the two geometries with a linear auxiliary function are sampled as such
+            assert_eq!(linear == SWEEP, geometry == 1 || geometry == 3, "{name}: {linear} linear states");
+        }
+    }
+
+    #[test]
+    fn resolved_states_are_recovered_in_every_field_geometry() {
+        // lorentz factors up to 10 and p / rho from 1e-6 to 1e2. the false position stops at
+        // 1e-12 in mu, which over this range leaves the pressure within 1.4e-6 of its value and
+        // W^2 |dv| within 1.7e-7 (the largest departures over 200,000 states); a search that
+        // starts without a sign change returns a velocity near zero and a pressure wrong by
+        // orders of magnitude.
+        let mut rng = SplitMix(0x51DE);
+        for (geometry, name) in GEOMETRIES.iter().enumerate() {
+            let mut relativistic = 0;
+            for _ in 0..SWEEP {
+                let (prim, gamma) = sampled_prim(&mut rng, geometry, (-6.0, 2.0), 1.0);
+                let cons = rmhd_prim_to_cons(&prim, gamma);
+                let state = rescaled_as_recovered(&cons, gamma);
+                relativistic += (state.r_sq > 1.0) as usize;
+                let label = format!(
+                    "{name}: gamma {gamma:.3}, rho {:e}, p {:e}, v ({:e}, {:e}, {:e}), B ({:e}, {:e}, {:e})",
+                    prim.hydro.rho, prim.hydro.pre, prim.hydro.vel[0], prim.hydro.vel[1], prim.hydro.vel[2], prim.mag[0], prim.mag[1], prim.mag[2]
+                );
+                let (host, status, kept) = verdicts(&cons, gamma);
+                assert!(host && status && kept, "{label}: verdicts host {host}, status {status}, select {kept}");
+                let got = rmhd_recover(&IdealGas { gamma }, &cons, &SpatialMetric::flat(), RMHD_MAX_ITER);
+                let w_sq = 1.0 / (1.0 - prim.hydro.vel.dot(&prim.hydro.vel));
+                let slip = got.hydro.vel - prim.hydro.vel;
+                assert!(
+                    (got.hydro.pre - prim.hydro.pre).abs() < 1.0e-5 * prim.hydro.pre && w_sq * slip.dot(&slip).sqrt() < 1.0e-6,
+                    "{label}: recovered p {:e}, v ({:e}, {:e}, {:e})",
+                    got.hydro.pre,
+                    got.hydro.vel[0],
+                    got.hydro.vel[1],
+                    got.hydro.vel[2]
+                );
+            }
+            // premise: the sample reaches r = |S| / D > 1, where the interval [0, 1] holds the
+            // spurious root beside the physical one
+            assert!(relativistic > SWEEP / 4, "{name}: {relativistic} states with r > 1");
+        }
+    }
+
+    #[test]
+    fn the_verdict_follows_the_energy_bound_on_both_sides() {
+        // each sampled state is moved to its energy bound and then off it by a stated fraction
+        // of the scale E + B^2 / 2, with E = tau + D the total energy. over lorentz factors up to
+        // 10 the recovered pressure resolves the side of the bound down to 1e-12 of that scale
+        // (1 state in 50,000 on the wrong side at 1e-12, none at 1e-9), so the margins start
+        // three decades above it. under the bound they run on to half the scale, through the
+        // states whose end values straddle zero by way of the pole of muhat.
+        let mut rng = SplitMix(0xE4E6);
+        for (geometry, name) in GEOMETRIES.iter().enumerate() {
+            let mut straddling = 0;
+            for _ in 0..SWEEP {
+                let (prim, gamma) = sampled_prim(&mut rng, geometry, (-6.0, 2.0), 1.0);
+                let cons = rmhd_prim_to_cons(&prim, gamma);
+                let surplus = energy_above_bound(&cons);
+                let scale = cons.nrg + cons.den + 0.5 * cons.mag.dot(&cons.mag);
+                // premise: the sampled state itself lies above its bound
+                assert!(surplus > 0.0, "{name}: a sampled state sits {surplus:e} above its bound");
+                for margin in [1.0e-3, 1.0e-6, 1.0e-9] {
+                    let mut moved = cons;
+                    moved.hydro.nrg = cons.nrg - surplus + margin * scale;
+                    let (host, status, kept) = verdicts(&moved, gamma);
+                    assert!(
+                        host && status && kept,
+                        "{name}: {margin:e} of the scale above the bound: host {host}, status {status}, select {kept}; D {:e}, S ({:e}, {:e}, {:e}), tau {:e}, B ({:e}, {:e}, {:e})",
+                        moved.den, moved.mom[0], moved.mom[1], moved.mom[2], moved.nrg, moved.mag[0], moved.mag[1], moved.mag[2]
+                    );
+                }
+                for margin in [0.5, 1.0e-1, 1.0e-2, 1.0e-3, 1.0e-6, 1.0e-9] {
+                    let mut moved = cons;
+                    moved.hydro.nrg = cons.nrg - surplus - margin * scale;
+                    let state = rescaled_as_recovered(&moved, gamma);
+                    let mu_plus = state.mu_plus();
+                    straddling += (state.master(0.0) < 0.0 && state.master(mu_plus) >= 0.0) as usize;
+                    let (host, status, kept) = verdicts(&moved, gamma);
+                    assert!(
+                        !host && !status && !kept,
+                        "{name}: {margin:e} of the scale below the bound: host {host}, status {status}, select {kept}; D {:e}, S ({:e}, {:e}, {:e}), tau {:e}, B ({:e}, {:e}, {:e})",
+                        moved.den, moved.mom[0], moved.mom[1], moved.mom[2], moved.nrg, moved.mag[0], moved.mag[1], moved.mag[2]
+                    );
+                }
+            }
+            // premise: the margins reach the pole (588 to 4,978 of the 120,000 states under the
+            // bound per geometry)
+            assert!(straddling > 100, "{name}: {straddling} states under the bound straddle zero");
+        }
     }
 }

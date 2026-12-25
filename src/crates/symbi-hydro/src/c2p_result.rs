@@ -136,9 +136,12 @@ pub fn relativistic_velocity_ceiling_sq<S: Scalar>(r_sq: S) -> S {
 
 /// the shared relativistic-c2p admissibility residual `q(U)/D = tau/D + 1 - sqrt(1 + r^2)`,
 /// `r = |S| / D` (Wu 2017; the B-free hydro limit of the RMHD KKC form — the magnetic terms do
-/// not enter the cone bound). strictly positive iff a physical subluminal (`p > 0`, `v < 1`)
-/// recovery exists; non-positive marks an out-of-cone conserved state whose pressure the caller
-/// drives to [`c2p_cone_fail_pressure`]. one source shared by both recoveries.
+/// not enter the cone bound). for an unmagnetized state it is strictly positive iff a physical
+/// subluminal (`p > 0`, `v < 1`) recovery exists; a magnetized state with a recovery also lies
+/// inside the cone, and its field raises the minimum energy above the cone's; the magnetized
+/// recovery enforces that through the end values of its bracket and the sign of the recovered
+/// pressure. non-positive marks an out-of-cone conserved state whose pressure the caller drives
+/// to [`c2p_cone_fail_pressure`]. one source shared by both recoveries.
 #[inline]
 pub fn relativistic_cone_residual<S: Scalar>(qq: S, r_sq: S) -> S {
     qq + S::ONE - (S::ONE + r_sq).sqrt()
