@@ -29,6 +29,9 @@ use crate::sim::driver::{
     TimestepFailure, agree_timestep, prof, set_stage_motion, stage_schedule,
 };
 use symbi_sim::step_transaction::{RootAttempt, RootStep, take_root_step};
+use symbi_sim::timestep_record::{
+    DepletionSource, NoDepletion, ReservoirConditions, STAGE_CAPACITY, StepLimit, StepRecord, TimestepRecord,
+};
 pub use crate::sim::driver::{
     check_dt, report_covered, report_halo_scratch_allocated_peak, report_halo_scratch_peak, report_halo_startup, report_halo_traffic, report_halo_transfers, report_phase_calls, report_profile, reset_profile,
 };
@@ -71,11 +74,47 @@ pub fn step_once<R, const D: usize, const DOF: usize, M, E, S, Mem>(
     // the per-step driver opens no projection-ledger scope; its callers advance
     // the clock and own the step boundary, so a projection here books nothing.
     let (guard, time) = (sim.retry_guard, sim.time);
-    let mut attempt = GridAttempt { sim, kernels, restorable: false };
+    let mut attempt = GridAttempt { sim, kernels, restorable: false, freezes: None };
     match take_root_step(&mut attempt, &guard, dt, time) {
         Ok::<_, std::convert::Infallible>(RootStep::Accepted { .. }) => {}
         Ok(RootStep::Halted(halt)) => panic!("{}", halt.detail()),
     }
+}
+
+/// the freeze acts of each stage of the attempt in progress, read off this thread's guard ledger,
+/// and the attempts of the step. an attempt counts from the ledger total it starts at, which
+/// holds the freezes of the attempts rejected before it, and an accepted attempt writes the count
+/// of every stage of its table
+#[derive(Default)]
+struct StageFreezes {
+    counts: [u64; STAGE_CAPACITY],
+    booked: u64,
+    attempts: u32,
+}
+
+impl StageFreezes {
+    fn attempt(&mut self) {
+        self.booked = attempted_freezes();
+        self.attempts += 1;
+    }
+
+    fn stage(&mut self, index: usize) {
+        let booked = attempted_freezes();
+        self.counts[index] = booked - self.booked;
+        self.booked = booked;
+    }
+}
+
+/// the freeze acts booked on this thread's open guard scope, rejected attempts included
+fn attempted_freezes() -> u64 {
+    symbi_sim::guard_ledger::report().0.frozen_cells.total
+}
+
+/// a march's booking of its accepted steps into a run-owned record
+struct Recording<'r, P> {
+    record: &'r mut TimestepRecord,
+    drains: &'r P,
+    freezes: StageFreezes,
 }
 
 /// the attempts of one standalone single-grid step: the retry snapshot when the step can end in
@@ -92,6 +131,7 @@ where
     sim: &'s mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
     kernels: &'k K,
     restorable: bool,
+    freezes: Option<&'s mut StageFreezes>,
 }
 
 impl<R, const D: usize, const DOF: usize, M, E, S, Mem, K> RootAttempt for GridAttempt<'_, '_, R, D, DOF, M, E, S, Mem, K>
@@ -112,6 +152,9 @@ where
     fn capture(&mut self, dt: f64, restorable: bool) -> Result<(), Self::Error> {
         self.sim.dt = dt;
         self.restorable = restorable;
+        if let Some(freezes) = self.freezes.as_deref_mut() {
+            freezes.attempt();
+        }
         if restorable {
             prof("snapshot_retry", || self.kernels.snapshot_retry(self.sim));
         }
@@ -119,7 +162,7 @@ where
     }
 
     fn run(&mut self, _dt: f64) -> Result<bool, Self::Error> {
-        Ok(!step(self.sim, self.kernels))
+        Ok(!step(self.sim, self.kernels, self.freezes.as_deref_mut()))
     }
 
     fn evidence(&mut self, rejections: u32) -> Vec<String> {
@@ -154,7 +197,7 @@ pub fn evolve_with_callback<R, const D: usize, const DOF: usize, M, E, S, Mem>(
     kernels: &impl KernelSet<D, DOF, Mem, f64>,
     t_final: f64,
     interval: u64,
-    mut callback: impl FnMut(&SimStateGeneric<R, D, DOF, M, E, S, Mem>),
+    callback: impl FnMut(&SimStateGeneric<R, D, DOF, M, E, S, Mem>),
 ) -> symbi_xpu::Result<()>
 where
     R: Regime<f64, D>,
@@ -162,6 +205,52 @@ where
     E: Eos<f64> + Send + Sync,
     S: ExecutionSpace,
     Mem: MemoryStorage + Sync,
+{
+    march(sim, kernels, t_final, interval, callback, None::<Recording<'_, NoDepletion>>)
+}
+
+/// march to `t_final` as `evolve` does and book every accepted step into the run's `record`: its
+/// size and limit, the labeled cfl limits it was chosen from, the stage condition of each
+/// reservoir `drains` depletes, the cells each stage of the accepted attempt froze, and the
+/// attempts rejected before it. the step is chosen from the cfl
+/// limits alone, so the march takes the steps `evolve` takes, bit for bit; the reservoir
+/// conditions are recorded beside them. the freeze acts book into a guard scope this call opens
+/// on its thread for the duration of the march.
+pub fn evolve_recorded<R, const D: usize, const DOF: usize, M, E, S, Mem, P>(
+    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+    kernels: &impl KernelSet<D, DOF, Mem, f64>,
+    t_final: f64,
+    drains: &P,
+    record: &mut TimestepRecord,
+) -> symbi_xpu::Result<()>
+where
+    R: Regime<f64, D>,
+    M: Metric<f64, D> + Copy + Send + Sync,
+    E: Eos<f64> + Send + Sync,
+    S: ExecutionSpace,
+    Mem: MemoryStorage + Sync,
+    P: DepletionSource<D, DOF, Mem, f64>,
+{
+    let _guards = symbi_sim::guard_ledger::open_scope();
+    let recording = Recording { record, drains, freezes: StageFreezes::default() };
+    march(sim, kernels, t_final, u64::MAX, |_| {}, Some(recording))
+}
+
+fn march<R, const D: usize, const DOF: usize, M, E, S, Mem, P>(
+    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+    kernels: &impl KernelSet<D, DOF, Mem, f64>,
+    t_final: f64,
+    interval: u64,
+    mut callback: impl FnMut(&SimStateGeneric<R, D, DOF, M, E, S, Mem>),
+    mut recording: Option<Recording<'_, P>>,
+) -> symbi_xpu::Result<()>
+where
+    R: Regime<f64, D>,
+    M: Metric<f64, D> + Copy + Send + Sync,
+    E: Eos<f64> + Send + Sync,
+    S: ExecutionSpace,
+    Mem: MemoryStorage + Sync,
+    P: DepletionSource<D, DOF, Mem, f64>,
 {
     // mesh motion is supported for single-grid hydro: homologous expansion on any geometry
     // (curvilinear scales the radial axis), and uniform translation on cartesian axis 0 (`a` is
@@ -264,9 +353,28 @@ where
     // this standalone single-grid driver; a run here books no ledger evidence.
     let mut last_cb = sim.iteration;
     while sim.time < t_final {
-        let cfl = prof("cfl", || kernels.cfl(sim));
-        let dt = match agree_timestep([cfl], sim.max_dt, t_final - sim.time, Ok::<f64, std::convert::Infallible>) {
-            Ok(agreed) => agreed.dt,
+        // a recording march states the cfl limits with their labels and folds them as `cfl` does,
+        // and evaluates the stage condition of each depleted reservoir beside them
+        let (cfl, limits) = match recording.as_ref() {
+            None => (prof("cfl", || kernels.cfl(sim)), None),
+            Some(recording) => {
+                let candidates = prof("cfl", || kernels.cfl_candidates(sim));
+                let mut conditions = ReservoirConditions::new();
+                let timestepping = sim.timestepping;
+                prof("depletion", || {
+                    recording.drains.depletions(sim, &mut |depletion| {
+                        if let Some(condition) = timestepping.depletion_condition(depletion.rate) {
+                            conditions.push(depletion.reservoir, condition);
+                        }
+                    })
+                });
+                let cfl = candidates.folded().expect("a kernel set states at least one cfl limit");
+                (cfl, Some((candidates, conditions)))
+            }
+        };
+        let remaining = t_final - sim.time;
+        let agreed = match agree_timestep([cfl], sim.max_dt, remaining, Ok::<f64, std::convert::Infallible>) {
+            Ok(agreed) => agreed,
             Err(failure) => {
                 let (iter, time) = (sim.iteration, sim.time);
                 let err = match failure {
@@ -292,12 +400,27 @@ where
         // the step transaction, its sustained-reduction guard decided before the step is published
         // to the callback
         let (guard, time) = (sim.retry_guard, sim.time);
-        let mut attempt = GridAttempt { sim: &mut *sim, kernels, restorable: false };
-        match take_root_step(&mut attempt, &guard, dt, time) {
+        let freezes = recording.as_mut().map(|recording| &mut recording.freezes);
+        let mut attempt = GridAttempt { sim: &mut *sim, kernels, restorable: false, freezes };
+        match take_root_step(&mut attempt, &guard, agreed.dt, time) {
             Ok::<_, std::convert::Infallible>(RootStep::Accepted { .. }) => {}
             Ok(RootStep::Halted(halt)) => {
                 return Err(symbi_xpu::XpuError { operation: "evolve", code: -1, detail: halt.detail().to_string() });
             }
+        }
+        if let (Some(recording), Some((candidates, conditions))) = (recording.as_mut(), limits) {
+            let stages = sim.timestepping.stages().len();
+            recording.record.book(StepRecord {
+                time,
+                dt: sim.dt,
+                limit: StepLimit::of(agreed.dt, agreed.raw, remaining, sim.dt, &candidates),
+                candidates,
+                conditions,
+                frozen: recording.freezes.counts,
+                stages,
+                rejected: recording.freezes.attempts - 1,
+            });
+            recording.freezes.attempts = 0;
         }
         // no per-step host-side scans: the `if !dt.is_finite()` check
         // above catches NaN/Inf cascades on the very next iteration
@@ -443,7 +566,7 @@ where
 /// the combined c2p status of the decision regions. host-dereferenceable storage scans the status
 /// channel in place; device-local storage reduces it on the device to its largest code, and a
 /// failed recovery alone downloads the channel to combine the codes of every failed cell.
-fn c2p_status<const D: usize, const DOF: usize, Mem>(
+pub(crate) fn c2p_status<const D: usize, const DOF: usize, Mem>(
     store: &FieldStore<D, DOF, Mem, f64>,
 ) -> symbi_hydro::c2p_result::ErrorCode
 where
@@ -561,6 +684,7 @@ use symbi_sim::stage::{StageArgs, fold_stage};
 fn step<R, const D: usize, const DOF: usize, M, E, S, Mem>(
     sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
     k: &impl KernelSet<D, DOF, Mem, f64>,
+    mut freezes: Option<&mut StageFreezes>,
 ) -> bool
 where
     R: Regime<f64, D>,
@@ -639,6 +763,9 @@ where
         if outcome == symbi_sim::stage::StageOutcome::RetryStep {
             sim.motion = motion_n;
             return true;
+        }
+        if let Some(freezes) = freezes.as_deref_mut() {
+            freezes.stage(stage.index);
         }
         symbi_sim::stage::fold_stage_excision(&[&*sim], &[k], &mut symbi_sim::stage::SingleGridStep)
             .unwrap_or_else(|e| panic!("{e}"));

@@ -13,11 +13,18 @@
 // and `AdmittedSources::admit_specs` holds the built program to that
 // declaration on the regime before any step runs. a rejected contribution
 // surfaces as `ProblemError::SourceRejected` at realization, and a parameter
-// outside its law's range as `ProblemError::SourceParameter`.
+// outside its law's range as `ProblemError::SourceParameter`. a seeded state
+// the conserved-to-primitive recovery refuses, a nonpositive or nonfinite
+// pressure among them, surfaces as `ProblemError::InitialState` with the
+// recovery's verdict.
 //
 // the slice covers a one-dimensional cartesian newtonian gas. every
-// realized problem runs on the host through the same `evolve` loop the
-// configured path drives.
+// realized problem runs on the host through the march `evolve` drives for
+// the configured path, and books each accepted step into a timestep record
+// the run owns: the step and what limited it, the labeled cfl limits, the
+// stage condition of the thermal energy its cooling laws draw on, recorded
+// beside the step as a strict bound or an invalid rate, and the cells each
+// stage froze.
 //
 // usage:
 //   struct Sod;
@@ -25,6 +32,7 @@
 //   let mut run = realize(&Sod)?;
 //   run.advance_to(0.1)?;
 //   let gas = run.state();
+//   let last = run.timesteps().last();
 // =============================================================================
 
 use symbi_algebra::Tensor;
@@ -40,13 +48,19 @@ use symbi_xpu::{CpuSpace, HostMemory};
 
 use crate::regimes::regime_substrate::SimSubstrate;
 use crate::regimes::substrate_newton::AdiabaticSubstrateKernelSet;
-use crate::sim::evolve::{KernelSet, evolve};
+use crate::sim::evolve::{KernelSet, c2p_status, evolve_recorded};
 use crate::sim::state::{Boundaries as EngineBoundaries, BoundaryType, ConfigError, SimState};
+pub use symbi_sim::timestep_record::{
+    ReservoirCondition, ReservoirConditions, StageCondition, StepLimit, StepRecord, TimestepCandidate, TimestepCandidates,
+    TimestepRecord,
+};
 
 mod cooling;
+mod drains;
 mod gravity;
 
-use cooling::{linear_cooling_parameters, linear_cooling_specs};
+use cooling::{CoolingLaw, linear_cooling};
+use drains::ThermalDrains;
 use gravity::{uniform_gravity_parameters, uniform_gravity_specs};
 
 /// the fluid regime and its closure.
@@ -179,6 +193,9 @@ pub enum ProblemError {
     SourceParameter(String),
     /// the slice carries at most one source contribution.
     TooManySources(usize),
+    /// the seeded state fails the conserved-to-primitive recovery every step applies; the
+    /// verdict names the failed checks, combined over the refused cells.
+    InitialState(String),
     /// the engine failed while stepping.
     Engine(symbi_xpu::XpuError),
 }
@@ -190,6 +207,7 @@ impl std::fmt::Display for ProblemError {
             Self::SourceRejected(verdict) => write!(f, "source rejected: {verdict}"),
             Self::SourceParameter(reason) => write!(f, "source parameter: {reason}"),
             Self::TooManySources(n) => write!(f, "{n} sources; the slice admits at most one"),
+            Self::InitialState(verdict) => write!(f, "initial state: the recovery refuses the seed ({verdict})"),
             Self::Engine(e) => write!(f, "engine: {e:?}"),
         }
     }
@@ -200,17 +218,31 @@ impl std::error::Error for ProblemError {}
 type Sim = SimState<Newtonian, 1, Cartesian, IdealGas<f64>, CpuSpace, HostMemory, f64>;
 type Kernels = AdiabaticSubstrateKernelSet<HostMemory, f64, 1>;
 
-/// a problem realized on the engine: the seeded state and the kernel set
-/// that steps it.
+/// a problem realized on the engine: the seeded state, the kernel set that
+/// steps it, the draws of its sources on the thermal energy, and the record of
+/// its accepted steps.
 pub struct Realized {
     sim: Sim,
     kernels: Kernels,
+    drains: ThermalDrains,
+    record: TimestepRecord,
 }
 
 impl Realized {
-    /// march the gas to time `t_final`.
+    /// march the gas to time `t_final`, booking every accepted step into the run's record.
     pub fn advance_to(&mut self, t_final: f64) -> Result<(), ProblemError> {
-        evolve(&mut self.sim, &self.kernels, t_final).map_err(ProblemError::Engine)
+        evolve_recorded(&mut self.sim, &self.kernels, t_final, &self.drains, &mut self.record)
+            .map_err(ProblemError::Engine)
+    }
+
+    /// the record of the accepted steps of this run.
+    pub fn timesteps(&self) -> &TimestepRecord {
+        &self.record
+    }
+
+    /// keep the records of the next `capacity` accepted steps, in storage reserved here.
+    pub fn keep_step_history(&mut self, capacity: usize) {
+        self.record.keep_history(capacity);
     }
 
     pub fn time(&self) -> f64 {
@@ -291,25 +323,38 @@ pub fn realize(problem: &impl Problem) -> Result<Realized, ProblemError> {
         .build();
 
     let sources = problem.sources();
-    let kernels = match sources.as_slice() {
-        [] => sim.substrate(),
-        [Source::UniformGravity { acceleration }] => sim.substrate().with_runtime_source(
-            admit(&uniform_gravity_specs())?,
-            uniform_gravity_parameters(*acceleration),
+    let (kernels, drains) = match sources.as_slice() {
+        [] => (sim.substrate(), ThermalDrains::none()),
+        [Source::UniformGravity { acceleration }] => (
+            sim.substrate().with_runtime_source(
+                admit(&uniform_gravity_specs())?,
+                uniform_gravity_parameters(*acceleration),
+            ),
+            ThermalDrains::none(),
         ),
         [Source::LinearCooling { rate }] => {
-            let parameters =
-                linear_cooling_parameters(*rate, gamma).map_err(ProblemError::SourceParameter)?;
-            sim.substrate()
-                .with_runtime_source(admit(&linear_cooling_specs())?, parameters)
+            cooled(&sim, linear_cooling(*rate, gamma).map_err(ProblemError::SourceParameter)?)?
         }
         more => return Err(ProblemError::TooManySources(more.len())),
     };
     // seeding writes the conserved fields; the recovery and ghost fill the march runs at its
-    // entry give the primitives `state` reads before the first step
+    // entry give the primitives `state` reads before the first step, and a seed the recovery
+    // refuses at any cell refuses the problem with the recovery's verdict
     kernels.c2p(&sim);
     kernels.ghost_fill(&sim);
-    Ok(Realized { sim, kernels })
+    let verdict = c2p_status(&sim);
+    if verdict.is_err() {
+        return Err(ProblemError::InitialState(verdict.to_string()));
+    }
+    Ok(Realized { sim, kernels, drains, record: TimestepRecord::default() })
+}
+
+/// the kernel set carrying the energy contribution of `law`, and the draw of `law` on the thermal
+/// energy.
+fn cooled(sim: &Sim, law: CoolingLaw) -> Result<(Kernels, ThermalDrains), ProblemError> {
+    let admitted = admit(std::slice::from_ref(&law.contribution))?;
+    let drains = ThermalDrains::new(&[&law]);
+    Ok((sim.substrate().with_runtime_source(admitted, law.parameters), drains))
 }
 
 /// the contributions of one source, held to their declarations on the newtonian line.
@@ -703,5 +748,97 @@ mod tests {
             Err(other) => panic!("refused as {other:?}"),
             Ok(_) => panic!("two sources realized"),
         }
+    }
+
+    /// the line of 16 cells at (rho, v, p) = (1, 0.5, 1) under the listed sources
+    fn translating_line(sources: Vec<Source>) -> UniformLine {
+        UniformLine { gas: GasState { density: 1.0, velocity: 0.5, pressure: 1.0 }, sources }
+    }
+
+    fn depletions(drains: &ThermalDrains, run: &Realized) -> Vec<symbi_sim::timestep_record::Depletion> {
+        use symbi_sim::timestep_record::DepletionSource;
+        let mut seen = Vec::new();
+        drains.depletions(&run.sim, &mut |depletion| seen.push(depletion));
+        seen
+    }
+
+    fn processes(candidates: &TimestepCandidates) -> Vec<&'static str> {
+        candidates.as_slice().iter().map(|candidate| candidate.process).collect()
+    }
+
+    // two laws drawing on the thermal energy at once add their rates. at the unequal rates 150 and
+    // 250 the reservoir empties at 400, which neither rate alone, twice either, nor the larger
+    // reaches, so a draw bound to the other law's rate fails; the equal rates 200 and 200 give the
+    // same 400. each draw alone reports its own rate. the rates and their sums are integers below
+    // 2^53, so every value is exact
+    #[test]
+    fn simultaneous_draws_on_the_thermal_energy_add_their_rates() {
+        let run = realize(&translating_line(vec![Source::LinearCooling { rate: 150.0 }])).expect("the line realizes");
+        let law = |rate: f64| linear_cooling(rate, 1.4).expect("an admissible rate");
+        let rates = |drains: &ThermalDrains| -> Vec<(&'static str, f64)> {
+            depletions(drains, &run).iter().map(|depletion| (depletion.reservoir, depletion.rate)).collect()
+        };
+        for (first, second) in [(150.0, 250.0), (250.0, 150.0), (200.0, 200.0)] {
+            let (one, other) = (law(first), law(second));
+            assert_eq!(rates(&ThermalDrains::new(&[&one, &other])), [("thermal energy", 400.0)], "{first} + {second}");
+            assert_eq!(rates(&ThermalDrains::new(&[&one])), [("thermal energy", first)]);
+            assert_eq!(rates(&ThermalDrains::new(&[&other])), [("thermal energy", second)]);
+        }
+        assert!(rates(&ThermalDrains::none()).is_empty(), "no law, no depletion");
+        assert!(rates(&ThermalDrains::new(&[])).is_empty(), "an empty law list, no depletion");
+    }
+
+    // a depletion rate outside the positive normal range reaches the record through the method's
+    // condition as stated: two admissible rates of 1e308 sum past the largest finite value to an
+    // infinite rate, which the condition keeps as invalid; a zero rate sets none
+    #[test]
+    fn an_overflowing_rate_sum_reports_an_infinite_rate_as_invalid() {
+        let run = realize(&translating_line(vec![])).expect("the line realizes");
+        let law = linear_cooling(1.0e308, 2.0).expect("an admissible rate");
+        let [depletion] = depletions(&ThermalDrains::new(&[&law, &law]), &run)[..] else {
+            panic!("one depletion");
+        };
+        assert_eq!(depletion.rate, f64::INFINITY);
+        let scheme = run.sim.timestepping;
+        assert_eq!(scheme.depletion_condition(depletion.rate), Some(StageCondition::InvalidRate(f64::INFINITY)));
+        let [zero] = depletions(&ThermalDrains::new(&[&linear_cooling(0.0, 2.0).expect("a zero rate")]), &run)[..] else {
+            panic!("one depletion");
+        };
+        assert_eq!((zero.rate, scheme.depletion_condition(zero.rate)), (0.0, None));
+    }
+
+    // a run drawing nothing on the thermal energy records no stage condition beside its step: the
+    // free line, the line under gravity, and the line under a zero cooling rate
+    #[test]
+    fn a_run_without_a_thermal_draw_records_no_condition() {
+        for sources in [vec![], vec![Source::UniformGravity { acceleration: 1.0 }], vec![Source::LinearCooling { rate: 0.0 }]] {
+            let mut run = realize(&translating_line(sources.clone())).expect("the line realizes");
+            run.advance_to(0.003).expect("the line advances");
+            let step = run.timesteps().last().expect("one accepted step");
+            assert!(step.conditions.as_slice().is_empty(), "{sources:?}: {:?}", step.conditions.as_slice());
+            assert_eq!(processes(&step.candidates), ["wave speed"], "{sources:?}");
+            assert_eq!((run.timesteps().steps_violating_conditions(), run.timesteps().steps_with_invalid_rates()), (0, 0), "{sources:?}");
+        }
+    }
+
+    // the newtonian set states its limits with their processes, in the order its cfl folds them,
+    // and their fold is the cfl bit for bit. the inviscid line states the wave speed alone; under
+    // the viscosity nu = 0.5 the momentum-diffusion cap 0.1 dx^2 / nu follows it, lies below it,
+    // and sets the cfl
+    #[test]
+    fn the_newtonian_limits_carry_their_processes_and_fold_to_the_cfl() {
+        use crate::sim::substrate_seam::WithViscosity;
+        let run = realize(&translating_line(vec![])).expect("the line realizes");
+        let inviscid = run.kernels.cfl_candidates(&run.sim);
+        assert_eq!(processes(&inviscid), ["wave speed"]);
+        assert_eq!(inviscid.folded().map(f64::to_bits), Some(run.kernels.cfl(&run.sim).to_bits()));
+        let viscous = run.sim.substrate().with_viscosity(0.5);
+        let limits = viscous.cfl_candidates(&run.sim);
+        assert_eq!(processes(&limits), ["wave speed", "viscosity"]);
+        let [wave, viscosity] = limits.as_slice() else { unreachable!() };
+        let dx = 1.0_f64 / 16.0;
+        assert_eq!(viscosity.dt.to_bits(), (0.1 * dx * dx / 0.5).to_bits());
+        assert!(viscosity.dt < wave.dt, "{viscosity:?} against {wave:?}");
+        assert_eq!(viscous.cfl(&run.sim).to_bits(), viscosity.dt.to_bits());
     }
 }

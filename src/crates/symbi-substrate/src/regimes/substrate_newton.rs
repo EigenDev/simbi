@@ -740,6 +740,10 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
     }
 
     fn cfl(&self, sim: &FieldStore<D, DOF, Mem, Sc>) -> f64 {
+        self.cfl_candidates(sim).folded().expect("the wave-speed limit is always a candidate")
+    }
+
+    fn cfl_candidates(&self, sim: &FieldStore<D, DOF, Mem, Sc>) -> symbi_sim::timestep_record::TimestepCandidates {
         // adiabatic shares the iso wave-speed map (cs = sqrt(gamma*p/rho), gamma=1.4 vs 1);
         // the shared cfl dispatch binds the field buffers by manifest + owns the reduction.
         let pre = sim
@@ -747,7 +751,7 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
             .prim
             .pre_field()
             .expect("Newtonian requires prim.pre");
-        let dt = cfl_wave_speed(
+        let wave_speed = cfl_wave_speed(
             sim,
             pre,
             &self.cfl_scratch,
@@ -758,6 +762,7 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
             None,
             0.0,
         );
+        let mut limits = symbi_sim::timestep_record::TimestepCandidates::one("wave speed", wave_speed);
         // the parabolic viscous cap: an explicit momentum-diffusion step is stable for
         // dt <= C_visc dx^2 / nu (C_visc = 0.1 below the ~0.21 von-Neumann limit of the 4/3 normal
         // stress), dx the narrowest physical cell width: an arc r dphi on the disk, a length on every
@@ -775,21 +780,26 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
         } else {
             self.viscosity
         };
-        let dt = if nu_max > 0.0 {
+        if nu_max > 0.0 {
             const C_VISC: f64 = 0.1;
             let min_dx = super::substrate_mhd::min_physical_width(&sim.geom);
-            dt.min(C_VISC * min_dx * min_dx / nu_max)
-        } else {
-            dt
-        };
-        let dt = crate::regimes::substrate_kernels::azimuthal_shear_limited_dt(sim, self.azimuthal_shear.as_ref(), &self.cfl_scratch, dt);
-        let min_physical_width = super::substrate_mhd::max_inv_physical_width(&sim.geom).recip();
-        crate::regimes::substrate_kernels::body_gravity_limited_dt(
-            sim,
-            dt,
-            self.cfl_number,
-            min_physical_width,
-        )
+            limits.push("viscosity", C_VISC * min_dx * min_dx / nu_max);
+        }
+        if let Some(limit) = crate::regimes::substrate_kernels::azimuthal_shear_limit(sim, self.azimuthal_shear.as_ref(), &self.cfl_scratch) {
+            limits.push("azimuthal shear", limit);
+        }
+        // the body acceleration composes with the transport step into one bound, so its candidate
+        // is that composed step, at most the fold of the limits before it
+        let peak_acceleration = crate::regimes::substrate_kernels::body_peak_acceleration(sim);
+        if peak_acceleration != 0.0 {
+            let hydro = limits.folded().expect("the wave-speed limit is always a candidate");
+            let min_physical_width = super::substrate_mhd::max_inv_physical_width(&sim.geom).recip();
+            limits.push(
+                "body gravity",
+                crate::regimes::substrate_kernels::gravity_limited_dt(hydro, self.cfl_number, peak_acceleration, min_physical_width),
+            );
+        }
+        limits
     }
 
     fn wall_transport(&self, sim: &FieldStore<D, DOF, Mem, Sc>) -> Option<[[symbi_sim::conservation_ledger::Transport; 2]; 3]> {

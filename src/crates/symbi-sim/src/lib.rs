@@ -50,6 +50,7 @@ pub mod step_transaction;
 pub mod state;
 pub mod substrate_seam;
 pub mod tile_schedule;
+pub mod timestep_record;
 #[cfg(feature = "gpu")]
 mod tracer_device;
 pub mod tracers;

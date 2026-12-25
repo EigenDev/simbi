@@ -1,31 +1,46 @@
 // =============================================================================
 // cooling.rs
 //
-// the linear cooling of the problem surface: the thermal energy per volume
-// e = p / (gamma - 1) of a newtonian ideal gas decays at a finite nonnegative
-// rate k,
-//   de/dt = -k e = -(k / (gamma - 1)) p,
-// as one declared source contribution to the energy equation:
-// - the vocabulary the contribution may observe: the pressure and one scalar
-// - the energy program, the cooling lift `-Lambda` applied to the rate
-//   Lambda = c * pre
-// - the parameter vector that binds c = k / (gamma - 1) once, after checking
-//   the rate, the adiabatic index and the coefficient
-// mass and momentum receive no contribution, so a uniform gas keeps its
-// kinetic energy and its pressure decays as exp(-k t).
+// the cooling laws of the problem surface. a cooling law states one rate
+// Lambda >= 0, the thermal energy per volume e = p / (gamma - 1) a newtonian
+// ideal gas radiates per unit time, as a traced expression over a declared
+// vocabulary, and the depletion rate lambda = Lambda / e at which the draw
+// empties that energy:
+// - the energy contribution is the cooling lift `-Lambda`; mass and momentum
+//   receive nothing, so a uniform gas keeps its kinetic energy
+// - the parameter vector binds the law's coefficients once, after checking
+//   their ranges
+// the linear law: de/dt = -k e = -(k / (gamma - 1)) p at a finite nonnegative
+// rate k, Lambda = c * pre with c = k / (gamma - 1), so the pressure of a
+// uniform gas decays as exp(-k t) and the depletion rate is k at every cell.
 //
 // usage:
-//   let parameters = linear_cooling_parameters(rate, gamma)?;
-//   let specs = linear_cooling_specs();
-//   let refs: Vec<&SourceSpec> = specs.iter().collect();
-//   let admitted = AdmittedSources::admit_specs(&refs, &NEWTONIAN_SPEC, 1)?;
-//   let kernels = sim.substrate().with_runtime_source(admitted, parameters);
+//   let law = linear_cooling(rate, gamma)?;
+//   let admitted = AdmittedSources::admit_specs(&[&law.contribution], &NEWTONIAN_SPEC, 1)?;
+//   let kernels = sim.substrate().with_runtime_source(admitted, law.parameters.clone());
 // =============================================================================
 
-use symbi_ir::SourceProgram;
+use symbi_ir::{Gv, SourceProgram, TraceCx};
 use symbi_source_compile::source_spec::source_params::ReadFamily;
 use symbi_source_compile::source_spec::user_params::{UserParam, UserVocabulary};
 use symbi_source_compile::source_spec::{SourceSpec, user_defined_source};
+
+/// a cooling law in the vocabulary of its declaration: the contribution to the energy, the
+/// coefficients it binds, and the depletion rate of its draw on the thermal energy.
+pub(super) struct CoolingLaw {
+    pub(super) contribution: SourceSpec,
+    pub(super) parameters: Vec<f64>,
+    /// lambda = Lambda / e in 1/time, the same at every cell
+    pub(super) depletion: f64,
+}
+
+/// the traced rate Lambda of a cooling law, energy per volume per time.
+type Rate = for<'t> fn(TraceCx<'t>) -> Gv<'t>;
+
+/// the energy contribution of the rate: the cooling lift applied to it.
+fn contribution(rate: Rate) -> SourceProgram {
+    SourceProgram::trace(|cx| vec![symbi_hydro::source_term::cooling(rate(cx))])
+}
 
 /// the runtime knob the coefficient k / (gamma - 1) binds to: the first numbered scalar of the
 /// runtime source's parameter vector.
@@ -37,17 +52,21 @@ pub(super) const LINEAR_COOLING: UserVocabulary = UserVocabulary::Families {
     parameters: &[UserParam::Scalar(COEFFICIENT_KNOB)],
 };
 
-/// the energy contribution of the linear cooling, carrying the declaration the admission door
-/// holds it to.
-pub(super) fn linear_cooling_specs() -> [SourceSpec; 1] {
-    [user_defined_source("nrg", LINEAR_COOLING, linear_cooling_program)]
+/// the linear cooling at rate `rate` of a gas of adiabatic index `gamma`, its coefficient checked
+/// by `linear_cooling_parameters`: Lambda = k e, so its depletion rate is `rate` itself.
+pub(super) fn linear_cooling(rate: f64, gamma: f64) -> Result<CoolingLaw, String> {
+    Ok(CoolingLaw {
+        contribution: user_defined_source("nrg", LINEAR_COOLING, linear_cooling_program),
+        parameters: linear_cooling_parameters(rate, gamma)?,
+        depletion: rate,
+    })
 }
 
 /// the parameter vector of the runtime source: the coefficient c = k / (gamma - 1) is element 0,
 /// the element `COEFFICIENT_KNOB` names. the rate is finite and nonnegative, the adiabatic index
 /// is finite and above one, and the coefficient is finite; the error names the value outside
 /// its range.
-pub(super) fn linear_cooling_parameters(rate: f64, gamma: f64) -> Result<Vec<f64>, String> {
+fn linear_cooling_parameters(rate: f64, gamma: f64) -> Result<Vec<f64>, String> {
     if !(rate.is_finite() && rate >= 0.0) {
         return Err(format!(
             "the linear cooling rate is {rate}; the rate is finite and nonnegative"
@@ -69,12 +88,15 @@ pub(super) fn linear_cooling_parameters(rate: f64, gamma: f64) -> Result<Vec<f64
     Ok(vec![coefficient])
 }
 
+/// Lambda = c * pre.
+fn linear_cooling_rate<'t>(cx: TraceCx<'t>) -> Gv<'t> {
+    let pre = cx.scalar("pre");
+    let coefficient = cx.scalar(COEFFICIENT_KNOB);
+    coefficient * pre
+}
+
 fn linear_cooling_program(_d: usize) -> SourceProgram {
-    SourceProgram::trace(|cx| {
-        let pre = cx.scalar("pre");
-        let coefficient = cx.scalar(COEFFICIENT_KNOB);
-        vec![symbi_hydro::source_term::cooling(coefficient * pre)]
-    })
+    contribution(linear_cooling_rate)
 }
 
 #[cfg(test)]
@@ -87,9 +109,8 @@ mod tests {
     use symbi_source_compile::source_spec::source_params::Read;
 
     fn admitted() -> AdmittedSources {
-        let specs = linear_cooling_specs();
-        let refs: Vec<&SourceSpec> = specs.iter().collect();
-        AdmittedSources::admit_specs(&refs, &NEWTONIAN_SPEC, 1).expect("declared cooling")
+        let law = linear_cooling(0.6, 1.4).expect("an admissible rate");
+        AdmittedSources::admit_specs(&[&law.contribution], &NEWTONIAN_SPEC, 1).expect("declared cooling")
     }
 
     // the declaration lowers to one energy program reading the pressure, then the coefficient;
@@ -138,6 +159,24 @@ mod tests {
         assert_eq!(writes, ["cons.den", "cons.mom_0", "cons.nrg"]);
         assert_eq!(scalars, ["p0", "dt"]);
         assert!(symbi_jit::compile_gv_kernel(&kernel, 1).is_ok(), "the standalone source kernel compiles for the host");
+    }
+
+    // the stated depletion rate is the contribution's draw over the thermal energy: the
+    // interpreted energy program at (k, gamma) = (0.6, 1.4), evaluated over six decades of
+    // pressure, gives -S (gamma - 1) / pre = k. the coefficient k / (gamma - 1), the product with
+    // pre, the product with gamma - 1 and the quotient by pre each round once, by at most 2^-53
+    // relative, so the quotient lies within 4 * 2^-53 = 4.4e-16 of k
+    #[test]
+    fn the_depletion_rate_is_the_contribution_over_the_thermal_energy() {
+        let (rate, gamma) = (0.6_f64, 1.4);
+        let law = linear_cooling(rate, gamma).expect("an admissible rate");
+        assert_eq!(law.depletion.to_bits(), rate.to_bits());
+        let energy = SourceEvaluator::from_built(&admitted());
+        for pre in [1.0e-3, 0.75, 3.0, 1.0e3] {
+            let lifted = energy.eval("nrg", &[("pre", pre), ("p0", law.parameters[0])]).expect("an energy program");
+            let lambda = -lifted[0] * (gamma - 1.0) / pre;
+            assert!((lambda / law.depletion - 1.0).abs() <= 4.0 * f64::EPSILON / 2.0, "pre {pre}: {lambda}");
+        }
     }
 
     // a program observing the density under the cooling declaration is refused by the

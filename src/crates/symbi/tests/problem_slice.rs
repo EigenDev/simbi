@@ -16,11 +16,31 @@
 //   rate k: density, velocity, mass and momentum keep their bits, and the
 //   pressure follows the two-stage factor of each step and approaches
 //   p0 exp(-k t) at second order in the step.
+// - the record of the cooled line's steps: the frozen cells of each stage
+//   where a step overdraws the thermal energy, the limit of each step, the
+//   labeled cfl limit and the thermal stage condition recorded beside it, per
+//   run and in an opt-in bounded history.
+// - the thermal stage condition k dt < 1 at its boundary: on a line whose one
+//   step is dyadic, a step on the condition takes the predictor to zero
+//   pressure and freezes it, and steps one part in 2^20 either side keep or
+//   freeze the predictor, each to the exact pressure; the record names the
+//   violated condition on the bound and above it.
+// - a seed pressure the recovery refuses, nonpositive or nonfinite, refuses
+//   the problem at realization with the recovery's verdict.
 // =============================================================================
 
 use symbi::problem::{
-    Boundaries, Boundary, Cell, GasState, Geometry, Problem, Regime, Source, realize,
+    Boundaries, Boundary, Cell, GasState, Geometry, Problem, ProblemError, Regime, ReservoirCondition, Source,
+    StageCondition, StepLimit, StepRecord, realize,
 };
+
+/// the strict bound of the one condition `step` recorded, the thermal energy's.
+fn thermal_bound(step: &StepRecord) -> f64 {
+    match step.conditions.as_slice() {
+        [ReservoirCondition { reservoir: "thermal energy", condition: StageCondition::Below(bound) }] => *bound,
+        other => panic!("conditions {other:?}"),
+    }
+}
 
 struct Sod {
     gamma: f64,
@@ -279,5 +299,191 @@ fn linear_cooling_decays_the_pressure_of_a_translating_line_at_second_order() {
     for pair in errors.windows(2) {
         let order = (pair[0] / pair[1]).log2();
         assert!((1.9..2.2).contains(&order), "observed order {order} between errors {pair:?}");
+    }
+}
+
+// the thermal energy of the cooled line obeys the stage condition k dt < 1. one step of
+// dt = 0.003: at k = 700 the predictor factor 1 - 2.1 and the corrector factor 1/2 + (1 - 2.1)/2
+// on the frozen predictor are negative, so both stages freeze every cell and the gas keeps its
+// entry state; at k = 400 the predictor factor 1 - 1.2 alone is negative and the corrector leaves
+// 1/2 + (1 - 1.2)/2 = 0.4; at k = 100 neither is, and the pressure follows 1 - 0.3 + 0.3^2 / 2.
+// the record of the one accepted step shows the frozen cells of each stage, the final time as
+// the limit, the wave-speed limit above the step and the stage condition k dt < 1 recorded beside
+// it as the bound 1 / k, violated where a stage froze. the march reports success in every case.
+// the linear law depletes at the uniform rate k, so the bound is the one quotient 1 / k
+#[test]
+fn the_record_shows_each_stage_an_overdrawing_step_froze() {
+    for (rate, frozen, factor) in [(700.0, [16, 16, 0], 1.0), (400.0, [16, 0, 0], 0.4), (100.0, [0, 0, 0], 0.745)] {
+        let mut run = realize(&CoolingLine { rate }).expect("the cooling passes admission");
+        let entry = run.state()[0].pressure;
+        run.advance_to(0.003).expect("the march reports success");
+        let record = run.timesteps();
+        let froze = frozen.iter().sum::<u64>();
+        let violated = u64::from(froze > 0);
+        assert_eq!(
+            (record.steps(), record.frozen_cell_stages(), record.rejected_attempts(), record.steps_violating_conditions()),
+            (1, froze, 0, violated),
+            "rate {rate}"
+        );
+        assert_eq!(record.steps_with_invalid_rates(), 0, "rate {rate}");
+        let step = record.last().expect("one accepted step");
+        assert_eq!((step.time, step.dt, step.limit), (0.0, 0.003, StepLimit::FinalTime), "rate {rate}");
+        assert_eq!((step.stages, step.frozen), (2, frozen), "rate {rate}");
+        let [wave] = step.candidates.as_slice() else {
+            panic!("rate {rate}: candidates {:?}", step.candidates.as_slice());
+        };
+        assert!(wave.process == "wave speed" && wave.dt > step.dt, "rate {rate}: {wave:?}");
+        assert_eq!(thermal_bound(&step).to_bits(), (1.0 / rate).to_bits(), "rate {rate}: bound {}", thermal_bound(&step));
+        assert_eq!(step.violated().count() as u64, violated, "rate {rate}");
+
+        let pressure = run.state()[0].pressure;
+        if froze == 32 {
+            assert_eq!(pressure.to_bits(), entry.to_bits(), "both stages froze, so the gas keeps its entry state");
+        } else {
+            assert!((pressure / (entry * factor) - 1.0).abs() < 1.0e-13, "rate {rate}: pressure {pressure} against {}", entry * factor);
+        }
+    }
+}
+
+// each run keeps its own record. two cooled lines advanced alternately on one thread to the
+// same targets: at k = 700 and dt = 0.0015, k dt = 1.05 freezes the predictor of each step while
+// the corrector 1/2 + (1 - 1.05)/2 stays positive; at k = 100, k dt = 0.15 freezes nothing
+#[test]
+fn two_runs_on_one_thread_keep_their_own_records() {
+    let mut overdrawn = realize(&CoolingLine { rate: 700.0 }).expect("the cooling passes admission");
+    let mut gentle = realize(&CoolingLine { rate: 100.0 }).expect("the cooling passes admission");
+    for target in [0.0015, 0.003] {
+        overdrawn.advance_to(target).expect("the march reports success");
+        gentle.advance_to(target).expect("the march reports success");
+    }
+    let (over, calm) = (overdrawn.timesteps(), gentle.timesteps());
+    assert_eq!((over.steps(), over.frozen_cell_stages(), over.steps_violating_conditions()), (2, 32, 2));
+    assert_eq!(over.last().map(|step| step.frozen), Some([16, 0, 0]));
+    assert_eq!((calm.steps(), calm.frozen_cell_stages(), calm.steps_violating_conditions()), (2, 0, 0));
+}
+
+// the history is opt-in: a run keeps none until asked, then the records of the first steps up to
+// the capacity asked for, and counts the steps after them. the targets are multiples of 2^-11,
+// below the cfl step, so each is one exact step
+#[test]
+fn the_step_history_keeps_the_first_steps_up_to_its_capacity() {
+    let h = 2.0_f64.powi(-11);
+    let mut run = realize(&CoolingLine { rate: 50.0 }).expect("the cooling passes admission");
+    run.advance_to(h).expect("the line advances");
+    assert!(run.timesteps().history().is_none(), "a run keeps no history unasked");
+    run.keep_step_history(2);
+    for nn in 2..=5 {
+        run.advance_to(h * nn as f64).expect("the line advances");
+    }
+    let record = run.timesteps();
+    let kept = record.history().expect("the history was asked for");
+    assert_eq!(kept.iter().map(|step| (step.time, step.dt)).collect::<Vec<_>>(), [(h, h), (2.0 * h, h)]);
+    assert_eq!((record.steps(), record.omitted()), (5, 2));
+}
+
+/// a translating line at gamma = 3/2 under linear cooling, so that one cooled step of a dyadic
+/// length is exact: e = p / (gamma - 1) = 2 p, and the coefficient k / (gamma - 1) = 2 k
+struct DyadicCoolingLine {
+    rate: f64,
+}
+
+impl Problem for DyadicCoolingLine {
+    fn regime(&self) -> Regime {
+        Regime::newtonian(1.5)
+    }
+    fn geometry(&self) -> Geometry {
+        Geometry::cartesian_line(0.0, 1.0, 16)
+    }
+    fn boundaries(&self) -> Boundaries {
+        Boundaries::uniform(Boundary::Periodic)
+    }
+    fn initial_state(&self, _cell: Cell) -> GasState {
+        CoolingLine::SEED
+    }
+    fn sources(&self) -> Vec<Source> {
+        vec![Source::LinearCooling { rate: self.rate }]
+    }
+}
+
+// the thermal stage condition is the strict bound k dt < 1: the recovery accepts positive
+// pressure alone. one step of dt = 2^-9, below the cfl step, at k = 512 s with s one part in
+// 2^20 below one, one, and one part in 2^20 above. identical cells exchange no net flux, and
+// every value of the step is dyadic and exact: the seed energy 2 + 1/8 (thermal 2 p, kinetic
+// 1/8), the cooling 2 k p dt = 2 s at the entry, so the predictor keeps the thermal energy
+// 2 (1 - s) and the pressure 1 - s. below the bound the predictor holds 2^-20 and the two-stage
+// factor 1 - s + s^2 / 2 gives 1/2 + 2^-41. on the bound the predictor reaches zero pressure,
+// which the recovery refuses, so it freezes every cell, and the corrector on the frozen predictor
+// gives 1 - s / 2 = 1/2; above it the predictor pressure is -2^-20, it freezes, and the corrector
+// gives 1/2 - 2^-21. the recorded bound 1 / k lies above, on and below the step, and the record
+// names the thermal condition violated where the step meets or passes the bound, which is where
+// the predictor froze
+#[test]
+fn the_thermal_condition_is_strict_at_the_zero_pressure_predictor() {
+    let dt = 2.0_f64.powi(-9);
+    let part = 2.0_f64.powi(-20);
+    for (scale, frozen, pressure) in [
+        (1.0 - part, [0, 0, 0], 0.5 + 2.0_f64.powi(-41)),
+        (1.0, [16, 0, 0], 0.5),
+        (1.0 + part, [16, 0, 0], 0.5 - 2.0_f64.powi(-21)),
+    ] {
+        let rate = 512.0 * scale;
+        let mut run = realize(&DyadicCoolingLine { rate }).expect("the cooling passes admission");
+        run.advance_to(dt).expect("the march reports success");
+        let step = *run.timesteps().last().expect("one accepted step");
+        assert_eq!((run.steps(), step.dt, step.limit, step.frozen), (1, dt, StepLimit::FinalTime, frozen), "scale {scale}");
+        let bound = thermal_bound(&step);
+        assert_eq!(bound.to_bits(), (1.0 / rate).to_bits(), "scale {scale}");
+        assert_eq!(step.dt.partial_cmp(&bound), scale.partial_cmp(&1.0), "premise: scale {scale} places the step against the condition");
+        let violated = u64::from(scale >= 1.0);
+        assert_eq!(step.violated().count() as u64, violated, "scale {scale}");
+        assert!(step.violated().all(|entry| entry.reservoir == "thermal energy"), "scale {scale}");
+        let record = run.timesteps();
+        assert_eq!((record.steps_violating_conditions(), record.steps_with_invalid_rates()), (violated, 0), "scale {scale}");
+        for (ii, gas) in run.state().iter().enumerate() {
+            assert_eq!(
+                (gas.density, gas.velocity, gas.pressure.to_bits()),
+                (1.0, 0.5, pressure.to_bits()),
+                "scale {scale}, cell {ii}: pressure {:e} against {pressure:e}",
+                gas.pressure
+            );
+        }
+    }
+}
+
+/// a line at rest at unit density whose sixth cell, [5/16, 6/16), holds the pressure `pressure`
+/// and every other cell the unit pressure
+struct OneCellPressure {
+    pressure: f64,
+}
+
+impl Problem for OneCellPressure {
+    fn regime(&self) -> Regime {
+        Regime::newtonian(1.4)
+    }
+    fn geometry(&self) -> Geometry {
+        Geometry::cartesian_line(0.0, 1.0, 16)
+    }
+    fn boundaries(&self) -> Boundaries {
+        Boundaries::uniform(Boundary::Periodic)
+    }
+    fn initial_state(&self, cell: Cell) -> GasState {
+        let pressure = if (cell.center * 16.0).floor() == 5.0 { self.pressure } else { 1.0 };
+        GasState::at_rest(1.0, pressure)
+    }
+}
+
+// a seed the conserved-to-primitive recovery refuses at any cell refuses the problem at
+// realization with the recovery's own verdict, before a run exists: a zero, negative zero,
+// negative, NaN or infinite pressure in one cell of sixteen. the unit pressure in that cell
+// realizes
+#[test]
+fn a_seed_pressure_the_recovery_refuses_is_refused_at_realization() {
+    assert!(realize(&OneCellPressure { pressure: 1.0 }).is_ok(), "premise: the uniform line realizes");
+    for pressure in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        match realize(&OneCellPressure { pressure }) {
+            Err(ProblemError::InitialState(verdict)) => assert_eq!(verdict, "invalid_primitive", "pressure {pressure:e}"),
+            Err(other) => panic!("pressure {pressure:e}: {other}"),
+            Ok(_) => panic!("pressure {pressure:e} realized"),
+        }
     }
 }

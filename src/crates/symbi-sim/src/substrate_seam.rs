@@ -465,6 +465,13 @@ where
     // (a0, ac) from the `Timestepping` table (forward-Euler = (0, 1)).
     fn godunov_stage(&self, store: &FieldStore<NDIM, DOF, Mem, Sc>, dt: f64, a0: f64, ac: f64);
     fn cfl(&self, store: &FieldStore<NDIM, DOF, Mem, Sc>) -> f64;
+
+    /// the limits `cfl` folds, each labeled with the process that sets it, in the order `cfl`
+    /// folds them: `cfl(store)` equals `cfl_candidates(store).folded()` bit for bit. a set that
+    /// states no parts reports its folded limit as the one candidate `cfl`.
+    fn cfl_candidates(&self, store: &FieldStore<NDIM, DOF, Mem, Sc>) -> crate::timestep_record::TimestepCandidates {
+        crate::timestep_record::TimestepCandidates::one("cfl", self.cfl(store))
+    }
     fn ghost_fill(&self, store: &FieldStore<NDIM, DOF, Mem, Sc>);
 
     /// negate the odd components of the ghost band `reach` cells beyond the polar `side` face

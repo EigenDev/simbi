@@ -31,6 +31,8 @@ use symbi_hydro::regime::Regime;
 use symbi_hydro::state::{Cons, ConsG, Prim, PrimFromSlots, PrimG, SeedableCons};
 use symbi_xpu::{DefaultMemory, DefaultSpace, ExecutionSpace, Executor, MemorySpace, MemoryStorage};
 
+use crate::timestep_record::StageCondition;
+
 // =============================================================================
 // energy/pressure field slot — the field-layer analog of
 // `symbi_hydro::energy::EnergySlot`. encodes energy presence at the type level so
@@ -2171,6 +2173,29 @@ impl Timestepping {
             Self::Rk2 => &[(0.0, 1.0), (0.5, 0.5)],
             Self::Rk3 => &[(0.0, 1.0), (0.75, 0.25), (1.0 / 3.0, 2.0 / 3.0)],
         }
+    }
+
+    /// the stage condition of a reservoir drained at the depletion rate `rate` (1/time) at the step
+    /// entry: the strict bound `1 / rate`. each row combines earlier stage values convexly (`a0`,
+    /// `ac` >= 0) with one forward-Euler step of the full `dt`, whose factor `1 - dt rate` on a
+    /// linear depletion `q' = -rate q` is positive for `dt < 1 / rate` and zero at
+    /// `dt = 1 / rate`, so every table keeps the reservoir positive for a step strictly below the
+    /// bound, and its predictor empties the reservoir at the bound. a rate that changes within the
+    /// step leaves the later stages to the recovery's own check.
+    ///
+    /// a nonfinite rate is invalid and admits no step; the condition keeps it as reported. a zero
+    /// or negative finite rate (a reservoir that keeps or gains) and a positive rate whose bound
+    /// exceeds the largest finite step set no condition and give `None`.
+    pub fn depletion_condition(self, rate: f64) -> Option<StageCondition> {
+        debug_assert!(
+            self.stages().iter().all(|&(a0, ac)| a0 >= 0.0 && ac > 0.0),
+            "{self:?}: a stage outside the convex form"
+        );
+        if !rate.is_finite() {
+            return Some(StageCondition::InvalidRate(rate));
+        }
+        let bound = 1.0 / rate;
+        (rate > 0.0 && bound.is_finite()).then_some(StageCondition::Below(bound))
     }
 }
 

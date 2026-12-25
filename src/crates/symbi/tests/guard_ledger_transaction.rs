@@ -1,11 +1,12 @@
 // =============================================================================
 // guard_ledger_transaction.rs
 //
-// the guard ledger's step transaction, pinned on the shared tile driver with a
-// deterministic mock kernel set. the mock mints a chosen guard receipt on each
-// substage and can reject or crash a chosen substage, so the driver's
-// accepted-step commit and retry/crash discard are exercised without depending on
-// the physics tripping a real guard.
+// the guard ledger's step transaction, pinned on the shared tile driver and on
+// the standalone single-grid driver's timestep record with a deterministic mock
+// kernel set. the mock mints a chosen guard receipt on each substage and can
+// reject or crash a chosen substage, so the driver's accepted-step commit and
+// retry/crash discard are exercised without depending on the physics tripping a
+// real guard.
 //
 // gates:
 // - a rejected attempt's guard acts book into the attempted totals but never into
@@ -14,13 +15,19 @@
 //   only steps that survived (crash discard);
 // - a decomposed run sums every tile's accepted guard acts into one run-owned
 //   total (decomposed aggregation);
-// - a refined run sums every level's accepted guard acts (refined aggregation).
+// - a refined run sums every level's accepted guard acts (refined aggregation);
+// - a recorded standalone march counts each rejected attempt and books, stage by
+//   stage, the freeze acts of the accepted attempt alone;
+// - a recorded standalone march counts the steps that meet or pass a reservoir
+//   bound apart from the steps taken with an invalid depletion rate, and keeps
+//   the invalid rate in the step's record.
 // =============================================================================
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use symbi::sim::decomp::LocalCopy;
+use symbi::sim::evolve::evolve_recorded;
 use symbi::sim::refinement::{
     Hierarchy, ProlongOrder, RefinementRegion, evolve_hierarchy_decomposed,
 };
@@ -34,6 +41,7 @@ use symbi_hydro::state::Prim;
 use symbi_sim::guard_ledger::{self, GuardReceipt};
 use symbi_sim::state::FieldStore;
 use symbi_sim::substrate_seam::{FofcDecision, FofcReport, KernelSet, SourceReplayOutcome};
+use symbi_sim::timestep_record::{Depletion, DepletionSource, NoDepletion, StageCondition, StepLimit, TimestepRecord};
 use symbi_xpu::{CpuSpace, HostMemory};
 
 const GAMMA: f64 = 5.0 / 3.0;
@@ -118,7 +126,8 @@ impl KernelSet<1, 1, HostMemory, f64> for GuardMock {
             )
             .with_guards(GuardReceipt::of_pass(REJECT_SENTINEL, 0, 1, 0));
         }
-        // an accepted pass with a small, fixed troubled count.
+        // an accepted pass with a small, fixed troubled count, freezing as many
+        // cells as its call number so each substage books a distinct count.
         FofcReport::of_pass(
             ACCEPT_TROUBLED,
             0,
@@ -126,7 +135,7 @@ impl KernelSet<1, 1, HostMemory, f64> for GuardMock {
             SourceReplayOutcome::SharedRedo,
             FofcDecision::Accept,
         )
-        .with_guards(GuardReceipt::of_pass(ACCEPT_TROUBLED, 0, 0, 0))
+        .with_guards(GuardReceipt::of_pass(ACCEPT_TROUBLED, 0, call as u64, 0))
     }
     fn horizon_accretion(
         &self,
@@ -347,4 +356,102 @@ fn a_step_the_retry_guard_refuses_is_absent_from_the_accepted_guards() {
     assert!(crash.halt.as_ref().is_some_and(|h| h.detail().contains("severely reduced")), "{crash:?}");
     assert_eq!(diag.guards.troubled_cells.total, 0, "two tiles: the refused step's guard acts were accepted");
     assert_eq!((crash.iter, crash.time), (0, 0.0), "two tiles: the crash left the step's entry clock");
+}
+
+/// a recorded standalone march counts each rejected attempt and books the freeze acts of the
+/// accepted attempt alone, stage by stage. the mock's cfl limit 0.1 meets the final time 0.1:
+/// the first fofc call rejects the first attempt with one frozen cell, the retry at 0.05 accepts
+/// on calls 2 and 3, and the second step takes the remaining 0.05 on calls 4 and 5; every
+/// accepted substage freezes as many cells as its call number.
+#[test]
+fn a_recorded_step_books_the_freezes_of_its_accepted_attempt_and_counts_the_rejected_one() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut sim = recorded_line();
+    let mut record = TimestepRecord::default();
+    record.keep_history(4);
+    evolve_recorded(&mut sim, &GuardMock::new(&calls, Some(1), None), 0.1, &NoDepletion, &mut record)
+        .expect("the mock run completes");
+    assert_eq!(calls.load(Ordering::SeqCst), 5, "premise: one rejected and four accepted fofc passes");
+    let steps: Vec<_> = record
+        .history()
+        .expect("the history was asked for")
+        .iter()
+        .map(|step| (step.time, step.dt, step.limit, step.frozen, step.rejected))
+        .collect();
+    assert_eq!(
+        steps,
+        [(0.0, 0.05, StepLimit::Retry, [2, 3, 0], 1), (0.05, 0.05, StepLimit::FinalTime, [4, 5, 0], 0)]
+    );
+    assert_eq!((record.steps(), record.rejected_attempts(), record.frozen_cell_stages()), (2, 1, 14));
+    // the rejected attempt's freeze reached the attempted totals and stayed out of the accepted
+    // totals and the record alike
+    let (attempted, accepted) = guard_ledger::report();
+    assert_eq!((attempted.frozen_cells.total, accepted.frozen_cells.total), (15, 14));
+}
+
+/// a uniform periodic line at rest under the two-stage scheme, for the recorded standalone march.
+fn recorded_line() -> Sim {
+    Sim::build(Newtonian, IdealGas { gamma: GAMMA }, Cartesian)
+        .cells([16])
+        .spacing([1.0 / 16.0])
+        .boundaries(Boundaries::uniform(BoundaryType::Periodic))
+        .timestepping(Timestepping::Rk2)
+        .cfl(0.4)
+        .allocate()
+        .unwrap()
+        .set_initial(|_| Prim::adiabatic(Density(1.0), Tensor::zeros(), Pressure(1.0)))
+        .build()
+}
+
+/// a depletion source reporting one reservoir at a fixed rate.
+struct FixedDepletion {
+    rate: f64,
+}
+
+impl DepletionSource<1, 1, HostMemory, f64> for FixedDepletion {
+    fn depletions(&self, _store: &FieldStore<1, 1, HostMemory>, report: &mut dyn FnMut(Depletion)) {
+        report(Depletion { reservoir: "test reservoir", rate: self.rate });
+    }
+}
+
+/// a recorded standalone march classifies the condition of a reported depletion rate against its
+/// accepted step. the mock's cfl limit 0.1 sets the one step to the final time 0.1. the rate 10 sets
+/// the bound 0.1, which the step meets and so violates; the rate 5 sets the bound 0.2, which the
+/// step satisfies; a zero rate sets none. NaN and both infinities are invalid: each violates no
+/// bound, counts in the run's summary as a step taken with an invalid rate, and stays in the
+/// step's record as reported
+#[test]
+fn a_recorded_march_counts_invalid_depletion_rates_apart_from_violated_bounds() {
+    for (rate, violating, invalid) in [
+        (10.0, 1, 0),
+        (5.0, 0, 0),
+        (0.0, 0, 0),
+        (f64::NAN, 0, 1),
+        (f64::INFINITY, 0, 1),
+        (f64::NEG_INFINITY, 0, 1),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut sim = recorded_line();
+        let mut record = TimestepRecord::default();
+        evolve_recorded(&mut sim, &GuardMock::new(&calls, None, None), 0.1, &FixedDepletion { rate }, &mut record)
+            .expect("the mock run completes");
+        let step = *record.last().expect("one accepted step");
+        assert_eq!((record.steps(), step.dt, step.limit), (1, 0.1, StepLimit::Candidate("cfl")), "premise: rate {rate:e}");
+        assert_eq!(
+            (record.steps_violating_conditions(), record.steps_with_invalid_rates()),
+            (violating, invalid),
+            "rate {rate:e}"
+        );
+        let conditions: Vec<_> = step.conditions.as_slice().iter().map(|entry| (entry.reservoir, entry.condition)).collect();
+        match conditions[..] {
+            [] => assert_eq!(rate, 0.0, "a zero rate alone sets no condition"),
+            [("test reservoir", StageCondition::Below(bound))] => {
+                assert_eq!(bound.to_bits(), (1.0 / rate).to_bits(), "rate {rate:e}");
+            }
+            [("test reservoir", StageCondition::InvalidRate(kept))] => {
+                assert_eq!(kept.to_bits(), rate.to_bits(), "the invalid rate is kept as reported");
+            }
+            _ => panic!("rate {rate:e}: {conditions:?}"),
+        }
+    }
 }

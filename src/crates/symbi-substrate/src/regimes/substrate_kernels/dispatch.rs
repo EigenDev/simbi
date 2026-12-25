@@ -78,7 +78,11 @@ fn compact_peak_acceleration(mass: f64, softening: f64) -> f64 {
     5.0 * 5.0_f64.sqrt() * mass / (9.0 * softening * softening)
 }
 
-fn gravity_limited_dt(
+/// the step of a gas whose transport allows `hydro_dt` at cfl number `cfl` under the peak
+/// acceleration `peak_acceleration` across the narrowest width: the transport and acceleration
+/// rates compose into one quadratic bound, at most `hydro_dt`; a zero acceleration leaves
+/// `hydro_dt`
+pub fn gravity_limited_dt(
     hydro_dt: f64,
     cfl: f64,
     peak_acceleration: f64,
@@ -103,7 +107,18 @@ where
     Mem: MemoryStorage,
     Sc: Scalar + OrderedNumeric,
 {
-    let peak_acceleration = sim
+    gravity_limited_dt(hydro_dt, cfl, body_peak_acceleration(sim), min_physical_width)
+}
+
+/// the summed peak accelerations of the softened immersed bodies, zero without bodies
+pub fn body_peak_acceleration<const D: usize, const DOF: usize, Mem, Sc>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
+) -> f64
+where
+    Mem: MemoryStorage,
+    Sc: Scalar + OrderedNumeric,
+{
+    sim
         .immersed
         .as_ref()
         .map(|immersed| {
@@ -123,11 +138,7 @@ where
                 })
                 .sum::<f64>()
         })
-        .unwrap_or(0.0);
-    if peak_acceleration == 0.0 {
-        return hydro_dt;
-    }
-    gravity_limited_dt(hydro_dt, cfl, peak_acceleration, min_physical_width)
+        .unwrap_or(0.0)
 }
 
 #[cfg(test)]
@@ -1879,6 +1890,21 @@ where
 /// density the bound assumes
 pub const AZIMUTHAL_SHEAR_SAFETY: f64 = 0.5;
 
+/// the azimuthal shear's maximum-principle step bound, `None` without a shear model or at a zero
+/// viscous rate
+pub fn azimuthal_shear_limit<const D: usize, const DOF: usize, Mem, Sc>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
+    model: Option<&symbi_hydro::viscous::AzimuthalShear>,
+    scratch: &Field<Sc, D, Mem>,
+) -> Option<f64>
+where
+    Mem: MemoryStorage,
+    Sc: Scalar + OrderedNumeric,
+{
+    let rate = azimuthal_viscous_rate(sim, model?, scratch);
+    (rate > 0.0).then(|| AZIMUTHAL_SHEAR_SAFETY / rate)
+}
+
 /// `dt` capped by the azimuthal shear's maximum-principle bound; without the model, `dt`
 pub fn azimuthal_shear_limited_dt<const D: usize, const DOF: usize, Mem, Sc>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
@@ -1890,11 +1916,7 @@ where
     Mem: MemoryStorage,
     Sc: Scalar + OrderedNumeric,
 {
-    let Some(model) = model else {
-        return dt;
-    };
-    let rate = azimuthal_viscous_rate(sim, model, scratch);
-    if rate > 0.0 { dt.min(AZIMUTHAL_SHEAR_SAFETY / rate) } else { dt }
+    azimuthal_shear_limit(sim, model, scratch).map_or(dt, |limit| dt.min(limit))
 }
 
 /// the azimuthal shear's post-step operator: the boundary ledger's rates from the stresses
