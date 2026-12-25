@@ -69,6 +69,28 @@ impl Problem for FallingColumn {
     }
 }
 
+// a realized problem reads back its seeded gas before any step. the engine stores the
+// conserved state and recovers the primitives from it: the density is the stored conserved
+// density itself, the velocity of gas at rest is zero exactly, and the pressure of gas at rest
+// passes through p / (gamma - 1) and back, two roundings, within 4 ulps of the stated value.
+#[test]
+fn the_seeded_sod_state_reads_back_before_the_first_step() {
+    let run = realize(&Sod { gamma: 1.4 }).expect("sod realizes");
+    assert_eq!((run.steps(), run.time()), (0, 0.0));
+    let state = run.state();
+    assert_eq!(state.len(), 128);
+    for (ii, gas) in state.iter().enumerate() {
+        let stated = if ii < 64 {
+            GasState::at_rest(1.0, 1.0)
+        } else {
+            GasState::at_rest(0.125, 0.1)
+        };
+        assert_eq!((gas.density, gas.velocity), (stated.density, stated.velocity), "cell {ii}");
+        let ulps = gas.pressure.to_bits().abs_diff(stated.pressure.to_bits());
+        assert!(ulps <= 4, "cell {ii}: pressure {} lies {ulps} ulps from {}", gas.pressure, stated.pressure);
+    }
+}
+
 #[test]
 fn sod_shock_tube_runs_from_the_scientific_surface() {
     let mut run = realize(&Sod { gamma: 1.4 }).expect("sod realizes");

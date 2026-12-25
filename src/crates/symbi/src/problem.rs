@@ -40,7 +40,7 @@ use symbi_xpu::{CpuSpace, HostMemory};
 
 use crate::regimes::regime_substrate::SimSubstrate;
 use crate::regimes::substrate_newton::AdiabaticSubstrateKernelSet;
-use crate::sim::evolve::evolve;
+use crate::sim::evolve::{KernelSet, evolve};
 use crate::sim::state::{Boundaries as EngineBoundaries, BoundaryType, ConfigError, SimState};
 
 mod cooling;
@@ -305,6 +305,10 @@ pub fn realize(problem: &impl Problem) -> Result<Realized, ProblemError> {
         }
         more => return Err(ProblemError::TooManySources(more.len())),
     };
+    // seeding writes the conserved fields; the recovery and ghost fill the march runs at its
+    // entry give the primitives `state` reads before the first step
+    kernels.c2p(&sim);
+    kernels.ghost_fill(&sim);
     Ok(Realized { sim, kernels })
 }
 
@@ -548,6 +552,37 @@ mod tests {
         }
         println!("WORK {gains:?}");
         assert!(gains[0] > 7.0e-3 && gains[1] < -7.0e-3, "energy gains {gains:?}");
+    }
+
+    // the primitives `state` reads before the first step are the ones the march recovers at its
+    // entry: a realized column and a column advanced to its own start time (no step) hold the
+    // same bits, the seed is the moving gas the column states, and the stepped fingerprint is
+    // unchanged
+    #[test]
+    fn the_state_before_the_first_step_is_the_recovered_seed() {
+        let realized = realize(&column(1.0, 1)).expect("the column realizes");
+        let mut entered = realize(&column(1.0, 1)).expect("the column realizes");
+        entered.advance_to(0.0).expect("the column enters the march");
+        assert_eq!((entered.steps(), entered.time()), (0, 0.0), "the entry takes no step");
+        let (before, at_entry) = (realized.state(), entered.state());
+        assert_eq!(before.len(), 64);
+        for (ii, (gas, recovered)) in before.iter().zip(&at_entry).enumerate() {
+            assert_eq!(
+                [gas.density, gas.velocity, gas.pressure].map(f64::to_bits),
+                [recovered.density, recovered.velocity, recovered.pressure].map(f64::to_bits),
+                "cell {ii}"
+            );
+        }
+        // the column states rho in (1, 1.25], v in (0.25, 0.375] and p = 1 on every cell
+        for (ii, gas) in before.iter().enumerate() {
+            assert!(gas.density > 1.0 && gas.density <= 1.25, "cell {ii} holds {gas:?}");
+            assert!(gas.velocity > 0.25 && gas.velocity <= 0.375, "cell {ii} holds {gas:?}");
+            assert!((gas.pressure - 1.0).abs() < 1.0e-14, "cell {ii} holds {gas:?}");
+        }
+
+        let mut stepped = realized;
+        stepped.advance_to(STEP).expect("the column advances");
+        assert_eq!(fingerprint(&conserved(&stepped)), 0x14f3_e735_5cb2_f208, "the conserved state after the step");
     }
 
     /// a periodic line of 16 cells holding one gas state, under the listed sources
