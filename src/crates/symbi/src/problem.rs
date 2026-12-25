@@ -5,14 +5,15 @@
 // a geometry, an initial gas state, its boundaries, and its source
 // contributions in physics vocabulary alone, and `realize` turns it into a
 // seeded engine state plus the kernel set that steps it. the surface names
-// gas, gravity and walls; the compiler's graphs, kernels and manifests stay
-// behind it.
+// gas, gravity, cooling and walls; the compiler's graphs, kernels and
+// manifests stay behind it.
 //
 // a source contribution reaches the engine through the source admission door
 // every configured source passes: it is lowered to a declared `SourceSpec`
 // and `AdmittedSources::admit_specs` holds the built program to that
 // declaration on the regime before any step runs. a rejected contribution
-// surfaces as `ProblemError::SourceRejected` at realization.
+// surfaces as `ProblemError::SourceRejected` at realization, and a parameter
+// outside its law's range as `ProblemError::SourceParameter`.
 //
 // the slice covers a one-dimensional cartesian newtonian gas. every
 // realized problem runs on the host through the same `evolve` loop the
@@ -42,8 +43,10 @@ use crate::regimes::substrate_newton::AdiabaticSubstrateKernelSet;
 use crate::sim::evolve::evolve;
 use crate::sim::state::{Boundaries as EngineBoundaries, BoundaryType, ConfigError, SimState};
 
+mod cooling;
 mod gravity;
 
+use cooling::{linear_cooling_parameters, linear_cooling_specs};
 use gravity::{uniform_gravity_parameters, uniform_gravity_specs};
 
 /// the fluid regime and its closure.
@@ -146,6 +149,9 @@ pub enum Source {
     /// a constant acceleration along the line: momentum gains
     /// `rho * acceleration`, energy gains `rho * v * acceleration`.
     UniformGravity { acceleration: f64 },
+    /// the thermal energy per volume `e = p / (gamma - 1)` decays at the finite nonnegative
+    /// `rate`: energy gains `-rate * e`; mass and momentum receive nothing.
+    LinearCooling { rate: f64 },
 }
 
 /// a scientific problem: what the gas is, where it lives, how it starts,
@@ -169,6 +175,8 @@ pub enum ProblemError {
     /// a source contribution failed the admission door; the verdict names
     /// the offending leaf or target.
     SourceRejected(String),
+    /// a source parameter lies outside the range its law holds on; the reason names the value.
+    SourceParameter(String),
     /// the slice carries at most one source contribution.
     TooManySources(usize),
     /// the engine failed while stepping.
@@ -180,6 +188,7 @@ impl std::fmt::Display for ProblemError {
         match self {
             Self::Grid(e) => write!(f, "grid: {e:?}"),
             Self::SourceRejected(verdict) => write!(f, "source rejected: {verdict}"),
+            Self::SourceParameter(reason) => write!(f, "source parameter: {reason}"),
             Self::TooManySources(n) => write!(f, "{n} sources; the slice admits at most one"),
             Self::Engine(e) => write!(f, "engine: {e:?}"),
         }
@@ -284,17 +293,26 @@ pub fn realize(problem: &impl Problem) -> Result<Realized, ProblemError> {
     let sources = problem.sources();
     let kernels = match sources.as_slice() {
         [] => sim.substrate(),
-        [Source::UniformGravity { acceleration }] => {
-            let specs = uniform_gravity_specs();
-            let refs: Vec<&SourceSpec> = specs.iter().collect();
-            let admitted = AdmittedSources::admit_specs(&refs, &NEWTONIAN_SPEC, 1)
-                .map_err(|verdict| ProblemError::SourceRejected(format!("{verdict:?}")))?;
+        [Source::UniformGravity { acceleration }] => sim.substrate().with_runtime_source(
+            admit(&uniform_gravity_specs())?,
+            uniform_gravity_parameters(*acceleration),
+        ),
+        [Source::LinearCooling { rate }] => {
+            let parameters =
+                linear_cooling_parameters(*rate, gamma).map_err(ProblemError::SourceParameter)?;
             sim.substrate()
-                .with_runtime_source(admitted, uniform_gravity_parameters(*acceleration))
+                .with_runtime_source(admit(&linear_cooling_specs())?, parameters)
         }
         more => return Err(ProblemError::TooManySources(more.len())),
     };
     Ok(Realized { sim, kernels })
+}
+
+/// the contributions of one source, held to their declarations on the newtonian line.
+fn admit(specs: &[SourceSpec]) -> Result<AdmittedSources, ProblemError> {
+    let refs: Vec<&SourceSpec> = specs.iter().collect();
+    AdmittedSources::admit_specs(&refs, &NEWTONIAN_SPEC, 1)
+        .map_err(|verdict| ProblemError::SourceRejected(format!("{verdict:?}")))
 }
 
 fn engine_boundaries(b: Boundaries) -> EngineBoundaries<1> {
@@ -572,6 +590,72 @@ mod tests {
         assert!(cells.iter().all(|cell| cell == &cells[0]), "the line stays uniform");
         println!("LINE ENERGY {:#018x}", cells[0][2].to_bits());
         assert_eq!(cells[0][2].to_bits(), 0x3faa_c6da_0863_6aa6);
+    }
+
+    /// the moving column of `column(1.0, 0)` under an optional linear cooling
+    struct CooledColumn {
+        rate: Option<f64>,
+    }
+
+    impl Problem for CooledColumn {
+        fn regime(&self) -> Regime {
+            column(1.0, 0).regime()
+        }
+        fn geometry(&self) -> Geometry {
+            column(1.0, 0).geometry()
+        }
+        fn boundaries(&self) -> Boundaries {
+            column(1.0, 0).boundaries()
+        }
+        fn initial_state(&self, cell: Cell) -> GasState {
+            column(1.0, 0).initial_state(cell)
+        }
+        fn sources(&self) -> Vec<Source> {
+            self.rate.map(|rate| Source::LinearCooling { rate }).into_iter().collect()
+        }
+    }
+
+    // a rate outside the finite nonnegative range is refused at realization with the value named
+    #[test]
+    fn a_cooling_rate_outside_its_range_is_refused_at_realization() {
+        for rate in [-1.0, f64::NAN, f64::INFINITY] {
+            match realize(&CooledColumn { rate: Some(rate) }) {
+                Err(error @ ProblemError::SourceParameter(_)) => {
+                    let prefix = format!("source parameter: the linear cooling rate is {rate};");
+                    assert!(error.to_string().starts_with(&prefix), "{error}");
+                }
+                Err(other) => panic!("rate {rate} refused as {other:?}"),
+                Ok(_) => panic!("rate {rate} realized"),
+            }
+        }
+    }
+
+    // the one-source restriction counts contributions of every kind
+    #[test]
+    fn cooling_beside_gravity_is_refused_by_the_count() {
+        let line = UniformLine {
+            gas: GasState::at_rest(1.0, 1.0),
+            sources: vec![Source::UniformGravity { acceleration: G }, Source::LinearCooling { rate: 1.0 }],
+        };
+        assert!(matches!(realize(&line), Err(ProblemError::TooManySources(2))));
+    }
+
+    // a zero rate attaches the cooling with a zero coefficient and leaves every conserved bit of
+    // the free column over several steps
+    #[test]
+    fn a_zero_cooling_rate_leaves_the_free_column_bits() {
+        let mut cooled = realize(&CooledColumn { rate: Some(0.0) }).expect("a zero rate realizes");
+        let parameters = &cooled.kernels.runtime_source.as_ref().expect("the cooling attaches a runtime source").params;
+        assert_eq!(parameters.iter().map(|value| value.to_bits()).collect::<Vec<_>>(), [0.0_f64.to_bits()]);
+        let mut free = realize(&CooledColumn { rate: None }).expect("the free column realizes");
+        assert!(free.kernels.runtime_source.is_none(), "the free column carries no source");
+        let seed = fingerprint(&conserved(&free));
+        for run in [&mut cooled, &mut free] {
+            run.advance_to(5.0 * STEP).expect("the column advances");
+        }
+        assert!(cooled.steps() > 1 && cooled.steps() == free.steps(), "steps {} and {}", cooled.steps(), free.steps());
+        assert_ne!(fingerprint(&conserved(&free)), seed, "the free column moved");
+        assert_eq!(fingerprint(&conserved(&cooled)), fingerprint(&conserved(&free)));
     }
 
     // a second declared source is refused by the count of declarations, ahead of admission

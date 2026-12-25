@@ -12,6 +12,10 @@
 //   periodic box under a uniform force is a galilean boost, so density and
 //   pressure stay at their initial values and the momentum grows as
 //   rho * g * t * L, each to rounding.
+// - a uniform gas translating along a periodic line under linear cooling at
+//   rate k: density, velocity, mass and momentum keep their bits, and the
+//   pressure follows the two-stage factor of each step and approaches
+//   p0 exp(-k t) at second order in the step.
 // =============================================================================
 
 use symbi::problem::{
@@ -162,4 +166,96 @@ fn uniform_gravity_is_admitted_and_accelerates_the_gas() {
         "pressure {} against the initial 1",
         state[0].pressure
     );
+}
+
+struct CoolingLine {
+    rate: f64,
+}
+
+impl CoolingLine {
+    /// the state of every cell at t = 0
+    const SEED: GasState = GasState {
+        density: 1.0,
+        velocity: 0.5,
+        pressure: 1.0,
+    };
+}
+
+impl Problem for CoolingLine {
+    fn regime(&self) -> Regime {
+        Regime::newtonian(1.4)
+    }
+    fn geometry(&self) -> Geometry {
+        Geometry::cartesian_line(0.0, 1.0, 16)
+    }
+    fn boundaries(&self) -> Boundaries {
+        Boundaries::uniform(Boundary::Periodic)
+    }
+    fn initial_state(&self, _cell: Cell) -> GasState {
+        Self::SEED
+    }
+    fn sources(&self) -> Vec<Source> {
+        vec![Source::LinearCooling { rate: self.rate }]
+    }
+}
+
+// identical cells exchange no net flux, so the cooling alone acts: d(rho)/dt = d(rho v)/dt = 0
+// and de/dt = -k e for e = p / (gamma - 1). each target below lies one step past the last and
+// within the CFL step, so the engine takes exactly one step of dt = target - previous, and the
+// two-stage runge-kutta update multiplies the pressure by R(k dt) = 1 - k dt + (k dt)^2 / 2.
+// against the continuous p0 exp(-k T) at the matched time T, n equal steps of h = k T / n leave
+// an error in (0, n h^3 / 6]: R(h) - exp(-h) lies in (0, h^3 / 6] for 0 < h < 1, and products of
+// factors of magnitude at most one differ by at most the sum of their differences. that error
+// falls by four as n doubles. the stored pressure carries a few roundings per stage against the
+// product of factors: measured within 4.4e-16 over one to eight steps, so the bound of 1e-13
+// holds with a margin above two hundred, and the smallest departure from the continuous
+// solution, 7.7e-6 at n = 8, lies far above it.
+#[test]
+fn linear_cooling_decays_the_pressure_of_a_translating_line_at_second_order() {
+    let (rate, t_final) = (50.0, 0.003);
+    let mut errors = Vec::new();
+    for steps in [1_u32, 2, 4, 8] {
+        let mut run = realize(&CoolingLine { rate }).expect("the cooling passes admission");
+        let seed = CoolingLine::SEED;
+        let (mass, momentum) = (run.mass(), run.momentum());
+        assert_eq!((mass, momentum), (1.0, 0.5), "the seeded line carries its mass and momentum");
+        let mut factor = 1.0;
+        let mut previous = 0.0;
+        for nn in 1..=steps {
+            let target = t_final * nn as f64 / steps as f64;
+            run.advance_to(target).expect("the line advances");
+            let h = rate * (target - previous);
+            factor *= 1.0 - h + 0.5 * h * h;
+            previous = target;
+        }
+        assert_eq!(run.time(), t_final, "the run reaches the requested time");
+        assert_eq!(run.steps(), steps as u64, "one step per target");
+
+        let state = run.state();
+        for (ii, gas) in state.iter().enumerate() {
+            assert!(
+                gas.density.is_finite() && gas.velocity.is_finite() && gas.pressure.is_finite(),
+                "cell {ii} holds {gas:?}"
+            );
+            assert_eq!(gas, &state[0], "cell {ii} departs from cell 0");
+        }
+        assert_eq!((state[0].density, state[0].velocity), (seed.density, seed.velocity));
+        assert_eq!((run.mass(), run.momentum()), (mass, momentum));
+
+        let ratio = state[0].pressure / seed.pressure;
+        let error = ratio - (-rate * t_final).exp();
+        let h = rate * t_final / steps as f64;
+        let bound = steps as f64 * h.powi(3) / 6.0;
+        println!(
+            "COOLING steps {steps} ratio {ratio:.17e} against the stage factors {:e} error {error:e} bound {bound:e}",
+            ratio / factor - 1.0
+        );
+        assert!((ratio / factor - 1.0).abs() < 1.0e-13, "ratio {ratio} against the stage factors {factor}");
+        assert!(error > 0.0 && error <= bound, "error {error:e} against the bound {bound:e}");
+        errors.push(error);
+    }
+    for pair in errors.windows(2) {
+        let order = (pair[0] / pair[1]).log2();
+        assert!((1.9..2.2).contains(&order), "observed order {order} between errors {pair:?}");
+    }
 }
