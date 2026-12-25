@@ -12327,7 +12327,6 @@ fn run_simulation(
     if !cfg.population_restored {
         cfg.cohort_ic = drain_cohort(cohort_field)?;
     }
-    validate_config_preflight(&cfg).map_err(PyValueError::new_err)?;
     // a non-linear (log) radial axis is supported under decomposition: each tile carries the global
     // per-cell slope and an origin advanced multiplicatively to its first global cell
     // (`start * 10^(g * slope)`), so a tile's local index i lands exactly where the undecomposed grid
@@ -13508,7 +13507,8 @@ fn validate_launch_scope(cfg: &Config, workers: usize) -> Result<(), String> {
 
 /// the launch scope of a configuration: a refusal by name, or the property of a combination
 /// admitted as experimental under the operator's opt-in. reads the configuration alone, so it
-/// holds before and after the initial state is seeded
+/// holds before and after the initial state is seeded. both callers apply `validate_run` to the
+/// same configuration first, and that owns the mesh-motion, tracer and dye scope of every driver
 fn launch_scope(cfg: &Config, workers: usize) -> Result<Option<String>, String> {
     let refused = |what: &str| Err(format!("{what} is outside the distributed first release"));
     // single-precision workers hold the grids the single-precision run holds, on a flat spacetime
@@ -13584,25 +13584,6 @@ fn launch_scope(cfg: &Config, workers: usize) -> Result<Option<String>, String> 
     if cfg.refinement_enabled {
         validate_refined_launch_scope(cfg)?;
     }
-    // the launched hydro workers move the mesh under the single grid's admission; the refined
-    // and magnetized worker builders attach no motion, so an expression law there is refused
-    validate_mesh_motion(cfg)?;
-    if cfg.motion_json.is_some() && (cfg.refinement_enabled || cfg.regime.contains("mhd")) {
-        return refused(&format!(
-            "an expression mesh motion with {}",
-            if cfg.refinement_enabled { "mesh refinement".to_string() } else { format!("the {} regime", cfg.regime) }
-        ));
-    }
-    // the launched gas, isothermal and magnetized tiles carry the discrete and the ito
-    // populations on a flat grid
-    if cfg.n_tracers > 0 {
-        // the refined workers carry the discrete and the ito populations
-        if !matches!(cfg.regime.as_str(), "newtonian" | "rhd" | "isothermal" | "nmhd" | "rmhd" | "imhd") {
-            return refused(&format!("a tracer population with the {} regime", cfg.regime));
-        }
-    }
-    // the dye rides the launched gas and isothermal tiles under the single grid's admission
-    validate_passive_scalar(cfg)?;
     // a combination the launched tiles build as the single path does but that no distributed
     // gate has validated: refused by name, or run as experimental under an explicit opt-in.
     // successful construction is no evidence of validated support
