@@ -20,6 +20,7 @@
 #   (v_R, v_phi, v_z). the cartesian plane and every isothermal plane store
 #   the third velocity by declaration, the (r, theta) and (R, z) adiabatic
 #   planes by the width of their rows. the (R, phi) disk stores its two
+#   in-plane velocities (v_R, v_phi)
 # - a third delta alone, an explicit zero third delta, the short payload
 # - the single grid, two host tiles and two launched workers, compared raw
 # - every other width: a run refuses it in the frontend where the declaration
@@ -29,6 +30,11 @@
 #   backend refuses a perturbation there by name, in validation from the width
 #   of the first row and on launch from the rows, through the public entry and
 #   through `simbi run --validate`; the unperturbed plane validates and runs
+# - the checks a run applies to its velocity count on the (r, theta) plane:
+#   a solver other than hlle on three velocities, the azimuthal shear on two,
+#   and a declared target on a swirl run. validation refuses each
+#   from the width of the first row with the text of the run's refusal, and
+#   the supported twin of each validates and runs
 # - the local sound speed, which keeps the value of the seeded row
 # - a resumed run, which holds the perturbation once
 #
@@ -60,7 +66,7 @@ from pydantic import computed_field
 
 import simbi.expression as expr
 from simbi import ProblemParam, SimbiProblem
-from simbi.types import BoundaryCondition, CoordSystem, Regime
+from simbi.types import BoundaryCondition, CoordSystem, Regime, Solver
 
 OV: dict[str, Any] = json.loads(os.environ["SIMBI_PERTURBED_BOX"])
 
@@ -77,11 +83,29 @@ class PerturbedBox(SimbiProblem):
     sound_speed: Annotated[float | None, ProblemParam(OV.get("cs"), description="cs")]
     boundary_conditions: Annotated[list[Any], ProblemParam([BoundaryCondition.OUTFLOW], description="walls")]
     end_time: Annotated[float, ProblemParam(1.0, cli=True, checkpoint_safe=True, description="t")]
+    solver: Annotated[Solver, ProblemParam(Solver(OV.get("solver", "hlle")), description="solver")]
+    viscous_stress: Annotated[str | None, ProblemParam(OV.get("viscous_stress"), description="stress model")]
+    viscous_boundaries: Annotated[list[str] | None, ProblemParam(OV.get("viscous_boundaries"), description="shear faces")]
+
+    @computed_field
+    @property
+    def viscosity(self) -> float:
+        return float(OV.get("viscosity", 0.0))
 
     @computed_field
     @property
     def locally_isothermal(self) -> bool:
         return bool(OV.get("locally_isothermal", False))
+
+    @computed_field
+    @property
+    def equilibrium_expressions(self) -> dict:
+        target = OV.get("target")
+        if target is None:
+            return {}
+        x1, _x2 = expr.coords(2)
+        graph = x1._graph
+        return graph.compile([expr.constant(float(value), graph) for value in target]).serialize_equilibrium(dim=2)
 
     @computed_field
     @property
@@ -123,14 +147,18 @@ ROUND_TRIP = 16.0 * float(np.finfo(float).eps)
 
 
 def layout(regime: str, stored: int, deltas, coord: str = "cartesian", declared: int | None = None,
-           trailing: float | None = None, locally_isothermal: bool = False) -> dict:
-    """the settings of one box: `stored` velocities in its rows, `deltas` the payload outputs"""
+           trailing: float | None = None, locally_isothermal: bool = False, solver: str = "hlle",
+           shear: bool = False, target: list[float] | None = None) -> dict:
+    """the settings of one box: `stored` velocities in its rows, `deltas` the payload outputs, the
+    `solver`, the azimuthal `shear` with a zero-torque condition on every face, and a declared
+    stationary `target` of density, one velocity per grid axis and the pressure"""
     gas = regime == "newtonian"
     row = [RHO, *VEL[:stored]] + ([PRE] if gas else []) + ([trailing] if trailing is not None else [])
+    shear_settings = {"viscous_stress": "azimuthal_shear", "viscous_boundaries": ["zero_torque"] * 4, "viscosity": 1.0e-3} if shear else {}
     return {
         "regime": regime, "coord": coord, "declared": declared, "row": row, "deltas": deltas, "stored": stored,
         "gamma": 5.0 / 3.0 if gas else None, "cs": None if gas or locally_isothermal else 1.0,
-        "locally_isothermal": locally_isothermal,
+        "locally_isothermal": locally_isothermal, "solver": solver, "target": target, **shear_settings,
     }
 
 
@@ -267,6 +295,24 @@ VALIDATIONS = {
     "isothermal (R, z) three velocities, three outputs": (layout("isothermal", 3, [D_RHO, *D_VEL[:2]], coord="cylindrical", declared=3), None),
     "isothermal (R, z) by its axis name, three velocities, three outputs": (
         layout("isothermal", 3, [D_RHO, *D_VEL[:2]], coord="axis_cylindrical", declared=3), None),
+    # the scope a received width decides beyond the layout: the lifted newtonian plane's solver, the
+    # azimuthal shear's velocity count and a declared target on a swirl run, each beside the
+    # supported twin that keeps the case from passing for a refusal of everything
+    "(r, theta) three velocities, five outputs, hllc": (
+        layout("newtonian", 3, GAS3, coord="spherical", solver="hllc"),
+        "a solver other than hlle with three velocity components on the"),
+    "(r, theta) two velocities, four outputs, hllc": (
+        layout("newtonian", 2, [D_RHO, *D_VEL[:2], D_PRE], coord="spherical", solver="hllc"), None),
+    "(r, theta) two velocities, four outputs, azimuthal shear": (
+        layout("newtonian", 2, [D_RHO, *D_VEL[:2], D_PRE], coord="spherical", shear=True),
+        "the azimuthal shear on the"),
+    "(r, theta) three velocities, five outputs, azimuthal shear": (
+        layout("newtonian", 3, GAS3, coord="spherical", shear=True), None),
+    "(r, theta) three velocities, five outputs, declared target": (
+        layout("newtonian", 3, GAS3, coord="spherical", target=[RHO, *VEL[:2], PRE]),
+        "a declared stationary target on a swirl run"),
+    "(r, theta) two velocities, four outputs, declared target": (
+        layout("newtonian", 2, [D_RHO, *D_VEL[:2], D_PRE], coord="spherical", target=[RHO, *VEL[:2], PRE]), None),
 }
 
 # the backend's reason for refusing a perturbation on (R, z) rows of two velocities

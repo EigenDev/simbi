@@ -11098,8 +11098,9 @@ fn validate_row_layout(cfg: &Config, width: usize) -> Result<usize, String> {
     }
 }
 
-/// every primitive row has one width the configuration's layout accepts; a flat newtonian
-/// rotating plane also keeps to the verified scope
+/// every primitive row has one width the configuration's layout accepts, a resumed run's
+/// checkpoint names a plane operator the run continues, and the run keeps to the scope of its
+/// velocity count (`validate_row_scope`)
 fn validate_primitive_rows(cfg: &Config, prims: &[Vec<f64>]) -> Result<usize, String> {
     let width = prims.first().map_or(0, |row| row.len());
     if let Some((ii, row)) = prims.iter().enumerate().find(|(_, row)| row.len() != width) {
@@ -11109,6 +11110,15 @@ fn validate_primitive_rows(cfg: &Config, prims: &[Vec<f64>]) -> Result<usize, St
     if let Some(refusal) = cfg.restart_path.as_deref().and_then(|path| plane_operator_refusal(cfg, dof, path)) {
         return Err(refusal);
     }
+    validate_row_scope(cfg, dof)?;
+    Ok(dof)
+}
+
+/// the refusals the configuration and its stored velocity count `dof` decide together: the
+/// azimuthal shear acts on a third velocity, and a flat newtonian rotating plane keeps to the
+/// verified scope. the run applies this to the width of its rows and the validation entry to
+/// the width it is handed
+fn validate_row_scope(cfg: &Config, dof: usize) -> Result<(), String> {
     if cfg.azimuthal_shear.is_some() && dof <= cfg.dims {
         return Err(format!(
             "the azimuthal shear on the {} with {dof} velocity components: the model acts on an azimuthal velocity, carried with velocity_components = 3",
@@ -11120,7 +11130,7 @@ fn validate_primitive_rows(cfg: &Config, prims: &[Vec<f64>]) -> Result<usize, St
             return Err(format!("{property} with three velocity components on the {} is outside the verified scope", grid_name(cfg)));
         }
     }
-    Ok(dof)
+    Ok(())
 }
 
 /// a declared stationary target supplies density, one velocity per grid axis and the pressure;
@@ -12475,8 +12485,9 @@ fn validate_config_preflight(cfg: &Config) -> Result<(), String> {
 /// every refusal the configuration by itself decides, in the order a run meets them: the device
 /// request and the checks ahead of the initial state, the scope of the run, the scope of
 /// the tiled march on several devices, and the field precision. with the width of the first
-/// primitive row the caller read, the layout that width selects is checked where a run checks
-/// its rows, after the scope of the run. the validation entry applies exactly this, so a
+/// primitive row the caller read, the layout that width selects, the scope of its velocity
+/// count and a declared target against that count are checked where a run checks its rows,
+/// after the scope of the run. the validation entry applies exactly this, so a
 /// configuration it accepts is refused by a run for one of three reasons alone: the rows of
 /// the materialized initial state (their width where the entry received none, a drained dye or
 /// tracer cohort), the contents of a restart checkpoint, or the kernel coverage the dispatch
@@ -12485,7 +12496,9 @@ fn validate_configuration(cfg: &Config, first_row_width: Option<usize>) -> Resul
     validate_config_preflight(cfg)?;
     validate_run(cfg)?;
     if let Some(width) = first_row_width {
-        validate_row_layout(cfg, width)?;
+        let dof = validate_row_layout(cfg, width)?;
+        validate_row_scope(cfg, dof)?;
+        validate_declared_target(cfg, dof)?;
     }
     if cfg.n_gpus > 1 {
         validate_tiled_march(cfg)?;
