@@ -9,8 +9,9 @@
 //   develops intermediate densities, and mass is conserved.
 // - a uniform gas in a periodic box under uniform gravity: the source passes
 //   the admission door at realization and then drives the step. a uniform
-//   periodic box under a uniform force is a galilean boost, so density stays
-//   uniform and the momentum grows as rho * g * t * L.
+//   periodic box under a uniform force is a galilean boost, so density and
+//   pressure stay at their initial values and the momentum grows as
+//   rho * g * t * L, each to rounding.
 // =============================================================================
 
 use symbi::problem::{
@@ -114,6 +115,14 @@ fn sod_shock_tube_runs_from_the_scientific_surface() {
     );
 }
 
+// the uniform periodic line under a uniform acceleration g: the fluxes of identical cells cancel
+// exactly, so each cell follows d(rho v)/dt = rho g and dE/dt = rho g v alone. two-stage
+// runge-kutta integrates both exactly in exact arithmetic: the momentum is rho g t, the kinetic
+// energy gains exactly the work, and the pressure keeps its initial value. the remaining error
+// is rounding, a few roundings of each conserved value per step over 39 steps: the momentum
+// departs from rho g t by 1.0e-15 and the pressure from 1 by 4.4e-16, so a relative bound of
+// 1e-12 holds with a margin of about a thousand. a missing or reversed work term
+// moves the pressure by (gamma - 1) rho (g t)^2 / 2 = 2.5e-4 or twice that, far above the bound.
 #[test]
 fn uniform_gravity_is_admitted_and_accelerates_the_gas() {
     let g = 0.5;
@@ -122,21 +131,35 @@ fn uniform_gravity_is_admitted_and_accelerates_the_gas() {
 
     let t_final = 0.05;
     run.advance_to(t_final).expect("gravity advances");
-    assert!(run.steps() > 0, "the engine took no step");
+    assert!(run.steps() > 1, "the engine took {} steps", run.steps());
+    assert!((run.time() - t_final).abs() < 1e-15, "time = {}", run.time());
 
     // d(mom)/dt = rho * g over the unit line with rho = 1 uniform.
     let expected = g * t_final;
     let got = run.momentum();
-    assert!(got > 0.0, "gas did not accelerate: momentum = {got}");
+    let state = run.state();
+    println!(
+        "UNIFORM GRAVITY steps {} momentum error {:e} pressure error {:e}",
+        run.steps(),
+        got / expected - 1.0,
+        state[0].pressure - 1.0
+    );
     assert!(
-        (got - expected).abs() / expected < 0.02,
+        (got / expected - 1.0).abs() < 1e-12,
         "momentum = {got}, expected {expected}"
     );
-    for (ii, gas) in run.state().iter().enumerate() {
-        assert!(
-            (gas.density - 1.0).abs() < 1e-6,
-            "density drifted at cell {ii}: rho = {}",
-            gas.density
-        );
+    for (ii, gas) in state.iter().enumerate() {
+        assert_eq!(gas, &state[0], "cell {ii} departs from cell 0");
     }
+    assert_eq!(state[0].density, 1.0, "the density of the line");
+    assert!(
+        (state[0].velocity / expected - 1.0).abs() < 1e-12,
+        "velocity {} against g t = {expected}",
+        state[0].velocity
+    );
+    assert!(
+        (state[0].pressure - 1.0).abs() < 1e-12,
+        "pressure {} against the initial 1",
+        state[0].pressure
+    );
 }

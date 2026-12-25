@@ -4,7 +4,8 @@
 // the uniform acceleration of the problem surface as declared source
 // contributions along axis 0 of a newtonian gas:
 // - the vocabulary each contribution may observe
-// - the momentum program `rho * g` and the energy program `(rho * v) * g`
+// - the momentum program `rho * g` and the energy program `rho * (g * v)`, the
+//   force and work lifts every configured force shares
 // - the two specifications in admission order, momentum then energy
 // - the parameter vector that carries the acceleration to its runtime knob
 //
@@ -31,7 +32,7 @@ pub(super) const GRAVITY_MOMENTUM: UserVocabulary = UserVocabulary::Families {
     parameters: &[UserParam::Scalar(ACCELERATION_KNOB)],
 };
 
-/// `S_nrg = rho * v * g` observes the density and the velocity.
+/// `S_nrg = rho * (g * v)` observes the density and the velocity.
 const GRAVITY_ENERGY: UserVocabulary = UserVocabulary::Families {
     reads: &[ReadFamily::Rho, ReadFamily::Vel],
     parameters: &[UserParam::Scalar(ACCELERATION_KNOB)],
@@ -56,9 +57,9 @@ fn gravity_momentum_program(d: usize) -> SourceProgram {
     SourceProgram::trace(|cx| {
         let rho = cx.scalar("rho");
         let g = cx.scalar(ACCELERATION_KNOB);
-        (0..d)
-            .map(|k| if k == 0 { rho * g } else { cx.lit(0.0) })
-            .collect()
+        let mut momentum = symbi_hydro::source_term::force_momentum(rho, &[g]);
+        momentum.extend((1..d).map(|_| cx.lit(0.0)));
+        momentum
     })
 }
 
@@ -67,6 +68,6 @@ fn gravity_energy_program(_d: usize) -> SourceProgram {
         let rho = cx.scalar("rho");
         let vel = cx.scalar("vel_0");
         let g = cx.scalar(ACCELERATION_KNOB);
-        vec![rho * vel * g]
+        vec![symbi_hydro::source_term::force_energy(rho, &[vel], &[g])]
     })
 }

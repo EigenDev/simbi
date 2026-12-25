@@ -419,7 +419,7 @@ mod tests {
 
     // the declaration lowers to two programs, momentum then energy. each lists its inputs in
     // first-use order and keeps the grouping of its products; the energy program multiplies
-    // density by velocity before the acceleration. the standalone source kernel built from
+    // the acceleration by the velocity, then by the density. the standalone source kernel built from
     // the admitted pair reads the stage state and adds to the conserved fields in place.
     #[test]
     fn uniform_gravity_lowers_to_two_programs_with_a_fixed_input_order() {
@@ -434,8 +434,8 @@ mod tests {
         assert_eq!(energy.params(), ["rho", "vel_0", "p0"]);
         assert_eq!((momentum.outputs().len(), energy.outputs().len()), (1, 1));
 
-        // the evaluator built from the admitted pair keeps that grouping: at (0.1, 0.2, 0.3)
-        // the product (rho vel) g lies one ulp from rho (vel g)
+        // the evaluator built from the admitted pair keeps the grouping of the shared work
+        // lift: at (0.1, 0.2, 0.3) the product rho (g vel) lies one ulp from (rho vel) g
         let evaluator = symbi_source_compile::SourceEvaluator::from_built(&admitted);
         assert_eq!(evaluator.params_for("mom").expect("a momentum program"), ["rho", "p0"]);
         assert_eq!(evaluator.params_for("nrg").expect("an energy program"), ["rho", "vel_0", "p0"]);
@@ -443,11 +443,11 @@ mod tests {
         let work = evaluator.eval("nrg", &[("rho", rho), ("vel_0", vel), ("p0", g)]).expect("an energy program");
         let force = evaluator.eval("mom", &[("rho", rho), ("p0", g)]).expect("a momentum program");
         assert_eq!(((rho * vel) * g).to_bits().abs_diff((rho * (vel * g)).to_bits()), 1, "the two groupings differ at this point");
-        assert_eq!(work.iter().map(|value| value.to_bits()).collect::<Vec<_>>(), [((rho * vel) * g).to_bits()]);
+        assert_eq!(work.iter().map(|value| value.to_bits()).collect::<Vec<_>>(), [(rho * (g * vel)).to_bits()]);
         assert_eq!(force.iter().map(|value| value.to_bits()).collect::<Vec<_>>(), [(rho * g).to_bits()]);
 
         assert_eq!(arithmetic(momentum), "out_0[i] = (rho * p0);");
-        assert_eq!(arithmetic(energy), "out_0[i] = ((rho * vel_0) * p0);");
+        assert_eq!(arithmetic(energy), "out_0[i] = (rho * (p0 * vel_0));");
 
         let kernel = symbi_discretize::source_apply_gv(symbi_discretize::Coords::Cartesian, &[symbi_discretize::Spacing::Uniform], &[0], 1, 1, true, &admitted);
         let inputs: Vec<String> = kernel.kernel().field_inputs().iter().map(|(_, bind)| bind.name().to_string()).collect();
@@ -530,6 +530,48 @@ mod tests {
         }
         println!("WORK {gains:?}");
         assert!(gains[0] > 7.0e-3 && gains[1] < -7.0e-3, "energy gains {gains:?}");
+    }
+
+    /// a periodic line of 16 cells holding one gas state, under the listed sources
+    struct UniformLine {
+        gas: GasState,
+        sources: Vec<Source>,
+    }
+
+    impl Problem for UniformLine {
+        fn regime(&self) -> Regime {
+            Regime::newtonian(1.4)
+        }
+        fn geometry(&self) -> Geometry {
+            Geometry::cartesian_line(0.0, 1.0, 16)
+        }
+        fn boundaries(&self) -> Boundaries {
+            Boundaries::uniform(Boundary::Periodic)
+        }
+        fn initial_state(&self, _cell: Cell) -> GasState {
+            self.gas
+        }
+        fn sources(&self) -> Vec<Source> {
+            self.sources.clone()
+        }
+    }
+
+    // the engine adds the work of the shared force lift, rho (g v). on a uniform line at
+    // (rho, v, p) = (0.1, 0.2, 0.02) under g = 4.8, one step clipped to 0.003 stores the cell
+    // energy 0x3faac6da08636aa6, one ulp above the energy the grouping (rho v) g stores.
+    #[test]
+    fn the_engine_adds_the_work_of_the_shared_force_lift() {
+        let line = UniformLine {
+            gas: GasState { density: 0.1, velocity: 0.2, pressure: 0.02 },
+            sources: vec![Source::UniformGravity { acceleration: 4.8 }],
+        };
+        let mut run = realize(&line).expect("the line realizes");
+        run.advance_to(0.003).expect("the line advances");
+        assert_eq!((run.steps(), run.time()), (1, 0.003));
+        let cells = conserved(&run);
+        assert!(cells.iter().all(|cell| cell == &cells[0]), "the line stays uniform");
+        println!("LINE ENERGY {:#018x}", cells[0][2].to_bits());
+        assert_eq!(cells[0][2].to_bits(), 0x3faa_c6da_0863_6aa6);
     }
 
     // a second declared source is refused by the count of declarations, ahead of admission
