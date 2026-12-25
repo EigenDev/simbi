@@ -169,8 +169,7 @@ fn padded(q: usize, inner: usize) -> Grid {
 }
 
 /// the inner padding of the wedge compared on the same cells, 0.4 to r = 3.1, and of the wedge
-/// read on all its rows, 0.8 to r = 2.7. the first cell beside the open inner face at r = 2.7
-/// holds a flag once under hlld with the outward pulse
+/// read on all its rows, 0.8 to r = 2.7
 const INNER_PADS: [usize; 2] = [5, 10];
 
 impl Grid {
@@ -894,10 +893,12 @@ fn the_open_faces_reach_the_cells_read_far_below_the_errors_measured() {
             // than the wedge of the runs holds
             if solver == Solver::Hlld && sense.sign > 0.0 {
                 let deep = [run(HOLE, padded(q, INNER_PADS[1]), solver, None, &times), run(HOLE, padded(q, INNER_PADS[1]), solver, Some(twist), &times)];
-                in_the_padding("untwisted, padded to r = 2.7", &deep[0]);
-                in_the_padding("twisted, padded to r = 2.7", &deep[1]);
-                // the flag of the first cell beside the inner face at r = 2.7 stays in view
-                assert!(deep[0].record.flags.len() + deep[1].record.flags.len() > 0, "the wedge padded to r = 2.7 holds no flag");
+                // the wedge padded to r = 2.7 ends every step free of flags, untwisted and
+                // twisted, its first cell beside the open inner face included
+                for (what, one) in [("untwisted", &deep[0]), ("twisted", &deep[1])] {
+                    println!("PADDED {arm} {what}, padded to r = 2.7: flags {:?}", one.record.flags);
+                    assert!(one.record.flags.is_empty(), "{arm} {what}, padded to r = 2.7: flags {:?}", one.record.flags);
+                }
                 let [here, there] = [&near, &deep].map(|pair| read(HOLE, &pair[1], &pair[0], 2, sense.to[2], sense.to[2] - sense.from, expected(HOLE, &reference, 2, EPS), Mark::Arrival));
                 println!("PADDED\n    {here:?}\n    {there:?}");
                 assert!(there.cells > here.cells, "cells read {} and {}", here.cells, there.cells);

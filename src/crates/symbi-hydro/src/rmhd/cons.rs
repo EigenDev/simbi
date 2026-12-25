@@ -560,6 +560,110 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rmhd_recover_closes_the_bracket_after_a_trial_just_under_the_auxiliary_root() {
+        use crate::spatial_metric::{Gamma, GammaInv};
+        use symbi_algebra::Matrix;
+
+        // a magnetized radial inflow in the first cell beside the inner face of a kerr-schild
+        // wedge around a nonrotating hole. the literals are the doubles the recovery of that
+        // cell receives: the valencia energy, and the spatial metric gamma_rr = 1 + 2M/r,
+        // gamma_thth = r^2, gamma_phph = r^2 sin^2(theta) evaluated in double precision at the
+        // volume centroid, whose continuum value is r = 2.71338 M, theta = 1.59999. the side of
+        // the root the first trial takes turns on the last place of these doubles.
+        let metric = SpatialMetric::new(
+            Gamma::new(Matrix::diag(Tensor::new([
+                1.7370888713212744,
+                7.362414814814766,
+                7.356142180163099,
+            ]))),
+            GammaInv::new(Matrix::diag(Tensor::new([
+                0.5756757852229946,
+                0.13582500105641757,
+                0.135940819998918,
+            ]))),
+        );
+        let cons = MhdCons::<f64, 3> {
+            hydro: crate::state::Cons {
+                chi: Default::default(),
+                den: 13.844454067399159,
+                mom: Tensor::new([41.94912856900811, 1.2415561591021945e-6, 0.0]),
+                nrg: 40.93665011033226,
+            },
+            mag: Tensor::new([4.256540240402113, 2.8911181022683974e-12, 0.0]),
+        };
+
+        // the rescaled invariants in the recovery's own order of operations.
+        let inv_d = 1.0 / cons.den;
+        let rvec = cons.mom.scale(inv_d);
+        let r = metric.norm_sq_cov(&rvec).sqrt();
+        let hvec = cons.mag.scale(inv_d.sqrt());
+        let bee_sq = metric.norm_sq_contra(&hvec);
+        let rdb = rvec.dot(&hvec);
+        let rdb_sq = rdb * rdb;
+        let rperp = rvec - metric.lower(&hvec).scale(rdb / bee_sq);
+        let rp_sq = metric.norm_sq_cov(&rperp);
+        let qq = cons.nrg * inv_d;
+
+        // premise: the momentum is nearly parallel to the field. in the exactly parallel limit
+        // the auxiliary function is linear in mu, f_a = mu sqrt(1 + r^2) - 1, and the first
+        // trial of its search, the secant through f_a(0) and f_a(1), is the root. here the
+        // trial lands within roundoff of the root, as a lower trial with a residual inside the
+        // tolerance.
+        assert!(
+            rp_sq < 1e-12 * r * r,
+            "premise: momentum nearly parallel to the field, |r_perp|^2 = {rp_sq:e}"
+        );
+        let at_zero = kkc_fmu49::<f64>(0.0, bee_sq, rdb_sq, r);
+        let at_one = kkc_fmu49::<f64>(1.0, bee_sq, rdb_sq, r);
+        let first = (0.0 * at_one - 1.0 * at_zero) / (at_one - at_zero);
+        let at_first = kkc_fmu49::<f64>(first, bee_sq, rdb_sq, r);
+        assert!(
+            at_first < 0.0 && at_first > -CONVERGENCE_TOL,
+            "premise: the first trial {first} lands just under the root, f_a = {at_first:e}"
+        );
+        // premise: the upper end holds 1 after that trial, and the master function of this
+        // state has the same sign at 0 and at 1. it changes sign inside the interval, at the
+        // physical root, so the two end values of [0, 1] show the false position no bracket.
+        // the search continues until an upper trial closes on the root of f_a.
+        let master = |mu: f64| kkc_fmu44::<f64>(mu, r, rp_sq, bee_sq, rdb_sq, qq, cons.den, 5.0 / 3.0);
+        assert!(
+            master(0.0) < 0.0 && master(1.0) < 0.0,
+            "premise: the master function is {:e} at mu = 0 and {:e} at mu = 1",
+            master(0.0),
+            master(1.0)
+        );
+
+        // the returned upper end lies at or above the root of f_a, and a bracket narrower than
+        // the tolerance bounds f_a there by the slope sqrt(1 + r^2) of the linear limit times
+        // it. the master function is non-negative at that end: the sign change inside [0, 1].
+        let mu_plus = find_mu_plus::<f64>(bee_sq, rdb_sq, r);
+        let at_plus = kkc_fmu49::<f64>(mu_plus, bee_sq, rdb_sq, r);
+        assert!(
+            at_plus >= 0.0 && at_plus < (1.0 + r * r).sqrt() * CONVERGENCE_TOL,
+            "the search returned the upper end {mu_plus} with f_a = {at_plus:e}"
+        );
+        assert!(
+            master(mu_plus) >= 0.0,
+            "the master function at the upper end {mu_plus} is {:e}",
+            master(mu_plus)
+        );
+
+        // the single subluminal root of the energy equation in Z = rho h W^2 (Mignone &
+        // McKinney 2007) for this state, bisected in 60-digit arithmetic: rho, p, v^r.
+        let reference = [9.361137008755159, 4.156093636294085, 0.5589966307666096];
+        let got = rmhd_recover(&IdealGas { gamma: 5.0 / 3.0 }, &cons, &metric, RMHD_MAX_ITER);
+        // the false position ends on a width or a residual under 1e-12 and converges
+        // superlinearly. measured 2.2e-16 in rho and p, and v^r equal to the reference.
+        let recovered = [got.hydro.rho, got.hydro.pre, got.hydro.vel[0]];
+        for (name, (have, want)) in ["rho", "p", "v^r"].into_iter().zip(recovered.into_iter().zip(reference)) {
+            assert!(
+                (have / want - 1.0).abs() < 1e-12,
+                "{name} = {have} where the reference holds {want}"
+            );
+        }
+    }
+
     // =========================================================================
     // c2p iteration-count distribution
     //
