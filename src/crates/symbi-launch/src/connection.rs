@@ -16,11 +16,11 @@ use symbi_fabric::{Digest, Element, Fabric, TcpLink, WorkerId};
 use symbi_sim::distributed_checkpoint::block_credit_for;
 use symbi_sim::plan_exchange::{PlanExchange, fabric_for};
 
-use crate::{WorkerLaunch, build_source_id};
+use crate::WorkerLaunch;
 
 impl WorkerLaunch {
     /// the checkpoint writer and its peers reserve at least one cell per block.
-    pub(super) fn checkpoint_budget(&self) -> usize {
+    pub fn checkpoint_budget(&self) -> usize {
         self.staging_cells.max(1)
     }
 }
@@ -33,7 +33,10 @@ fn rendezvous<const D: usize>(
     plan_digest: Digest,
     field_element: Element,
 ) -> Result<Rendezvous, String> {
-    let bind: IpAddr = launch.bind.parse().map_err(|e| format!("bind address '{}': {e}", launch.bind))?;
+    let bind: IpAddr = launch
+        .bind
+        .parse()
+        .map_err(|e| format!("bind address '{}': {e}", launch.bind))?;
     Ok(Rendezvous {
         me: WorkerId(launch.worker as u32),
         coordinator: SocketAddr::new(bind, 0),
@@ -42,7 +45,7 @@ fn rendezvous<const D: usize>(
         advertise: Some(launch.advertise.clone()),
         identity: Identity {
             credential: launch.credential,
-            build_id: build_source_id(),
+            build_id: launch.build_id.clone(),
             config_digest: Digest(launch.config_digest),
             plan_digest,
             placement_digest: root.placement().digest(),
@@ -68,27 +71,32 @@ fn max_payload<const D: usize>(plans: &[&PlanExchange<'_, D>], credit: u32) -> u
     (largest * 8).max(credit as usize)
 }
 
-pub(super) fn open<const D: usize>(
+pub fn open<const D: usize>(
     launch: &WorkerLaunch,
     plans: &[&PlanExchange<'_, D>],
     plan_digest: Digest,
     element: Element,
 ) -> Result<(Fabric<TcpLink>, Duration), String> {
-    let root = plans.first().ok_or("a worker session requires a root state exchange")?;
+    let root = plans
+        .first()
+        .ok_or("a worker session requires a root state exchange")?;
     let request = rendezvous(launch, root, plan_digest, element)?;
     let credit = request.identity.block_credit;
     let capacity = max_payload(plans, credit);
     let started = Instant::now();
     let (link, session) = connect(&request, capacity).map_err(|e| e.to_string())?;
     let elapsed = started.elapsed();
-    Ok((fabric_for(plans, link, session).with_block_credit(credit), elapsed))
+    Ok((
+        fabric_for(plans, link, session).with_block_credit(credit),
+        elapsed,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use symbi::sim::decomp::{Partition, Topology};
     use symbi_sim::atlas::{ExchangePlan, FieldSchema, Placement};
+    use symbi_sim::decomp::{Partition, Topology};
     use symbi_sim::phase_table::PhaseTable;
 
     use super::super::test_launch as launch;
@@ -115,18 +123,21 @@ mod tests {
             assert_eq!(request.bind, Some(request.coordinator.ip()));
             assert_eq!(request.advertise.as_deref(), Some("compute-1"));
             assert_eq!(request.announce, Some("workers.addr".into()));
-            assert_eq!(request.identity, Identity {
-                credential: 37,
-                build_id: build_source_id(),
-                config_digest: Digest(53),
-                plan_digest: combined,
-                placement_digest: placement.digest(),
-                phase_table_digest: table.digest(),
-                ng: 2,
-                workers: 2,
-                block_credit: block_credit_for(1, 2),
-                field_element: element,
-            });
+            assert_eq!(
+                request.identity,
+                Identity {
+                    credential: 37,
+                    build_id: "fixture-37".into(),
+                    config_digest: Digest(53),
+                    plan_digest: combined,
+                    placement_digest: placement.digest(),
+                    phase_table_digest: table.digest(),
+                    ng: 2,
+                    workers: 2,
+                    block_credit: block_credit_for(1, 2),
+                    field_element: element,
+                }
+            );
         }
     }
 
@@ -154,7 +165,12 @@ mod tests {
         launch.bind = "bad-bind".into();
         let placement = Placement::new(2, vec![WorkerId(1), WorkerId(0)]).unwrap();
         let state = plan(8, Element::F64);
-        let root = PlanExchange::new(&state, &placement, WorkerId(1), PhaseTable::flat(2).unwrap());
+        let root = PlanExchange::new(
+            &state,
+            &placement,
+            WorkerId(1),
+            PhaseTable::flat(2).unwrap(),
+        );
         let error = rendezvous(&launch, &root, state.digest, Element::F64).unwrap_err();
         assert!(error.starts_with("bind address 'bad-bind': "), "{error}");
     }

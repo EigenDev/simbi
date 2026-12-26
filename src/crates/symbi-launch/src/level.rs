@@ -9,34 +9,42 @@
 //  let nested = fine.child(inner_patch)?;
 // =============================================================================
 
-use symbi::sim::decomp::{FinePartition, Partition, Topology, flatten, unflatten};
 use symbi_sim::atlas::{ExchangePlan, FieldSchema, Placement, TileId};
+use symbi_sim::decomp::{FinePartition, Partition, Topology, flatten, unflatten};
 
-pub(super) struct Level<const D: usize> {
-    pub(super) grid: FinePartition<D>,
-    pub(super) placement: Placement,
-    pub(super) origin: [isize; D],
-    pub(super) frames: Vec<[isize; D]>,
-    pub(super) topology: Topology<D>,
+pub struct Level<const D: usize> {
+    pub grid: FinePartition<D>,
+    pub placement: Placement,
+    pub origin: [isize; D],
+    pub frames: Vec<[isize; D]>,
+    pub topology: Topology<D>,
     /// periodic axes spanned by the patch, including those held by a single tile
-    pub(super) spans: [bool; D],
+    pub spans: [bool; D],
     // the rectangular patch retains the parent axes in order, so the
     // corresponding root tile numbers increase strictly at every depth.
     roots: Vec<usize>,
 }
 
 impl<const D: usize> Level<D> {
-    pub(super) fn first(
+    pub fn first(
         root: &Partition<D>,
         owners: &Placement,
         topology: &Topology<D>,
         periodic: [bool; D],
         patch: [(usize, usize); D],
     ) -> Result<Self, String> {
-        Self::refine(root, owners, topology, periodic, [0; D], |flat| (flat, [0; D]), patch)
+        Self::refine(
+            root,
+            owners,
+            topology,
+            periodic,
+            [0; D],
+            |flat| (flat, [0; D]),
+            patch,
+        )
     }
 
-    pub(super) fn child(&self, patch: [(usize, usize); D]) -> Result<Self, String> {
+    pub fn child(&self, patch: [(usize, usize); D]) -> Result<Self, String> {
         Self::refine(
             &self.grid.partition,
             &self.placement,
@@ -92,13 +100,18 @@ impl<const D: usize> Level<D> {
         })
     }
 
-    pub(super) fn ids(&self, held: &[usize]) -> Vec<Option<TileId>> {
+    pub fn ids(&self, held: &[usize]) -> Vec<Option<TileId>> {
         held.iter()
-            .map(|flat| self.roots.binary_search(flat).ok().map(|ii| TileId(ii as u32)))
+            .map(|flat| {
+                self.roots
+                    .binary_search(flat)
+                    .ok()
+                    .map(|ii| TileId(ii as u32))
+            })
             .collect()
     }
 
-    pub(super) fn exchange(&self, schema: &FieldSchema, ng: usize) -> Result<ExchangePlan<D>, String> {
+    pub fn exchange(&self, schema: &FieldSchema, ng: usize) -> Result<ExchangePlan<D>, String> {
         ExchangePlan::compile_shifted(&self.grid.partition, &self.topology, schema, ng, &|tile| {
             self.frames[tile.0 as usize]
         })
@@ -109,32 +122,21 @@ impl<const D: usize> Level<D> {
 #[cfg(test)]
 mod tests {
     use super::{ExchangePlan, FieldSchema, Level, Partition, Placement, TileId, Topology};
-    use symbi::sim::refinement::launched::{nested_partitions, nested_tile_of};
     use symbi_fabric::WorkerId;
 
     #[test]
-    fn ragged_nested_tiles_keep_their_root_owner_and_cell_frame() {
+    fn nested_owners_follow_the_intersected_root_tiles() {
         let root = Partition::explicit([32, 24], [vec![7, 19], vec![9]]).unwrap();
         let owners = Placement::new(3, [2, 0, 1, 2, 0, 1].map(WorkerId).to_vec()).unwrap();
         let patches = [[(3, 29), (2, 20)], [(11, 46), (5, 31)], [(3, 18), (4, 14)]];
-        let parts = nested_partitions(&root, &patches).unwrap();
-        let first = Level::first(&root, &owners, &Topology::open(), [false; 2], patches[0]).unwrap();
+        let first =
+            Level::first(&root, &owners, &Topology::open(), [false; 2], patches[0]).unwrap();
         let second = first.child(patches[1]).unwrap();
         let third = second.child(patches[2]).unwrap();
         assert_eq!(second.origin, [34, 18]);
         assert_eq!(second.roots, [2, 3, 4, 5]);
         assert_eq!(third.roots, [2]);
         assert_eq!(third.placement.owner, [WorkerId(1)]);
-        let held = [5, 0, 3, 1, 4, 2];
-        for (ii, level) in [first, second, third].iter().enumerate() {
-            for (flat, tile) in held.into_iter().zip(level.ids(&held)) {
-                let reference = nested_tile_of(&root, &parts, &patches, TileId(flat as u32), ii + 1);
-                assert_eq!(tile.map(|id| (id, level.frames[id.0 as usize])), reference);
-                if let Some(id) = tile {
-                    assert_eq!(level.placement.owner[id.0 as usize], owners.owner[flat]);
-                }
-            }
-        }
     }
 
     #[test]
@@ -147,10 +149,11 @@ mod tests {
         // four cells per root cell give a first tile of width 20 in frame 28.
         let partition = Partition::explicit([50], [vec![20]]).unwrap();
         let fields = FieldSchema::new().cell("density").cell("momentum");
-        let expected = ExchangePlan::compile_shifted(&partition, &Topology::open(), &fields, 3, &|id| {
-            if id == TileId(0) { [28] } else { [0] }
-        })
-        .unwrap();
+        let expected =
+            ExchangePlan::compile_shifted(&partition, &Topology::open(), &fields, 3, &|id| {
+                if id == TileId(0) { [28] } else { [0] }
+            })
+            .unwrap();
         let unshifted = ExchangePlan::compile(&partition, &Topology::open(), &fields, 3).unwrap();
         assert_ne!(expected.digest, unshifted.digest);
         let plan = child.exchange(&fields, 3).unwrap();

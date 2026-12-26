@@ -1,0 +1,12 @@
+[package]
+name = "symbi-launch"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+symbi-fabric = { path = "../symbi-fabric" }
+symbi-sim = { path = "../symbi-sim" }
+
+[lints]
+workspace = true

@@ -7,14 +7,13 @@
 //  refined_session
 // =============================================================================
 
-mod level;
-
-use level::Level;
+use symbi_launch::Level;
 use symbi::prelude::{DefaultMemory, DefaultSpace, KernelSet, Metric};
 use symbi::sim::refinement::Hierarchy;
 use symbi_hydro::regime::Regime;
 
-use super::{DEADLINE, agree_devices, closing_snapshot, connection, end_launch, record_line, worker_config};
+use symbi_launch::{ExchangeSequence, connection};
+use super::{DEADLINE, agree_devices, closing_snapshot, end_launch, record_line, worker_config};
 use super::refined::RefinedLayout;
 
 use crate::{
@@ -63,7 +62,7 @@ where
         load_refined_tiles, refined_checkpoint,
     };
     use symbi_fabric::{Fnv, WorkerId};
-    use symbi_sim::atlas::{ExchangePlan, Placement, Span, TileId};
+    use symbi_sim::atlas::{ExchangePlan, Span, TileId};
     use symbi_sim::checkpoint::PhysicsIdentity;
     use symbi_sim::distributed_checkpoint::CheckpointRequest;
     use symbi_sim::phase_table::PhaseTable;
@@ -323,40 +322,26 @@ where
     } else {
         None
     };
-    // each plan takes the fabric ids after the last one's
-    fn placed<'a, const D2: usize>(
-        plan: &'a ExchangePlan<D2>,
-        placement: &'a Placement,
-        me: WorkerId,
-        table: &PhaseTable,
-        role: PlanRole,
-        offset: &mut u32,
-    ) -> PlanExchange<'a, D2> {
-        let p = PlanExchange::new(plan, placement, me, table.clone()).with_role(role, *offset);
-        *offset += p.lens().len() as u32;
-        p
-    }
-    let root = PlanExchange::new(&root_plan, placement, me, table.clone());
-    let mut offset = root.lens().len() as u32;
-    let mut next = |plan, placement, role| placed(plan, placement, me, &table, role, &mut offset);
-    let seed = next(&seed_plan, placement, PlanRole::RootSeed);
-    let fine = next(&fine_plan, &levels[0].placement, PlanRole::Fine);
+    let mut sequence = ExchangeSequence::new(me, table);
+    let root = sequence.place(&root_plan, placement, PlanRole::RootState);
+    let seed = sequence.place(&seed_plan, placement, PlanRole::RootSeed);
+    let fine = sequence.place(&fine_plan, &levels[0].placement, PlanRole::Fine);
     let transported = flux_plan.transfers().count() > 0;
-    let flux = transported.then(|| next(&flux_plan, placement, PlanRole::FluxContribution));
+    let flux = transported.then(|| sequence.place(&flux_plan, placement, PlanRole::FluxContribution));
     let (emf, faces, corrected, stencil) = match magnetized_plans.as_ref() {
         Some((emf, faces, corrected, stencil)) => {
-            let emf = transported.then(|| next(emf, placement, PlanRole::EmfContribution));
-            let faces = transported.then(|| next(faces, placement, PlanRole::InterfaceFace));
-            let corrected = (corrected.transfers().count() > 0).then(|| next(corrected, placement, PlanRole::CorrectedFace));
-            let old = next(stencil, placement, PlanRole::FaceStencil);
-            let new = next(stencil, placement, PlanRole::FaceStencil);
+            let emf = transported.then(|| sequence.place(emf, placement, PlanRole::EmfContribution));
+            let faces = transported.then(|| sequence.place(faces, placement, PlanRole::InterfaceFace));
+            let corrected = (corrected.transfers().count() > 0).then(|| sequence.place(corrected, placement, PlanRole::CorrectedFace));
+            let old = sequence.place(stencil, placement, PlanRole::FaceStencil);
+            let new = sequence.place(stencil, placement, PlanRole::FaceStencil);
             (emf, faces, corrected, Some((old, new)))
         }
         None => (None, None, None, None),
     };
     let prim_stencil = prim_stencil_plan.as_ref().map(|plan| {
-        let old = next(plan, placement, PlanRole::PrimStencil);
-        let new = next(plan, placement, PlanRole::PrimStencil);
+        let old = sequence.place(plan, placement, PlanRole::PrimStencil);
+        let new = sequence.place(plan, placement, PlanRole::PrimStencil);
         (old, new)
     });
     // the nested levels' plans take the ids after every plan of the first refined level, the
@@ -365,17 +350,17 @@ where
     for i in 0..nested_state_plans.len() {
         let level = (i + 2) as u8;
         let parent_placement = &levels[i].placement;
-        let state = next(&nested_state_plans[i], &nested[i].placement, PlanRole::Nested { level });
-        let seed = next(&nested_seed_plans[i], parent_placement, PlanRole::NestedSeed { level });
+        let state = sequence.place(&nested_state_plans[i], &nested[i].placement, PlanRole::Nested { level });
+        let seed = sequence.place(&nested_seed_plans[i], parent_placement, PlanRole::NestedSeed { level });
         let stencil = nested_stencil_plans[i].as_ref().map(|plan| {
-            let old = next(plan, parent_placement, PlanRole::NestedFaceStencil { level });
-            let new = next(plan, parent_placement, PlanRole::NestedFaceStencil { level });
+            let old = sequence.place(plan, parent_placement, PlanRole::NestedFaceStencil { level });
+            let new = sequence.place(plan, parent_placement, PlanRole::NestedFaceStencil { level });
             (old, new)
         });
-        let flux = nested_flux_plans[i].as_ref().map(|plan| next(plan, parent_placement, PlanRole::NestedFluxContribution { level }));
+        let flux = nested_flux_plans[i].as_ref().map(|plan| sequence.place(plan, parent_placement, PlanRole::NestedFluxContribution { level }));
         let prim_stencil = nested_prim_plans[i].as_ref().map(|plan| {
-            let old = next(plan, parent_placement, PlanRole::NestedPrimStencil { level });
-            let new = next(plan, parent_placement, PlanRole::NestedPrimStencil { level });
+            let old = sequence.place(plan, parent_placement, PlanRole::NestedPrimStencil { level });
+            let new = sequence.place(plan, parent_placement, PlanRole::NestedPrimStencil { level });
             (old, new)
         });
         nested_plans.push(NestedPlans { state, seed, stencil, flux, prim_stencil });
@@ -385,18 +370,18 @@ where
     let coefficients: Vec<_> = coefficient_plans
         .iter()
         .enumerate()
-        .map(|(level, plan)| next(plan, placement_at(level), PlanRole::LevelCoefficients { level: level as u8 }))
+        .map(|(level, plan)| sequence.place(plan, placement_at(level), PlanRole::LevelCoefficients { level: level as u8 }))
         .collect();
     // the band plans take the ids after the coefficient plans
     let bands: Vec<_> = band_plans
         .iter()
         .enumerate()
-        .map(|(level, plan)| next(plan, placement_at(level), PlanRole::BandSeam { level: level as u8 }))
+        .map(|(level, plan)| sequence.place(plan, placement_at(level), PlanRole::BandSeam { level: level as u8 }))
         .collect();
     // the slip plans take the ids after the band plans, on the finest level's placement
     let slip_placement = &finest.placement;
-    let slip_shared = slip_compiled.as_ref().map(|(shared, _)| next(shared, slip_placement, PlanRole::SlipSharedFaces));
-    let slip_cells = slip_compiled.as_ref().map(|(_, cells)| next(cells, slip_placement, PlanRole::SlipCells));
+    let slip_shared = slip_compiled.as_ref().map(|(shared, _)| sequence.place(shared, slip_placement, PlanRole::SlipSharedFaces));
+    let slip_cells = slip_compiled.as_ref().map(|(_, cells)| sequence.place(cells, slip_placement, PlanRole::SlipCells));
     let plan_digest = {
         let mut h = Fnv::new();
         for d in digests {
@@ -623,4 +608,36 @@ where
         Ok((report.steps, report.time, report.halt))
     });
     end_launch(cfg, &mut fabric, reporter, start_iteration, result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Level;
+    use symbi_sim::decomp::{Partition, Topology};
+    use symbi_sim::atlas::{Placement, TileId};
+    use symbi::sim::refinement::launched::{nested_partitions, nested_tile_of};
+    use symbi_fabric::WorkerId;
+
+    #[test]
+    fn ragged_nested_tiles_keep_their_root_owner_and_cell_frame() {
+        let root = Partition::explicit([32, 24], [vec![7, 19], vec![9]]).unwrap();
+        let owners = Placement::new(3, [2, 0, 1, 2, 0, 1].map(WorkerId).to_vec()).unwrap();
+        let patches = [[(3, 29), (2, 20)], [(11, 46), (5, 31)], [(3, 18), (4, 14)]];
+        let parts = nested_partitions(&root, &patches).unwrap();
+        let first = Level::first(&root, &owners, &Topology::open(), [false; 2], patches[0]).unwrap();
+        let second = first.child(patches[1]).unwrap();
+        let third = second.child(patches[2]).unwrap();
+        assert_eq!(second.origin, [34, 18]);
+        assert_eq!(third.placement.owner, [WorkerId(1)]);
+        let held = [5, 0, 3, 1, 4, 2];
+        for (ii, level) in [first, second, third].iter().enumerate() {
+            for (flat, tile) in held.into_iter().zip(level.ids(&held)) {
+                let reference = nested_tile_of(&root, &parts, &patches, TileId(flat as u32), ii + 1);
+                assert_eq!(tile.map(|id| (id, level.frames[id.0 as usize])), reference);
+                if let Some(id) = tile {
+                    assert_eq!(level.placement.owner[id.0 as usize], owners.owner[flat]);
+                }
+            }
+        }
+    }
 }

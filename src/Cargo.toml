@@ -16,6 +16,7 @@ members = [
     "crates/symbi-aot",
     "crates/symbi-exec",
     "crates/symbi-fabric",
+    "crates/symbi-launch",
     "crates/symbi-seed",
     "crates/symbi-sim",
     "crates/symbi-substrate",

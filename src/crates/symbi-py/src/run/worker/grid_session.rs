@@ -12,7 +12,8 @@ use super::build::FlatWorker;
 use super::placement::FlatLayout;
 use symbi_hydro::regime::Regime;
 
-use super::{DEADLINE, agree_devices, closing_snapshot, connection, end_launch, records, worker_config};
+use symbi_launch::{ExchangeSequence, connection};
+use super::{DEADLINE, agree_devices, closing_snapshot, end_launch, records, worker_config};
 
 use crate::{attach_configured_censuses, checkpoint};
 use crate::checkpoint::{
@@ -47,7 +48,7 @@ where
     use symbi_sim::checkpoint::{LevelTiles, PhysicsIdentity, RestorePass, TileView, partitioned_fields_pass};
     use symbi_sim::distributed_checkpoint::{AuditBasis, CheckpointRequest, audited_checkpoint};
     use symbi_sim::phase_table::PhaseTable;
-    use symbi_sim::plan_exchange::PlanExchange;
+    use symbi_sim::plan_exchange::PlanRole;
     use symbi_sim::substrate_seam::RegimeKind;
     use symbi_sim::worker::WorkerError;
     type Store<const D: usize, const DOF: usize, Sc> = symbi_sim::state::FieldStore<D, DOF, DefaultMemory, Sc>;
@@ -68,7 +69,8 @@ where
     let schema = plan_schema(&tiles[0].0.store);
     let plan = ExchangePlan::compile_with_seam(partition, topology, &schema, ng, None).map_err(|e| e.to_string())?;
     let table = PhaseTable::flat(cfg.timestepping.stages().len() as u8).map_err(|e| e.to_string())?;
-    let exchange = PlanExchange::new(&plan, &placement, me, table.clone());
+    let mut sequence = ExchangeSequence::new(me, table);
+    let exchange = sequence.place(&plan, &placement, PlanRole::RootState);
     // a locally isothermal run's stored closure crosses the cuts once through its own plan, held
     // in the run's field element, its fabric ids after the state plan's
     let closure_plan = if cfg.locally_isothermal {
@@ -77,7 +79,7 @@ where
     } else {
         None
     };
-    let closure = closure_plan.as_ref().map(|p| PlanExchange::new(p, &placement, me, table.clone()).with_role(symbi_sim::plan_exchange::PlanRole::Closure, exchange.lens().len() as u32));
+    let closure = closure_plan.as_ref().map(|plan| sequence.place(plan, &placement, PlanRole::Closure));
     let budget = launch.checkpoint_budget();
     let mut plans = vec![&exchange];
     plans.extend(closure.iter());

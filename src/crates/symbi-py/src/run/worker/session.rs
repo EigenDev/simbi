@@ -13,7 +13,8 @@ use super::placement::FlatLayout;
 use symbi_hydro::regime::Regime;
 use symbi_seed::rows::OwnedRows;
 
-use super::{DEADLINE, agree_devices, closing_snapshot, connection, end_launch, records, worker_config};
+use symbi_launch::{ExchangeSequence, connection};
+use super::{DEADLINE, agree_devices, closing_snapshot, end_launch, records, worker_config};
 
 use crate::{
     AgreedSeed, attach_configured_censuses, checkpoint,
@@ -53,7 +54,7 @@ where
     use symbi_sim::atlas::{ExchangePlan, TileId};
     use symbi_sim::checkpoint::{LevelTiles, PhysicsIdentity, TileView};
     use symbi_sim::distributed_checkpoint::{AuditBasis, CheckpointRequest, audited_checkpoint};
-    use symbi_sim::plan_exchange::PlanExchange;
+    use symbi_sim::plan_exchange::PlanRole;
     use symbi_sim::phase_table::PhaseTable;
     use symbi_sim::substrate_seam::RegimeKind;
     use symbi_sim::worker::WorkerError;
@@ -84,7 +85,8 @@ where
     let table = PhaseTable::flat(cfg.timestepping.stages().len() as u8).map_err(|e| e.to_string())?;
     let table = if slipping { table.with_slip().map_err(|e| e.to_string())? } else { table };
     let local_clock = std::time::Instant::now();
-    let exchange = PlanExchange::new(&plan, &placement, me, table.clone());
+    let mut sequence = ExchangeSequence::new(me, table);
+    let exchange = sequence.place(&plan, &placement, PlanRole::RootState);
     // the whole grid's exchange plan this worker compiled and checked, and its own share of
     // it: the wall time of each and the counts they run over, on request
     if std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1") {
@@ -112,10 +114,7 @@ where
     } else {
         None
     };
-    let coefficients = coefficient_plan.as_ref().map(|p| {
-        PlanExchange::new(p, &placement, me, table.clone())
-            .with_role(symbi_sim::plan_exchange::PlanRole::TracerCoefficients, exchange.lens().len() as u32)
-    });
+    let coefficients = coefficient_plan.as_ref().map(|plan| sequence.place(plan, &placement, PlanRole::TracerCoefficients));
     // the slip solve's shared faces and its cell field cross the cuts through their own plans,
     // their fabric ids after the state's and the coefficients'
     let slip_plans = if slipping {
@@ -127,14 +126,8 @@ where
     } else {
         None
     };
-    let slip_offset = exchange.lens().len() + coefficients.as_ref().map_or(0, |c| c.lens().len());
-    let slip_shared = slip_plans.as_ref().map(|(shared, _)| {
-        PlanExchange::new(shared, &placement, me, table.clone()).with_role(symbi_sim::plan_exchange::PlanRole::SlipSharedFaces, slip_offset as u32)
-    });
-    let slip_cells = slip_plans.as_ref().map(|(_, cells)| {
-        let offset = slip_offset + slip_shared.as_ref().map_or(0, |p| p.lens().len());
-        PlanExchange::new(cells, &placement, me, table.clone()).with_role(symbi_sim::plan_exchange::PlanRole::SlipCells, offset as u32)
-    });
+    let slip_shared = slip_plans.as_ref().map(|(shared, _)| sequence.place(shared, &placement, PlanRole::SlipSharedFaces));
+    let slip_cells = slip_plans.as_ref().map(|(_, cells)| sequence.place(cells, &placement, PlanRole::SlipCells));
     // a locally isothermal run's stored closure crosses the cuts once through its own plan, its
     // fabric ids after every other plan's; a pole's seam carries none of it
     let closure_plan = if cfg.locally_isothermal {
@@ -143,10 +136,7 @@ where
     } else {
         None
     };
-    let closure = closure_plan.as_ref().map(|p| {
-        let offset = slip_offset + slip_shared.as_ref().map_or(0, |p| p.lens().len()) + slip_cells.as_ref().map_or(0, |p| p.lens().len());
-        PlanExchange::new(p, &placement, me, table.clone()).with_role(symbi_sim::plan_exchange::PlanRole::Closure, offset as u32)
-    });
+    let closure = closure_plan.as_ref().map(|plan| sequence.place(plan, &placement, PlanRole::Closure));
     let budget = launch.checkpoint_budget();
     let mut plans = vec![&exchange];
     plans.extend(coefficients.iter());

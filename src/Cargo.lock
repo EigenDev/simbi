@@ -1603,6 +1603,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "symbi-launch"
+version = "0.1.0"
+dependencies = [
+ "symbi-fabric",
+ "symbi-sim",
+]
+
+[[package]]
 name = "symbi-py"
 version = "0.1.0"
 dependencies = [
@@ -1617,6 +1625,7 @@ dependencies = [
  "symbi-hydro",
  "symbi-ib",
  "symbi-io",
+ "symbi-launch",
  "symbi-seed",
  "symbi-sim",
  "symbi-source-compile",

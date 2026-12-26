@@ -20,6 +20,7 @@ hip = ["gpu", "symbi/hip"]
 [dependencies]
 symbi-admission = { path = "../symbi-admission" }
 symbi = { path = "../symbi" }
+symbi-launch = { path = "../symbi-launch" }
 symbi-seed = { path = "../symbi-seed" }
 symbi-sim = { path = "../symbi-sim" }
 symbi-fabric = { path = "../symbi-fabric" }
