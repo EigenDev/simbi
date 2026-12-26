@@ -260,7 +260,7 @@ fn every_production_source_path_carries_the_admission_witness() {
             "AdmittedSources",
         ),
         (
-            "symbi-py/src/lib.rs",
+            "symbi-py/src/sources.rs",
             "attach_runtime_source",
             "AdmittedSources",
         ),
