@@ -923,7 +923,7 @@ pub struct Partition<const D: usize> {
 
 impl<const D: usize> Partition<D> {
     /// a partition at explicit per-axis cuts. each axis's list is strictly increasing
-    /// interior cell indices in (0, n_cells[ax]); an empty list leaves the axis uncut.
+    /// interior cell indices in `(0, n_cells[ax])`. an empty list leaves the axis uncut.
     pub fn explicit(n_cells: [usize; D], cuts: [Vec<usize>; D]) -> Result<Self, String> {
         for ax in 0..D {
             let mut prev = 0usize;

@@ -17,8 +17,24 @@ doesn't depend on a concrete kernel set or executor.
 
 ## Start here
 
-`state.rs` has the data containers, `substrate_seam.rs` defines the traits, and
-`driver.rs` has stepping routines shared by the single-grid and refined drivers.
+[state.rs](src/state.rs) shows what a simulation owns. It exposes the state
+types through `symbi_sim::state`. [substrate_seam.rs](src/substrate_seam.rs)
+defines the kernel interfaces. [driver.rs](src/driver.rs) contains stepping
+routines shared by the single-grid and refined drivers.
+
+## Where to find a state operation
+
+| Question | Implementation |
+| --- | --- |
+| How does a grid become a simulation? | [Builder and initialization](src/state/builder.rs), [partition allocation](src/state/allocation.rs) |
+| Which cell does an index refer to? | [Physical coordinates and axes](src/state/geometry.rs), [leaf and covered cells](src/state/ownership.rs) |
+| Which boundaries are legal on an axis? | [Boundary types and validation](src/state/boundaries.rs) |
+| How do stored fields become a cell state? | [Gas arrays](src/state/gas.rs), [cell reads and writes](src/state/cells.rs), [isothermal sound speed](src/state/isothermal.rs) |
+| Where do the staggered fields live? | [Magnetic storage and snapshots](src/state/magnetic.rs) |
+| What does an immersed body exchange with the gas? | [Body data and transfers](src/state/bodies.rs), [magnetic slip workspace](src/state/magnetic_slip.rs) |
+| What survives between Runge-Kutta stages? | [Stage workspace](src/state/workspace.rs) |
+| How are ghost cells prepared for a checkpoint? | [Checkpoint halo](src/state/halo.rs) |
+| How are fields measured or displayed? | [Diagnostics](src/state/diagnostics.rs), [display sampling](src/state/sampling.rs) |
 
 ## Notes
 

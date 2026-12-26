@@ -174,8 +174,8 @@ const SCOPED: &[ScopedAccess] = &[
     ScopedAccess { category: "status reduction", file: "symbi-substrate/src/regimes/substrate_kernels/dispatch.rs", function: "recovery_status", law: reduces_only },
     ScopedAccess { category: "ledger inspection", file: "symbi-sim/src/hydro_ops.rs", function: "flagged_cells", law: reads_only },
     ScopedAccess { category: "cut-face trace", file: "symbi-sim/src/cut_trace.rs", function: "troubled_cut_trace", law: reads_troubled_flags_only },
-    ScopedAccess { category: "checkpoint inspection", file: "symbi-sim/src/state.rs", function: "withhold_unrecovered_primitives", law: reads_only },
-    ScopedAccess { category: "checkpoint inspection", file: "symbi-sim/src/state.rs", function: "has_unrecovered_excluded", law: reads_only },
+    ScopedAccess { category: "checkpoint inspection", file: "symbi-sim/src/state/halo.rs", function: "withhold_unrecovered_primitives", law: reads_only },
+    ScopedAccess { category: "checkpoint inspection", file: "symbi-sim/src/state/halo.rs", function: "has_unrecovered_excluded", law: reads_only },
     ScopedAccess { category: "byte-preserving transfer", file: "symbi-sim/src/device_local.rs", function: "mirror_store", law: whole_buffers_only },
     ScopedAccess { category: "byte-preserving transfer", file: "symbi-sim/src/device_local.rs", function: "state_pairs", law: whole_buffers_only },
     ScopedAccess { category: "byte-preserving transfer", file: "symbi-sim/src/device_local.rs", function: "resident_bytes", law: whole_buffers_only },
@@ -394,8 +394,9 @@ fn the_three_channels_are_three_distinct_allocations() {
         .unwrap()
         .join("symbi-sim")
         .join("src")
-        .join("state.rs");
-    let text = std::fs::read_to_string(&state).expect("state.rs");
+        .join("state")
+        .join("allocation.rs");
+    let text = std::fs::read_to_string(&state).expect("state/allocation.rs");
     for alloc in [
         "c2p_error: Field::zeros(&allocated)?",
         "fofc_flag: Field::zeros(&allocated)?",
