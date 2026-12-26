@@ -7,10 +7,11 @@
 //   cargo check -p symbi-sim
 // =============================================================================
 
+#[cfg(debug_assertions)]
+use super::StageWriteAudit;
 use super::{
     ConsFieldsGeneric, Field, FieldStore, HookPoint, KernelSet, MemoryStorage, OrderedNumeric,
-    PhaseKind, Scalar, StageArgs, StageExit, StageOutcome, StageSpan, StageWriteAudit,
-    dispatch_gates, prof, stage_tag,
+    PhaseKind, Scalar, StageArgs, StageExit, StageOutcome, StageSpan, dispatch_gates, prof, stage_tag,
 };
 
 /// the store's one-shot troubled cell: at the mark of the stage it names, on the interior, the

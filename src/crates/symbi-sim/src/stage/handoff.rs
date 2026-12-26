@@ -7,11 +7,13 @@
 //   cargo check -p symbi-sim
 // =============================================================================
 
+#[cfg(debug_assertions)]
+use super::StageWriteAudit;
 use super::{
     AfterUpdate, FieldStore, FluxAhead, HookPoint, KernelSet, MadeApart, MemoryStorage,
     OrderedNumeric, Phase, PhaseKind, Recovered, RecoveryDue, Scalar, StageArgs, StageOutcome,
-    StageSpan, StageWriteAudit, UpdateDue, flux_leads_the_stage, flux_operand_phases,
-    flux_operand_unmet, fold_span, prof, store_id,
+    StageSpan, UpdateDue, flux_leads_the_stage, flux_operand_phases, flux_operand_unmet, fold_span,
+    prof, store_id,
 };
 
 /// fold one RK stage of the canonical pipeline over a kernel set.
