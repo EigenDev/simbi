@@ -68,18 +68,25 @@ impl StageSpan {
                 .expect("stage boundary in the pipeline")
         };
         let end = pipeline.len();
-        let (start, stop, exit) = match self {
-            Whole => (0, end, Complete),
-            ThroughMark | WithFluxThroughMark => (0, place(Fofc), Mark),
-            BeforeUpdate | WithFluxBeforeUpdate => (0, place(Godunov), Handoff),
-            AfterUpdateThroughMark => (place(Godunov) + 1, place(Fofc), Mark),
-            BeforeRecovery => (place(Godunov) + 1, place(C2p), StageExit::BeforeRecovery),
-            AfterRecoveryThroughMark => (place(C2p) + 1, place(Fofc), Mark),
-            ThroughStageEmf => (0, place(AxisEmf), Handoff),
-            FromStageCurlThroughMark => (place(StageCurl), place(Fofc), Mark),
-            StageCurlAlone => (place(StageCurl), place(StageCurl) + 1, Handoff),
-            AfterStageCurlThroughMark => (place(StageCurl) + 1, place(Fofc), Mark),
-            FromCorrection => (place(Fofc), end, Complete),
+        // a resumed stage starts after the collective that produced its input.
+        let start = match self {
+            Whole | ThroughMark | WithFluxThroughMark | BeforeUpdate | WithFluxBeforeUpdate
+            | ThroughStageEmf => 0,
+            AfterUpdateThroughMark | BeforeRecovery => place(Godunov) + 1,
+            AfterRecoveryThroughMark => place(C2p) + 1,
+            FromStageCurlThroughMark | StageCurlAlone => place(StageCurl),
+            AfterStageCurlThroughMark => place(StageCurl) + 1,
+            FromCorrection => place(Fofc),
+        };
+        // the endpoint owns the corresponding handoff for every entry path.
+        let (stop, exit) = match self {
+            Whole | FromCorrection => (end, Complete),
+            ThroughMark | WithFluxThroughMark | AfterUpdateThroughMark | AfterRecoveryThroughMark
+            | FromStageCurlThroughMark | AfterStageCurlThroughMark => (place(Fofc), Mark),
+            BeforeUpdate | WithFluxBeforeUpdate => (place(Godunov), Handoff),
+            BeforeRecovery => (place(C2p), StageExit::BeforeRecovery),
+            ThroughStageEmf => (place(AxisEmf), Handoff),
+            StageCurlAlone => (place(StageCurl) + 1, Handoff),
         };
         let (prior, phases) = pipeline[..stop].split_at(start);
         Schedule {
@@ -114,32 +121,74 @@ mod tests {
     use PhaseKind::{AxisEmf, C2p, Flux, Fofc, Godunov, StageCurl};
     use StageSpan::*;
 
+    const ROUTES: &[&[(StageSpan, Option<PhaseKind>)]] = &[
+        &[(ThroughMark, None)],
+        &[(WithFluxThroughMark, None)],
+        &[(BeforeUpdate, Some(Godunov)), (AfterUpdateThroughMark, None)],
+        &[(WithFluxBeforeUpdate, Some(Godunov)), (AfterUpdateThroughMark, None)],
+        &[
+            (BeforeUpdate, Some(Godunov)),
+            (BeforeRecovery, Some(C2p)),
+            (AfterRecoveryThroughMark, None),
+        ],
+        &[
+            (WithFluxBeforeUpdate, Some(Godunov)),
+            (BeforeRecovery, Some(C2p)),
+            (AfterRecoveryThroughMark, None),
+        ],
+        &[(ThroughStageEmf, Some(AxisEmf)), (FromStageCurlThroughMark, None)],
+        &[
+            (ThroughStageEmf, Some(AxisEmf)),
+            (StageCurlAlone, None),
+            (AfterStageCurlThroughMark, None),
+        ],
+    ];
+
+    #[test]
+    fn every_split_preserves_enabled_phases_and_effects() {
+        use crate::stage::POYNTING_PIPELINE;
+        use crate::stage_readiness::performed;
+        assert_eq!(ROUTES.len(), 8);
+        for pipeline in [STAGE_PIPELINE, POYNTING_PIPELINE] {
+            for bits in 0..128 {
+                let gates = Gates {
+                    additive: bits & 1 != 0,
+                    bodies: bits & 2 != 0,
+                    fofc: bits & 4 != 0,
+                    chi: bits & 8 != 0,
+                    speeds: bits & 16 != 0,
+                    magnetic: bits & 32 != 0,
+                    rings: bits & 64 != 0,
+                };
+                let enabled = |phase: &&Phase| performed(phase, gates);
+                let expected: Vec<_> = pipeline.iter().filter(enabled).collect();
+                for route in ROUTES {
+                    let mut found = Vec::new();
+                    for &(span, collective) in *route {
+                        found.extend(span.schedule_for(pipeline).phases.iter().filter(enabled));
+                        if let Some(kind) = collective {
+                            let phase = pipeline.iter().find(|phase| phase.kind == kind).unwrap();
+                            if performed(phase, gates) {
+                                found.push(phase);
+                            }
+                        }
+                    }
+                    found.extend(FromCorrection.schedule_for(pipeline).phases.iter().filter(enabled));
+                    assert_eq!(found.len(), expected.len(), "{gates:?} {route:?}");
+                    // identity includes each phase's reads and writes in the selected pipeline.
+                    for (actual, wanted) in found.iter().zip(&expected) {
+                        assert!(std::ptr::eq(*actual, *wanted), "{gates:?} {route:?} at {}", wanted.name);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn split_stages_run_each_phase_once_in_table_order() {
         // the intervening operators run across tiles. each plan includes the exchange
         // between the troubled-cell mark and the correction.
-        let routes: &[&[(StageSpan, Option<PhaseKind>)]] = &[
-            &[(ThroughMark, None)],
-            &[(WithFluxThroughMark, None)],
-            &[(BeforeUpdate, Some(Godunov)), (AfterUpdateThroughMark, None)],
-            &[(WithFluxBeforeUpdate, Some(Godunov)), (AfterUpdateThroughMark, None)],
-            &[
-                (BeforeUpdate, Some(Godunov)),
-                (BeforeRecovery, Some(C2p)),
-                (AfterRecoveryThroughMark, None),
-            ],
-            &[
-                (WithFluxBeforeUpdate, Some(Godunov)),
-                (BeforeRecovery, Some(C2p)),
-                (AfterRecoveryThroughMark, None),
-            ],
-            &[(ThroughStageEmf, Some(AxisEmf)), (FromStageCurlThroughMark, None)],
-            &[
-                (ThroughStageEmf, Some(AxisEmf)),
-                (StageCurlAlone, None),
-                (AfterStageCurlThroughMark, None),
-            ],
-        ];
+        let routes = ROUTES;
         let kinds = |span: StageSpan| span.schedule().phases.iter().map(|phase| phase.kind);
         let expected: Vec<_> = STAGE_PIPELINE.iter().map(|phase| phase.kind).collect();
         assert_eq!(kinds(Whole).collect::<Vec<_>>(), expected);
