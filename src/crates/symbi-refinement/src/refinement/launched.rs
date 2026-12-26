@@ -663,9 +663,9 @@ where
     // the field lists of each plan: root primitives by root tile id, root conserved by root
     // tile id, fine primitives by fine tile id; rebuilt per point since the borrows are short
     macro_rules! root_fields {
-        () => {{
+        ($tiles:ident) => {{
             let mut lists: Vec<Vec<&Field<f64, D, Mem>>> = (0..held.n_root).map(|_| Vec::new()).collect();
-            for (k, h) in tiles.iter().enumerate() {
+            for (k, h) in $tiles.iter().enumerate() {
                 lists[held.root_ids[k].0 as usize] = plan_fields(&h.levels[0].state);
             }
             lists
@@ -681,20 +681,20 @@ where
         }};
     }
     macro_rules! fine_fields {
-        () => {{
+        ($tiles:ident) => {{
             let mut lists: Vec<Vec<&Field<f64, D, Mem>>> = (0..held.n_fine).map(|_| Vec::new()).collect();
             for &k in &refined {
-                lists[held.fine_ids[k].unwrap().0 as usize] = plan_fields(&tiles[k].levels[1].state);
+                lists[held.fine_ids[k].unwrap().0 as usize] = plan_fields(&$tiles[k].levels[1].state);
             }
             lists
         }};
     }
     // the state or the conserved fields of refined level `level`, by that level's tile id
     macro_rules! level_fields {
-        ($level:expr, $of:ident) => {{
+        ($tiles:ident, $level:expr, $of:ident) => {{
             let level: usize = $level;
             let mut lists: Vec<Vec<&Field<f64, D, Mem>>> = (0..held.level_tiles(level)).map(|_| Vec::new()).collect();
-            for (k, h) in tiles.iter().enumerate() {
+            for (k, h) in $tiles.iter().enumerate() {
                 if let Some(id) = held.level_ids(level)[k] {
                     lists[id.0 as usize] = $of(&h.levels[level].state);
                 }
@@ -706,7 +706,7 @@ where
     // the parent's faces at its substep's start, the new one from its faces after the stages; the
     // sources and destinations indexed by the parent level's tile id
     macro_rules! nested_stencil_lists {
-        ($level:expr) => {{
+        ($tiles:ident, $level:expr) => {{
             let level: usize = $level;
             let parent = level - 1;
             let n = held.level_tiles(parent);
@@ -714,7 +714,7 @@ where
             let mut new_src: Vec<Vec<&Field<f64, D, Mem>>> = (0..n).map(|_| Vec::new()).collect();
             let mut old_dst: Vec<Vec<&Field<f64, D, Mem>>> = (0..n).map(|_| Vec::new()).collect();
             let mut new_dst: Vec<Vec<&Field<f64, D, Mem>>> = (0..n).map(|_| Vec::new()).collect();
-            for (k, h) in tiles.iter().enumerate() {
+            for (k, h) in $tiles.iter().enumerate() {
                 if let Some(id) = held.level_ids(parent)[k] {
                     let t = id.0 as usize;
                     if let Some(entry) = h.level_face_entry(parent) {
@@ -732,29 +732,6 @@ where
             (old_src, new_src, old_dst, new_dst)
         }};
     }
-    macro_rules! root_point {
-        ($point:expr, $step:expr, $attempt:expr) => {{
-            let fields = root_fields!();
-            let part = PlanPart { plan: &plans.root, fields: &fields, devices: held.root_devices, fault: None, dst_fields: None };
-            exchange_point_plans(&[part], transport, fabric, $point, $step, $attempt, deadline, &mut timing.exchange)
-                .map_err(|e| fail(fabric, e.into()))?;
-            for (k, h) in tiles.iter().enumerate() {
-                with_device(root_dev(k), || h.levels[0].kernels.ghost_fill(&h.levels[0].state));
-            }
-        }};
-    }
-    macro_rules! fine_point {
-        ($point:expr, $step:expr, $attempt:expr) => {{
-            let fields = fine_fields!();
-            let part = PlanPart { plan: &plans.fine, fields: &fields, devices: held.fine_devices, fault: None, dst_fields: None };
-            exchange_point_plans(&[part], transport, fabric, $point, $step, $attempt, deadline, &mut timing.exchange)
-                .map_err(|e| fail(fabric, e.into()))?;
-            for &k in &refined {
-                let h = &tiles[k];
-                with_device(fine_dev(k), || h.fill_physical_ghosts(1));
-            }
-        }};
-    }
     // the magnetic-slip palindrome on the run's finest level: that level's state plan, the tiles
     // of it this worker holds, and the level's halos after each split operator
     let slip_level = depth - 1;
@@ -764,170 +741,13 @@ where
         };
     }
     let slip_holders: Vec<usize> = (0..n).filter(|&k| tiles[k].levels.len() > slip_level).collect();
-    // the finest level's primitives recovered, then its halos across the cuts at `$point` and its
-    // physical fill, as the single hierarchy rebuilds after a split operator
-    macro_rules! slip_rebuild {
-        ($point:expr, $step:expr, $attempt:expr) => {{
-            for &k in &slip_holders {
-                let level = &tiles[k].levels[slip_level];
-                with_device(root_dev(k), || level.kernels.c2p(&level.state));
-            }
-            let fields = level_fields!(slip_level, plan_fields);
-            let part = PlanPart { plan: slip_plan!(), fields: &fields, devices: held.level_devices(slip_level), fault: None, dst_fields: None };
-            exchange_point_plans(&[part], transport, fabric, $point, $step, $attempt, deadline, &mut timing.exchange)
-                .map_err(|e| fail(fabric, e.into()))?;
-            for &k in &slip_holders {
-                let h = &tiles[k];
-                with_device(root_dev(k), || h.fill_physical_ghosts(slip_level));
-            }
-        }};
-    }
-    // the material drain of half `$half` on the finest level at the whole level's Alfven stiffness
-    // (a maximum over every worker's tiles of it), then the rebuild
-    macro_rules! slip_drain {
-        ($dt:expr, $half:expr, $step:expr, $attempt:expr) => {{
-            let ids = held.level_ids(slip_level);
-            let local: Vec<(u64, u64)> = slip_holders
-                .iter()
-                .map(|&k| (ids[k].expect("a holder holds the level").0 as u64, symbi_sim::state::local_c_a2_max(&tiles[k].levels[slip_level].state).to_bits()))
-                .collect();
-            let assembled = fabric.assemble_windowed(held.level_tiles(slip_level) as u64, &local, deadline).map_err(|e| fail(fabric, e.into()))?;
-            let mut c_a2 = 0.0_f64;
-            for (tile, bits) in assembled.iter().enumerate() {
-                if *bits == symbi_fabric::ABSENT {
-                    return Err(fail(fabric, WorkerError::Numerics(format!("no worker supplied level {slip_level} tile {tile}'s Alfven stiffness"))));
-                }
-                c_a2 = c_a2.max(f64::from_bits(*bits));
-            }
-            for &k in &slip_holders {
-                let level = &tiles[k].levels[slip_level];
-                if let Some(im) = level.state.immersed.as_ref() {
-                    im.set_c_a2_override(c_a2);
-                }
-                with_device(root_dev(k), || level.kernels.penalize(&level.state, $dt));
-            }
-            slip_rebuild!(ExchangePoint::SlipDrain { half: $half }, $step, $attempt);
-        }};
-    }
-    // the slip midpoint of half `$half` over every worker's tiles of the finest level in lockstep,
-    // a worker holding none of them joining every exchange and sum; its heat booked once, by the
-    // owner of the level's first tile. evaluates to whether the solve converged
-    macro_rules! slip_mid {
-        ($dt:expr, $half:expr, $step:expr, $attempt:expr) => {{
-            let level_ids = held.level_ids(slip_level);
-            let ids: Vec<TileId> = slip_holders.iter().map(|&k| level_ids[k].expect("a holder holds the level")).collect();
-            let books = slip_plan!().placement().owner_of(TileId(0)) == fabric.me();
-            let converged = {
-                let stores: Vec<&FieldStore<D, DOF, Mem, f64>> = slip_holders.iter().map(|&k| &*tiles[k].levels[slip_level].state).collect();
-                let (reference, kernels) = match slip_holders.first() {
-                    Some(&k) => (&*tiles[k].levels[slip_level].state, &tiles[k].levels[slip_level].kernels),
-                    None => (&*tiles[0].levels[0].state, &tiles[0].levels[0].kernels),
-                };
-                let cuts = symbi_sim::worker::WorkerSlipCuts::new(
-                    slip_plan!(),
-                    plans.slip_shared.as_ref().expect("a slip run carries its shared-face plan"),
-                    plans.slip_cells.as_ref().expect("a slip run carries its cell plan"),
-                    &ids,
-                    held.level_devices(slip_level),
-                    transport,
-                    &mut *fabric,
-                    $half,
-                    $step,
-                    $attempt,
-                    deadline,
-                );
-                let converged = kernels.magnetic_slip_step_tiles(&stores, reference, $dt, &cuts, books);
-                timing.exchange += cuts.finish()?;
-                converged
-            };
-            if converged {
-                slip_rebuild!(ExchangePoint::SlipRebuild { half: $half }, $step, $attempt);
-            }
-            converged
-        }};
-    }
-    // every tile's covered coarser cells take the finest state, then every coarser level's halos
-    // cross the cuts and its physical ghosts fill
-    macro_rules! slip_sync {
-        ($half:expr, $step:expr, $attempt:expr) => {{
-            for (k, h) in tiles.iter().enumerate() {
-                with_device(root_dev(k), || h.sync_all_fine_to_coarse());
-            }
-            let root = root_fields!();
-            let coarser: Vec<Vec<Vec<&Field<f64, D, Mem>>>> = (1..slip_level).map(|level| level_fields!(level, plan_fields)).collect();
-            let mut parts = vec![PlanPart { plan: &plans.root, fields: &root, devices: held.root_devices, fault: None, dst_fields: None }];
-            for (i, level) in (1..slip_level).enumerate() {
-                let plan = if level == 1 { &plans.fine } else { &plans.nested[level - 2].state };
-                parts.push(PlanPart { plan, fields: &coarser[i], devices: held.level_devices(level), fault: None, dst_fields: None });
-            }
-            exchange_point_plans(&parts, transport, fabric, ExchangePoint::SlipSync { half: $half }, $step, $attempt, deadline, &mut timing.exchange)
-                .map_err(|e| fail(fabric, e.into()))?;
-            for (k, h) in tiles.iter().enumerate() {
-                with_device(root_dev(k), || {
-                    h.levels[0].kernels.ghost_fill(&h.levels[0].state);
-                    for level in 1..slip_level.min(h.levels.len()) {
-                        h.fill_physical_ghosts(level);
-                    }
-                });
-            }
-        }};
-    }
-    // the register slabs of the contributions plan, per root tile: a tile without a
-    // register lists nothing, since the plan references none of its slots
-    macro_rules! flux_fields {
-        () => {{
-            let mut lists: Vec<Vec<&Field<f64, D, Mem>>> = (0..held.n_root).map(|_| Vec::new()).collect();
-            for (k, h) in tiles.iter().enumerate() {
-                if h.has_flux_register(0) {
-                    lists[held.root_ids[k].0 as usize] = h.flux_registers[0].plan_fields(&h.levels[0].state.fields.cons.den);
-                }
-            }
-            lists
-        }};
-    }
-    // the EMF slabs of the contributions plan and the staggered faces of the replacement
-    // plan, per root tile
-    macro_rules! emf_fields {
-        () => {{
-            let mut lists: Vec<Vec<&Field<f64, D, Mem>>> = (0..held.n_root).map(|_| Vec::new()).collect();
-            for (k, h) in tiles.iter().enumerate() {
-                if let Some(Some(reg)) = h.emf_registers.first() {
-                    lists[held.root_ids[k].0 as usize] = reg.plan_fields(&h.levels[0].state.fields.cons.den);
-                }
-            }
-            lists
-        }};
-    }
-    macro_rules! face_fields {
-        () => {{
-            let mut lists: Vec<Vec<&Field<f64, D, Mem>>> = (0..held.n_root).map(|_| Vec::new()).collect();
-            for (k, h) in tiles.iter().enumerate() {
-                if let Some(mhd) = h.levels[0].state.fields.mhd.as_ref() {
-                    lists[held.root_ids[k].0 as usize] = mhd.bface.b.iter().collect();
-                }
-            }
-            lists
-        }};
-    }
-    // the root faces at the attempt's entry, per root tile, the old-time stencil source
-    macro_rules! entry_fields {
-        () => {{
-            let mut lists: Vec<Vec<&Field<f64, D, Mem>>> = (0..held.n_root).map(|_| Vec::new()).collect();
-            for (k, h) in tiles.iter().enumerate() {
-                if let Some(entry) = h.face_entry() {
-                    lists[held.root_ids[k].0 as usize] = entry.iter().collect();
-                }
-            }
-            lists
-        }};
-    }
     // the prim stencil's sources and destinations per root tile: each tile's donated cells at the
     // attempt's entry, its current primitives, and the stencil's two time levels
     macro_rules! prim_stencil_fields {
-        () => {{
+        ($tiles:ident) => {{
             let empty = || -> Vec<Vec<&Field<f64, D, Mem>>> { (0..held.n_root).map(|_| Vec::new()).collect() };
             let (mut entry, mut now, mut old, mut new) = (empty(), empty(), empty(), empty());
-            for (k, h) in tiles.iter().enumerate() {
+            for (k, h) in $tiles.iter().enumerate() {
                 let id = held.root_ids[k].0 as usize;
                 now[id] = PrimStencil::components(&h.levels[0].state.fields.prim);
                 if let Some(e) = h.prim_entry() {
@@ -943,10 +763,10 @@ where
     }
     // the refined tiles' stencil fields at both time levels, per root tile
     macro_rules! stencil_fields {
-        () => {{
+        ($tiles:ident) => {{
             let mut old: Vec<Vec<&Field<f64, D, Mem>>> = (0..held.n_root).map(|_| Vec::new()).collect();
             let mut new: Vec<Vec<&Field<f64, D, Mem>>> = (0..held.n_root).map(|_| Vec::new()).collect();
-            for (k, h) in tiles.iter().enumerate() {
+            for (k, h) in $tiles.iter().enumerate() {
                 if let Some(stencil) = h.face_stencil() {
                     old[held.root_ids[k].0 as usize] = stencil.old.iter().collect();
                     new[held.root_ids[k].0 as usize] = stencil.new.iter().collect();
@@ -955,137 +775,19 @@ where
             (old, new)
         }};
     }
-    // the fine post-tail point: the fine state and, with it, the EMF contributions of the
-    // substep and, at the last substep, the corrected staggered faces on the cuts; every
-    // contributing slab is then cleared and every landed unit folded in substep order
-    macro_rules! fine_tail_point {
-        ($sub:expr, $step:expr, $attempt:expr) => {{
-            let point = ExchangePoint::Fine { substep: $sub as u8, point: FinePoint::PostTail };
-            let fields = fine_fields!();
-            let emf_fields = emf_fields!();
-            let face_fields = face_fields!();
-            let mut parts = vec![PlanPart { plan: &plans.fine, fields: &fields, devices: held.fine_devices, fault: None, dst_fields: None }];
-            if let Some(emf) = plans.emf.as_ref() {
-                parts.push(PlanPart { plan: emf, fields: &emf_fields, devices: held.root_devices, fault: None, dst_fields: None });
-            }
-            if let Some(faces) = plans.faces.as_ref() {
-                parts.push(PlanPart { plan: faces, fields: &face_fields, devices: held.root_devices, fault: None, dst_fields: None });
-            }
-            exchange_point_plans(&parts, transport, fabric, point, $step, $attempt, deadline, &mut timing.exchange)
-                .map_err(|e| fail(fabric, e.into()))?;
-            for &k in &refined {
-                let h = &tiles[k];
-                with_device(fine_dev(k), || h.fill_physical_ghosts(1));
-            }
-            if plans.emf.is_some() {
-                for (k, h) in tiles.iter().enumerate() {
-                    if let Some(Some(reg)) = h.emf_registers.first() {
-                        with_device(root_dev(k), || {
-                            reg.zero_contributions();
-                            reg.fold_inboxes();
-                        });
-                    }
-                }
-            }
-        }};
-    }
-    // the fine stage point: the fine state and, with it, the flux contributions of the
-    // stage; every contributing face is then cleared for the next stage and every landed
-    // unit folded into its receiving face, in the order the register's owner accumulates
-    macro_rules! fine_stage_point {
-        ($sub:expr, $stage:expr, $step:expr, $attempt:expr) => {{
-            let point = ExchangePoint::Fine { substep: $sub as u8, point: FinePoint::Stage($stage as u8) };
-            let fields = fine_fields!();
-            let flux_fields = flux_fields!();
-            // the last fine stage also gathers the level-2 parent face stencils of a nested run
-            let nested_stencil = plans.nested.first().and_then(|n| n.stencil.as_ref()).filter(|_| $stage + 1 == nstages);
-            let (old_src, new_src, old_dst, new_dst) = if nested_stencil.is_some() {
-                nested_stencil_lists!(2)
-            } else {
-                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
-            };
-            // and the level-2 parent prim stencils: level 1's cells at the substep's start and after
-            // its stages
-            let nested_prim = plans.nested.first().and_then(|n| n.prim_stencil.as_ref()).filter(|_| $stage + 1 == nstages);
-            let [prim_entry, prim_now, prim_old, prim_new] = if nested_prim.is_some() {
-                nested_prim_stencil_lists(tiles, held, 2)
-            } else {
-                std::array::from_fn(|_| Vec::new())
-            };
-            let mut parts = vec![PlanPart { plan: &plans.fine, fields: &fields, devices: held.fine_devices, fault: None, dst_fields: None }];
-            if let Some((old, new)) = nested_stencil {
-                parts.push(PlanPart { plan: old, fields: &old_src, devices: held.fine_devices, fault: None, dst_fields: Some(&old_dst) });
-                parts.push(PlanPart { plan: new, fields: &new_src, devices: held.fine_devices, fault: None, dst_fields: Some(&new_dst) });
-            }
-            if let Some((old, new)) = nested_prim {
-                parts.push(PlanPart { plan: old, fields: &prim_entry, devices: held.fine_devices, fault: None, dst_fields: Some(&prim_old) });
-                parts.push(PlanPart { plan: new, fields: &prim_now, devices: held.fine_devices, fault: None, dst_fields: Some(&prim_new) });
-            }
-            if let Some(flux) = plans.flux.as_ref() {
-                let fault = cfg.contribution_fault.and_then(|(at_step, at_sub, at_stage, fault)| {
-                    ($attempt == 0 && (at_step, at_sub, at_stage) == ($step, $sub as u8, $stage)).then_some(fault)
-                });
-                parts.push(PlanPart { plan: flux, fields: &flux_fields, devices: held.root_devices, fault, dst_fields: None });
-            }
-            exchange_point_plans(&parts, transport, fabric, point, $step, $attempt, deadline, &mut timing.exchange)
-                .map_err(|e| fail(fabric, e.into()))?;
-            for &k in &refined {
-                let h = &tiles[k];
-                with_device(fine_dev(k), || h.fill_physical_ghosts(1));
-            }
-            if nested_stencil.is_some() {
-                for h in tiles.iter() {
-                    h.mark_face_stencil_filled_of(2);
-                }
-            }
-            if nested_prim.is_some() {
-                for h in tiles.iter() {
-                    h.mark_prim_stencil_filled_of(2);
-                }
-            }
-            if plans.flux.is_some() {
-                for (k, h) in tiles.iter().enumerate() {
-                    if h.has_flux_register(0) {
-                        with_device(root_dev(k), || {
-                            h.flux_registers[0].zero_contributions();
-                            h.flux_registers[0].fold_inboxes();
-                        });
-                    }
-                }
-            }
-        }};
-    }
     // the shared faces of both levels in one audit phase
     macro_rules! audit_levels {
         ($point:expr, $step:expr, $attempt:expr) => {{
             if plans.root.has_audits() || plans.fine.has_audits() || plans.nested.iter().any(|p| p.state.has_audits()) {
-                let root_lists = root_fields!();
-                let fine_lists = fine_fields!();
-                let nested_lists: Vec<_> = (2..depth).map(|level| level_fields!(level, plan_fields)).collect();
+                let root_lists = root_fields!(tiles);
+                let fine_lists = fine_fields!(tiles);
+                let nested_lists: Vec<_> = (2..depth).map(|level| level_fields!(tiles, level, plan_fields)).collect();
                 let mut audits: Vec<(&PlanExchange<'_, D>, &dyn symbi_sim::plan_exchange::TileFields<f64, D, Mem>)> = vec![(&plans.root, &root_lists), (&plans.fine, &fine_lists)];
                 for (i, nested) in plans.nested.iter().enumerate() {
                     audits.push((&nested.state, &nested_lists[i]));
                 }
                 drain_held::<Mem>(held);
                 let cost = audit_plans(&audits, fabric, $point, $step, $attempt, deadline)
-                    .map_err(|e| match e {
-                        AuditError::Fabric(e) => fail(fabric, WorkerError::Fabric(e)),
-                        AuditError::Mismatch(m) => fail(fabric, WorkerError::Interface(m)),
-                    })?;
-                report.audits += 1;
-                report.audit_cost.faces += cost.faces;
-                report.audit_cost.wire_bytes += cost.wire_bytes;
-                report.audit_cost.elapsed += cost.elapsed;
-            }
-        }};
-    }
-    macro_rules! audit {
-        ($plan:expr, $fields:expr, $point:expr, $step:expr, $attempt:expr) => {{
-            if $plan.has_audits() {
-                let fields = $fields;
-                drain_held::<Mem>(held);
-                let cost = $plan
-                    .audit_at(&fields, fabric, $point, $step, $attempt, deadline)
                     .map_err(|e| match e {
                         AuditError::Fabric(e) => fail(fabric, WorkerError::Fabric(e)),
                         AuditError::Mismatch(m) => fail(fabric, WorkerError::Interface(m)),
@@ -1116,18 +818,18 @@ where
         {
             let mut checks: Vec<Result<(), String>> = Vec::new();
             if let Some((old, new)) = plans.stencil.as_ref() {
-                let (stencil_old, stencil_new) = stencil_fields!();
+                let (stencil_old, stencil_new) = stencil_fields!(tiles);
                 checks.push(old.check_destinations(&stencil_old));
                 checks.push(new.check_destinations(&stencil_new));
             }
             if let Some((old, new)) = plans.prim_stencil.as_ref() {
-                let (_, _, stencil_old, stencil_new) = prim_stencil_fields!();
+                let (_, _, stencil_old, stencil_new) = prim_stencil_fields!(tiles);
                 checks.push(old.check_destinations(&stencil_old));
                 checks.push(new.check_destinations(&stencil_new));
             }
             for (i, nested) in plans.nested.iter().enumerate() {
                 if let Some((old, new)) = nested.stencil.as_ref() {
-                    let (_, _, old_dst, new_dst) = nested_stencil_lists!(i + 2);
+                    let (_, _, old_dst, new_dst) = nested_stencil_lists!(tiles, i + 2);
                     checks.push(old.check_destinations(&old_dst));
                     checks.push(new.check_destinations(&new_dst));
                 }
@@ -1149,7 +851,7 @@ where
             tiles.iter().enumerate().map(|(k, h)| with_device(root_dev(k), || h.fill_seed_ghosts(0))).collect()
         };
         {
-            let prims = root_fields!();
+            let prims = root_fields!(tiles);
             let cons = seed_fields!();
             let parts = [
                 PlanPart { plan: &plans.root, fields: &prims, devices: held.root_devices, fault: None, dst_fields: None },
@@ -1198,8 +900,8 @@ where
                         held.level_ids(level - 1)[k].map(|id| (k, with_device(held.level_devices(level - 1)[id.0 as usize], || h.fill_seed_ghosts(level - 1))))
                     })
                     .collect();
-                let parent_state = level_fields!(level - 1, plan_fields);
-                let parent = level_fields!(level - 1, plan_cons_fields);
+                let parent_state = level_fields!(tiles, level - 1, plan_fields);
+                let parent = level_fields!(tiles, level - 1, plan_cons_fields);
                 let state_plan = if level == 2 { &plans.fine } else { &plans.nested[level - 3].state };
                 let parts = [
                     PlanPart { plan: state_plan, fields: &parent_state, devices: held.level_devices(level - 1), fault: None, dst_fields: None },
@@ -1244,8 +946,8 @@ where
             // the primed root across its cuts, and into every refined tile's level-1 prim stencil at
             // both time levels
             {
-                let prims = root_fields!();
-                let (_, now, stencil_old, stencil_new) = prim_stencil_fields!();
+                let prims = root_fields!(tiles);
+                let (_, now, stencil_old, stencil_new) = prim_stencil_fields!(tiles);
                 let mut parts = vec![PlanPart { plan: &plans.root, fields: &prims, devices: held.root_devices, fault: None, dst_fields: None }];
                 if let Some((old, new)) = plans.prim_stencil.as_ref() {
                     parts.push(PlanPart { plan: old, fields: &now, devices: held.root_devices, fault: None, dst_fields: Some(&stencil_old) });
@@ -1269,7 +971,7 @@ where
                         with_device(root_dev(k), || h.reprime_level(level, gas && !cfg.restart));
                     }
                 }
-                let state = level_fields!(level, plan_fields);
+                let state = level_fields!(tiles, level, plan_fields);
                 let state_plan = if level == 1 { &plans.fine } else { &plans.nested[level - 2].state };
                 let devices = held.level_devices(level);
                 let child = plans.nested.get(level - 1).and_then(|n| n.prim_stencil.as_ref());
@@ -1328,15 +1030,8 @@ where
         Ok(ControlFlow::Break(())) => return Ok(report),
         Err(e) => return Err(fail(fabric, e)),
     }
-    // the cap bounds the root iteration itself, a resumed run's checkpointed iterations included
-    let end = symbi_sim::driver::MarchEnd { time: base.t_final, max_steps: base.max_steps };
-    while let Some(remaining) = end.remaining(report.time, tiles[0].levels[0].state.iteration) {
-        // the entry of this step: the time the march stands at and the steps this launch accepted
-        let (t, iter) = (report.time, report.steps);
-        // the global timestep: the minimum root cfl over the held hierarchies, then over the
-        // workers, consumed as the coordinator's bits
-        // every level's raw candidate is judged before the user clamp, which would replace a
-        // NaN with the cap
+
+    let candidates = |tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>], iter| {
         // every held tile's levels in root units, tile by tile, each candidate named by its tile
         // and level
         let mut origin: Vec<(usize, usize)> = Vec::new();
@@ -1349,11 +1044,317 @@ where
             }
         }
         let max_dt = tiles[0].levels[0].state.max_dt;
-        let site = |index: usize| {
+        let site = move |index: usize| {
             let (k, ll) = origin[index];
             format!("level {ll} of tile {:?}", held.root_ids[k])
         };
-        let Some(dt) = report.agree_step(candidates, max_dt, remaining, fabric, base, &mut timing, site)? else { break };
+        (candidates, max_dt, site)
+    };
+    let advance = |tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+                   fabric: &mut Fabric<L>,
+                   timing: &mut WorkerTiming,
+                   report: &mut WorkerReport,
+                   dt: f64| {
+        macro_rules! root_point {
+            ($point:expr, $step:expr, $attempt:expr) => {{
+                let fields = root_fields!(tiles);
+                let part = PlanPart { plan: &plans.root, fields: &fields, devices: held.root_devices, fault: None, dst_fields: None };
+                exchange_point_plans(&[part], transport, fabric, $point, $step, $attempt, deadline, &mut timing.exchange)
+                    .map_err(|e| fail(fabric, e.into()))?;
+                for (k, h) in tiles.iter().enumerate() {
+                    with_device(root_dev(k), || h.levels[0].kernels.ghost_fill(&h.levels[0].state));
+                }
+            }};
+        }
+        macro_rules! fine_point {
+            ($point:expr, $step:expr, $attempt:expr) => {{
+                let fields = fine_fields!(tiles);
+                let part = PlanPart { plan: &plans.fine, fields: &fields, devices: held.fine_devices, fault: None, dst_fields: None };
+                exchange_point_plans(&[part], transport, fabric, $point, $step, $attempt, deadline, &mut timing.exchange)
+                    .map_err(|e| fail(fabric, e.into()))?;
+                for &k in &refined {
+                    let h = &tiles[k];
+                    with_device(fine_dev(k), || h.fill_physical_ghosts(1));
+                }
+            }};
+        }
+        // the finest level's primitives recovered, then its halos across the cuts at `$point` and its
+        // physical fill, as the single hierarchy rebuilds after a split operator
+        macro_rules! slip_rebuild {
+            ($point:expr, $step:expr, $attempt:expr) => {{
+                for &k in &slip_holders {
+                    let level = &tiles[k].levels[slip_level];
+                    with_device(root_dev(k), || level.kernels.c2p(&level.state));
+                }
+                let fields = level_fields!(tiles, slip_level, plan_fields);
+                let part = PlanPart { plan: slip_plan!(), fields: &fields, devices: held.level_devices(slip_level), fault: None, dst_fields: None };
+                exchange_point_plans(&[part], transport, fabric, $point, $step, $attempt, deadline, &mut timing.exchange)
+                    .map_err(|e| fail(fabric, e.into()))?;
+                for &k in &slip_holders {
+                    let h = &tiles[k];
+                    with_device(root_dev(k), || h.fill_physical_ghosts(slip_level));
+                }
+            }};
+        }
+        // the material drain of half `$half` on the finest level at the whole level's Alfven stiffness
+        // (a maximum over every worker's tiles of it), then the rebuild
+        macro_rules! slip_drain {
+            ($dt:expr, $half:expr, $step:expr, $attempt:expr) => {{
+                let ids = held.level_ids(slip_level);
+                let local: Vec<(u64, u64)> = slip_holders
+                    .iter()
+                    .map(|&k| (ids[k].expect("a holder holds the level").0 as u64, symbi_sim::state::local_c_a2_max(&tiles[k].levels[slip_level].state).to_bits()))
+                    .collect();
+                let assembled = fabric.assemble_windowed(held.level_tiles(slip_level) as u64, &local, deadline).map_err(|e| fail(fabric, e.into()))?;
+                let mut c_a2 = 0.0_f64;
+                for (tile, bits) in assembled.iter().enumerate() {
+                    if *bits == symbi_fabric::ABSENT {
+                        return Err(fail(fabric, WorkerError::Numerics(format!("no worker supplied level {slip_level} tile {tile}'s Alfven stiffness"))));
+                    }
+                    c_a2 = c_a2.max(f64::from_bits(*bits));
+                }
+                for &k in &slip_holders {
+                    let level = &tiles[k].levels[slip_level];
+                    if let Some(im) = level.state.immersed.as_ref() {
+                        im.set_c_a2_override(c_a2);
+                    }
+                    with_device(root_dev(k), || level.kernels.penalize(&level.state, $dt));
+                }
+                slip_rebuild!(ExchangePoint::SlipDrain { half: $half }, $step, $attempt);
+            }};
+        }
+        // the slip midpoint of half `$half` over every worker's tiles of the finest level in lockstep,
+        // a worker holding none of them joining every exchange and sum; its heat booked once, by the
+        // owner of the level's first tile. evaluates to whether the solve converged
+        macro_rules! slip_mid {
+            ($dt:expr, $half:expr, $step:expr, $attempt:expr) => {{
+                let level_ids = held.level_ids(slip_level);
+                let ids: Vec<TileId> = slip_holders.iter().map(|&k| level_ids[k].expect("a holder holds the level")).collect();
+                let books = slip_plan!().placement().owner_of(TileId(0)) == fabric.me();
+                let converged = {
+                    let stores: Vec<&FieldStore<D, DOF, Mem, f64>> = slip_holders.iter().map(|&k| &*tiles[k].levels[slip_level].state).collect();
+                    let (reference, kernels) = match slip_holders.first() {
+                        Some(&k) => (&*tiles[k].levels[slip_level].state, &tiles[k].levels[slip_level].kernels),
+                        None => (&*tiles[0].levels[0].state, &tiles[0].levels[0].kernels),
+                    };
+                    let cuts = symbi_sim::worker::WorkerSlipCuts::new(
+                        slip_plan!(),
+                        plans.slip_shared.as_ref().expect("a slip run carries its shared-face plan"),
+                        plans.slip_cells.as_ref().expect("a slip run carries its cell plan"),
+                        &ids,
+                        held.level_devices(slip_level),
+                        transport,
+                        &mut *fabric,
+                        $half,
+                        $step,
+                        $attempt,
+                        deadline,
+                    );
+                    let converged = kernels.magnetic_slip_step_tiles(&stores, reference, $dt, &cuts, books);
+                    timing.exchange += cuts.finish()?;
+                    converged
+                };
+                if converged {
+                    slip_rebuild!(ExchangePoint::SlipRebuild { half: $half }, $step, $attempt);
+                }
+                converged
+            }};
+        }
+        // every tile's covered coarser cells take the finest state, then every coarser level's halos
+        // cross the cuts and its physical ghosts fill
+        macro_rules! slip_sync {
+            ($half:expr, $step:expr, $attempt:expr) => {{
+                for (k, h) in tiles.iter().enumerate() {
+                    with_device(root_dev(k), || h.sync_all_fine_to_coarse());
+                }
+                let root = root_fields!(tiles);
+                let coarser: Vec<Vec<Vec<&Field<f64, D, Mem>>>> = (1..slip_level).map(|level| level_fields!(tiles, level, plan_fields)).collect();
+                let mut parts = vec![PlanPart { plan: &plans.root, fields: &root, devices: held.root_devices, fault: None, dst_fields: None }];
+                for (i, level) in (1..slip_level).enumerate() {
+                    let plan = if level == 1 { &plans.fine } else { &plans.nested[level - 2].state };
+                    parts.push(PlanPart { plan, fields: &coarser[i], devices: held.level_devices(level), fault: None, dst_fields: None });
+                }
+                exchange_point_plans(&parts, transport, fabric, ExchangePoint::SlipSync { half: $half }, $step, $attempt, deadline, &mut timing.exchange)
+                    .map_err(|e| fail(fabric, e.into()))?;
+                for (k, h) in tiles.iter().enumerate() {
+                    with_device(root_dev(k), || {
+                        h.levels[0].kernels.ghost_fill(&h.levels[0].state);
+                        for level in 1..slip_level.min(h.levels.len()) {
+                            h.fill_physical_ghosts(level);
+                        }
+                    });
+                }
+            }};
+        }
+        // the register slabs of the contributions plan, per root tile: a tile without a
+        // register lists nothing, since the plan references none of its slots
+        macro_rules! flux_fields {
+            () => {{
+                let mut lists: Vec<Vec<&Field<f64, D, Mem>>> = (0..held.n_root).map(|_| Vec::new()).collect();
+                for (k, h) in tiles.iter().enumerate() {
+                    if h.has_flux_register(0) {
+                        lists[held.root_ids[k].0 as usize] = h.flux_registers[0].plan_fields(&h.levels[0].state.fields.cons.den);
+                    }
+                }
+                lists
+            }};
+        }
+        // the EMF slabs of the contributions plan and the staggered faces of the replacement
+        // plan, per root tile
+        macro_rules! emf_fields {
+            () => {{
+                let mut lists: Vec<Vec<&Field<f64, D, Mem>>> = (0..held.n_root).map(|_| Vec::new()).collect();
+                for (k, h) in tiles.iter().enumerate() {
+                    if let Some(Some(reg)) = h.emf_registers.first() {
+                        lists[held.root_ids[k].0 as usize] = reg.plan_fields(&h.levels[0].state.fields.cons.den);
+                    }
+                }
+                lists
+            }};
+        }
+        macro_rules! face_fields {
+            () => {{
+                let mut lists: Vec<Vec<&Field<f64, D, Mem>>> = (0..held.n_root).map(|_| Vec::new()).collect();
+                for (k, h) in tiles.iter().enumerate() {
+                    if let Some(mhd) = h.levels[0].state.fields.mhd.as_ref() {
+                        lists[held.root_ids[k].0 as usize] = mhd.bface.b.iter().collect();
+                    }
+                }
+                lists
+            }};
+        }
+        // the root faces at the attempt's entry, per root tile, the old-time stencil source
+        macro_rules! entry_fields {
+            () => {{
+                let mut lists: Vec<Vec<&Field<f64, D, Mem>>> = (0..held.n_root).map(|_| Vec::new()).collect();
+                for (k, h) in tiles.iter().enumerate() {
+                    if let Some(entry) = h.face_entry() {
+                        lists[held.root_ids[k].0 as usize] = entry.iter().collect();
+                    }
+                }
+                lists
+            }};
+        }
+        // the fine post-tail point: the fine state and, with it, the EMF contributions of the
+        // substep and, at the last substep, the corrected staggered faces on the cuts; every
+        // contributing slab is then cleared and every landed unit folded in substep order
+        macro_rules! fine_tail_point {
+            ($sub:expr, $step:expr, $attempt:expr) => {{
+                let point = ExchangePoint::Fine { substep: $sub as u8, point: FinePoint::PostTail };
+                let fields = fine_fields!(tiles);
+                let emf_fields = emf_fields!();
+                let face_fields = face_fields!();
+                let mut parts = vec![PlanPart { plan: &plans.fine, fields: &fields, devices: held.fine_devices, fault: None, dst_fields: None }];
+                if let Some(emf) = plans.emf.as_ref() {
+                    parts.push(PlanPart { plan: emf, fields: &emf_fields, devices: held.root_devices, fault: None, dst_fields: None });
+                }
+                if let Some(faces) = plans.faces.as_ref() {
+                    parts.push(PlanPart { plan: faces, fields: &face_fields, devices: held.root_devices, fault: None, dst_fields: None });
+                }
+                exchange_point_plans(&parts, transport, fabric, point, $step, $attempt, deadline, &mut timing.exchange)
+                    .map_err(|e| fail(fabric, e.into()))?;
+                for &k in &refined {
+                    let h = &tiles[k];
+                    with_device(fine_dev(k), || h.fill_physical_ghosts(1));
+                }
+                if plans.emf.is_some() {
+                    for (k, h) in tiles.iter().enumerate() {
+                        if let Some(Some(reg)) = h.emf_registers.first() {
+                            with_device(root_dev(k), || {
+                                reg.zero_contributions();
+                                reg.fold_inboxes();
+                            });
+                        }
+                    }
+                }
+            }};
+        }
+        // the fine stage point: the fine state and, with it, the flux contributions of the
+        // stage; every contributing face is then cleared for the next stage and every landed
+        // unit folded into its receiving face, in the order the register's owner accumulates
+        macro_rules! fine_stage_point {
+            ($sub:expr, $stage:expr, $step:expr, $attempt:expr) => {{
+                let point = ExchangePoint::Fine { substep: $sub as u8, point: FinePoint::Stage($stage as u8) };
+                let fields = fine_fields!(tiles);
+                let flux_fields = flux_fields!();
+                // the last fine stage also gathers the level-2 parent face stencils of a nested run
+                let nested_stencil = plans.nested.first().and_then(|n| n.stencil.as_ref()).filter(|_| $stage + 1 == nstages);
+                let (old_src, new_src, old_dst, new_dst) = if nested_stencil.is_some() {
+                    nested_stencil_lists!(tiles, 2)
+                } else {
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                };
+                // and the level-2 parent prim stencils: level 1's cells at the substep's start and after
+                // its stages
+                let nested_prim = plans.nested.first().and_then(|n| n.prim_stencil.as_ref()).filter(|_| $stage + 1 == nstages);
+                let [prim_entry, prim_now, prim_old, prim_new] = if nested_prim.is_some() {
+                    nested_prim_stencil_lists(tiles, held, 2)
+                } else {
+                    std::array::from_fn(|_| Vec::new())
+                };
+                let mut parts = vec![PlanPart { plan: &plans.fine, fields: &fields, devices: held.fine_devices, fault: None, dst_fields: None }];
+                if let Some((old, new)) = nested_stencil {
+                    parts.push(PlanPart { plan: old, fields: &old_src, devices: held.fine_devices, fault: None, dst_fields: Some(&old_dst) });
+                    parts.push(PlanPart { plan: new, fields: &new_src, devices: held.fine_devices, fault: None, dst_fields: Some(&new_dst) });
+                }
+                if let Some((old, new)) = nested_prim {
+                    parts.push(PlanPart { plan: old, fields: &prim_entry, devices: held.fine_devices, fault: None, dst_fields: Some(&prim_old) });
+                    parts.push(PlanPart { plan: new, fields: &prim_now, devices: held.fine_devices, fault: None, dst_fields: Some(&prim_new) });
+                }
+                if let Some(flux) = plans.flux.as_ref() {
+                    let fault = cfg.contribution_fault.and_then(|(at_step, at_sub, at_stage, fault)| {
+                        ($attempt == 0 && (at_step, at_sub, at_stage) == ($step, $sub as u8, $stage)).then_some(fault)
+                    });
+                    parts.push(PlanPart { plan: flux, fields: &flux_fields, devices: held.root_devices, fault, dst_fields: None });
+                }
+                exchange_point_plans(&parts, transport, fabric, point, $step, $attempt, deadline, &mut timing.exchange)
+                    .map_err(|e| fail(fabric, e.into()))?;
+                for &k in &refined {
+                    let h = &tiles[k];
+                    with_device(fine_dev(k), || h.fill_physical_ghosts(1));
+                }
+                if nested_stencil.is_some() {
+                    for h in tiles.iter() {
+                        h.mark_face_stencil_filled_of(2);
+                    }
+                }
+                if nested_prim.is_some() {
+                    for h in tiles.iter() {
+                        h.mark_prim_stencil_filled_of(2);
+                    }
+                }
+                if plans.flux.is_some() {
+                    for (k, h) in tiles.iter().enumerate() {
+                        if h.has_flux_register(0) {
+                            with_device(root_dev(k), || {
+                                h.flux_registers[0].zero_contributions();
+                                h.flux_registers[0].fold_inboxes();
+                            });
+                        }
+                    }
+                }
+            }};
+        }
+        macro_rules! audit {
+            ($plan:expr, $fields:expr, $point:expr, $step:expr, $attempt:expr) => {{
+                if $plan.has_audits() {
+                    let fields = $fields;
+                    drain_held::<Mem>(held);
+                    let cost = $plan
+                        .audit_at(&fields, fabric, $point, $step, $attempt, deadline)
+                        .map_err(|e| match e {
+                            AuditError::Fabric(e) => fail(fabric, WorkerError::Fabric(e)),
+                            AuditError::Mismatch(m) => fail(fabric, WorkerError::Interface(m)),
+                        })?;
+                    report.audits += 1;
+                    report.audit_cost.faces += cost.faces;
+                    report.audit_cost.wire_bytes += cost.wire_bytes;
+                    report.audit_cost.elapsed += cost.elapsed;
+                }
+            }};
+        }
+
+        let (t, iter) = (report.time, report.steps);
         // the root step from its candidate, the agreed timestep after its final-time clamp and
         // caps, through the shared step transaction; the attempt's mechanics answer it from this
         // scope, beside the plans and exchange points they drive
@@ -1427,7 +1428,7 @@ where
                             transport,
                             fabric: &mut *fabric,
                             deadline,
-                            timing: &mut timing,
+                            timing,
                             injected,
                             forced: attempt == 0 && base.injection.reject_at.contains(&(iter, ii)),
                             receipt_starts: vec![0; n],
@@ -1446,10 +1447,10 @@ where
                             // the last root stage point also gathers every refined tile's parent face
                             // stencil at both time levels, the faces final for the fine subcycle
                             let (old, new) = plans.stencil.as_ref().unwrap();
-                            let prims = root_fields!();
+                            let prims = root_fields!(tiles);
                             let entry = entry_fields!();
                             let faces = face_fields!();
-                            let (stencil_old, stencil_new) = stencil_fields!();
+                            let (stencil_old, stencil_new) = stencil_fields!(tiles);
                             let parts = [
                                 PlanPart { plan: &plans.root, fields: &prims, devices: held.root_devices, fault: None, dst_fields: None },
                                 PlanPart { plan: old, fields: &entry, devices: held.root_devices, fault: None, dst_fields: Some(&stencil_old) },
@@ -1468,8 +1469,8 @@ where
                             // stencil at both time levels: the donated cells at the attempt's entry and
                             // the owners' primitives after the stages
                             let (old, new) = plans.prim_stencil.as_ref().unwrap();
-                            let prims = root_fields!();
-                            let (entry, now, stencil_old, stencil_new) = prim_stencil_fields!();
+                            let prims = root_fields!(tiles);
+                            let (entry, now, stencil_old, stencil_new) = prim_stencil_fields!(tiles);
                             let parts = [
                                 PlanPart { plan: &plans.root, fields: &prims, devices: held.root_devices, fault: None, dst_fields: None },
                                 PlanPart { plan: old, fields: &entry, devices: held.root_devices, fault: None, dst_fields: Some(&stencil_old) },
@@ -1487,7 +1488,7 @@ where
                             root_point!(ExchangePoint::Stage(ii as u8), iter, attempt);
                         }
                         if base.audit_every_point {
-                            audit!(plans.root, root_fields!(), ExchangePoint::Audit(AuditAt::Stage(ii as u8)), iter, attempt);
+                            audit!(plans.root, root_fields!(tiles), ExchangePoint::Audit(AuditAt::Stage(ii as u8)), iter, attempt);
                         }
                     }
                     if !rejected {
@@ -1584,7 +1585,7 @@ where
                                     transport,
                                     fabric: &mut *fabric,
                                     deadline,
-                                    timing: &mut timing,
+                                    timing,
                                     injected,
                                     forced: false,
                                     receipt_starts: vec![0; refined.len()],
@@ -1601,7 +1602,7 @@ where
                                 }
                                 fine_stage_point!(sub, jj, iter, attempt);
                                 if base.audit_every_point {
-                                    audit!(plans.fine, fine_fields!(), ExchangePoint::Fine { substep: sub as u8, point: FinePoint::Audit(jj as u8) }, iter, attempt);
+                                    audit!(plans.fine, fine_fields!(tiles), ExchangePoint::Fine { substep: sub as u8, point: FinePoint::Audit(jj as u8) }, iter, attempt);
                                 }
                             }
                             if let Some(atlas) = discrete_atlas {
@@ -1625,7 +1626,7 @@ where
                                     .map_err(|e| fail(fabric, e.into()))?;
                                 }
                                 let nested = NestedStep { held, plans, transport, deadline, nstages, depth, audit_every: base.audit_every_point, step: iter, attempt, atlas: atlas.as_ref(), discrete: discrete_atlas.is_some(), nested_contribution_fault: cfg.nested_contribution_fault };
-                                if nested_subcycle(tiles, &nested, fabric, &mut timing, &mut report, 2, sub as u32, fine_dt)? {
+                                if nested_subcycle(tiles, &nested, fabric, timing, report, 2, sub as u32, fine_dt)? {
                                     rejected = true;
                                     break 'subcycle;
                                 }
@@ -1633,7 +1634,7 @@ where
                                 restrict_with_bands(tiles, held, plans, 1, sub as u32, alpha, iter, attempt, transport, fabric, deadline, &mut timing.exchange)
                                     .map_err(|e| fail(fabric, e.into()))?;
                                 {
-                                    let fine = fine_fields!();
+                                    let fine = fine_fields!(tiles);
                                     let part = PlanPart { plan: &plans.fine, fields: &fine, devices: held.fine_devices, fault: None, dst_fields: None };
                                     exchange_point_plans(&[part], transport, fabric, ExchangePoint::NestedRestrict { level: 1, path: sub as u32 }, iter, attempt, deadline, &mut timing.exchange)
                                         .map_err(|e| fail(fabric, e.into()))?;
@@ -1665,7 +1666,7 @@ where
                                     retry |= with_device(fine_dev(k), || tiles[k].level_step_tail(1, fine_dt, alpha));
                                 }
                             }
-                            if vote_retry(fabric, retry, deadline, &mut timing)? {
+                            if vote_retry(fabric, retry, deadline, timing)? {
                                 rejected = true;
                                 break 'subcycle;
                             }
@@ -1696,7 +1697,7 @@ where
                             }
                             fine_tail_point!(sub, iter, attempt);
                             if base.audit_every_point {
-                                audit!(plans.fine, fine_fields!(), ExchangePoint::Fine { substep: sub as u8, point: FinePoint::AuditTail }, iter, attempt);
+                                audit!(plans.fine, fine_fields!(tiles), ExchangePoint::Fine { substep: sub as u8, point: FinePoint::AuditTail }, iter, attempt);
                             }
                         }
                     }
@@ -1728,7 +1729,7 @@ where
                         }
                         root_point!(ExchangePoint::Restrict, iter, attempt);
                         if base.audit_every_point {
-                            audit!(plans.root, root_fields!(), ExchangePoint::Audit(AuditAt::Restrict), iter, attempt);
+                            audit!(plans.root, root_fields!(tiles), ExchangePoint::Audit(AuditAt::Restrict), iter, attempt);
                         }
                         // the root's continuous tracers advance over the root step after the fine subcycle
                         // and its restriction, cross to the tiles holding their cells, and the held
@@ -1808,9 +1809,9 @@ where
                         h.restore_retry_sidecars(&sidecars[k]);
                     }
                     {
-                        let prims = root_fields!();
-                        let fine = fine_fields!();
-                        let nested: Vec<_> = (2..depth).map(|level| level_fields!(level, plan_fields)).collect();
+                        let prims = root_fields!(tiles);
+                        let fine = fine_fields!(tiles);
+                        let nested: Vec<_> = (2..depth).map(|level| level_fields!(tiles, level, plan_fields)).collect();
                         let mut parts = vec![
                             PlanPart { plan: &plans.root, fields: &prims, devices: held.root_devices, fault: None, dst_fields: None },
                             PlanPart { plan: &plans.fine, fields: &fine, devices: held.fine_devices, fault: None, dst_fields: None },
@@ -1827,7 +1828,7 @@ where
                         }
                     }
                     if base.audit_every_point {
-                        audit!(plans.root, root_fields!(), ExchangePoint::Audit(AuditAt::Rollback), iter, attempt);
+                        audit!(plans.root, root_fields!(tiles), ExchangePoint::Audit(AuditAt::Rollback), iter, attempt);
                     }
                     attempt += 1;
                     Ok(AttemptReply::Done)
@@ -1844,7 +1845,7 @@ where
         });
         let step = take_root_step(&mut scoped, &guard, dt, t)?;
         drop(scoped);
-        let Some(dt) = report.accepted_timestep(step, fabric, base)? else { break };
+        let Some(dt) = report.accepted_timestep(step, fabric, base)? else { return Ok(None) };
         // the continuous tracers onto the finest level holding them, once per accepted root step
         if continuous {
             relocate_continuous_to_finest(tiles, held, atlas.as_ref().unwrap(), depth, fabric, deadline).map_err(|e| fail(fabric, e.into()))?;
@@ -1868,28 +1869,37 @@ where
                 h.levels[0].state.store.record_census(now, 0, &total);
             }
         }
-        report.accept(dt);
-        let iter = report.steps;
-        if cfg.perturb_fine_face_after == Some(iter) {
-            drain_held::<Mem>(held);
-            perturb_fine_face(tiles);
-        }
-        if let Some((at, which, ordinal)) = cfg.clock_fault {
-            if at == iter {
-                if let Some(h) = tiles.iter_mut().filter(|h| h.levels.len() > 1).nth(ordinal) {
-                    let st = &mut h.levels[1].state;
-                    match which {
-                        ClockField::Time => st.time = f64::from_bits(st.time.to_bits() + 1),
-                        ClockField::Dt => st.dt = f64::from_bits(st.dt.to_bits() + 1),
-                        ClockField::Iteration => st.iteration += 1,
+        Ok(Some(dt))
+    };
+    report.march(
+        tiles,
+        fabric,
+        base,
+        &mut timing,
+        |tiles| tiles[0].levels[0].state.iteration,
+        candidates,
+        advance,
+        |report, tiles, fabric, timing| {
+            let iter = report.steps;
+            if cfg.perturb_fine_face_after == Some(iter) {
+                drain_held::<Mem>(held);
+                perturb_fine_face(tiles);
+            }
+            if let Some((at, which, ordinal)) = cfg.clock_fault {
+                if at == iter {
+                    if let Some(h) = tiles.iter_mut().filter(|h| h.levels.len() > 1).nth(ordinal) {
+                        let st = &mut h.levels[1].state;
+                        match which {
+                            ClockField::Time => st.time = f64::from_bits(st.time.to_bits() + 1),
+                            ClockField::Dt => st.dt = f64::from_bits(st.dt.to_bits() + 1),
+                            ClockField::Iteration => st.iteration += 1,
+                        }
                     }
                 }
             }
-        }
-        if report.observe(fabric, &mut timing, |iter, time, fabric| on_step(iter, time, &*tiles, fabric))?.is_break() {
-            break;
-        }
-    }
+            report.observe(fabric, timing, |iter, time, fabric| on_step(iter, time, tiles, fabric))
+        },
+    )?;
     report.finish(timing, march_start, plans.root.placement().workers, fabric, &guard_scope);
     Ok(report)
 }

@@ -630,7 +630,25 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
     let checkpoint_path = std::env::var("W_CKPT_PATH").unwrap_or_default();
     let extras = Metadata::new();
     fofc_reset_stats();
-    let report = evolve_refined_worker(&mut tiles, &held, &plans, &LocalCopy, &mut fabric, &cfg, None, |_| Ok(()), |accepted, _, tiles, fabric| {
+    let stop = env_u64("W_OBSERVER_STOP");
+    let refuse = env_u64("W_OBSERVER_REFUSE");
+    let mut observed = 0;
+    let report = evolve_refined_worker(&mut tiles, &held, &plans, &LocalCopy, &mut fabric, &cfg, None, |_| Ok(()), |accepted, time, tiles, fabric| {
+        if stop.is_some() || refuse.is_some() {
+            assert_eq!(accepted, observed);
+            observed += 1;
+            for tile in tiles {
+                let root = &tile.levels[0].state;
+                assert_eq!(root.iteration, accepted);
+                assert_eq!(root.time.to_bits(), time.to_bits());
+            }
+            if refuse == Some(accepted) && me == WorkerId(1) {
+                return Err(WorkerError::Refused(format!("refined observer refused step {accepted}")));
+            }
+            if stop == Some(accepted) {
+                return Ok(ControlFlow::Break(()));
+            }
+        }
         if checkpoint_after == Some(accepted) {
             let req = CheckpointRequest {
                 path: &checkpoint_path,
@@ -648,6 +666,12 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
         }
         Ok(ControlFlow::Continue(()))
     })?;
+    if let Some(last) = stop {
+        assert_eq!(observed, last + 1);
+        assert_eq!(report.steps, last);
+        assert_eq!(report.dt_sequence.len() as u64, last);
+        assert_eq!(report.time.to_bits(), tiles[0].levels[0].state.time.to_bits());
+    }
     fabric.finish(TRANSFER_DEADLINE)?;
     let mut records = Vec::new();
     for (&flat, h) in mine.iter().zip(&tiles) {
@@ -1032,6 +1056,53 @@ fn assert_rejection_matches_capped_control(test: &str, arm: &Arm, rejecting: Vec
     for (w, (a, b)) in rejecting.iter().zip(&clean).enumerate() {
         assert!(a.records == b.records, "{label}: worker {w} holds other records than in the clean control");
     }
+}
+
+/// the fine owner retries the last observed step. its peers hold only root tiles.
+/// the observer sees the seed and each accepted clock once on all three workers.
+#[test]
+fn refined_observers_can_stop_at_entry_or_after_a_fine_retry() {
+    if in_worker_role() {
+        worker_main();
+    }
+    let test = "refined_observers_can_stop_at_entry_or_after_a_fine_retry";
+    let arm = no_fine_on_two_workers();
+    let stopped = run_arm(test, "entry", &arm, &[("W_OBSERVER_STOP", "0".into())]);
+    assert_all_ok(&stopped, "entry");
+    for worker in stopped {
+        let report = worker.report.unwrap();
+        assert_eq!((report.steps, report.rejections, report.time), (0, 0, 0));
+        assert!(report.dts.is_empty());
+    }
+
+    assert!(arm.steps > 4);
+    let stopped = run_arm(test, "stop", &arm, &[
+        ("W_OBSERVER_STOP", "4".into()),
+        ("W_REJECT_FINE_WORKER", "1".into()),
+        ("W_REJECT_FINE", "3,1,1".into()),
+    ]);
+    assert_rejection_matches_capped_control(test, &arm.with_steps(4), stopped, 3, "stop after retry");
+}
+
+/// the fine owner's observer fails while the other worker enters the next collective.
+#[test]
+fn a_refined_observer_error_aborts_the_peer_before_publication() {
+    if in_worker_role() {
+        worker_main();
+    }
+    let test = "a_refined_observer_error_aborts_the_peer_before_publication";
+    let mut arm = no_fine_on_two_workers();
+    arm.owner = vec![0, 0, 1, 1, 0, 0];
+    assert!(arm.steps > 3);
+    let failed = run_arm(test, "refused", &arm, &[("W_OBSERVER_REFUSE", "3".into())]);
+    assert_eq!(failed.len(), 2);
+    for worker in &failed {
+        assert_eq!(worker.code, Some(2), "{}", worker.stderr);
+        assert!(worker.report.is_none() && worker.records.is_empty());
+    }
+    let cause = "refined observer refused step 3";
+    assert!(failed[1].stderr.contains(cause), "{}", failed[1].stderr);
+    assert!(failed[0].stderr.contains(cause), "{}", failed[0].stderr);
 }
 
 /// worker 1 rejects the last stage of step 3 on the root; every worker rolls the step back

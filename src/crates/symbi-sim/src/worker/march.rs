@@ -80,6 +80,42 @@ pub fn entry_timestep(
 }
 
 impl WorkerReport {
+    /// all workers vote on the raw candidates before agreeing on a capped timestep.
+    /// the root iteration includes checkpointed steps. injections and observers count
+    /// accepted steps in this launch. only a completed step publishes its retry-adjusted dt.
+    /// publication prepares the local view, then calls `observe` for timing and peer aborts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn march<L: Link, Tile, Site: FnOnce(usize) -> String>(
+        &mut self,
+        tiles: &mut [Tile],
+        fabric: &mut Fabric<L>,
+        cfg: &WorkerConfig,
+        timing: &mut WorkerTiming,
+        root_iteration: impl Fn(&[Tile]) -> u64,
+        candidates: impl Fn(&[Tile], u64) -> (Vec<f64>, f64, Site),
+        mut advance: impl FnMut(&mut [Tile], &mut Fabric<L>, &mut WorkerTiming, &mut Self, f64) -> Result<Option<f64>, WorkerError>,
+        mut publish: impl FnMut(&Self, &mut [Tile], &mut Fabric<L>, &mut WorkerTiming) -> Result<ControlFlow<()>, WorkerError>,
+    ) -> Result<(), WorkerError> {
+        let end = symbi_march::MarchEnd {
+            time: cfg.t_final,
+            max_steps: cfg.max_steps,
+        };
+        while let Some(remaining) = end.remaining(self.time, root_iteration(tiles)) {
+            let (raw, max_dt, site) = candidates(tiles, self.steps);
+            let Some(dt) = self.agree_step(raw, max_dt, remaining, fabric, cfg, timing, site)? else {
+                break;
+            };
+            let Some(accepted) = advance(tiles, fabric, timing, self, dt)? else {
+                break;
+            };
+            self.accept(accepted);
+            if publish(self, tiles, fabric, timing)?.is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// each worker records a halt at the same entry when any candidate is invalid.
     #[allow(clippy::too_many_arguments)]
     pub fn agree_step<L: Link>(
@@ -158,8 +194,6 @@ pub(super) fn shared_stores<'a, const D: usize, const DOF: usize, M: MemorySpace
     stores.iter().map(|store| &**store).collect()
 }
 
-/// the root iteration includes checkpointed steps. the report counts accepted
-/// steps in this launch, which also index injections and observer calls.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn march_flat<const D: usize, const DOF: usize, M, Sc, K, L>(
     tiles: &[TileId],
@@ -171,7 +205,7 @@ pub(super) fn march_flat<const D: usize, const DOF: usize, M, Sc, K, L>(
     report: &mut WorkerReport,
     timing: &mut WorkerTiming,
     mut on_step: impl FnMut(u64, f64, &[&FieldStore<D, DOF, M, Sc>], &mut Fabric<L>) -> Result<ControlFlow<()>, WorkerError>,
-    mut advance: impl FnMut(
+    advance: impl FnMut(
         &mut [&mut FieldStore<D, DOF, M, Sc>],
         &mut Fabric<L>,
         &mut WorkerTiming,
@@ -185,36 +219,97 @@ where
     K: KernelSet<D, DOF, M, Sc>,
     L: Link,
 {
-    let end = symbi_march::MarchEnd {
-        time: cfg.t_final,
-        max_steps: cfg.max_steps,
-    };
-    while let Some(remaining) = end.remaining(report.time, stores[0].iteration) {
-        let candidates = (0..stores.len())
-            .map(|kk| {
-                let candidate = with_device(devices[tiles[kk].0 as usize], || kernels[kk].cfl(&*stores[kk]));
-                if kk == 0 && cfg.injection.invalid_cfl_at == Some(report.steps) {
-                    f64::NAN
-                } else {
-                    candidate
-                }
-            })
-            .collect();
-        let site = |index: usize| format!("tile {:?}", tiles[index]);
-        let Some(dt) = report.agree_step(candidates, stores[0].max_dt, remaining, fabric, cfg, timing, site)? else {
-            break;
-        };
-        let Some(dt) = advance(stores, fabric, timing, report, dt)? else {
-            break;
-        };
-        let held = shared_stores(stores);
-        report.accept(dt);
-        if report
-            .observe(fabric, timing, |iter, time, fabric| on_step(iter, time, &held, fabric))?
-            .is_break()
-        {
-            break;
+    report.march(
+        stores,
+        fabric,
+        cfg,
+        timing,
+        |stores| stores[0].iteration,
+        |stores, iter| {
+            let candidates = (0..stores.len())
+                .map(|kk| {
+                    let candidate = with_device(devices[tiles[kk].0 as usize], || kernels[kk].cfl(&*stores[kk]));
+                    if kk == 0 && cfg.injection.invalid_cfl_at == Some(iter) {
+                        f64::NAN
+                    } else {
+                        candidate
+                    }
+                })
+                .collect();
+            let site = move |index: usize| format!("tile {:?}", tiles[index]);
+            (candidates, stores[0].max_dt, site)
+        },
+        advance,
+        |report, stores, fabric, timing| {
+            let held = shared_stores(stores);
+            report.observe(fabric, timing, |iter, time, fabric| on_step(iter, time, &held, fabric))
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Timestepping;
+    use crate::substrate_seam::RegimeKind;
+    use symbi_fabric::{Loopback, SessionId};
+
+    /// a resumed worker accepts a shorter retry, then either hits its absolute
+    /// iteration cap or votes down an invalid candidate before the minimum.
+    #[test]
+    fn only_an_accepted_step_reaches_the_observer_and_advances_the_clock() {
+        for cap in [12, 13] {
+            let cfg = WorkerConfig {
+                regime: RegimeKind::Newtonian,
+                timestepping: Timestepping::Rk2,
+                start_time: 0.5,
+                t_final: 1.0,
+                max_steps: cap,
+                deadline: Duration::from_secs(1),
+                injection: Injection::default(),
+                audit_every_point: false,
+            };
+            let mut fabric = Fabric::new(Loopback::new(), WorkerId(0), SessionId(1), 1, 1, &[], vec![vec![0]]);
+            let mut report = WorkerReport::entering(cfg.start_time);
+            let mut iterations = [11];
+            let mut observed = Vec::new();
+            report.march(
+                &mut iterations,
+                &mut fabric,
+                &cfg,
+                &mut WorkerTiming::default(),
+                |tiles| tiles[0],
+                |_, iter| {
+                    let second = match iter {
+                        0 => 0.25,
+                        1 => f64::NAN,
+                        _ => panic!("advanced past the invalid candidate"),
+                    };
+                    (vec![0.5, second], 1.0, |index| format!("candidate {index}"))
+                },
+                |tiles, _, _, report, dt| {
+                    assert_eq!((report.steps, tiles[0], dt), (0, 11, 0.25));
+                    tiles[0] += 1;
+                    Ok(Some(dt / 2.0))
+                },
+                |report, tiles, _, _| {
+                    observed.push((report.steps, tiles[0], report.time));
+                    Ok(ControlFlow::Continue(()))
+                },
+            ).unwrap();
+            assert_eq!(observed, [(1, 12, 0.625)]);
+            assert_eq!(report.dt_sequence, [0.125]);
+            assert_eq!((report.steps, report.time, iterations), (1, 0.625, [12]));
+            // a valid step consumes a validity vote and a minimum. a refused step
+            // consumes only its validity vote. the next collective gives their count.
+            let votes = fabric.begin_collective(OpKind::Any, 0).unwrap();
+            if cap == 12 {
+                assert!(report.halt.is_none());
+                assert_eq!(votes, 2);
+            } else {
+                assert!(report.halt.unwrap().contains("candidate 1 at iter 1"));
+                assert_eq!(votes, 3);
+            }
         }
     }
-    Ok(())
 }
