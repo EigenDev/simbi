@@ -8,14 +8,15 @@
 // =============================================================================
 
 use symbi::prelude::{DefaultMemory, SimDefaultGeneric};
-use symbi::sim::decomp::Partition;
+use super::build::FlatWorker;
+use super::placement::FlatLayout;
 use symbi_hydro::regime::Regime;
 use symbi_seed::rows::OwnedRows;
 
 use super::{DEADLINE, agree_devices, closing_snapshot, connection, end_launch, records, worker_config};
 
 use crate::{
-    AgreedSeed, LaunchFault, WorkerLaunch, attach_configured_censuses, checkpoint,
+    AgreedSeed, attach_configured_censuses, checkpoint,
     cut_trace_requested, tracers,
 };
 use crate::bodies::samples;
@@ -23,28 +24,16 @@ use crate::checkpoint::{
     CheckpointCadence, checkpoint_name, checkpoint_time_width, checkpoint_write_error,
     checkpoint_writers, metadata,
 };
-use crate::config::Config;
 use crate::report::DecomposedReporter;
 use crate::run::{announce_retry_guard, retry_exclusion_of, retry_guard_of, step_cap_reached};
-use crate::run::layout::{boundaries_nd, decomposed_grid, polar_seam};
+use crate::run::layout::{boundaries_nd, decomposed_grid};
 
 /// the fabric session of one worker over its built tiles, whatever the regime: the
 /// rendezvous under the session credential, the worker loop with the coordinator-written
 /// checkpoints at the linear cadence, and the final checkpoint before the session ends.
 /// worker 0 reports through the decomposed table.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn worker_session<R, G, E, K, const D: usize, const DOF: usize>(
-    cfg: &Config,
-    launch: &WorkerLaunch,
-    fault: LaunchFault,
-    drained: std::time::Duration,
-    built: std::time::Duration,
-    partition: &Partition<D>,
-    placement: symbi_sim::atlas::Placement,
-    topology: &symbi::sim::decomp::Topology<D>,
-    me: symbi_fabric::WorkerId,
-    mine: &[usize],
-    offsets: &[[isize; D]],
+    worker: FlatWorker<'_, D>,
     mut tiles: Vec<(SimDefaultGeneric<R, D, DOF, G, E>, K)>,
     seed_target: Option<&dyn Fn(&SimDefaultGeneric<R, D, DOF, G, E>)>,
     perturb_over_target: Option<&dyn Fn(&mut SimDefaultGeneric<R, D, DOF, G, E>) -> Result<(), String>>,
@@ -69,16 +58,24 @@ where
     use symbi_sim::substrate_seam::RegimeKind;
     use symbi_sim::worker::WorkerError;
 
-    let n: [usize; D] = std::array::from_fn(|ax| cfg.n_cells[ax]);
+    let FlatWorker { cfg, launch, fault, drained, build_clock, layout, .. } = worker;
+    let FlatLayout { ref partition, ref topology, placement, me, ref mine, offsets, .. } = layout;
+    let mine = mine.as_slice();
+    let n = layout.whole.cells;
     let total: usize = n.iter().product();
     let counts = partition.counts();
     let ng = tiles[0].0.geom.ng;
     let grid = decomposed_grid::<D>(cfg, ng);
+    for ((sim, _), &flat) in tiles.iter_mut().zip(mine) {
+        crate::run::pin_run_clock(sim, cfg);
+        sim.geom.whole_span = Some(grid.interior_span(&sim.geom, offsets[flat]));
+    }
+    let built = build_clock.elapsed();
     let identity = PhysicsIdentity::of(&tiles[0].0);
     let tile_ids: Vec<TileId> = mine.iter().map(|&f| TileId(f as u32)).collect();
     let my_offsets: Vec<[isize; D]> = mine.iter().map(|&f| offsets[f]).collect();
     let schema = plan_schema(&*tiles[0].0);
-    let seam = polar_seam::<D>(&cfg.coord_system, &boundaries_nd::<D>(&cfg.boundaries), topology, partition.counts(), |az, i| partition.tile_range(az, i).1);
+    let seam = layout.seam.clone();
     let plan_clock = std::time::Instant::now();
     let plan = ExchangePlan::compile_with_seam(partition, topology, &schema, ng, seam).map_err(|e| e.to_string())?;
     let plan_compiled = plan_clock.elapsed();
@@ -110,7 +107,7 @@ where
     let continuous_traced = cfg.n_tracers > 0 && tracers::configured_ito_order(cfg)?.is_some();
     let coefficient_plan = if continuous_traced {
         let schema = (0..3 * D).fold(symbi_sim::atlas::FieldSchema::new(), |schema, ii| schema.cell(&format!("ito_coefficient_{ii}")));
-        let seam = polar_seam::<D>(&cfg.coord_system, &boundaries_nd::<D>(&cfg.boundaries), topology, partition.counts(), |az, i| partition.tile_range(az, i).1);
+        let seam = layout.seam.clone();
         Some(ExchangePlan::compile_with_seam(partition, topology, &schema, ng, seam).map_err(|e| e.to_string())?)
     } else {
         None
@@ -124,7 +121,7 @@ where
     let slip_plans = if slipping {
         let shared = symbi_sim::atlas::ExchangePlan::shared_faces(partition, topology, ng).map_err(|e| e.to_string())?;
         let schema = symbi_sim::atlas::FieldSchema::new().cell("slip");
-        let seam = polar_seam::<D>(&cfg.coord_system, &boundaries_nd::<D>(&cfg.boundaries), topology, partition.counts(), |az, i| partition.tile_range(az, i).1);
+        let seam = layout.seam.clone();
         let cells = ExchangePlan::compile_with_seam(partition, topology, &schema, ng, seam).map_err(|e| e.to_string())?;
         Some((shared, cells))
     } else {

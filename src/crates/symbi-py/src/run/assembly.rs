@@ -425,7 +425,7 @@ macro_rules! magnetized_state {
         let bufs: &[Vec<f64>] = $bufs;
         let owned: Option<&OwnedRows> = $owned;
         let flat: usize = $flat;
-        let whole: &WholeGrid<$d> = $whole;
+        let whole: &symbi_sim::placement::WholeGrid<$d> = $whole;
         let tile: &symbi_sim::placement::PlacedTile<$d> = $tile;
         type State = symbi::sim::state::SimStateGeneric<$regime_ty, $d, 3, $geom_ty, EosSelect<$sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, $sc>;
         let n: [usize; $d] = whole.cells;
@@ -459,10 +459,7 @@ macro_rules! magnetized_state {
             .set_initial_indexed(|idx, _x| {
                 // the cell's row: from the rows of this tile's own cells, or from the whole
                 // grid's rows at the cell's global index
-                let row: &[f64] = match owned {
-                    Some(held) => held.row::<$d>(flat, &idx),
-                    None => &prims[global_lin(&tile_lo, &idx, &n)],
-                };
+                let row = symbi_seed::rows::tile_row(owned, prims, flat, &tile_lo, &idx, &n);
                 // gridded components seed the true cell B (the face average) so the conserved
                 // state carries every magnetic term from step zero. seeding a zero cell B instead
                 // drops the relativistic momentum's B^2 v - (v.B) B block, and the stage-1
@@ -504,7 +501,7 @@ macro_rules! gas_tile {
         let prims: &[Vec<f64>] = $prims;
         let owned: Option<&OwnedRows> = $owned;
         let flat: usize = $flat;
-        let whole: &WholeGrid<$d> = $whole;
+        let whole: &symbi_sim::placement::WholeGrid<$d> = $whole;
         let tile: &symbi_sim::placement::PlacedTile<$d> = $tile;
         type State = symbi::sim::state::SimStateGeneric<$regime, $d, $d, $geom_ty, EosSelect<$sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, $sc>;
         let n: [usize; $d] = whole.cells;
@@ -529,15 +526,12 @@ macro_rules! gas_tile {
             .allocate()
             .map_err(|e| format!("allocate failed: {e:?}"))?
             .set_initial_indexed(|idx, _x| {
-                let row: &[f64] = match owned {
-                    Some(held) => held.row::<$d>(flat, &idx),
-                    None => &prims[global_lin(&tile_lo, &idx, &n)],
-                };
+                let row = symbi_seed::rows::tile_row(owned, prims, flat, &tile_lo, &idx, &n);
                 Prim::adiabatic(Density(row[0] as $sc), Tensor::new(std::array::from_fn(|comp| row[1 + comp] as $sc)), Pressure(row[1 + $d] as $sc))
             })
             .build();
         // the dye of a dyed run, each cell's concentration read at its global index
-        check_whole_grid_dye(&cfg.chi_ic, total)?;
+        $crate::check_whole_grid_dye(&cfg.chi_ic, total)?;
         let sim = assembly::with_tile_dye!(sim, cfg, tile_lo, n, flat);
         let settings = kernels::KernelSettings::of(cfg, <$regime as Regime<$sc, $d>>::SPEC);
         let kernels = kernels::gas_kernels(sim.substrate(), &settings, kernels::LevelRole::Root)?;
@@ -561,7 +555,7 @@ macro_rules! isothermal_plane_tile {
         let prims: &[Vec<f64>] = $prims;
         let owned: Option<&OwnedRows> = $owned;
         let flat: usize = $flat;
-        let whole: &WholeGrid<2> = $whole;
+        let whole: &symbi_sim::placement::WholeGrid<2> = $whole;
         let tile: &symbi_sim::placement::PlacedTile<2> = $tile;
         type State = symbi::sim::state::SimStateGeneric<IsoNewtonian, 2, 2, $geom_ty, Isothermal<$sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, $sc>;
         let n: [usize; 2] = whole.cells;
@@ -586,10 +580,7 @@ macro_rules! isothermal_plane_tile {
             .allocate()
             .map_err(|e| format!("allocate failed: {e:?}"))?
             .set_initial_indexed(|idx, _x| {
-                let row: &[f64] = match owned {
-                    Some(held) => held.row::<2>(flat, &idx),
-                    None => &prims[global_lin(&tile_lo, &idx, &n)],
-                };
+                let row = symbi_seed::rows::tile_row(owned, prims, flat, &tile_lo, &idx, &n);
                 PrimG::<$sc, 2, IsoModel>::isothermal(Density(row[0] as $sc), Tensor::new([row[1] as $sc, row[2] as $sc]))
             })
             .build();

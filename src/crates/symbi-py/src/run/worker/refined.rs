@@ -29,7 +29,7 @@ use symbi_sim::placement::{PlacedTile, WholeGrid};
 use super::refined_session::refined_session;
 
 use crate::{
-    LaunchFault, WorkerLaunch, bodies, check_whole_grid_dye, magnetic_components, seed_tile_dye,
+    LaunchFault, WorkerLaunch, bodies, magnetic_components, seed_tile_dye,
     tracers,
 };
 use crate::config::Config;
@@ -43,7 +43,6 @@ use crate::run::layout;
 pub(super) struct RefinedLayout<const D: usize> {
     pub(super) n: [usize; D],
     pub(super) partition: symbi::sim::decomp::Partition<D>,
-    pub(super) owner: Vec<symbi_fabric::WorkerId>,
     pub(super) placement: symbi_sim::atlas::Placement,
     pub(super) me: symbi_fabric::WorkerId,
     pub(super) mine: Vec<usize>,
@@ -51,35 +50,13 @@ pub(super) struct RefinedLayout<const D: usize> {
 }
 
 fn refined_layout<const D: usize>(cfg: &Config, launch: &WorkerLaunch, cells: usize) -> Result<RefinedLayout<D>, String> {
-    use symbi_fabric::WorkerId;
-    use symbi_sim::atlas::{Placement, TileId};
-    let n: [usize; D] = std::array::from_fn(|ax| cfg.n_cells[ax]);
-    let total: usize = n.iter().product();
-    if cells != total {
-        return Err(format!("prim_gen yielded {cells} cells, expected {total}"));
-    }
-    check_whole_grid_dye(&cfg.chi_ic, total)?;
+    let n = super::placement::root_shape::<D>(cfg, Some(cells))?;
     let partition = layout::tile_partition(n, cfg)?;
-    let n_root = partition.n_tiles();
-    if launch.owner.len() != n_root {
-        return Err(format!("the owner map names {} tiles; the partition has {n_root}", launch.owner.len()));
-    }
-    let owner: Vec<WorkerId> = launch.owner.iter().map(|&w| WorkerId(w as u32)).collect();
-    let placement = Placement::new(launch.workers as u32, owner.clone())?;
-    let me = WorkerId(launch.worker as u32);
-    let mine: Vec<usize> = (0..n_root).filter(|&f| placement.owner_of(TileId(f as u32)) == me).collect();
-    if mine.is_empty() {
-        return Err(format!("worker {} holds no tile", launch.worker));
-    }
+    let (placement, me, mine) = launch.held_tiles(partition.n_tiles())?;
     let patch = layout::launch_patch::<D>(cfg)?;
-    Ok(RefinedLayout { n, partition, owner, placement, me, mine, patch })
+    Ok(RefinedLayout { n, partition, placement, me, mine, patch })
 }
 
-/// one held root tile's hierarchy, the tile at its own origin so the levels index the parent's
-/// absolute cells from it: the patch clipped to the tile with the whole patch beside it (a patch
-/// face on a cut as a contributing register face), or the receiving register of the shell beside
-/// the patch; a magnetized tile carries the step-entry faces its neighbors' parent face stencils
-/// gather, and a refined one the stencil itself
 /// a refined worker's share of the discrete population: the population seeds once from the whole
 /// seeded hierarchy, built from `whole` with the levels' kernels, as the single hierarchy seeds its
 /// own, and the held tiles keep the records their cells own
@@ -122,6 +99,11 @@ where
     Ok(())
 }
 
+/// one held root tile's hierarchy, the tile at its own origin so the levels index the parent's
+/// absolute cells from it: the patch clipped to the tile with the whole patch beside it (a patch
+/// face on a cut as a contributing register face), or the receiving register of the shell beside
+/// the patch; a magnetized tile carries the step-entry faces its neighbors' parent face stencils
+/// gather, and a refined one the stencil itself
 fn refined_tile<R, const D: usize, const DOF: usize, M, E, K>(
     cfg: &Config,
     layout: &RefinedLayout<D>,

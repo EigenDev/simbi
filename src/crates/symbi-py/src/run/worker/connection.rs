@@ -91,19 +91,7 @@ mod tests {
     use symbi_sim::atlas::{ExchangePlan, FieldSchema, Placement};
     use symbi_sim::phase_table::PhaseTable;
 
-    fn launch() -> WorkerLaunch {
-        WorkerLaunch {
-            worker: 1,
-            workers: 2,
-            owner: vec![1, 0],
-            rendezvous: "workers.addr".into(),
-            credential: 37,
-            bind: "127.0.0.1".into(),
-            advertise: "compute-1".into(),
-            staging_cells: 0,
-            config_digest: 53,
-        }
-    }
+    use super::super::test_launch as launch;
 
     fn plan(rows: usize, element: Element) -> ExchangePlan<2> {
         let partition = Partition::uniform([16, rows], [2, 1]).unwrap();

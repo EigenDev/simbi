@@ -10,6 +10,7 @@
 pub(super) mod build;
 mod connection;
 mod grid_session;
+mod placement;
 mod records;
 mod refined;
 mod refined_session;
@@ -24,6 +25,21 @@ use crate::{LaunchFault, WorkerLaunch};
 use crate::checkpoint::{CheckpointOutcome, checkpoint_name, checkpoint_status_tag};
 use crate::config::Config;
 use crate::report::DecomposedReporter;
+
+#[cfg(test)]
+fn test_launch() -> WorkerLaunch {
+    WorkerLaunch {
+        worker: 1,
+        workers: 2,
+        owner: vec![1, 0],
+        rendezvous: "workers.addr".into(),
+        credential: 37,
+        bind: "127.0.0.1".into(),
+        advertise: "compute-1".into(),
+        staging_cells: 0,
+        config_digest: 53,
+    }
+}
 
 const DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
 

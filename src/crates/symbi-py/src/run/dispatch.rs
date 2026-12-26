@@ -35,7 +35,6 @@ use symbi_hydro::state::PrimG;
 use symbi_seed::global_lin;
 use symbi_seed::magnetic::{cell_field, cell_magnetic, face_avg_cell_b, tile_face_buffer};
 use symbi_seed::rows::{OwnedRows, tile_magnetic};
-use symbi_sim::placement::WholeGrid;
 
 use single::single_precision_run;
 use super::seed_run_state;

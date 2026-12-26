@@ -8,17 +8,17 @@
 // =============================================================================
 
 use symbi::prelude::{DefaultMemory, KernelSet};
-use symbi::sim::decomp::Partition;
+use super::build::FlatWorker;
+use super::placement::FlatLayout;
 use symbi_hydro::regime::Regime;
 
 use super::{DEADLINE, agree_devices, closing_snapshot, connection, end_launch, records, worker_config};
 
-use crate::{LaunchFault, WorkerLaunch, attach_configured_censuses, checkpoint};
+use crate::{attach_configured_censuses, checkpoint};
 use crate::checkpoint::{
     CheckpointCadence, checkpoint_name, checkpoint_time_width, checkpoint_write_error,
     checkpoint_writers, metadata, restart,
 };
-use crate::config::Config;
 use crate::report::DecomposedReporter;
 use crate::run::{retry_exclusion_of, retry_guard_of, step_cap_reached};
 use crate::run::layout::decomposed_grid;
@@ -28,19 +28,8 @@ use crate::run::layout::decomposed_grid;
 /// resumed checkpoint checked on every held tile and then loaded, the grid worker march with the
 /// run's checkpoints written through the coordinator in the fields' precision, and the state a
 /// halted march leaves published as crashed
-#[allow(clippy::too_many_arguments)]
 pub(super) fn grid_worker_session<R, G, E, K, Sc, const D: usize, const DOF: usize>(
-    cfg: &Config,
-    launch: &WorkerLaunch,
-    fault: LaunchFault,
-    drained: std::time::Duration,
-    built: std::time::Duration,
-    partition: &Partition<D>,
-    placement: symbi_sim::atlas::Placement,
-    topology: &symbi::sim::decomp::Topology<D>,
-    me: symbi_fabric::WorkerId,
-    mine: &[usize],
-    offsets: &[[isize; D]],
+    worker: FlatWorker<'_, D>,
     mut tiles: Vec<(symbi::sim::state::SimStateGeneric<R, D, DOF, G, E, symbi::symbi_xpu::DefaultSpace, DefaultMemory, Sc>, K)>,
 ) -> Result<(), String>
 where
@@ -63,6 +52,10 @@ where
     use symbi_sim::worker::WorkerError;
     type Store<const D: usize, const DOF: usize, Sc> = symbi_sim::state::FieldStore<D, DOF, DefaultMemory, Sc>;
 
+    let FlatWorker { cfg, launch, fault, drained, build_clock, layout, .. } = worker;
+    let FlatLayout { ref partition, ref topology, placement, me, ref mine, offsets, .. } = layout;
+    let mine = mine.as_slice();
+    let built = build_clock.elapsed();
     // the conservation receipts are booked from double-precision fields
     symbi_sim::conservation_ledger::declare_absent("a launched run of the grid worker march; these receipts are booked on double-precision fields");
     let total: usize = cfg.n_cells[..D].iter().product();

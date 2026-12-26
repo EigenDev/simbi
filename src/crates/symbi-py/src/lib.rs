@@ -381,9 +381,7 @@ fn owned_tile_boxes(cfg: &Config, launch: &WorkerLaunch) -> Result<Vec<(usize, V
     fn boxes<const D: usize>(cfg: &Config, launch: &WorkerLaunch) -> Result<Vec<(usize, Vec<usize>, Vec<usize>)>, String> {
         let n: [usize; D] = std::array::from_fn(|ax| cfg.n_cells[ax]);
         let partition = tile_partition(n, cfg)?;
-        if launch.owner.len() != partition.n_tiles() {
-            return Err(format!("the owner map names {} tiles; the partition has {}", launch.owner.len(), partition.n_tiles()));
-        }
+        launch.check_tile_count(partition.n_tiles())?;
         let counts = partition.counts();
         Ok((0..partition.n_tiles())
             .filter(|&flat| launch.owner[flat] == launch.worker)

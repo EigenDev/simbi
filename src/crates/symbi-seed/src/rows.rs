@@ -104,6 +104,22 @@ impl OwnedRows {
     }
 }
 
+/// the primitive row at a tile-local interior index. held rows use local
+/// coordinates, whole-grid rows include the tile's offset on each axis.
+pub fn tile_row<'a, const D: usize>(
+    owned: Option<&'a OwnedRows>,
+    prims: &'a [Vec<f64>],
+    flat: usize,
+    tile_lo: &[usize; D],
+    idx: &[isize; D],
+    n: &[usize; D],
+) -> &'a [f64] {
+    match owned {
+        Some(held) => held.row(flat, idx),
+        None => &prims[global_lin(tile_lo, idx, n)],
+    }
+}
+
 /// the three magnetic components over one tile of `m` cells whose first cell sits at
 /// `tile_lo` on the whole grid of `n` cells, each end to end with axis 0 fastest over the
 /// tile's own points: the values the worker evaluated for the tile, or the tile's part of
@@ -129,8 +145,21 @@ pub fn tile_magnetic<'a, const D: usize>(
 #[cfg(test)]
 mod owned_row_tests {
     use super::super::walked;
-    use super::{OwnedRows, tile_magnetic};
+    use super::{OwnedRows, tile_magnetic, tile_row};
     use std::borrow::Cow;
+
+    #[test]
+    fn interior_row_uses_the_frame_of_its_storage() {
+        let prims: Vec<_> = (0..35).map(|ii| vec![ii as f64, -1.0]).collect();
+        let mut held = OwnedRows::default();
+        held.hold_rows(7, &[3, 2], 2, (0..12).map(f64::from).collect()).unwrap();
+        let standing = OwnedRows::standing(vec![3.5, 4.5]);
+        // local cell (1, 1) is row 4 on the tile and row 24 at (3, 3) on the grid.
+        let row = |owned| tile_row(owned, &prims, 7, &[2, 2], &[1, 1], &[7, 5]);
+        assert_eq!(row(None), &[24.0, -1.0]);
+        assert_eq!(row(Some(&held)), &[8.0, 9.0]);
+        assert_eq!(row(Some(&standing)), &[3.5, 4.5]);
+    }
 
     /// the tiles one worker holds, each as (whole-grid tile number, cells per axis)
     type Held<const D: usize> = &'static [(usize, [usize; D])];

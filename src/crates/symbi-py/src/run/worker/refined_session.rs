@@ -79,7 +79,8 @@ where
             return Err(format!("{what} with mesh refinement is outside the distributed first release"));
         }
     }
-    let RefinedLayout { n, partition, owner, placement, me, mine, patch } = layout;
+    let RefinedLayout { n, partition, placement, me, mine, patch } = layout;
+    let owner = &placement.owner;
     let (n, patch, me) = (*n, *patch, *me);
     if fault.injection.time_exchange_at.is_some() {
         return Err("SIMBI_FABRIC_INJECT: a hold acts on the halo exchange of a flat launch".into());

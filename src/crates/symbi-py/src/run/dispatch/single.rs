@@ -21,10 +21,9 @@ use symbi_hydro::state::PrimG;
 use symbi_seed::global_lin;
 use symbi_seed::magnetic::{cell_field, face_avg_cell_b};
 use symbi_seed::rows::{OwnedRows, tile_magnetic};
-use symbi_sim::placement::WholeGrid;
 
 use crate::{
-    check_whole_grid_dye, magnetic_components, seed_tile_dye, single_precision_row_refusal,
+    magnetic_components, seed_tile_dye, single_precision_row_refusal,
 };
 use crate::config::Config;
 use crate::kernels;
