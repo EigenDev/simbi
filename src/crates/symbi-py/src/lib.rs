@@ -24,6 +24,7 @@ mod checkpoint;
 mod config;
 mod digest;
 mod kernels;
+mod poynting;
 mod parse;
 mod report;
 mod run;
@@ -2414,6 +2415,7 @@ fn validate_precision(cfg: &Config) -> Result<(), String> {
 /// the configuration checks every entry point applies before draining the initial state; the
 /// single-process entry adds its device request on top
 fn validate_config_checks(cfg: &Config) -> Result<(), String> {
+    poynting::check_restart(cfg)?;
     // the cartesian constrained-transport curl reads one uniform width per axis; on a mapped axis
     // the staggered field would evolve on the uniform lattice while the gas moves on the mapped one
     let spacings = [&cfg.x1_spacing, &cfg.x2_spacing, &cfg.x3_spacing];
@@ -2676,7 +2678,7 @@ fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // one physics and silently getting another. the front end checks its
     // non-default knobs against this list before running; a knob absent here
     // refuses with "rebuild the extension" instead of running the wrong physics.
-    m.add("FEATURES", vec!["eos", "reconstruction", "ppm_flatten"])?;
+    m.add("FEATURES", vec!["eos", "reconstruction", "ppm_flatten", "ct_energy_transport"])?;
     afterglow::register(m)?;
     Ok(())
 }
@@ -3531,6 +3533,7 @@ fn launch_worker(
     cfg.n_gpus = params.owner.len();
     cfg.decompose = cuts;
     // the layout, not the config's device count, sets the tiles; each worker runs on the host
+    cfg.poynting_energy_flux = false;
     validate_config_checks(&cfg).map_err(PyValueError::new_err)?;
     // a run outside the scope of the run, of the tiled march or of the launch is refused here,
     // under the name those checks give it after the seed, with no row of the initial state

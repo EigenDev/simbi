@@ -176,7 +176,7 @@ pub(super) fn parse_config(dict: &Bound<'_, PyDict>) -> PyResult<Config> {
         _ => Vec::new(),
     };
 
-    Ok(Config {
+    let mut cfg = Config {
         // the problem class name (preserve case); blank if omitted.
         name: dict
             .get_item("name")
@@ -268,6 +268,7 @@ pub(super) fn parse_config(dict: &Bound<'_, PyDict>) -> PyResult<Config> {
         scale_adot: 0.0,
         solver: solver_from_str(&solver_name)?,
         solver_name,
+        poynting_energy_flux: false,
         ct_method,
         reconstruction_name: enum_str_or(dict, "reconstruction", "plm"),
         eos_name: enum_str_or(dict, "eos", "ideal"),
@@ -401,7 +402,12 @@ pub(super) fn parse_config(dict: &Bound<'_, PyDict>) -> PyResult<Config> {
         driven_exprs,
         gradient_bcs,
         custom_params,
-    })
+    };
+    cfg.poynting_energy_flux = crate::poynting::standalone(&cfg).map_err(PyValueError::new_err)?;
+    if dict.contains("poynting_energy_flux")? {
+        return Err(PyValueError::new_err("poynting_energy_flux is determined by the RMHD method"));
+    }
+    Ok(cfg)
 }
 
 /// the scale factor and its rate at the start time, sampled from the problem's callables (gil

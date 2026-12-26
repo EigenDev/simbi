@@ -65,6 +65,7 @@ pub(super) struct Config {
     pub(super) scale_adot: f64,
     pub(super) solver: Solver,
     pub(super) solver_name: String,
+    pub(super) poynting_energy_flux: bool,
     pub(super) ct_method: CtMethod,
     pub(super) reconstruction_name: String,
     pub(super) eos_name: String,

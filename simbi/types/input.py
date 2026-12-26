@@ -422,6 +422,7 @@ class Metadata:
     # the edge-EMF scheme of a magnetized run ("contact" / "uct"). empty on a run without a
     # staggered field and on checkpoints written before the attribute existed.
     ct_method: str = ""
+    poynting_energy_flux: bool = False
 
     # amr fields
     level_dts: tuple[float, ...] = ()

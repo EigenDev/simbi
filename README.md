@@ -1008,6 +1008,24 @@ There are also two dataclass boundaries you can drop into the per-face list alon
 Both methods keep div B at machine precision. The test suite checks the discrete identity
 div(curl) = 0 symbolically and includes bug-injection tests for this property.
 
+The relativistic magnetic blast uses the CT electric field for both induction
+and electromagnetic energy transport. At each stage, the solver combines
+the electric fields along the face edges with the magnetic field sampled
+by the Riemann solver. A first-order correction rebuilds the energy flux
+from the selected faces and edges. If recovery would freeze a cell, the
+driver restores the whole step and retries with a smaller timestep.
+
+SIMBI applies this rule automatically on a single unrefined, stationary
+Cartesian CPU grid in 2D or 3D, in double precision. It supports all three
+velocity and magnetic components, flat spacetime, an ideal gas with gamma
+4/3, HLLE or HLLD, PLM, RK2, and contact CT or UCT. The run must have
+undriven boundaries and no sources, diffusion or immersed bodies.
+
+The checkpoint attribute `poynting_energy_flux` records whether this rule
+was used. Other configurations retain their Riemann energy flux. Restart
+refuses a change of energy method, including a move to a driver that uses
+a different method. A missing attribute identifies the original method.
+
 **A few extras:**
 - `reconstruction` picks `PCM`, `PLM`, or [PPM from Colella & Woodward
   (1984)](https://doi.org/10.1016/0021-9991(84)90143-8). The shorthand `--order 1/2/3` pairs each one with

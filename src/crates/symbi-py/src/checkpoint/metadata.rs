@@ -80,6 +80,7 @@ pub(crate) fn checkpoint_metadata(cfg: &Config, checkpoint_index: u64) -> Metada
         // the edge EMF of a magnetized run: a scheme choice with no field of its own, so a run
         // resumed under the other scheme would continue the file's faces under a different
         // induction update. an empty string records a run without a staggered field.
+        .with("poynting_energy_flux", cfg.poynting_energy_flux)
         .with("ct_method", ct_method_name(cfg))
         // the walls that pass outflow and refuse inflow, one flag per face of the first two axes
         // (axis 0 low and high, then axis 1), so a reader names the boundary method the file evolved

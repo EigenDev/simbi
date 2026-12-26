@@ -74,6 +74,8 @@ where
             level.state.continuous_tracers = None;
         }
         hier.restore_from_checkpoint(path)?;
+        let root = &hier.levels[0];
+        root.kernels.validate_grid(&root.state, hier.levels.len() > 1)?;
         // an unrefined locally isothermal grid's closure halo, rebuilt from the interior the file
         // stores and taken by the kernels before their first pass
         if cfg.locally_isothermal && hier.levels.len() == 1 {

@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
 from simbi.simulation.results import RunResult, from_native_diagnostics
 from simbi.types.bodies import body_payload
-from simbi.types.input import BoundaryCondition
+from simbi.types.input import BoundaryCondition, Regime
 
 from simbi.types.typing import (
     GasStateFunction,
@@ -793,6 +793,8 @@ def _require_backend_features(problem: SimbiProblem, backend: ModuleType) -> Non
         required.append("reconstruction")
     if getattr(problem, "ppm_flatten_full", 0.0) > 0.0:
         required.append("ppm_flatten")
+    if getattr(problem, "regime", None) == Regime.RMHD:
+        required.append("ct_energy_transport")
     features = getattr(backend, "FEATURES", [])
     missing = [knob for knob in required if knob not in features]
     if missing:
@@ -825,8 +827,21 @@ def _configure_gpu_blocks(dimensionality: int) -> tuple[int, int, int]:
 # =============================================================================
 # main entry point
 # =============================================================================
+def _resolve_restart(problem: SimbiProblem) -> SimbiProblem:
+    from .checkpoint import merge_with_checkpoint
+
+    if not problem.checkpoint_file:
+        return problem
+    path = Path(problem.checkpoint_file)
+    if not path.exists():
+        raise FileNotFoundError(f"checkpoint not found: {path}")
+    return merge_with_checkpoint(problem, path)
+
+
 def validate_problem(problem: SimbiProblem, compute_mode: str = "cpu") -> None:
     """validate a complete run without allocating its grid or writing output."""
+    if getattr(problem, "checkpoint_file", None) and problem.regime == Regime.RMHD:
+        problem = _resolve_restart(problem)
     errors = _validate_generator(problem)
     if errors:
         raise ValueError(f"generator validation failed: {errors}")
@@ -930,14 +945,7 @@ def run(
         ...         return gen
         >>> run(Sod(bounds=[(0, 1)], ...), compute_mode="cpu")
     """
-    from .checkpoint import merge_with_checkpoint
-
-    # handle checkpoint if specified
-    if problem.checkpoint_file:
-        checkpoint_path = Path(problem.checkpoint_file)
-        if not checkpoint_path.exists():
-            raise FileNotFoundError(f"checkpoint not found: {checkpoint_path}")
-        problem = merge_with_checkpoint(problem, checkpoint_path)
+    problem = _resolve_restart(problem)
 
     # ensure data directory exists
     data_dir = Path(problem.data_directory)
@@ -1033,15 +1041,9 @@ def launch_worker(
     import sys
     import time
 
-    from .checkpoint import merge_with_checkpoint
-
     clock = time.monotonic()
     entered = time.time()
-    if problem.checkpoint_file:
-        checkpoint_path = Path(problem.checkpoint_file)
-        if not checkpoint_path.exists():
-            raise FileNotFoundError(f"checkpoint not found: {checkpoint_path}")
-        problem = merge_with_checkpoint(problem, checkpoint_path)
+    problem = _resolve_restart(problem)
     data_dir = Path(problem.data_directory)
     data_dir.mkdir(parents=True, exist_ok=True)
     exec_dict = to_execution_dict(problem)

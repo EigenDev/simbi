@@ -904,6 +904,7 @@ def read_metadata(meta_group: h5py.Group) -> Result[Metadata, str]:
                 schwarzschild_mass=float(attrs.get("schwarzschild_mass", 0.0)),
                 kerr_spin=float(attrs.get("kerr_spin", 0.0)),
                 equilibrium_target=decode_str(attrs.get("equilibrium_target", "")),
+                poynting_energy_flux=bool(attrs.get("poynting_energy_flux", False)),
                 ct_method=decode_str(attrs.get("ct_method", "")),
                 ppm_flatten_onset=(
                     float(attrs["ppm_flatten_onset"]) if "ppm_flatten_onset" in attrs else None

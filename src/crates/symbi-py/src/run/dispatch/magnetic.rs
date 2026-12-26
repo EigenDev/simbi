@@ -46,6 +46,15 @@ macro_rules! build_and_run_mhd {
         // a refined run without it, the CT method and the driven boundaries on every level
         let settings = kernels::KernelSettings::of(cfg, <$regime_ty as Regime<f64, $d>>::SPEC);
         let sub = kernels::mhd_kernels(sim.substrate(), &settings, kernels::LevelRole::Root)?;
+        let (sim, sub) = if cfg.poynting_energy_flux {
+            let mut sim = sim;
+            let sub = sub.with_poynting_energy_flux()?;
+            let domain = sim.geom.allocated.clone();
+            sim.fields.mhd.as_mut().expect("magnetic grid").alloc_poynting(&domain).map_err(|err| err.to_string())?;
+            (sim, sub)
+        } else {
+            (sim, sub)
+        };
         let mut hier = assembly::into_hierarchy!(sim, sub, cfg, $d, |s| {
             kernels::mhd_kernels(s.substrate(), &settings, kernels::LevelRole::Fine).expect("fine-level kernel set")
         });
