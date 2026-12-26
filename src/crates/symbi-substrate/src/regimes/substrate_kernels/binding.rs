@@ -19,7 +19,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use symbi_sim::state::FieldStore;
 
-use super::layout::expect_kernel;
+use symbi_exec::layout::expect_manifest;
 use super::params::ScalarBind;
 
 // ---- metadata-driven dispatch -------------------------------------
@@ -31,8 +31,6 @@ use super::params::ScalarBind;
 // the sim field. one resolver serves every regime + every geometry; the axis-role velocity
 // reorderings fall out of the recorded paths.
 
-/// parsed buffer manifest per kernel name (path, is_output), cached — the IR is a const
-/// `&str`; parse it once.
 // a kernel's resolved field bindings, split into (inputs, outputs), held in stack-backed
 // SmallVecs (16 inline; spills to heap for the ~36-wide curvilinear fused god+bcell at 3D).
 type FieldVec<'a, Sc, const D: usize, Mem> = smallvec::SmallVec<[&'a Field<Sc, D, Mem>; 16]>;
@@ -85,26 +83,8 @@ pub(crate) fn parse_manifest(ctx: &str, raw: Vec<(FieldBind, bool)>) -> Vec<(Fie
 /// `emf`) that are `Scratch` by construction — they bind positionally, so `kernel_bindings`'s
 /// `FieldRef` projection would (correctly) panic on them. this accessor preserves the slot names so
 /// the runtime can order its per-edge field bind by manifest (no hand-sequenced buffer list).
-pub(crate) fn kernel_field_binds(name: &str) -> Arc<[(FieldBind, bool)]> {
-    static CACHE: OnceLock<RwLock<HashMap<String, Arc<[(FieldBind, bool)]>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Some(b) = cache.read().unwrap().get(name) {
-        return Arc::clone(b);
-    }
-    // the parse happens outside the lock. `expect_kernel` panics on an unbaked kernel, and
-    // a panic while holding the write guard would poison this lock for the life of the
-    // process, turning one missing kernel into a failure of every later dispatch.
-    let (_, ir) = expect_kernel::<f64>(name);
-    let parsed: Arc<[(FieldBind, bool)]> = symbi_ir::kernel_bindings_from_ir(ir).into();
-    // a racing thread may have inserted first; the value is a pure function of `name`, so
-    // either copy is correct and the loser's parse is simply dropped.
-    Arc::clone(
-        cache
-            .write()
-            .unwrap()
-            .entry(name.to_string())
-            .or_insert(parsed),
-    )
+fn kernel_field_binds(name: &str) -> &'static [(FieldBind, bool)] {
+    &expect_manifest(name).fields
 }
 
 /// bind a kernel's baked manifest to sim fields through `resolve`, split into
@@ -128,7 +108,7 @@ where
     Sc: Scalar + OrderedNumeric,
     Mem: MemoryStorage,
 {
-    bind_by_binds(name, &kernel_field_binds(name), resolve)
+    bind_by_binds(name, kernel_field_binds(name), resolve)
 }
 
 /// the manifest-slice form of `bind_by_manifest`: `binds` is the kernel's
@@ -311,12 +291,9 @@ pub fn kernel_bindings(name: &str) -> Arc<[(FieldRef, bool)]> {
     if let Some(b) = cache.read().unwrap().get(name) {
         return Arc::clone(b);
     }
-    // slow path: first time this name is seen. double-checked under the write lock
-    // so two threads racing the miss don't parse twice (one inserts, the other's
-    // parse is dropped). the string -> FieldRef parse is paid once per kernel name here.
-    let (_, ir) = expect_kernel::<f64>(name);
+    // resolve before taking the write lock so a missing name leaves the cache usable.
     let parsed: Arc<[(FieldRef, bool)]> =
-        parse_manifest(name, symbi_ir::kernel_bindings_from_ir(ir)).into();
+        parse_manifest(name, kernel_field_binds(name).to_vec()).into();
     Arc::clone(
         cache
             .write()
@@ -326,48 +303,14 @@ pub fn kernel_bindings(name: &str) -> Arc<[(FieldRef, bool)]> {
     )
 }
 
-/// the type-sorted scalar manifest of a kernel, cached: each scalar param as a typed `ScalarBind`
-/// paired with its int/float sort (`true` = int), in declared order. the parameter set is a
-/// disjoint union `IntNames \sqcup FloatNames`; this is the index family a dispatch resolves by ref +
-/// routes by sort. the IR manifest is born typed (`ScalarBind`), so this is a straight read — no
-/// string parse at load.
-pub(crate) fn kernel_scalar_kinds(name: &str) -> Arc<[(ScalarBind, bool)]> {
-    static CACHE: OnceLock<RwLock<HashMap<String, Arc<[(ScalarBind, bool)]>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Some(s) = cache.read().unwrap().get(name) {
-        return Arc::clone(s);
-    }
-    let (_, ir) = expect_kernel::<f64>(name);
-    let parsed: Arc<[(ScalarBind, bool)]> = symbi_ir::kernel_scalar_params_typed_from_ir(ir).into();
-    Arc::clone(
-        cache
-            .write()
-            .unwrap()
-            .entry(name.to_string())
-            .or_insert(parsed),
-    )
+/// scalar parameters in declaration order, with the integer lanes marked.
+pub(crate) fn kernel_scalar_kinds(name: &str) -> &'static [(ScalarBind, bool)] {
+    &expect_manifest(name).scalars
 }
 
-/// the declared output support of a kernel, cached: the
-/// region outside which every output is exactly zero, as serialized in the
-/// neutral IR blob. `None` = the artifact declares nothing (= Everywhere).
-/// dispatch evaluates a Ball's center/radius against its own scalar table to
-/// derive reduction / launch regions directly from the ball geometry.
-pub(crate) fn kernel_output_support(name: &str) -> Option<Arc<symbi_ir::Support>> {
-    static CACHE: OnceLock<RwLock<HashMap<String, Option<Arc<symbi_ir::Support>>>>> =
-        OnceLock::new();
-    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Some(s) = cache.read().unwrap().get(name) {
-        return s.clone();
-    }
-    let (_, ir) = expect_kernel::<f64>(name);
-    let parsed = symbi_ir::kernel_output_support_from_ir(ir).map(Arc::new);
-    cache
-        .write()
-        .unwrap()
-        .entry(name.to_string())
-        .or_insert(parsed)
-        .clone()
+/// the region outside which all outputs are zero.
+pub(crate) fn kernel_output_support(name: &str) -> Option<&'static symbi_ir::Support> {
+    expect_manifest(name).output_support.as_ref()
 }
 
 /// a kernel's scalar manifest with materialized param names, cached: one
@@ -684,7 +627,7 @@ mod manifest_binding_tests {
     fn parallel_cover_enforces_the_same_alias_rule() {
         const NAME: &str = "iso_snapshot_1d";
         assert!(
-            symbi_aot::kernel_by_name::<f64>(&format!("{NAME}_serial")).is_some(),
+            symbi_aot::kernel_exists(&format!("{NAME}_serial")),
             "{NAME}_serial is not baked; the cover path declines before its alias check and \
              this gate would pass vacuously"
         );

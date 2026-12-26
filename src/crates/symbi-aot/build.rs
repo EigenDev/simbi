@@ -130,6 +130,12 @@ fn write_both_with_support(
     prepared.output_support = output_support.cloned();
     prepared.numerical_policy = numerical_policy;
     let ir = prepared_to_ir(&prepared);
+    let manifest = symbi_ir::KernelManifest::from_prepared(prepared);
+    fs::write(
+        Path::new(out_dir).join(format!("{}.manifest.json", inputs.kernel_name)),
+        manifest.to_json(),
+    )
+    .expect("failed to write kernel manifest");
     fs::write(
         Path::new(out_dir).join(format!("{}.ir.json", inputs.kernel_name)),
         &ir,
@@ -198,24 +204,29 @@ fn write_registry(out_dir: &str) {
             kernel_name.to_uppercase(),
         ));
     }
-    // the name -> (structured CPU fn, neutral IR blob) lookup:
-    // the D-generic SubstrateKernelSet<.., const D> builds a kernel name from
-    // (regime, ndim, dir) and resolves the instance here — no hand-maintained
-    // `match (D, dir)` per regime. `KernelFn<S>` (lib.rs) is the structured ABI fn
-    // pointer; the generic fn item `k::<S>` coerces to it. one entry per kernel,
-    // auto-registered from everything emitted this run.
-    src.push_str(
-        "\n/// resolve a generated kernel by name to its structured CPU fn + neutral IR blob.\n",
-    );
-    src.push_str("pub fn kernel_by_name<S: Scalar + OrderedNumeric>(name: &str) -> Option<(KernelFn<S>, &'static str)> {\n");
-    src.push_str("    Some(match name {\n");
-    for (_cpu_file, kernel_name) in reg.iter() {
+    // the name index contains only dispatch names and registration slots.
+    // separate tables let the linker retain just the artifacts a caller reads.
+    let mut names: Vec<_> = reg.iter().enumerate().map(|(ii, (_, name))| (name, ii)).collect();
+    names.sort_unstable();
+    assert!(names.windows(2).all(|pair| pair[0].0 != pair[1].0), "duplicate kernel name");
+    src.push_str("static KERNEL_NAMES: &[(&str, usize)] = &[\n");
+    for (name, slot) in names {
+        src.push_str(&format!("    ({name:?}, {slot}),\n"));
+    }
+    src.push_str("];\n");
+    src.push_str("fn cpu_table<S: Scalar + OrderedNumeric>() -> &'static [KernelFn<S>] {\n    const { &[\n");
+    for (_, name) in reg.iter() {
+        src.push_str(&format!("        {name}::<S>,\n"));
+    }
+    src.push_str("    ] }\n}\n");
+    src.push_str("static MANIFESTS: &[&str] = &[\n");
+    for (_, name) in reg.iter() {
+        let base = name.strip_suffix("_serial").unwrap_or(name);
         src.push_str(&format!(
-            "        \"{kernel_name}\" => ({kernel_name}::<S>, {}_IR),\n",
-            kernel_name.to_uppercase(),
+            "    include_str!(concat!(env!(\"OUT_DIR\"), \"/{base}.manifest.json\")),\n"
         ));
     }
-    src.push_str("        _ => return None,\n    })\n}\n");
+    src.push_str("];\n");
     // the enumerable registry: every generated kernel's (name, neutral IR blob).
     // registry-wide audits (the ghost-width law over FieldLoadAt stencil reach)
     // iterate this list, so a newly generated kernel is audited the build it appears in,

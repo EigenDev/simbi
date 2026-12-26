@@ -4,7 +4,7 @@
 // AdiabaticSubstrateKernelSet<Mem, Sc, const D> — the D-generic adiabatic (ideal-gas
 // Newtonian Euler) KernelSet, every method dispatched to a build-time AOT substrate
 // kernel through the structured binding ABI, the instance resolved by name (regime,
-// ndim, dir) via the generated `kernel_by_name` registry. one struct serves 1D/2D/3D.
+// ndim, dir) via the generated AOT registry. one struct serves 1D/2D/3D.
 //
 // it shares the EOS-generic substrate kernels with the RHD set — the godunov /
 // snapshot / rk2 are the same `{prefix}_*` builders — and adds the genuinely

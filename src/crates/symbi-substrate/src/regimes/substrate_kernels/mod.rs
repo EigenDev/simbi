@@ -6,7 +6,7 @@
 // (inputs-then-outputs, in the generated kernel's binding order), names the kernel
 // instance by (regime, ndim, dir), and routes one KernelInvocation through the
 // CPU/GPU dispatch seam. the kernel instance is resolved by name
-// via the generated `symbi_aot::kernel_by_name` registry — no hand-maintained
+// via the generated AOT registry — no hand-maintained
 // `match (D, dir)` per regime.
 //
 // the RMHD set keeps its own copies of these layout helpers: it also drives

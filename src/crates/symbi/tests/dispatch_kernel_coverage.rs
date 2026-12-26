@@ -187,7 +187,7 @@ fn chi_family_is_baked_for_every_dimension() {
             format!("chi_snapshot_{d}d"),
         ] {
             assert!(
-                symbi_aot::kernel_by_name::<f64>(&name).is_some(),
+                kernel_exists(&name),
                 "missing baked passive-scalar kernel '{name}'"
             );
         }

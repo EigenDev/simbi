@@ -72,9 +72,7 @@ impl<Mem: MemorySpace, Sc: Scalar + OrderedNumeric, const D: usize> ConfigureSou
 /// by consulting the AOT kernel registry. `prefix` is the regime kernel prefix
 /// (`"iso"` / `"adiabatic"`), `d` the grid dimension.
 pub fn configure_source<K: ConfigureSource>(ks: K, overlay: &Overlay, prefix: &str, d: usize) -> K {
-    configure_source_with(ks, overlay, prefix, d, |name| {
-        symbi_aot::kernel_by_name::<f64>(name).is_some()
-    })
+    configure_source_with(ks, overlay, prefix, d, symbi_aot::kernel_exists)
 }
 
 /// the testable core of [`configure_source`]: the bake check is injected as

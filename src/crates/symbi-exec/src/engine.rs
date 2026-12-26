@@ -1105,6 +1105,30 @@ fn field_segmented_reduce_device<
     })
 }
 
+/// resolve one baked entry point for the allocation's execution backend.
+/// a launch over several components can reuse the returned function.
+pub fn resolve_baked<Sc, Mem>(name: &str) -> impl Fn(KernelInvocation<'_, Sc>) + '_
+where
+    Sc: Scalar + OrderedNumeric,
+    Mem: MemoryStorage,
+{
+    enum Entry<Sc> {
+        Host(symbi_aot::KernelFn<Sc>),
+        Device(&'static str),
+    }
+    let entry = if Mem::IS_DEVICE_ACCESSIBLE {
+        symbi_aot::ir_by_name(name).map(Entry::Device)
+    } else {
+        symbi_aot::cpu_kernel_by_name::<Sc>(name).map(Entry::Host)
+    }
+    .unwrap_or_else(|| crate::layout::missing_kernel(name));
+
+    move |inv: KernelInvocation<'_, Sc>| match entry {
+        Entry::Host(cpu) => inv.run_cpu(cpu),
+        Entry::Device(ir) => dispatch_device(inv, ir, name),
+    }
+}
+
 /// dispatch a structured invocation to the GPU when `Mem` is device-accessible,
 /// else to the generated CPU kernel `cpu`. the IR blob + kernel name drive the GPU
 /// render+JIT; `cpu` is the AOT-compiled fn for the host path. one invocation, both
@@ -1116,21 +1140,19 @@ where
     F: FnOnce(&[CpuField<'_, Sc>], &mut [CpuFieldMut<'_, Sc>], &[u32], &[i32], &[i32], &[Sc]),
 {
     if Mem::IS_DEVICE_ACCESSIBLE {
-        #[cfg(feature = "gpu")]
-        {
-            let _ = &cpu;
-            run_gpu::<DefaultGpuBackend, _>(inv, ir, kernel_name);
-        }
-        #[cfg(not(feature = "gpu"))]
-        {
-            // device-accessible memory (DeviceMemory) exists only under a gpu feature, so
-            // this branch is unreachable in a host-only build.
-            let _ = (ir, kernel_name, cpu);
-            unreachable!("device-accessible memory requires a gpu feature (cuda or hip)");
-        }
+        dispatch_device(inv, ir, kernel_name);
     } else {
-        let _ = (ir, kernel_name);
         inv.run_cpu(cpu);
+    }
+}
+
+fn dispatch_device<Sc: Scalar + OrderedNumeric>(inv: KernelInvocation<Sc>, ir: &str, name: &str) {
+    #[cfg(feature = "gpu")]
+    run_gpu::<DefaultGpuBackend, _>(inv, ir, name);
+    #[cfg(not(feature = "gpu"))]
+    {
+        let _ = (inv, ir, name);
+        unreachable!("device-accessible memory requires a gpu feature (cuda or hip)");
     }
 }
 

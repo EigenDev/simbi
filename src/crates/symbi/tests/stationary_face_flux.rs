@@ -116,7 +116,10 @@ fn assert_twin_matches<const D: usize>(store: &FieldStore<D, D, HostMemory, f64>
         // scalars, the twin none of them
         let general_name = face_flux_kernel_name(store, "adiabatic", dir, spec, FaceMotion::Moving);
         let twin_name = face_flux_kernel_name(store, "adiabatic", dir, spec, FaceMotion::Stationary);
-        let ir = |name: &str| symbi_aot::kernel_by_name::<f64>(name).unwrap_or_else(|| panic!("{label}: kernel '{name}' is not baked")).1;
+        let ir = |name: &str| {
+            symbi_aot::ir_by_name(name)
+                .unwrap_or_else(|| panic!("{label}: kernel '{name}' is not baked"))
+        };
         assert!(ir(&general_name).contains("mesh_adot"), "{label}: '{general_name}' evaluates no face velocity; the comparison is vacuous");
         assert!(
             !ir(&twin_name).contains("mesh_adot") && !ir(&twin_name).contains("map_kind"),

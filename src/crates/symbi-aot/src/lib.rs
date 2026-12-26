@@ -37,6 +37,8 @@
 // sanctioned way to call an emitted kernel from host code (binds by field name,
 // fails loud + named on drift). see named_call.rs.
 pub mod named_call;
+mod registry;
+pub use registry::{cpu_kernel_by_name, ir_by_name, kernel_by_name, kernel_exists, manifest_by_name};
 pub use named_call::NamedKernel;
 
 // generic over scalar `T` (kernel precision); `T = f64` default for the
@@ -283,9 +285,8 @@ pub use symbi_carrier::Scalar;
 
 /// the structured CPU-kernel ABI as a fn pointer: `(inputs, outputs, grid, dom_lo,
 /// ints, scalars)`. every generated `pub fn k<S: Scalar + OrderedNumeric>(..)` has
-/// this shape, so the generic fn item `k::<S>` coerces to `KernelFn<S>`. `kernel_by_name`
-/// (generated in the registry below) returns one of these, so the D-generic
-/// SubstrateKernelSet picks a kernel instance by name through a single lookup
+/// this shape, so the generic fn item `k::<S>` coerces to `KernelFn<S>`. `cpu_kernel_by_name`
+/// returns one of these, so the D-generic substrate picks an instance through a lookup
 /// covering every regime. CpuField / CpuFieldMut / Scalar / OrderedNumeric
 /// are in scope above.
 pub type KernelFn<S> =

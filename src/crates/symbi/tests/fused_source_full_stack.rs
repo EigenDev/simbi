@@ -34,7 +34,7 @@ use symbi::regimes::substrate_newton::AdiabaticSubstrateKernelSet;
 use symbi::sim::evolve::evolve;
 use symbi::sim::state::*;
 use symbi_algebra::Tensor;
-use symbi_aot::kernel_by_name;
+use symbi_aot::{ir_by_name, kernel_exists};
 use symbi_geometry::Cartesian;
 use symbi_hydro::NEWTONIAN_SPEC;
 use symbi_hydro::eos::IdealGas;
@@ -128,7 +128,7 @@ fn point_mass_gravity_aot_kernel_binds_x_to_centroid_not_scalar() {
     // computed from `x_lo + i*dx`. proves the position-dependent overlay
     // actually fused (the spec's `x_k` Params resolved inside the trace at
     // codegen time).
-    let (_kfn, ir_blob) = kernel_by_name::<f64>("adiabatic_godunov_stage_with_point_mass_grav_2d")
+    let ir_blob = ir_by_name("adiabatic_godunov_stage_with_point_mass_grav_2d")
         .expect("adiabatic point_mass_grav 2D must be AOT-baked");
     assert!(!ir_blob.is_empty());
 
@@ -201,7 +201,7 @@ fn fused_source_family_round_trip_uniform_accel() {
         // and the corresponding AOT kernel exists.
         let kname = format!("adiabatic_godunov_stage_with_uniform_accel_{ndim}d");
         assert!(
-            kernel_by_name::<f64>(&kname).is_some(),
+            kernel_exists(&kname),
             "AOT kernel {kname} missing — the bake fan-out regressed",
         );
     }
@@ -231,7 +231,7 @@ fn fused_source_family_round_trip_point_mass_grav() {
         assert_eq!(pairs[ndim + 1].0, "eps");
         let kname = format!("adiabatic_godunov_stage_with_point_mass_grav_{ndim}d");
         assert!(
-            kernel_by_name::<f64>(&kname).is_some(),
+            kernel_exists(&kname),
             "AOT kernel {kname} missing",
         );
     }

@@ -25,6 +25,9 @@
 // run: cargo test -p symbi-aot --test aot_godunov_fused_source
 // =============================================================================
 
+// the registry checks share this executable's f32 and f64 CPU tables and neutral IR.
+mod registry;
+
 use symbi_aot::{NamedKernel, kernel_by_name};
 
 // the godunov-stage kernel reads the u_n snapshot + the SSP (a0, ac) coefficients. these wrappers

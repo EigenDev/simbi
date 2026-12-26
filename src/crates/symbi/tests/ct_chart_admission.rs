@@ -117,10 +117,7 @@ use symbi::regimes::mhd_substrate::unbuilt_edge_emf;
 use symbi::sim::substrate_seam::Solver;
 use symbi_geometry::Geometry;
 
-/// the production registry: whether the kernel of this name was emitted
-fn registry(name: &str) -> bool {
-    symbi_aot::kernel_by_name::<f64>(name).is_some()
-}
+use symbi_aot::kernel_exists as registry;
 
 #[test]
 fn a_chart_with_an_unbuilt_edge_is_refused_by_name() {

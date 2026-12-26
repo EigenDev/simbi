@@ -5,7 +5,7 @@
 // relativistic Euler) KernelSet, every method dispatched to a build-time AOT
 // substrate kernel through the structured binding ABI (a KernelInvocation of
 // ordered Buf handles, inputs-then-outputs, run_cpu / GPU JIT). the kernel instance
-// is resolved by name (regime, ndim, dir) via the generated `kernel_by_name`
+// is resolved by name (regime, ndim, dir) via the generated AOT
 // registry — one struct serves 1D/2D/3D, no per-dimension copy.
 //
 // the relativistic pieces: the masked-Newton c2p (`rhd_c2p_{D}d`), the HLLE flux

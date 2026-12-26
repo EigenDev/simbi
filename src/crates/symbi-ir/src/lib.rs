@@ -112,6 +112,6 @@ pub use backends::kernel::{
 };
 pub use backends::kernel_cpu::{emit_kernel_cpu, emit_kernel_cpu_serial};
 pub use backends::render::{
-    KernelRenderer, Prepared, emit_kernel_render, kernel_bindings_from_ir,
+    KernelManifest, KernelRenderer, Prepared, emit_kernel_render, kernel_bindings_from_ir,
     kernel_output_support_from_ir, kernel_scalar_params_typed_from_ir, prepare, render,
 };

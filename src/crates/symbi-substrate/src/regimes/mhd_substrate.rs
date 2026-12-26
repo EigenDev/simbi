@@ -29,16 +29,16 @@ use symbi_ir::ScalarRef;
 use symbi_ir::KernelId;
 use symbi_ir::emit::ReductionOp;
 use crate::regimes::substrate_gpu::field_reduce;
-use symbi_exec::engine::field_sum_exact_on_host;
+use symbi_exec::engine::{field_sum_exact_on_host, resolve_baked};
 use symbi_exec::exact_sum::ExactSum;
 use symbi_xpu::{MemorySpace, MemoryStorage};
 
-use symbi_aot::{Buf, CpuField, CpuFieldMut, KernelInvocation};
+use symbi_aot::{Buf, KernelInvocation};
 
 use crate::kernels::support::{GhostFillDriver, to_bc_array};
 use crate::regimes::substrate_kernels::{
     ScalarBind, Solver, bind_by_manifest, body_scalar, ct_role, dispatch_fields_each,
-    dispatch_named, expect_kernel, geom_scalar, kernel_geom, mhd_geom_suffix, scalars_for,
+    dispatch_named, geom_scalar, kernel_geom, mhd_geom_suffix, scalars_for,
     spacetime_slug,
 };
 use symbi_algebra::Domain;
@@ -82,18 +82,6 @@ pub(crate) fn field_layout<const D: usize, Mem: MemoryStorage, Sc: Scalar + Orde
         ext[ax] = d.spaces[ax].size() as u32;
     }
     (lo, ext, d.volume())
-}
-
-// route one structured invocation to the GPU (Mem device-accessible) or the
-// generated CPU kernel — the dispatch seam.
-#[inline]
-fn invoke<Sc, Mem, F>(inv: KernelInvocation<Sc>, ir: &str, name: &str, cpu: F)
-where
-    Sc: Scalar + OrderedNumeric,
-    Mem: MemoryStorage,
-    F: FnOnce(&[CpuField<'_, Sc>], &mut [CpuFieldMut<'_, Sc>], &[u32], &[i32], &[i32], &[Sc]),
-{
-    crate::regimes::substrate_gpu::dispatch::<Sc, Mem, F>(inv, ir, name, cpu);
 }
 
 // =============================================================================
@@ -326,8 +314,8 @@ fn scalar_ghost_fill_over<const D: usize, const DOF: usize, Mem, Sc>(
                 ints: &ints,
                 scalars: &scalars,
             };
-            let (gf, gir) = expect_kernel::<Sc>(&name);
-            invoke::<Sc, Mem, _>(inv, gir, &name, gf);
+            let launch = resolve_baked::<Sc, Mem>(&name);
+            launch(inv);
         },
     );
 }
@@ -746,8 +734,8 @@ pub(crate) fn ghost_fill<const D: usize, const DOF: usize, Mem, Sc>(
                 ints: &ints,
                 scalars: &scalars,
             };
-            let (gf, gir) = expect_kernel::<Sc>(&scalar_ghost);
-            invoke::<Sc, Mem, _>(inv, gir, &scalar_ghost, gf);
+            let launch = resolve_baked::<Sc, Mem>(&scalar_ghost);
+            launch(inv);
         });
     }
 }
@@ -801,7 +789,7 @@ pub(crate) fn snapshot<'s, const D: usize, const DOF: usize, Mem, Sc>(
         // host memcpy triggers (Tier 2A). the copy kernel's index ABI is per-D, so launch the
         // _{D}d instance (a 3d copy on a 2d/1d field reads a garbage stride -> illegal access).
         let sname = format!("rmhd_save_efield_{D}d");
-        let (sf, sir) = expect_kernel::<Sc>(&sname);
+        let launch = resolve_baked::<Sc, Mem>(&sname);
         for c in 0..DOF {
             let b_inv = KernelInvocation {
                 buffers: vec![inb(&mhd.bcell[c]), outb(&mhd.bcell_n[c])],
@@ -810,7 +798,7 @@ pub(crate) fn snapshot<'s, const D: usize, const DOF: usize, Mem, Sc>(
                 ints: &[],
                 scalars: &[],
             };
-            invoke::<Sc, Mem, _>(b_inv, sir, &sname, sf);
+            launch(b_inv);
         }
     } else {
         let pairs: Vec<_> = (0..DOF).map(|c| (&mhd.bcell[c], &mhd.bcell_n[c])).collect();
@@ -950,7 +938,7 @@ pub(crate) fn snapshot_stage<'s, const D: usize, const DOF: usize, Mem, Sc>(
 
     if Mem::IS_DEVICE_ACCESSIBLE {
         let sname = format!("rmhd_save_efield_{D}d");
-        let (sf, sir) = expect_kernel::<Sc>(&sname);
+        let launch = resolve_baked::<Sc, Mem>(&sname);
         for (src, dst) in &pairs {
             let inv = KernelInvocation {
                 buffers: vec![inb(src), outb(dst)],
@@ -959,7 +947,7 @@ pub(crate) fn snapshot_stage<'s, const D: usize, const DOF: usize, Mem, Sc>(
                 ints: &[],
                 scalars: &[],
             };
-            invoke::<Sc, Mem, _>(inv, sir, &sname, sf);
+            launch(inv);
         }
     } else {
         fused_save_buffers(&pairs);
@@ -975,7 +963,7 @@ where
 {
     if Mem::IS_DEVICE_ACCESSIBLE {
         let sname = format!("rmhd_save_efield_{D}d");
-        let (sf, sir) = expect_kernel::<Sc>(&sname);
+        let launch = resolve_baked::<Sc, Mem>(&sname);
         for (src, dst) in pairs {
             let (l, ext, _) = field_layout(*src);
             let inv = KernelInvocation {
@@ -996,7 +984,7 @@ where
                 ints: &[],
                 scalars: &[],
             };
-            invoke::<Sc, Mem, _>(inv, sir, &sname, sf);
+            launch(inv);
         }
     } else {
         fused_save_buffers(pairs);
@@ -1428,9 +1416,15 @@ pub(crate) fn refuse_unbuilt_edge_emf<const D: usize, const DOF: usize, Mem, Sc>
     Sc: Scalar + OrderedNumeric,
 {
     let st = spacetime_slug(sim.geom.spacetime);
-    let refusal = unbuilt_edge_emf::<D>(sim.geom.coords, &sim.geom.axes, &st, ct_method, solver, prefix, |name| {
-        symbi_aot::kernel_by_name::<Sc>(name).is_some()
-    });
+    let refusal = unbuilt_edge_emf::<D>(
+        sim.geom.coords,
+        &sim.geom.axes,
+        &st,
+        ct_method,
+        solver,
+        prefix,
+        symbi_aot::kernel_exists,
+    );
     if let Some(message) = refusal {
         panic!("{message}");
     }
@@ -1597,7 +1591,7 @@ pub(crate) fn save_predictor_emf<const D: usize, const DOF: usize, Mem, Sc>(
         return;
     };
     if Mem::IS_DEVICE_ACCESSIBLE {
-        let (sf, sir) = expect_kernel::<Sc>(&sname);
+        let launch = resolve_baked::<Sc, Mem>(&sname);
         for e in &edges {
             let (l, ext, _) = field_layout(&mhd.efield[e.slot]);
             let inv = KernelInvocation {
@@ -1618,7 +1612,7 @@ pub(crate) fn save_predictor_emf<const D: usize, const DOF: usize, Mem, Sc>(
                 ints: &[],
                 scalars: &[],
             };
-            invoke::<Sc, Mem, _>(inv, sir, &sname, sf);
+            launch(inv);
         }
     } else {
         let pairs: Vec<_> = edges
@@ -1643,7 +1637,7 @@ pub(crate) fn average_with_predictor_emf<const D: usize, const DOF: usize, Mem, 
         return;
     };
     if Mem::IS_DEVICE_ACCESSIBLE {
-        let (af, air) = expect_kernel::<Sc>(&aname);
+        let launch = resolve_baked::<Sc, Mem>(&aname);
         for e in &edges {
             let (l, ext, _) = field_layout(&mhd.efield[e.slot]);
             let inv = KernelInvocation {
@@ -1664,7 +1658,7 @@ pub(crate) fn average_with_predictor_emf<const D: usize, const DOF: usize, Mem, 
                 ints: &[],
                 scalars: &[],
             };
-            invoke::<Sc, Mem, _>(inv, air, &aname, af);
+            launch(inv);
         }
     } else {
         let pairs: Vec<_> = edges
@@ -2764,8 +2758,8 @@ fn extend_bface_periodic<const D: usize, const DOF: usize, Mem, Sc>(
                 ints: &ints,
                 scalars: &scalars,
             };
-            let (gf, gir) = expect_kernel::<Sc>(&name);
-            invoke::<Sc, Mem, _>(inv, gir, &name, gf);
+            let launch = resolve_baked::<Sc, Mem>(&name);
+            launch(inv);
         });
     }
 }

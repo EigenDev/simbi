@@ -4,7 +4,7 @@
 // IsoSubstrateKernelSet<Mem, Sc, const D> — the D-generic isothermal (Newtonian
 // Euler, p = cs^2*rho) KernelSet, every method dispatched to a build-time AOT
 // substrate kernel through the structured binding ABI, the instance resolved by name
-// (regime, ndim, dir) via the generated `kernel_by_name` registry. one struct serves
+// (regime, ndim, dir) via the generated AOT registry. one struct serves
 // 1D/2D/3D.
 //
 // the isothermal regime carries no energy law: cons / flux / u_n have den + momentum

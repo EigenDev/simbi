@@ -15,7 +15,7 @@
 
 use std::hint::black_box;
 use std::time::Instant;
-use symbi_aot::{CpuField, CpuFieldMut, kernel_by_name};
+use symbi_aot::{CpuField, CpuFieldMut, cpu_kernel_by_name};
 
 // the fine ghost slab: thickness 4 along x, 192 span transverse (a realistic
 // coarse-fine shell face of a refined bondi patch).
@@ -49,10 +49,10 @@ fn main() {
     let f_ext = [SLAB[0] as u32, SLAB[1] as u32, SLAB[2] as u32];
     let alpha = black_box(0.37f64);
 
-    let (pair, _) = kernel_by_name::<f64>(&format!("refine_prolong_{order}_5c_3d_serial"))
+    let pair = cpu_kernel_by_name::<f64>(&format!("refine_prolong_{order}_5c_3d_serial"))
         .expect("time-pair prolong kernel");
-    let (lerp, _) = kernel_by_name::<f64>("field_lerp_5c_3d_serial").expect("lerp kernel");
-    let (single, _) = kernel_by_name::<f64>(&format!("refine_prolong_1t_{order}_5c_3d_serial"))
+    let lerp = cpu_kernel_by_name::<f64>("field_lerp_5c_3d_serial").expect("lerp kernel");
+    let single = cpu_kernel_by_name::<f64>(&format!("refine_prolong_1t_{order}_5c_3d_serial"))
         .expect("1t prolong kernel");
 
     // pair: inputs (src_old_k, src_new_k) interleaved = the same coarse data
@@ -118,12 +118,12 @@ fn main() {
     let nb = (b_ext[0] * b_ext[1] * b_ext[2]) as usize;
     let mut mid_a: Vec<Vec<f64>> = (0..5).map(|_| vec![0.0f64; na]).collect();
     let mut mid_b: Vec<Vec<f64>> = (0..5).map(|_| vec![0.0f64; nb]).collect();
-    let (sw0, _) =
-        kernel_by_name::<f64>(&format!("refine_prolong_sw0_{order}_5c_3d_serial")).expect("sw0");
-    let (sw1, _) =
-        kernel_by_name::<f64>(&format!("refine_prolong_sw1_{order}_5c_3d_serial")).expect("sw1");
-    let (sw2, _) =
-        kernel_by_name::<f64>(&format!("refine_prolong_sw2_{order}_5c_3d_serial")).expect("sw2");
+    let sw0 =
+        cpu_kernel_by_name::<f64>(&format!("refine_prolong_sw0_{order}_5c_3d_serial")).expect("sw0");
+    let sw1 =
+        cpu_kernel_by_name::<f64>(&format!("refine_prolong_sw1_{order}_5c_3d_serial")).expect("sw1");
+    let sw2 =
+        cpu_kernel_by_name::<f64>(&format!("refine_prolong_sw2_{order}_5c_3d_serial")).expect("sw2");
     let run_sweep = |lerped: &mut [Vec<f64>],
                      mid_a: &mut [Vec<f64>],
                      mid_b: &mut [Vec<f64>],

@@ -11,8 +11,6 @@
 use symbi_algebra::OrderedNumeric;
 use symbi_carrier::Scalar;
 
-use symbi_aot::kernel_by_name;
-
 // the allocation/execution layouts + the AOT-registry lookup wrapper live in the
 // `symbi-exec` crate; re-exported here so the substrate's
 // `super::layout::{alloc_layout, exec_layout, expect_kernel}` paths resolve.
@@ -40,11 +38,9 @@ pub fn push_curvilinear_geom<Sc: Scalar + OrderedNumeric, const D: usize>(
     }
 }
 
-/// coverage introspection: does the AOT registry hold a kernel named `name`? (any geometry / solver
-/// suffix is already baked into `name`.) wraps the f64 registry lookup — CPU + CUDA are emitted in
-/// lockstep, so f64 presence implies the kernel exists for every carrier. the coverage gate uses
-/// this to assert every CLI-reachable (regime, D, geometry, solver) flux name actually resolves,
-/// catching the "valid flag, missing kernel" class before a user does.
+/// check that the CPU entry point resolves for the default precision.
+/// this concrete lookup lets downstream solver crates reuse the f64 kernels
+/// compiled into the substrate when a problem definition changes.
 pub fn kernel_exists(name: &str) -> bool {
-    kernel_by_name::<f64>(name).is_some()
+    symbi_aot::cpu_kernel_by_name::<f64>(name).is_some()
 }

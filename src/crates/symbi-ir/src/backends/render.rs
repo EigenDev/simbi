@@ -349,6 +349,33 @@ pub fn prepare(graph: &Graph, inputs: &KernelEmitInputs) -> Prepared {
     }
 }
 
+/// the launch ABI and spatial support shared by host and device dispatch.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct KernelManifest {
+    pub fields: Vec<(FieldBind, bool)>,
+    pub scalars: Vec<(ScalarBind, bool)>,
+    pub output_support: Option<crate::support::Support>,
+}
+
+impl KernelManifest {
+    /// project the same prepared artifact used for backend rendering.
+    pub fn from_prepared(prepared: Prepared) -> Self {
+        Self {
+            scalars: scalar_kinds(&prepared),
+            fields: ordered_bindings(prepared.bindings),
+            output_support: prepared.output_support,
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("serialize kernel manifest")
+    }
+
+    pub fn from_json(json: &str) -> Self {
+        serde_json::from_str(json).expect("deserialize baked kernel manifest")
+    }
+}
+
 /// the runtime buffer manifest for a serialized kernel: each
 /// `(runtime_path, is_output)` in canonical buffer order (pure inputs first, then
 /// outputs; in-place fields fold into the output group). a metadata-driven dispatch
@@ -358,17 +385,14 @@ pub fn prepare(graph: &Graph, inputs: &KernelEmitInputs) -> Prepared {
 pub fn kernel_bindings_from_ir(ir: &str) -> Vec<(FieldBind, bool)> {
     let prepared =
         super::kernel::deserialize_prepared(ir).expect("deserialize Prepared from kernel IR");
-    let mut by_idx = prepared.bindings;
+    ordered_bindings(prepared.bindings)
+}
+
+fn ordered_bindings(mut by_idx: Vec<FieldBinding>) -> Vec<(FieldBind, bool)> {
     by_idx.sort_by_key(|b| b.buffer_index);
     by_idx.into_iter().map(|b| (b.field, b.is_output)).collect()
 }
 
-/// the type-sorted scalar manifest: each scalar-param name paired with its int/float sort, in
-/// declared order (`true` = int). a kernel's scalar params are a disjoint union — int lanes
-/// (the `ints` ABI tail) + float lanes (the `scalars` tail) — and a metadata-driven dispatch
-/// reads the sort to route each lane by name to the right tail (so a mixed kernel like
-/// ghost-fill, with int `map_type`/`arg` + float `vel_sign`, resolves fully by name).
-/// the sort comes from the graph's param element types (`param_elem`).
 /// the declared output support of a serialized kernel,
 /// or `None` when the artifact declares nothing (= Everywhere). the dispatch
 /// layer evaluates a Ball's center/radius against its own scalar table to
@@ -379,9 +403,19 @@ pub fn kernel_output_support_from_ir(ir: &str) -> Option<crate::support::Support
     prepared.output_support
 }
 
+/// the type-sorted scalar manifest: each scalar-param name paired with its int/float sort, in
+/// declared order (`true` = int). a kernel's scalar params are a disjoint union — int lanes
+/// (the `ints` ABI tail) + float lanes (the `scalars` tail) — and a metadata-driven dispatch
+/// reads the sort to route each lane by name to the right tail (so a mixed kernel like
+/// ghost-fill, with int `map_type`/`arg` + float `vel_sign`, resolves fully by name).
+/// the sort comes from the graph's param element types (`param_elem`).
 pub fn kernel_scalar_params_typed_from_ir(ir: &str) -> Vec<(ScalarBind, bool)> {
     let prepared =
         super::kernel::deserialize_prepared(ir).expect("deserialize Prepared from kernel IR");
+    scalar_kinds(&prepared)
+}
+
+fn scalar_kinds(prepared: &Prepared) -> Vec<(ScalarBind, bool)> {
     prepared
         .scalar_params
         .iter()

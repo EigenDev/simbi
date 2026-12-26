@@ -16,15 +16,14 @@ use symbi_xpu::MemoryStorage;
 
 use symbi_aot::{Buf, BufHandle, KernelInvocation};
 
-use crate::engine::dispatch;
+use crate::engine::{dispatch, resolve_baked};
 
-use crate::layout::{alloc_layout, exec_layout, expect_kernel};
+use crate::layout::{alloc_layout, exec_layout};
 
 /// build + dispatch a structured invocation over cell-centered buffers: `inputs`
 /// (read-only, `Host`) then `outputs` (`HostMut`, including in-place read+write), all
-/// on the allocated layout, executed over `exec`. the kernel `name` is resolved to
-/// its structured CPU fn + neutral IR blob via the generated registry; the CPU path
-/// runs the AOT fn, a device-accessible `Mem` renders + JITs the IR (the GPU path).
+/// on the allocated layout, executed over `exec`. the kernel name resolves to
+/// a host function for CPU memory or a renderable graph for device memory.
 ///
 /// `inputs` must be in the generated kernel's input-binding order and `outputs` in
 /// its output-binding order (`run_cpu` re-splits by handle, preserving order within
@@ -58,8 +57,7 @@ pub fn dispatch_fields<Sc: Scalar + OrderedNumeric, Mem: MemoryStorage, const D:
         ints,
         scalars,
     };
-    let (cpu, ir) = expect_kernel::<Sc>(name);
-    dispatch::<Sc, Mem, _>(inv, ir, name, cpu);
+    resolve_baked::<Sc, Mem>(name)(inv);
 }
 
 /// the writes of a dispatch stay inside the memory each binding owns: every binding's layout is
@@ -298,9 +296,8 @@ pub fn dispatch_fields_cover<Sc: Scalar + OrderedNumeric, Mem: MemoryStorage, co
         return false;
     }
     let serial_name = format!("{name}_serial");
-    let serial = match symbi_aot::kernel_by_name::<Sc>(&serial_name) {
-        Some((cpu, _ir)) => cpu, // KernelFn is a Copy fn-pointer (Send + Sync).
-        None => return false,    // missing twin -> caller falls back.
+    let Some(serial) = symbi_aot::cpu_kernel_by_name::<Sc>(&serial_name) else {
+        return false;
     };
     // safety keystone (hard, release-active). this executor slices each whole buffer
     // into per-block `&mut` via `from_raw_parts_mut`, trusting that every output is a
@@ -481,16 +478,15 @@ pub fn dispatch_fields_each<Sc: Scalar + OrderedNumeric, Mem: MemoryStorage, con
     if dispatch_profiling() {
         use std::sync::atomic::Ordering::Relaxed;
         let t0 = std::time::Instant::now();
-        let (cpu, ir) = expect_kernel::<Sc>(name);
+        let launch = resolve_baked::<Sc, Mem>(name);
         let t1 = std::time::Instant::now();
-        dispatch::<Sc, Mem, _>(inv, ir, name, cpu);
+        launch(inv);
         let t2 = std::time::Instant::now();
         DISP_COUNT.fetch_add(1, Relaxed);
         DISP_LOOKUP_NS.fetch_add((t1 - t0).as_nanos() as u64, Relaxed);
         DISP_EXEC_NS.fetch_add((t2 - t1).as_nanos() as u64, Relaxed);
     } else {
-        let (cpu, ir) = expect_kernel::<Sc>(name);
-        dispatch::<Sc, Mem, _>(inv, ir, name, cpu);
+        resolve_baked::<Sc, Mem>(name)(inv);
     }
 }
 

@@ -21,10 +21,10 @@
 //      .run::<f64>();
 // =============================================================================
 
-use crate::{BufHandle, CpuField, CpuFieldMut, OrderedNumeric, Scalar, kernel_by_name};
-use symbi_ir::{
-    FieldBind, ScalarBind, ScalarRef, kernel_bindings_from_ir, kernel_scalar_params_typed_from_ir,
+use crate::{
+    BufHandle, CpuField, CpuFieldMut, OrderedNumeric, Scalar, cpu_kernel_by_name, manifest_by_name,
 };
+use symbi_ir::{FieldBind, ScalarBind, ScalarRef};
 
 /// a buffer binding awaiting manifest ordering: its name + data handle + optional
 /// explicit layout (`lo`/`extent`). default layout is the 1D contiguous case
@@ -127,14 +127,16 @@ impl<'a, S: Scalar + OrderedNumeric> NamedKernel<'a, S> {
     /// resolve + reorder against the manifest, then run on the CPU. panics — with the
     /// manifest's expected names — if any declared buffer/scalar is unbound or extra.
     pub fn run(self) {
-        let (kernel, ir) = kernel_by_name::<S>(self.name)
+        let kernel = cpu_kernel_by_name::<S>(self.name)
             .unwrap_or_else(|| panic!("no kernel '{}' in registry", self.name));
         // (field path, is_output) in canonical order: inputs then outputs. the manifest is typed
         // (FieldBind); this test harness binds buffers by their runtime-path string, so flatten
         // each bind back to its name here.
-        let want: Vec<(String, bool)> = kernel_bindings_from_ir(ir)
-            .into_iter()
-            .map(|(f, is_out)| (f.name(), is_out))
+        let manifest = manifest_by_name(self.name).expect("registered kernel has a manifest");
+        let want: Vec<(String, bool)> = manifest
+            .fields
+            .iter()
+            .map(|(f, is_out)| (f.name(), *is_out))
             .collect();
 
         // reorder the provided buffers to match the manifest, by name. a manifest field
@@ -197,10 +199,9 @@ impl<'a, S: Scalar + OrderedNumeric> NamedKernel<'a, S> {
         // route scalars by name into the (ints, floats) tails per the typed manifest. the manifest
         // is typed (`ScalarBind`); this harness binds scalars by their wire-name string, so flatten
         // each bind back to its name here.
-        let scalar_kinds = kernel_scalar_params_typed_from_ir(ir); // (bind, is_int) in declared order
         let mut ints: Vec<i32> = Vec::new();
         let mut scalars: Vec<S> = Vec::new();
-        for (bind, is_int) in &scalar_kinds {
+        for (bind, is_int) in &manifest.scalars {
             let name = bind.name();
             if *is_int {
                 let v = self
