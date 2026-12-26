@@ -278,13 +278,13 @@ impl<S: Scalar, const D: usize> SdfExpr<S, D> {
 impl SdfExpr<f64, 3> {
     /// parse a config-authored shape from its json wire form (python's `Shape.to_wire`
     /// serialized with `json.dumps`). the tree is CSG over 3-space primitives:
-    ///   {"kind":"sphere","center":[x,y,z],"radius":r}
-    ///   {"kind":"box","center":[x,y,z],"half_extents":[hx,hy,hz]}
-    ///   {"kind":"cylinder","center":[x,y,z],"radius":r,"half_height":h}
-    ///   {"kind":"union"|"intersect","a":<shape>,"b":<shape>}
-    ///   {"kind":"complement","inner":<shape>}
-    ///   {"kind":"translated","inner":<shape>,"offset":[x,y,z]}
-    ///   {"kind":"rotated","inner":<shape>,"rot":[[..],[..],[..]]}
+    ///   `{"kind":"sphere","center":[x,y,z],"radius":r}`
+    ///   `{"kind":"box","center":[x,y,z],"half_extents":[hx,hy,hz]}`
+    ///   `{"kind":"cylinder","center":[x,y,z],"radius":r,"half_height":h}`
+    ///   `{"kind":"union"|"intersect","a":<shape>,"b":<shape>}`
+    ///   `{"kind":"complement","inner":<shape>}`
+    ///   `{"kind":"translated","inner":<shape>,"offset":[x,y,z]}`
+    ///   `{"kind":"rotated","inner":<shape>,"rot":[[..],[..],[..]]}`
     /// coordinates are the body-local frame; the penalization kernel translates the whole
     /// tree to the runtime body position. an unknown kind or a malformed field fails loud,
     /// and the unknown-kind message names every kind in `SHAPE_KINDS`.

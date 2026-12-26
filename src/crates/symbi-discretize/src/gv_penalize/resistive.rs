@@ -15,7 +15,7 @@ use super::{
 };
 
 /// the 2.5D immersed-body ohmic resistive edge EMF: adds a body-localized resistive current
-/// `eta * chi(x) * J_z` to the out-of-plane edge EMF `ez` (efield[0]) in place, where `J_z =
+/// `eta * chi(x) * J_z` to the out-of-plane edge EMF `ez` (`efield[0]`) in place, where `J_z =
 /// dB_y/dx - dB_x/dy` is the same adjoint current as the generic resistive kernel and `chi` is the
 /// body mask (`0.5(1 - tanh(phi/w))`, 1 inside the body, 0 outside, mollified over one cell). the
 /// localized resistivity dissipates the magnetic field threading the body while leaving the exterior

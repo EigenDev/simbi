@@ -117,7 +117,7 @@ impl LaunchGrade {
         }
     }
 
-    /// the sentinel that opts out of fusion. used by the plain [`trace`] entry.
+    /// the sentinel that opts out of fusion. used by the plain [`trace`](super::trace) entry.
     pub fn untagged() -> Self {
         Self::default()
     }

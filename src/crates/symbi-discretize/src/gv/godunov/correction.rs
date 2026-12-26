@@ -39,7 +39,7 @@ pub fn snapshot_gv(ncomp: usize, has_energy: bool) -> KernelProgram {
     })
 }
 
-/// a componentwise conserved-field copy `dst = src` over the gas conserved (den, mom[k], nrg?).
+/// a componentwise conserved-field copy `dst = src` over the gas conserved (den, `mom[k]`, nrg?).
 /// used to (a) restore `cons <- u_stage` so the first-order redo reconstructs from the physical
 /// stage-input state, and (b) save the high-order per-direction fluxes before the redo overwrites the
 /// live flux buffers (both are ConsFields). explicit-field dispatch: slots `s_*` (source) -> `d_*`
@@ -337,7 +337,7 @@ pub fn fofc_select_with_body_gv(
 /// `flag[c] > 0 OR flag[c - e_dir] > 0`. the `fo_*` slot is read+write in place (the live flux
 /// buffer), so after the splice every face carries a single flux value and the following godunov
 /// telescopes conservatively across every fallback boundary. componentwise over the conserved flux
-/// (den, mom[k], nrg?); the flag is a plain 0/1 cell field with boundary-consistent ghosts.
+/// (den, `mom[k]`, nrg?); the flag is a plain 0/1 cell field with boundary-consistent ghosts.
 pub fn fofc_splice_gv(ndim: usize, dir: usize, ncomp: usize, has_energy: bool) -> KernelProgram {
     trace_kernel(|cx| {
         let nd = ndim as u8;

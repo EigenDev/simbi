@@ -83,7 +83,7 @@ pub(crate) fn emit_packets(
 /// 0). each packet is emitted isotropically in the fluid frame, aberrated into the lab frame,
 /// and assigned a comoving frequency drawn from the cell's broken-power-law spectrum. `seed`
 /// makes the catalog reproducible; `max_events` caps total packets. RHD emission is
-/// unpolarized (stokes = [1,0,0,0]); srmhd polarization is a later increment.
+/// unpolarized (`stokes = [1,0,0,0]`); srmhd polarization is a later increment.
 pub fn generate_photon_events(
     cond: &SimConditions,
     scales: &QuantScales,
@@ -235,7 +235,7 @@ pub fn spherical_tessellation_for_budget(
 /// (so every direction cell has equal solid angle) crossed with uniform `phi`; the radial
 /// profile (`fields` indexed by the radial cell, length `x1.len()`) is read at each direction.
 ///
-/// `theta_max` is the half-opening angle [rad] (use pi for a full sphere); `n_mu` x `n_phi` is
+/// `theta_max` is the half-opening angle `[rad]` (use pi for a full sphere); `n_mu` x `n_phi` is
 /// the angular resolution; `photons_per_dir` packets are emitted per (radius, direction) patch.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_photon_events_spherical(

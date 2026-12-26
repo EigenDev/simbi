@@ -28,7 +28,7 @@ use crate::{HydroFields, Mesh, QuantScales, SimConditions};
 
 /// accumulate one snapshot's EATS synchrotron flux into the observer-time / frequency bins.
 ///
-/// `tbin_edges` are observer-time bin edges [day] (`n_tbins` edges -> `n_tbins - 1` bins); the
+/// `tbin_edges` are observer-time bin edges `[day]` (`n_tbins` edges -> `n_tbins - 1` bins); the
 /// returned array is `cond.nus.len() * (n_tbins - 1)` long, indexed `fidx * (n_tbins - 1) + tidx`.
 /// `checkpoint_index > 0` weights each cell by its effective lifetime `dt_obs_of_cell / bin_width`
 /// (so a sequence of snapshots integrates to the true light curve); the first snapshot uses 1.0.

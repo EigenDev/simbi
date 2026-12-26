@@ -336,7 +336,7 @@ fn acc_face_sum<'t>(
 // =============================================================================
 
 /// trace the fine -> coarse face restriction for a face-normal staggered field
-/// (bface[axis]): `dst[c] = transverse-sweep-average of src[ratio*c + o]` where
+/// (`bface[axis]`): `dst[c] = transverse-sweep-average of src[ratio*c + o]` where
 /// the child offsets `o` run over the transverse axes only — the normal index
 /// scales exactly (a coarse face is the union of its ratio^(D-1) fine faces,
 /// area-weighted average = plain average on a uniform cartesian grid). input

@@ -191,7 +191,7 @@ pub fn viscous_mom_update_orthogonal_2d<S: Scalar>(
 /// `F_a = tau_a1 u1 + tau_a2 u2` at those same faces (same stresses, same face-mean
 /// velocities) the momentum uses — so the discrete work telescopes in the
 /// h-weighted measure and the pair conserves total energy up to the boundary
-/// flux. `h = (1, 1)` reduces to the cartesian [`viscous_update_2d`] expressions.
+/// flux. `h = (1, 1)` reduces to the cartesian [`viscous_update_2d`](super::viscous_update_2d) expressions.
 #[allow(clippy::too_many_arguments)]
 pub fn viscous_update_orthogonal_2d<S: Scalar>(
     v: &[[Tensor<S, 2>; 3]; 3],

@@ -16,7 +16,7 @@ use super::{
     penalize_writes, signal_speed, tag_body_mask, trace,
 };
 
-/// trace the [Drain]-stack penalization for the adiabatic regime, cartesian. `ndim` is the spatial
+/// trace the `Drain`-stack penalization for the adiabatic regime, cartesian. `ndim` is the spatial
 /// grid dimension (geometry, mask, force receipt); `dof` is the momentum count (the conserved
 /// 3-vector's active components). `dof == ndim` for hydro and full 3D MHD; `dof = 3, ndim = 2` for
 /// 2.5D MHD, where the out-of-plane momentum must be drained too (else its velocity blows up as the
@@ -32,7 +32,7 @@ pub fn penalize_drain_gv(
 }
 
 /// the isothermal twin: the drain scales den + mom and the sound speed is the
-/// constant `cs` param, so the delta outputs are mass + force. same [Drain]
+/// constant `cs` param, so the delta outputs are mass + force. same `Drain`
 /// stack, same integrator — the iso energy slot is zero-sized, so the e-channel
 /// drops out by construction.
 pub fn penalize_drain_iso_gv(

@@ -22,13 +22,13 @@ pub const C_LIGHT: Velocity = Velocity::new(2.997_924_58e10);
 /// planck constant [erg s] — converts photon energy to frequency (nu = E / h).
 pub const H_PLANCK: Action = Action::new(6.626_075_5e-27);
 
-/// elementary charge [statC] (esu) — Gaussian units, so it appears bare in B-field formulae.
+/// elementary charge `[statC]` (esu) — Gaussian units, so it appears bare in B-field formulae.
 pub const E_CHARGE: Charge = Charge::new(4.803_206_8e-10);
 
-/// electron mass [g].
+/// electron mass `[g]`.
 pub const M_E: Mass = Mass::new(9.109_389e-28);
 
-/// proton mass [g] — sets the upstream number density n = rho / m_p.
+/// proton mass `[g]` — sets the upstream number density n = rho / m_p.
 pub const M_P: Mass = Mass::new(1.672_623_1e-24);
 
 /// thomson cross section [cm^2].

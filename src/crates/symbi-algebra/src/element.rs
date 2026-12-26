@@ -17,7 +17,7 @@
 ///
 /// # safety
 /// the type must be contiguous, fixed-size, and zero-initialized bytes
-/// must produce a valid value. Buffer<T> relies on alloc_zeroed.
+/// must produce a valid value. `Buffer<T>` relies on alloc_zeroed.
 pub unsafe trait FieldElement: Copy {
     type Scalar: Copy + Send + Sync;
 }

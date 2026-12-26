@@ -26,7 +26,7 @@ use symbi_carrier::Scalar;
 // ---- generic state types ----
 
 /// conservative variables parameterized by energy model.
-/// adiabatic: nrg is S (real energy). isothermal: nrg is Zero<S> (zst).
+/// adiabatic: nrg is S (real energy). isothermal: nrg is `Zero<S>` (zst).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ConsG<S: Scalar, const D: usize, E: EnergyModel = Adiabatic, X: DyeModel = Undyed> {
     pub(crate) den: S,
@@ -48,7 +48,7 @@ pub struct ConsG<S: Scalar, const D: usize, E: EnergyModel = Adiabatic, X: DyeMo
 }
 
 /// primitive variables parameterized by energy model.
-/// adiabatic: pre is S (real pressure). isothermal: pre is Zero<S> (zst).
+/// adiabatic: pre is S (real pressure). isothermal: pre is `Zero<S>` (zst).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PrimG<S: Scalar, const D: usize, E: EnergyModel = Adiabatic> {
     pub(crate) rho: S,

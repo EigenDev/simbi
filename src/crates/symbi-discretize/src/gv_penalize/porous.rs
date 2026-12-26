@@ -17,7 +17,7 @@ use super::{
     solid_velocity_phys, tag_body_mask, trace, vector_from_cartesian,
 };
 
-/// trace the [PorousAccretor]-stack penalization for the adiabatic regime,
+/// trace the `PorousAccretor`-stack penalization for the adiabatic regime,
 /// cartesian, DOF = ndim. the porosity dial `p` scales the drain channel and
 /// `(1 - p)` the wall channels; the wall rates are `k_eta_n/t * c_s / dx`
 /// (sound-crossings per cell width — multiplicative dials so zero is an exact
@@ -82,7 +82,7 @@ pub fn penalize_porous_gv_spinning(
     )
 }
 
-/// the isothermal [PorousAccretor] twin: the same porous surface as
+/// the isothermal `PorousAccretor` twin: the same porous surface as
 /// `penalize_porous_gv` for the isothermal regime — the sound speed is the
 /// constant `cs` param and the delta outputs are mass + force.
 /// `p = 1` reduces bit-for-bit to `penalize_drain_iso`.

@@ -273,7 +273,7 @@ impl<S: Scalar, const N: usize> Matrix<S, N> {
     }
 
     /// matrix-vector product: (M v)_i = M_{ij} v_j.
-    /// generic over Scalar (unlike the Mul<Tensor> trait impls).
+    /// generic over Scalar (unlike the `Mul<Tensor>` trait impls).
     pub fn mul_vec(&self, v: &Tensor<S, N>) -> Tensor<S, N> {
         Tensor::new(std::array::from_fn(|ii| {
             let mut sum = S::ZERO;

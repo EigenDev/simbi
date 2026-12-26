@@ -28,16 +28,16 @@
 /// srmhd runs populate the stokes parameters from the magnetic-field geometry.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PhotonEvent {
-    /// emission time in the lab frame [s].
+    /// emission time in the lab frame `[s]`.
     pub t_emission: f64,
-    /// emission position [cm].
+    /// emission position `[cm]`.
     pub x: f64,
     pub y: f64,
     pub z: f64,
 
-    /// comoving (emitter-frame) photon frequency [Hz], sampled from the cell spectrum.
+    /// comoving (emitter-frame) photon frequency `[Hz]`, sampled from the cell spectrum.
     pub nu_emit: f64,
-    /// comoving energy the packet represents [erg] (the flux/intensity weight).
+    /// comoving energy the packet represents `[erg]` (the flux/intensity weight).
     pub energy_weight: f64,
     /// propagation direction (unit vector).
     pub px: f64,
@@ -71,7 +71,7 @@ pub struct PhotonEvent {
 }
 
 impl PhotonEvent {
-    /// the emission radius |r| [cm].
+    /// the emission radius |r| `[cm]`.
     #[inline]
     pub fn radius(&self) -> f64 {
         (self.x * self.x + self.y * self.y + self.z * self.z).sqrt()

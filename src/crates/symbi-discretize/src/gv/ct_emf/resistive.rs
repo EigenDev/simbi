@@ -16,8 +16,8 @@ use symbi_ir::{
 };
 
 /// the 2.5D cartesian ohmic resistive edge EMF: adds the anomalous/ohmic contribution `eta * J_z`
-/// to the out-of-plane edge EMF `ez` (efield[0]) in place, where `J_z = dB_y/dx - dB_x/dy` is the
-/// current on the z-edge from the staggered face field (`bx` = bface[0], `by` = bface[1]). the
+/// to the out-of-plane edge EMF `ez` (`efield[0]`) in place, where `J_z = dB_y/dx - dB_x/dy` is the
+/// current on the z-edge from the staggered face field (`bx` = `bface[0]`, `by` = `bface[1]`). the
 /// difference stencil is the adjoint of the `E -> B` induction curl (`rmhd_ct_curl_2d_dir_gv`): its
 /// `+1` neighbor offsets become the `-1` offsets here, so the composed `curl(eta * curl(B))` is a
 /// negative-definite discrete laplacian and the field diffuses, decaying as `exp(-eta k^2 t)`.
@@ -60,8 +60,8 @@ pub fn rmhd_resistive_emf_2d_gv() -> KernelProgram {
 }
 
 /// the 3D cartesian ohmic resistive edge EMF along edge `dir`: adds `eta * J_dir` to that edge's EMF
-/// (`emf` = efield[slot]) in place, where `J_dir = dB_p2/dx_p1 - dB_p1/dx_p2` is the current on the
-/// dir-edge from the two transverse face components (`b_p1` = bface[p1], `b_p2` = bface[p2],
+/// (`emf` = `efield[slot]`) in place, where `J_dir = dB_p2/dx_p1 - dB_p1/dx_p2` is the current on the
+/// dir-edge from the two transverse face components (`b_p1` = `bface[p1]`, `b_p2` = `bface[p2]`,
 /// p1=(dir+1)%3, p2=(dir+2)%3). the `-1` difference offsets are the adjoint of the per-dir induction
 /// curl `rmhd_ct_curl_3d_dir_gv` (whose `+1` reads they mirror), so the composed
 /// `curl(eta * curl(B))` is the negative-definite discrete laplacian and the field diffuses.
@@ -107,12 +107,12 @@ pub fn rmhd_resistive_emf_3d_dir_gv(dir: SweepAxis) -> KernelProgram {
 }
 
 /// the 2.5D cylindrical r-z ohmic resistive edge EMF: adds `eta * J_phi` to the out-of-plane edge
-/// EMF `ephi` (efield[0]) in place, where `J_phi` is the mimetic adjoint of the cylindrical induction
+/// EMF `ephi` (`efield[0]`) in place, where `J_phi` is the mimetic adjoint of the cylindrical induction
 /// curl `rmhd_ct_curl_cyl_rz_gv` — so `-curl(eta * J)` is a negative-definite laplacian (stable
 /// diffusion). metric-free form, from `J = W_E^-1 C^T W_F` with the natural cyl weights
 /// `w_r \propto r_edge, w_z \propto r_c, w_E \propto r_edge`, whose r-factors cancel; the discrete
-/// adjoint identity `<C E, B>_F = <E, J B>_E` pins it to machine precision. `B_r` = bface[0],
-/// `B_z` = bface[1]. `eta = 0` is an exact no-op.
+/// adjoint identity `<C E, B>_F = <E, J B>_E` pins it to machine precision. `B_r` = `bface[0]`,
+/// `B_z` = `bface[1]`. `eta = 0` is an exact no-op.
 pub fn rmhd_resistive_emf_cyl_rz_gv(spacing: &[Spacing]) -> KernelProgram {
     trace_kernel(|cx| {
         let ephi = ct_field(cx, CtScratchKey::edge(CtEdgeCt::Emf, CtWireName::Ephi));
@@ -167,7 +167,7 @@ pub fn rmhd_resistive_emf_cyl_rz_gv(spacing: &[Spacing]) -> KernelProgram {
 /// cyl r-z (`h = (1, 1)`) recovers the metric-free `d_z B_r - d_r B_z`; cyl r-phi and spherical r-theta
 /// (`h_2 = r`) grow the `(1/r) d_r(r .)` factor. the geometry-agnostic adjoint reference validates each
 /// chart; `-curl(eta J)` is negative-definite (magnetic energy decays). `eta = 0` is an exact no-op.
-/// `B_i` = bface[i]; scale factors are sampled at the staggered face/corner positions of each term.
+/// `B_i` = `bface[i]`; scale factors are sampled at the staggered face/corner positions of each term.
 pub fn rmhd_resistive_emf_ortho_gv(coords: Coords, spacing: &[Spacing]) -> KernelProgram {
     trace_kernel(|cx| {
         let e = ct_field(cx, CtScratchKey::edge(CtEdgeCt::Emf, CtWireName::E)); // the out-of-plane corner EMF

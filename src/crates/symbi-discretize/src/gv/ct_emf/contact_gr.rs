@@ -20,7 +20,7 @@ use symbi_ir::{
 };
 
 /// the curved-spacetime CT edge EMF for the 2.5D (r, theta) poloidal plane (edge = phi) — the
-/// contact assembly of [`rmhd_edge_emf_gv`] producing the densitized corner EMF
+/// contact assembly of [`rmhd_edge_emf_gv`](super::rmhd_edge_emf_gv) producing the densitized corner EMF
 /// `Etilde_phi = vtilde_theta Btilde_r - vtilde_r Btilde_theta` (vtilde = alpha v - beta,
 /// Btilde = sqrt(gamma) B) that the GR curl consumes:
 ///   cell terms:  sqrt(gamma)|cell x [(alpha v_p2 - beta_p2) b_p1 - (alpha v_p1 - beta_p1) b_p2]
@@ -183,7 +183,7 @@ pub fn rmhd_edge_emf_gr_gv(
 }
 
 /// the curved-spacetime CT edge EMF for the full 3D grid, along edge axis `dir` — the contact
-/// assembly of [`rmhd_edge_emf_gv`] producing the densitized corner EMF the GR curl consumes:
+/// assembly of [`rmhd_edge_emf_gv`](super::rmhd_edge_emf_gv) producing the densitized corner EMF the GR curl consumes:
 ///   cell terms:  sqrt(gamma)|cell x [(alpha v_p2 - beta_p2) b_p1 - (alpha v_p1 - beta_p1) b_p2]
 ///   face terms:  alpha sqrt(gamma)|face x (raw mag-row flux)
 /// every gather point carries the metric factors at its own 3d position: the edge is

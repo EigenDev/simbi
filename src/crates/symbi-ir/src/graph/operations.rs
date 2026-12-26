@@ -106,7 +106,7 @@ pub enum Op {
     ///   let mut acc_0 = init_0; ... let mut acc_{N-1} = init_{N-1};
     ///   for i in 0..count {
     ///       // all `steps[j]` computed from the old acc_* (simultaneous / Jacobi)
-    ///       acc_0 = steps[0]; ...; acc_{N-1} = steps[N-1];
+    ///       acc_0 = `steps[0]`; ...; acc_{N-1} = `steps[N-1]`;
     ///   }
     ///   acc_{result}
     ///

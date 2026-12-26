@@ -89,7 +89,7 @@ fn hlld_rmhd_converge<S: Scalar, const D: usize>(
 /// maps the physical contravariant velocity/field into the frame where the spatial metric is the
 /// identity: V_hat = E^{-1} v, B_hat = E^{-1} B (whence W_hat = W, |B_hat|^2 = |B|^2, V_hat.B_hat = v.B
 /// — every Lorentz scalar preserved). the flat MUB09 solver runs there and the intercell
-/// flux maps back exactly, with the single normal factor E_dd = E[dir][dir]:
+/// flux maps back exactly, with the single normal factor E_dd = `E[dir][dir]`:
 ///   F_D   = E_dd F_hat_D,             F_tau = E_dd F_hat_tau,
 ///   F_B^i = E_dd (E F_hat_B)^i        (contravariant induction flux),
 ///   F_S_j = E_dd (E^{-T} F_hat_S)_j   (covariant momentum; the Valencia pressure term is the mixed

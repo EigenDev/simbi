@@ -424,7 +424,7 @@ pub fn inertial_momentum_probe_gv(
 
 /// the gv full geometric-momentum-source probe — the carrier mirror of the ctx
 /// `geometric_momentum_sources` path (+ the rmhd adapter): build the cell geometry, form the
-/// per-component source `S^i = -Gamma^i_jk T^jk` via [`gv_geometric_source`], write `s_k`. a host
+/// per-component source `S^i = -Gamma^i_jk T^jk` via `gv_geometric_source`, write `s_k`. a host
 /// test bit-diffs it against the analytic pressure + inertial (+ rmhd magnetic) forms. `axes`
 /// carries the role map (the cyl r-z swirl `[0, 2]` with `ncomp > ndim`).
 pub fn geometric_momentum_source_probe_gv(

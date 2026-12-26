@@ -218,7 +218,7 @@ fn apply_dag_core_gv(
 /// the in-place source-apply kernel `cons += dt*S` over admitted sources — the AOT bake feeds
 /// admitted specs per (regime, ndim), the runtime feeds `RuntimeSource`'s admitted programs
 /// loaded from a `SourceConfig` at sim startup. the `(Stage, Accumulate)` instance of
-/// [`apply_dag_core_gv`].
+/// `apply_dag_core_gv`.
 pub fn source_apply_gv(
     coords: Coords,
     spacing: &[Spacing],
@@ -242,7 +242,7 @@ pub fn source_apply_gv(
 }
 
 /// driven-boundary entry: prescribe the primitive state from coordinate DAGs — the
-/// `(Coord, Assign)` instance of [`apply_dag_core_gv`]. the prescription pairs a slot
+/// `(Coord, Assign)` instance of `apply_dag_core_gv`. the prescription pairs a slot
 /// `"den"`/`"mom"`/`"nrg"` (mapping to `prim.rho`/`prim.vel_k`/`prim.pre`) with the DAG that
 /// reads only `x_k`/`t`/`p_i` and outputs the prescribed value. dispatched over a face's
 /// ghost band.

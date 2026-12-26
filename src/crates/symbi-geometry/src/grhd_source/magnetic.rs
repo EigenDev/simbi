@@ -9,7 +9,7 @@
 
 use super::{Dual, Metric, Scalar, Tensor, adm_contraction_blocks, contract_stress};
 
-/// the full GRMHD covariant valencia source — [`grhd_covariant_source`] with the ideal-MHD
+/// the full GRMHD covariant valencia source — [`grhd_covariant_source`](super::grhd_covariant_source) with the ideal-MHD
 /// stress `T^{mu nu} = (rho h + b^2) u^mu u^nu + (p + b^2/2) g^{mu nu} - b^mu b^nu` in the same
 /// per-axis contraction — the electromagnetic stress enters through `T` alone. the caller
 /// supplies the metric-free rest enthalpy density `rho_h = rho + Gamma/(Gamma-1) p`, the

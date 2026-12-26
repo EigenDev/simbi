@@ -117,7 +117,7 @@ pub enum KernelId {
     BandEnergy {
         ndim: u8,
     },
-    /// the immersed-boundary [Drain] penalization: the
+    /// the immersed-boundary `Drain` penalization: the
     /// property-algebra kernel whose p = 1 stack reduces bit-exactly to the
     /// uniform-scaling drain. adiabatic, cartesian.
     PenalizeDrain {
@@ -127,7 +127,7 @@ pub enum KernelId {
     PenalizeDrainIso {
         ndim: u8,
     },
-    /// the [PorousAccretor] penalization: the porosity
+    /// the `PorousAccretor` penalization: the porosity
     /// dial p scales the drain, (1 - p) the wall channels; independent
     /// normal/tangential wall rates (free-slip = tangential rate zero,
     /// exactly). p = 1 reduces bit-exactly to `PenalizeDrain`. adiabatic,

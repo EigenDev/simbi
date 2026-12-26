@@ -101,7 +101,7 @@ impl LinFormR {
     }
 
     /// rename the form's field keys through `rename` (the per-dir generic emf keys
-    /// e_p1/e_p2 -> physical e_<axis>). unlike the cartesian `canonicalize`, the
+    /// e_p1/e_p2 -> physical `e_<axis>`). unlike the cartesian `canonicalize`, the
     /// per-dir generic scalar widths do not appear in the curvilinear coefficients
     /// (the geometry is built from the absolute axis scalars x_lo_N/dx_N, not
     /// per-dir id_pN), so only the field keys are renamed here.

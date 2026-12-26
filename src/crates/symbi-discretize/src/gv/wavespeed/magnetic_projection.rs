@@ -15,7 +15,7 @@ use super::{
 };
 
 /// the FOFC admissible-boundary projection for gr-mhd — the magnetized twin of
-/// [`fofc_project_gr_gv`], and the provable replacement for the RMHD freeze parachute.
+/// [`fofc_project_gr_gv`](super::fofc_project_gr_gv), and the provable replacement for the RMHD freeze parachute.
 ///
 /// two facts make the hydro projection carry over unchanged:
 /// - the RMHD c2p's own admissibility criterion is the B-free cone `E^2 > D^2 + gamma^{ij} S_i S_j`

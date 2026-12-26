@@ -33,11 +33,11 @@ pub const DOPPLER_BAND: f64 = 3.0;
 pub const DOPPLER_BOLOMETRIC: f64 = 4.0;
 
 /// convert a CGS spectral flux density [erg/(s cm^2 Hz)] to milli-janskys:
-/// 1 Jy = 1e-23 erg/(s cm^2 Hz), and 1 mJy = 1e-3 Jy, so [erg/(s cm^2 Hz)] * 1e26 = [mJy].
+/// 1 Jy = 1e-23 erg/(s cm^2 Hz), and 1 mJy = 1e-3 Jy, so `[erg/(s cm^2 Hz)]` * 1e26 = `[mJy]`.
 pub const MJY_PER_CGS_FLUX: f64 = 1.0e26;
 
 /// flux density binned by observer time and frequency. `fluxes` is `n_times * n_freqs`,
-/// indexed `t_bin * n_freqs + f_bin` in [mJy].
+/// indexed `t_bin * n_freqs + f_bin` in `[mJy]`.
 #[derive(Clone, Debug)]
 pub struct ObserverLightcurve {
     pub times: Vec<f64>,
@@ -50,7 +50,7 @@ pub struct ObserverLightcurve {
 /// free representation — unlike a polar (theta, phi) grid whose `1/theta` cell area spuriously
 /// over-brightens the center and erases the limb-brightened ring. `intensity` is row-major
 /// `[iy * n_pix + ix]` in surface-brightness units (weight per cm^2 of sky plane); `half_width`
-/// is the image half-width as a projected length [cm] (divide by the luminosity distance for
+/// is the image half-width as a projected length `[cm]` (divide by the luminosity distance for
 /// an angular half-width).
 #[derive(Clone, Debug)]
 pub struct SkyImage {
@@ -127,8 +127,8 @@ fn bin_index(edges: &[f64], x: f64) -> Option<usize> {
 /// light curve for a chosen line of sight = the sky map integrated over the sky. each
 /// non-absorbed packet is binned by its EATS arrival time and contributes the same beamed
 /// flux the sky map would place on the image: `F_nu = energy * delta^doppler_power /
-/// (4 pi d_L^2 dt dnu)` in [mJy]. `time_bins` are day edges; `frequencies` are the center
-/// observed frequencies [Hz] (one light curve each), each with a monochromatic band of width
+/// (4 pi d_L^2 dt dnu)` in `[mJy]`. `time_bins` are day edges; `frequencies` are the center
+/// observed frequencies `[Hz]` (one light curve each), each with a monochromatic band of width
 /// `dnu = nu0 * frac_bandwidth`. because the catalog's `nu_emit` are importance-sampled from
 /// the SPN98 synchrotron spectrum, banding on the observed frequency recovers the true per-Hz
 /// flux density (not the crude all-energy/dnu approximation). `doppler_power` is 3 for the

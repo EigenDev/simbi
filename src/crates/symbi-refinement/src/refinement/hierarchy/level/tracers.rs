@@ -33,7 +33,7 @@ where
     ///
     /// the registrations live on the root, which owns the history; a finer level defers to it. a
     /// tile of a decomposed run holds part of the level, so its driver merges every tile's
-    /// partials once the level's tails have run ([`tiles_level_census`]).
+    /// partials once the level's tails have run ([`tiles_level_census`](super::super::tiles_level_census)).
     pub(super) fn sample_per_level_censuses(&mut self, level: usize, time: f64) {
         if self.levels[0].state.store.censuses.is_empty() || self.run_levels.is_some() {
             return;

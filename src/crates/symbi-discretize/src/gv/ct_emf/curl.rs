@@ -106,7 +106,7 @@ fn ct_curl_metric_gv<'t>(
 }
 
 /// the 2.5D in-plane CT curl B-update along a single face axis `dir` from the single
-/// out-of-plane corner EMF Ez (cartesian), in-place on `b` (bface[dir]). one kernel per dir
+/// out-of-plane corner EMF Ez (cartesian), in-place on `b` (`bface[dir]`). one kernel per dir
 /// (mirroring the 3D `rmhd_ct_curl_3d_dir`) because bx lives on x-faces and by on
 /// y-faces — distinct staggered domains, each updated over its own face domain so
 /// the high boundary face is covered. dir=0: dBx/dt = -dEz/dy -> b -= dt*idy*(Ez[j+1]-Ez);
@@ -146,12 +146,12 @@ pub fn rmhd_ct_curl_2d_dir_gv(dir: SweepAxis) -> KernelProgram {
 }
 
 /// the 2.5D cylindrical r-z (axisymmetric) CT curl from the single out-of-plane edge EMF
-/// E_phi (efield[0]), in-place on `b` (bface[dir]). derived from the 3D cyl curl restricted
+/// E_phi (`efield[0]`), in-place on `b` (`bface[dir]`). derived from the 3D cyl curl restricted
 /// to E_phi with d/dphi = 0 (verified to reproduce the 3D-cyl ct_curl_metric formula):
 ///   dir=0 (B_r, r-face):  dB_r/dt = +d_z E_phi            (z = grid axis 1; flat, no metric)
 ///   dir=1 (B_z, z-face):  dB_z/dt = -(1/r) d_r(r E_phi)   (r = grid axis 0; cylindrical metric)
 /// r is computed per-cell from gv_axis_face_at(cx, 0, ..) (the geom scalars x_lo_0/dx_0). E_phi is
-/// the corner field at offsets [0,0]/[+grid]. div(B)=0 preserved by the discrete d-of-d.
+/// the corner field at offsets `[0,0]/[+grid]`. div(B)=0 preserved by the discrete d-of-d.
 pub fn rmhd_ct_curl_cyl_rz_gv(dir: SweepAxis, spacing: &[Spacing]) -> KernelProgram {
     let dir = dir.index();
     trace_kernel(|cx| {
@@ -206,12 +206,12 @@ pub fn rmhd_ct_curl_cyl_rz_gv(dir: SweepAxis, spacing: &[Spacing]) -> KernelProg
 }
 
 /// the 2.5D cylindrical r-phi disk CT curl from the single out-of-plane edge EMF E_z
-/// (efield[0]), in-place on `b` (bface[dir]). derived from the cyl curl restricted to E_z with
+/// (`efield[0]`), in-place on `b` (`bface[dir]`). derived from the cyl curl restricted to E_z with
 /// d/dz = 0 (verified to preserve the staggered cyl div(B) = (1/r)d_r(r B_r) + (1/r)d_phi B_phi):
 ///   dir=0 (B_r, r-face):   dB_r/dt   = -(1/r) d_phi E_z   (phi = grid axis 1; 1/r metric, r = the r-face radius)
 ///   dir=1 (B_phi, phi-face): dB_phi/dt = +d_r E_z         (r = grid axis 0; flat, metric-free — mirror of r-z)
 /// r is the r-face radius (where B_r lives) via gv_axis_face_at(cx, 0, .., 0). E_z is the corner field
-/// at offsets [0,0]/[+grid]. div(B)=0 preserved by the discrete d-of-d (mixed partials cancel).
+/// at offsets `[0,0]/[+grid]`. div(B)=0 preserved by the discrete d-of-d (mixed partials cancel).
 pub fn rmhd_ct_curl_cyl_rphi_gv(dir: SweepAxis, spacing: &[Spacing]) -> KernelProgram {
     let dir = dir.index();
     trace_kernel(|cx| {
@@ -259,7 +259,7 @@ pub fn rmhd_ct_curl_cyl_rphi_gv(dir: SweepAxis, spacing: &[Spacing]) -> KernelPr
 }
 
 /// the 2.5D spherical (r-theta plane, out-of-plane phi) CT curl from the single corner EMF
-/// E_phi (efield[0]), in-place on `b` (bface[dir]). faraday dB/dt = -curl E with E = E_phi phi-hat
+/// E_phi (`efield[0]`), in-place on `b` (`bface[dir]`). faraday dB/dt = -curl E with E = E_phi phi-hat
 /// (axisymmetric) gives the spherical-metric in-plane update:
 ///   dir=0 (B_r,   r-face):     dB_r/dt   = -(1/(r_f sin th_c)) d_th(sin th * E_phi)   (th = grid axis 1)
 ///   dir=1 (B_th, theta-face):  dB_th/dt  = +(1/r_c) d_r(r * E_phi)                     (r  = grid axis 0)
@@ -323,7 +323,7 @@ pub fn rmhd_ct_curl_2d_sph_gv(dir: SweepAxis, spacing: &[Spacing]) -> KernelProg
 }
 
 /// the 2.5D curved-spacetime (r-theta plane) CT curl from the single densitized corner EMF
-/// `Etilde_phi` (efield[0]), in-place on the physical `b` (bface[dir]). the update evolves the
+/// `Etilde_phi` (`efield[0]`), in-place on the physical `b` (`bface[dir]`). the update evolves the
 /// densitized field Btilde^i = sqrt(gamma) B^i with the coordinate curl — the form whose
 /// discrete divergence d_i Btilde^i telescopes to zero for arbitrary per-face constant weights —
 /// then divides back by this face's own weight `w = sqrt(gamma)(face center) x coordinate
@@ -335,7 +335,7 @@ pub fn rmhd_ct_curl_2d_sph_gv(dir: SweepAxis, spacing: &[Spacing]) -> KernelProg
 /// orientation eps(a0, a1, k) of the grid pair, +1 where the grid axes carry the cyclic pair
 /// (spherical [r, theta], cartesian [x, y], the disk [R, phi]) and -1 on the cylindrical [R, z]
 /// plane, whose cyclic in-plane pair is (z, R). sqrt(gamma) comes from the metric
-/// trait at the face center via [`gr_adm_at`] / [`gr_plane_pos`], so one builder serves every
+/// trait at the face center via `gr_adm_at` / `gr_plane_pos`, so one builder serves every
 /// KS-family chart. div preservation for a nontrivial poloidal field is pinned by
 /// tests/rmhd_ct_curl_2d_sph_gr_divb.rs (the w-weighted divergence, machine-zero).
 pub fn rmhd_ct_curl_2d_sph_gr_gv(

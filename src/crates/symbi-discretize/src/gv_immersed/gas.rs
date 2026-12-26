@@ -229,7 +229,7 @@ fn static_potential_face_work_gv<'t>(
 }
 
 /// the body pass of a single static potential on an adiabatic axisymmetric plane: the momentum
-/// source of [`body_source_gv`] with the energy rate of [`static_potential_face_work_gv`]. the body
+/// source of [`body_source_gv`] with the energy rate of `static_potential_face_work_gv`. the body
 /// scalars are slot 0's; the dispatch admits exactly one body.
 pub fn body_source_face_work_gv(
     coords: Coords,

@@ -28,7 +28,7 @@ pub fn clamp(ii: isize, lo: isize, hi: isize) -> isize {
 }
 
 /// mirror (reflecting): ghost reads the cell reflected across the boundary.
-/// ghost[lo-1] reads interior[lo], ghost[lo-2] reads interior[lo+1], etc.
+/// `ghost[lo-1]` reads `interior[lo]`, `ghost[lo-2]` reads `interior[lo+1]`, etc.
 pub fn mirror(ii: isize, lo: isize, hi: isize) -> isize {
     if ii < lo {
         2 * lo - ii - 1
@@ -40,7 +40,7 @@ pub fn mirror(ii: isize, lo: isize, hi: isize) -> isize {
 }
 
 /// periodic (wrap): ghost reads from the opposite end of the domain.
-/// ghost[lo-1] reads interior[hi-1], ghost[hi] reads interior[lo], etc.
+/// `ghost[lo-1]` reads `interior[hi-1]`, `ghost[hi]` reads `interior[lo]`, etc.
 pub fn periodic(ii: isize, lo: isize, hi: isize) -> isize {
     let n = hi - lo;
     lo + ((ii - lo) % n + n) % n
@@ -50,7 +50,7 @@ pub fn periodic(ii: isize, lo: isize, hi: isize) -> isize {
 pub type IndexMap = fn(isize, isize, isize) -> isize;
 
 /// apply a per-axis index map to a D-dimensional index.
-/// maps[dd] is applied to idx[dd] with bounds [lo[dd], hi[dd]).
+/// `maps[dd]` is applied to `idx[dd]` with bounds `[lo[dd], hi[dd])`.
 pub fn map_nd<const D: usize>(
     idx: [isize; D],
     lo: [isize; D],

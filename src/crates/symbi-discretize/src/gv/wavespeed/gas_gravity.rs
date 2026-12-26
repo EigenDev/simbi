@@ -18,7 +18,7 @@ use super::{
 };
 
 /// the source-admissibility CFL for GR-hydro — the wu 2017 lambda_S mechanism, the perfect-fluid
-/// analogue of [`rmhd_source_cfl_gr_gv`] (no magnetic field). the covariant geodesic source
+/// analogue of [`rmhd_source_cfl_gr_gv`](super::rmhd_source_cfl_gr_gv) (no magnetic field). the covariant geodesic source
 /// S = (S_mom, S_tau) advances U -> U + dt S; the timestep must keep U + dt S inside the admissible
 /// cone q(U) = E - sqrt(D^2 + gamma^{ij} S_i S_j) >= 0 (E = tau + D). with `psi` absent the cone is
 /// homogeneous in the state, so the rate is available in closed form as the sum of the two orders

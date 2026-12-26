@@ -38,7 +38,7 @@ pub fn lorentz_factor(gamma_beta: f64) -> f64 {
     (1.0 + gamma_beta * gamma_beta).sqrt()
 }
 
-/// post-shock magnetic field [gauss] from equipartition: B = sqrt(8 pi eps_b u_e), with the
+/// post-shock magnetic field `[gauss]` from equipartition: B = sqrt(8 pi eps_b u_e), with the
 /// internal energy density `rho_e` [erg/cm^3] and the magnetic-energy fraction `eps_b`. the
 /// sqrt of an energy density yielding a magnetic field is exactly the half-integer dimension
 /// the units encoding exists for.
@@ -47,7 +47,7 @@ pub fn shock_bfield(rho_e: EnergyDensity, eps_b: f64) -> MagneticField {
     (8.0 * PI * eps_b * rho_e).sqrt()
 }
 
-/// the gyration (Larmor) frequency scale [Hz] for the field `bfield` [gauss]:
+/// the gyration (Larmor) frequency scale `[Hz]` for the field `bfield` `[gauss]`:
 /// nu_g = (3 / 4 pi) (e / m_e c) B. the synchrotron frequency of an electron at lorentz
 /// factor gamma_e is nu = nu_g gamma_e^2 (see `nu`).
 #[inline]
@@ -62,14 +62,14 @@ pub fn total_synch_power(w: f64, ub: EnergyDensity, beta: f64) -> Power {
     (4.0 / 3.0) * SIGMA_THOMSON * C_LIGHT * (beta * beta) * (w * w) * ub
 }
 
-/// synchrotron frequency [Hz] of an electron at lorentz factor `gamma_e`: nu = nu_g gamma_e^2.
+/// synchrotron frequency `[Hz]` of an electron at lorentz factor `gamma_e`: nu = nu_g gamma_e^2.
 #[inline]
 pub fn nu(gamma_e: f64, nu_g: Frequency) -> Frequency {
     nu_g * (gamma_e * gamma_e)
 }
 
 /// the cooling (critical) lorentz factor (dimensionless): the gamma above which an electron
-/// radiates away its energy within the emitter-frame time `t_emitter` [s].
+/// radiates away its energy within the emitter-frame time `t_emitter` `[s]`.
 /// gamma_c = 6 pi m_e c / (sigma_T B^2 t).
 #[inline]
 pub fn critical_lorentz(bfield: MagneticField, t_emitter: Time) -> f64 {
@@ -84,7 +84,7 @@ pub fn max_power_per_frequency(bfield: MagneticField) -> SpectralPower {
 }
 
 /// the peak emissivity per unit frequency [erg/(s Hz cm^3)] of a cell with electron density `n`
-/// [cm^-3] in field `bfield` [gauss] for spectral index `p` — the cell's emission normalization.
+/// `[cm^-3]` in field `bfield` `[gauss]` for spectral index `p` — the cell's emission normalization.
 #[inline]
 pub fn emissivity(bfield: MagneticField, n: NumberDensity, p: f64) -> SpectralEmissivity {
     let coeff = (9.6323 / 8.0 / PI) * (p - 1.0) / (3.0 * p - 1.0) * 3.0_f64.sqrt();
@@ -138,7 +138,7 @@ pub fn spectral_shape(p: f64, nu_prime: Frequency, nu_c: Frequency, nu_m: Freque
 /// `amps[k] * nu^exps[k] == spectral_shape(nu)` inside segment k). this is the single source of
 /// the spectrum's segment structure — the frequency sampler and the band-energy integral both
 /// consume it, so the monte-carlo packets and the deterministic deposit share one emissivity.
-/// frequencies are raw f64 [Hz] (the amplitudes carry the compensating Hz^-a).
+/// frequencies are raw f64 `[Hz]` (the amplitudes carry the compensating Hz^-a).
 pub struct SpectralSegments {
     pub bounds: [f64; 4],
     pub exps: [f64; 3],
@@ -184,7 +184,7 @@ pub(crate) fn power_integral(a: f64, lo: f64, hi: f64) -> f64 {
     }
 }
 
-/// the band-integrated spectral shape `int spectral_shape(nu) dnu` over `[nu_lo, nu_hi]` [Hz].
+/// the band-integrated spectral shape `int spectral_shape(nu) dnu` over `[nu_lo, nu_hi]` `[Hz]`.
 /// `emissivity * band_integrated_shape` is the total per-volume synchrotron power radiated in
 /// the band — the normalization that ties a monte-carlo packet budget to the per-Hz emissivity
 /// the deterministic deposit uses.

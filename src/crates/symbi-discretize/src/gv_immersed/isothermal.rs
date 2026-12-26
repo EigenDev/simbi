@@ -180,7 +180,7 @@ pub(crate) fn body_evolved_iso_gv<'t>(
     (den_new, mom_new)
 }
 
-/// host-testable trace of the standalone body kick [`body_evolved_gv`], which reaches production
+/// host-testable trace of the standalone body kick `body_evolved_gv`, which reaches production
 /// inlined into the FOFC freeze parachute, wholly inside that kernel's boundary. reads and
 /// writes cons; the law it carries is that the kick leaves internal energy exactly fixed, because
 /// the energy it credits is exactly the kinetic energy its own momentum update implies.
@@ -223,7 +223,7 @@ pub fn body_evolved_probe_gv(
     })
 }
 
-/// the isothermal twin of [`body_applied_gv`]: the body contribution is evaluated at `src` (the
+/// the isothermal twin of [`body_applied_gv`](super::body_applied_gv): the body contribution is evaluated at `src` (the
 /// stage input) and applied to `dst` (the flux-advanced conserved state). there is no energy
 /// equation here, so the entropy the adiabatic form loses has nowhere to show up — but the
 /// momentum source is subject to the same composition: a complete source operator applied on top

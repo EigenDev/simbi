@@ -31,7 +31,7 @@ use symbi_algebra::{FieldElement, Tensor};
 use symbi_carrier::Scalar;
 
 /// MHD primitive variables: hydro primitives + magnetic field, generic over the
-/// energy model `E` (Adiabatic scalar pressure slot, or IsoModel Zero<S> zst).
+/// energy model `E` (Adiabatic scalar pressure slot, or IsoModel `Zero<S>` zst).
 /// (PartialEq is intentionally not derived — E::Slot is not PartialEq generically.)
 #[derive(Clone, Copy, Debug)]
 pub struct MhdPrimG<S: Scalar, const D: usize, E: EnergyModel = Adiabatic> {
@@ -138,7 +138,7 @@ impl<S: Scalar, const D: usize, E: EnergyModel> crate::state::SeedableCons<S, D>
 pub type MhdPrim<S, const D: usize> = MhdPrimG<S, D, Adiabatic>;
 pub type MhdCons<S, const D: usize> = MhdConsG<S, D, Adiabatic>;
 
-/// isothermal MHD state — no energy/pressure slot (Zero<S> zst).
+/// isothermal MHD state — no energy/pressure slot (`Zero<S>` zst).
 pub type IsoMhdPrim<S, const D: usize> = MhdPrimG<S, D, IsoModel>;
 pub type IsoMhdCons<S, const D: usize> = MhdConsG<S, D, IsoModel>;
 

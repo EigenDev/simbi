@@ -44,7 +44,7 @@ pub struct BmProfile {
     pub gamma_shock: f64,
 }
 
-/// the shock lorentz factor squared at lab time `t` [s] for an adiabatic k=0 blast (energy
+/// the shock lorentz factor squared at lab time `t` `[s]` for an adiabatic k=0 blast (energy
 /// conserving): gamma_sh^2 = 17 E / (8 pi rho_1 c^5 t^3). dimensionally checked via `units`.
 pub fn shock_lorentz_factor_sq(e_iso: f64, n0: f64, t: f64) -> f64 {
     let rho1: MassDensity = M_P * NumberDensity::new(n0);
@@ -53,7 +53,7 @@ pub fn shock_lorentz_factor_sq(e_iso: f64, n0: f64, t: f64) -> f64 {
     ((17.0 * Energy::new(e_iso)) / denom).value()
 }
 
-/// the Blandford-McKee radial profile at lab time `t` [s], sampled over `n_cells` log-spaced
+/// the Blandford-McKee radial profile at lab time `t` `[s]`, sampled over `n_cells` log-spaced
 /// values of the self-similar variable `chi` in [1, `chi_max`] (chi = 1 at the shock).
 pub fn bm_profile(e_iso: f64, n0: f64, t: f64, chi_max: f64, n_cells: usize) -> BmProfile {
     let gamma_sh_sq = shock_lorentz_factor_sq(e_iso, n0, t);
@@ -100,7 +100,7 @@ pub fn bm_profile(e_iso: f64, n0: f64, t: f64, chi_max: f64, n_cells: usize) -> 
 }
 
 /// build an image-ready photon catalog for a Blandford-McKee afterglow observed on-axis at
-/// observer time `t_obs_day` [day], by integrating the EATS over the blast's time evolution.
+/// observer time `t_obs_day` `[day]`, by integrating the EATS over the blast's time evolution.
 ///
 /// lab times are sampled log-spaced over `[lo_factor, hi_factor] * t_obs_s/(1+z)` (the limb of
 /// the image comes from `t ~ t_obs`, the center from much later/decelerated stages, so the span

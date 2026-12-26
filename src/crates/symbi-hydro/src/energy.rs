@@ -20,7 +20,7 @@ use symbi_carrier::Scalar;
 // ---- energy slot trait ----
 
 /// operations on a scalar-or-absent energy/pressure slot. adiabatic implements
-/// this with S directly; isothermal implements with Zero<S> (all ops are no-ops).
+/// this with S directly; isothermal implements with `Zero<S>` (all ops are no-ops).
 ///
 /// **PartialEq deliberately not a super-trait** (Tier 1.7): native `==` on a
 /// generic `S: Scalar` is an A1 violation (Gv's `PartialEq` is non-physical
@@ -135,7 +135,7 @@ impl<S: Scalar> EnergySlot<S> for Zero<S> {
 /// energy/pressure slot in conservative/primitive state types, and names the
 /// thermodynamic closure kind a lawful equation of state must share.
 pub trait EnergyModel: Copy + 'static {
-    /// the storage type for energy/pressure. S for adiabatic, Zero<S> for isothermal.
+    /// the storage type for energy/pressure. S for adiabatic, `Zero<S>` for isothermal.
     type Slot<S: Scalar>: EnergySlot<S>;
 
     /// the thermodynamic closure kind this model supplies: `EnergyEvolving`
@@ -186,7 +186,7 @@ impl EnergyModel for IsoModel {
 /// orthogonal to [`EnergyModel`]: `D_chi = rho chi` involves no energy, so an isothermal run
 /// carries a dye exactly as an adiabatic one does.
 pub trait DyeModel: Copy + 'static {
-    /// the storage type for the conserved dye. S when a dye is carried, Zero<S> when not.
+    /// the storage type for the conserved dye. S when a dye is carried, `Zero<S>` when not.
     type Slot<S: Scalar>: EnergySlot<S>;
 
     /// whether fields should allocate dye storage.

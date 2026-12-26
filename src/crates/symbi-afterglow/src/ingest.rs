@@ -31,7 +31,7 @@ use crate::units::{Energy, Time, Volume};
 /// a geometry-neutral hydro cell, in the global Cartesian frame the afterglow works in.
 #[derive(Clone, Copy, Debug)]
 pub struct Cell {
-    /// cell-center position [cm].
+    /// cell-center position `[cm]`.
     pub position: [f64; 3],
     /// fluid three-velocity (units of c) as a Cartesian vector — direction captures spreading.
     pub beta_vec: [f64; 3],
@@ -41,7 +41,7 @@ pub struct Cell {
     pub pre: f64,
     /// proper cell volume [cm^3].
     pub volume: f64,
-    /// lab-frame emission time [s] (the checkpoint's time).
+    /// lab-frame emission time `[s]` (the checkpoint's time).
     pub t_emission: f64,
 }
 
@@ -72,7 +72,7 @@ impl Cell {
 }
 
 /// the emission microphysics shared by every cell (the parts of `SimConditions` the cell path
-/// needs). `dt` is the emission timestep [s] each cell radiates over (the checkpoint spacing).
+/// needs). `dt` is the emission timestep `[s]` each cell radiates over (the checkpoint spacing).
 #[derive(Clone, Copy, Debug)]
 pub struct Microphysics {
     pub p: f64,

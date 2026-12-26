@@ -169,9 +169,9 @@ impl<S: Scalar, const D: usize> SpatialMetric<S, D> {
     /// are the orthonormal frame vectors e_hat_a (contravariant, in coordinate components) from a
     /// gram-schmidt of the coordinate basis with respect to gamma, processing the transverse axes
     /// first and the normal `dir` last. because each transverse e_hat lives purely in the transverse
-    /// coordinate plane (zero `dir` component), the normal maps cleanly: v^dir = E[dir][dir]
+    /// coordinate plane (zero `dir` component), the normal maps cleanly: v^dir = `E[dir][dir]`
     /// V_hat^dir, so a contravariant/covariant/flux quantity transforms to and from the frame where
-    /// the metric is the identity by E (and E^{-1}) with the single normal factor E[dir][dir]. this
+    /// the metric is the identity by E (and E^{-1}) with the single normal factor `E[dir][dir]`. this
     /// is the tetrad that reduces the GR MUB09 solve to the flat solver on any symmetric-positive
     /// spatial metric (diagonal Schwarzschild/KS -> E = diag(1/sqrt(gamma_ii)); non-diagonal Kerr ->
     /// the full triangular tetrad). the frame is: V_hat = E^{-1} v, B_hat = E^{-1} B.

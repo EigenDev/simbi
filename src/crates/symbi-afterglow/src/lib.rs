@@ -64,7 +64,7 @@ use units::{EnergyDensity, Frequency, Length, MassDensity, Time, Velocity};
 pub struct SimConditions {
     /// snapshot timestep [code units] — the emitting cell's effective lifetime.
     pub dt: f64,
-    /// observer polar angle from the jet axis [rad]. 0 = on-axis (axisymmetric).
+    /// observer polar angle from the jet axis `[rad]`. 0 = on-axis (axisymmetric).
     pub theta_obs: f64,
     /// adiabatic index gamma_ad (sets internal energy = pre / (gamma_ad - 1)).
     pub adiabatic_index: f64,
@@ -78,9 +78,9 @@ pub struct SimConditions {
     pub eps_e: f64,
     /// fraction of shock energy in the magnetic field.
     pub eps_b: f64,
-    /// luminosity distance to the source [cm].
+    /// luminosity distance to the source `[cm]`.
     pub d_l: Length,
-    /// observer frequencies to evaluate [Hz].
+    /// observer frequencies to evaluate `[Hz]`.
     pub nus: Vec<Frequency>,
 }
 
@@ -108,22 +108,22 @@ pub struct QuantScales {
 pub struct HydroFields<'a> {
     /// mass density [code units].
     pub rho: &'a [f64],
-    /// four-velocity magnitude gamma*beta [dimensionless].
+    /// four-velocity magnitude gamma*beta `[dimensionless]`.
     pub gamma_beta: &'a [f64],
     /// pressure [code units].
     pub pre: &'a [f64],
 }
 
 /// the spherical mesh the snapshot lives on: `x1` = radius (log-spaced, code-length), `x2` = polar
-/// angle theta [rad], `x3` = azimuth phi [rad] (present only for genuine 3D / off-axis). `data_dim`
+/// angle theta `[rad]`, `x3` = azimuth phi `[rad]` (present only for genuine 3D / off-axis). `data_dim`
 /// is the intrinsic dimensionality of the field arrays (1/2/3) — a 1D run broadcasts over theta/phi.
 #[derive(Clone, Copy, Debug)]
 pub struct Mesh<'a> {
     /// radial cell centers [code-length], log-spaced (ascending).
     pub x1: &'a [f64],
-    /// polar-angle cell centers [rad] (ascending).
+    /// polar-angle cell centers `[rad]` (ascending).
     pub x2: &'a [f64],
-    /// azimuthal cell centers [rad]; `None` for axisymmetric / on-axis runs.
+    /// azimuthal cell centers `[rad]`; `None` for axisymmetric / on-axis runs.
     pub x3: Option<&'a [f64]>,
     /// intrinsic field dimensionality (1, 2, or 3).
     pub data_dim: i64,

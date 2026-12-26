@@ -212,10 +212,10 @@ impl CompiledKernel {
     /// distance along the slow axes exceeds cache, so every neighbor read hits ram. a small block
     /// keeps that reuse L1-resident.
     ///
-    /// bit-identical to [`run_parallel_raw`]: the blocks partition the window, so every cell is
+    /// bit-identical to [`run_parallel_raw`](Self::run_parallel_raw): the blocks partition the window, so every cell is
     /// computed exactly once by the same kernel on the same inputs; only the visit order differs.
     ///
-    /// safety: the same caller contract as [`run_parallel_raw`] — blocks are cell-disjoint, so the
+    /// safety: the same caller contract as [`run_parallel_raw`](Self::run_parallel_raw) — blocks are cell-disjoint, so the
     /// in-place `cons.*` read-before-write aliasing stays sound across threads.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn run_cover_raw(

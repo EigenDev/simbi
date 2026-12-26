@@ -22,7 +22,7 @@ pub(super) enum GvVal {
 
 /// the tracing scalar carrier. `Copy` (a NodeId or a literal); every operation
 /// records a node into the active trace graph. the `'t` brand ties the value
-/// to the [`trace`] scope whose `TraceCx` minted it: escaping the scope or
+/// to the [`trace`](super::trace) scope whose `TraceCx` minted it: escaping the scope or
 /// combining values across scopes fails to compile.
 ///
 /// a traced graph value carries no physical order or equality: `Scalar` leaves

@@ -154,8 +154,8 @@ pub fn stencil_potential_gv<'t>(
 /// the well-balanced forward body source, gravity only, per chart. the momentum-d source is the
 /// area-weighted difference of equilibrium pressures at the cell's own faces,
 ///
-///   S_m[d] = [ A_hi,d (p_eq(phi_hi) - p_eq(phi_c)) - A_lo,d (p_eq(phi_lo) - p_eq(phi_c)) ] / V,
-///   S_E    = sum_d v[d] S_m[d],
+///   `S_m[d] = [ A_hi,d (p_eq(phi_hi) - p_eq(phi_c)) - A_lo,d (p_eq(phi_lo) - p_eq(phi_c)) ] / V,`
+///   `S_E    = sum_d v[d] S_m[d],`
 ///
 /// with `p_eq` the isentrope through the cell's own stage-input state, `phi` the total body
 /// potential at the face and centroid positions (Kaeppeli & Mishra, J. Comput. Phys. 259:199,

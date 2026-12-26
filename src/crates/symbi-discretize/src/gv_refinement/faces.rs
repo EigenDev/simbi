@@ -21,7 +21,7 @@ use super::{
 // =============================================================================
 
 /// trace the coarse -> fine face prolongation for a face-normal staggered
-/// field (bface[axis]). along the normal axis the fine face lattice
+/// field (`bface[axis]`). along the normal axis the fine face lattice
 /// interleaves the coarse one: an even fine face (2c) coincides with coarse
 /// face c, an odd one (2c+1) sits at the midpoint of faces c and c+1 — the
 /// pair `floor_div(f, 2)` / `floor_div(f+1, 2)` collapses to (c, c) on even
