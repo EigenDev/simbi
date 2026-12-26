@@ -275,17 +275,22 @@ fn every_production_source_path_carries_the_admission_witness() {
             "AdmittedSources",
         ),
         (
-            "symbi-discretize/src/gv/godunov.rs",
+            "symbi-discretize/src/gv/godunov/update.rs",
             "godunov_stage_gv_with_fused_bodies_and_geo_weight",
             "AdmittedSources",
         ),
         (
-            "symbi-discretize/src/gv/godunov.rs",
+            "symbi-discretize/src/gv/godunov/update.rs",
+            "trace",
+            "AdmittedSources",
+        ),
+        (
+            "symbi-discretize/src/gv/godunov/source.rs",
             "source_apply_gv",
             "AdmittedSources",
         ),
         (
-            "symbi-discretize/src/gv/godunov.rs",
+            "symbi-discretize/src/gv/godunov/source.rs",
             "boundary_fill_from_prescription_gv",
             "BoundaryPrescription",
         ),
