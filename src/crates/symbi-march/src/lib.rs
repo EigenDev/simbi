@@ -1,7 +1,7 @@
 // =============================================================================
 // lib.rs
 //
-// timestep, clock and output decisions for simulations driven by accepted root steps.
+// stage schedules, field dependencies and clock decisions for simulation drivers.
 //
 // usage:
 //  let end = MarchEnd { time: t_final, max_steps };
@@ -11,6 +11,8 @@
 pub mod checkpoint;
 pub mod diagnostics_table;
 mod local;
+pub mod stage;
+pub mod stage_readiness;
 pub mod timestep;
 
 pub use local::{Publication, march_local};

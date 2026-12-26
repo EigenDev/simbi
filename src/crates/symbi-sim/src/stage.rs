@@ -1,13 +1,8 @@
 // =============================================================================
 // stage.rs
 //
-// the per-RK-stage phase sequence, in one place. every driver — the uni-grid
-// evolve loop, the hierarchy's level stage (single and refined), and the
-// decomposed (gpus > 1) tile loop — folds this same table through the same
-// function, so a phase added here exists on every driver by construction.
-// a per-driver copy of the sequence drifts silently — a frozen passive scalar or a
-// dead GR accretion ledger on whichever driver the tests do not exercise — so the
-// sequence lives once and the fold makes divergence unrepresentable.
+// execute the spans of the shared RK schedule on a field store. the schedule
+// sets the phase order and the handoffs for operators run across several tiles.
 //
 // driver-specific structure enters only through `HookPoint` callbacks fired
 // between phases with no field borrow held: the hierarchy accumulates its
@@ -30,6 +25,9 @@ use crate::substrate_seam::KernelSet;
 use symbi_algebra::OrderedNumeric;
 use symbi_carrier::Scalar;
 use symbi_xpu::MemoryStorage;
+pub use symbi_march::stage::{FieldSet, Gate, Phase, PhaseKind, STAGE_PIPELINE, flux_operand_phases, flux_operand_unmet};
+use symbi_march::stage::{StageExit, StageSpan, flux_leads_the_stage};
+use crate::stage_readiness::dispatch_gates;
 
 /// arms `workspace.stage_writes` for one stage and disarms it on drop, so the audit is scoped to
 /// the stage pipeline rather than to the process. a caller that drives a substrate entry point
@@ -71,244 +69,6 @@ where
         *self.0.workspace.stage_writes.lock().unwrap() = None;
     }
 }
-
-/// the regime-independent data-flow sets a phase reads/writes; the fold
-/// asserts (debug) that a phase's reads were produced earlier in the stage.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FieldSet(u16);
-
-impl FieldSet {
-    pub const NONE: Self = FieldSet(0);
-    pub const CONS: Self = FieldSet(1 << 0);
-    pub const PRIM: Self = FieldSet(1 << 1);
-    pub const FLUX: Self = FieldSet(1 << 2);
-    pub const USTAGE: Self = FieldSet(1 << 3);
-    /// the conserved state at the step's entry, held by the per-step snapshot
-    pub const UN: Self = FieldSet(1 << 4);
-    /// the recovery's per-cell status
-    pub const STATUS: Self = FieldSet(1 << 5);
-    /// the per-cell left and right wave speeds a speed pass materializes for a flux fan or an
-    /// edge electric field that reads them
-    pub const WAVE_SPEEDS: Self = FieldSet(1 << 6);
-    /// the edge electric field of the constrained transport
-    pub const EMF: Self = FieldSet(1 << 7);
-    /// the magnetic field: the staggered faces and the cell field interpolated from them
-    pub const MAG: Self = FieldSet(1 << 8);
-    pub const fn or(self, o: Self) -> Self {
-        FieldSet(self.0 | o.0)
-    }
-    pub fn contains(self, need: Self) -> bool {
-        self.0 & need.0 == need.0
-    }
-    /// whether the two sets share a field
-    pub fn meets(self, other: Self) -> bool {
-        self.0 & other.0 != 0
-    }
-    /// the fields of the set by name
-    pub fn name(self) -> String {
-        const NAMES: [(FieldSet, &str); 9] = [
-            (FieldSet::CONS, "the conserved state"),
-            (FieldSet::PRIM, "the primitives"),
-            (FieldSet::FLUX, "the face fluxes"),
-            (FieldSet::USTAGE, "the stage-entry snapshot"),
-            (FieldSet::UN, "the step-entry snapshot"),
-            (FieldSet::STATUS, "the recovery status"),
-            (FieldSet::WAVE_SPEEDS, "the wave speeds"),
-            (FieldSet::EMF, "the edge electric field"),
-            (FieldSet::MAG, "the magnetic field"),
-        ];
-        NAMES.iter().filter(|(field, _)| self.meets(*field)).map(|(_, name)| *name).collect::<Vec<_>>().join(" and ")
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PhaseKind {
-    SnapshotStage,
-    WaveSpeeds,
-    Flux,
-    Efield,
-    Godunov,
-    StageEmf,
-    AxisEmf,
-    StageCurl,
-    SourceApply,
-    BodySource,
-    C2p,
-    Fofc,
-    ChiUpdate,
-    GhostFill,
-}
-
-/// when a phase runs: unconditional, or gated by an additive source overlay /
-/// immersed bodies / fofc / the passive scalar.
-#[derive(Clone, Copy)]
-pub enum Gate {
-    Always,
-    AdditiveSource,
-    Bodies,
-    Fofc,
-    /// every consumer of the stage-input snapshot.
-    StageInputConsumer,
-    PassiveScalar,
-}
-
-impl Gate {
-    #[inline]
-    pub(crate) fn active(self, additive: bool, bodies: bool, fofc: bool, chi: bool) -> bool {
-        match self {
-            Gate::Always => true,
-            Gate::AdditiveSource => additive,
-            Gate::Bodies => bodies,
-            Gate::Fofc => fofc,
-            // the stage-input snapshot serves every source that evaluates against the state
-            // the stage began from, plus the FOFC first-order redo that restarts from it: the
-            // additive source pass, the immersed-body pass, and FOFC. an explicit scheme
-            // evaluates the flux divergence and every source at one state, so a body run
-            // without this snapshot would leave the body reading zeros and applying no force.
-            Gate::StageInputConsumer => additive || bodies || fofc,
-            Gate::PassiveScalar => chi,
-        }
-    }
-}
-
-pub struct Phase {
-    pub name: &'static str,
-    pub kind: PhaseKind,
-    pub reads: FieldSet,
-    pub writes: FieldSet,
-    pub gate: Gate,
-}
-
-/// the canonical stage order. this list is the sequence — every driver folds it.
-pub const STAGE_PIPELINE: &[Phase] = &[
-    Phase {
-        name: "snapshot_stage",
-        kind: PhaseKind::SnapshotStage,
-        reads: FieldSet::CONS,
-        writes: FieldSet::USTAGE,
-        gate: Gate::StageInputConsumer,
-    },
-    Phase {
-        name: "wave_speeds",
-        kind: PhaseKind::WaveSpeeds,
-        reads: FieldSet::PRIM.or(FieldSet::MAG),
-        // on a store whose kernel set runs a speed pass (`KernelSet::runs_speed_pass`)
-        writes: FieldSet::WAVE_SPEEDS,
-        gate: Gate::Always,
-    },
-    Phase {
-        name: "flux",
-        kind: PhaseKind::Flux,
-        // the primitives and the magnetic field the stage opens with, and the wave speeds where
-        // the solver's fan reads them; a kernel set's declaration names which it consumes
-        reads: FieldSet::PRIM.or(FieldSet::MAG).or(FieldSet::WAVE_SPEEDS),
-        writes: FieldSet::FLUX,
-        gate: Gate::Always,
-    },
-    Phase {
-        name: "efield",
-        kind: PhaseKind::Efield,
-        // the ideal edge electric field from the induction fluxes and the stage's state, its
-        // upwind coefficients from the wave speeds where the method reads them
-        reads: FieldSet::FLUX.or(FieldSet::PRIM).or(FieldSet::MAG).or(FieldSet::WAVE_SPEEDS),
-        writes: FieldSet::EMF,
-        gate: Gate::Always,
-    },
-    Phase {
-        name: "godunov_stage",
-        kind: PhaseKind::Godunov,
-        // the shu-osher update a0*u_n + ac*fe(cons): the step-entry snapshot, the stage's own
-        // conserved state, the face fluxes, and the primitives a geometric source reads
-        reads: FieldSet::CONS.or(FieldSet::FLUX).or(FieldSet::UN).or(FieldSet::PRIM),
-        writes: FieldSet::CONS,
-        gate: Gate::Always,
-    },
-    // the constrained-transport update in three phases: the stage's complete edge EMF, the
-    // edges on a coordinate axis reconciled to one value per ring, then the curl. a driver
-    // holding a ring over several tiles folds the stage apart at the reconciliation and
-    // reconciles across its tiles in between.
-    Phase {
-        name: "stage_emf",
-        kind: PhaseKind::StageEmf,
-        // the resistive current from the live faces, added to the ideal field in place
-        reads: FieldSet::CONS.or(FieldSet::EMF).or(FieldSet::MAG),
-        writes: FieldSet::EMF,
-        gate: Gate::Always,
-    },
-    Phase {
-        name: "axis_emf",
-        kind: PhaseKind::AxisEmf,
-        // on a store holding edges on a coordinate axis
-        reads: FieldSet::EMF,
-        writes: FieldSet::EMF,
-        gate: Gate::Always,
-    },
-    Phase {
-        name: "stage_curl",
-        kind: PhaseKind::StageCurl,
-        // the faces from the curl of the edge field, the cell field from the faces, and the
-        // energy carrying the cell field's magnetic part
-        reads: FieldSet::CONS.or(FieldSet::EMF).or(FieldSet::MAG),
-        writes: FieldSet::MAG.or(FieldSet::CONS),
-        gate: Gate::Always,
-    },
-    Phase {
-        name: "source_apply",
-        kind: PhaseKind::SourceApply,
-        reads: FieldSet::USTAGE,
-        writes: FieldSet::CONS,
-        gate: Gate::AdditiveSource,
-    },
-    Phase {
-        name: "body_source",
-        kind: PhaseKind::BodySource,
-        // ustage because the body contribution is evaluated at the stage input, the state this
-        // stage's flux divergence was also evaluated at, and applied to the advanced cons. an
-        // explicit scheme sums the flux and every source over one state; evaluating a complete
-        // source operator on an already-advanced state composes them sequentially instead, which
-        // is first order in dt at any Runge-Kutta order. flux because a static potential's energy
-        // work on an axisymmetric plane reads this stage's face mass flux.
-        reads: FieldSet::CONS.or(FieldSet::PRIM).or(FieldSet::USTAGE).or(FieldSet::FLUX),
-        writes: FieldSet::CONS,
-        gate: Gate::Bodies,
-    },
-    Phase {
-        name: "c2p",
-        kind: PhaseKind::C2p,
-        reads: FieldSet::CONS,
-        writes: FieldSet::PRIM.or(FieldSet::STATUS),
-        gate: Gate::Always,
-    },
-    // first-order flux correction: redo any zone whose high-order c2p went
-    // unphysical with a first-order update from the stage input; host-gated
-    // internally on the failure reduction.
-    Phase {
-        name: "fofc",
-        kind: PhaseKind::Fofc,
-        // the correction's decision reads the status the recovery left
-        reads: FieldSet::CONS.or(FieldSet::PRIM).or(FieldSet::USTAGE).or(FieldSet::STATUS),
-        // the redo splices the first-order fluxes into the troubled cells' faces and rewrites
-        // those cells' conserved and primitive state
-        writes: FieldSet::PRIM.or(FieldSet::CONS).or(FieldSet::FLUX),
-        gate: Gate::Fofc,
-    },
-    // the dye rides after fofc: it consumes the (possibly spliced) mass flux
-    // and divides by the stage-final density.
-    Phase {
-        name: "chi_update",
-        kind: PhaseKind::ChiUpdate,
-        reads: FieldSet::CONS.or(FieldSet::FLUX).or(FieldSet::PRIM),
-        writes: FieldSet::CONS.or(FieldSet::PRIM),
-        gate: Gate::PassiveScalar,
-    },
-    Phase {
-        name: "ghost_fill",
-        kind: PhaseKind::GhostFill,
-        reads: FieldSet::PRIM,
-        writes: FieldSet::PRIM,
-        gate: Gate::Always,
-    },
-];
 
 /// driver-specific interleave points, fired with no field borrow held by the
 /// fold itself (the callback receives nothing; drivers capture what they need
@@ -373,38 +133,6 @@ pub enum StageOutcome {
     RetryStep,
 }
 
-/// the part of the canonical pipeline one fold call runs. a decomposed driver folds a stage in
-/// two spans so that every tile's troubled cells are marked before any tile corrects: the
-/// flags cross the cuts between the spans, and a face two tiles share takes one flux.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum StageSpan {
-    Whole,
-    /// every phase before the correction, then the troubled-cell mark
-    ThroughMark,
-    /// the correction and every phase after it
-    FromCorrection,
-    /// every phase through the stage's complete edge EMF, before its axis rings are reconciled
-    ThroughStageEmf,
-    /// the curl and every phase after it before the correction, then the troubled-cell mark
-    FromStageCurlThroughMark,
-    /// the curl alone, of a stage whose tiles derive their pole faces together after it
-    StageCurlAlone,
-    /// every phase after the curl before the correction, then the troubled-cell mark
-    AfterStageCurlThroughMark,
-    /// every phase before the conserved update
-    BeforeUpdate,
-    /// after a conserved update made apart: every phase from the one after it up to the
-    /// recovery, with the recovery phase's scheduled fault, hook and extrema
-    BeforeRecovery,
-}
-
-/// the place of the conserved update in the stage order: the phases before it and the phases
-/// after it are the two tile-ordered ranges of a stage whose update is made apart, and neither
-/// holds the update
-fn update_place() -> usize {
-    STAGE_PIPELINE.iter().position(|ph| ph.kind == PhaseKind::Godunov).expect("the pipeline has a conserved update")
-}
-
 /// a store folded through every phase before its conserved update (`fold_stage_before_update`):
 /// the update is due on it, once. `fold_updates_ahead` takes it.
 #[must_use = "a store folded up to its update is owed the update"]
@@ -458,21 +186,6 @@ pub enum MadeApart {
     Recovery(Recovered),
 }
 
-/// what a span finds made on its store when it opens
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Held {
-    /// the stage opens with the span
-    Nothing,
-    /// the face fluxes of the stage, computed apart
-    Flux,
-    /// every phase through the conserved update, the update made apart
-    Update,
-    /// every phase through the recovery, the recovery made apart
-    Recovery,
-    /// the spans of the stage folded ahead of this one
-    Spans,
-}
-
 /// the identity a token carries of the store it was issued for
 fn store_id<const D: usize, const DOF: usize, Mem, Sc>(sim: &FieldStore<D, DOF, Mem, Sc>) -> usize
 where
@@ -494,7 +207,7 @@ where
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    let outcome = fold_span(sim, kernels, args, StageSpan::Whole, Held::Nothing, hook, None).0;
+    let outcome = fold_span(sim, kernels, args, StageSpan::Whole, hook, None).0;
     // one store folded whole is the stage's only part
     if crate::conservation_ledger::scope_is_open() {
         crate::conservation_ledger::close_stage();
@@ -516,7 +229,7 @@ where
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    fold_span(sim, kernels, args, StageSpan::ThroughMark, Held::Nothing, hook, None).1
+    fold_span(sim, kernels, args, StageSpan::ThroughMark, hook, None).1
 }
 
 /// `fold_stage_through_mark` for a store with an operator of this stage made apart: the flux
@@ -535,13 +248,13 @@ where
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    let (store, held) = match made {
-        MadeApart::Flux(flux) => (flux.store, Held::Flux),
-        MadeApart::Update(after) => (after.store, Held::Update),
-        MadeApart::Recovery(recovered) => (recovered.store, Held::Recovery),
+    let (store, span) = match made {
+        MadeApart::Flux(flux) => (flux.store, StageSpan::WithFluxThroughMark),
+        MadeApart::Update(after) => (after.store, StageSpan::AfterUpdateThroughMark),
+        MadeApart::Recovery(recovered) => (recovered.store, StageSpan::AfterRecoveryThroughMark),
     };
     assert_eq!(store, store_id(sim), "the store resumed is the store the operator was made on");
-    fold_span(sim, kernels, args, StageSpan::ThroughMark, held, hook, None).1
+    fold_span(sim, kernels, args, span, hook, None).1
 }
 
 /// the first span of a stage folded in three: every phase through the stage's complete edge EMF.
@@ -557,7 +270,7 @@ pub fn fold_stage_through_emf<const D: usize, const DOF: usize, Mem, Sc, K>(
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    let _ = fold_span(sim, kernels, args, StageSpan::ThroughStageEmf, Held::Nothing, hook, None);
+    let _ = fold_span(sim, kernels, args, StageSpan::ThroughStageEmf, hook, None);
 }
 
 /// the second span of a stage folded in three: the curl of the reconciled EMF and every phase
@@ -577,7 +290,7 @@ where
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    fold_span(sim, kernels, args, StageSpan::FromStageCurlThroughMark, Held::Spans, hook, Some(reconciled)).1
+    fold_span(sim, kernels, args, StageSpan::FromStageCurlThroughMark, hook, Some(reconciled)).1
 }
 
 /// the curl of the reconciled EMF alone, of a stage whose tiles share a pole ring: the driver
@@ -595,7 +308,7 @@ pub fn fold_stage_curl<const D: usize, const DOF: usize, Mem, Sc, K>(
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    let _ = fold_span(sim, kernels, args, StageSpan::StageCurlAlone, Held::Spans, hook, Some(reconciled));
+    let _ = fold_span(sim, kernels, args, StageSpan::StageCurlAlone, hook, Some(reconciled));
 }
 
 /// every phase after the curl before the correction, then the troubled-cell mark, on a store
@@ -612,7 +325,7 @@ where
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    fold_span(sim, kernels, args, StageSpan::AfterStageCurlThroughMark, Held::Spans, hook, None).1
+    fold_span(sim, kernels, args, StageSpan::AfterStageCurlThroughMark, hook, None).1
 }
 
 /// the second span of a stage folded in two: the correction and every phase after it.
@@ -633,48 +346,12 @@ where
 {
     let mark = &sim.workspace.fofc_cut_trouble;
     mark.store(cut_trouble, std::sync::atomic::Ordering::Relaxed);
-    let outcome = fold_span(sim, kernels, args, StageSpan::FromCorrection, Held::Spans, hook, None).0;
+    let outcome = fold_span(sim, kernels, args, StageSpan::FromCorrection, hook, None).0;
     mark.store(false, std::sync::atomic::Ordering::Relaxed);
     sim.workspace
         .fofc_marked
         .store(false, std::sync::atomic::Ordering::Relaxed);
     outcome
-}
-
-/// whether a face flux that consumes the stage's opening state alone may run ahead of the span
-/// that opens a stage: every phase the pipeline places before it leaves the primitives and the
-/// magnetic field as they are. a flux whose fan reads the wave speeds waits for the speed pass;
-/// the readiness decision declines it (`stage_readiness::ready_at_stage_open`)
-pub(crate) fn flux_leads_the_stage() -> bool {
-    let at = STAGE_PIPELINE.iter().position(|ph| ph.kind == PhaseKind::Flux).expect("the pipeline has a flux phase");
-    let opening = FieldSet::PRIM.or(FieldSet::MAG);
-    STAGE_PIPELINE[at].reads.contains(opening) && STAGE_PIPELINE[..at].iter().all(|ph| !ph.writes.meets(opening))
-}
-
-/// the phases of `pipeline` that produce an operand of its flux phase: each phase placed ahead
-/// of the flux whose writes meet the flux phase's reads, in pipeline order. the selection is one
-/// level deep and reads the table alone: a phase whose product only another producer reads is
-/// left out (`flux_operand_unmet` names such a chain, and the fold of a flux apart from a stage
-/// refuses it), and a producer is listed whatever its gate, its kernel set deciding on the store
-/// whether it has work (`KernelSet::wave_speeds` returns at once where no operator reads the
-/// speeds). the canonical order holds one producer, the speed pass, which reads the primitives
-/// and the magnetic field a recovered store already holds
-pub fn flux_operand_phases(pipeline: &[Phase]) -> Vec<&Phase> {
-    let at = pipeline.iter().position(|ph| ph.kind == PhaseKind::Flux).expect("the pipeline has a flux phase");
-    pipeline[..at].iter().filter(|ph| ph.writes.meets(pipeline[at].reads)).collect()
-}
-
-/// the first producer of a flux operand, in pipeline order, that reads the product of a phase
-/// placed ahead of it and left out of the direct selection, with that earlier phase: the direct
-/// selection would run the producer over a value its own producer never wrote. `None` on a
-/// pipeline whose producers read the state a recovered store already holds, which the
-/// canonical order is
-pub fn flux_operand_unmet(pipeline: &[Phase]) -> Option<(&Phase, &Phase)> {
-    let at = pipeline.iter().position(|ph| ph.kind == PhaseKind::Flux).expect("the pipeline has a flux phase");
-    let direct = |ph: &Phase| ph.writes.meets(pipeline[at].reads);
-    pipeline[..at].iter().enumerate().filter(|(_, ph)| direct(ph)).find_map(|(place, ph)| {
-        pipeline[..place].iter().find(|earlier| !direct(earlier) && earlier.writes.meets(ph.reads)).map(|earlier| (ph, earlier))
-    })
 }
 
 /// the face fluxes of the state a store holds, along every axis, apart from a stage: the flux
@@ -774,14 +451,14 @@ where
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    let held = match flux {
+    let span = match flux {
         Some(flux) => {
             assert_eq!(flux.store, store_id(sim), "the store opened is the store fluxed");
-            Held::Flux
+            StageSpan::WithFluxBeforeUpdate
         }
-        None => Held::Nothing,
+        None => StageSpan::BeforeUpdate,
     };
-    let _ = fold_span(sim, kernels, args, StageSpan::BeforeUpdate, held, hook, None);
+    let _ = fold_span(sim, kernels, args, span, hook, None);
     UpdateDue { store: store_id(sim) }
 }
 
@@ -834,7 +511,7 @@ where
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
     assert_eq!(after.store, store_id(sim), "the store resumed is the store updated");
-    let _ = fold_span(sim, kernels, args, StageSpan::BeforeRecovery, Held::Update, hook, None);
+    let _ = fold_span(sim, kernels, args, StageSpan::BeforeRecovery, hook, None);
     RecoveryDue { store: store_id(sim) }
 }
 
@@ -969,8 +646,6 @@ fn fold_span<const D: usize, const DOF: usize, Mem, Sc, K>(
     kernels: &K,
     args: StageArgs,
     span: StageSpan,
-    // what the span finds made on the store as it opens
-    held: Held,
     hook: &mut impl FnMut(HookPoint),
     // the evidence of a ring reconciliation across the tiles, for the span that opens at the curl
     given: Option<&crate::axis_ring::RingsReconciled>,
@@ -980,10 +655,8 @@ where
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    let additive = kernels.has_additive_source();
-    let fofc = kernels.fofc_active();
-    let bodies = sim.has_bodies();
-    let chi = sim.has_passive_scalar();
+    let gates = dispatch_gates(sim, kernels);
+    let schedule = span.schedule();
 
     // at the first stage of a multi-stage scheme the per-step snapshot wrote
     // `cons -> u_n` and nothing has touched cons since, so u_n already holds
@@ -1016,75 +689,21 @@ where
         sim.mark_stage_input_captured();
     }
 
-    // arm the stage-local write audit for the duration of this stage. the fluxes and per-cell wave
-    // speeds carry nothing across a stage boundary — whatever a previous stage left in them
-    // describes a state that no longer exists — so each stage starts from an empty ledger and every
-    // read of one is checked against this stage's producers. the guard disarms on every exit path,
-    // including the fofc retry.
-    // the redo's normal-B input, captured before any phase runs. a stage folded in two
-    // captures in its first span.
-    // a span that resumes past the conserved update follows an update made apart: the stage
-    // opened in the span that folded the store up to it
-    let update_ahead = held == Held::Update;
-    // the place in the stage order where the span's range opens
-    let from = if update_ahead { update_place() + 1 } else { 0 };
-    assert_eq!(
-        held == Held::Spans,
-        matches!(span, StageSpan::FromCorrection | StageSpan::FromStageCurlThroughMark | StageSpan::StageCurlAlone | StageSpan::AfterStageCurlThroughMark),
-        "a span that continues a stage folded in spans is the curl's, the one after it or the correction's"
-    );
-    assert!(
-        !update_ahead || matches!(span, StageSpan::ThroughMark | StageSpan::BeforeRecovery),
-        "a conserved update made apart is followed by the span that folds on from it"
-    );
-    assert!(update_ahead || span != StageSpan::BeforeRecovery, "the span up to the recovery follows an update made apart");
-    // a stage folded up to its recovery and recovered ahead of this span opened there
-    let recovery_ahead = held == Held::Recovery;
-    assert!(
-        !recovery_ahead || (!update_ahead && span == StageSpan::ThroughMark),
-        "a recovery made ahead belongs to the span that folds through the mark"
-    );
-    if fofc && !update_ahead && !recovery_ahead && matches!(span, StageSpan::Whole | StageSpan::ThroughMark | StageSpan::ThroughStageEmf | StageSpan::BeforeUpdate) {
+    // the opening span captures the normal field for every first-order redo.
+    if gates.fofc && schedule.opens_stage() {
         prof("snapshot_stage_faces", || kernels.snapshot_stage_faces(sim));
     }
 
-    // a stage folded in two keeps one ledger: the first span leaves it armed and the second
-    // takes it over, so the correction's flux reads are checked against the first span's writes.
-    // the stage's face flux computed ahead of this span opened the stage's write audit
-    let flux_ahead = held == Held::Flux;
-    assert!(
-        !flux_ahead || matches!(span, StageSpan::ThroughMark | StageSpan::BeforeUpdate),
-        "a face flux computed ahead belongs to the span that opens the stage"
-    );
+    // a flux made ahead opens the write audit itself. later spans inherit the same ledger.
     #[cfg(debug_assertions)]
-    let audit = match span {
-        StageSpan::Whole | StageSpan::ThroughMark | StageSpan::ThroughStageEmf | StageSpan::BeforeUpdate if flux_ahead || update_ahead || recovery_ahead => {
-            StageWriteAudit::resume(sim)
-        }
-        StageSpan::Whole | StageSpan::ThroughMark | StageSpan::ThroughStageEmf | StageSpan::BeforeUpdate => StageWriteAudit::arm(sim),
-        StageSpan::FromCorrection | StageSpan::FromStageCurlThroughMark | StageSpan::StageCurlAlone | StageSpan::AfterStageCurlThroughMark | StageSpan::BeforeRecovery => StageWriteAudit::resume(sim),
+    let audit = if schedule.opens_stage() && !schedule.flux_ahead {
+        StageWriteAudit::arm(sim)
+    } else {
+        StageWriteAudit::resume(sim)
     };
 
     let tag = stage_tag(args.stage, args.n_stages);
-    let mut have = match span {
-        StageSpan::ThroughMark if update_ahead || recovery_ahead => FieldSet::CONS.or(FieldSet::PRIM).or(FieldSet::FLUX).or(FieldSet::USTAGE).or(FieldSet::WAVE_SPEEDS).or(FieldSet::EMF),
-        StageSpan::Whole | StageSpan::ThroughMark | StageSpan::ThroughStageEmf | StageSpan::BeforeUpdate => FieldSet::CONS.or(FieldSet::PRIM),
-        // a span that resumes a stage takes what the spans ahead of it left
-        StageSpan::FromCorrection | StageSpan::FromStageCurlThroughMark | StageSpan::StageCurlAlone | StageSpan::AfterStageCurlThroughMark | StageSpan::BeforeRecovery => FieldSet::CONS
-            .or(FieldSet::PRIM)
-            .or(FieldSet::FLUX)
-            .or(FieldSet::USTAGE)
-            .or(FieldSet::WAVE_SPEEDS)
-            .or(FieldSet::EMF),
-    };
-    // the magnetic field stands from the stage's opening
-    have = have.or(FieldSet::MAG);
-    // the step-entry snapshot stands through every stage of the step
-    have = have.or(FieldSet::UN);
-    // a span that starts past the recovery takes the status it left
-    if recovery_ahead || span == StageSpan::FromCorrection {
-        have = have.or(FieldSet::STATUS);
-    }
+    let mut have = schedule.entry_fields(gates);
     let magnetized = sim.fields.mhd.is_some();
     // a magnetized store's edge field written by a phase of this span is a new one
     let produced_edge_field = || {
@@ -1092,76 +711,14 @@ where
             sim.workspace.edge_fields_produced.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     };
-    let mut reached_correction = false;
-    let mut reached_curl = false;
     let mut reconciled_here: Option<crate::axis_ring::RingsReconciled> = None;
-    let mut before_update = true;
-    let mut before_recovery = true;
-    for (place, ph) in STAGE_PIPELINE.iter().enumerate() {
-        // the span's range of the stage order opens at `from`
-        if place < from {
-            continue;
-        }
-        if ph.kind == PhaseKind::Godunov {
-            before_update = false;
-            if span == StageSpan::BeforeUpdate {
-                #[cfg(debug_assertions)]
-                std::mem::forget(audit);
-                return (StageOutcome::Accepted, 0);
-            }
-            if recovery_ahead {
-                continue;
-            }
-        }
-        if recovery_ahead && before_update {
-            continue;
-        }
-        // a recovery made ahead: this span starts at the phase after it
-        if ph.kind == PhaseKind::C2p {
-            before_recovery = false;
-            if recovery_ahead {
-                continue;
-            }
-        }
-        if recovery_ahead && before_recovery {
-            continue;
-        }
-        if ph.kind == PhaseKind::AxisEmf && span == StageSpan::ThroughStageEmf {
-            #[cfg(debug_assertions)]
-            std::mem::forget(audit);
-            return (StageOutcome::Accepted, 0);
-        }
-        if ph.kind == PhaseKind::StageCurl {
-            reached_curl = true;
-        }
-        if matches!(span, StageSpan::FromStageCurlThroughMark | StageSpan::StageCurlAlone) && !reached_curl {
-            continue;
-        }
-        // the span after the curl opens at the phase that follows it
-        if span == StageSpan::AfterStageCurlThroughMark && (!reached_curl || ph.kind == PhaseKind::StageCurl) {
-            continue;
-        }
-        if ph.kind == PhaseKind::Fofc {
-            reached_correction = true;
-            if matches!(span, StageSpan::ThroughMark | StageSpan::FromStageCurlThroughMark | StageSpan::AfterStageCurlThroughMark) {
-                let troubled = if fofc { kernels.fofc_mark(sim) + raise_troubled(sim, args.stage) } else { 0 };
-                sim.workspace
-                    .fofc_marked
-                    .store(fofc, std::sync::atomic::Ordering::Relaxed);
-                #[cfg(debug_assertions)]
-                std::mem::forget(audit);
-                return (StageOutcome::Accepted, troubled);
-            }
-        }
-        if span == StageSpan::FromCorrection && !reached_correction {
-            continue;
-        }
+    for ph in schedule.phases {
         // a failed recovery leaves the stage without an admissible state. the first-order
         // correction reads the recovery status itself; a kernel set without it decides here, at the
         // correction's place, which the whole stage and the correction span each pass once after
         // the recovery: the stage asks for a retry, with the failing stage, cell and values as the
         // rejection's evidence
-        if ph.kind == PhaseKind::Fofc && !fofc {
+        if ph.kind == PhaseKind::Fofc && !gates.fofc {
             let code = kernels.recovery_status(sim);
             if code != 0 {
                 let detail = crate::hydro_ops::recovery_failure_detail(sim, args.stage, code);
@@ -1172,7 +729,7 @@ where
             }
             book_wall_transport(sim, kernels, &args);
         }
-        if !ph.gate.active(additive, bodies, fofc, chi) {
+        if !ph.gate.active(gates) {
             continue;
         }
         if ph.kind == PhaseKind::SnapshotStage && stage_input_is_un {
@@ -1194,7 +751,7 @@ where
             }),
             PhaseKind::WaveSpeeds => kernels.wave_speeds(sim),
             PhaseKind::Flux => {
-                if !flux_ahead {
+                if !schedule.flux_ahead {
                     for dd in 0..D {
                         prof("flux", || kernels.flux(sim, dd));
                     }
@@ -1245,21 +802,7 @@ where
                 kernels.body_source(sim, args.ac * args.dt)
             }),
             PhaseKind::C2p => {
-                apply_unrecoverable(sim, args.stage, HookPoint::BeforeC2p);
-                hook(HookPoint::BeforeC2p);
-                // the stage output's lowest density and specific internal energy, before its recovery
-                if crate::conservation_ledger::scope_is_open() {
-                    prof("receipts", || {
-                        if let Some((density, specific)) = kernels.stage_extremes(sim) {
-                            crate::conservation_ledger::book_stage_extremes(density, specific);
-                        }
-                    });
-                }
-                if span == StageSpan::BeforeRecovery {
-                    #[cfg(debug_assertions)]
-                    std::mem::forget(audit);
-                    return (StageOutcome::Accepted, 0);
-                }
+                before_recovery(sim, kernels, args.stage, hook);
                 prof("c2p", || kernels.c2p(sim));
             }
             PhaseKind::Fofc => {
@@ -1324,13 +867,48 @@ where
                 .positivity_trace(&format!("stage={} phase={}", args.stage, ph.name));
         }
         have = have.or(ph.writes);
-        if span == StageSpan::StageCurlAlone && ph.kind == PhaseKind::StageCurl {
-            #[cfg(debug_assertions)]
-            std::mem::forget(audit);
-            return (StageOutcome::Accepted, 0);
-        }
     }
-    (StageOutcome::Accepted, 0)
+
+    let troubled = match schedule.exit {
+        StageExit::Complete => return (StageOutcome::Accepted, 0),
+        StageExit::Handoff => 0,
+        StageExit::BeforeRecovery => {
+            before_recovery(sim, kernels, args.stage, hook);
+            0
+        }
+        StageExit::Mark => {
+            let troubled = if gates.fofc { kernels.fofc_mark(sim) + raise_troubled(sim, args.stage) } else { 0 };
+            sim.workspace.fofc_marked.store(gates.fofc, std::sync::atomic::Ordering::Relaxed);
+            troubled
+        }
+    };
+    #[cfg(debug_assertions)]
+    std::mem::forget(audit);
+    (StageOutcome::Accepted, troubled)
+}
+
+/// the recovery hook and the extrema it leaves run once, including when the recovery
+/// itself runs across tiles after each store has yielded.
+fn before_recovery<const D: usize, const DOF: usize, Mem, Sc, K>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
+    kernels: &K,
+    stage: usize,
+    hook: &mut impl FnMut(HookPoint),
+) where
+    Mem: MemoryStorage,
+    Sc: Scalar + OrderedNumeric,
+    K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
+{
+    apply_unrecoverable(sim, stage, HookPoint::BeforeC2p);
+    hook(HookPoint::BeforeC2p);
+    // the stage output's lowest density and specific internal energy, before its recovery
+    if crate::conservation_ledger::scope_is_open() {
+        prof("receipts", || {
+            if let Some((density, specific)) = kernels.stage_extremes(sim) {
+                crate::conservation_ledger::book_stage_extremes(density, specific);
+            }
+        });
+    }
 }
 
 // =============================================================================
