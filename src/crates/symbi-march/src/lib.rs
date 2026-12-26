@@ -11,6 +11,7 @@
 pub mod checkpoint;
 pub mod diagnostics_table;
 mod local;
+pub mod placement;
 pub mod stage;
 pub mod stage_readiness;
 pub mod timestep;

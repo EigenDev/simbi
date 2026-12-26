@@ -298,6 +298,17 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
         |_, _, _, _| Ok(ControlFlow::Continue(())),
     )?;
     fabric.finish(TRANSFER_DEADLINE)?;
+    if let Some(prefix) = env_u64("W_EXPECT_PREFIX") {
+        let plan = report.tile_plan.expect("the worker reached a stage");
+        assert!(plan.facts.host);
+        assert_eq!((plan.facts.tiles, plan.facts.pool_threads), (2, 2));
+        assert_eq!([plan.flux, plan.update, plan.recovery], [prefix >= 1, prefix >= 2, prefix >= 3]);
+        assert_eq!((report.steps, report.rejections), (STEPS, 1));
+        // every accepted step ran both RK stages. the rejected predictor ran once.
+        let stages = 2 * STEPS + 1;
+        let actual = [report.flux_stages_together, report.update_stages_together, report.recovery_stages_together];
+        assert_eq!(actual, [1, 2, 3].map(|limit| if prefix >= limit { stages } else { 0 }));
+    }
     let mut bytes = Vec::new();
     for (flat, (sim, _)) in mine.iter().zip(&built) {
         bytes.extend_from_slice(&(*flat as u64).to_le_bytes());
@@ -1015,4 +1026,41 @@ fn a_stalled_clock_halts_both_workers_on_the_last_accepted_state() {
     }
     assert_eq!(outcomes[0].report.as_ref().unwrap().time, outcomes[1].report.as_ref().unwrap().time);
     assert_tiles_match(&outcomes, &reference_after(&arm, 1), "the step before the clock stall");
+}
+
+#[test]
+fn each_placement_counts_the_rejected_predictor_and_replays_the_same_tiles() {
+    if in_worker_role() {
+        worker_main();
+    }
+    let test = "each_placement_counts_the_rejected_predictor_and_replays_the_same_tiles";
+    let arm = even();
+    let run = |mode: &str, prefix: u64| {
+        let outcomes = run_arm(test, mode, &arm, &[
+            ("W_REJECT_STEP", "5".to_owned()),
+            ("W_REJECT_STAGE", "0".to_owned()),
+            ("W_REJECT_WORKER", "1".to_owned()),
+            ("RAYON_NUM_THREADS", "2".to_owned()),
+            ("SYMBI_TILE_SCHEDULE", mode.to_owned()),
+            ("W_EXPECT_PREFIX", prefix.to_string()),
+        ]);
+        assert_all_ok(&outcomes);
+        assert_eq!(outcomes.len(), 2);
+        outcomes
+    };
+    let ordered = run("order", 0);
+    let mut want = vec![Vec::new(); 4];
+    for outcome in &ordered {
+        for (tile, values) in &outcome.tiles {
+            want[*tile] = values.clone();
+        }
+    }
+    assert!(want.iter().all(|values| !values.is_empty()));
+    for (mode, prefix) in [("flux", 1), ("flux+update", 2), ("together", 3), ("auto", 3)] {
+        let together = run(mode, prefix);
+        assert_tiles_match(&together, &want, mode);
+        for (got, expected) in together.iter().zip(&ordered) {
+            assert_eq!(got.report.as_ref().unwrap(), expected.report.as_ref().unwrap(), "{mode}");
+        }
+    }
 }

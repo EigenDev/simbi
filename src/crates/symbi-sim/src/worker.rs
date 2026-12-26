@@ -46,6 +46,9 @@ use symbi_carrier::Scalar;
 use symbi_xpu::{MemorySpace, with_device};
 
 mod march;
+mod placement;
+use placement::TileRun;
+use symbi_march::placement::Operator;
 pub use march::{AgreedStep, agree_worker_timestep, entry_timestep};
 use march::{march_flat, shared_stores};
 
@@ -1287,74 +1290,6 @@ pub fn fail<L: Link>(fabric: &mut Fabric<L>, err: WorkerError) -> WorkerError {
     err
 }
 
-/// the part of a worker's tile schedule that stands for the whole run: the plan chosen from the
-/// worker's tiles, its pool, the operators its kernel sets hand over and what those operators
-/// declare they consume, with the operators themselves and the flux's declared inputs. what a
-/// stage adds is what each tile holds as the stage opens
-struct TileRun<const D: usize, const DOF: usize, M: MemorySpace, Sc: WorkerScalar> {
-    plan: crate::tile_schedule::TilePlan,
-    fluxes: Vec<crate::substrate_seam::FluxApart<D, DOF, M, Sc>>,
-    updates: Vec<crate::substrate_seam::UpdateApart<D, DOF, M, Sc>>,
-    recoveries: Vec<crate::substrate_seam::RecoveryApart<D, DOF, M, Sc>>,
-    /// the inputs each tile's flux declares, checked against the stage order when the run
-    /// settled; a stage checks them against what the tile holds
-    flux_inputs: Vec<Vec<crate::stage_readiness::StageInput>>,
-}
-
-impl<const D: usize, const DOF: usize, M: MemorySpace, Sc: WorkerScalar> TileRun<D, DOF, M, Sc> {
-    fn settle<K: KernelSet<D, DOF, M, Sc>>(stores: &[&FieldStore<D, DOF, M, Sc>], kernels: &[&K], n_stages: usize) -> Self {
-        use crate::stage::{PhaseKind, STAGE_PIPELINE};
-        use crate::stage_readiness::{Declined, StoreFacts, ready_at_its_place, ready_at_stage_open};
-        use crate::tile_schedule::{Facts, held_in_tile_order, plan, request};
-        let facts = Facts { tiles: stores.len(), pool_threads: symbi_exec::policy::pool_of_caller().0, host: M::IS_HOST_RESIDENT && !M::IS_DEVICE_ACCESSIBLE };
-        let none = |plan| Self { plan, fluxes: Vec::new(), updates: Vec::new(), recoveries: Vec::new(), flux_inputs: Vec::new() };
-        if let Some(reason) = held_in_tile_order(request(), &facts) {
-            return none(crate::tile_schedule::TilePlan::tile_order(facts, reason));
-        }
-        let fluxes: Option<Vec<_>> = kernels.iter().map(|kernel| kernel.flux_apart()).collect();
-        let updates: Option<Vec<_>> = kernels.iter().map(|kernel| kernel.godunov_apart()).collect();
-        let recoveries: Option<Vec<_>> = kernels.iter().map(|kernel| kernel.c2p_apart()).collect();
-        let gates = |k: usize| crate::stage_readiness::gates_of(stores[k], kernels[k]);
-        // the flux against the stage order alone, a tile's own facts taken as met: the stages
-        // check those as they open
-        let met = StoreFacts { interior_recovered: true, halo_current: true };
-        let flux_inputs: Result<Vec<_>, Declined> = (0..stores.len())
-            .map(|k| {
-                let inputs = kernels[k].flux_inputs(stores[k]).ok_or(Declined::Undeclared)?;
-                ready_at_stage_open(STAGE_PIPELINE, gates(k), PhaseKind::Flux, &inputs, met)?;
-                Ok(inputs)
-            })
-            .collect();
-        // the update at its place at every stage of the scheme
-        let update_ready = (0..stores.len()).try_for_each(|k| {
-            let inputs = kernels[k].godunov_inputs(stores[k]).ok_or(Declined::Undeclared)?;
-            (0..n_stages).try_for_each(|stage| ready_at_its_place(STAGE_PIPELINE, gates(k), PhaseKind::Godunov, &inputs, stage))
-        });
-        // the recovery at its place, its hook ahead of it, at every stage
-        let recovery_ready = (0..stores.len()).try_for_each(|k| {
-            let inputs = kernels[k].c2p_inputs(stores[k]).ok_or(Declined::Undeclared)?;
-            (0..n_stages).try_for_each(|stage| ready_at_its_place(STAGE_PIPELINE, gates(k), PhaseKind::C2p, &inputs, stage))
-        });
-        let chosen = plan(
-            request(),
-            facts,
-            [fluxes.is_some(), updates.is_some(), recoveries.is_some()],
-            [
-                flux_inputs.as_ref().map(|_| ()).map_err(Declined::reason),
-                update_ready.map_err(|declined| declined.reason()),
-                recovery_ready.map_err(|declined| declined.reason()),
-            ],
-        );
-        Self {
-            plan: chosen,
-            fluxes: fluxes.filter(|_| chosen.flux).unwrap_or_default(),
-            updates: updates.filter(|_| chosen.update).unwrap_or_default(),
-            recoveries: recoveries.filter(|_| chosen.recovery).unwrap_or_default(),
-            flux_inputs: flux_inputs.ok().filter(|_| chosen.flux).unwrap_or_default(),
-        }
-    }
-}
-
 /// one stage of a worker's tiles: each tile folds on its device under the run's stage hook, the
 /// axis rings are assembled across the workers, the troubled flags cross the cuts at the stage's
 /// troubled exchange point, and every agreement is one vote of this worker over the fabric
@@ -1388,15 +1323,11 @@ where
     forced: bool,
     /// the run's tile schedule, settled at the first stage that asks
     run: &'a mut Option<TileRun<D, DOF, M, Sc>>,
-    /// whether this stage's face fluxes were computed that way
-    fluxed_together: bool,
-    /// whether this stage's conserved updates were made one tile to a pool thread
-    updated_together: bool,
+    /// the last concurrent operator completed by all local tiles this stage
+    last_together: Option<Operator>,
     /// tile by tile, the operator of this stage made with the tiles together that the tile's
     /// stage resumes from: taken by the span that folds the tile through its mark
     made_apart: Vec<Option<crate::stage::MadeApart>>,
-    /// whether this stage's primitives were recovered one tile to a pool thread
-    recovered_together: bool,
 }
 
 impl<const D: usize, const DOF: usize, M, Sc, K, T, L> WorkerStage<'_, '_, '_, D, DOF, M, Sc, K, T, L>
@@ -1426,58 +1357,16 @@ where
         self.stores.len()
     }
 
-    // the stage's tile-local operators under the run's schedule. a run in tile order asks
-    // nothing more of a stage; a run with its tiles together asks each tile whether it holds
-    // what its flux consumes as this stage opens. operators run with the tiles together leave
-    // the marks, the exchanges, the agreements and the receipts on this thread in tile order
     fn ahead_of_marks(&mut self) -> Result<(), WorkerError> {
-        let (stores, kernels, n_stages) = (self.stores, self.kernels, self.args.n_stages);
-        let run = self.run.get_or_insert_with(|| TileRun::settle(stores, kernels, n_stages));
-        if !run.plan.flux {
-            return Ok(());
-        }
-        let holds = run.flux_inputs.iter().zip(stores).all(|(inputs, store)| crate::stage_readiness::holds_at_stage_open(inputs, store.stage_open_facts()).is_ok());
-        if !holds {
-            return Ok(());
-        }
         use crate::stage::MadeApart;
-        let fluxed = crate::stage::fold_fluxes_ahead(stores, &run.fluxes);
-        self.fluxed_together = true;
-        if !run.plan.update {
-            assert!(!run.plan.recovery, "a recovery made with the tiles together follows an update made with them");
-            self.made_apart = fluxed.into_iter().map(|flux| Some(MadeApart::Flux(flux))).collect();
-            return Ok(());
-        }
-        // each tile in order through every phase before its update, the updates together, and
-        // the marks then fold each tile from the phase after its update
-        let due = fluxed
-            .into_iter()
-            .enumerate()
-            .map(|(k, flux)| {
-                let (store, kernel, args, hook) = (stores[k], kernels[k], self.args, &mut *self.stage_hook);
-                crate::stage::fold_stage_before_update(store, kernel, args, Some(flux), &mut |hp| hook(k, store, hp, args))
-            })
-            .collect();
-        let updated = crate::stage::fold_updates_ahead(stores, &run.updates, self.args, due);
-        self.updated_together = true;
-        if !run.plan.recovery {
-            self.made_apart = updated.into_iter().map(|after| Some(MadeApart::Update(after))).collect();
-            return Ok(());
-        }
-        // each tile in order from the phase after its update through its sources, its stage
-        // hook and its extrema, the recoveries together, and the marks then read each tile's
-        // recovery status in tile order
-        let due = updated
-            .into_iter()
-            .enumerate()
-            .map(|(k, after)| {
-                let (store, kernel, args, hook) = (stores[k], kernels[k], self.args, &mut *self.stage_hook);
-                crate::stage::fold_stage_before_recovery(store, kernel, args, after, &mut |hp| hook(k, store, hp, args))
-            })
-            .collect();
-        let recovered = crate::stage::fold_recoveries_ahead(stores, &run.recoveries, due);
-        self.recovered_together = true;
-        self.made_apart = recovered.into_iter().map(|done| Some(MadeApart::Recovery(done))).collect();
+        let run = self.run.get_or_insert_with(|| TileRun::settle(self.stores, self.kernels, self.args.n_stages));
+        self.made_apart = run.issue(self.stores, self.kernels, self.args, self.stage_hook);
+        self.last_together = self.made_apart.first().map(|token| match token {
+            Some(MadeApart::Flux(_)) => Operator::Flux,
+            Some(MadeApart::Update(_)) => Operator::Update,
+            Some(MadeApart::Recovery(_)) => Operator::Recovery,
+            None => unreachable!("the stage receives a token for each tile before the mark"),
+        });
         Ok(())
     }
 
@@ -2056,7 +1945,7 @@ where
             }
             let sh = shared!();
             // the stage under the run's hook
-            let (retry, settled) = root_stage(
+            let retry = root_stage(
                 *stage,
                 dt,
                 stages,
@@ -2076,17 +1965,6 @@ where
                 attempt,
                 &mut *tile_run,
             )?;
-            // a stage whose tiles share an axis ring folds in two spans around the ring's
-            // reconciliation and chooses no schedule of its own
-            let ring_plan = || {
-                let facts = crate::tile_schedule::Facts {
-                    tiles: kernels.len(),
-                    pool_threads: symbi_exec::policy::pool_of_caller().0,
-                    host: M::IS_HOST_RESIDENT && !M::IS_DEVICE_ACCESSIBLE,
-                };
-                crate::tile_schedule::TilePlan::tile_order(facts, "the tiles share an axis ring, reconciled between the stage's edge EMF and its curl")
-            };
-            report.tile_plan.get_or_insert(settled.unwrap_or_else(ring_plan));
             if retry {
                 rejected = true;
                 break;
@@ -2432,7 +2310,7 @@ where
 /// test injects into the first attempt, and the collective stage under `stage_hook`, with the
 /// stage's counters folded into the report. `rings` holds whether any worker has an edge on a
 /// coordinate axis, the cells of the whole grid and the ring vector's length. returns whether
-/// the stage rejected the step and the tile schedule the stage ran under, where it settled one
+/// the stage rejected the step
 #[allow(clippy::too_many_arguments)]
 fn root_stage<const D: usize, const DOF: usize, M, Sc, K, T, L>(
     stage: crate::driver::StageSpec,
@@ -2453,7 +2331,7 @@ fn root_stage<const D: usize, const DOF: usize, M, Sc, K, T, L>(
     iter: u64,
     attempt: u16,
     tile_run: &mut Option<TileRun<D, DOF, M, Sc>>,
-) -> Result<(bool, Option<crate::tile_schedule::TilePlan>), WorkerError>
+) -> Result<bool, WorkerError>
 where
     M: MemorySpace,
     Sc: WorkerScalar,
@@ -2499,20 +2377,15 @@ where
         injected,
         forced: attempt == 0 && cfg.injection.reject_at.contains(&(iter, stage.index)),
         run: tile_run,
-        fluxed_together: false,
-        updated_together: false,
+        last_together: None,
         made_apart: Vec::new(),
-        recovered_together: false,
     };
     let agreed = crate::collective_stage::collective_stage(&mut level_stage)?;
-    let settled = level_stage.run.as_ref().map(|run| run.plan);
-    report.flux_stages_together += u64::from(level_stage.fluxed_together);
-    report.update_stages_together += u64::from(level_stage.updated_together);
-    report.recovery_stages_together += u64::from(level_stage.recovered_together);
+    report.record_placement(level_stage.run.as_ref(), stores.len(), rings.0, level_stage.last_together);
     report.troubled_exchanges += u64::from(agreed.exchanged);
     report.neighbor_corrections += agreed.neighbor_corrections;
     report.rejections_raised += u64::from(agreed.raised);
-    Ok((agreed.retry, settled))
+    Ok(agreed.retry)
 }
 
 /// whether any worker holds an edge on a coordinate axis, agreed once so every worker issues the
@@ -3274,7 +3147,7 @@ where
     fn stages(&mut self, dt: f64) -> Result<bool, WorkerError> {
         let (stages, iter, attempt) = (self.stages, self.iter, self.attempt);
         for stage in stage_schedule(stages) {
-            let (retry, settled) = {
+            let retry = {
                 let sh: Vec<&FieldStore<D, DOF, M, Sc>> = self.stores.iter().map(|s| &**s).collect();
                 // the stage under an empty hook
                 root_stage(
@@ -3298,10 +3171,6 @@ where
                     &mut *self.tile_run,
                 )?
             };
-            // the report names the tile schedule of the first stage that settled one
-            if let Some(plan) = settled {
-                self.report.tile_plan.get_or_insert(plan);
-            }
             if retry {
                 return Ok(false);
             }

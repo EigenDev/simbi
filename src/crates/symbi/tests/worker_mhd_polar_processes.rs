@@ -305,17 +305,17 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
     let seed: Vec<(Vec<f64>, f64)> = built.iter().map(|s| (cell_flux(s), flux_scale(s))).collect();
     let mut stores: Vec<&mut FieldStore<3, 3, HostMemory, f64>> = built.iter_mut().map(|s| &mut **s).collect();
     let kernel_refs: Vec<_> = kernels.iter().collect();
-    let report = evolve_worker(
-        &tiles,
-        &mut stores,
-        &kernel_refs,
-        &devices,
-        &exchange,
-        &LocalCopy,
-        &mut fabric,
-        &cfg,
-        |_, _, _, _| Ok(ControlFlow::Continue(())),
-    )?;
+    let report = if env_u64("W_GRID_RING") == Some(1) {
+        symbi_sim::worker::evolve_grid_worker(
+            &tiles, &mut stores, &kernel_refs, &devices, &exchange, &LocalCopy, &mut fabric, &cfg,
+            &mut |_, _| Ok(()), |_, _, _, _| Ok(ControlFlow::Continue(())),
+        )?
+    } else {
+        evolve_worker(
+            &tiles, &mut stores, &kernel_refs, &devices, &exchange, &LocalCopy, &mut fabric, &cfg,
+            |_, _, _, _| Ok(ControlFlow::Continue(())),
+        )?
+    };
     fabric.finish(TRANSFER_DEADLINE)?;
     drop(stores);
     std::fs::write(&out, dump(&built, &mine, arm)).unwrap();
@@ -325,8 +325,12 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
         .zip(&seed)
         .map(|(s, (flux, scale))| cell_flux(s).iter().zip(flux).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max) / scale)
         .fold(0.0, f64::max);
+    assert_eq!((report.flux_stages_together, report.update_stages_together, report.recovery_stages_together), (0, 0, 0));
+    let ring_order = report.tile_plan.is_some_and(|plan| {
+        plan.facts.tiles == tiles.len() && plan.phases() == "none" && plan.reason.contains("axis ring")
+    });
     println!(
-        "REPORT steps={} exchanges={} neighbor={} troubled={} frozen={} audits={} div={}",
+        "REPORT ring_order={ring_order} steps={} exchanges={} neighbor={} troubled={} frozen={} audits={} div={}",
         report.steps,
         report.troubled_exchanges,
         report.neighbor_corrections,
@@ -364,6 +368,7 @@ struct Report {
     frozen: u64,
     audits: u64,
     div: f64,
+    ring_order: bool,
 }
 
 struct Outcome {
@@ -386,6 +391,7 @@ fn parse_report(stdout: &str) -> Option<Report> {
         troubled: field("troubled")?.parse().ok()?,
         frozen: field("frozen")?.parse().ok()?,
         audits: field("audits")?.parse().ok()?,
+        ring_order: field("ring_order")?.parse().ok()?,
         div: f64::from_bits(field("div")?.parse().ok()?),
     })
 }
@@ -587,3 +593,33 @@ macro_rules! gate {
 
 gate!(azimuth_halves_on_two_workers_match_one_worker, azimuth_halves_two_workers);
 gate!(uneven_azimuth_slabs_on_three_workers_match_one_worker, azimuth_uneven_three_workers);
+
+#[test]
+fn both_worker_drivers_report_the_shared_ring_barrier() {
+    if in_worker_role() {
+        worker_main();
+    }
+    let test = "both_worker_drivers_report_the_shared_ring_barrier";
+    let arm = Arm { cuts: [vec![], vec![], vec![12, 20]], owner: vec![0, 1, 0] };
+    let run = |tag: &str, grid: &str| {
+        let outcomes = run_arm(test, tag, &arm, &[
+            ("W_GRID_RING", grid.to_owned()),
+            ("SYMBI_TILE_SCHEDULE", "together".to_owned()),
+            ("RAYON_NUM_THREADS", "2".to_owned()),
+        ]);
+        assert_all_ok(&outcomes, tag);
+        outcomes
+    };
+    let reference = run("worker", "0");
+    let grid = run("grid", "1");
+    assert_eq!(differing(&assemble(&reference, "worker"), &assemble(&grid, "grid")), 0);
+    for (label, outcomes) in [("worker", reference), ("grid", grid)] {
+        assert_eq!(outcomes.len(), 2);
+        for outcome in outcomes {
+            let report = outcome.report.expect("worker report");
+            assert_eq!(report.steps, STEPS);
+            assert_eq!(report.audits, 1 + 2 * STEPS);
+            assert!(report.ring_order, "{label} must explain tile order by the shared axis ring");
+        }
+    }
+}
