@@ -48,7 +48,7 @@ use symbi_xpu::{MemorySpace, with_device};
 mod march;
 mod placement;
 use placement::TileRun;
-use symbi_march::placement::Operator;
+use symbi_march::placement::{Operator, StagePlan};
 pub use march::{AgreedStep, agree_worker_timestep, entry_timestep};
 use march::{march_flat, shared_stores};
 
@@ -1311,7 +1311,7 @@ where
     timing: &'a mut WorkerTiming,
     stage_hook: &'a mut crate::decomp::TileStageHook<'h, D, DOF, M, Sc>,
     args: StageArgs,
-    axis_rings: bool,
+    plan: StagePlan,
     n_cells: [usize; D],
     ring_len: u64,
     deadline: Duration,
@@ -1321,10 +1321,7 @@ where
     injected: Option<[isize; D]>,
     /// a test fault rejects this stage
     forced: bool,
-    /// the run's tile schedule, settled at the first stage that asks
-    run: &'a mut Option<TileRun<D, DOF, M, Sc>>,
-    /// the last concurrent operator completed by all local tiles this stage
-    last_together: Option<Operator>,
+    run: &'a TileRun<D, DOF, M, Sc>,
     /// tile by tile, the operator of this stage made with the tiles together that the tile's
     /// stage resumes from: taken by the span that folds the tile through its mark
     made_apart: Vec<Option<crate::stage::MadeApart>>,
@@ -1357,31 +1354,35 @@ where
         self.stores.len()
     }
 
+    fn stage_plan(&self) -> StagePlan {
+        self.plan
+    }
+
     fn ahead_of_marks(&mut self) -> Result<(), WorkerError> {
-        use crate::stage::MadeApart;
-        let run = self.run.get_or_insert_with(|| TileRun::settle(self.stores, self.kernels, self.args.n_stages));
-        self.made_apart = run.issue(self.stores, self.kernels, self.args, self.stage_hook);
-        self.last_together = self.made_apart.first().map(|token| match token {
-            Some(MadeApart::Flux(_)) => Operator::Flux,
-            Some(MadeApart::Update(_)) => Operator::Update,
-            Some(MadeApart::Recovery(_)) => Operator::Recovery,
-            None => unreachable!("the stage receives a token for each tile before the mark"),
-        });
+        if let StagePlan::Together(last) = self.plan {
+            self.made_apart = self.run.issue(last, self.stores, self.kernels, self.args, self.stage_hook);
+            assert_eq!(self.made_apart.len(), self.stores.len(), "one completion per tile");
+        }
         Ok(())
     }
 
     fn mark(&mut self, k: usize) -> Result<u64, WorkerError> {
+        use crate::stage::MadeApart;
         let (store, kernel, args, dev, hook) = (self.stores[k], self.kernels[k], self.args, self.dev(k), &mut *self.stage_hook);
-        // a tile with an operator made with the tiles together resumes past it
-        let made = self.made_apart.get_mut(k).and_then(Option::take);
-        Ok(with_device(dev, || match made {
-            Some(made) => crate::stage::fold_stage_through_mark_from(store, kernel, args, made, &mut |hp| hook(k, store, hp, args)),
-            None => fold_stage_through_mark(store, kernel, args, &mut |hp| hook(k, store, hp, args)),
-        }))
-    }
-
-    fn axis_rings(&self) -> bool {
-        self.axis_rings
+        with_device(dev, || {
+            let mut visit = |hp| hook(k, store, hp, args);
+            let StagePlan::Together(last) = self.plan else {
+                return Ok(fold_stage_through_mark(store, kernel, args, &mut visit));
+            };
+            let made = self.made_apart[k].take().expect("one completion per tile");
+            let completed = match &made {
+                MadeApart::Flux(_) => Operator::Flux,
+                MadeApart::Update(_) => Operator::Update,
+                MadeApart::Recovery(_) => Operator::Recovery,
+            };
+            assert_eq!(completed, last, "tile must resume at the planned handoff");
+            Ok(crate::stage::fold_stage_through_mark_from(store, kernel, args, made, &mut visit))
+        })
     }
 
     fn mark_through_emf(&mut self, k: usize) -> Result<(), WorkerError> {
@@ -2357,6 +2358,8 @@ where
     // the stage runs in two spans around the correction, every agreement one vote of this worker
     // for all of its tiles, so workers holding different numbers of tiles issue the same
     // collective sequence
+    let run = tile_run.get_or_insert_with(|| TileRun::settle(stores, kernels, args.n_stages, rings.0));
+    let plan = run.plan.open(stores.iter().map(|store| store.stage_open_facts()));
     let mut level_stage = WorkerStage {
         stores,
         kernels,
@@ -2368,7 +2371,7 @@ where
         timing,
         stage_hook,
         args,
-        axis_rings: rings.0,
+        plan,
         n_cells: rings.1,
         ring_len: rings.2,
         deadline: cfg.deadline,
@@ -2376,12 +2379,11 @@ where
         attempt,
         injected,
         forced: attempt == 0 && cfg.injection.reject_at.contains(&(iter, stage.index)),
-        run: tile_run,
-        last_together: None,
+        run,
         made_apart: Vec::new(),
     };
     let agreed = crate::collective_stage::collective_stage(&mut level_stage)?;
-    report.record_placement(level_stage.run.as_ref(), stores.len(), rings.0, level_stage.last_together);
+    report.record_placement(run.plan.placement(), plan);
     report.troubled_exchanges += u64::from(agreed.exchanged);
     report.neighbor_corrections += agreed.neighbor_corrections;
     report.rejections_raised += u64::from(agreed.raised);

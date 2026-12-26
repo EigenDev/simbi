@@ -31,6 +31,8 @@
 //  if agreed.retry { /* the step is rejected */ }
 // =============================================================================
 
+use symbi_march::placement::StagePlan;
+
 /// the mechanics of one stage of one level on one participant's tiles
 pub trait StageCollective {
     type Error;
@@ -47,6 +49,10 @@ pub trait StageCollective {
     /// EMF and its curl
     fn axis_rings(&self) -> bool {
         false
+    }
+    /// settle the collective route once for the full attempt, including correction.
+    fn stage_plan(&self) -> StagePlan {
+        if self.axis_rings() { StagePlan::SharedRing } else { StagePlan::TileOrder }
     }
     /// fold tile `k` through the stage's complete edge EMF
     fn mark_through_emf(&mut self, _k: usize) -> Result<(), Self::Error> {
@@ -121,7 +127,8 @@ pub struct StageAgreement {
 pub fn collective_stage<C: StageCollective>(cx: &mut C) -> Result<StageAgreement, C::Error> {
     let n = cx.tiles();
     let mut own = vec![0u64; n];
-    if cx.axis_rings() {
+    let plan = cx.stage_plan();
+    if plan == StagePlan::SharedRing {
         for k in 0..n {
             cx.mark_through_emf(k)?;
         }
@@ -184,7 +191,7 @@ pub fn collective_stage<C: StageCollective>(cx: &mut C) -> Result<StageAgreement
     // a correction curls the faces again and keeps the pole faces its stage derived; the stage
     // that stands leaves them derived from the faces it ends with, as the fill that closes the
     // stage of a store holding its rings whole does. the halos of the stage follow
-    if cx.axis_rings() && exchanged && !retry {
+    if plan.refresh_poles(exchanged, retry) {
         cx.derive_pole_faces(false)?;
     }
     Ok(StageAgreement {

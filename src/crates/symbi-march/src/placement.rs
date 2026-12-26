@@ -9,6 +9,9 @@
 //  let last = chosen.through_at_open(&inputs, stores);
 // =============================================================================
 
+mod execution;
+pub use execution::{ExecutionPlan, LevelSchedule, StagePlan};
+
 use crate::stage::{Gates, PhaseKind, STAGE_PIPELINE};
 use crate::stage_readiness::{Declined, StageInput, StoreFacts, holds_at_stage_open, ready_at_its_place, ready_at_stage_open};
 
@@ -145,7 +148,7 @@ impl TilePlan {
         if !self.flux {
             return None;
         }
-        assert_eq!(inputs.len(), self.facts.tiles, "one flux declaration per tile");
+        assert_eq!(inputs.len(), self.facts.tiles, "one set of opening reads per tile");
         assert_eq!(stores.len(), self.facts.tiles, "one opening state per tile");
         if !inputs
             .iter()
