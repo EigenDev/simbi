@@ -1,0 +1,12 @@
+[book]
+title = "The SIMBI Book"
+authors = ["Marcus DuPont"]
+language = "en"
+src = "book"
+
+[build]
+build-dir = "target/book"
+create-missing = false
+
+[output.html]
+git-repository-url = "https://github.com/EigenDev/simbi"

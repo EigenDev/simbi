@@ -5,6 +5,7 @@ This implementation assumes a "logical" coordinate system (x1, x2, x3)
 and maps it to a "data" array index system (axis 0, 1, 2).
 """
 
+import warnings
 from dataclasses import dataclass
 from typing import Any, Callable, Literal, Optional, Sequence
 
@@ -339,12 +340,61 @@ def _block_average(arr: Array, block_shape: tuple[int, ...]) -> Array:
     return np.mean(reshaped, axis=avg_axes)
 
 
+# a fine boundary edge lies on a base edge when it is within this fraction of
+# the adjacent base cell width: the reader rebuilds both edge arrays from
+# their stored bounds, which agree to a few ulps, and a patch off the base
+# edges sits at least half a fine cell away
+EDGE_MATCH_FRACTION = 1.0e-6
+
+
+def _matching_edge(base_edges: Array, edge: float) -> Optional[int]:
+    """the index of the base edge at `edge`, or None when no base edge lies
+    within EDGE_MATCH_FRACTION of the adjacent base cell width."""
+    base_edges = np.asarray(base_edges)
+    index = int(np.argmin(np.abs(base_edges - edge)))
+    neighbor = index + 1 if index + 1 < base_edges.size else index - 1
+    width = abs(base_edges[neighbor] - base_edges[index])
+    if abs(base_edges[index] - edge) > EDGE_MATCH_FRACTION * width:
+        return None
+    return index
+
+
+def _covered_block(
+    base_edges: Array, fine_edges: Array, fine_cells: int
+) -> tuple[slice, int]:
+    """the base cells [start, end) a fine level spans along one axis and the
+    refinement ratio across them. raises ValueError, stating the reason, when
+    an outer edge of the level lies off the base edges, the level spans no
+    base cell, or its cells divide the span unevenly."""
+    start = _matching_edge(base_edges, fine_edges[0])
+    if start is None:
+        raise ValueError(f"its edge {float(fine_edges[0])!r} lies off the base edges")
+    end = _matching_edge(base_edges, fine_edges[-1])
+    if end is None:
+        raise ValueError(f"its edge {float(fine_edges[-1])!r} lies off the base edges")
+    if end <= start:
+        raise ValueError("it spans no base cell")
+    coarse_cells = end - start
+    if fine_cells % coarse_cells != 0:
+        raise ValueError(
+            f"its {fine_cells} cells divide the {coarse_cells} base cells it"
+            " spans unevenly"
+        )
+    return slice(start, end), fine_cells // coarse_cells
+
+
 def _compose_pcolormesh(fields_2d: list[FieldData]) -> FieldData:
     """
-    Composes 2D fields for pcolormesh rendering.
+    composes the levels of one quantity onto the base grid.
 
-    If refined, this "squashes" fine levels onto the base grid.
-    If Unigrid, this is a no-op.
+    the first field is the base level. each finer level replaces the base
+    cells it spans with the block average of its own cells. the domain and
+    the values share storage order (on a cartesian chart, y edges then x
+    edges, and values of shape (ny, nx)), so each axis of the domain indexes
+    the same axis of the values. a level whose outer edges lie off the base
+    edges, or whose cells divide its span unevenly, leaves the base values in
+    place and raises a UserWarning naming the level, the axis and the reason.
+    a single field is returned unchanged.
     """
     # unigrid case: just return the single 2D field.
     if len(fields_2d) == 1:
@@ -352,42 +402,28 @@ def _compose_pcolormesh(fields_2d: list[FieldData]) -> FieldData:
 
     # refined case: start with the base level (L0)
     base_field = fields_2d[0]
-    base_x, base_y = base_field.domain
     composited_values = base_field.values.copy()
 
-    # loop over finer levels and "squash" them onto the base
     for fine_field in fields_2d[1:]:
-        fine_x, fine_y = fine_field.domain
         fine_values = fine_field.values
-
-        # find overlapping indices in the base grid
-        i_start = np.searchsorted(base_x, fine_x[0], side="left")
-        i_end = np.searchsorted(base_x, fine_x[-1], side="right")
-        j_start = np.searchsorted(base_y, fine_y[0], side="left")
-        j_end = np.searchsorted(base_y, fine_y[-1], side="right")
-
-        # get the sub-region of the base grid that is covered
-        coarse_nx = i_end - i_start
-        coarse_ny = j_end - j_start
-
-        # check if the fine grid dimensions are a multiple
-        # of the coarse grid region it's covering
-        fine_ny, fine_nx = fine_values.shape
-        if fine_nx % coarse_nx != 0 or fine_ny % coarse_ny != 0:
-            # clean block averaging needs an integer refinement ratio, so a
-            # mismatched grid is skipped
-            continue
-
-        # downsample the fine data to the coarse grid's resolution
-        ref_ratio_x = fine_nx // coarse_nx
-        ref_ratio_y = fine_ny // coarse_ny
-
-        averaged_fine_data = _block_average(
-            fine_values, (ref_ratio_y, ref_ratio_x)
-        )
-
-        # overwrite the base grid data with the averaged fine data
-        composited_values[j_start:j_end, i_start:i_end] = averaged_fine_data
+        blocks = []
+        for axis, (base_edges, fine_edges, fine_cells) in enumerate(
+            zip(base_field.domain, fine_field.domain, fine_values.shape)
+        ):
+            try:
+                blocks.append(_covered_block(base_edges, fine_edges, fine_cells))
+            except ValueError as reason:
+                warnings.warn(
+                    f"'{fine_field.name}' is left out of the composite on the"
+                    f" '{base_field.name}' grid, which keeps its base values"
+                    f" there: along storage axis {axis}, {reason}",
+                    stacklevel=2,
+                )
+                break
+        else:
+            cells = tuple(block[0] for block in blocks)
+            ratios = tuple(block[1] for block in blocks)
+            composited_values[cells] = _block_average(fine_values, ratios)
 
     # return a new 2D FieldData object
     return FieldData(
