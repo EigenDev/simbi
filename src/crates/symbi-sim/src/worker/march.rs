@@ -6,14 +6,14 @@
 // refined workers supply candidates in root time units and advance their levels.
 //
 // usage:
-//  let dt = report.accepted_timestep(step, fabric, cfg)?;
+//  let dt = report.settle_step(step, fabric, cfg)?;
 // =============================================================================
 
 use super::{Injection, WorkerConfig, WorkerError, WorkerReport, WorkerScalar, WorkerTiming, fail, halted_step_cause};
 use crate::atlas::TileId;
 use crate::driver::{AgreedTimestep, InvalidCandidate};
 use crate::state::FieldStore;
-use crate::step_transaction::RootStep;
+use crate::step_transaction::{RootStep, RootStepReport};
 use crate::substrate_seam::KernelSet;
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
@@ -137,6 +137,18 @@ impl WorkerReport {
                 Ok(None)
             }
         }
+    }
+
+    /// each worker books the agreed rejections once, including those on a
+    /// terminal step. the local requests remain in `rejections_raised`.
+    pub fn settle_step<L: Link>(
+        &mut self,
+        report: RootStepReport,
+        fabric: &mut Fabric<L>,
+        cfg: &WorkerConfig,
+    ) -> Result<Option<f64>, WorkerError> {
+        self.rejections += u64::from(report.rejected);
+        self.accepted_timestep(report.step, fabric, cfg)
     }
 
     /// the step tail uses the accepted timestep, including any retry reductions.

@@ -28,7 +28,7 @@ use crate::sim::driver::{
     Publication, advance_state_clock, book_horizon_receipt, evolve_bodies, horizon_request,
     local_timestep, march_local, needs_step_snapshot, prof, set_stage_motion, stage_schedule,
 };
-use symbi_sim::step_transaction::{RootAttempt, take_local_step};
+use symbi_sim::step_transaction::{RootAttempt, take_local_step, take_root_step_report};
 use symbi_sim::timestep_record::{
     DepletionSource, NoDepletion, ReservoirConditions, STAGE_CAPACITY, StepLimit, StepRecord, TimestepRecord,
 };
@@ -80,21 +80,17 @@ pub fn step_once<R, const D: usize, const DOF: usize, M, E, S, Mem>(
     }
 }
 
-/// the freeze acts of each stage of the attempt in progress, read off this thread's guard ledger,
-/// and the attempts of the step. an attempt counts from the ledger total it starts at, which
-/// holds the freezes of the attempts rejected before it, and an accepted attempt writes the count
-/// of every stage of its table
+/// a fresh baseline at each attempt separates the accepted stages' freezes
+/// from those booked before a restore. every completed stage writes its slot.
 #[derive(Default)]
 struct StageFreezes {
     counts: [u64; STAGE_CAPACITY],
     booked: u64,
-    attempts: u32,
 }
 
 impl StageFreezes {
     fn attempt(&mut self) {
         self.booked = attempted_freezes();
-        self.attempts += 1;
     }
 
     fn stage(&mut self, index: usize) {
@@ -396,21 +392,22 @@ where
         let (guard, time) = (sim.retry_guard, sim.time);
         let freezes = recording.as_mut().map(|recording| &mut recording.freezes);
         let mut attempt = GridAttempt { sim: &mut *sim, kernels, restorable: false, freezes };
-        let dt = take_local_step(&mut attempt, &guard, agreed.dt, time)
+        let Ok(report) = take_root_step_report(&mut attempt, &guard, agreed.dt, time);
+        let rejected = report.rejected;
+        let dt = report.into_result()
             .map_err(|halt| symbi_xpu::XpuError { operation: "evolve", code: -1, detail: halt.detail().to_string() })?;
         if let (Some(recording), Some((candidates, conditions))) = (recording.as_mut(), limits) {
             let stages = sim.timestepping.stages().len();
             recording.record.book(StepRecord {
                 time,
                 dt,
-                limit: StepLimit::of(agreed.dt, agreed.raw, remaining, dt, &candidates),
+                limit: StepLimit::from_agreement(agreed, remaining, rejected, &candidates),
                 candidates,
                 conditions,
                 frozen: recording.freezes.counts,
                 stages,
-                rejected: recording.freezes.attempts - 1,
+                rejected,
             });
-            recording.freezes.attempts = 0;
         }
         // no per-step host-side scans: the `if !dt.is_finite()` check
         // above catches NaN/Inf cascades on the very next iteration

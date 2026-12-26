@@ -22,7 +22,7 @@
 use crate::atlas::FieldLayout;
 use crate::driver::{Publication, advance_state_clock, book_horizon_receipt, horizon_request, march_local};
 use crate::run_diagnostics::MarchHalt;
-use crate::step_transaction::{StepHalt, take_local_step};
+use crate::step_transaction::take_root_step_report;
 use crate::state::{Boundaries, BoundaryType, FieldStore, PartitionGeometry, Timestepping};
 use crate::substrate_seam::KernelSet;
 use std::ops::ControlFlow;
@@ -3757,12 +3757,12 @@ where
             tracer_entry: None,
         };
         let guard = attempt.stores[0].retry_guard;
-        let dt = take_local_step(&mut attempt, &guard, agreed.dt, t).map_err(|step| {
-            // the flat tile report records the failed increment. a retry
-            // tests half the rejected duration carried by the transaction.
+        let Ok(report) = take_root_step_report(&mut attempt, &guard, agreed.dt, t);
+        let failed_increment = report.failed_increment();
+        let dt = report.into_result().map_err(|step| {
             let mut halt = MarchHalt::from_step(attempt.stores[0].iteration, t, dt_prev, step);
-            if let Some(StepHalt::Timestep { dt, .. }) = &halt.step {
-                halt.dt_cfl = if crate::driver::advances_clock(t, *dt) { 0.5 * dt } else { *dt };
+            if let Some(increment) = failed_increment {
+                halt.dt_cfl = increment;
             }
             halt
         })?;

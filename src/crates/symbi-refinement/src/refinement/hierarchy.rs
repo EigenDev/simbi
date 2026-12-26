@@ -2808,26 +2808,11 @@ where
         Ok(())
     }
 
-    /// the cfl-limited root dt this hierarchy would take, ahead of the t_final clamp: the min over
-    /// every level of `cfl(level) * RATIO^level` (covered coarse cells are conservative averages,
-    /// so a fast fine-only feature is diluted out of the root cfl; level l subcycles ratio^l times,
-    /// so its limit enters scaled by ratio^l). exposed for the decomposed driver: it takes the
-    /// global min of this across tiles, then drives each tile with `evolve(t + global_dt)` -- since
-    /// the global dt is the min, each tile's internal `dt_cfl.min(global_dt)` collapses to
-    /// global_dt, so the existing clamp alone produces a lockstep root step.
-    /// the raw cfl estimate over every level: `cfl(level) * RATIO^level` (level l subcycles
-    /// ratio^l times, so its limit enters scaled by ratio^l), minimized across levels. a
-    /// non-finite or non-positive per-level candidate propagates out unmodified so the
-    /// callers' crash heuristics see it.
+    /// apply the shared candidate checks in level order. a failed estimate
+    /// stays attached to this tile for its crash report.
     fn raw_root_cfl(&self) -> f64 {
-        let mut dt = f64::INFINITY;
-        for (_, candidate) in self.level_cfl_candidates() {
-            if !candidate.is_finite() || candidate <= 0.0 {
-                return candidate;
-            }
-            dt = dt.min(candidate);
-        }
-        dt
+        let levels = self.level_cfl_candidates().into_iter().map(|(_, dt)| dt);
+        symbi_sim::driver::minimum_candidate(levels).unwrap_or_else(|bad| bad.value)
     }
 
     /// whether level `ll` evolves some cell of its own: a tile's level lying wholly under a finer

@@ -217,10 +217,26 @@ impl StepLimit {
     /// the limit of a step agreed at `agreed` from the raw minimum `raw` of `candidates`, with
     /// `remaining` time to the march's end, and accepted at `accepted`.
     pub fn of(agreed: f64, raw: f64, remaining: f64, accepted: f64, candidates: &TimestepCandidates) -> Self {
-        if accepted < agreed {
+        Self::from_agreement(
+            crate::driver::AgreedTimestep { dt: agreed, raw },
+            remaining,
+            u32::from(accepted < agreed),
+            candidates,
+        )
+    }
+
+    /// a replay takes precedence over the cap on the original attempt.
+    pub fn from_agreement(
+        agreed: crate::driver::AgreedTimestep,
+        remaining: f64,
+        rejected: u32,
+        candidates: &TimestepCandidates,
+    ) -> Self {
+        let crate::driver::AgreedTimestep { dt, raw } = agreed;
+        if rejected > 0 {
             Self::Retry
-        } else if agreed < raw {
-            if agreed == remaining { Self::FinalTime } else { Self::MaxDt }
+        } else if dt < raw {
+            if dt == remaining { Self::FinalTime } else { Self::MaxDt }
         } else {
             Self::Candidate(
                 candidates

@@ -8,6 +8,43 @@
 //  let agreed = local_timestep(candidates, max_dt, remaining)?;
 // =============================================================================
 
+/// the first attempt uses the agreed step. each retry starts from the
+/// duration of the attempt just rejected, including any earlier halvings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AttemptTimestep {
+    Initial(f64),
+    Retry(f64),
+}
+
+impl AttemptTimestep {
+    /// the increment tested against the entry clock, also used in halt diagnostics.
+    pub fn increment(self) -> f64 {
+        match self {
+            Self::Initial(dt) => dt,
+            Self::Retry(dt) => 0.5 * dt,
+        }
+    }
+
+    /// each attempt must reach a later finite clock before capture.
+    pub fn checked(self, time: f64) -> Result<f64, String> {
+        let dt = self.increment();
+        if crate::advances_clock(time, dt) {
+            return Ok(dt);
+        }
+        Err(match self {
+            Self::Retry(rejected) => format!(
+                "evolve: rejected timestep cannot be reduced further: dt={rejected:e}, time={time:e}"
+            ),
+            Self::Initial(_) if time + dt == time => {
+                format!("evolve: the step {dt:e} at time {time:e} leaves the clock unchanged")
+            }
+            Self::Initial(_) => {
+                format!("evolve: the step {dt:e} at time {time:e} requires a later finite clock")
+            }
+        })
+    }
+}
+
 /// a raw timestep candidate that cannot advance a march: its position among the candidates the
 /// caller passed (the caller maps it to its tile, level or worker) and its value, NaN, infinite or
 /// non-positive.
@@ -93,6 +130,22 @@ pub fn agree_timestep<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_halve_the_capped_step_until_the_next_clock_rounds_back() {
+        let tick = f64::EPSILON;
+        let agreed = local_timestep([32.0 * tick], 4.0 * tick, 8.0 * tick).unwrap();
+        let first = AttemptTimestep::Initial(agreed.dt).checked(1.0).unwrap();
+        let second = AttemptTimestep::Retry(first).checked(1.0).unwrap();
+        let third = AttemptTimestep::Retry(second).checked(1.0).unwrap();
+        assert_eq!([first, second, third], [4.0 * tick, 2.0 * tick, tick]);
+        let retry = AttemptTimestep::Retry(third);
+        assert_eq!(retry.increment(), 0.5 * tick);
+        assert_eq!(1.0 + retry.increment(), 1.0);
+        assert!(retry.checked(1.0).unwrap_err().contains("cannot be reduced"));
+        assert!(AttemptTimestep::Initial(0.5 * tick).checked(1.0).unwrap_err().contains("unchanged"));
+        assert!(AttemptTimestep::Retry(f64::MAX).checked(f64::MAX).is_err());
+    }
 
     #[test]
     fn the_first_invalid_entry_wins_before_caps_and_before_any_reduction() {

@@ -2117,9 +2117,6 @@ where
             };
             crate::stage_tail::flat_stage_tail(&mut tail, stage)?;
         }
-        if rejected {
-            report.rejections += 1;
-        }
         Ok(!rejected)
     }
 
@@ -2207,7 +2204,6 @@ where
         let half = 0.5 * dt;
         self.slip_drain(half, 0)?;
         if !self.slip_midpoint(half, 0)? {
-            self.report.rejections += 1;
             return Ok(false);
         }
         if self.multistage {
@@ -2220,7 +2216,6 @@ where
             return Ok(false);
         }
         if !self.slip_midpoint(half, 1)? {
-            self.report.rejections += 1;
             return Ok(false);
         }
         self.slip_drain(half, 1)?;
@@ -3078,13 +3073,13 @@ where
             slip,
             tile_run: &mut tile_run,
         };
-        let step = crate::step_transaction::take_root_step(&mut root, &guard, dt, t)?;
+        let step = crate::step_transaction::take_root_step_report(&mut root, &guard, dt, t)?;
         let injection_ledgers = std::mem::take(&mut root.injection_ledgers);
         // the accepted attempt's ordinal labels the step tail's exchange points
         let attempt = root.attempt;
         drop(root);
         // the halted step left every store at its entry, on every worker alike
-        let Some(dt) = report.accepted_timestep(step, fabric, cfg)? else { return Ok(None) };
+        let Some(dt) = report.settle_step(step, fabric, cfg)? else { return Ok(None) };
         // the stage refresh moved a; the step-tail advance starts from the step-entry value, as
         // on the single grid
         for (k, s) in stores.iter_mut().enumerate() {
@@ -3308,7 +3303,6 @@ where
                 self.report.tile_plan.get_or_insert(plan);
             }
             if retry {
-                self.report.rejections += 1;
                 return Ok(false);
             }
             self.refresh(ExchangePoint::Stage(stage.index as u8), AuditAt::Stage(stage.index as u8))?;
@@ -3521,10 +3515,10 @@ where
             restorable: false,
             tile_run: &mut tile_run,
         };
-        let step = crate::step_transaction::take_root_step(&mut root, &guard, dt, t)?;
+        let step = crate::step_transaction::take_root_step_report(&mut root, &guard, dt, t)?;
         drop(root);
         // the halted step left every store at its entry, on every worker alike
-        let Some(dt) = report.accepted_timestep(step, fabric, cfg)? else { return Ok(None) };
+        let Some(dt) = report.settle_step(step, fabric, cfg)? else { return Ok(None) };
         // the stores stand on a fixed mesh: each clock advances by the accepted timestep
         for s in stores.iter_mut() {
             (s.time, s.iteration) = advance_clock(s.time, s.iteration, dt);

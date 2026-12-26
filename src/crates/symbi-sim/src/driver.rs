@@ -54,24 +54,15 @@ pub fn check_dt(dt: f64, iter: u64, time: f64) -> symbi_xpu::Result<()> {
 }
 
 pub use symbi_march::timestep::{
-    AgreedTimestep, InvalidCandidate, TimestepFailure, agree_timestep, local_timestep,
+    AgreedTimestep, InvalidCandidate, TimestepFailure, agree_timestep, local_timestep, minimum_candidate,
 };
 pub use symbi_march::{MarchEnd, Observations, Publication, advance_clock, advances_clock, march_local};
 
-/// reduce a rejected explicit timestep while preserving a representable clock
-/// increment. rejection is a numerical recovery action, not a state update.
+/// the retry policy with the execution driver's error type.
 pub fn retry_timestep(dt: f64, time: f64) -> symbi_xpu::Result<f64> {
-    let retry = 0.5 * dt;
-    if !advances_clock(time, retry) {
-        return Err(symbi_xpu::XpuError {
-            operation: "evolve",
-            code: -1,
-            detail: format!(
-                "evolve: rejected timestep cannot be reduced further: dt={dt:e}, time={time:e}"
-            ),
-        });
-    }
-    Ok(retry)
+    symbi_march::timestep::AttemptTimestep::Retry(dt)
+        .checked(time)
+        .map_err(|detail| symbi_xpu::XpuError { operation: "evolve", code: -1, detail })
 }
 
 /// a multistage SSP scheme needs the step-entry state for later convex blends.

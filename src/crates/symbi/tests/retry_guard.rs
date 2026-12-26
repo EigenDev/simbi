@@ -40,7 +40,8 @@ use std::time::{Duration, Instant};
 use symbi::regimes::substrate_newton::AdiabaticSubstrateKernelSet;
 use symbi::sim::checkpoint::{load_checkpoint, write_checkpoint};
 use symbi::sim::decomp::{LocalCopy, Partition, Topology, plan_schema, unflatten};
-use symbi::sim::evolve::KernelSet;
+use symbi::sim::evolve::{KernelSet, evolve_recorded};
+use symbi_sim::timestep_record::{NoDepletion, StepLimit, TimestepRecord};
 use symbi::sim::refinement::{Hierarchy, ProlongOrder, RefinementRegion};
 use symbi::sim::state::*;
 use symbi::sim::substrate_seam::{FofcDecision, FofcReport, SourceReplayOutcome};
@@ -66,6 +67,8 @@ type Store = FieldStore<2, 2, HostMemory, f64>;
 
 /// the cfl step of the test kernel set: every root step's candidate before a cap or the end time
 const CFL_DT: f64 = 1.0e-3;
+// the cap, three halvings and the final remainder are exact in binary.
+const UNIT: f64 = 1.0 / 16384.0;
 const EVIDENCE: &str = "frozen cell [3, 4]";
 
 /// a kernel set that touches no field and requests `schedule[step]` retries of root step `step`
@@ -358,6 +361,10 @@ fn run_worker(me: WorkerId) -> Result<(), WorkerError> {
     if let Some(streak) = std::env::var(format!("W_STREAK_{}", me.0)).ok() {
         sim.severe_streak = streak.parse().unwrap();
     }
+    let capped = std::env::var_os("W_RETRY_CAP").is_some();
+    if capped {
+        sim.max_dt = 8.0 * UNIT;
+    }
     let rejecting = std::env::var("W_REJECTING").unwrap().parse::<u32>().unwrap() == me.0;
     let mut injection = Injection::default();
     if rejecting {
@@ -396,7 +403,7 @@ fn run_worker(me: WorkerId) -> Result<(), WorkerError> {
         regime: RegimeKind::of::<f64, 2, Newtonian>(),
         timestepping: Timestepping::Rk2,
         start_time: 0.0,
-        t_final: 1.0,
+        t_final: if capped { 12.0 * UNIT } else { 1.0 },
         max_steps: 40,
         deadline: DEADLINE,
         injection,
@@ -409,6 +416,11 @@ fn run_worker(me: WorkerId) -> Result<(), WorkerError> {
         Ok(ControlFlow::Continue(()))
     })?;
     fabric.finish(DEADLINE)?;
+    println!("COUNTS {} {}", report.steps, report.rejections);
+    if capped {
+        assert_eq!(report.dt_sequence, [UNIT, 8.0 * UNIT, 3.0 * UNIT]);
+        assert_eq!(report.time, 12.0 * UNIT);
+    }
     // a march every worker agreed to halt ends the worker failing, its state the step entry
     match report.halt {
         Some(cause) => Err(WorkerError::Numerics(cause)),
@@ -491,6 +503,39 @@ fn run_pair(test: &str, tag: &str, schedule: &[u32], extra: &[(&str, &str)]) -> 
     outcomes
 }
 
+/// the first step starts at the user cap and is rejected three times by one
+/// tile. the second starts at the cap again. the last takes the time left.
+#[test]
+fn capped_retries_and_the_final_remainder_agree_across_drivers() {
+    if in_worker_role() {
+        worker_main();
+    }
+    let schedule = vec![3];
+    let mut sim = whole();
+    sim.max_dt = 8.0 * UNIT;
+    assert!(sim.max_dt < CFL_DT);
+    let mut record = TimestepRecord::default();
+    record.keep_history(3);
+    evolve_recorded(&mut sim, &Rejector::new(schedule.clone()), 12.0 * UNIT, &NoDepletion, &mut record).unwrap();
+    assert_eq!((sim.time, record.steps(), record.rejected_attempts()), (12.0 * UNIT, 3, 3));
+    let steps: Vec<_> = record.history().unwrap().iter().map(|s| (s.dt, s.limit, s.rejected)).collect();
+    assert_eq!(steps, [(UNIT, StepLimit::Retry, 3), (8.0 * UNIT, StepLimit::MaxDt, 0), (3.0 * UNIT, StepLimit::FinalTime, 0)]);
+
+    let mut root = whole();
+    root.max_dt = 8.0 * UNIT;
+    let (dts, failure) = run_hierarchy(root, schedule.clone(), 12.0 * UNIT);
+    assert_eq!(failure, None);
+    assert_eq!(dts, [UNIT, 8.0 * UNIT, 3.0 * UNIT]);
+
+    let test = "capped_retries_and_the_final_remainder_agree_across_drivers";
+    let pair = run_pair(test, "capped", &schedule, &[("W_RETRY_CAP", "1")]);
+    assert_eq!(pair.len(), 2);
+    for peer in pair {
+        assert_eq!(peer.code, Some(0), "{}", peer.stderr);
+        assert!(peer.stdout.lines().any(|line| line.ends_with("COUNTS 3 3")), "{}", peer.stdout);
+    }
+}
+
 #[test]
 fn workers_end_together_when_one_supplies_the_rejecting_evidence() {
     if in_worker_role() {
@@ -499,6 +544,7 @@ fn workers_end_together_when_one_supplies_the_rejecting_evidence() {
     let test = "workers_end_together_when_one_supplies_the_rejecting_evidence";
     let pair = run_pair(test, "limit", &[21], &[]);
     for (w, o) in pair.iter().enumerate() {
+        assert!(o.stdout.lines().any(|line| line.ends_with("COUNTS 0 21")), "worker {w}: {}", o.stdout);
         assert_eq!(o.code, Some(2), "worker {w} did not end through the failure path:\n{}", o.stderr);
         assert!(o.stderr.contains("rejected 21 times, past the limit of 20"), "worker {w}:\n{}", o.stderr);
         assert!(!o.stdout.contains("PUBLISHED 1"), "worker {w} published a rejected step");
@@ -516,6 +562,7 @@ fn workers_end_together_when_one_supplies_the_rejecting_evidence() {
 
     let pair = run_pair(test, "sustained", &[4; 8], &[]);
     for (w, o) in pair.iter().enumerate() {
+        assert!(o.stdout.lines().any(|line| line.ends_with("COUNTS 7 32")), "worker {w}: {}", o.stdout);
         assert_eq!(o.code, Some(2), "worker {w} did not end through the failure path:\n{}", o.stderr);
         assert!(o.stderr.contains("8 consecutive root steps"), "worker {w}:\n{}", o.stderr);
         assert!(o.stdout.contains("PUBLISHED 7") && !o.stdout.contains("PUBLISHED 8"), "worker {w} published the eighth step:\n{}", o.stdout);

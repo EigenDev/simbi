@@ -31,6 +31,7 @@
 // =============================================================================
 
 use crate::retry_guard::{RetryGuard, RetryGuardFailure, RetryLedger, accept};
+use symbi_march::timestep::AttemptTimestep;
 
 /// the mechanics of one root step's attempts on one march
 pub trait RootAttempt {
@@ -165,6 +166,34 @@ pub enum RootStep {
     Halted(StepHalt),
 }
 
+/// a transaction's outcome and the rejections booked by its retry ledger.
+/// a rejection past the limit counts. a completed attempt refused by the
+/// sustained-reduction guard contributes only its preceding rejections.
+#[derive(Debug)]
+pub struct RootStepReport {
+    pub step: RootStep,
+    pub rejected: u32,
+}
+
+impl RootStepReport {
+    /// the actual increment tested at a clock halt. the halt itself carries
+    /// the input to the policy so a retry can name the rejected duration.
+    pub fn failed_increment(&self) -> Option<f64> {
+        let RootStep::Halted(StepHalt::Timestep { dt, .. }) = &self.step else {
+            return None;
+        };
+        let attempt = if self.rejected == 0 { AttemptTimestep::Initial(*dt) } else { AttemptTimestep::Retry(*dt) };
+        Some(attempt.increment())
+    }
+
+    pub fn into_result(self) -> Result<f64, StepHalt> {
+        match self.step {
+            RootStep::Accepted { dt } => Ok(dt),
+            RootStep::Halted(halt) => Err(halt),
+        }
+    }
+}
+
 fn discard_pending() {
     if crate::conservation_ledger::scope_is_open() {
         crate::conservation_ledger::step_discard();
@@ -212,16 +241,31 @@ pub fn take_root_step<A: RootAttempt>(
     candidate: f64,
     time: f64,
 ) -> Result<RootStep, A::Error> {
-    if !crate::driver::advances_clock(time, candidate) {
-        let detail = if time + candidate == time {
-            format!("evolve: the step {candidate:e} at time {time:e} leaves the clock unchanged")
-        } else {
-            format!("evolve: the step {candidate:e} at time {time:e} requires a later finite clock")
-        };
-        return Ok(RootStep::Halted(StepHalt::Timestep { dt: candidate, detail }));
-    }
+    Ok(take_root_step_report(attempt, guard, candidate, time)?.step)
+}
+
+/// every driver receives the count from the same ledger that enforces the guard.
+pub fn take_root_step_report<A: RootAttempt>(
+    attempt: &mut A,
+    guard: &RetryGuard,
+    candidate: f64,
+    time: f64,
+) -> Result<RootStepReport, A::Error> {
     let mut ledger = RetryLedger::new(candidate);
-    let mut dt = candidate;
+    let step = run_attempts(attempt, guard, &mut ledger, time)?;
+    Ok(RootStepReport { step, rejected: ledger.rejections() })
+}
+
+fn run_attempts<A: RootAttempt>(
+    attempt: &mut A,
+    guard: &RetryGuard,
+    ledger: &mut RetryLedger,
+    time: f64,
+) -> Result<RootStep, A::Error> {
+    let mut dt = ledger.candidate();
+    if let Err(detail) = AttemptTimestep::Initial(dt).checked(time) {
+        return Ok(RootStep::Halted(StepHalt::Timestep { dt, detail }));
+    }
     let restorable = attempt.rejectable() || guard.refuses_unreduced_steps();
     loop {
         attempt.capture(dt, restorable)?;
@@ -254,18 +298,13 @@ pub fn take_root_step<A: RootAttempt>(
         if let Some(failure) = refused {
             return Ok(RootStep::Halted(StepHalt::Guard(failure)));
         }
-        dt = match crate::driver::retry_timestep(dt, time) {
+        dt = match AttemptTimestep::Retry(dt).checked(time) {
             Ok(retry) => retry,
-            Err(err) => {
-                return Ok(RootStep::Halted(StepHalt::Timestep {
-                    dt,
-                    detail: err.detail,
-                }));
-            }
+            Err(detail) => return Ok(RootStep::Halted(StepHalt::Timestep { dt, detail })),
         };
     }
     let mut streak = attempt.severe_streak();
-    if let Err(failure) = accept(guard, &mut streak, &ledger, dt) {
+    if let Err(failure) = accept(guard, &mut streak, ledger, dt) {
         discard_pending();
         attempt.restore()?;
         return Ok(RootStep::Halted(StepHalt::Guard(failure)));
@@ -283,11 +322,8 @@ pub fn take_local_step<A: RootAttempt<Error = std::convert::Infallible>>(
     candidate: f64,
     time: f64,
 ) -> Result<f64, StepHalt> {
-    let Ok(step) = take_root_step(attempt, guard, candidate, time);
-    match step {
-        RootStep::Accepted { dt } => Ok(dt),
-        RootStep::Halted(halt) => Err(halt),
-    }
+    let Ok(report) = take_root_step_report(attempt, guard, candidate, time);
+    report.into_result()
 }
 
 #[cfg(test)]
@@ -385,6 +421,35 @@ mod tests {
         severe_ratio: 0.25,
         sustained_steps: 1,
     };
+
+    #[test]
+    fn the_ledger_counts_rejections_on_acceptance_and_both_guard_halts() {
+        for (schedule, expected) in [(vec![1], 1), (vec![1, 2], 2), (vec![1, 2, 3], 3)] {
+            let _scope = guard_ledger::open_scope();
+            let mut march = Scripted::new(schedule);
+            let report = take_root_step_report(&mut march, &GUARD, 1.0, 0.0).unwrap();
+            assert_eq!(report.failed_increment(), None);
+            assert_eq!(report.rejected, expected);
+            match expected {
+                1 => assert_eq!(report.into_result(), Ok(0.5)),
+                2 => assert!(report.into_result().unwrap_err().detail().contains("consecutive")),
+                3 => assert!(report.into_result().unwrap_err().detail().contains("past the limit")),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn clock_halts_name_the_increment_that_could_not_advance() {
+        for (candidate, rejected) in [(0.5 * f64::EPSILON, 0), (f64::EPSILON, 1)] {
+            let _scope = guard_ledger::open_scope();
+            let mut march = Scripted::new(vec![1]);
+            let report = take_root_step_report(&mut march, &GUARD, candidate, 1.0).unwrap();
+            assert_eq!(report.rejected, rejected);
+            assert_eq!(report.failed_increment(), Some(0.5 * f64::EPSILON));
+            assert_eq!(march.attempts, rejected as usize);
+        }
+    }
 
     #[test]
     fn a_rejected_attempt_replays_from_the_entry_and_only_the_accepted_attempt_commits() {

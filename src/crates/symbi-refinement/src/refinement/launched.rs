@@ -34,7 +34,7 @@ use symbi_hydro::regime::Regime;
 use symbi_sim::atlas::{AuditAt, ExchangePoint, FinePoint, TileId};
 use symbi_sim::decomp::{HaloTransport, drain_devices, plan_cons_fields, plan_fields};
 use symbi_sim::driver::advance_clock;
-use symbi_sim::step_transaction::{AttemptOp, AttemptReply, ScopedAttempt, take_root_step};
+use symbi_sim::step_transaction::{AttemptOp, AttemptReply, ScopedAttempt, take_root_step_report};
 use symbi_sim::hydro_ops::scan_c2p_errors;
 use symbi_sim::plan_exchange::{AuditError, PlanExchange, PlanRole, StagingFault, audit_plans};
 use symbi_sim::state::FieldStore;
@@ -1392,7 +1392,6 @@ where
                     if slipping {
                         slip_drain!(half_dt, 0u8, iter, attempt);
                         if !slip_mid!(half_dt, 0u8, iter, attempt) {
-                            report.rejections += 1;
                             return Ok(AttemptReply::Flag(false));
                         }
                         slip_sync!(0u8, iter, attempt);
@@ -1764,9 +1763,6 @@ where
                             }
                         }
                     }
-                    if rejected {
-                        report.rejections += 1;
-                    }
                     Ok(AttemptReply::Flag(!rejected))
                 }
                 AttemptOp::Evidence { rejections } => {
@@ -1843,9 +1839,9 @@ where
                 }
             }
         });
-        let step = take_root_step(&mut scoped, &guard, dt, t)?;
+        let step = take_root_step_report(&mut scoped, &guard, dt, t)?;
         drop(scoped);
-        let Some(dt) = report.accepted_timestep(step, fabric, base)? else { return Ok(None) };
+        let Some(dt) = report.settle_step(step, fabric, base)? else { return Ok(None) };
         // the continuous tracers onto the finest level holding them, once per accepted root step
         if continuous {
             relocate_continuous_to_finest(tiles, held, atlas.as_ref().unwrap(), depth, fabric, deadline).map_err(|e| fail(fabric, e.into()))?;
