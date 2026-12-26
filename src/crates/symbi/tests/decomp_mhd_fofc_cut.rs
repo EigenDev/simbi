@@ -9,11 +9,10 @@
 // the induction flux of the column beyond the cut by that column's own flags,
 // and both reconstruct the redo's fluxes on the stage-entry face field.
 //
-// the fixture is the periodic magnetized relativistic shock of the translation
-// gate with the collision column one cell right of the cut, which puts the
-// last-stage troubled columns c - 5 ..= c - 2 in the left tile's cut column
-// and leaves the right tile's first column clean. the four-tile arm adds a cut
-// along y, so every troubled row also meets a tile corner.
+// translating the collision places a troubled column on the left of the cut
+// with its right neighbor clean. a second cut along y exercises the tile
+// corners. the moderate UCT cases also check parity with the collision one
+// cell to the right of the cut, independently of final-stage flag placement.
 //
 // per arm the premises are asserted (the correction fired, a step ended with
 // flags against the cut on the left alone, no freeze), then: every conserved
@@ -262,10 +261,7 @@ fn assert_cut_arms_match_one_tile(
     label: &str,
 ) {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let one = run([Vec::new(), Vec::new()], ct, ts, fixture);
-    assert!(one.fallbacks > 0, "{label}: the correction never fired");
-    assert_eq!(one.freezes, 0, "{label}: the one-tile run froze a cell");
-    assert!(one.max_tile_div < 1e-11, "{label}: one-tile div B {:e}", one.max_tile_div);
+    let one = corrected_reference(ct, ts, fixture, label);
     for (layout, cuts) in arms {
         let tag = format!("{label}, {layout}");
         let cut = run(cuts.clone(), ct, ts, fixture);
@@ -273,25 +269,40 @@ fn assert_cut_arms_match_one_tile(
             cut.left_only_steps > 0,
             "{tag}: no step ended with the left of the cut flagged and the right clean"
         );
-        assert_eq!(cut.freezes, 0, "{tag}: the freeze tier acted");
-        assert!(cut.shared_faces > 0);
-        assert_eq!(
-            cut.unequal_shared_faces, 0,
-            "{tag}: {} of {} shared interface faces differ between their two tiles",
-            cut.unequal_shared_faces, cut.shared_faces
-        );
-        for ((name, want), (_, got)) in one.fields.iter().zip(&cut.fields) {
-            let differing = want.iter().zip(got).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
-            assert_eq!(differing, 0, "{tag}: {name} differs from the one-tile run in {differing} places");
-        }
-        assert_eq!(cut.fallbacks, one.fallbacks, "{tag}: the arms booked different corrections");
-        assert!(cut.max_tile_div < 1e-11, "{tag}: tile-local div B {:e}", cut.max_tile_div);
-        assert!(
-            cut.max_assembled_div < 1e-11,
-            "{tag}: assembled div B {:e}",
-            cut.max_assembled_div
-        );
+        assert_field_parity(&one, &cut, &tag);
     }
+}
+
+fn corrected_reference(ct: CtMethod, ts: Timestepping, fixture: Fixture, label: &str) -> Arm {
+    let one = run([Vec::new(), Vec::new()], ct, ts, fixture);
+    assert!(one.fallbacks > 0, "{label}: the correction never fired");
+    assert_eq!(one.freezes, 0, "{label}: the one-tile run froze a cell");
+    assert!(one.max_tile_div < 1e-11, "{label}: one-tile div B {:e}", one.max_tile_div);
+    one
+}
+
+fn assert_field_parity(one: &Arm, cut: &Arm, tag: &str) {
+    assert_eq!(one.fields.len(), cut.fields.len(), "{tag}: differing field counts");
+    assert_eq!(cut.freezes, 0, "{tag}: the freeze tier acted");
+    assert!(cut.shared_faces > 0);
+    assert_eq!(
+        cut.unequal_shared_faces, 0,
+        "{tag}: {} of {} shared interface faces differ between their two tiles",
+        cut.unequal_shared_faces, cut.shared_faces
+    );
+    for ((name, want), (actual, got)) in one.fields.iter().zip(&cut.fields) {
+        assert_eq!(name, actual, "{tag}: differing field names");
+        assert_eq!(want.len(), got.len(), "{tag}: {name} has differing lengths");
+        let differing = want.iter().zip(got).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        assert_eq!(differing, 0, "{tag}: {name} differs from the one-tile run in {differing} places");
+    }
+    assert_eq!(cut.fallbacks, one.fallbacks, "{tag}: the arms booked different corrections");
+    assert!(cut.max_tile_div < 1e-11, "{tag}: tile-local div B {:e}", cut.max_tile_div);
+    assert!(
+        cut.max_assembled_div < 1e-11,
+        "{tag}: assembled div B {:e}",
+        cut.max_assembled_div
+    );
 }
 
 fn two_tiles() -> (&'static str, [Vec<usize>; 2]) {
@@ -302,22 +313,20 @@ fn four_tiles() -> (&'static str, [Vec<usize>; 2]) {
     ("four tiles", [vec![CUT], vec![NY / 2]])
 }
 
-// last-stage troubled columns relative to the collision column c (from the translation gate):
-//  forward Euler, Contact:  c - 128 ..= c - 118 and c + 117 ..= c + 127
-//  UCT, either scheme:      c - 5 ..= c - 2 and c + 1 ..= c + 5
-//  Contact under RK2, fast: c - 127 alone
-// each arm picks c so that column CUT - 1 is troubled and column CUT is clean.
+// for a collision at c, UCT exposes a left-only flag at c - 128 under
+// Euler and c - 127 under fast RK2. place that column at CUT - 1. the
+// periodic shock also triggers corrections near the opposite interface.
 const MODERATE: f64 = 0.95;
 
 #[test]
 fn uct_euler() {
-    let fixture = Fixture { speed: MODERATE, t_final: 0.06, collide: CUT + 1 };
+    let fixture = Fixture { speed: MODERATE, t_final: 0.06, collide: (CUT - 1 + 128) % NX };
     assert_cut_arms_match_one_tile(CtMethod::Uct, Timestepping::Euler, fixture, &[two_tiles()], "uct, euler");
 }
 
 #[test]
 fn uct_rk2() {
-    let fixture = Fixture { speed: MODERATE, t_final: 0.06, collide: CUT + 1 };
+    let fixture = Fixture { speed: 0.98, t_final: 0.06, collide: (CUT - 1 + 127) % NX };
     assert_cut_arms_match_one_tile(CtMethod::Uct, Timestepping::Rk2, fixture, &[two_tiles()], "uct, rk2");
 }
 
@@ -325,13 +334,13 @@ fn uct_rk2() {
 
 #[test]
 fn uct_euler_corner() {
-    let fixture = Fixture { speed: MODERATE, t_final: 0.06, collide: CUT + 1 };
+    let fixture = Fixture { speed: MODERATE, t_final: 0.06, collide: (CUT - 1 + 128) % NX };
     assert_cut_arms_match_one_tile(CtMethod::Uct, Timestepping::Euler, fixture, &[four_tiles()], "uct, euler");
 }
 
 #[test]
 fn uct_rk2_corner() {
-    let fixture = Fixture { speed: MODERATE, t_final: 0.06, collide: CUT + 1 };
+    let fixture = Fixture { speed: 0.98, t_final: 0.06, collide: (CUT - 1 + 127) % NX };
     assert_cut_arms_match_one_tile(CtMethod::Uct, Timestepping::Rk2, fixture, &[four_tiles()], "uct, rk2");
 }
 
@@ -357,4 +366,26 @@ fn contact_euler() {
 fn contact_rk2() {
     let fixture = Fixture { speed: 0.98, t_final: 0.02, collide: (CUT - 1 + 127) % NX };
     assert_cut_arms_match_one_tile(CtMethod::Contact, Timestepping::Rk2, fixture, &[two_tiles()], "contact, rk2");
+}
+
+// the moderate shock triggers correction during the step. the last RK stage
+// can leave a clean cut even when the predictor required correction.
+fn moderate_uct_parity(ts: Timestepping) {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture { speed: MODERATE, t_final: 0.06, collide: CUT + 1 };
+    let one = corrected_reference(CtMethod::Uct, ts, fixture, "moderate UCT");
+    for (layout, cuts) in [two_tiles(), four_tiles()] {
+        let cut = run(cuts, CtMethod::Uct, ts, fixture);
+        assert_field_parity(&one, &cut, layout);
+    }
+}
+
+#[test]
+fn moderate_uct_euler_near_cut() {
+    moderate_uct_parity(Timestepping::Euler);
+}
+
+#[test]
+fn moderate_uct_rk2_near_cut() {
+    moderate_uct_parity(Timestepping::Rk2);
 }
