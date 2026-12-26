@@ -95,45 +95,27 @@ pub trait GpuBackend: 'static {
     fn push_field(args: &mut symbi_xpu::KernelArgs, ptr: *const u8, lo: &[i32], extent: &[u32]);
 }
 
-// the cuda backend: `Target::Cuda` + the `cuda_runtime::DISPATCHER` + the `DeviceView` ABI.
-#[cfg(feature = "cuda")]
-pub struct CudaBackend;
+// both renderers pass the same field ABI to the active device runtime.
+#[cfg(feature = "gpu")]
+pub struct DefaultGpuBackend;
 
 #[cfg(feature = "cuda")]
-impl GpuBackend for CudaBackend {
-    type Runtime = symbi_xpu::runtime::cuda_runtime::CudaRuntime;
+pub use DefaultGpuBackend as CudaBackend;
+#[cfg(feature = "hip")]
+pub use DefaultGpuBackend as HipBackend;
+
+#[cfg(feature = "gpu")]
+impl GpuBackend for DefaultGpuBackend {
+    type Runtime = symbi_xpu::runtime::DeviceRuntime;
+
+    #[cfg(feature = "cuda")]
     const TARGET: symbi_ir::emit::Target = symbi_ir::emit::Target::Cuda;
-
-    #[inline]
-    fn dispatcher() -> &'static symbi_xpu::runtime::KernelDispatcher<Self::Runtime> {
-        symbi_xpu::runtime::cuda_runtime::current_dispatcher()
-    }
-
-    #[inline]
-    fn push_field(args: &mut symbi_xpu::KernelArgs, ptr: *const u8, lo: &[i32], extent: &[u32]) {
-        let view = DeviceView {
-            data: ptr as *const std::ffi::c_void,
-            lo: copy_lo(lo),
-            strides: compute_strides(extent),
-            extent: copy_extent(extent),
-        };
-        args.push(&view);
-    }
-}
-
-// the hip backend: same `Target::Hip` (renders the identical cuda-c++ source),
-// the hip per-device dispatcher, and the same `DeviceView` launch ABI as cuda.
-#[cfg(feature = "hip")]
-pub struct HipBackend;
-
-#[cfg(feature = "hip")]
-impl GpuBackend for HipBackend {
-    type Runtime = symbi_xpu::runtime::hip_runtime::HipRuntime;
+    #[cfg(feature = "hip")]
     const TARGET: symbi_ir::emit::Target = symbi_ir::emit::Target::Hip;
 
     #[inline]
     fn dispatcher() -> &'static symbi_xpu::runtime::KernelDispatcher<Self::Runtime> {
-        symbi_xpu::runtime::hip_runtime::current_dispatcher()
+        symbi_xpu::runtime::current_dispatcher()
     }
 
     #[inline]
@@ -147,13 +129,6 @@ impl GpuBackend for HipBackend {
         args.push(&view);
     }
 }
-
-// the compiled-in default backend. each backend feature binds the alias to its own struct; the
-// dispatch boundary calls `run_gpu::<DefaultGpuBackend, _>`. cuda wins if both are set.
-#[cfg(feature = "cuda")]
-pub type DefaultGpuBackend = CudaBackend;
-#[cfg(all(feature = "hip", not(feature = "cuda")))]
-pub type DefaultGpuBackend = HipBackend;
 
 /// the regime-agnostic CFL reduction: max over `domain` of a per-cell wave-speed
 /// scratch field. thin wrapper over the general `field_reduce` — every regime

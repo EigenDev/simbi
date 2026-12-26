@@ -5,7 +5,7 @@
 //
 // the GpuRuntime trait is the single abstraction that backends implement.
 // KernelDispatcher<R> wraps a runtime with a thread-safe kernel cache.
-// adding a new backend (HIP, Metal, sycl) = implement GpuRuntime.
+// CUDA and HIP share the launch and cache policy through DeviceSpace.
 //
 // usage (internal — hidden from users):
 //   let kernel = dispatcher.jit_kernel_keyed(source, cache_key, entry_name);
@@ -148,132 +148,63 @@ pub fn compute_internal_cache_key(name: &str, content: &[u8]) -> String {
     format!("{name}#{h:016x}")
 }
 
-// =============================================================================
-// CUDA runtime
-// =============================================================================
+#[cfg(feature = "gpu")]
+mod device {
+    use super::{GpuRuntime, KernelDispatcher, LaunchConfig};
+    use crate::{DeviceSpace, ExecutionSpace, MAX_GPUS};
+    use std::sync::LazyLock;
+
+    #[cfg(feature = "cuda")]
+    use crate::{cuda::CudaStream as DeviceStream, nvrtc::compile_ptx as compile_source};
+    #[cfg(feature = "hip")]
+    use crate::{hip::HipStream as DeviceStream, hiprtc::compile_code as compile_source};
+
+    pub struct DeviceRuntime;
+
+    impl GpuRuntime for DeviceRuntime {
+        type Module = <DeviceSpace as ExecutionSpace>::Module;
+        type Kernel = <DeviceSpace as ExecutionSpace>::Kernel;
+
+        fn compile(&self, source: &str, name: &str) -> crate::Result<Vec<u8>> {
+            compile_source(source, name)
+        }
+
+        fn load_binary(&self, binary: &[u8]) -> crate::Result<Self::Module> {
+            DeviceSpace::load_module(binary)
+        }
+
+        fn get_kernel(&self, module: &Self::Module, name: &str) -> crate::Result<Self::Kernel> {
+            DeviceSpace::get_function(module, name)
+        }
+
+        unsafe fn launch(
+            &self,
+            kernel: &Self::Kernel,
+            config: LaunchConfig,
+            args: &mut [*mut std::ffi::c_void],
+        ) -> crate::Result<()> {
+            // the runtime owns the default stream for the selected device.
+            unsafe { DeviceSpace::launch(&DeviceStream::null(), kernel, config, args) }
+        }
+    }
+
+    /// each logical device caches modules in the context that loaded them.
+    pub fn current_dispatcher() -> &'static KernelDispatcher<DeviceRuntime> {
+        static DISPATCHERS: [LazyLock<KernelDispatcher<DeviceRuntime>>; MAX_GPUS] =
+            [const { LazyLock::new(|| KernelDispatcher::new(DeviceRuntime)) }; MAX_GPUS];
+        LazyLock::force(crate::device_scope::current_slot(&DISPATCHERS))
+    }
+}
+
+#[cfg(feature = "gpu")]
+pub use device::{DeviceRuntime, current_dispatcher};
 
 #[cfg(feature = "cuda")]
 pub mod cuda_runtime {
-    use super::*;
-    use crate::ExecutionSpace;
-    use crate::cuda::{CudaKernel, CudaModule, CudaSpace, CudaStream};
-
-    pub struct CudaRuntime;
-
-    impl GpuRuntime for CudaRuntime {
-        type Module = CudaModule;
-        type Kernel = CudaKernel;
-
-        fn compile(&self, source: &str, name: &str) -> crate::Result<Vec<u8>> {
-            crate::nvrtc::compile_ptx(source, name)
-        }
-
-        fn load_binary(&self, binary: &[u8]) -> crate::Result<CudaModule> {
-            CudaSpace::load_module(binary)
-        }
-
-        fn get_kernel(&self, module: &CudaModule, name: &str) -> crate::Result<CudaKernel> {
-            CudaSpace::get_function(module, name)
-        }
-
-        unsafe fn launch(
-            &self,
-            kernel: &CudaKernel,
-            config: LaunchConfig,
-            args: &mut [*mut std::ffi::c_void],
-        ) -> crate::Result<()> {
-            let stream = CudaStream::null();
-            unsafe { CudaSpace::launch(&stream, kernel, config, args) }
-        }
-    }
-
-    fn make_dispatcher() -> KernelDispatcher<CudaRuntime> {
-        KernelDispatcher::new(CudaRuntime)
-    }
-
-    // one dispatcher per device ordinal: cuda modules are bound to the context they were
-    // loaded into, so device N's kernels must live in device N's dispatcher.
-    // each is initialized on first use, in whatever context is current at that point.
-    static DISPATCHERS: [std::sync::LazyLock<KernelDispatcher<CudaRuntime>>;
-        crate::cuda::MAX_GPUS] = [const {
-        std::sync::LazyLock::new(make_dispatcher as fn() -> KernelDispatcher<CudaRuntime>)
-    }; crate::cuda::MAX_GPUS];
-
-    /// the dispatcher for the device whose context is current on this thread. callers JIT and
-    /// launch inside `cuda::with_device(ord, ...)`, so the modules land in the right context.
-    /// on the single-device path this is always device 0's dispatcher.
-    pub fn current_dispatcher() -> &'static KernelDispatcher<CudaRuntime> {
-        &DISPATCHERS[crate::cuda::current_device() as usize]
-    }
+    pub use super::{DeviceRuntime as CudaRuntime, current_dispatcher};
 }
-
-// =============================================================================
-// HIP runtime. the amd sibling of cuda_runtime: hiprtc -> code object ->
-// hipModuleLoadData. same per-device dispatcher registry (modules are per-device), keyed on
-// the hip current-device ordinal.
-// =============================================================================
 
 #[cfg(feature = "hip")]
 pub mod hip_runtime {
-    use super::*;
-    use crate::ExecutionSpace;
-    use crate::hip::{HipKernel, HipModule, HipSpace, HipStream};
-
-    pub struct HipRuntime;
-
-    impl GpuRuntime for HipRuntime {
-        type Module = HipModule;
-        type Kernel = HipKernel;
-
-        fn compile(&self, source: &str, name: &str) -> crate::Result<Vec<u8>> {
-            crate::hiprtc::compile_code(source, name)
-        }
-
-        fn load_binary(&self, binary: &[u8]) -> crate::Result<HipModule> {
-            HipSpace::load_module(binary)
-        }
-
-        fn get_kernel(&self, module: &HipModule, name: &str) -> crate::Result<HipKernel> {
-            HipSpace::get_function(module, name)
-        }
-
-        unsafe fn launch(
-            &self,
-            kernel: &HipKernel,
-            config: LaunchConfig,
-            args: &mut [*mut std::ffi::c_void],
-        ) -> crate::Result<()> {
-            let stream = HipStream::null();
-            unsafe { HipSpace::launch(&stream, kernel, config, args) }
-        }
-    }
-
-    fn make_dispatcher() -> KernelDispatcher<HipRuntime> {
-        KernelDispatcher::new(HipRuntime)
-    }
-
-    // one dispatcher per device ordinal: hip modules are bound to the device they were loaded
-    // for, so device N's kernels must live in device N's dispatcher.
-    static DISPATCHERS: [std::sync::LazyLock<KernelDispatcher<HipRuntime>>; crate::hip::MAX_GPUS] = [const {
-        std::sync::LazyLock::new(make_dispatcher as fn() -> KernelDispatcher<HipRuntime>)
-    };
-        crate::hip::MAX_GPUS];
-
-    /// the dispatcher for the device bound on this thread. callers JIT and launch inside
-    /// `hip::with_device(ord, ...)`, so the modules land for the right device.
-    pub fn current_dispatcher() -> &'static KernelDispatcher<HipRuntime> {
-        &DISPATCHERS[crate::hip::current_device() as usize]
-    }
+    pub use super::{DeviceRuntime as HipRuntime, current_dispatcher};
 }
-
-// =============================================================================
-// neutral backend selection: downstream names `runtime::DeviceRuntime` and
-// `runtime::current_dispatcher()`; the active backend feature binds them. cuda wins if both
-// are somehow set (the hip arms are `not(cuda)`), so the tree binds exactly once.
-// =============================================================================
-
-#[cfg(feature = "cuda")]
-pub use cuda_runtime::{CudaRuntime as DeviceRuntime, current_dispatcher};
-
-#[cfg(all(feature = "hip", not(feature = "cuda")))]
-pub use hip_runtime::{HipRuntime as DeviceRuntime, current_dispatcher};

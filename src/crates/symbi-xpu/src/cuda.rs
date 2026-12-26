@@ -221,25 +221,13 @@ struct SyncCtx(CUcontext);
 unsafe impl Send for SyncCtx {}
 unsafe impl Sync for SyncCtx {}
 
-/// max gpus per node bound. gpu counts are tiny; a fixed array avoids locking on the
-/// hot path. raise if a node ever has more.
-pub const MAX_GPUS: usize = 16;
+pub use crate::device_scope::{MAX_GPUS, current_device, with_device};
+use crate::device_scope::physical_device;
 
 // one lazily-created context per device ordinal. cuda modules and allocations are bound to
 // the context they were made in, so each device gets its own (and its own dispatcher, see
 // runtime.rs).
 static CUDA_CTX: [OnceLock<SyncCtx>; MAX_GPUS] = [const { OnceLock::new() }; MAX_GPUS];
-
-thread_local! {
-    // the device whose context is current on the running thread. cuda's current-context is
-    // per-thread, so the "current device" is too. defaults to 0 (the single-device path).
-    static CURRENT_DEVICE: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
-}
-
-/// the device ordinal whose context is current on this thread.
-pub fn current_device() -> i32 {
-    CURRENT_DEVICE.with(|c| c.get())
-}
 
 /// the pci address (domain:bus:device.function) of the gpu current on this thread: the physical
 /// identity of a device, which a per-process visibility mask renumbers to logical 0
@@ -249,7 +237,7 @@ pub fn pci_bus_id() -> error::Result<String> {
     let mut dev: CUdevice = 0;
     let mut buf = [0 as c_char; 64];
     unsafe {
-        check(cuDeviceGet(&mut dev, current_device() % count.max(1)), "cuDeviceGet")?;
+        check(cuDeviceGet(&mut dev, physical_device(current_device(), count)), "cuDeviceGet")?;
         check(cuDeviceGetPCIBusId(buf.as_mut_ptr(), buf.len() as c_int, dev), "cuDeviceGetPCIBusId")?;
     }
     Ok(c_text(&buf))
@@ -298,7 +286,7 @@ fn device_ctx(ord: i32) -> CUcontext {
                     let mut count: c_int = 0;
                     check(cuDeviceGetCount(&mut count), "cuDeviceGetCount")
                         .expect("cuDeviceGetCount failed");
-                    let physical = if count > 0 { ord % count } else { 0 };
+                    let physical = physical_device(ord, count);
                     let mut dev: CUdevice = 0;
                     check(cuDeviceGet(&mut dev, physical), "cuDeviceGet")
                         .expect("cuDeviceGet failed");
@@ -324,16 +312,8 @@ fn ensure_init() -> error::Result<()> {
     ensure_init_device(current_device()).map(|_| ())
 }
 
-/// run `f` with device `ord`'s context current on this thread, restoring the previous device
-/// when `f` returns or unwinds. this binds a tile's kernels to its gpu: the launch / alloc / sync
-/// code targets "the current context", so the right one is made current rather than threading a
-/// device id through every signature.
-pub fn with_device<R>(ord: i32, f: impl FnOnce() -> R) -> R {
-    crate::device_scope::scoped(&CURRENT_DEVICE, select_device, ord, f)
-}
-
 /// make logical device `ord`'s context current on this thread
-fn select_device(ord: i32) -> Result<(), String> {
+pub(crate) fn select_device(ord: i32) -> Result<(), String> {
     ensure_init_device(ord).map(|_| ()).map_err(|e| format!("cuCtxSetCurrent: {e:?}"))
 }
 
@@ -359,8 +339,8 @@ pub fn can_access_peer(ord: i32, peer: i32) -> error::Result<bool> {
     let (mut a, mut b): (CUdevice, CUdevice) = (0, 0);
     let mut flag: c_int = 0;
     unsafe {
-        check(cuDeviceGet(&mut a, ord % count), "cuDeviceGet")?;
-        check(cuDeviceGet(&mut b, peer % count), "cuDeviceGet")?;
+        check(cuDeviceGet(&mut a, physical_device(ord, count)), "cuDeviceGet")?;
+        check(cuDeviceGet(&mut b, physical_device(peer, count)), "cuDeviceGet")?;
         check(
             cuDeviceCanAccessPeer(&mut flag, a, b),
             "cuDeviceCanAccessPeer",

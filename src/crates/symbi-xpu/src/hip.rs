@@ -20,7 +20,6 @@ use crate::config::LaunchConfig;
 use crate::error::{self, XpuError};
 use crate::memory::{MemorySpace, MemoryStorage};
 use crate::space::ExecutionSpace;
-use std::cell::Cell;
 use std::ffi::{CString, c_char, c_int, c_uint, c_void};
 use std::sync::OnceLock;
 
@@ -118,21 +117,11 @@ fn check(res: hipError_t, op: &'static str) -> error::Result<()> {
 // device binding: hipSetDevice (no context api)
 // =============================================================================
 
-/// max gpus per node bound. mirrors the cuda path; a fixed array avoids hot-path locking.
-pub const MAX_GPUS: usize = 16;
+pub use crate::device_scope::{MAX_GPUS, current_device, with_device};
+use crate::device_scope::physical_device;
 
 static HIP_INIT: OnceLock<()> = OnceLock::new();
 static DEVICE_COUNT: OnceLock<i32> = OnceLock::new();
-
-thread_local! {
-    // the device bound on the current thread. hip's current device is per-thread, so this is too.
-    static CURRENT_DEVICE: Cell<i32> = const { Cell::new(0) };
-}
-
-/// the device ordinal bound on this thread.
-pub fn current_device() -> i32 {
-    CURRENT_DEVICE.with(|c| c.get())
-}
 
 fn ensure_hip_init() {
     HIP_INIT.get_or_init(|| unsafe {
@@ -158,7 +147,7 @@ fn cached_device_count() -> i32 {
 /// but hip is cluster-validated anyway, where the mapping is identity.
 fn physical(ord: i32) -> i32 {
     let count = cached_device_count();
-    if count > 0 { ord % count } else { 0 }
+    physical_device(ord, count)
 }
 
 /// the pci address (domain:bus:device.function) of the gpu current on this thread: the physical
@@ -206,15 +195,8 @@ fn ensure_init() -> error::Result<()> {
     ensure_init_device(current_device())
 }
 
-/// run `f` with device `ord` bound on this thread, restoring the previous device when `f` returns
-/// or unwinds. binds a tile's kernels to its gpu: launch / alloc / sync target "the current
-/// device", so the target device is made current on this thread for the closure.
-pub fn with_device<R>(ord: i32, f: impl FnOnce() -> R) -> R {
-    crate::device_scope::scoped(&CURRENT_DEVICE, select_device, ord, f)
-}
-
 /// make logical device `ord` current in the hip runtime
-fn select_device(ord: i32) -> Result<(), String> {
+pub(crate) fn select_device(ord: i32) -> Result<(), String> {
     ensure_init_device(ord).map_err(|e| format!("hipSetDevice: {e:?}"))
 }
 

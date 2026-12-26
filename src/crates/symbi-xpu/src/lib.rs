@@ -11,11 +11,10 @@
 // the crate's rules:
 //   - backend-agnostic plumbing (compile-time dispatch, no dyn)
 //   - manages memory lifetime, leaving layout to callers
-//   - stream-ordered execution (executor owns a stream)
+//   - explicit executors own their streams, generated kernels borrow the default stream
 //   - loads pre-compiled kernels; code generation lives elsewhere
 //   - explicit transfers
-//   - stateless except for the executor
-//   - leaf crate (no symbi dependencies)
+//   - compiled modules stay with the logical device that loaded them
 // =============================================================================
 
 mod args;
@@ -73,7 +72,7 @@ use hip as gpu_backend;
 // `symbi_xpu::memcpy_peer`, etc. without naming a backend module.
 #[cfg(feature = "gpu")]
 pub use gpu_backend::{
-    DeviceInfo, MAX_GPUS, can_access_peer, ctx_sync, current_device, device_count, device_info,
+    DeviceInfo, can_access_peer, ctx_sync, device_count, device_info,
     enable_peer_access, memcpy_peer, pci_bus_id,
 };
 
@@ -89,13 +88,10 @@ pub use hip::{HipDeviceLocal, HipManaged, HipSpace};
 #[cfg(all(feature = "hip", not(feature = "cuda")))]
 pub use hip::{HipManaged as DeviceMemory, HipSpace as DeviceSpace};
 
-/// run `f` with gpu device `ord` bound on this thread, restoring the previous device after. on
-/// a host (no-gpu) build this is just `f()` -- device binding is a no-op there, so callers can
-/// wrap a tile's work uniformly regardless of backend.
 #[cfg(feature = "gpu")]
-pub fn with_device<R>(ord: i32, f: impl FnOnce() -> R) -> R {
-    gpu_backend::with_device(ord, f)
-}
+pub use device_scope::{MAX_GPUS, current_device, with_device};
+
+/// host execution runs directly on the calling thread.
 #[cfg(not(feature = "gpu"))]
 pub fn with_device<R>(_ord: i32, f: impl FnOnce() -> R) -> R {
     f()

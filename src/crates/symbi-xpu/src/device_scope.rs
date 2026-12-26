@@ -1,43 +1,57 @@
 // =============================================================================
 // device_scope.rs
 //
-// the device a closure runs on, restored on every exit. each gpu backend keeps the logical
-// device bound on a thread in a thread-local cell and selects it in the runtime through its own
-// `select` function; `scoped` binds `ord` for the closure and restores the previous device when
-// the closure returns or unwinds, so a panic caught above it (a rejected stage the step
-// transaction rolls back, a failed tile operation) leaves the caller's device bound.
-// - selecting `ord` fails: panics before the closure runs, naming the device
-// - restoring fails on a normal return: panics, naming both devices
-// - restoring fails while unwinding: reports on stderr and leaves the unwinding panic the one that
-//   propagates (a second panic during unwinding aborts the process)
-// the thread-local cell holds the previous device after every exit, so the next device operation
-// selects it again.
+// owns the logical device on the calling thread. each backend supplies its runtime
+// selector. the previous binding is restored on return and on unwind. selection
+// failure stops the closure. restore failure reports both ordinals and preserves
+// a panic already in flight.
 //
-// usage (inside a backend):
-//  pub fn with_device<R>(ord: i32, f: impl FnOnce() -> R) -> R {
-//      device_scope::scoped(&CURRENT_DEVICE, select, ord, f)
-//  }
+// usage:
+//  with_device(ord, run_tile);
 // =============================================================================
 #![cfg_attr(not(feature = "gpu"), allow(dead_code))]
 
 use std::cell::Cell;
-use std::thread::LocalKey;
 
-/// run `f` with logical device `ord` selected through `select` and recorded in `current`,
-/// restoring the previous device on return and on unwind
-pub(crate) fn scoped<R>(current: &'static LocalKey<Cell<i32>>, select: fn(i32) -> Result<(), String>, ord: i32, f: impl FnOnce() -> R) -> R {
-    let prev = current.with(Cell::get);
+/// number of logical device slots for contexts, dispatchers and reduction scratch.
+pub const MAX_GPUS: usize = 16;
+
+thread_local! {
+    static CURRENT: Cell<i32> = const { Cell::new(0) };
+}
+
+/// logical device bound on the calling thread.
+pub fn current_device() -> i32 {
+    CURRENT.get()
+}
+
+/// logical ordinals retain independent resources when they share a physical GPU.
+pub(crate) fn current_slot<T>(slots: &[T; MAX_GPUS]) -> &T {
+    &slots[current_device() as usize]
+}
+
+pub(crate) fn physical_device(ord: i32, count: i32) -> i32 {
+    if count > 0 { ord % count } else { 0 }
+}
+
+/// bind a logical device for the dynamic extent of the closure.
+#[cfg(feature = "gpu")]
+pub fn with_device<R>(ord: i32, f: impl FnOnce() -> R) -> R {
+    scoped(crate::gpu_backend::select_device, ord, f)
+}
+
+fn scoped<R>(select: fn(i32) -> Result<(), String>, ord: i32, f: impl FnOnce() -> R) -> R {
+    let prev = current_device();
     if let Err(e) = select(ord) {
         panic!("with_device({ord}): selecting the device failed: {e}");
     }
-    current.with(|c| c.set(ord));
-    let _restore = Restore { current, select, prev, ord };
+    CURRENT.set(ord);
+    let _restore = Restore { select, prev, ord };
     f()
 }
 
 /// restores the previous device when the scope ends, however it ends
 struct Restore {
-    current: &'static LocalKey<Cell<i32>>,
     select: fn(i32) -> Result<(), String>,
     prev: i32,
     ord: i32,
@@ -46,7 +60,7 @@ struct Restore {
 impl Drop for Restore {
     fn drop(&mut self) {
         let restored = (self.select)(self.prev);
-        self.current.with(|c| c.set(self.prev));
+        CURRENT.set(self.prev);
         if let Err(e) = restored {
             let message = format!("with_device({}): restoring device {} failed: {e}", self.ord, self.prev);
             if std::thread::panicking() {
@@ -64,8 +78,6 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     thread_local! {
-        // the logical device the scope records, and the device the stand-in runtime selected last
-        static CURRENT: Cell<i32> = const { Cell::new(0) };
         static RUNTIME: Cell<i32> = const { Cell::new(0) };
         // a device the stand-in runtime refuses to select
         static REFUSED: Cell<i32> = const { Cell::new(-1) };
@@ -80,17 +92,44 @@ mod tests {
     }
 
     fn with_device<R>(ord: i32, f: impl FnOnce() -> R) -> R {
-        scoped(&CURRENT, select, ord, f)
+        scoped(select, ord, f)
     }
 
     fn bound() -> (i32, i32) {
-        (CURRENT.with(Cell::get), RUNTIME.with(Cell::get))
+        (current_device(), RUNTIME.with(Cell::get))
     }
 
     fn reset() {
         CURRENT.with(|c| c.set(0));
         RUNTIME.with(|r| r.set(0));
         REFUSED.with(|r| r.set(-1));
+    }
+
+    #[test]
+    fn logical_slots_follow_the_thread_even_on_a_shared_gpu() {
+        reset();
+        let slots: [usize; MAX_GPUS] = std::array::from_fn(|ii| ii);
+        assert_eq!(physical_device(3, 2), physical_device(1, 2));
+        assert_eq!(physical_device(3, 2), 1);
+        assert_eq!(physical_device(3, 0), 0);
+        with_device(3, || {
+            assert_eq!(*current_slot(&slots), 3);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    assert_eq!(*current_slot(&slots), 0);
+                    with_device(1, || assert_eq!(*current_slot(&slots), 1));
+                    assert_eq!(*current_slot(&slots), 0);
+                });
+            });
+            let failed = catch_unwind(|| with_device(1, || {
+                assert_eq!(*current_slot(&slots), 1);
+                panic!("tile failed");
+            }));
+            let reason = failed.unwrap_err();
+            assert_eq!(reason.downcast_ref::<&str>(), Some(&"tile failed"));
+            assert_eq!(*current_slot(&slots), 3);
+        });
+        assert_eq!(*current_slot(&slots), 0);
     }
 
     #[test]
@@ -157,7 +196,7 @@ mod tests {
         let caught = catch_unwind(AssertUnwindSafe(|| with_device(1, || 7)));
         let message = *caught.expect_err("a failed restore panics").downcast::<String>().expect("a formatted message");
         assert!(message.contains("with_device(1): restoring device 4 failed"), "{message}");
-        assert_eq!(CURRENT.with(Cell::get), 4, "the recorded device is the caller's");
+        assert_eq!(current_device(), 4, "the recorded device is the caller's");
     }
 
     #[test]
@@ -171,6 +210,6 @@ mod tests {
         let caught = catch_unwind(AssertUnwindSafe(|| with_device(1, || -> () { panic!("the original failure") })));
         let message = *caught.expect_err("the closure's panic propagates").downcast::<&str>().expect("the closure's own message");
         assert_eq!(message, "the original failure");
-        assert_eq!(CURRENT.with(Cell::get), 4, "the recorded device is the caller's");
+        assert_eq!(current_device(), 4, "the recorded device is the caller's");
     }
 }
