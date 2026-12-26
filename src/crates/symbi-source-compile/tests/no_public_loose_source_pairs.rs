@@ -225,12 +225,12 @@ fn every_production_source_path_carries_the_admission_witness() {
             "AdmittedSources",
         ),
         (
-            "symbi-substrate/src/regimes/substrate_newton.rs",
+            "symbi-substrate/src/regimes/substrate_newton/builder.rs",
             "with_runtime_source",
             "AdmittedSources",
         ),
         (
-            "symbi-substrate/src/regimes/substrate_newton.rs",
+            "symbi-substrate/src/regimes/substrate_newton/builder.rs",
             "with_fused_runtime_source",
             "AdmittedSources",
         ),
@@ -255,7 +255,7 @@ fn every_production_source_path_carries_the_admission_witness() {
             "AdmittedSources",
         ),
         (
-            "symbi-substrate/src/regimes/substrate_mhd.rs",
+            "symbi-substrate/src/regimes/substrate_mhd/builder.rs",
             "with_runtime_source",
             "AdmittedSources",
         ),

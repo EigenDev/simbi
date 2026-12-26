@@ -19,22 +19,42 @@
 //  where the closures dispatch the substrate's own first-order flux / c2p / godunov / source.
 // =============================================================================
 
+mod buffers;
+pub(crate) use buffers::{fofc_comp, fofc_copy, troubled_from_status, fofc_flag_count, fofc_splice};
+use buffers::push_candidate_outside;
+pub use buffers::{fofc_select, fofc_select_with_body};
+
+mod decision;
+use decision::{
+    post_first_fallback, horizon_split_count, decision_freezes, record_rejection_evidence,
+    book_census, FOFC_FREEZE_HALT_STREAK, fofc_diagnostics_enabled, advance_freeze_streak,
+};
+pub use decision::horizon_flagged_count;
+
 use symbi_algebra::OrderedNumeric;
+
 use symbi_carrier::Scalar;
+
 use symbi_grid::Field;
+
 use symbi_sim::state::{ConsFieldsGeneric, FieldStore, PrimFieldsGeneric};
+
 use symbi_sim::substrate_seam::{FofcDecision, FofcReport, RetryExclusion, SourceReplayOutcome};
+
 use symbi_xpu::{MemorySpace, MemoryStorage};
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use crate::kernels::support::FaceDomain;
+
 use crate::regimes::substrate_gpu::field_reduce;
+
 use crate::regimes::substrate_kernels::{
     bind_by_manifest, coord_suffix, ct_role, dispatch_fields_each, free_payload,
     resolve_body_scalars,
 };
+
 use symbi_ir::emit::ReductionOp;
+
 use symbi_ir::{CtCellCt, CtScratch, FieldBind, FieldRef};
 
 // FOFC observability counters — the running totals of deliberate fallback events over a run, so a
@@ -44,6 +64,7 @@ use symbi_ir::{CtCellCt, CtScratch, FieldBind, FieldRef};
 // `FREEZE_CELLS` counts the frozen-cell x substage events (neither order recovered it -> held at the
 // stage input). read + reset by the driver at its benchmark cadence to show a per-window delta.
 static FOFC_FALLBACK_CELLS: AtomicU64 = AtomicU64::new(0);
+
 static FOFC_FREEZE_CELLS: AtomicU64 = AtomicU64::new(0);
 
 // the horizon-region subtotals: events whose cell center lies inside the configured
@@ -53,10 +74,13 @@ static FOFC_FREEZE_CELLS: AtomicU64 = AtomicU64::new(0);
 // the acceptance criterion for a production run is exterior events == 0, and that
 // signal must not be drowned by the interior's steady, legitimate firing.
 static FOFC_FALLBACK_CELLS_HORIZON: AtomicU64 = AtomicU64::new(0);
+
 static FOFC_FREEZE_CELLS_HORIZON: AtomicU64 = AtomicU64::new(0);
+
 // the horizon radius (f64 bits) for the region split; 0.0 = no split (flat runs,
 // and charts without a euclidean cell-center radius).
 static FOFC_HORIZON_RADIUS_BITS: AtomicU64 = AtomicU64::new(0);
+
 static FOFC_DIAGNOSTIC_POSTED: AtomicBool = AtomicBool::new(false);
 
 /// the cumulative (fallback-cell, freeze-cell) FOFC event totals since the last `fofc_reset_stats`.
@@ -94,483 +118,6 @@ pub fn fofc_reset_stats() {
     FOFC_FALLBACK_CELLS_HORIZON.store(0, Ordering::Relaxed);
     FOFC_FREEZE_CELLS_HORIZON.store(0, Ordering::Relaxed);
     FOFC_DIAGNOSTIC_POSTED.store(false, Ordering::Relaxed);
-}
-
-fn post_first_fallback<const D: usize, const DOF: usize, Mem, Sc>(
-    sim: &FieldStore<D, DOF, Mem, Sc>,
-    flag: &Field<Sc, D, Mem>,
-) where
-    Mem: MemorySpace,
-    Sc: Scalar + OrderedNumeric,
-{
-    if std::env::var_os("SIMBI_FOFC_DIAGNOSTICS").is_none()
-        || Mem::IS_DEVICE_ACCESSIBLE
-        || FOFC_DIAGNOSTIC_POSTED.swap(true, Ordering::Relaxed)
-    {
-        return;
-    }
-    let fv = flag.view();
-    let rho = sim.fields.prim.rho.view();
-    let pre = sim.fields.prim.pre_field().map(Field::view);
-    for c in sim.geom.interior.iter() {
-        if (*fv.at(c)).to_f64() <= 0.0 {
-            continue;
-        }
-        let x: [f64; D] = std::array::from_fn(|aa| {
-            sim.geom.x_lo[aa] + ((c[aa] + sim.geom.index_offset[aa]) as f64 + 0.5) * sim.geom.dx[aa]
-        });
-        let radius = x.iter().map(|xx| xx * xx).sum::<f64>().sqrt();
-        let pressure = pre.as_ref().map(|view| (*view.at(c)).to_f64());
-        eprintln!(
-            "fofc diagnostic: first fallback coord={c:?} x={x:?} r={radius:.9e} \
-             rho={:.9e} pre={pressure:?}",
-            (*rho.at(c)).to_f64(),
-        );
-        return;
-    }
-}
-
-/// count the set cells (value > 0 on an exact 0/1 mask) whose cell center |x| lies inside `r_h`, on a
-/// uniform cartesian grid with origin `x_lo` and spacing `dx`, cell c at whole-grid index
-/// c + `index_offset`. the boundary test is a
-/// diagnostic split with no physics dependence — half-cell classification error at the
-/// horizon is irrelevant (the interior fire sits deep inside, the exterior gate cares
-/// about cells well outside).
-pub fn horizon_flagged_count<const D: usize, Mem, Sc>(
-    flag: &Field<Sc, D, Mem>,
-    interior: &symbi_algebra::Domain<D>,
-    x_lo: &[f64; D],
-    dx: &[f64; D],
-    index_offset: &[isize; D],
-    r_h: f64,
-) -> u64
-where
-    Mem: MemorySpace,
-    Sc: Scalar + OrderedNumeric,
-{
-    let view = flag.view();
-    let mut count = 0u64;
-    for c in interior.iter() {
-        let mut r2 = 0.0f64;
-        for a in 0..D {
-            let x = x_lo[a] + ((c[a] + index_offset[a]) as f64 + 0.5) * dx[a];
-            r2 += x * x;
-        }
-        if r2 < r_h * r_h && (*view.at(c)).to_f64() > 0.0 {
-            count += 1;
-        }
-    }
-    count
-}
-
-/// the per-substage count of set mask cells inside the configured reporting horizon radius, when
-/// the split is active: a configured radius, a cartesian chart, and host-resident memory; 0 when
-/// no split applies. feeds the census and guard subtotals alone.
-fn horizon_split_count<const D: usize, const DOF: usize, Mem, Sc>(
-    sim: &FieldStore<D, DOF, Mem, Sc>,
-    mask: &Field<Sc, D, Mem>,
-) -> u64
-where
-    Mem: MemoryStorage,
-    Sc: Scalar + OrderedNumeric,
-{
-    let r_h = f64::from_bits(FOFC_HORIZON_RADIUS_BITS.load(Ordering::Relaxed));
-    if r_h <= 0.0
-        || Mem::IS_DEVICE_ACCESSIBLE
-        || sim.geom.coords != symbi_geometry::Geometry::Cartesian
-    {
-        return 0;
-    }
-    match mask.host() {
-        Some(mask) => horizon_flagged_count(mask, &sim.geom.interior, &sim.geom.x_lo, &sim.geom.dx, &sim.geom.index_offset, r_h),
-        None => 0,
-    }
-}
-
-/// the freeze acts on the interior that count as evidence for rejecting the step or halting the
-/// run under the store's retry exclusion, out of `frozen` acts. the legacy euclidean sphere is
-/// evaluated by a kernel and a reduction, on a host store and a device store alike. a covered core
-/// no evolved cell reads (`CompositeOwnership::decision_excluded`) is left out under either
-/// exclusion: it is restored to the stage input every stage and replaced by the restriction
-fn decision_freezes<const D: usize, const DOF: usize, Mem, Sc>(
-    sim: &FieldStore<D, DOF, Mem, Sc>,
-    freeze: &Field<Sc, D, Mem>,
-    frozen: u64,
-) -> u64
-where
-    Mem: MemoryStorage + Sync,
-    Sc: Scalar + OrderedNumeric,
-{
-    match sim.retry_exclusion {
-        RetryExclusion::None if sim.composite_ownership.decision_excluded.is_none() => frozen,
-        RetryExclusion::None => decision_flag_count(sim, freeze),
-        RetryExclusion::LegacyEuclideanSphere { radius } => {
-            if sim.geom.coords != symbi_geometry::Geometry::Cartesian {
-                return decision_flag_count(sim, freeze);
-            }
-            let evidence = &sim.workspace.fofc_evidence;
-            crate::regimes::substrate_kernels::dispatch_fofc_evidence_outside_sphere(sim, radius, freeze, evidence);
-            decision_flag_count(sim, evidence)
-        }
-    }
-}
-
-/// the flagged cells of `mask` over the interior the run-wide decisions read
-fn decision_flag_count<const D: usize, const DOF: usize, Mem, Sc>(
-    sim: &FieldStore<D, DOF, Mem, Sc>,
-    mask: &Field<Sc, D, Mem>,
-) -> u64
-where
-    Mem: MemoryStorage,
-    Sc: Scalar + OrderedNumeric,
-{
-    sim.composite_ownership
-        .decision_regions(&sim.geom.interior)
-        .iter()
-        .map(|region| field_reduce(mask, region, ReductionOp::Add) as u64)
-        .sum()
-}
-
-/// the cells whose freeze acts counted as decision evidence in this pass, written to the store's
-/// rejection evidence for the driver that books the rejection: under no exclusion the freeze mask,
-/// under the legacy sphere the evidence mask the decision reduced, each with the stage tag and
-/// each over the interior the decisions read. at most eight cells are named, with the count of
-/// the rest
-fn record_rejection_evidence<const D: usize, const DOF: usize, Mem, Sc>(
-    sim: &FieldStore<D, DOF, Mem, Sc>,
-    freeze: &Field<Sc, D, Mem>,
-    stage: u8,
-) where
-    Mem: MemoryStorage,
-    Sc: Scalar + OrderedNumeric,
-{
-    const NAMED: usize = 8;
-    let mask = match sim.retry_exclusion {
-        RetryExclusion::LegacyEuclideanSphere { .. } if sim.geom.coords == symbi_geometry::Geometry::Cartesian => {
-            &sim.workspace.fofc_evidence
-        }
-        _ => freeze,
-    };
-    let mut lines = Vec::new();
-    let host_mask = mask.host().filter(|_| !Mem::IS_DEVICE_ACCESSIBLE);
-    if let Some(host_mask) = host_mask {
-        let view = host_mask.view();
-        let cells: Vec<[isize; D]> = sim
-            .composite_ownership
-            .decision_regions(&sim.geom.interior)
-            .iter()
-            .flat_map(|region| region.iter())
-            .filter(|&c| (*view.at(c)).to_f64() > 0.0)
-            .collect();
-        for c in cells.iter().take(NAMED) {
-            let x = sim.geom.centroid(*c);
-            lines.push(format!("stage tag {stage}: frozen cell {c:?} at {x:?}"));
-        }
-        if cells.len() > NAMED {
-            lines.push(format!("stage tag {stage}: {} more frozen cells", cells.len() - NAMED));
-        }
-    } else {
-        let count = decision_flag_count(sim, mask);
-        lines.push(format!("stage tag {stage}: {count} eligible freeze acts, held in device memory"));
-    }
-    sim.workspace.rejection_evidence.lock().expect("rejection evidence").extend(lines);
-}
-
-/// the census counters observe the report: the running totals and their horizon
-/// subtotals book from the report's counts and the horizon splits measured on
-/// the channel masks — a second source of truth does not exist.
-fn book_census(report: &FofcReport, troubled_interior: u64, frozen_interior: u64) {
-    if report.troubled() > 0 {
-        FOFC_FALLBACK_CELLS.fetch_add(report.troubled(), Ordering::Relaxed);
-        FOFC_FALLBACK_CELLS_HORIZON.fetch_add(troubled_interior, Ordering::Relaxed);
-    }
-    if report.frozen() > 0 {
-        FOFC_FREEZE_CELLS.fetch_add(report.frozen(), Ordering::Relaxed);
-        FOFC_FREEZE_CELLS_HORIZON.fetch_add(frozen_interior, Ordering::Relaxed);
-    }
-}
-
-/// consecutive substages the FOFC freeze tier may fire before the run halts. the freeze is the
-/// last-resort mood parachute (neither high- nor first-order recovered a zone); it deploys rarely
-/// and in isolation for a genuine hard cell (the magnetized-torus inner-cliff pathology freezes on
-/// ~0.5% of stages, never consecutively), but a poisoned source / initial datum that FOFC cannot fix
-/// freezes every stage. so a long consecutive streak is the honest "genuinely broken" fail-loud that
-/// survives FOFC recovery, without false-halting the rare correct parachute. generous margin.
-const FOFC_FREEZE_HALT_STREAK: u32 = 16;
-
-fn fofc_diagnostics_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SIMBI_FOFC_DIAGNOSTICS").is_ok_and(|v| v == "1"))
-}
-
-fn advance_freeze_streak(freeze_streak: &AtomicU32, exterior_froze: u64) -> u32 {
-    if exterior_froze > 0 {
-        freeze_streak.fetch_add(1, Ordering::Relaxed) + 1
-    } else {
-        freeze_streak.store(0, Ordering::Relaxed);
-        0
-    }
-}
-
-/// resolve a FOFC copy/select slot name to its field: `den`/`mom_k`/`nrg` (conserved),
-/// `rho`/`vel_k`/`pre` (primitive). regime-generic over the degrees of freedom `DOF`.
-pub(crate) fn fofc_comp<'a, const D: usize, const DOF: usize, Mem, Sc>(
-    cons: &'a ConsFieldsGeneric<D, DOF, Mem, Sc>,
-    prim: &'a PrimFieldsGeneric<D, DOF, Mem, Sc>,
-    name: &str,
-) -> &'a Field<Sc, D, Mem>
-where
-    Mem: MemoryStorage,
-    Sc: Scalar + OrderedNumeric,
-{
-    match name {
-        "den" => &cons.den,
-        "nrg" => cons.nrg_field().expect("fofc: energy field"),
-        "rho" => &prim.rho,
-        "pre" => prim.pre_field().expect("fofc: pressure field"),
-        s if s.starts_with("mom_") => &cons.mom[s[4..].parse::<usize>().unwrap()],
-        s if s.starts_with("vel_") => &prim.vel[s[4..].parse::<usize>().unwrap()],
-        o => panic!("fofc_comp: unknown component '{o}'"),
-    }
-}
-
-/// dispatch the componentwise copy kernel `{prefix}_fofc_{tag}_{D}d` (src `s_*` -> dst `d_*`),
-/// over the whole allocated domain (ghosts too, so the first-order reconstruction has valid
-/// ghost inputs).
-pub(crate) fn fofc_copy<const D: usize, const DOF: usize, Mem, Sc>(
-    sim: &FieldStore<D, DOF, Mem, Sc>,
-    prefix: &str,
-    dof_sfx: &str,
-    tag: &str,
-    src: (
-        &ConsFieldsGeneric<D, DOF, Mem, Sc>,
-        &PrimFieldsGeneric<D, DOF, Mem, Sc>,
-    ),
-    dst: (
-        &ConsFieldsGeneric<D, DOF, Mem, Sc>,
-        &PrimFieldsGeneric<D, DOF, Mem, Sc>,
-    ),
-) where
-    Mem: MemoryStorage + Sync,
-    Sc: Scalar + OrderedNumeric,
-{
-    let name = format!("{prefix}_fofc_{tag}{dof_sfx}_{D}d");
-    // every slot is free scratch spelled `s_{comp}` / `d_{comp}`.
-    let slot = |b: &FieldBind| -> &Field<Sc, D, Mem> {
-        let s = free_payload("fofc_copy", b);
-        if let Some(comp) = s.strip_prefix("s_") {
-            fofc_comp(src.0, src.1, comp)
-        } else if let Some(comp) = s.strip_prefix("d_") {
-            fofc_comp(dst.0, dst.1, comp)
-        } else {
-            panic!("fofc_copy: unknown slot '{s}'")
-        }
-    };
-    let (inputs, outputs) = bind_by_manifest(&name, slot);
-    dispatch_fields_each::<Sc, Mem, D>(&name, &sim.geom.allocated, &inputs, &outputs, &[], &[]);
-}
-
-/// the store's one-shot inadmissible candidate: at the correction of (iteration, stage tag) it names,
-/// the interior cell's candidate energy becomes the negative of its stage-input energy, a state below
-/// the rest-mass energy and so outside the admissible set, with the stage input left admissible as
-/// the projection's anchor. the slot is marked fired; a regime without an energy field carries no
-/// such cell.
-fn push_candidate_outside<const D: usize, const DOF: usize, Mem, Sc>(sim: &FieldStore<D, DOF, Mem, Sc>, stage: u8)
-where
-    Mem: MemoryStorage,
-    Sc: Scalar + OrderedNumeric,
-{
-    let mut slot = sim.workspace.inadmissible_once.lock().expect("the inadmissible-candidate slot");
-    let Some((iteration, at_stage, cell, fired)) = *slot else { return };
-    if fired || (iteration, at_stage) != (sim.iteration, stage) {
-        return;
-    }
-    *slot = Some((iteration, at_stage, cell, true));
-    let (Some(candidate), Some(anchor)) = (sim.fields.cons.nrg_field(), sim.stage_input().nrg_field()) else {
-        return;
-    };
-    if !sim.geom.interior.contains(cell) {
-        return;
-    }
-    let anchor_energy = anchor.read_one(cell).expect("the anchor energy transfer").to_f64();
-    candidate
-        .write_one(cell, Sc::from_f64(-anchor_energy.abs()))
-        .expect("the candidate energy transfer");
-}
-
-/// dispatch the freeze-tier select kernel `{prefix}_fofc_select_{D}d` over the interior: keep the
-/// live spliced first-order conserved (`x_*` = the in-place cons/prim) where physical, else freeze to
-/// the stage input (`us_*` = u_stage). the face-based splice already made every kept cell
-/// conservative; this handles only the rare cell no flux can update admissibly (the documented
-/// single-cell conservation waiver). only the conserved is chosen; the primitive is re-derived by the
-/// c2p after the select.
-pub fn fofc_select<const D: usize, const DOF: usize, Mem, Sc>(
-    sim: &FieldStore<D, DOF, Mem, Sc>,
-    prefix: &str,
-    dof_sfx: &str,
-    u_stage: &ConsFieldsGeneric<D, DOF, Mem, Sc>,
-    cons: &ConsFieldsGeneric<D, DOF, Mem, Sc>,
-    prim: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
-    freeze: &Field<Sc, D, Mem>,
-) where
-    Mem: MemoryStorage + Sync,
-    Sc: Scalar + OrderedNumeric,
-{
-    let name = format!("{prefix}_fofc_select{dof_sfx}_{D}d");
-    // the isothermal closure field is the one physical read; every other slot is free scratch:
-    // `freeze`, `us_{comp}`, `x_{comp}`.
-    let slot = |b: &FieldBind| -> &Field<Sc, D, Mem> {
-        if matches!(b, FieldBind::Ref(FieldRef::IsoCs2)) {
-            return sim.fields.cs2.as_ref().expect("iso.cs2 bound but the run carries no isothermal closure field");
-        }
-        let s = free_payload("fofc_select", b);
-        if s == "freeze" {
-            // the FreezeApplied channel: the select reports its own act.
-            freeze
-        } else if let Some(c) = s.strip_prefix("us_") {
-            // the stage-input freeze tier: conserved only (den/mom/nrg); the prim arg is unread.
-            fofc_comp(u_stage, prim, c)
-        } else if let Some(c) = s.strip_prefix("x_") {
-            // the in-place cons: read (spliced first-order) + write (select result), one binding. the
-            // prim (x_rho/x_pre) is read-only for the physicality test.
-            fofc_comp(cons, prim, c)
-        } else {
-            panic!("fofc_select: unknown slot '{s}'")
-        }
-    };
-    let (inputs, outputs) = bind_by_manifest(&name, slot);
-    dispatch_fields_each::<Sc, Mem, D>(&name, &sim.geom.interior, &inputs, &outputs, &[], &[]);
-}
-
-/// the freeze-tier select with the immersed-body source composed inline: the `has_bodies` twin of
-/// `fofc_select`. dispatches `{prefix}_fofc_select_with_body{coords}_{D}d`, whose freeze parachute is
-/// the stage input evolved by the body source (gravity + accretion) over `dt`, guarded to a physical
-/// state — so a frozen cell near a body keeps its body-evolved gravity (the raw pre-body `u_stage` would lose it). field
-/// binding is identical to `fofc_select` (us_* stage input, x_* live cons/prim); the body + grid
-/// scalars are resolved by the kernel manifest exactly as for the standalone body source.
-pub fn fofc_select_with_body<const D: usize, const DOF: usize, Mem, Sc>(
-    sim: &FieldStore<D, DOF, Mem, Sc>,
-    prefix: &str,
-    dt: f64,
-    gamma: f64,
-    freeze: &Field<Sc, D, Mem>,
-) where
-    Mem: MemoryStorage + Sync,
-    Sc: Scalar + OrderedNumeric,
-{
-    // the lifted planes carry the azimuthal momentum and bake their own parachute
-    let chart = if DOF > D { symbi_discretize::kernel_slug::newtonian_lift_suffix(sim.geom.coords, DOF, D) } else { coord_suffix(sim.geom.coords) };
-    let name = format!("{prefix}_fofc_select_with_body{chart}_{D}d");
-    let scalars = resolve_body_scalars(sim, dt, gamma, &name);
-    let u_stage = sim.stage_input();
-    let cons = &sim.fields.cons;
-    let prim = &sim.fields.prim;
-    // the isothermal closure field is the one physical read (the parachute's drain and sound
-    // speed take the cell's own cs^2); every other slot is free scratch: `freeze`, `us_{comp}`,
-    // `x_{comp}`.
-    let slot = |b: &FieldBind| -> &Field<Sc, D, Mem> {
-        if matches!(b, FieldBind::Ref(FieldRef::IsoCs2)) {
-            return sim.fields.cs2.as_ref().expect("iso.cs2 bound but the run carries no isothermal closure field");
-        }
-        let s = free_payload("fofc_select_with_body", b);
-        if s == "freeze" {
-            // the FreezeApplied channel: the select reports its own act.
-            freeze
-        } else if let Some(c) = s.strip_prefix("us_") {
-            fofc_comp(u_stage, prim, c)
-        } else if let Some(c) = s.strip_prefix("x_") {
-            fofc_comp(cons, prim, c)
-        } else {
-            panic!("fofc_select_with_body: unknown slot '{s}'")
-        }
-    };
-    let (inputs, outputs) = bind_by_manifest(&name, slot);
-    dispatch_fields_each::<Sc, Mem, D>(&name, &sim.geom.interior, &inputs, &outputs, &[], &scalars);
-}
-
-/// materialize the TroubledCell mask into `out` by decoding the authoritative
-/// C2pStatus channel over the interior: 1 where the recovery rejected the
-/// cell, else 0. the recovery classified this very state (nothing mutates the
-/// primitives between the recovery and the fallback pass), so the decode
-/// carries the same fact in the splice kernels' encoding.
-pub(crate) fn troubled_from_status<const D: usize, const DOF: usize, Mem, Sc>(
-    sim: &FieldStore<D, DOF, Mem, Sc>,
-    out: &Field<Sc, D, Mem>,
-) where
-    Mem: MemoryStorage + Sync,
-    Sc: Scalar + OrderedNumeric,
-{
-    let name = format!("fofc_flag_from_status_{D}d");
-    dispatch_fields_each::<Sc, Mem, D>(
-        &name,
-        &sim.geom.interior,
-        &[&sim.fields.c2p_error],
-        &[out],
-        &[],
-        &[],
-    );
-}
-
-/// the number of set cells in a 0/1 interior mask.
-pub(crate) fn fofc_flag_count<const D: usize, const DOF: usize, Mem, Sc>(
-    sim: &FieldStore<D, DOF, Mem, Sc>,
-    flag: &Field<Sc, D, Mem>,
-) -> u64
-where
-    Mem: MemoryStorage,
-    Sc: Scalar + OrderedNumeric,
-{
-    field_reduce(flag, &sim.geom.interior, ReductionOp::Add) as u64
-}
-
-/// dispatch the face-based flux splice kernel `{prefix}_fofc_splice_{D}d_{dir}` over the axis-`dir`
-/// interior face domain: on each face the live first-order flux (`fo_*` = `fields.flux[dir]`, spliced
-/// in place) is kept where either adjacent cell is flagged, else replaced with the saved high-order
-/// flux (`ho_*` = `flux_ho[dir]`). the flag is the 0/1 cell field. after all axes are spliced every
-/// face carries one flux and the following godunov telescopes conservatively.
-pub(crate) fn fofc_splice<const D: usize, const DOF: usize, Mem, Sc>(
-    sim: &FieldStore<D, DOF, Mem, Sc>,
-    prefix: &str,
-    dof_sfx: &str,
-    dir: usize,
-    flag: &Field<Sc, D, Mem>,
-    flux_ho: &ConsFieldsGeneric<D, DOF, Mem, Sc>,
-) where
-    Mem: MemoryStorage + Sync,
-    Sc: Scalar + OrderedNumeric,
-{
-    let name = format!("{prefix}_fofc_splice{dof_sfx}_{D}d_{dir}");
-    let flux = &sim.fields.flux[dir];
-    let prim = &sim.fields.prim;
-    // the flag is the reserved CT cell scratch `FofcFlag`; the flux slots are free scratch
-    // spelled `fo_{comp}` / `ho_{comp}`.
-    let slot = |b: &FieldBind| -> &Field<Sc, D, Mem> {
-        if ct_role(b) == Some(CtScratch::Cell(CtCellCt::FofcFlag)) {
-            return flag;
-        }
-        let s = free_payload("fofc_splice", b);
-        if let Some(c) = s.strip_prefix("fo_") {
-            // the live flux buffer: read (first-order) + write (spliced), one in-place binding.
-            fofc_comp(flux, prim, c)
-        } else if let Some(c) = s.strip_prefix("ho_") {
-            fofc_comp(flux_ho, prim, c)
-        } else {
-            panic!("fofc_splice: unknown slot '{s}'")
-        }
-    };
-    let (inputs, outputs) = bind_by_manifest(&name, slot);
-    // the conservative update reads the interior faces. a magnetized run also feeds the mass
-    // flux of the faces one column beyond them, on every transverse axis, to the edge EMF of
-    // the interior's boundary edges, which upwinds on its sign; the first- and high-order
-    // mass fluxes of a face can differ in sign, so there the splice covers the flux sweep's
-    // own window and an outer face carries the flux the same face would carry one cell inside.
-    let mut window = sim.geom.interior.face_domain(dir);
-    if sim.fields.mhd.is_some() {
-        for ax in (0..D).filter(|ax| *ax != dir) {
-            window = window.expand(ax, 1);
-        }
-    }
-    dispatch_fields_each::<Sc, Mem, D>(&name, &window, &inputs, &outputs, &[], &[]);
 }
 
 /// decode the recovery status into the troubled-cell flag over the interior and count it:
