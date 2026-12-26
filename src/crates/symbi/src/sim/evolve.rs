@@ -12,15 +12,32 @@
 //   evolve(&mut sim, &kernels, t_final)?;
 // =============================================================================
 
+mod attempt;
+use attempt::step;
+
+mod diagnostics;
+pub(crate) use diagnostics::c2p_status;
+use diagnostics::{report_first_nonfinite_cell, emit_trace_neighborhood};
+
+mod record;
+use record::{StageFreezes, Recording, policy_error};
+pub use record::DepletionPolicy;
+
 use crate::sim::state::*;
+
 use symbi_geometry::Metric;
+
 use symbi_hydro::eos::Eos;
+
 use symbi_hydro::regime::Regime;
+
 use symbi_xpu::{ExecutionSpace, MemorySpace, MemoryStorage};
+
 // the KernelSet trait lives at the sim<->substrate seam; the driver only consumes
 // the contract. re-exported so the `sim::evolve::KernelSet` path
 // resolves for downstream callers.
 pub use crate::sim::substrate_seam::KernelSet;
+
 // shared driver primitives (dt guard, stage bookkeeping, profiler, body coupling) live in the
 // sim-state core so the AMR driver shares them dry. the public profiler API is
 // re-exported at the `sim::evolve::` path for the bench examples.
@@ -28,11 +45,14 @@ use crate::sim::driver::{
     Publication, advance_state_clock, book_horizon_receipt, evolve_bodies, horizon_request,
     StageStorage, StepPlan, bind_stage_motion, local_timestep, march_local, prof,
 };
+
 use symbi_sim::step_transaction::{RootAttempt, take_local_step, take_root_step_report};
+
 use symbi_sim::timestep_record::{
     CANDIDATE_CAPACITY, Depletion, DepletionSource, NoDepletion, ReservoirConditions, STAGE_CAPACITY, StageCondition, StepLimit, StepRecord,
     TimestepCandidates, TimestepRecord,
 };
+
 pub use crate::sim::driver::{
     check_dt, report_covered, report_halo_scratch_allocated_peak, report_halo_scratch_peak, report_halo_startup, report_halo_traffic, report_halo_transfers, report_phase_calls, report_profile, reset_profile,
 };
@@ -78,123 +98,6 @@ pub fn step_once<R, const D: usize, const DOF: usize, M, E, S, Mem>(
     let mut attempt = GridAttempt { sim, kernels, restorable: false, freezes: None };
     if let Err(halt) = take_local_step(&mut attempt, &guard, dt, time) {
         panic!("{}", halt.detail());
-    }
-}
-
-/// a fresh baseline at each attempt separates the accepted stages' freezes
-/// from those booked before a restore. every completed stage writes its slot.
-#[derive(Default)]
-struct StageFreezes {
-    counts: [u64; STAGE_CAPACITY],
-    booked: u64,
-}
-
-impl StageFreezes {
-    fn attempt(&mut self) {
-        self.booked = attempted_freezes();
-    }
-
-    fn stage(&mut self, index: usize) {
-        let booked = attempted_freezes();
-        self.counts[index] = booked - self.booked;
-        self.booked = booked;
-    }
-}
-
-/// the freeze acts booked on this thread's open guard scope, rejected attempts included
-fn attempted_freezes() -> u64 {
-    symbi_sim::guard_ledger::report().0.frozen_cells.total
-}
-
-/// how the integrator treats the condition each depleted reservoir sets on the next step
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum DepletionPolicy {
-    /// the conditions are recorded beside each step; the cfl limits alone choose it
-    Record,
-    /// each representable scaled entry bound joins the CFL limits. rounding
-    /// onto zero or the strict upper endpoint terminates the march.
-    /// each call has a budget of `max_steps` accepted steps, including successful retries.
-    Limit { fraction: f64, max_steps: u64 },
-}
-
-/// a march's booking of its accepted steps into a run-owned record
-struct Recording<'r, P> {
-    record: &'r mut TimestepRecord,
-    drains: &'r P,
-    policy: DepletionPolicy,
-    /// the accepted steps this march has booked
-    taken: u64,
-    freezes: StageFreezes,
-}
-
-/// the error that ends a recorded march, with its cause
-fn policy_error(detail: String) -> symbi_xpu::XpuError {
-    symbi_xpu::XpuError { operation: "evolve", code: -1, detail: format!("evolve: {detail}") }
-}
-
-impl<P> Recording<'_, P> {
-    /// collect the entry conditions and append the selected limits to the CFL candidates.
-    /// the folded CFL value remains a separate input to timestep validation.
-    fn limits<const D: usize, const DOF: usize, Mem: MemoryStorage>(
-        &self,
-        store: &FieldStore<D, DOF, Mem, f64>,
-        candidates: &mut TimestepCandidates,
-    ) -> symbi_xpu::Result<(ReservoirConditions, Option<f64>)>
-    where
-        P: DepletionSource<D, DOF, Mem, f64>,
-    {
-        if matches!(self.policy, DepletionPolicy::Limit { .. }) {
-            self.drains.validate_losses(store).map_err(policy_error)?;
-        }
-        let mut conditions = ReservoirConditions::new();
-        let mut tightest: Option<f64> = None;
-        let mut add = |Depletion { reservoir: name, rate }: Depletion| {
-            let condition = store.timestepping.depletion_condition(rate);
-            if let Some(condition) = condition {
-                if conditions.as_slice().len() == CANDIDATE_CAPACITY {
-                    return Err(policy_error(format!("reservoir '{name}' exceeds the capacity of {CANDIDATE_CAPACITY} conditions")));
-                }
-                conditions.push(name, condition);
-            }
-            let DepletionPolicy::Limit { fraction, .. } = self.policy else {
-                return Ok(());
-            };
-            let (dt, bound) = match condition {
-                Some(StageCondition::Below(bound)) => (fraction * bound, bound),
-                Some(StageCondition::InvalidRate(rate)) => {
-                    return Err(policy_error(format!(
-                        "the {name} depletion rate {rate:e} at iter {} (time {:.4e}) admits no step",
-                        store.iteration, store.time
-                    )));
-                }
-                // the reciprocal overflowed. scaling before division can still give a finite cap.
-                None if rate > 0.0 => {
-                    let scaled = fraction / rate;
-                    if scaled.is_infinite() {
-                        return Ok(());
-                    }
-                    (scaled, f64::INFINITY)
-                }
-                None => return Ok(()),
-            };
-            if !(dt > 0.0 && dt < bound) {
-                return Err(policy_error(format!("the {name} scaled step {dt:e} lies outside (0, {bound:e})")));
-            }
-            if candidates.as_slice().len() == CANDIDATE_CAPACITY {
-                return Err(policy_error(format!("reservoir '{name}' exceeds the capacity of {CANDIDATE_CAPACITY} candidates")));
-            }
-            candidates.push(name, dt);
-            tightest = Some(tightest.map_or(dt, |prior| prior.min(dt)));
-            Ok(())
-        };
-        let mut result = Ok(());
-        self.drains.depletions(store, &mut |draw| {
-            if result.is_ok() {
-                result = add(draw);
-            }
-        });
-        result?;
-        Ok((conditions, tightest))
     }
 }
 
@@ -669,90 +572,6 @@ where
     })
 }
 
-/// the combined c2p status of the decision regions. host-dereferenceable storage scans the status
-/// channel in place; device-local storage reduces it on the device to its largest code, and a
-/// failed recovery alone downloads the channel to combine the codes of every failed cell.
-pub(crate) fn c2p_status<const D: usize, const DOF: usize, Mem>(
-    store: &FieldStore<D, DOF, Mem, f64>,
-) -> symbi_hydro::c2p_result::ErrorCode
-where
-    Mem: MemoryStorage + Sync,
-{
-    if let Some(host) = store.host() {
-        return crate::sim::hydro_ops::scan_c2p_errors(host);
-    }
-    let regions = store.composite_ownership.decision_regions(&store.geom.interior);
-    let status = &store.fields.c2p_error;
-    let worst = regions
-        .iter()
-        .map(|region| crate::regimes::substrate_gpu::field_reduce(status, region, symbi_ir::emit::ReductionOp::Max))
-        .fold(0.0, f64::max);
-    if worst == 0.0 {
-        return symbi_hydro::c2p_result::ErrorCode(0);
-    }
-    let codes = status.download().expect("the c2p status transfer");
-    let allocated = status.domain();
-    let combined = regions
-        .iter()
-        .flat_map(|region| region.iter())
-        .fold(0u8, |acc, c| acc | codes[allocated.flat_index(c)] as u8);
-    symbi_hydro::c2p_result::ErrorCode(combined)
-}
-
-/// failure-only NaN locator. scan the interior for the first cell whose conserved state (density,
-/// energy, or cell-centered B) is non-finite and report its index + physical coordinate + the
-/// offending values. called once, only when the cfl `dt` has already gone non-finite (the terminal
-/// cascade, right before `check_dt_or_panic`), confined entirely to that failure path — so the
-/// one-time host-read page-fault cost is irrelevant (the process is about to panic anyway). this
-/// is the deliberate exception to the "no per-cell host scans" rule: it converts the bare "state
-/// went NaN/inf" into "cell [i,j,k] at x = .. went NaN, den=.. nrg=..", which is where a
-/// no-silent-floors debug session starts.
-fn report_first_nonfinite_cell<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &SimStateGeneric<R, D, DOF, M, E, S, Mem>,
-) -> Option<[isize; D]>
-where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy,
-    E: Eos<f64>,
-    S: ExecutionSpace,
-    Mem: MemorySpace,
-{
-    let mhd = sim.fields.mhd.as_ref();
-    for c in sim.geom.interior.iter() {
-        let den = *sim.fields.cons.den.view().at(c);
-        let nrg = sim
-            .fields
-            .cons
-            .nrg_field()
-            .map(|f| *f.view().at(c))
-            .unwrap_or(0.0);
-        let b_bad = mhd.map_or(false, |m| {
-            (0..DOF).any(|k| !(*m.bcell[k].view().at(c)).is_finite())
-        });
-        if !den.is_finite() || !nrg.is_finite() || b_bad {
-            let x = sim.geom.cell_coord(c);
-            eprintln!(
-                "[nan-locator] iter {}: first non-finite interior cell at index {:?} (x = {:?}): \
-                 den={:e} nrg={:e}{}",
-                sim.iteration,
-                c,
-                x,
-                den,
-                nrg,
-                if b_bad { " cell-B non-finite" } else { "" },
-            );
-            return Some(c);
-        }
-    }
-    eprintln!(
-        "[nan-locator] iter {}: dt went non-finite but no non-finite conserved cell was found in the \
-         interior — the NaN is in a transient stage (flux / prim / ghost) or a staggered face B; \
-         rerun with SYMBI_TRACE_CELL=i,j[,k] to trace a suspect cell across stages.",
-        sim.iteration,
-    );
-    None
-}
-
 // =============================================================================
 // the explicit SSP time step — a single driver for every scheme.
 //
@@ -787,344 +606,9 @@ where
 // driver folds); this driver keeps only per-step scaffolding.
 use symbi_sim::stage::fold_stage;
 
-fn step<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
-    k: &impl KernelSet<D, DOF, Mem, f64>,
-    mut freezes: Option<&mut StageFreezes>,
-) -> bool
-where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy,
-    E: Eos<f64>,
-    S: ExecutionSpace,
-    Mem: MemoryStorage,
-{
-    let plan = StepPlan::new(sim.timestepping.stages(), StageStorage::ReuseStepEntry);
-    // snapshot u^n once for multi-stage schemes (RK2/RK3 corrector reads it with a0>0).
-    // forward-Euler (n=1, a0=0) reads u_n only at zero weight, so the snapshot
-    // write is pure bandwidth waste. RMHD additionally saves bcell -> bcell_n for the
-    // CT magnetic-energy correction in the corrector — same logic applies (Euler skips
-    // the corrector and the bcell_n read entirely). regime kernel-sets stay branch-free
-    // internally; the evolve loop is the single place to gate this.
-    if plan.needs_step_snapshot() {
-        prof("snapshot", || k.snapshot(sim));
-    }
-    if sim.has_tracers() {
-        symbi_sim::tracers::snapshot_transport_state(sim.host_mut_only("tracer transport"));
-    }
-    if sim.continuous_tracers.is_some() {
-        let sim = sim.host_mut_only("continuous tracer transport");
-        let geometry = sim.geom.block_geometry(sim.physics.metric);
-        symbi_sim::tracers::begin_ito_transport_store(&mut sim.store, &geometry)
-            .unwrap_or_else(|detail| panic!("ito transport initialization: {detail}"));
-    }
-    // homologous mesh motion: each stage's dispatches bind geometry / grid-velocity
-    // scalars from sim.motion, so a stage must see a(t) at its shu-osher entry time
-    // (the time of its input state — the same clock the amr cf ghosts use). a is
-    // restored afterward; the canonical step advance lives in the caller. on a
-    // static mesh the restore assigns a_n back to itself, a no-op.
-    let motion_n = sim.motion;
-    let a_n = motion_n.a;
-    let mut injection_ledger = std::collections::BTreeMap::new();
-    for planned in plan.stages(sim.dt) {
-        let stage = planned.spec();
-        bind_stage_motion(sim, planned, a_n);
-        // fold the stage pipeline. each phase's semantics, in execution order:
-        //  - snapshot_stage: cons captured before godunov overwrites it, so the additive source pass
-        //    evaluates S at the stage input (the state the fused stage uses).
-        //  - wave_speeds: materialize per-cell speeds on the current prim (RMHD quartic ->
-        //    wave_speed_l/r) so flux reads them; no-op for inline-speed regimes.
-        //  - godunov/source_apply/body_source share the SSP stage weight `ac*dt` (Euler ac=1
-        //    -> dt; RK2 corrector ac=0.5 -> 0.5*dt, the RK2-consistent 0.5*dt*(S^n + S*)).
-        // stage entry: cons + prim are current (init c2p+ghost, or the prior stage's tail).
-        //
-        // at the first stage of a multi-stage scheme the `snapshot` above wrote `cons -> u_n` and
-        // nothing has touched cons since, so u_n already holds the stage input. flag it and skip the
-        // `snapshot_stage` copy — `stage_input()` binds u_n for this stage. forward-Euler (n == 1)
-        // takes no snapshot, so u_n is stale there and the copy stands.
-        let outcome = fold_stage(
-            &*sim,
-            k,
-            planned.args,
-            &mut |_| {},
-        );
-        if outcome == symbi_sim::stage::StageOutcome::RetryStep {
-            sim.motion = motion_n;
-            return true;
-        }
-        if let Some(freezes) = freezes.as_deref_mut() {
-            freezes.stage(stage.index);
-        }
-        symbi_sim::stage::fold_stage_excision(&[&*sim], &[k], &mut symbi_sim::stage::SingleGridStep)
-            .unwrap_or_else(|e| panic!("{e}"));
-        if sim.has_tracers() {
-            crate::regimes::substrate_gpu::device_sync::<Mem>();
-            let sim = sim.host_mut_only("tracer transport");
-            if sim.continuous_tracers.is_some() {
-                let geometry = sim.geom.block_geometry(sim.physics.metric);
-                symbi_sim::tracers::accumulate_ito_transport_stage_store(
-                    &mut sim.store,
-                    &geometry,
-                    stage.ac,
-                )
-                .unwrap_or_else(|detail| panic!("ito transport accumulation: {detail}"));
-            }
-            let mut injections = symbi_sim::tracers::boundary_injection_transfers(sim);
-            injections.extend(symbi_sim::tracers::source_injection_transfers(
-                sim, stage.a0, stage.ac,
-            ));
-            symbi_sim::tracers::fold_injection_ledger(&mut injection_ledger, injections, stage.ac);
-            if sim.tracers.is_some() {
-                prof("tracers", || {
-                    symbi_sim::tracers::advance_stage_mass_transport(
-                        sim,
-                        stage.a0,
-                        stage.ac,
-                        stage.index,
-                    )
-                    .unwrap_or_else(|detail| panic!("tracer transport: {detail}"))
-                });
-            }
-        }
-    }
-    if sim.tracers.is_some() {
-        symbi_sim::tracers::spawn_boundary_injection(sim.host_mut_only("tracer transport"), injection_ledger.clone())
-            .unwrap_or_else(|detail| panic!("tracer boundary injection: {detail}"));
-    }
-    if sim.continuous_tracers.is_some() {
-        let sim = sim.host_mut_only("continuous tracer transport");
-        let geometry = sim.geom.block_geometry(sim.physics.metric);
-        let layout = symbi_sim::tracers::TransportLayout::single(&sim.geom.interior);
-        symbi_sim::tracers::materialize_ito_coefficients_store(&mut sim.store, &geometry)
-            .unwrap_or_else(|detail| panic!("ito coefficient materialization: {detail}"));
-        symbi_sim::tracers::fill_ito_coefficient_boundaries_host(
-            sim.ito_coefficients
-                .as_ref()
-                .expect("ito coefficients were materialized"),
-            &sim.geom,
-            sim.boundaries,
-        )
-        .unwrap_or_else(|detail| panic!("ito coefficient boundaries: {detail}"));
-        let mut tracers = sim
-            .continuous_tracers
-            .take()
-            .expect("continuous tracers remain attached through the hydro step");
-        let coefficients = sim
-            .ito_coefficients
-            .as_ref()
-            .expect("ito coefficients were materialized");
-        let (scale_start, scale_end, offset_start, offset_end) =
-            symbi_sim::tracers::continuous_tracer_mesh_step(&sim.store, sim.dt);
-        symbi_sim::tracers::advance_continuous_tracers(
-            &mut tracers,
-            coefficients,
-            &sim.geom,
-            scale_start,
-            scale_end,
-            offset_start,
-            offset_end,
-            sim.dt,
-        )
-        .unwrap_or_else(|detail| panic!("ito tracer advancement: {detail}"));
-        let bounds = symbi_sim::tracers::map_continuous_tracer_bounds(
-            symbi_sim::tracers::partition_physical_bounds(&sim.geom),
-            scale_end,
-            offset_end,
-        );
-        symbi_sim::tracers::apply_continuous_boundaries_host(&mut tracers, bounds, sim.boundaries)
-            .unwrap_or_else(|detail| panic!("ito tracer boundaries: {detail}"));
-        sim.continuous_tracers = Some(tracers);
-        symbi_sim::tracers::spawn_continuous_boundary_injection_store(
-            &mut sim.store,
-            &geometry,
-            layout,
-            injection_ledger,
-        )
-        .unwrap_or_else(|detail| panic!("continuous tracer boundary injection: {detail}"));
-    }
-    sim.motion = motion_n;
-    false
-}
-
-/// the time fraction of the state after each shu-osher stage: the convex
-/// combine `u^{k+1} = a0*u^n + ac*(u^k + dt*L)` places it at
-
-// emit a 3-wide-on-each-axis neighborhood of trace lines around `center`.
-// for D=2 -> 9 lines; for D=3 -> 27 lines. each line is tagged with its
-// offset from center so diff'd output shows which neighbor first
-// diverges between CPU and GPU.
-fn emit_trace_neighborhood<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &SimStateGeneric<R, D, DOF, M, E, S, Mem>,
-    center: [isize; D],
-) where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy,
-    E: Eos<f64>,
-    S: ExecutionSpace,
-    Mem: MemorySpace,
-{
-    fn rec<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-        sim: &SimStateGeneric<R, D, DOF, M, E, S, Mem>,
-        center: [isize; D],
-        offset: [isize; D],
-        axis: usize,
-    ) where
-        R: Regime<f64, D>,
-        M: Metric<f64, D> + Copy,
-        E: Eos<f64>,
-        S: ExecutionSpace,
-        Mem: MemorySpace,
-    {
-        if axis == D {
-            let mut c = center;
-            for a in 0..D {
-                c[a] += offset[a];
-            }
-            emit_trace_line(sim, c, &offset);
-        } else {
-            // SYMBI_TRACE_RADIUS env var sets the half-width; default 1 -> 3x3.
-            // 2 -> 5x5 covers PLM stencil reach (radius-2 along each axis).
-            let r: isize = std::env::var("SYMBI_TRACE_RADIUS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(1);
-            for d in -r..=r {
-                let mut o = offset;
-                o[axis] = d;
-                rec(sim, center, o, axis + 1);
-            }
-        }
-    }
-    rec(sim, center, [0; D], 0);
-}
-
-// emit one trace line for the SYMBI_TRACE_CELL diagnostic. format chosen
-// for easy `diff` between CPU and GPU runs: fixed columns, hex floats so
-// rounding differences show up exactly. coord must be inside the
-// allocated domain or the line is suppressed.
-fn emit_trace_line<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &SimStateGeneric<R, D, DOF, M, E, S, Mem>,
-    coord: [isize; D],
-    offset: &[isize; D],
-) where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy,
-    E: Eos<f64>,
-    S: ExecutionSpace,
-    Mem: MemorySpace,
-{
-    if !sim.geom.allocated.contains(coord) {
-        return;
-    }
-    // print as both decimal (human-readable) and bit pattern (exact compare)
-    // so both value inspection and a `diff` across runs can find the first iter
-    // where any bit changes.
-    let fmt = |x: f64| format!("{:.16e}({:016x})", x, x.to_bits());
-    // tag with offset so multiple cells per iter are distinguishable in diff
-    let off_tag = match D {
-        2 => format!("[{:+},{:+}]", offset[0], offset[1]),
-        3 => format!("[{:+},{:+},{:+}]", offset[0], offset[1], offset[2]),
-        _ => format!("{:?}", offset),
-    };
-    let den = *sim.fields.cons.den.view().at(coord);
-    let mut parts = format!(
-        "iter={} off={} t={:.6e} den={}",
-        sim.iteration,
-        off_tag,
-        sim.time,
-        fmt(den)
-    );
-    for dd in 0..D {
-        parts.push_str(&format!(
-            " mom{}={}",
-            dd,
-            fmt(*sim.fields.cons.mom[dd].view().at(coord))
-        ));
-    }
-    if let Some(nrg) = sim.fields.cons.nrg_field() {
-        parts.push_str(&format!(" nrg={}", fmt(*nrg.view().at(coord))));
-    }
-    parts.push_str(&format!(
-        " rho={}",
-        fmt(*sim.fields.prim.rho.view().at(coord))
-    ));
-    for dd in 0..D {
-        parts.push_str(&format!(
-            " v{}={}",
-            dd,
-            fmt(*sim.fields.prim.vel[dd].view().at(coord))
-        ));
-    }
-    if let Some(pre) = sim.fields.prim.pre_field() {
-        parts.push_str(&format!(" p={}", fmt(*pre.view().at(coord))));
-    }
-    if let Some(mhd) = sim.fields.mhd.as_ref() {
-        for dd in 0..D {
-            parts.push_str(&format!(
-                " bcell{}={}",
-                dd,
-                fmt(*mhd.bcell[dd].view().at(coord))
-            ));
-        }
-        // bface[d] at coord = value at lower-d face of cell coord
-        for dd in 0..D {
-            parts.push_str(&format!(
-                " bface{}={}",
-                dd,
-                fmt(*mhd.bface[dd].view().at(coord))
-            ));
-        }
-        // bflux[dir][k] = direction-dir flux of B-component-k. value at the
-        // lower-dir face of cell coord. dump all D*D for full visibility into
-        // the magnetic chain (some are zero by construction in pure MHD).
-        for dir in 0..D {
-            for k in 0..D {
-                parts.push_str(&format!(
-                    " bflux{}{}={}",
-                    dir,
-                    k,
-                    fmt(*mhd.bflux[dir][k].view().at(coord))
-                ));
-            }
-        }
-        // efield[d] at coord. for 2D only efield[0] (= Ez at cell corner)
-        // is meaningful; for 3D all three components.
-        for dd in 0..D {
-            parts.push_str(&format!(
-                " ef{}={}",
-                dd,
-                fmt(*mhd.efield[dd].view().at(coord))
-            ));
-        }
-    }
-    eprintln!("SYMBI_TRACE: {}", parts);
-}
-
 // =============================================================================
 // tests
 // =============================================================================
 
 #[cfg(test)]
-mod tests {
-
-    #[test]
-    fn nan_locator_pinpoints_the_poisoned_cell() {
-        use crate::prelude::*;
-        let sim = SimCpu::<Newtonian, 1, Cartesian, IdealGas<f64>>::build(
-            Newtonian,
-            IdealGas { gamma: 1.4 },
-            Cartesian,
-        )
-        .cells([8])
-        .bounds([0.0], [1.0])
-        .finish()
-        .unwrap();
-        sim.seed_cells(|_| Prim::adiabatic(Density(1.0), Tensor::new([0.0]), Pressure(1.0)));
-        // a clean conserved field has no non-finite cell.
-        assert_eq!(super::report_first_nonfinite_cell(&sim), None);
-        // poison one interior cell's conserved density; the locator returns exactly it.
-        let bad = sim.geom.interior.iter().nth(3).expect("8 interior cells");
-        sim.fields.cons.den.view_mut().set(bad, f64::NAN);
-        assert_eq!(super::report_first_nonfinite_cell(&sim), Some(bad));
-    }
-}
+mod tests;
