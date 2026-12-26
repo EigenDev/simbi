@@ -28,6 +28,14 @@ fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// the file declaring a module and the source files in its child directory.
+fn module_sources(root: &Path) -> Vec<PathBuf> {
+    let mut files = vec![root.with_extension("rs")];
+    rust_sources(root, &mut files);
+    files.sort();
+    files
+}
+
 /// the file's production lines: every line outside `#[cfg(test)]` items.
 /// a `#[cfg(test)]` attribute removes the item that follows it — a braced
 /// module (skipped to its matching close brace) or a single semicolon item —
@@ -189,28 +197,31 @@ fn ct_resolution_violations(text: &str) -> Vec<String> {
 
 #[test]
 fn transverse_roles_resolve_through_the_validated_edge_maps() {
-    // the substrate binder file: role -> absolute-index resolution lives in the
-    // validated maps (the edge descriptor's constructors and the incident-edge
-    // accessors), so a binder arm reads a resolved local and the file carries
-    // no stray cyclic modulo and no literal staggered-field subscript.
-    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let path = here
+    // scan every binder in the MHD module, including its nested edge kernels.
+    let regimes = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
-        .join("symbi-substrate/src/regimes/mhd_substrate.rs");
-    let text = std::fs::read_to_string(&path).expect("mhd_substrate.rs");
-    let seen = production_lines(&text)
-        .iter()
-        .filter(|(_, l)| l.contains("Transverse::"))
-        .count();
+        .join("symbi-substrate/src/regimes");
+    let files = module_sources(&regimes.join("mhd_substrate"));
+    let mut seen = 0;
+    let mut hits = Vec::new();
+    for path in files {
+        let text = std::fs::read_to_string(&path).expect("MHD substrate source");
+        seen += production_lines(&text)
+            .iter()
+            .filter(|(_, line)| line.contains("Transverse::"))
+            .count();
+        for hit in ct_resolution_violations(&text) {
+            hits.push(format!("{}: {hit}", path.display()));
+        }
+    }
     assert!(
         seen >= 10,
         "the scan saw only {seen} transverse-role lines; the gate is not seeing the binder seam"
     );
-    let hits = ct_resolution_violations(&text);
     assert!(
         hits.is_empty(),
-        "inline transverse-role resolution in mhd_substrate.rs (resolution belongs \
+        "inline transverse-role resolution in the MHD substrate (resolution belongs \
          to the validated edge maps):\n{}",
         hits.join("\n")
     );
