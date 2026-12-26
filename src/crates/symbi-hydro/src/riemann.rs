@@ -27,8 +27,8 @@ pub use hllc::{
 };
 pub use hlld::{
     HlldStates, hlld_isothermal, hlld_isothermal_coeffs, hlld_newtonian, hlld_newtonian_coeffs,
-    hlld_rmhd, hlld_rmhd_gr_ortho, hlld_rmhd_states, hlld_rmhd_states_gr_ortho,
+    RmhdFace, hlld_rmhd, hlld_rmhd_face, hlld_rmhd_gr_ortho, hlld_rmhd_states, hlld_rmhd_states_gr_ortho,
 };
-pub use hlle::{hlle, hlle_with_speeds};
+pub use hlle::{hlle, hlle_state_with_speeds, hlle_with_speeds};
 
 // shared solver tolerances (visible to the submodules via `super::`).

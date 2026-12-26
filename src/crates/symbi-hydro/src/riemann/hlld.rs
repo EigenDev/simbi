@@ -467,6 +467,27 @@ pub fn hlld_rmhd<S: Scalar, const D: usize, R>(
 where
     R: Regime<S, D, Prim = MhdPrim<S, D>, Cons = MhdCons<S, D>>,
 {
+    hlld_rmhd_face(regime, eos, prim_l, prim_r, nhat, vface, metric).flux
+}
+
+/// the flux and magnetic field sampled on the same side of every fan wave.
+pub struct RmhdFace<S: Scalar, const D: usize> {
+    pub flux: MhdCons<S, D>,
+    pub field: Tensor<S, D>,
+}
+
+pub fn hlld_rmhd_face<S: Scalar, const D: usize, R>(
+    regime: &R,
+    eos: &impl EosFor<S, R::Energy>,
+    prim_l: &MhdPrim<S, D>,
+    prim_r: &MhdPrim<S, D>,
+    nhat: &R::Normal,
+    vface: S,
+    metric: &SpatialMetric<S, D>,
+) -> RmhdFace<S, D>
+where
+    R: Regime<S, D, Prim = MhdPrim<S, D>, Cons = MhdCons<S, D>>,
+{
     let nhc = nhat.components();
     let zero = S::ZERO;
     let one = S::ONE;
@@ -644,7 +665,13 @@ where
     let fast_ok = S::Mask::select_mask(on_left, fast_ok_l, fast_ok_r);
     let flux_inner = MhdCons::select(success & fast_ok, flux_hlld, hlle_flux);
     let flux_choose_r = MhdCons::select(supersonic_r, flux_supersonic_r, flux_inner);
-    MhdCons::select(supersonic_l, flux_supersonic_l, flux_choose_r)
+    let flux = MhdCons::select(supersonic_l, flux_supersonic_l, flux_choose_r);
+    // the two-sided HLLE fallback samples the HLL average already used by the fan.
+    let star = MhdCons::select(at_contact & contact_ok, ut, ua);
+    let fan = MhdCons::select(success & fast_ok, star, hll_state);
+    let right = MhdCons::select(supersonic_r, u_r, fan);
+    let field = MhdCons::select(supersonic_l, u_l, right).mag;
+    RmhdFace { flux, field }
 }
 
 /// the converged HLLD five-wave fan for the UCT-HLLD edge EMF (Mignone & Del Zanna 2020, sec. 5.2). all
