@@ -24,7 +24,7 @@
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
-use symbi_fabric::{CHECKPOINT_ATTEMPT, Fabric, Link, OpKind, WorkerId};
+use symbi_fabric::{CHECKPOINT_ATTEMPT, Fabric, Link, OpKind};
 use symbi_sim::checkpoint::{
     GlobalGrid, LevelHeader, LevelTiles, PhysicsIdentity, TileView, checkpoint_level_count, partitioned_level_pass as restore_partitioned, RestorePass,
 };
@@ -34,7 +34,7 @@ use symbi_hydro::regime::Regime;
 use symbi_sim::atlas::{AuditAt, ExchangePoint, FinePoint, TileId};
 use symbi_sim::decomp::{HaloTransport, drain_devices, plan_cons_fields, plan_fields};
 use symbi_sim::driver::advance_clock;
-use symbi_sim::step_transaction::{AttemptOp, AttemptReply, RootStep, ScopedAttempt, take_root_step};
+use symbi_sim::step_transaction::{AttemptOp, AttemptReply, ScopedAttempt, take_root_step};
 use symbi_sim::hydro_ops::scan_c2p_errors;
 use symbi_sim::plan_exchange::{AuditError, PlanExchange, PlanRole, StagingFault, audit_plans};
 use symbi_sim::state::FieldStore;
@@ -658,7 +658,6 @@ where
     }
     let mut timing = WorkerTiming::default();
     let march_start = Instant::now();
-    let mut in_callback = Duration::ZERO;
     let mut report = WorkerReport::entering(base.start_time);
 
     // the field lists of each plan: root primitives by root tile id, root conserved by root
@@ -1350,19 +1349,11 @@ where
             }
         }
         let max_dt = tiles[0].levels[0].state.max_dt;
-        let agreed = symbi_sim::worker::agree_worker_timestep(candidates, max_dt, remaining, fabric, deadline, &mut timing.collectives)
-            .map_err(|e| fail(fabric, e))?;
         let site = |index: usize| {
             let (k, ll) = origin[index];
             format!("level {ll} of tile {:?}", held.root_ids[k])
         };
-        let dt = match symbi_sim::worker::entry_timestep(agreed, iter, t, &base.injection, site) {
-            Ok(dt) => dt,
-            Err(cause) => {
-                report.halt = Some(cause);
-                break;
-            }
-        };
+        let Some(dt) = report.agree_step(candidates, max_dt, remaining, fabric, base, &mut timing, site)? else { break };
         // the root step from its candidate, the agreed timestep after its final-time clamp and
         // caps, through the shared step transaction; the attempt's mechanics answer it from this
         // scope, beside the plans and exchange points they drive
@@ -1853,15 +1844,7 @@ where
         });
         let step = take_root_step(&mut scoped, &guard, dt, t)?;
         drop(scoped);
-        let dt = match step {
-            RootStep::Accepted { dt } => dt,
-            // the halted step left every level of every tile at its entry, on every worker alike
-            RootStep::Halted(halt) => {
-                report.halt = Some(symbi_sim::worker::halted_step_cause(fabric, halt, &base.injection, deadline)?);
-                report.halt_from_step = true;
-                break;
-            }
-        };
+        let Some(dt) = report.accepted_timestep(step, fabric, base)? else { break };
         // the continuous tracers onto the finest level holding them, once per accepted root step
         if continuous {
             relocate_continuous_to_finest(tiles, held, atlas.as_ref().unwrap(), depth, fabric, deadline).map_err(|e| fail(fabric, e.into()))?;
@@ -1886,7 +1869,7 @@ where
             }
         }
         report.accept(dt);
-        let (t, iter) = (report.time, report.steps);
+        let iter = report.steps;
         if cfg.perturb_fine_face_after == Some(iter) {
             drain_held::<Mem>(held);
             perturb_fine_face(tiles);
@@ -1903,25 +1886,11 @@ where
                 }
             }
         }
-        let clock = Instant::now();
-        let flow = on_step(iter, t, &*tiles, fabric);
-        in_callback += clock.elapsed();
-        match flow {
-            Ok(ControlFlow::Continue(())) => {}
-            Ok(ControlFlow::Break(())) => break,
-            Err(e) => return Err(fail(fabric, e)),
+        if report.observe(fabric, &mut timing, |iter, time, fabric| on_step(iter, time, &*tiles, fabric))?.is_break() {
+            break;
         }
     }
-    timing.march = march_start.elapsed();
-    timing.callback = in_callback;
-    timing.compute = timing.march.saturating_sub(timing.collectives + timing.exchange + in_callback);
-    report.timing = timing;
-    report.grant_high_water = (0..plans.root.placement().workers)
-        .map(|p| fabric.grants().high_water(WorkerId(p)))
-        .collect();
-    let accepted = guard_scope.accepted();
-    report.troubled_cells = accepted.troubled_cells.total;
-    report.frozen_cells = accepted.frozen_cells.total;
+    report.finish(timing, march_start, plans.root.placement().workers, fabric, &guard_scope);
     Ok(report)
 }
 

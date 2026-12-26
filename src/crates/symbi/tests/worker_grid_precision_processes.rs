@@ -276,6 +276,7 @@ macro_rules! precision {
                 };
                 for sim in built.iter_mut() {
                     sim.time = start_time;
+                    sim.iteration = env_u64("W_ENTRY_ITERATION").unwrap_or(0);
                 }
                 let mut stores: Vec<&mut FieldStore<2, 3, HostMemory, $s>> = built.iter_mut().map(|s| &mut **s).collect();
                 let kernel_refs: Vec<_> = kernels.iter().collect();
@@ -754,6 +755,60 @@ fn an_observer_that_stops_or_fails_ends_the_march_at_its_step_on_every_worker() 
         assert_eq!(failed[0].code, Some(2), "{name}: the peer of a failed observer exited {:?}:\n{}", failed[0].code, failed[0].stderr);
         assert!(failed[0].stderr.contains("the observer refuses this step") || failed[0].stderr.to_lowercase().contains("abort"), "{name}: the peer ends on {}", failed[0].stderr);
         assert!(failed.iter().all(|o| o.report.is_none()), "{name}: a worker of the failed march reported a finished run");
+    }
+}
+
+/// the iteration cap counts restored steps. a retry on the final allowed
+/// step publishes the same clock and fields as an explicit half-step cap.
+#[test]
+fn a_resumed_worker_counts_only_accepted_steps_against_the_remaining_budget() {
+    if in_worker_role() {
+        worker_main();
+    }
+    let test = "a_resumed_worker_counts_only_accepted_steps_against_the_remaining_budget";
+    const START: f64 = 0.375;
+    let budget = REJECT_STEP + 1;
+    assert!(budget < STEPS);
+    for (route, precision) in [("grid", "f32"), ("grid", "f64"), ("reference", "f64")] {
+        let launch = |tag: &str, extra: &[(&'static str, String)]| {
+            let mut env = with(precision, extra);
+            env.push(("W_MARCH", route.to_string()));
+            env.push(("W_START", START.to_string()));
+            env.push(("W_ENTRY_ITERATION", (STEPS - budget).to_string()));
+            let label = format!("{route}_{precision}_{tag}");
+            let results = run_arm(test, &label, &two_workers(), &env);
+            assert_all_ok(&results, &label);
+            assert_eq!(results.len(), 2, "{label}");
+            results
+        };
+        let clean = launch("clean", &[]);
+        let retry = launch("retry", &[("W_REJECT_ON", "1".into()), ("W_REJECT_STAGE", "1".into())]);
+        let full = &clean[0].report.as_ref().unwrap().dts;
+        assert_eq!(full.len(), budget as usize);
+        for outcome in &clean {
+            let report = outcome.report.as_ref().unwrap();
+            assert!(!report.halted && report.time > START);
+            assert_eq!((report.steps, report.rejections), (budget, 0));
+            assert_eq!(&report.dts, full);
+        }
+        let half = f64::from_bits(full[REJECT_STEP as usize]) * 0.5;
+        assert!(half > 0.0 && half.is_finite());
+        let capped = launch("capped", &[("W_CAP_BITS", half.to_bits().to_string())]);
+        let mut expected = full.clone();
+        expected[REJECT_STEP as usize] = half.to_bits();
+        let clock = expected.iter().fold(START, |time, dt| time + f64::from_bits(*dt));
+        for (outcomes, rejections) in [(&retry, 1), (&capped, 0)] {
+            for outcome in outcomes {
+                let report = outcome.report.as_ref().unwrap();
+                assert!(!report.halted);
+                assert_eq!((report.steps, report.rejections), (budget, rejections));
+                assert_eq!(report.dts, expected);
+                assert_eq!(report.time.to_bits(), clock.to_bits());
+            }
+        }
+        let replayed = assemble(&retry, "retry");
+        assert!(differing(&replayed, &assemble(&clean, "clean")) > 0);
+        assert_eq!(differing(&replayed, &assemble(&capped, "capped")), 0);
     }
 }
 

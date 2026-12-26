@@ -53,65 +53,9 @@ pub fn check_dt(dt: f64, iter: u64, time: f64) -> symbi_xpu::Result<()> {
     Ok(())
 }
 
-/// a raw timestep candidate that cannot advance a march: its position among the candidates the
-/// caller passed (the caller maps it to its tile, level or worker) and its value, NaN, infinite or
-/// non-positive.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct InvalidCandidate {
-    pub index: usize,
-    pub value: f64,
-}
-
-/// the root timestep a march agreed on: the step after the final-time and user caps, and the raw
-/// cfl minimum it came from, before any cap.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct AgreedTimestep {
-    pub dt: f64,
-    pub raw: f64,
-}
-
-/// why a march agreed no timestep: a candidate it cannot step on, or the collective reducing the
-/// candidates across workers failed.
-#[derive(Debug)]
-pub enum TimestepFailure<E> {
-    Invalid(InvalidCandidate),
-    Collective(E),
-}
-
-/// the root timestep of one step, agreed across every tile or worker of a march. each raw
-/// candidate is a cfl limit already in root-step units (a level that subcycles ratio^l times
-/// enters scaled by ratio^l), and each is judged before any cap, since `f64::min` replaces a NaN
-/// with its other operand; an empty candidate set is invalid. the valid minimum is reduced across
-/// ranks by `reduce_min` (the identity in process, the fabric minimum across workers), so an
-/// invalid value never enters the collective: a rank holding one fails before it and ends the
-/// session through its own abort path. the agreed step is the reduced minimum capped by the
-/// `remaining` time to `t_final` and by a positive user `max_dt`; a march calls this while
-/// `remaining` is positive, so reaching `t_final` ends the march by its own loop condition.
-pub fn agree_timestep<E>(
-    candidates: impl IntoIterator<Item = f64>,
-    max_dt: f64,
-    remaining: f64,
-    reduce_min: impl FnOnce(f64) -> Result<f64, E>,
-) -> Result<AgreedTimestep, TimestepFailure<E>> {
-    debug_assert!(remaining > 0.0, "a march agrees a timestep only before its final time: remaining {remaining:e}");
-    let mut local = f64::INFINITY;
-    let mut count = 0usize;
-    for (index, value) in candidates.into_iter().enumerate() {
-        if !value.is_finite() || value <= 0.0 {
-            return Err(TimestepFailure::Invalid(InvalidCandidate { index, value }));
-        }
-        local = local.min(value);
-        count += 1;
-    }
-    if count == 0 {
-        return Err(TimestepFailure::Invalid(InvalidCandidate { index: 0, value: f64::INFINITY }));
-    }
-    let raw = reduce_min(local).map_err(TimestepFailure::Collective)?;
-    let dt = raw.min(remaining);
-    let dt = if max_dt > 0.0 { dt.min(max_dt) } else { dt };
-    Ok(AgreedTimestep { dt, raw })
-}
-
+pub use symbi_march::timestep::{
+    AgreedTimestep, InvalidCandidate, TimestepFailure, agree_timestep, local_timestep,
+};
 pub use symbi_march::{MarchEnd, Observations, advance_clock, advances_clock};
 
 /// reduce a rejected explicit timestep while preserving a representable clock

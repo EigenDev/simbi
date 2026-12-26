@@ -3734,16 +3734,15 @@ where
             let sh = shared!();
             let candidates: Vec<f64> =
                 crate::driver::prof("cfl", || (0..n).map(|i| symbi_xpu::with_device(devices[i], || kernels[i].cfl(sh[i]))).collect());
-            match crate::driver::agree_timestep(candidates.into_iter(), sh[0].max_dt, remaining, Ok::<f64, std::convert::Infallible>) {
+            match crate::driver::local_timestep(candidates, sh[0].max_dt, remaining) {
                 Ok(agreed) => {
                     dt_prev = agreed.raw;
                     agreed.dt
                 }
-                Err(crate::driver::TimestepFailure::Invalid(bad)) => {
+                Err(bad) => {
                     halt = Some(crate::run_diagnostics::MarchHalt { iter: sh[0].iteration, time: t, dt_cfl: bad.value, dt_prev, step: None, panic: None });
                     break 'march;
                 }
-                Err(crate::driver::TimestepFailure::Collective(never)) => match never {},
             }
         };
         // homologous mesh motion: each stage's dispatches bind geometry / grid-velocity

@@ -28,8 +28,7 @@
 use crate::atlas::{AuditAt, ExchangePoint, TileId};
 use crate::decomp::{HaloTransport, plan_fields};
 use crate::driver::{
-    advance_clock, advance_state_clock, downstream_injection_weight, needs_step_snapshot,
-    AgreedTimestep, InvalidCandidate, TimestepFailure, agree_timestep, stage_schedule,
+    advance_clock, advance_state_clock, downstream_injection_weight, needs_step_snapshot, stage_schedule,
 };
 use crate::plan_exchange::{AuditCost, AuditError, HeldFields, PlanExchange, StagingFault, TileFields};
 use crate::stage::{
@@ -45,6 +44,10 @@ use symbi_grid::Field;
 use symbi_algebra::OrderedNumeric;
 use symbi_carrier::Scalar;
 use symbi_xpu::{MemorySpace, with_device};
+
+mod march;
+pub use march::{AgreedStep, agree_worker_timestep, entry_timestep};
+use march::{march_flat, shared_stores};
 
 /// a scalar a worker's tiles hold their fields in: the kernels compute in it and the exchange
 /// carries it
@@ -2328,55 +2331,6 @@ where
     }
 }
 
-/// end the run on a retry-guard failure: the guard's decision follows from the agreed timestep and
-/// the agreed rejections, so every worker reaches it at the same point, and a collective there lets
-/// each worker report its own evidence before any peer's abort ends its session
-///
-/// every worker enters the collective, whether or not it holds rejecting cells; it returns at the
-/// deadline or on a lost peer, and the failure stands either way
-/// the root timestep of a worker's step: a step every worker takes, or a halt every worker
-/// takes at this step entry, with the invalid candidate when this worker holds it
-pub enum AgreedStep {
-    Step(AgreedTimestep),
-    Halt(Option<InvalidCandidate>),
-}
-
-/// the timestep every worker of the session agrees on. each worker judges its own raw candidates
-/// first, since a minimum over f64 prefers the finite operand; one vote over the workers then
-/// halts the march on every worker at this step entry when any holds an invalid candidate, and
-/// otherwise the valid minimum is reduced across the workers as `agree_timestep` reduces it
-pub fn agree_worker_timestep<L: Link>(
-    candidates: Vec<f64>,
-    max_dt: f64,
-    remaining: f64,
-    fabric: &mut Fabric<L>,
-    deadline: Duration,
-    collectives: &mut Duration,
-) -> Result<AgreedStep, WorkerError> {
-    let bad = match candidates.iter().position(|v| !v.is_finite() || *v <= 0.0) {
-        Some(index) => Some(InvalidCandidate { index, value: candidates[index] }),
-        None if candidates.is_empty() => Some(InvalidCandidate { index: 0, value: f64::INFINITY }),
-        None => None,
-    };
-    let clock = Instant::now();
-    let any = fabric.collective(OpKind::Any, u64::from(bad.is_some()), deadline);
-    *collectives += clock.elapsed();
-    if any? != 0 {
-        return Ok(AgreedStep::Halt(bad));
-    }
-    let agreed = agree_timestep(candidates, max_dt, remaining, |local| {
-        let clock = Instant::now();
-        let global = fabric.collective(OpKind::Min, local.to_bits(), deadline);
-        *collectives += clock.elapsed();
-        global.map(f64::from_bits)
-    });
-    match agreed {
-        Ok(agreed) => Ok(AgreedStep::Step(agreed)),
-        Err(TimestepFailure::Invalid(bad)) => Ok(AgreedStep::Halt(Some(bad))),
-        Err(TimestepFailure::Collective(e)) => Err(e.into()),
-    }
-}
-
 /// the snapshots a root attempt takes of every held tile's fields at its capture, each on the
 /// tile's device: the retry snapshot when a rejection can roll the step back, and the stage
 /// snapshot when the scheme's later stages read the step entry
@@ -2681,132 +2635,6 @@ where
     Ok(())
 }
 
-/// the timestep the step at `iter` enters with, or the cause of the halt every worker takes
-/// there: each held tile's candidate, the first tile's replaced by the injected invalid one of
-/// its step, the minimum agreed across the workers under the stores' ceiling and the time left
-/// to `cfg.t_final`, then the injected cap of the step
-#[allow(clippy::too_many_arguments)]
-fn agree_entry_timestep<const D: usize, const DOF: usize, M, Sc, K, L>(
-    tiles: &[TileId],
-    stores: &[&FieldStore<D, DOF, M, Sc>],
-    kernels: &[&K],
-    devices: &[i32],
-    fabric: &mut Fabric<L>,
-    cfg: &WorkerConfig,
-    time: f64,
-    remaining: f64,
-    iter: u64,
-    collectives: &mut Duration,
-) -> Result<Result<f64, String>, WorkerError>
-where
-    M: MemorySpace,
-    Sc: WorkerScalar,
-    K: KernelSet<D, DOF, M, Sc>,
-    L: Link,
-{
-    let candidates: Vec<f64> = (0..stores.len())
-        .map(|kk| {
-            let candidate = with_device(devices[tiles[kk].0 as usize], || kernels[kk].cfl(stores[kk]));
-            if kk == 0 && cfg.injection.invalid_cfl_at == Some(iter) { f64::NAN } else { candidate }
-        })
-        .collect();
-    let agreed = agree_worker_timestep(candidates, stores[0].max_dt, remaining, fabric, cfg.deadline, collectives).map_err(|e| fail(fabric, e))?;
-    Ok(entry_timestep(agreed, iter, time, &cfg.injection, |index| format!("tile {:?}", tiles[index])))
-}
-
-/// the report of a finished march: its timing, with compute as the remainder of the march
-/// outside the fabric and the step callback, the grant high water toward every worker, and the
-/// troubled and frozen cells of the accepted steps
-fn close_report<const D: usize, L: Link>(
-    report: &mut WorkerReport,
-    mut timing: WorkerTiming,
-    march_start: Instant,
-    in_callback: Duration,
-    exchange: &PlanExchange<'_, D>,
-    fabric: &Fabric<L>,
-    guard_scope: &crate::guard_ledger::GuardScope,
-) {
-    timing.march = march_start.elapsed();
-    timing.callback = in_callback;
-    timing.compute = timing.march.saturating_sub(timing.collectives + timing.exchange + in_callback);
-    report.timing = timing;
-    report.grant_high_water = (0..exchange.placement().workers).map(|pp| fabric.grants().high_water(WorkerId(pp))).collect();
-    let accepted = guard_scope.accepted();
-    report.troubled_cells = accepted.troubled_cells.total;
-    report.frozen_cells = accepted.frozen_cells.total;
-}
-
-/// the timestep a worker's root step enters its attempt with, or the cause of the halt every
-/// worker takes at this step entry. an agreed timestep passes under the injected cap of its
-/// step; an invalid candidate is named with its value and the place `site` gives its index
-/// on the worker holding it, and as a peer's on every other worker
-pub fn entry_timestep(agreed: AgreedStep, iter: u64, time: f64, injection: &Injection, site: impl FnOnce(usize) -> String) -> Result<f64, String> {
-    match agreed {
-        AgreedStep::Step(agreed) => Ok(match injection.cap_dt_at {
-            Some((at, bits)) if at == iter => agreed.dt.min(f64::from_bits(bits)),
-            _ => agreed.dt,
-        }),
-        AgreedStep::Halt(Some(bad)) => Err(format!("invalid CFL candidate {:e} on {} at iter {iter} (time {time:.4e})", bad.value, site(bad.index))),
-        AgreedStep::Halt(None) => Err(format!("an invalid CFL candidate on another worker at iter {iter} (time {time:.4e})")),
-    }
-}
-
-/// the timestep a worker's march enters its step with, or `None` once the report holds the
-/// cause of the halt every worker takes at that entry
-fn entered_timestep(entered: Result<f64, String>, report: &mut WorkerReport) -> Option<f64> {
-    match entered {
-        Ok(dt) => Some(dt),
-        Err(cause) => {
-            report.halt = Some(cause);
-            None
-        }
-    }
-}
-
-/// the timestep of the root step a worker's march accepted, or `None` once the report holds
-/// the cause of the halt every worker reaches and marks it as a halt of the step itself
-fn accepted_timestep<L: Link>(
-    step: crate::step_transaction::RootStep,
-    fabric: &mut Fabric<L>,
-    cfg: &WorkerConfig,
-    deadline: Duration,
-    report: &mut WorkerReport,
-) -> Result<Option<f64>, WorkerError> {
-    match step {
-        crate::step_transaction::RootStep::Accepted { dt } => Ok(Some(dt)),
-        crate::step_transaction::RootStep::Halted(halt) => {
-            report.halt = Some(halted_step_cause(fabric, halt, &cfg.injection, deadline)?);
-            report.halt_from_step = true;
-            Ok(None)
-        }
-    }
-}
-
-/// the close of an accepted step in a worker's march: the report takes the step, then the
-/// run's observer sees the stores at the new clock and step count, its wall time kept apart
-/// from the march's compute. a `Break` ends the march after this step; the observer's error
-/// ends the session on every worker
-fn publish_accepted_step<const D: usize, const DOF: usize, M, Sc, L, F>(
-    report: &mut WorkerReport,
-    dt: f64,
-    stores: &[&FieldStore<D, DOF, M, Sc>],
-    fabric: &mut Fabric<L>,
-    on_step: &mut F,
-    in_callback: &mut Duration,
-) -> Result<ControlFlow<()>, WorkerError>
-where
-    M: MemorySpace,
-    Sc: WorkerScalar,
-    L: Link,
-    F: FnMut(u64, f64, &[&FieldStore<D, DOF, M, Sc>], &mut Fabric<L>) -> Result<ControlFlow<()>, WorkerError>,
-{
-    report.accept(dt);
-    let clock = Instant::now();
-    let flow = on_step(report.steps, report.time, stores, fabric);
-    *in_callback += clock.elapsed();
-    flow.map_err(|e| fail(fabric, e))
-}
-
 /// the cause a halted root step leaves in the report of every worker's march. a step the retry
 /// guard ended waits for every worker to reach the guard's decision, a session with a worker
 /// gone ending through the abort path; a step whose timestep can no longer advance the clock
@@ -2824,6 +2652,8 @@ pub fn halted_step_cause<L: Link>(
     }
 }
 
+/// every worker reaches the retry guard with the same rejection count.
+/// a collective lets each peer report its evidence before session shutdown.
 pub fn guard_failure<L: Link>(
     fabric: &mut Fabric<L>,
     failure: crate::retry_guard::RetryGuardFailure,
@@ -3007,7 +2837,7 @@ pub fn evolve_worker_published<const D: usize, const DOF: usize, M, K, T, L, F>(
     slip: Option<&SlipPlans<'_, D>>,
     stage_hook: &mut crate::decomp::TileStageHook<'_, D, DOF, M>,
     on_primed: &mut PrimedHook<'_, D, DOF, M, L>,
-    mut on_step: F,
+    on_step: F,
 ) -> Result<WorkerReport, WorkerError>
 where
     M: MemorySpace,
@@ -3026,14 +2856,8 @@ where
     assert_eq!(n, tiles.len(), "tiles/stores length mismatch");
     assert_eq!(n, kernels.len(), "stores/kernels length mismatch");
     let n_tiles = devices.len();
-    macro_rules! shared {
-        () => {{
-            let sh: Vec<&FieldStore<D, DOF, M, f64>> = stores.iter().map(|s| &**s).collect();
-            sh
-        }};
-    }
     {
-        let sh = shared!();
+        let sh = shared_stores(stores);
         // the relativistic gas and the relativistic magnetized gas carry a curved spacetime
         let curved = matches!(cfg.regime, crate::substrate_seam::RegimeKind::Rhd | crate::substrate_seam::RegimeKind::Rmhd);
         refuse(&sh, kernels, curved).map_err(|e| fail(fabric, e))?;
@@ -3057,7 +2881,6 @@ where
     let deadline = cfg.deadline;
     let mut timing = WorkerTiming::default();
     let march_start = Instant::now();
-    let mut in_callback = Duration::ZERO;
     let stages = cfg.timestepping.stages();
     if exchange.table().stages() as usize != stages.len() || exchange.table().substeps() != 0 {
         return Err(fail(
@@ -3073,7 +2896,7 @@ where
     }
     // the axis rings of the whole grid, agreed once across the workers
     let (has_axis_rings, n_cells, ring_len) = {
-        let sh = shared!();
+        let sh = shared_stores(stores);
         agree_axis_rings(&sh, exchange, fabric, deadline)?
     };
     let multistage = needs_step_snapshot(stages);
@@ -3118,7 +2941,6 @@ where
             }
         })
         .collect();
-    let mut injection_ledgers: Vec<std::collections::BTreeMap<crate::mass_transport::ContainerId, f64>>;
 
     let mut report = WorkerReport::entering(cfg.start_time);
     if std::env::var("SIMBI_EXCHANGE_PROFILE").is_ok_and(|v| v == "1") {
@@ -3128,7 +2950,7 @@ where
     // prime: the primitives, the halos and the physical ghosts of the entry state, audited and
     // checked. a resumed tile keeps the primitives its checkpoint stored
     {
-        let sh = shared!();
+        let sh = shared_stores(stores);
         prime_fields(exchange, tiles, &sh, kernels, devices, transport, fabric, (has_axis_rings, n_cells, ring_len), deadline, &mut timing, &mut report)?;
     }
     // the conservation receipts' run scope, continuing the totals a restart checkpoint carried and
@@ -3142,7 +2964,7 @@ where
     RECEIPTS.with(|r| r.set((merge, ReceiptTraffic::default())));
     let conservation_scope = {
         let separate = {
-            let sh = shared!();
+            let sh = shared_stores(stores);
             !sh.iter().zip(kernels).all(|(store, kernel)| kernel.merges_receipts(store))
         };
         let any_separate = fabric.collective(OpKind::Any, u64::from(separate), cfg.deadline).map_err(|e| fail(fabric, e.into()))? != 0;
@@ -3163,10 +2985,10 @@ where
         }
     };
     {
-        let sh = shared!();
+        let sh = shared_stores(stores);
         let clock = Instant::now();
         let primed = on_primed(&sh, fabric);
-        in_callback += clock.elapsed();
+        timing.callback += clock.elapsed();
         primed.map_err(|e| fail(fabric, e))?;
     }
 
@@ -3174,14 +2996,14 @@ where
     // every worker resumes the same retry guard: the streak a checkpoint recorded and the
     // configured thresholds
     {
-        let sh = shared!();
+        let sh = shared_stores(stores);
         agree_retry_guard(&sh, fabric, cfg.deadline).map_err(|e| fail(fabric, e))?;
     }
     // the horizon excision's sweep count is fixed by the run's radius: every worker holds the
     // same one, checked from both sides, and the excision points are named for a single sweep
     let excise_passes = {
         let local = {
-            let sh = shared!();
+            let sh = shared_stores(stores);
             (0..n).map(|k| kernels[k].excise_pass_count(sh[k])).max().unwrap_or(0)
         };
         let mut vote = |flag: bool| -> Result<bool, WorkerError> {
@@ -3202,18 +3024,8 @@ where
         usize::from(sweeping)
     };
     let mut tile_run = None;
-    // the cap bounds the root iteration itself, a resumed run's checkpointed iterations included
-    let end = symbi_march::MarchEnd { time: cfg.t_final, max_steps: cfg.max_steps };
-    while let Some(remaining) = end.remaining(report.time, stores[0].iteration) {
-        // the entry of this step: the time the march stands at and the steps this launch accepted
+    march_flat(tiles, stores, kernels, devices, fabric, cfg, &mut report, &mut timing, on_step, |stores, fabric, timing, report, dt| {
         let (t, iter) = (report.time, report.steps);
-        // the timestep: every tile's candidate judged before the fold, the fabric minimum over
-        // the workers consumed as the coordinator's bits, then the final-time clamp and the cap
-        let entered = {
-            let sh = shared!();
-            agree_entry_timestep(tiles, &sh, kernels, devices, fabric, cfg, t, remaining, iter, &mut timing.collectives)?
-        };
-        let Some(dt) = entered_timestep(entered, &mut report) else { break };
         // homologous mesh motion: each stage's dispatches bind the geometry and grid-velocity
         // scalars from the tile's motion state, which holds a(t) at the stage's entry; the step
         // entry is kept for a rollback and for the step-tail advance
@@ -3222,7 +3034,7 @@ where
         // the ancestry blend ranks the population's ids 0..next_id, the whole id set: the tile
         // counts and the id bound confirm it once per step
         if has_tracers {
-            let sh = shared!();
+            let sh = shared_stores(stores);
             let whole = crate::worker_tracers::contiguous_ids(&sh, tiles, n_tiles, fabric, deadline)
                 .map_err(|e| fail(fabric, e.into()))?;
             if !whole {
@@ -3244,8 +3056,8 @@ where
             fabric: &mut *fabric,
             cfg,
             stage_hook: &mut *stage_hook,
-            timing: &mut timing,
-            report: &mut report,
+            timing,
+            report,
             schedule: &schedule,
             stages,
             multistage,
@@ -3267,12 +3079,12 @@ where
             tile_run: &mut tile_run,
         };
         let step = crate::step_transaction::take_root_step(&mut root, &guard, dt, t)?;
-        injection_ledgers = std::mem::take(&mut root.injection_ledgers);
+        let injection_ledgers = std::mem::take(&mut root.injection_ledgers);
         // the accepted attempt's ordinal labels the step tail's exchange points
         let attempt = root.attempt;
         drop(root);
         // the halted step left every store at its entry, on every worker alike
-        let Some(dt) = accepted_timestep(step, fabric, cfg, deadline, &mut report)? else { break };
+        let Some(dt) = report.accepted_timestep(step, fabric, cfg)? else { return Ok(None) };
         // the stage refresh moved a; the step-tail advance starts from the step-entry value, as
         // on the single grid
         for (k, s) in stores.iter_mut().enumerate() {
@@ -3293,8 +3105,8 @@ where
                 exchange,
                 transport,
                 fabric: &mut *fabric,
-                timing: &mut timing,
-                report: &mut report,
+                timing,
+                report,
                 context,
                 ledgers: &injection_ledgers,
                 deadline,
@@ -3308,7 +3120,7 @@ where
             // interior recovers the primitives and refreshes the cut halos at the post-step
             // point, so the next step's first reader and the checkpoint see one state. a
             // recovery the accepted state cannot land ends the run on every worker
-            let sh = shared!();
+            let sh = shared_stores(stores);
             let mut step = WorkerStep {
                 exchange,
                 tiles,
@@ -3347,7 +3159,7 @@ where
         if let Some((index, radius)) = stores.first().and_then(|s| crate::driver::horizon_request(&**s)) {
             let mut local = crate::driver::HorizonPartial::default();
             {
-                let sh = shared!();
+                let sh = shared_stores(stores);
                 for (k, store) in sh.iter().enumerate() {
                     let partial = with_device(devices[tiles[k].0 as usize], || {
                         crate::driver::horizon_partial_of(kernels[k], store, radius)
@@ -3393,12 +3205,9 @@ where
                 crate::tracers::refresh_derived_positions_store(&mut **s, &geometry, tracer_layouts[k]);
             }
         }
-        let sh = shared!();
-        if publish_accepted_step(&mut report, dt, &sh, fabric, &mut on_step, &mut in_callback)?.is_break() {
-            break;
-        }
-    }
-    close_report(&mut report, timing, march_start, in_callback, exchange, fabric, &guard_scope);
+        Ok(Some(dt))
+    })?;
+    report.finish(timing, march_start, exchange.placement().workers, fabric, &guard_scope);
     report.receipts = RECEIPTS.with(|r| r.get().1);
     report.exchange_profile = crate::plan_exchange::profile_take();
     Ok(report)
@@ -3617,7 +3426,7 @@ pub fn evolve_grid_worker<const D: usize, const DOF: usize, M, Sc, K, T, L, F>(
     fabric: &mut Fabric<L>,
     cfg: &WorkerConfig,
     on_primed: &mut dyn FnMut(&[&FieldStore<D, DOF, M, Sc>], &mut Fabric<L>) -> Result<(), WorkerError>,
-    mut on_step: F,
+    on_step: F,
 ) -> Result<WorkerReport, WorkerError>
 where
     M: MemorySpace,
@@ -3629,12 +3438,6 @@ where
 {
     let n = stores.len();
     assert!(n == tiles.len() && n == kernels.len(), "tiles, stores and kernel sets are parallel");
-    macro_rules! shared {
-        () => {{
-            let sh: Vec<&FieldStore<D, DOF, M, Sc>> = stores.iter().map(|s| &**s).collect();
-            sh
-        }};
-    }
     // the stores this march carries hold the gas, the staggered field and the registered censuses
     for store in stores.iter() {
         let carried = if store.tracers.is_some() || store.continuous_tracers.is_some() {
@@ -3652,7 +3455,7 @@ where
     }
     // the march folds the stages of a step alone: a set with an operator of the post-step
     // recipe belongs to the march of `evolve_worker`, which folds the recipe
-    if let Some(operator) = crate::stage::post_step_demand(&shared!(), kernels) {
+    if let Some(operator) = crate::stage::post_step_demand(&shared_stores(stores), kernels) {
         return Err(fail(
             fabric,
             WorkerError::Refused(format!("the grid worker march runs the stages of a step and no post-step recipe; a kernel set carries {operator}, which the worker march of double-precision fields applies")),
@@ -3661,7 +3464,6 @@ where
     let deadline = cfg.deadline;
     let mut timing = WorkerTiming::default();
     let march_start = Instant::now();
-    let mut in_callback = Duration::ZERO;
     let stages = cfg.timestepping.stages();
     if exchange.table().stages() as usize != stages.len() || exchange.table().substeps() != 0 {
         return Err(fail(
@@ -3671,42 +3473,33 @@ where
     }
     // the axis rings of the whole grid, agreed once across the workers
     let (has_axis_rings, n_cells, ring_len) = {
-        let sh = shared!();
+        let sh = shared_stores(stores);
         agree_axis_rings(&sh, exchange, fabric, deadline)?
     };
     let mut report = WorkerReport::entering(cfg.start_time);
     // prime: the primitives, the halos and the physical ghosts of the entry state, audited and
     // checked. a resumed tile keeps the primitives its checkpoint stored
     {
-        let sh = shared!();
+        let sh = shared_stores(stores);
         prime_fields(exchange, tiles, &sh, kernels, devices, transport, fabric, (has_axis_rings, n_cells, ring_len), deadline, &mut timing, &mut report)?;
     }
     {
-        let sh = shared!();
+        let sh = shared_stores(stores);
         let clock = Instant::now();
         let primed = on_primed(&sh, fabric);
-        in_callback += clock.elapsed();
+        timing.callback += clock.elapsed();
         primed.map_err(|e| fail(fabric, e))?;
     }
     let guard_scope = crate::guard_ledger::open_scope();
     // every worker resumes the same retry guard: the streak a checkpoint recorded and the
     // configured thresholds
     {
-        let sh = shared!();
+        let sh = shared_stores(stores);
         agree_retry_guard(&sh, fabric, deadline).map_err(|e| fail(fabric, e))?;
     }
     let mut tile_run = None;
-    let end = symbi_march::MarchEnd { time: cfg.t_final, max_steps: cfg.max_steps };
-    while let Some(remaining) = end.remaining(report.time, stores[0].iteration) {
-        // the entry of this step: the time the march stands at and the steps this launch accepted
+    march_flat(tiles, stores, kernels, devices, fabric, cfg, &mut report, &mut timing, on_step, |stores, fabric, timing, report, dt| {
         let (t, iter) = (report.time, report.steps);
-        // the timestep: every tile's candidate judged before the fold, the fabric minimum over
-        // the workers consumed as the coordinator's bits, then the final-time clamp and the cap
-        let entered = {
-            let sh = shared!();
-            agree_entry_timestep(tiles, &sh, kernels, devices, fabric, cfg, t, remaining, iter, &mut timing.collectives)?
-        };
-        let Some(dt) = entered_timestep(entered, &mut report) else { break };
         let guard = stores[0].retry_guard;
         let mut root = GridWorkerAttempt {
             tiles,
@@ -3717,8 +3510,8 @@ where
             transport,
             fabric: &mut *fabric,
             cfg,
-            timing: &mut timing,
-            report: &mut report,
+            timing,
+            report,
             stages,
             has_axis_rings,
             n_cells,
@@ -3731,18 +3524,15 @@ where
         let step = crate::step_transaction::take_root_step(&mut root, &guard, dt, t)?;
         drop(root);
         // the halted step left every store at its entry, on every worker alike
-        let Some(dt) = accepted_timestep(step, fabric, cfg, deadline, &mut report)? else { break };
+        let Some(dt) = report.accepted_timestep(step, fabric, cfg)? else { return Ok(None) };
         // the stores stand on a fixed mesh: each clock advances by the accepted timestep
         for s in stores.iter_mut() {
             (s.time, s.iteration) = advance_clock(s.time, s.iteration, dt);
         }
         // the registered censuses at the tail of the accepted step, at the state's new clock
         sample_worker_censuses(tiles, &mut *stores, kernels, devices, exchange.placement().workers as usize, fabric, deadline)?;
-        let sh = shared!();
-        if publish_accepted_step(&mut report, dt, &sh, fabric, &mut on_step, &mut in_callback)?.is_break() {
-            break;
-        }
-    }
-    close_report(&mut report, timing, march_start, in_callback, exchange, fabric, &guard_scope);
+        Ok(Some(dt))
+    })?;
+    report.finish(timing, march_start, exchange.placement().workers, fabric, &guard_scope);
     Ok(report)
 }

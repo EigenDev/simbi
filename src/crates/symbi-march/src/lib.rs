@@ -1,7 +1,7 @@
 // =============================================================================
 // lib.rs
 //
-// clock and output decisions for simulations driven by accepted root steps.
+// timestep, clock and output decisions for simulations driven by accepted root steps.
 //
 // usage:
 //  let end = MarchEnd { time: t_final, max_steps };
@@ -10,6 +10,7 @@
 
 pub mod checkpoint;
 pub mod diagnostics_table;
+pub mod timestep;
 
 /// a root step must reach a later, finite clock after rounding.
 pub fn advances_clock(time: f64, dt: f64) -> bool {

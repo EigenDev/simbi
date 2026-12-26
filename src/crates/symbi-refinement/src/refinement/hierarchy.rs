@@ -129,7 +129,7 @@ use symbi_sim::decomp::{
 use symbi_sim::collective_stage::StageCollective;
 use symbi_sim::step_transaction::{RootAttempt, RootStep, StepHalt, take_root_step};
 use symbi_sim::driver::{
-    TimestepFailure, advance_clock, advance_state_clock, agree_timestep, book_horizon_receipt, evolve_bodies,
+    advance_clock, advance_state_clock, local_timestep, book_horizon_receipt, evolve_bodies,
     horizon_partial_of, horizon_request, needs_step_snapshot, prof, stage_time_fractions,
 };
 use symbi_sim::hydro_ops::scan_c2p_errors;
@@ -7729,18 +7729,17 @@ where
         })
         .collect();
     let root = &tiles[0].levels[0].state;
-    match agree_timestep(raws.iter().copied(), root.max_dt, remaining, Ok::<f64, std::convert::Infallible>) {
+    match local_timestep(raws.iter().copied(), root.max_dt, remaining) {
         Ok(agreed) => {
             for (tile, raw) in tiles.iter_mut().zip(&raws) {
                 tile.prev_dt_cfl = *raw;
             }
             Some(agreed.dt)
         }
-        Err(TimestepFailure::Invalid(bad)) => {
+        Err(bad) => {
             tiles[bad.index].record_cfl_crash(bad.value);
             None
         }
-        Err(TimestepFailure::Collective(never)) => match never {},
     }
 }
 

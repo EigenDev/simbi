@@ -26,7 +26,7 @@ pub use crate::sim::substrate_seam::KernelSet;
 // re-exported at the `sim::evolve::` path for the bench examples.
 use crate::sim::driver::{
     advance_state_clock, book_horizon_receipt, evolve_bodies, horizon_request, needs_step_snapshot,
-    TimestepFailure, agree_timestep, prof, set_stage_motion, stage_schedule,
+    local_timestep, prof, set_stage_motion, stage_schedule,
 };
 use symbi_sim::step_transaction::{RootAttempt, RootStep, take_root_step};
 use symbi_sim::timestep_record::{
@@ -373,20 +373,17 @@ where
                 (cfl, Some((candidates, conditions)))
             }
         };
-        let agreed = match agree_timestep([cfl], sim.max_dt, remaining, Ok::<f64, std::convert::Infallible>) {
+        let agreed = match local_timestep([cfl], sim.max_dt, remaining) {
             Ok(agreed) => agreed,
-            Err(failure) => {
+            Err(bad) => {
                 let (iter, time) = (sim.iteration, sim.time);
-                let err = match failure {
-                    TimestepFailure::Invalid(bad) => symbi_xpu::XpuError {
-                        operation: "evolve",
-                        code: -1,
-                        detail: format!(
-                            "evolve: invalid CFL candidate {} = {:e} at iter {iter} (time {time:.4e}); state went NaN/inf",
-                            bad.index, bad.value
-                        ),
-                    },
-                    TimestepFailure::Collective(never) => match never {},
+                let err = symbi_xpu::XpuError {
+                    operation: "evolve",
+                    code: -1,
+                    detail: format!(
+                        "evolve: invalid CFL candidate {} = {:e} at iter {iter} (time {time:.4e}); state went NaN/inf",
+                        bad.index, bad.value
+                    ),
                 };
                 // terminal NaN/inf cascade only: name the first bad cell before returning. one-time
                 // host scan confined to the failure boundary, off the happy path entirely (see report fn).

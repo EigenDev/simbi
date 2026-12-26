@@ -8,7 +8,7 @@
 // are double precision under either.
 // a step is
 // - the cfl limit of every tile's kernel set, agreed against the remaining
-//   time and the user's cap (`driver::agree_timestep`)
+//   time and the user's cap (`driver::local_timestep`)
 // - the step transaction (`step_transaction::take_root_step`): the stage
 //   sequence of the time integrator, each stage agreed across the tiles
 //   (`decomp::tile_stage`) and followed by the halo exchange the schedule
@@ -33,7 +33,7 @@
 // =============================================================================
 use std::ops::ControlFlow;
 
-use crate::sim::driver::{TimestepFailure, agree_timestep, needs_step_snapshot, prof, stage_schedule};
+use crate::sim::driver::{local_timestep, needs_step_snapshot, prof, stage_schedule};
 use crate::sim::state::*;
 use crate::sim::substrate_seam::KernelSet;
 use symbi_algebra::OrderedNumeric;
@@ -384,17 +384,16 @@ where
         // the halt of a march that stops on this step: a failed estimate carries the estimate, a
         // step the transaction ended carries the step
         let halted = move |dt_cfl: f64, step: Option<symbi_sim::step_transaction::StepHalt>| MarchHalt { iter, time, dt_cfl, dt_prev: prior, step, panic: None };
-        let dt = match agree_timestep(candidates, sims[0].max_dt, remaining, Ok::<f64, std::convert::Infallible>) {
+        let dt = match local_timestep(candidates, sims[0].max_dt, remaining) {
             Ok(agreed) => {
                 previous_cfl = agreed.raw;
                 agreed.dt
             }
-            Err(TimestepFailure::Invalid(bad)) => {
+            Err(bad) => {
                 symbi_sim::guard_ledger::step_discard();
                 let _ = seen!();
                 return diagnostics(Some(halted(bad.value, None)));
             }
-            Err(TimestepFailure::Collective(never)) => match never {},
         };
         let guard = sims[0].retry_guard;
         let mut attempt = GridAttempt { sims: &mut *sims, kernels, schedule, devices, transport, axis_rings, restorable: false };
