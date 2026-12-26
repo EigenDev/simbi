@@ -33,15 +33,15 @@ impl<const D: usize, const DOF: usize, Mem: MemoryStorage, Sc: Scalar + OrderedN
         let prim = &self.fields.prim;
         let mut slots: Vec<Sc> = Vec::with_capacity(2 + 2 * DOF);
         slots.push(*prim.rho.view().at(coord));
-        for k in 0..DOF {
-            slots.push(*prim.vel[k].view().at(coord));
+        for kk in 0..DOF {
+            slots.push(*prim.vel[kk].view().at(coord));
         }
         if let Some(pre) = prim.pre_field() {
             slots.push(*pre.view().at(coord));
         }
         if let Some(mhd) = self.fields.mhd.as_ref() {
-            for k in 0..DOF {
-                slots.push(*mhd.bcell[k].view().at(coord));
+            for kk in 0..DOF {
+                slots.push(*mhd.bcell[kk].view().at(coord));
             }
         }
         <R as Regime<Sc, DOF>>::Prim::from_slots(&slots)
@@ -280,22 +280,7 @@ where
         <R as Regime<Sc, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, DOF>,
         Mem: MemorySpace,
     {
-        use symbi_hydro::state::PrimFromSlots;
-        let prim = &self.fields.prim;
-        let mut slots: Vec<Sc> = Vec::with_capacity(2 + 2 * DOF);
-        slots.push(*prim.rho.view().at(coord));
-        for k in 0..DOF {
-            slots.push(*prim.vel[k].view().at(coord));
-        }
-        if let Some(pre) = prim.pre_field() {
-            slots.push(*pre.view().at(coord));
-        }
-        if let Some(mhd) = self.fields.mhd.as_ref() {
-            for k in 0..DOF {
-                slots.push(*mhd.bcell[k].view().at(coord));
-            }
-        }
-        <R as Regime<Sc, DOF>>::Prim::from_slots(&slots)
+        self.store.prim_at_as::<R>(coord)
     }
 
     /// the panicking probe over `recover_at`, named for what it does: a cell whose recovery is
@@ -386,5 +371,82 @@ where
         }
         mhd.bface_initialized
             .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FieldStore, SimStateGeneric};
+    use symbi_geometry::Cartesian;
+    use symbi_hydro::eos::{IdealGas, Isothermal};
+    use symbi_hydro::isothermal_mhd::IsothermalMhd;
+    use symbi_hydro::newtonian_mhd::NewtonianMhd;
+    use symbi_xpu::{CpuSpace, HostMemory};
+
+    type Plane<R, E> = SimStateGeneric<R, 2, 3, Cartesian, E, CpuSpace, HostMemory, f64>;
+    const GHOST: [isize; 2] = [-1, 1];
+    const VELOCITY: [f64; 3] = [0.125, -0.25, 0.5];
+    const FIELD: [f64; 3] = [4.0, -5.0, 6.0];
+
+    fn fill_ghost(store: &FieldStore<2, 3, HostMemory, f64>) {
+        assert!(store.geom.allocated.contains(GHOST));
+        assert!(!store.geom.interior.contains(GHOST));
+        let prim = &store.fields.prim;
+        let mhd = store.fields.mhd.as_ref().unwrap();
+        prim.rho.view_mut().set(GHOST, 2.0);
+        for kk in 0..3 {
+            prim.vel[kk].view_mut().set(GHOST, VELOCITY[kk]);
+            mhd.bcell[kk].view_mut().set(GHOST, FIELD[kk]);
+        }
+    }
+
+    #[test]
+    fn adiabatic_ghost_keeps_pressure_and_all_three_magnetic_components() {
+        let sim = Plane::build(NewtonianMhd, IdealGas { gamma: 1.4 }, Cartesian)
+            .cells([4, 3])
+            .bounds([0.0; 2], [1.0; 2])
+            .finish()
+            .unwrap();
+        fill_ghost(&sim.store);
+        sim.fields
+            .prim
+            .pre_field()
+            .unwrap()
+            .view_mut()
+            .set(GHOST, 3.0);
+
+        for cell in [
+            sim.prim_at(GHOST),
+            sim.store.prim_at_as::<NewtonianMhd>(GHOST),
+        ] {
+            assert_eq!(cell.rho(), 2.0);
+            assert_eq!(cell.pre(), 3.0);
+            for kk in 0..3 {
+                assert_eq!(cell.vel()[kk], VELOCITY[kk]);
+                assert_eq!(cell.mag()[kk], FIELD[kk]);
+            }
+        }
+    }
+
+    #[test]
+    fn isothermal_ghost_places_the_magnetic_components_directly_after_velocity() {
+        let sim = Plane::build(IsothermalMhd, Isothermal { cs: 1.0 }, Cartesian)
+            .cells([4, 3])
+            .bounds([0.0; 2], [1.0; 2])
+            .finish()
+            .unwrap();
+        fill_ghost(&sim.store);
+        assert!(sim.fields.prim.pre_field().is_none());
+
+        for cell in [
+            sim.prim_at(GHOST),
+            sim.store.prim_at_as::<IsothermalMhd>(GHOST),
+        ] {
+            assert_eq!(cell.rho(), 2.0);
+            for kk in 0..3 {
+                assert_eq!(cell.vel()[kk], VELOCITY[kk]);
+                assert_eq!(cell.mag()[kk], FIELD[kk]);
+            }
+        }
     }
 }
