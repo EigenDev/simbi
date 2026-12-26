@@ -30,6 +30,14 @@ reconstruction, a Riemann solve, and geometry. `coords.rs` passes the chart and
 spacing into the trace. `kernel_slug.rs` builds a kernel's name from its
 configuration.
 
+## Following constrained transport
+
+[ct_emf.rs](src/gv/ct_emf.rs) exports the builders. The
+[contact](src/gv/ct_emf/contact.rs) and [UCT](src/gv/ct_emf/reconstruction.rs)
+paths produce edge electric fields. [Curl](src/gv/ct_emf/curl.rs) updates
+the staggered face fields. [Cell field](src/gv/ct_emf/cell_field.rs) contains
+the face-to-cell interpolation and the RMHD energy transfer builder.
+
 ## Notes
 
 Kernel names encode their configuration. If you add a configuration option that

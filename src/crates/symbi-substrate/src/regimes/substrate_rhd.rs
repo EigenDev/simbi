@@ -227,7 +227,7 @@ impl<Mem: MemorySpace, Sc: Scalar + OrderedNumeric, const D: usize>
         Ok(self)
     }
 
-    /// set the theta-MC limiter compression in [1,2] (1 = minmod, 2 = monotonized-central). fluent.
+    /// set the theta-MC limiter compression in `[1,2]` (1 = minmod, 2 = monotonized-central). fluent.
     /// set the reference mach number the published low-mach ramp saturates at. accepted for
     /// builder uniformity; the relativistic LM arm is the clamped one, so no relativistic
     /// kernel reads it. fluent.

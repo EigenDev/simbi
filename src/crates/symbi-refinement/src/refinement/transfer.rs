@@ -1348,7 +1348,7 @@ pub fn restrict_cons<const D: usize, const DOF: usize, Mem: MemorySpace>(
     }
 }
 
-/// the coarse-fine halo slabs of the staggered face field bface[d] in absolute
+/// the coarse-fine halo slabs of the staggered face field `bface[d]` in absolute
 /// fine face indices: one single-row slab per CF transverse side (the +/-1
 /// transverse halo the flux sweep's Gardiner-Stone override reads). spans the
 /// full owned face extent on the normal axis; the other transverse axis
@@ -1497,7 +1497,7 @@ pub fn face_stencil_boxes<const D: usize>(interior: &Domain<D>, boundaries: &Bou
     boxes
 }
 
-/// restrict the staggered face field bface[axis] (area-weighted average of the
+/// restrict the staggered face field `bface[axis]` (area-weighted average of the
 /// `2^(D-1)` coincident fine faces) over the coverage face domain — the
 /// coverage extended by one face index on the normal axis, interface faces
 /// included.

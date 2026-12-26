@@ -388,7 +388,7 @@ where
 
     /// face area in direction `dir`.
     /// area = volume_factor_on_face * product of dx_perp: the full volume factor at the CT face
-    /// center, undivided by scale_factor[dir]. this is the weight under which the CT curl of a
+    /// center, undivided by `scale_factor[dir]`. this is the weight under which the CT curl of a
     /// contravariant face component telescopes; `ct_face_weight` gives the weight for the storage
     /// basis the spacetime evolves.
     #[inline]
@@ -506,7 +506,7 @@ where
 
     /// inertial (velocity-dependent) part of geometric momentum source.
     /// pressure part must be computed separately from discrete face areas:
-    ///   S_pressure[i] = p * (A^i_R - A^i_L) / V
+    ///   `S_pressure[i]` = p * (A^i_R - A^i_L) / V
     #[inline]
     pub fn momentum_source_inertial(
         &self,

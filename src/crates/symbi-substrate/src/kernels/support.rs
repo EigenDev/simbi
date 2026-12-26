@@ -200,7 +200,7 @@ pub fn axis_oop_sign<const D: usize>(
 /// the azimuth takes the half-turn with its component reversed, in plane or out of it.
 ///
 /// when `map_type[ax] == 0` the axis is passthrough; the kernel must
-/// interpret that as "leave coord[ax] alone."
+/// interpret that as "leave `coord[ax]` alone."
 #[derive(Clone, Debug)]
 pub struct GhostMapParams<const D: usize> {
     pub map_type: [f64; D],

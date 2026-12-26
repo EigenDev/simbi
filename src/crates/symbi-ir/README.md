@@ -17,8 +17,12 @@ External compiler calls are handled by `symbi-xpu`.
 `gv.rs` defines `Gv`, a `Scalar` implementation whose arithmetic records graph
 nodes. Running the generic physics with `S = Gv` builds the graph.
 
-Then try `graph.rs` for the data structure, `passes/scalarize.rs` for lowering,
-and `backends/` for code generation.
+[Graph](src/graph.rs) owns the nodes and their types. Follow an arithmetic
+expression from [element-wise construction](src/graph/elementwise.rs) into
+[scalar lowering](src/passes/scalarize.rs). [Kernel lowering](src/passes/scalarize/kernel.rs)
+selects the nodes reachable from the requested outputs. The resulting
+[expressions](src/passes/scalarize/expressions.rs) and
+[statements](src/passes/scalarize/statements.rs) feed the backends.
 
 ## Notes
 

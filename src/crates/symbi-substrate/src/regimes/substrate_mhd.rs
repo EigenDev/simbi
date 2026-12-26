@@ -198,7 +198,7 @@ pub struct MhdSubstrateKernelSet<R, Mem: MemorySpace, Sc: Scalar + OrderedNumeri
     /// name panics at the resolver instead of silently receiving the other physics.
     pub eos_param: crate::regimes::substrate_kernels::EosParam,
     pub cfl_number: f64,
-    /// theta-MC limiter compression in [1,2]: 1 = minmod, 2 = monotonized-central.
+    /// theta-MC limiter compression in `[1,2]`: 1 = minmod, 2 = monotonized-central.
     pub theta: f64,
     pub cfl_scratch: Field<Sc, D, Mem>,
     /// the joint constraint blend and the index of the member that bound it, written by the
@@ -504,7 +504,7 @@ where
         Ok(self)
     }
 
-    /// set the theta-MC limiter compression in [1,2] (1 = minmod, 2 = monotonized-central). fluent.
+    /// set the theta-MC limiter compression in `[1,2]` (1 = minmod, 2 = monotonized-central). fluent.
     pub fn theta(mut self, theta: f64) -> Self {
         self.theta = theta;
         self
