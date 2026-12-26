@@ -131,7 +131,7 @@ use symbi_sim::run_diagnostics::MarchHalt;
 use symbi_sim::step_transaction::{RootAttempt, StepHalt, take_local_step};
 use symbi_sim::driver::{
     Publication, advance_clock, advance_state_clock, book_horizon_receipt, evolve_bodies, local_timestep, march_local,
-    horizon_partial_of, horizon_request, needs_step_snapshot, prof, stage_time_fractions,
+    PlannedStage, StageStorage, StepPlan, bind_stage_motion, horizon_partial_of, horizon_request, prof,
 };
 use symbi_sim::hydro_ops::scan_c2p_errors;
 use symbi_sim::stage::{HookPoint, StageArgs, fold_stage};
@@ -3694,8 +3694,7 @@ where
             )
             .unwrap_or_else(|detail| panic!("ito transport initialization: {detail}"));
         }
-        let stages = self.levels[level].state.timestepping.stages();
-        if needs_step_snapshot(stages) {
+        if self.step_plan(level).needs_step_snapshot() {
             let l = &self.levels[level];
             prof("snapshot", || l.kernels.snapshot(&l.state));
         }
@@ -3725,14 +3724,16 @@ where
     /// tracer interface ledger's length as the stage opened, ahead of the transfers this
     /// stage's flux sampling appended, which the correction half's tail applies.
     pub fn level_stage_through_mark(&mut self, level: usize, ii: usize, dt: f64, alpha0: f64) -> StageMark {
-        self.bind_stage_motion(level, ii, dt);
+        let stage = self.step_plan(level).stage(ii, dt);
+        let state = &mut self.levels[level].state;
+        let a_n = state.motion_at_step_entry.a;
+        bind_stage_motion(state, stage, a_n);
         let receipt_start = (level > 0)
             .then(|| self.tracer_interface_ledgers[level - 1].borrow().len())
             .unwrap_or(0);
-        let args = self.stage_args(level, ii, dt);
-        let mut hook = self.stage_hook(level, ii, dt, alpha0);
+        let mut hook = self.stage_hook(level, stage, alpha0);
         let l = &self.levels[level];
-        let troubled = symbi_sim::stage::fold_stage_through_mark(&l.state, &l.kernels, args, &mut hook);
+        let troubled = symbi_sim::stage::fold_stage_through_mark(&l.state, &l.kernels, stage.args, &mut hook);
         StageMark { troubled, receipt_start }
     }
 
@@ -3749,13 +3750,12 @@ where
         receipt_start: usize,
     ) -> bool {
         let has_coarser = level > 0;
-        let stages = self.levels[level].state.timestepping.stages();
-        let (a0, ac) = stages[ii];
-        let args = self.stage_args(level, ii, dt);
+        let stage = self.step_plan(level).stage(ii, dt);
+        let StageArgs { a0, ac, .. } = stage.args;
         let outcome = {
-            let mut hook = self.stage_hook(level, ii, dt, alpha0);
+            let mut hook = self.stage_hook(level, stage, alpha0);
             let l = &self.levels[level];
-            symbi_sim::stage::fold_stage_from_correction(&l.state, &l.kernels, args, cut_trouble, &mut hook)
+            symbi_sim::stage::fold_stage_from_correction(&l.state, &l.kernels, stage.args, cut_trouble, &mut hook)
         };
         if outcome == symbi_sim::stage::StageOutcome::RetryStep {
             return true;
@@ -3894,16 +3894,8 @@ where
         }
     }
 
-    /// the fold's arguments for stage `ii` of `level`
-    /// bind the level's mesh motion to stage `ii`'s entry time: the traced law's a(t), or the
-    /// linear advance from the step entry. a static mesh is left as it is.
-    fn bind_stage_motion(&mut self, level: usize, ii: usize, dt: f64) {
-        let state = &mut self.levels[level].state;
-        let entry = symbi_sim::driver::stage_schedule(state.timestepping.stages())[ii].entry;
-        let t_entry = state.time + entry * dt;
-        let law_value = state.motion_law.as_ref().map(|law| (law.a_at(t_entry), law.adot_at(t_entry)));
-        let a_n = state.motion_at_step_entry.a;
-        symbi_sim::driver::set_stage_motion(&mut state.motion, law_value, dt, a_n, entry);
+    fn step_plan(&self, level: usize) -> StepPlan<'static> {
+        StepPlan::new(self.levels[level].state.timestepping.stages(), StageStorage::ReuseStepEntry)
     }
 
     /// the stages moved the scale factor; the step tail starts from the step-entry value, as on
@@ -3913,33 +3905,16 @@ where
         state.motion.a = state.motion_at_step_entry.a;
     }
 
-    fn stage_args(&self, level: usize, ii: usize, dt: f64) -> StageArgs {
-        let stages = self.levels[level].state.timestepping.stages();
-        let (a0, ac) = stages[ii];
-        StageArgs {
-            dt,
-            a0,
-            ac,
-            stage: ii,
-            n_stages: stages.len(),
-            injection_weight: symbi_sim::driver::downstream_injection_weight(stages, ii),
-            allow_elision: true,
-            exit_fraction: symbi_sim::driver::stage_exit_fraction(stages, ii),
-        }
-    }
-
     /// the phase sequence comes from the shared table (symbi-sim::stage); this driver
     /// contributes two structural interleaves through the hook points: flux-register sampling
     /// (on the high-order fluxes, before a fofc splice) and the coarse-fine ghost
     /// re-prolongation. everything the hooks touch is reached by shared reference (the
     /// registers and field writes go through interior mutability), so the fold's borrow of the
     /// level state stays compatible.
-    fn stage_hook(&self, level: usize, ii: usize, dt: f64, alpha0: f64) -> impl FnMut(HookPoint) + '_ {
+    fn stage_hook(&self, level: usize, stage: PlannedStage, alpha0: f64) -> impl FnMut(HookPoint) + '_ {
         let has_coarser = level > 0;
-        let stages = self.levels[level].state.timestepping.stages();
-        let weights = flux_weights(stages);
-        let stage_time = stage_time_fractions(stages);
-        let (_a0, ac) = stages[ii];
+        let StageArgs { dt, ac, stage: ii, exit_fraction, .. } = stage.args;
+        let weight = stage.flux_weight;
         let this = self;
         let l = &this.levels[level];
         move |hp: HookPoint| match hp {
@@ -3962,11 +3937,11 @@ where
                                     &l.state.fields.flux,
                                     &l.state.geom.dx,
                                     dd,
-                                    weights[ii] * dt,
+                                    weight * dt,
                                 );
                                 if let Some(m) = l.state.fields.mhd.as_ref() {
                                     if DOF > NDIM {
-                                        reg.accumulate_coarse_uniform_oop(&m.bflux, &l.state.geom.dx, dd, weights[ii] * dt);
+                                        reg.accumulate_coarse_uniform_oop(&m.bflux, &l.state.geom.dx, dd, weight * dt);
                                     }
                                 }
                                 if let Some(feq) = l.flux_eq.as_ref() {
@@ -3974,7 +3949,7 @@ where
                                         feq,
                                         &l.state.geom.dx,
                                         dd,
-                                        -weights[ii] * dt,
+                                        -weight * dt,
                                     );
                                 }
                             }
@@ -3988,10 +3963,10 @@ where
                                     &l.state.fields.flux,
                                     &geo,
                                     dd,
-                                    weights[ii] * dt,
+                                    weight * dt,
                                 );
                                 if let Some(feq) = l.flux_eq.as_ref() {
-                                    reg.accumulate_coarse(feq, &geo, dd, -weights[ii] * dt);
+                                    reg.accumulate_coarse(feq, &geo, dd, -weight * dt);
                                 }
                             }
                         }
@@ -4004,11 +3979,11 @@ where
                                     &l.state.fields.flux,
                                     &l.state.geom.dx,
                                     dd,
-                                    weights[ii] * dt,
+                                    weight * dt,
                                 );
                                 if let Some(m) = l.state.fields.mhd.as_ref() {
                                     if DOF > NDIM {
-                                        reg.accumulate_fine_uniform_oop(&m.bflux, &l.state.geom.dx, dd, weights[ii] * dt);
+                                        reg.accumulate_fine_uniform_oop(&m.bflux, &l.state.geom.dx, dd, weight * dt);
                                     }
                                 }
                                 if let Some(feq) = l.flux_eq.as_ref() {
@@ -4016,7 +3991,7 @@ where
                                         feq,
                                         &l.state.geom.dx,
                                         dd,
-                                        -weights[ii] * dt,
+                                        -weight * dt,
                                     );
                                 }
                             }
@@ -4027,11 +4002,11 @@ where
                                     &l.state.fields.flux,
                                     &geo,
                                     dd,
-                                    weights[ii] * dt,
+                                    weight * dt,
                                     RATIO,
                                 );
                                 if let Some(feq) = l.flux_eq.as_ref() {
-                                    reg.accumulate_fine(feq, &geo, dd, -weights[ii] * dt, RATIO);
+                                    reg.accumulate_fine(feq, &geo, dd, -weight * dt, RATIO);
                                 }
                             }
                         }
@@ -4042,7 +4017,7 @@ where
                                 &this.tracer_interfaces[level - 1],
                                 &l.state.fields.flux,
                                 &geometry,
-                                weights[ii] * dt,
+                                weight * dt,
                             );
                             this.tracer_interface_ledgers[level - 1]
                                 .borrow_mut()
@@ -4110,7 +4085,7 @@ where
                 // the state entering the next stage before the physical fill
                 // reads corners.
                 if has_coarser {
-                    this.prolong_cf(level, alpha0 + stage_time[ii] / RATIO as f64);
+                    this.prolong_cf(level, alpha0 + exit_fraction / RATIO as f64);
                 }
             }
             HookPoint::AfterGhostFill => {
@@ -5323,16 +5298,7 @@ where
             let outcome = fold_stage(
                 &level.state,
                 &level.kernels,
-                StageArgs {
-                    dt: probe_dt,
-                    a0: 0.0,
-                    ac: 1.0,
-                    stage: 0,
-                    n_stages: 1,
-                    injection_weight: 1.0,
-                    allow_elision: false,
-                    exit_fraction: 1.0,
-                },
+                StageArgs::equilibrium_probe(probe_dt),
                 &mut |_hp: HookPoint| {},
             );
             level.kernels.set_freeze_streak(streak);
@@ -5806,24 +5772,6 @@ fn for_each_child<const D: usize>(c: [isize; D], ratio: usize, mut f: impl FnMut
         }
         f(child);
     }
-}
-
-/// the per-stage effective flux weights of an ssp scheme: stage i's operator
-/// enters the step total with `ac_i * prod_{k>i} ac_k` (each later convex
-/// combine rescales the accumulated state by its ac). euler -> [1]; rk2 ->
-/// [1/2, 1/2]; rk3 -> [1/6, 1/6, 2/3]. the weights sum to 1; the register
-/// accumulates `weight * dt * F * A` so refluxing matches the actual flux the
-/// scheme pushed through each face.
-fn flux_weights(stages: &[(f64, f64)]) -> Vec<f64> {
-    (0..stages.len())
-        .map(|ii| {
-            let mut w = stages[ii].1;
-            for kk in ii + 1..stages.len() {
-                w *= stages[kk].1;
-            }
-            w
-        })
-        .collect()
 }
 
 /// is this level on a uniform cartesian grid — the flux register's kernel

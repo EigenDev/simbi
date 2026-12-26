@@ -26,7 +26,7 @@ pub use crate::sim::substrate_seam::KernelSet;
 // re-exported at the `sim::evolve::` path for the bench examples.
 use crate::sim::driver::{
     Publication, advance_state_clock, book_horizon_receipt, evolve_bodies, horizon_request,
-    local_timestep, march_local, needs_step_snapshot, prof, set_stage_motion, stage_schedule,
+    StageStorage, StepPlan, bind_stage_motion, local_timestep, march_local, prof,
 };
 use symbi_sim::step_transaction::{RootAttempt, take_local_step, take_root_step_report};
 use symbi_sim::timestep_record::{
@@ -663,7 +663,7 @@ where
 
 // the stage table + fold live in symbi-sim::stage (the sequence every
 // driver folds); this driver keeps only per-step scaffolding.
-use symbi_sim::stage::{StageArgs, fold_stage};
+use symbi_sim::stage::fold_stage;
 
 fn step<R, const D: usize, const DOF: usize, M, E, S, Mem>(
     sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
@@ -677,15 +677,14 @@ where
     S: ExecutionSpace,
     Mem: MemoryStorage,
 {
-    let stages = sim.timestepping.stages();
-    let n = stages.len();
+    let plan = StepPlan::new(sim.timestepping.stages(), StageStorage::ReuseStepEntry);
     // snapshot u^n once for multi-stage schemes (RK2/RK3 corrector reads it with a0>0).
     // forward-Euler (n=1, a0=0) reads u_n only at zero weight, so the snapshot
     // write is pure bandwidth waste. RMHD additionally saves bcell -> bcell_n for the
     // CT magnetic-energy correction in the corrector — same logic applies (Euler skips
     // the corrector and the bcell_n read entirely). regime kernel-sets stay branch-free
     // internally; the evolve loop is the single place to gate this.
-    if needs_step_snapshot(stages) {
+    if plan.needs_step_snapshot() {
         prof("snapshot", || k.snapshot(sim));
     }
     if sim.has_tracers() {
@@ -705,14 +704,9 @@ where
     let motion_n = sim.motion;
     let a_n = motion_n.a;
     let mut injection_ledger = std::collections::BTreeMap::new();
-    for stage in stage_schedule(stages) {
-        let t_entry = sim.time + stage.entry * sim.dt;
-        let law_value = sim
-            .motion_law
-            .as_ref()
-            .map(|law| (law.a_at(t_entry), law.adot_at(t_entry)));
-        let dt = sim.dt;
-        set_stage_motion(&mut sim.motion, law_value, dt, a_n, stage.entry);
+    for planned in plan.stages(sim.dt) {
+        let stage = planned.spec();
+        bind_stage_motion(sim, planned, a_n);
         // fold the stage pipeline. each phase's semantics, in execution order:
         //  - snapshot_stage: cons captured before godunov overwrites it, so the additive source pass
         //    evaluates S at the stage input (the state the fused stage uses).
@@ -729,19 +723,7 @@ where
         let outcome = fold_stage(
             &*sim,
             k,
-            StageArgs {
-                dt: sim.dt,
-                a0: stage.a0,
-                ac: stage.ac,
-                stage: stage.index,
-                n_stages: n,
-                injection_weight: symbi_sim::driver::downstream_injection_weight(
-                    stages,
-                    stage.index,
-                ),
-                allow_elision: true,
-                exit_fraction: symbi_sim::driver::stage_exit_fraction(stages, stage.index),
-            },
+            planned.args,
             &mut |_| {},
         );
         if outcome == symbi_sim::stage::StageOutcome::RetryStep {

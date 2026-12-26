@@ -65,21 +65,10 @@ pub fn retry_timestep(dt: f64, time: f64) -> symbi_xpu::Result<f64> {
         .map_err(|detail| symbi_xpu::XpuError { operation: "evolve", code: -1, detail })
 }
 
-/// a multistage SSP scheme needs the step-entry state for later convex blends.
-pub fn needs_step_snapshot(stages: &[(f64, f64)]) -> bool {
-    stages.len() > 1
-}
-
-/// the downstream shu-osher propagation weight of stage `stage`'s output: the
-/// product of the convex coefficients `ac` of every later stage. each later
-/// combine `a0*u_n + ac*(u_prev + dt L)` folds the previous state in with
-/// weight `ac` and the flux divergence telescopes over the interior, so a
-/// conserved-quantity delta added to a stage's output reaches the accepted
-/// step total scaled by exactly this factor. euler -> [1]; rk2 -> [1/2, 1];
-/// rk3 -> [1/6, 2/3, 1].
-pub fn downstream_injection_weight(stages: &[(f64, f64)], stage: usize) -> f64 {
-    stages[stage + 1..].iter().map(|&(_a0, ac)| ac).product()
-}
+pub use symbi_march::step::{
+    PlannedStage, StageSpec, StageStorage, StepPlan, downstream_injection_weight,
+    needs_step_snapshot, stage_exit_fraction, stage_schedule, stage_tag, stage_time_fractions,
+};
 
 // env-gated per-phase profiler (SYMBI_PROFILE=1). accumulates main-thread wall
 // time per phase; each kernel call returns when its rayon par_iter joins, so
@@ -271,49 +260,16 @@ pub fn report_halo_scratch_allocated_peak() -> usize {
     HALO_SCRATCH_ALLOCATED_PEAK.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// `c_{k+1} = ac*(c_k + 1)` — euler -> [1]; rk2 -> [1, 1]; rk3 -> [1, 1/2, 1].
-/// consumers: the refinement coarse-fine ghost time interpolation (stage k+1
-/// reconstructs from that state) and the mesh-motion stage clock (a stage's
-/// entry time is the previous stage's exit).
-pub fn stage_time_fractions(stages: &[(f64, f64)]) -> Vec<f64> {
-    let mut c = 0.0;
-    stages
-        .iter()
-        .map(|&(_a0, ac)| {
-            c = ac * (c + 1.0);
-            c
-        })
-        .collect()
-}
-
-/// the time fraction of the step at which stage `stage`'s output state stands: the entry of the
-/// next stage, and the end of the step for the last
-pub fn stage_exit_fraction(stages: &[(f64, f64)], stage: usize) -> f64 {
-    if stage + 1 == stages.len() { 1.0 } else { stage_time_fractions(stages)[stage] }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct StageSpec {
-    pub index: usize,
-    pub a0: f64,
-    pub ac: f64,
-    pub entry: f64,
-}
-
-/// build the canonical stage schedule, including the physical time fraction
-/// at which each stage reads its input state.
-pub fn stage_schedule(stages: &[(f64, f64)]) -> Vec<StageSpec> {
-    let exits = stage_time_fractions(stages);
-    stages
-        .iter()
-        .enumerate()
-        .map(|(ii, &(a0, ac))| StageSpec {
-            index: ii,
-            a0,
-            ac,
-            entry: if ii == 0 { 0.0 } else { exits[ii - 1] },
-        })
-        .collect()
+/// sample the mesh law at the input clock of this stage, using the step's initial scale.
+pub fn bind_stage_motion<const D: usize, const DOF: usize, M: MemoryStorage>(
+    store: &mut FieldStore<D, DOF, M>,
+    stage: PlannedStage,
+    a_n: f64,
+) {
+    let dt = stage.args.dt;
+    let time = store.time + stage.entry * dt;
+    let law_value = store.motion_law.as_ref().map(|law| (law.a_at(time), law.adot_at(time)));
+    set_stage_motion(&mut store.motion, law_value, dt, a_n, stage.entry);
 }
 
 /// set mesh motion to the stage-entry clock shared by every topology.
@@ -465,22 +421,6 @@ pub fn book_horizon_receipt<const D: usize, const DOF: usize, Mem>(
         return;
     };
     immersed.bodies.get_mut(index).book_shell_receipt(mdot, edot, dt);
-}
-
-/// map a stage index to the `post_godunov` semantic tag that the constrained-transport hook
-/// consumes: 0 = single (forward-Euler), 1 = predictor (saves E_n / bcell_n), 2 = corrector
-/// (time-averages the EMF). a >2-stage scheme's interior stages get tag 3 — a no-op for hydro,
-/// and rejected by the RMHD CT hook (SSP-RK3 + constrained transport is unimplemented).
-pub fn stage_tag(ii: usize, n: usize) -> u8 {
-    if n == 1 {
-        0
-    } else if ii == 0 {
-        1
-    } else if ii == n - 1 {
-        2
-    } else {
-        3
-    }
 }
 
 /// per-step immersed-body bookkeeping: consolidate the feedback diagnostics (force / torque /

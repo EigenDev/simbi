@@ -33,7 +33,7 @@
 // =============================================================================
 use std::ops::ControlFlow;
 
-use crate::sim::driver::{Publication, local_timestep, march_local, needs_step_snapshot, prof, stage_schedule};
+use crate::sim::driver::{Publication, StageStorage, StepPlan, local_timestep, march_local, prof};
 use crate::sim::state::*;
 use crate::sim::substrate_seam::KernelSet;
 use symbi_algebra::OrderedNumeric;
@@ -43,7 +43,6 @@ use symbi_hydro::eos::Eos;
 use symbi_hydro::regime::Regime;
 use symbi_sim::decomp::{HaloTransport, LocalCopy, Schedule, Tallied, refresh_halos, tile_stage};
 use symbi_sim::run_diagnostics::{MarchHalt, RunDiagnostics};
-use symbi_sim::stage::StageArgs;
 use symbi_sim::step_transaction::{RootAttempt, take_local_step};
 use symbi_xpu::{ExecutionSpace, MemorySpace, MemoryStorage};
 
@@ -194,26 +193,16 @@ where
     /// when one asked for the step to be retried
     fn stages(&mut self) -> bool {
         let stores = stores_of(self.sims);
-        let table = self.sims[0].timestepping.stages();
+        let storage = if stores.len() == 1 { StageStorage::ReuseStepEntry } else { StageStorage::Separate };
+        let plan = StepPlan::new(self.sims[0].timestepping.stages(), storage);
         // the step-entry state a later stage combines with: one copy a step of a multi-stage scheme
-        if needs_step_snapshot(table) {
+        if plan.needs_step_snapshot() {
             for (tile, store) in stores.iter().enumerate() {
                 symbi_xpu::with_device(self.devices[tile], || prof("snapshot", || self.kernels[tile].snapshot(store)));
             }
         }
-        for stage in stage_schedule(table) {
-            let args = StageArgs {
-                dt: self.sims[0].dt,
-                a0: stage.a0,
-                ac: stage.ac,
-                stage: stage.index,
-                n_stages: table.len(),
-                injection_weight: symbi_sim::driver::downstream_injection_weight(table, stage.index),
-                // one store aliases its stage input to its step entry; tiles keep the copy
-                allow_elision: stores.len() == 1,
-                exit_fraction: symbi_sim::driver::stage_exit_fraction(table, stage.index),
-            };
-            let agreed = tile_stage(&stores, self.kernels, self.schedule, self.devices, self.transport, &mut |_, _, _, _| {}, args, self.axis_rings);
+        for stage in plan.stages(self.sims[0].dt) {
+            let agreed = tile_stage(&stores, self.kernels, self.schedule, self.devices, self.transport, &mut |_, _, _, _| {}, stage.args, self.axis_rings);
             if agreed.retry {
                 return false;
             }

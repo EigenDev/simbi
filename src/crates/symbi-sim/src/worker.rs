@@ -28,7 +28,7 @@
 use crate::atlas::{AuditAt, ExchangePoint, TileId};
 use crate::decomp::{HaloTransport, plan_fields};
 use crate::driver::{
-    advance_clock, advance_state_clock, downstream_injection_weight, needs_step_snapshot, stage_schedule,
+    StageStorage, StepPlan, advance_clock, advance_state_clock, bind_stage_motion,
 };
 use crate::plan_exchange::{AuditCost, AuditError, HeldFields, PlanExchange, StagingFault, TileFields};
 use crate::stage::{
@@ -944,16 +944,7 @@ where
     }
     // the caller anchors the primed target before the fluxes are evaluated
     let dt = dt_of(fabric)?;
-    let args = crate::stage::StageArgs {
-        dt,
-        a0: 0.0,
-        ac: 1.0,
-        stage: 0,
-        n_stages: 1,
-        injection_weight: 1.0,
-        allow_elision: false,
-        exit_fraction: 1.0,
-    };
+    let args = crate::stage::StageArgs::equilibrium_probe(dt);
     let mut troubled = 0u64;
     for k in 0..stores.len() {
         troubled += with_device(dev(k), || fold_stage_through_mark(stores[k], kernels[k], args, &mut |_| {}));
@@ -1877,9 +1868,7 @@ where
     stage_hook: &'a mut crate::decomp::TileStageHook<'h, D, DOF, M>,
     timing: &'a mut WorkerTiming,
     report: &'a mut WorkerReport,
-    schedule: &'a [crate::driver::StageSpec],
-    stages: &'a [(f64, f64)],
-    multistage: bool,
+    step: StepPlan<'a>,
     has_axis_rings: bool,
     has_tracers: bool,
     has_continuous: bool,
@@ -1917,7 +1906,7 @@ where
     fn stages(&mut self, dt: f64) -> Result<bool, WorkerError> {
         let (tiles, kernels, devices, exchange, transport, cfg) =
             (self.tiles, self.kernels, self.devices, self.exchange, self.transport, self.cfg);
-        let (schedule, stages, tracer_layouts) = (self.schedule, self.stages, self.tracer_layouts);
+        let tracer_layouts = self.tracer_layouts;
         let (has_axis_rings, has_tracers, has_continuous) = (self.has_axis_rings, self.has_tracers, self.has_continuous);
         let (n_cells, ring_len, excise_passes, iter, attempt) = (self.n_cells, self.ring_len, self.excise_passes, self.iter, self.attempt);
         let a_n = &self.a_n;
@@ -1938,18 +1927,15 @@ where
         self.injection_ledgers = vec![std::collections::BTreeMap::new(); n];
         let injection_ledgers = &mut self.injection_ledgers;
         let mut rejected = false;
-        for stage in schedule {
-            for (k, s) in stores.iter_mut().enumerate() {
-                let t_entry = s.time + stage.entry * dt;
-                let law_value = s.motion_law.as_ref().map(|law| (law.a_at(t_entry), law.adot_at(t_entry)));
-                crate::driver::set_stage_motion(&mut s.motion, law_value, dt, a_n[k], stage.entry);
+        for planned in self.step.stages(dt) {
+            let stage = planned.spec();
+            for (kk, store) in stores.iter_mut().enumerate() {
+                bind_stage_motion(store, planned, a_n[kk]);
             }
             let sh = shared!();
             // the stage under the run's hook
             let retry = root_stage(
-                *stage,
-                dt,
-                stages,
+                planned.args,
                 &sh,
                 kernels,
                 tiles,
@@ -1994,7 +1980,7 @@ where
                 attempt,
                 stage: stage.index as u8,
             };
-            crate::stage_tail::flat_stage_tail(&mut tail, stage)?;
+            crate::stage_tail::flat_stage_tail(&mut tail, &stage)?;
         }
         Ok(!rejected)
     }
@@ -2085,7 +2071,7 @@ where
         if !self.slip_midpoint(half, 0)? {
             return Ok(false);
         }
-        if self.multistage {
+        if self.step.needs_step_snapshot() {
             let (tiles, devices, kernels) = (self.tiles, self.devices, self.kernels);
             for (k, store) in self.stores.iter().enumerate() {
                 with_device(devices[tiles[k].0 as usize], || kernels[k].snapshot(&**store));
@@ -2126,7 +2112,7 @@ where
             let entry = self.stores.iter().map(|s| crate::tracers::TileTracerSnapshot::of(&**s)).collect::<Result<Vec<_>, _>>();
             self.tracer_entry = Some(entry.map_err(|e| fail(self.fabric, WorkerError::Numerics(format!("tracer retry snapshot: {e}"))))?);
         }
-        capture_fields(self.tiles, &*self.stores, self.kernels, self.devices, restorable, self.multistage);
+        capture_fields(self.tiles, &*self.stores, self.kernels, self.devices, restorable, self.step.needs_step_snapshot());
         for s in self.stores.iter_mut() {
             s.dt = dt;
             if self.has_tracers {
@@ -2314,9 +2300,7 @@ where
 /// the stage rejected the step
 #[allow(clippy::too_many_arguments)]
 fn root_stage<const D: usize, const DOF: usize, M, Sc, K, T, L>(
-    stage: crate::driver::StageSpec,
-    dt: f64,
-    stages: &[(f64, f64)],
+    args: StageArgs,
     stores: &[&FieldStore<D, DOF, M, Sc>],
     kernels: &[&K],
     tiles: &[TileId],
@@ -2340,20 +2324,10 @@ where
     T: HaloTransport<Sc>,
     L: Link,
 {
-    let args = StageArgs {
-        dt,
-        a0: stage.a0,
-        ac: stage.ac,
-        stage: stage.index,
-        n_stages: stages.len(),
-        injection_weight: downstream_injection_weight(stages, stage.index),
-        allow_elision: false,
-        exit_fraction: crate::driver::stage_exit_fraction(stages, stage.index),
-    };
     let injected = cfg
         .injection
         .trouble_at
-        .filter(|&(at_step, at_stage, _)| attempt == 0 && (at_step, at_stage) == (iter, stage.index))
+        .filter(|&(at_step, at_stage, _)| attempt == 0 && (at_step, at_stage) == (iter, args.stage))
         .map(|(_, _, cell)| std::array::from_fn(|ax| cell[ax]));
     // the stage runs in two spans around the correction, every agreement one vote of this worker
     // for all of its tiles, so workers holding different numbers of tiles issue the same
@@ -2378,7 +2352,7 @@ where
         iter,
         attempt,
         injected,
-        forced: attempt == 0 && cfg.injection.reject_at.contains(&(iter, stage.index)),
+        forced: attempt == 0 && cfg.injection.reject_at.contains(&(iter, args.stage)),
         run,
         made_apart: Vec::new(),
     };
@@ -2769,8 +2743,7 @@ where
         let sh = shared_stores(stores);
         agree_axis_rings(&sh, exchange, fabric, deadline)?
     };
-    let multistage = needs_step_snapshot(stages);
-    let schedule = stage_schedule(stages);
+    let step = StepPlan::new(stages, StageStorage::Separate);
     // the discrete tracer population: every tile of a traced run carries one, its transport laid
     // over the whole grid from the tile's place in the plan
     let has_tracers = stores.iter().any(|s| s.tracers.is_some());
@@ -2928,9 +2901,7 @@ where
             stage_hook: &mut *stage_hook,
             timing,
             report,
-            schedule: &schedule,
-            stages,
-            multistage,
+            step,
             has_axis_rings,
             has_tracers,
             has_continuous,
@@ -3105,7 +3076,7 @@ where
     cfg: &'a WorkerConfig,
     timing: &'a mut WorkerTiming,
     report: &'a mut WorkerReport,
-    stages: &'a [(f64, f64)],
+    step: StepPlan<'a>,
     has_axis_rings: bool,
     n_cells: [usize; D],
     ring_len: u64,
@@ -3147,15 +3118,13 @@ where
 
     /// the stages of the root step across the workers. returns whether the step stands
     fn stages(&mut self, dt: f64) -> Result<bool, WorkerError> {
-        let (stages, iter, attempt) = (self.stages, self.iter, self.attempt);
-        for stage in stage_schedule(stages) {
+        let (iter, attempt) = (self.iter, self.attempt);
+        for stage in self.step.stages(dt) {
             let retry = {
                 let sh: Vec<&FieldStore<D, DOF, M, Sc>> = self.stores.iter().map(|s| &**s).collect();
                 // the stage under an empty hook
                 root_stage(
-                    stage,
-                    dt,
-                    stages,
+                    stage.args,
                     &sh,
                     self.kernels,
                     self.tiles,
@@ -3176,7 +3145,7 @@ where
             if retry {
                 return Ok(false);
             }
-            self.refresh(ExchangePoint::Stage(stage.index as u8), AuditAt::Stage(stage.index as u8))?;
+            self.refresh(ExchangePoint::Stage(stage.args.stage as u8), AuditAt::Stage(stage.args.stage as u8))?;
         }
         Ok(true)
     }
@@ -3198,7 +3167,7 @@ where
 
     fn capture(&mut self, dt: f64, restorable: bool) -> Result<(), WorkerError> {
         self.restorable = restorable;
-        capture_fields(self.tiles, &*self.stores, self.kernels, self.devices, restorable, needs_step_snapshot(self.stages));
+        capture_fields(self.tiles, &*self.stores, self.kernels, self.devices, restorable, self.step.needs_step_snapshot());
         for s in self.stores.iter_mut() {
             s.dt = dt;
         }
@@ -3377,7 +3346,7 @@ where
             cfg,
             timing,
             report,
-            stages,
+            step: StepPlan::new(stages, StageStorage::Separate),
             has_axis_rings,
             n_cells,
             ring_len,

@@ -92,28 +92,7 @@ pub enum HookPoint {
     BeforeC2p,
 }
 
-#[derive(Clone, Copy)]
-pub struct StageArgs {
-    pub dt: f64,
-    pub a0: f64,
-    pub ac: f64,
-    /// zero-based stage index and the scheme's stage count.
-    pub stage: usize,
-    pub n_stages: usize,
-    /// the downstream shu-osher propagation weight of this stage's output —
-    /// `driver::downstream_injection_weight(stages, stage)` on the same table
-    /// that supplied `(a0, ac)`. a conserved delta a fallback injects into
-    /// this stage's output reaches the accepted step scaled by this factor.
-    pub injection_weight: f64,
-    /// whether this driver may elide the stage-0 stage-input copy (the
-    /// per-step snapshot already holds it). the decomposed loop passes false —
-    /// it never tracks the alias.
-    pub allow_elision: bool,
-    /// the time fraction of the step this stage's output stands at
-    /// (`driver::stage_exit_fraction`): the ghost refill that closes the stage evaluates a
-    /// time-dependent boundary there.
-    pub exit_fraction: f64,
-}
+pub use symbi_march::step::StageArgs;
 
 /// the freeze count of one level that a tiled march agrees after every correction pass, so the FOFC
 /// halt reads the level-wide streak a single grid reads: the consecutive substages that ended with a
@@ -672,9 +651,7 @@ where
         .expect("the unrecoverable-cell slots")
         .iter()
         .any(|&(iteration, stage, _, _)| (iteration, stage) == (sim.iteration, args.stage));
-    let stage_input_is_un = args.stage == 0
-        && args.n_stages > 1
-        && args.allow_elision
+    let stage_input_is_un = args.can_reuse_step_entry()
         && !unrecoverable_armed
         && sim
             .workspace

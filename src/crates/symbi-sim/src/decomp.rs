@@ -2852,16 +2852,7 @@ where
     T: HaloTransport,
 {
     let n = tiles.len();
-    let args = crate::stage::StageArgs {
-        dt,
-        a0: 0.0,
-        ac: 1.0,
-        stage: 0,
-        n_stages: 1,
-        injection_weight: 1.0,
-        allow_elision: false,
-        exit_fraction: 1.0,
-    };
+    let args = crate::stage::StageArgs::equilibrium_probe(dt);
     let mut troubled = 0u64;
     for i in 0..n {
         troubled += symbi_xpu::with_device(devices[i], || {
@@ -3263,8 +3254,7 @@ where
     devices: &'a [i32],
     transport: &'a T,
     stage_hook: &'a mut TileStageHook<'h, D, DOF, M>,
-    stages: &'a [(f64, f64)],
-    multistage: bool,
+    step: crate::driver::StepPlan<'a>,
     has_axis_rings: bool,
     has_discrete_tracers: bool,
     has_continuous_tracers: bool,
@@ -3287,7 +3277,7 @@ where
 {
     /// the collective stages of the root step across the cuts. returns whether a tile rejected it
     fn stages(&mut self, dt: f64) -> bool {
-        let (stores, kernels, devices, transport, stages) = (&mut *self.stores, self.kernels, self.devices, self.transport, self.stages);
+        let (stores, kernels, devices, transport) = (&mut *self.stores, self.kernels, self.devices, self.transport);
         let (schedule, stage_hook) = (self.schedule, &mut *self.stage_hook);
         let (has_axis_rings, has_discrete_tracers, has_continuous_tracers) =
             (self.has_axis_rings, self.has_discrete_tracers, self.has_continuous_tracers);
@@ -3301,52 +3291,13 @@ where
         }
         let mut injection_ledgers = vec![std::collections::BTreeMap::new(); n];
         let mut retry = false;
-        for stage in crate::driver::stage_schedule(stages) {
-            for (i, s) in stores.iter_mut().enumerate() {
-                let t_entry = s.time + stage.entry * dt;
-                let law_value = s
-                    .motion_law
-                    .as_ref()
-                    .map(|law| (law.a_at(t_entry), law.adot_at(t_entry)));
-                crate::driver::set_stage_motion(
-                    &mut s.motion,
-                    law_value,
-                    dt,
-                    a_n[i],
-                    stage.entry,
-                );
+        for stage in self.step.stages(dt) {
+            for (ii, store) in stores.iter_mut().enumerate() {
+                crate::driver::bind_stage_motion(store, stage, a_n[ii]);
             }
             let sh = shared!();
-            // the stage tag is minted canonically inside the fold
-            // (stage_tag: euler = 0, rk2 = 1 then 2). a per-driver `sidx + 1`
-            // instead labels forward-euler as tag 1, which is the rk2-predictor
-            // identity — the shared fold makes that divergence unrepresentable.
-            // the full per-stage pipeline (stage.rs STAGE_PIPELINE), folded in two spans.
-            // wave_speeds / efield / post_godunov are the MHD constrained-transport hooks,
-            // no-op defaults for hydro + iso; snapshot_stage / source_apply are the additive
-            // source pass; body_source is the forward immersed-body pass, pointwise from
-            // the body's global position so each tile applies it to its own cells. this
-            // loop never elides the stage-input copy (no cross-tile alias tracking).
-            //
-            // the first span ends with every tile's troubled cells marked. a face on a cut
-            // takes the first-order flux when either cell sharing it is troubled, and those
-            // cells sit on different tiles, so the flags cross the cuts before any tile
-            // corrects, and a tile whose neighbor's trouble reached its cut ghosts corrects
-            // with a clean interior. a stage with no troubled cell anywhere moves nothing.
-            let args = crate::stage::StageArgs {
-                dt,
-                a0: stage.a0,
-                ac: stage.ac,
-                stage: stage.index,
-                n_stages: stages.len(),
-                injection_weight: crate::driver::downstream_injection_weight(
-                    stages,
-                    stage.index,
-                ),
-                allow_elision: false,
-                exit_fraction: crate::driver::stage_exit_fraction(stages, stage.index),
-            };
-            let agreed = tile_stage(&sh, kernels, schedule, devices, transport, &mut *stage_hook, args, has_axis_rings);
+            // a troubled cell marks both sides of a cut before either tile corrects its flux.
+            let agreed = tile_stage(&sh, kernels, schedule, devices, transport, &mut *stage_hook, stage.args, has_axis_rings);
             retry = agreed.retry;
             if retry {
                 break;
@@ -3362,7 +3313,7 @@ where
                 discrete: has_discrete_tracers,
                 continuous: has_continuous_tracers,
             };
-            let Ok::<_, std::convert::Infallible>(()) = crate::stage_tail::flat_stage_tail(&mut tail, &stage);
+            let Ok::<_, std::convert::Infallible>(()) = crate::stage_tail::flat_stage_tail(&mut tail, &stage.spec());
         }
         self.injection_ledgers = injection_ledgers;
         retry
@@ -3422,7 +3373,7 @@ where
             return true;
         }
         // H starts from the drained and slipped state: its stages combine against that state
-        if self.multistage {
+        if self.step.needs_step_snapshot() {
             for (ii, store) in self.stores.iter().enumerate() {
                 symbi_xpu::with_device(self.devices[ii], || self.kernels[ii].snapshot(&**store));
             }
@@ -3463,7 +3414,7 @@ where
             if restorable {
                 symbi_xpu::with_device(self.devices[ii], || kernel.snapshot_retry(store));
             }
-            if self.multistage {
+            if self.step.needs_step_snapshot() {
                 symbi_xpu::with_device(self.devices[ii], || kernel.snapshot(store));
             }
         }
@@ -3586,8 +3537,7 @@ where
     let transport = &Tallied(transport);
     let counts = schedule.counts();
     assert_cut_axes_declare_cuts(stores.iter().map(|s| &s.boundaries), counts);
-    let stages = ts.stages();
-    let multistage = crate::driver::needs_step_snapshot(stages);
+    let step = crate::driver::StepPlan::new(ts.stages(), crate::driver::StageStorage::Separate);
     let n = stores.len();
     debug_assert_eq!(n, kernels.len(), "stores/kernels length mismatch");
     debug_assert_eq!(n, devices.len(), "stores/devices length mismatch");
@@ -3745,8 +3695,7 @@ where
             devices,
             transport,
             stage_hook: &mut *stage_hook,
-            stages,
-            multistage,
+            step,
             has_axis_rings,
             has_discrete_tracers,
             has_continuous_tracers,

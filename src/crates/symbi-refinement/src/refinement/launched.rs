@@ -2280,16 +2280,7 @@ where
         let dt = f64::from_bits(fabric.collective(OpKind::Min, local.to_bits(), deadline).map_err(|e| fail(fabric, e.into()))?);
         // the probe's step per level, the timestep the single hierarchy's probe takes
         eprintln!("SIMBI equilibrium probe: level={ll} dt_bits={:016x}", dt.to_bits());
-        let args = StageArgs {
-            dt,
-            a0: 0.0,
-            ac: 1.0,
-            stage: 0,
-            n_stages: 1,
-            injection_weight: 1.0,
-            allow_elision: false,
-            exit_fraction: 1.0,
-        };
+        let args = StageArgs::equilibrium_probe(dt);
         let mut troubled = 0u64;
         for (r, &k) in ks.iter().enumerate() {
             let level = &tiles[k].levels[ll];
