@@ -19,19 +19,29 @@
 // =============================================================================
 
 mod afterglow;
+mod bodies;
+mod checkpoint;
 mod config;
 mod diagnostics_table;
+mod digest;
 mod kernels;
 mod parse;
+mod report;
 mod sources;
+mod tracers;
 
-use config::{BinaryCfg, BodyParams, BondedAssemblyParams, Config, FieldPrecision};
-use diagnostics_table::{BodyRow, DiagnosticsTable};
+use bodies::{admission, samples};
+use checkpoint::{
+    CheckpointCadence, CheckpointOutcome, checkpoint_name, checkpoint_status_tag, checkpoint_tag,
+    checkpoint_time_width, checkpoint_write_error, checkpoint_writers, metadata, restart,
+};
+use config::{BodyParams, Config, FieldPrecision};
 use kernels::{
     KernelSettings, LevelRole, build_theta, gas_kernels, ghost_width, host_eos, host_eos_in,
     iso_kernels, mhd_kernels,
 };
-use parse::{parse_config, sample_scale_factor, timestepping_from_str};
+use parse::{parse_config, sample_scale_factor};
+use report::{DecomposedReporter, KE_OVER_EINT_WARN};
 use sources::{lower_configured_censuses, lower_configured_sources, regime_spec_for, state_law_of};
 
 use symbi_seed::global_lin;
@@ -61,9 +71,8 @@ use symbi_hydro::isothermal::IsoNewtonian;
 use symbi_hydro::mhd_state::MhdPrimG;
 use symbi_hydro::regime::Regime;
 use symbi_hydro::state::PrimG;
-use symbi_ib::{Body, BodyCollection, BodyKind};
 use symbi_io::Metadata;
-use symbi_sim::checkpoint::{time_at_or_after, write_hierarchy_checkpoint};
+use symbi_sim::checkpoint::write_hierarchy_checkpoint;
 use symbi_sim::placement::{PlacedTile, WholeGrid};
 use symbi_sim::state::CtMethod;
 use symbi_sim::state::SimStateGeneric;
@@ -89,164 +98,6 @@ fn build_source_label() -> String {
     }
 }
 
-/// the public-boundary contract of a magnetic-slip body: exactly one magnetic coupling, a run the
-/// slip operator is built for (adiabatic Newtonian MHD on a cartesian grid, 3D or 2.5D), and a
-/// surface that removes mass, since the slip coefficient closes on that drain's timescale tau_rho.
-fn validate_magnetic_slip_bodies(
-    bodies: &[BodyParams],
-    regime: &str,
-    dims: usize,
-    coord_system: &str,
-    locally_isothermal: bool,
-) -> Result<(), String> {
-    const ACCRETION: u64 = 2;
-    for (idx, b) in bodies.iter().enumerate() {
-        if b.magnetic_slip.is_none() {
-            continue;
-        }
-        if b.magnetic_resistivity.is_some_and(|eta| eta > 0.0) {
-            return Err(format!(
-                "immersed body {idx} declares both a resistivity and the magnetic slip; a body \
-                 carries exactly one magnetic coupling"
-            ));
-        }
-        // the slip runs under two thermal closures: adiabatic Newtonian MHD, where the released
-        // magnetic energy heats the gas, and isothermal MHD, where the closure exports it to the
-        // cooling bath and the body books it. an adiabatic run flagged locally isothermal is
-        // neither and is refused.
-        let closure_ok = (regime == "nmhd" && !locally_isothermal) || regime == "imhd";
-        if !closure_ok {
-            return Err(format!(
-                "immersed body {idx}: the magnetic slip runs in adiabatic Newtonian MHD (regime \
-                 nmhd, not locally isothermal) or in isothermal MHD (regime imhd); this run is \
-                 regime {regime} (locally_isothermal {locally_isothermal})"
-            ));
-        }
-        if !(dims == 3 || dims == 2) || coord_system != "cartesian" {
-            return Err(format!(
-                "immersed body {idx}: the magnetic slip runs on a cartesian grid in 3D or in 2.5D \
-                 (an x-y grid with three vector components); this run is {}D {}",
-                dims, coord_system
-            ));
-        }
-        let drains = b.capability & ACCRETION != 0
-            && (b.torque_free_xi.is_some() || b.porosity.is_none_or(|p| p > 0.0));
-        if !drains {
-            return Err(format!(
-                "immersed body {idx}: the magnetic slip closes its coefficient on the sink's drain \
-                 time, so the body must remove mass (capability ACCRETION with a plain drain, a \
-                 torque-free drain, or porosity > 0)"
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// the public-boundary contract of a magnetized drain: a mass-removing body under any MHD regime
-/// relaxes each cell at its local Alfven rate through a kernel baked for the cartesian grid in 3D
-/// or 2.5D, so every other chart is refused here, before the grid exists.
-fn validate_magnetized_drain_bodies(
-    bodies: &[BodyParams],
-    regime: &str,
-    dims: usize,
-    coord_system: &str,
-) -> Result<(), String> {
-    const ACCRETION: u64 = 2;
-    if !regime.ends_with("mhd") {
-        return Ok(());
-    }
-    for (idx, b) in bodies.iter().enumerate() {
-        let drains = b.capability & ACCRETION != 0
-            && (b.torque_free_xi.is_some() || b.porosity.is_none_or(|p| p > 0.0));
-        if !drains {
-            continue;
-        }
-        if !(dims == 3 || dims == 2) || coord_system != "cartesian" {
-            return Err(format!(
-                "immersed body {idx}: a magnetized drain relaxes at its local Alfven rate on a \
-                 cartesian grid in 3D or in 2.5D (an x-y grid with three vector components); this \
-                 run is {dims}D {coord_system} under regime {regime}"
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// immersed bodies on a refined staggered-field hierarchy: adiabatic Newtonian MHD or isothermal
-/// MHD on a 3D or 2.5D cartesian grid, every body a drain (transparent, resistive, or magnetic-slip coupling) with
-/// no rigid surface. the hierarchy itself checks that each sink's operator support lies inside
-/// the finest level once the grid exists.
-fn validate_refined_mhd_bodies(
-    bodies: &[BodyParams],
-    regime: &str,
-    dims: usize,
-    coord_system: &str,
-    locally_isothermal: bool,
-) -> Result<(), String> {
-    const RIGID: u64 = 1 << 4;
-    let closure_ok = (regime == "nmhd" && !locally_isothermal) || regime == "imhd";
-    if !closure_ok {
-        return Err(format!(
-            "immersed bodies with refinement run in adiabatic Newtonian MHD (regime nmhd, not \
-             locally isothermal) or in isothermal MHD (regime imhd); this run is regime {regime} \
-             (locally_isothermal {locally_isothermal})"
-        ));
-    }
-    if !(dims == 3 || dims == 2) || coord_system != "cartesian" {
-        return Err(format!(
-            "immersed bodies with refinement in MHD run on a 3D or 2.5D cartesian grid; this run is \
-             {dims}D {coord_system}"
-        ));
-    }
-    for (idx, b) in bodies.iter().enumerate() {
-        if b.capability & RIGID != 0 {
-            return Err(format!(
-                "immersed body {idx} carries a rigid surface; a rigid body on a refined staggered \
-                 grid is refused (the wall would meet a coarse-fine face)"
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn validate_porous_body_overlaps(bodies: &[BodyParams]) -> Result<(), String> {
-    const ACCRETION: u64 = 2;
-    const RIGID: u64 = 1 << 4;
-    let mask_radius = |body: &BodyParams| {
-        if body.capability & ACCRETION != 0 {
-            body.accretion_radius
-        } else if body.capability & RIGID != 0 {
-            body.radius
-        } else {
-            0.0
-        }
-    };
-    for ii in 0..bodies.len() {
-        for jj in ii + 1..bodies.len() {
-            if bodies[ii].porosity.is_none() && bodies[jj].porosity.is_none() {
-                continue;
-            }
-            let radius_sum = mask_radius(&bodies[ii]) + mask_radius(&bodies[jj]);
-            if radius_sum <= 0.0 {
-                continue;
-            }
-            let distance_sq = (0..3)
-                .map(|axis| {
-                    let left = bodies[ii].position.get(axis).copied().unwrap_or(0.0);
-                    let right = bodies[jj].position.get(axis).copied().unwrap_or(0.0);
-                    (left - right) * (left - right)
-                })
-                .sum::<f64>();
-            if distance_sq < radius_sum * radius_sum {
-                return Err(format!(
-                    "porous immersed-body masks {ii} and {jj} overlap: sequential wall targets \
-                     are order-dependent; separate the masks or represent them as one CSG body"
-                ));
-            }
-        }
-    }
-    Ok(())
-}
 /// the passive-scalar generator as one flat cell-centered buffer in the prim order (None or an
 /// empty generator: an undyed run)
 fn drain_dye(chi_field: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<f64>> {
@@ -822,7 +673,7 @@ mod halt_summary_tests {
     // seven steps in
     #[test]
     fn a_halt_names_the_steps_of_this_run_and_the_iteration_of_the_series() {
-        let entry = super::halt_summary(super::segment_steps(120, 120), 120, 0.375, "no timestep", "run.chkpt.crashed.h5");
+        let entry = super::halt_summary(super::report::segment_steps(120, 120), 120, 0.375, "no timestep", "run.chkpt.crashed.h5");
         assert_eq!(entry, "crashed — 0 steps, t = 0.3750 — iteration 120 — no timestep · state run.chkpt.crashed.h5");
         let later = super::halt_summary(7, 120 + 7, 0.5, "the retry guard", "run.chkpt.crashed.h5");
         assert!(later.starts_with("crashed — 7 steps, t = 0.5000 — iteration 127 — the retry guard"), "{later}");
@@ -865,24 +716,6 @@ mod excision_scale_tests {
         let together = (lower.0.min(upper.0).min(unusable.0), lower.1.min(upper.1).min(unusable.1));
         assert_eq!(together, initial_excision_scales(&rows).unwrap());
         assert_eq!(together, (0.5, 0.25));
-    }
-
-    // a checkpoint's recorded pair is taken whole: both scales, each a positive finite number
-    #[test]
-    fn recorded_scales_are_taken_as_a_valid_pair_or_refused() {
-        use symbi_io::Attr;
-        let file = |entries: &[(&str, Attr)]| -> Vec<(String, Attr)> { entries.iter().map(|(key, value)| (key.to_string(), value.clone())).collect() };
-        let read = |entries: &[(&str, Attr)]| super::excision_scales_in("run.chkpt.h5", &file(entries));
-        assert_eq!(read(&[("solver", Attr::Str("hlle".into()))]), Ok(None));
-        assert_eq!(read(&[("excision_rho_scale", Attr::F64(1.5e-5)), ("excision_pre_scale", Attr::F64(4.0e-8))]), Ok(Some((1.5e-5, 4.0e-8))));
-        let lone = read(&[("excision_pre_scale", Attr::F64(4.0e-8))]).unwrap_err();
-        assert!(lone.contains("records excision_pre_scale without excision_rho_scale"), "{lone}");
-        let lone = read(&[("excision_rho_scale", Attr::F64(1.5e-5))]).unwrap_err();
-        assert!(lone.contains("records excision_rho_scale without excision_pre_scale"), "{lone}");
-        for bad in [Attr::F64(0.0), Attr::F64(-1.0), Attr::F64(f64::NAN), Attr::F64(f64::INFINITY), Attr::Str("1.0".into())] {
-            let refused = read(&[("excision_rho_scale", Attr::F64(1.5e-5)), ("excision_pre_scale", bad.clone())]).unwrap_err();
-            assert!(refused.contains("excision_pre_scale") && refused.contains("positive finite"), "{bad:?}: {refused}");
-        }
     }
 
     #[test]
@@ -1075,35 +908,6 @@ fn chart_topology<const D: usize>(cfg: &Config, whole: &WholeGrid<D>, counts: [u
     whole.topology(counts).with_distinct_ends(distinct)
 }
 
-/// the tracer population of one grid: `n_tracers` tracers apportioned over the grid's own
-/// conserved density, each labeled by `cohorts` at the cell that owns it (an empty list labels
-/// every tracer cohort 0). a list of another length than the grid's interior cells is refused
-/// with both counts
-fn seed_configured_tracers<const D: usize, const DOF: usize, Mem: symbi::symbi_xpu::MemorySpace>(
-    sim: &symbi_sim::state::FieldStore<D, DOF, Mem, f64>,
-    n_tracers: usize,
-    cohorts: &[u16],
-) -> Result<symbi_sim::tracers::TracerSet<D>, String> {
-    if cohorts.is_empty() {
-        Ok(symbi_sim::tracers::seed_mass_weighted(sim, n_tracers))
-    } else {
-        symbi_sim::tracers::seed_mass_weighted_with_cohorts(sim, n_tracers, cohorts).map_err(|detail| format!("tracer cohort seeding: {detail}"))
-    }
-}
-
-fn configured_ito_order(
-    cfg: &Config,
-) -> Result<Option<symbi_sim::mass_transport::ItoOrder>, String> {
-    match cfg.tracer_scheme.as_str() {
-        "discrete" => Ok(None),
-        "ito2" => Ok(Some(symbi_sim::mass_transport::ItoOrder::Two)),
-        "ito3" => Ok(Some(symbi_sim::mass_transport::ItoOrder::Three)),
-        scheme => Err(format!(
-            "tracer_scheme must be one of discrete, ito2, or ito3; got '{scheme}'"
-        )),
-    }
-}
-
 /// lay the declared perturbation over `$target` (a sim or a hierarchy) at its own cell centers: a
 /// delta on density, on each stored velocity the payload writes and, on an energy regime, on the
 /// pressure. `$d` is the grid dimension, which the expression's coordinates span, and `$dof` the
@@ -1288,33 +1092,6 @@ fn seed_tile_dye<const D: usize, const DOF: usize, Mem: symbi::symbi_xpu::Memory
     }
 }
 
-/// one pass of a tile's census restart from the checkpoint at `path`: the check reads and
-/// validates the sampling schedule and the accumulated rows with no write to the registrations,
-/// the apply takes them up at the clock the tile's loaded fields carry. `announce` prints the
-/// warnings of the apply once per run
-fn restore_tile_censuses(
-    path: &str,
-    censuses: &mut [symbi_sim::census::RegisteredCensus],
-    loaded_time: f64,
-    pass: symbi_sim::checkpoint::RestorePass,
-    tile: usize,
-    announce: bool,
-) -> Result<(), String> {
-    let named = |e: symbi_io::IoError| format!("census restart of tile {tile} from '{path}': {e}");
-    match pass {
-        symbi_sim::checkpoint::RestorePass::Check => symbi_sim::checkpoint::check_census_state(path, censuses, 1, 0.0).map_err(named),
-        symbi_sim::checkpoint::RestorePass::Apply => {
-            let warnings = symbi_sim::checkpoint::restore_census_state(path, censuses, 1, loaded_time).map_err(named)?;
-            if announce {
-                for warning in warnings {
-                    eprintln!("warning: {warning}");
-                }
-            }
-            Ok(())
-        }
-    }
-}
-
 /// install the configured censuses onto a store. lowering already happened at preflight, where
 /// a malformed registration is rejected before any grid is allocated; this is the step that makes
 /// the run actually carry them. omitting it leaves a census that validates, reports no error, and
@@ -1335,466 +1112,6 @@ fn attach_configured_censuses<
             .push(symbi_sim::census::RegisteredCensus::new(evaluator));
     }
     Ok(())
-}
-
-fn attach_configured_tracers<
-    const D: usize,
-    const DOF: usize,
-    Mem: symbi::symbi_xpu::MemorySpace,
->(
-    sim: &mut symbi_sim::state::FieldStore<D, DOF, Mem, f64>,
-    cfg: &Config,
-) -> Result<(), String> {
-    let seed = seed_configured_tracers(sim, cfg.n_tracers, &cfg.cohort_ic)?;
-    if let Some(order) = configured_ito_order(cfg)? {
-        sim.continuous_tracers = Some(
-            symbi_sim::tracers::ContinuousTracerSet::from_discrete(&seed, order)
-                .map_err(|detail| format!("continuous tracer seeding: {detail}"))?,
-        );
-    } else {
-        sim.tracers = Some(seed);
-    }
-    Ok(())
-}
-
-fn convert_seeded_tracers<const D: usize, const DOF: usize, Mem: symbi::symbi_xpu::MemorySpace>(
-    sim: &mut symbi_sim::state::FieldStore<D, DOF, Mem, f64>,
-    order: symbi_sim::mass_transport::ItoOrder,
-) -> Result<(), String> {
-    let seed = sim
-        .tracers
-        .take()
-        .ok_or_else(|| "continuous tracer conversion requires a discrete seed".to_string())?;
-    sim.continuous_tracers = Some(
-        symbi_sim::tracers::ContinuousTracerSet::from_discrete(&seed, order)
-            .map_err(|detail| format!("continuous tracer conversion: {detail}"))?,
-    );
-    Ok(())
-}
-
-/// attach a tile's prepared tracer set to its state under the run's scheme: the discrete set
-/// itself, or its continuous form at the resolved ito `order`. every flat decomposed builder
-/// calls this once per tile: a launched worker hands the set of the tile's whole-grid number,
-/// the in-process tiles take the sets in partition order
-fn attach_tracer_set<const D: usize, const DOF: usize, Mem: symbi::symbi_xpu::MemorySpace>(
-    sim: &mut symbi_sim::state::FieldStore<D, DOF, Mem, f64>,
-    set: symbi_sim::tracers::TracerSet<D>,
-    order: Option<symbi_sim::mass_transport::ItoOrder>,
-) -> Result<(), String> {
-    match order {
-        Some(order) => {
-            sim.continuous_tracers = Some(
-                symbi_sim::tracers::ContinuousTracerSet::from_discrete(&set, order)
-                    .map_err(|detail| format!("continuous tracer partition: {detail}"))?,
-            );
-        }
-        None => sim.tracers = Some(set),
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tracer_attachment_tests {
-    use super::*;
-    use symbi_sim::mass_transport::ItoOrder;
-
-    const SEEDED: usize = 40;
-
-    type GasSim = SimDefault<Newtonian, 2, Cartesian, EosSelect<f64>>;
-
-    // a periodic 8 x 8 box whose density rises along x, so the seeded tracers spread over its cells
-    fn gas_sim() -> GasSim {
-        GasSim::build(Newtonian, EosSelect::Ideal(IdealGas { gamma: 1.4 }), Cartesian)
-            .cells([8, 8])
-            .ghosts(2)
-            .bounds([0.0, 0.0], [1.0, 1.0])
-            .boundaries(Boundaries([
-                [BoundaryType::Periodic, BoundaryType::Periodic],
-                [BoundaryType::Periodic, BoundaryType::Periodic],
-            ]))
-            .allocate()
-            .expect("gas sim")
-            .set_initial(|x| Prim::adiabatic(Density(1.0 + x[0]), Tensor::new([0.0, 0.0]), Pressure(1.0)))
-            .build()
-    }
-
-    #[test]
-    fn the_discrete_scheme_holds_the_prepared_set() {
-        let mut sim = gas_sim();
-        let set = symbi_sim::tracers::seed_mass_weighted(&sim, SEEDED);
-        assert_eq!(set.len(), SEEDED, "the fixture seeds the population it names");
-        attach_tracer_set(&mut sim, set, None).expect("a discrete set attaches");
-        assert_eq!(sim.tracers.as_ref().map(|held| held.len()), Some(SEEDED));
-        assert!(sim.continuous_tracers.is_none(), "a discrete run holds the discrete set alone");
-    }
-
-    #[test]
-    fn an_ito_scheme_holds_the_continuous_form_at_its_order() {
-        for order in [ItoOrder::Two, ItoOrder::Three] {
-            let mut sim = gas_sim();
-            let set = symbi_sim::tracers::seed_mass_weighted(&sim, SEEDED);
-            attach_tracer_set(&mut sim, set, Some(order)).expect("a continuous set attaches");
-            assert!(sim.tracers.is_none(), "an ito run holds the continuous set alone");
-            let held = sim.continuous_tracers.as_ref().expect("the continuous set");
-            assert_eq!((held.len, held.order), (SEEDED, order));
-        }
-    }
-
-    #[test]
-    fn a_label_list_of_another_length_than_the_grids_cells_is_refused_with_both_counts() {
-        let sim = gas_sim();
-        for count in [63usize, 65] {
-            assert_eq!(
-                seed_configured_tracers(&sim, SEEDED, &vec![3u16; count]).err(),
-                Some(format!("tracer cohort seeding: tracer_cohort yielded {count} values for 64 interior cells")),
-            );
-        }
-    }
-
-    #[test]
-    fn the_labels_land_on_the_mass_weighted_population_by_owning_cell() {
-        let sim = gas_sim();
-        let plain = symbi_sim::tracers::seed_mass_weighted(&sim, SEEDED);
-        let unlabeled = seed_configured_tracers(&sim, SEEDED, &[]).expect("an unlabeled population seeds");
-        assert_eq!((unlabeled.len(), &unlabeled.id, &unlabeled.x, &unlabeled.owner), (SEEDED, &plain.id, &plain.x, &plain.owner));
-        assert!(unlabeled.cohort.iter().all(|&cohort| cohort == 0), "an empty list labels every tracer cohort 0");
-        // one distinct label a cell
-        let cohorts: Vec<u16> = (0..64).map(|address| 7 + address as u16).collect();
-        let labeled = seed_configured_tracers(&sim, SEEDED, &cohorts).expect("a list of the grid's cells seeds");
-        assert_eq!((&labeled.id, &labeled.x, &labeled.owner), (&plain.id, &plain.x, &plain.owner), "the labels leave the population unchanged");
-        assert!(labeled.cohort.iter().zip(&labeled.owner).all(|(&cohort, owner)| cohort == cohorts[owner.0 as usize]), "each tracer carries the label of the cell that owns it");
-        let mut carried = labeled.cohort.clone();
-        carried.sort_unstable();
-        carried.dedup();
-        assert!(carried.len() > SEEDED / 4, "the tracers carry {} labels; the placement is unchecked", carried.len());
-    }
-}
-
-/// the tracers of the tiles a builder holds, by whole-grid tile number. the whole grid's rows
-/// apportion a population of `n_tracers`: `density` gives the conserved density of the row at a
-/// cell's container address, and each held tile constructs the tracers of its own cells, labeled
-/// by `cohorts` at each cell's container address (an empty list labels every tracer cohort 0).
-/// `held` names a tile by its whole-grid number, its state and its first cell on the whole grid.
-/// the in-process tiles hold every tile of the partition and a launched worker its own; a tile
-/// outside `held` keeps an empty set. the one whole-grid allocation is the apportionment's count
-/// for each cell
-fn seed_held_tiles<'a, const D: usize, const DOF: usize, Mem: symbi::symbi_xpu::MemorySpace + 'a>(
-    whole: &WholeGrid<D>,
-    n_tracers: usize,
-    cohorts: &[u16],
-    n_tiles: usize,
-    held: &mut dyn Iterator<Item = (usize, &'a symbi_sim::state::FieldStore<D, DOF, Mem, f64>, [usize; D])>,
-    density: &dyn Fn(usize) -> f64,
-) -> Result<Vec<symbi_sim::tracers::TracerSet<D>>, String> {
-    let seed = symbi_sim::tracers::WholeGridSeed::of_densities(whole, n_tracers, density);
-    let labels = (!cohorts.is_empty()).then_some(cohorts);
-    let mut per_tile: Vec<_> = (0..n_tiles).map(|_| symbi_sim::tracers::TracerSet::default()).collect();
-    for (flat, sim, tile_lo) in held {
-        per_tile[flat] = seed.tile(sim, tile_lo, labels).map_err(|detail| format!("tracer seeding on tile {flat}: {detail}"))?;
-    }
-    Ok(per_tile)
-}
-
-/// the conserved density of an adiabatic magnetized row: the density of the regime's own
-/// conversion of the row, taken at zero field. newtonian mhd conserves the density the row
-/// states, and relativistic mhd that density times the lorentz factor of the row's velocity,
-/// whatever the field
-macro_rules! zero_field_density {
-    ($regime:expr, $regime_ty:ty, $eos:expr, $row:expr) => {{
-        let row = $row;
-        let prim = MhdPrim::new(Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])), Tensor::new([0.0; 3]));
-        symbi_hydro::state::SeedableCons::hydro_part(&<$regime_ty as Regime<f64, 3>>::to_conserved(&$regime, $eos, &prim)).den()
-    }};
-}
-
-#[cfg(test)]
-mod held_tile_seeding_tests {
-    use super::*;
-    use symbi::sim::decomp::unflatten;
-
-    const CELLS: [usize; 2] = [8, 6];
-    const TOTAL: usize = 48;
-    const SEEDED: usize = 90;
-
-    type GasSim = SimDefault<Newtonian, 2, Cartesian, EosSelect<f64>>;
-
-    // the density a row states at a container address: one distinct value a cell
-    fn stated(address: usize) -> f64 {
-        1.0 + 0.125 * address as f64
-    }
-
-    // one distinct label a cell
-    fn labels() -> Vec<u16> {
-        (0..TOTAL).map(|address| 7 + address as u16).collect()
-    }
-
-    fn whole() -> WholeGrid<2> {
-        WholeGrid { cells: CELLS, origin: [0.0; 2], spacing: [0.125; 2], maps: None, boundaries: Boundaries::uniform(BoundaryType::Outflow) }
-    }
-
-    // three tiles of 3, 2 and 3 cells along x, each holding the rows of its own cells
-    fn tiles(whole: &WholeGrid<2>) -> Vec<(GasSim, [usize; 2])> {
-        let partition = Partition::explicit(CELLS, [vec![3, 5], vec![]]).expect("the cuts lie inside the grid");
-        (0..partition.n_tiles())
-            .map(|flat| {
-                let tile = whole.place(&partition, unflatten(flat, partition.counts()));
-                let lo = tile.offset;
-                let sim = GasSim::build(Newtonian, EosSelect::Ideal(IdealGas { gamma: 1.4 }), Cartesian)
-                    .placed(whole, &tile)
-                    .allocate()
-                    .expect("the tile allocates")
-                    .set_initial_indexed(|idx, _x| Prim::adiabatic(Density(stated(global_lin::<2>(&lo, &idx, &CELLS))), Tensor::new([0.0, 0.0]), Pressure(1.0)))
-                    .build();
-                (sim, lo)
-            })
-            .collect()
-    }
-
-    fn seed(whole: &WholeGrid<2>, tiles: &[(GasSim, [usize; 2])], held: &[usize], cohorts: &[u16]) -> Result<Vec<symbi_sim::tracers::TracerSet<2>>, String> {
-        seed_held_tiles(whole, SEEDED, cohorts, tiles.len(), &mut held.iter().map(|&flat| (flat, &*tiles[flat].0, tiles[flat].1)), &stated)
-    }
-
-    #[test]
-    fn every_held_tile_takes_the_tracers_of_its_own_cells() {
-        let whole = whole();
-        let tiles = tiles(&whole);
-        let cohorts = labels();
-        let all = seed(&whole, &tiles, &[0, 1, 2], &cohorts).expect("the whole partition seeds");
-        let lens: Vec<usize> = all.iter().map(|set| set.len()).collect();
-        assert!(lens.iter().all(|&len| len > 0), "every tile takes tracers: {lens:?}");
-        let mut ids: Vec<u64> = all.iter().flat_map(|set| set.id.iter().copied()).collect();
-        ids.sort_unstable();
-        assert_eq!(ids, (0..SEEDED as u64).collect::<Vec<_>>(), "the tiles' ids are the whole population's, each once");
-        for (flat, set) in all.iter().enumerate() {
-            let (sim, lo) = &tiles[flat];
-            let width = sim.geom.interior.spaces[0].size();
-            let (left, right) = (0.125 * lo[0] as f64, 0.125 * (lo[0] + width) as f64);
-            assert!(set.x.iter().all(|x| left <= x[0] && x[0] < right), "tile {flat} holds positions inside its own cells");
-            assert!(
-                set.cohort.iter().zip(&set.owner).all(|(&cohort, owner)| cohort == cohorts[owner.0 as usize]),
-                "tile {flat}: each tracer carries the label of the cell that owns it"
-            );
-        }
-        // a builder holding one tile of the three takes that tile's share and leaves the others empty
-        let one = seed(&whole, &tiles, &[1], &cohorts).expect("one held tile seeds");
-        assert_eq!(one[1].id, all[1].id, "the held tile's ids");
-        assert_eq!(one[1].x, all[1].x, "the held tile's positions");
-        assert_eq!((one[0].len(), one[2].len()), (0, 0), "a tile outside the held ones keeps an empty set");
-        // an empty label list labels every tracer cohort 0
-        let unlabeled = seed(&whole, &tiles, &[0, 1, 2], &[]).expect("an unlabeled population seeds");
-        assert!(unlabeled.iter().all(|set| set.cohort.iter().all(|&cohort| cohort == 0)));
-        assert_eq!(unlabeled.iter().map(|set| set.len()).collect::<Vec<_>>(), lens, "the labels leave the apportionment unchanged");
-    }
-
-    #[test]
-    fn a_label_list_of_another_length_than_the_whole_grid_is_refused_by_tile() {
-        let whole = whole();
-        let tiles = tiles(&whole);
-        for count in [TOTAL - 1, TOTAL + 1] {
-            let cohorts = vec![3u16; count];
-            assert_eq!(
-                seed(&whole, &tiles, &[0, 1, 2], &cohorts).err(),
-                Some(format!("tracer seeding on tile 0: tracer_cohort yielded {count} values for {TOTAL} interior cells")),
-            );
-            assert_eq!(
-                seed(&whole, &tiles, &[2], &cohorts).err(),
-                Some(format!("tracer seeding on tile 2: tracer_cohort yielded {count} values for {TOTAL} interior cells")),
-            );
-        }
-    }
-
-    #[test]
-    fn the_zero_field_conversion_states_the_density_each_magnetized_regime_conserves() {
-        let eos = EosSelect::Ideal(IdealGas { gamma: 5.0 / 3.0 });
-        let row = [1.7, 0.6, -0.3, 0.2, 0.9];
-        // newtonian mhd conserves the density its row states, bit for bit
-        assert_eq!(zero_field_density!(NewtonianMhd, NewtonianMhd, &eos, &row).to_bits(), row[0].to_bits());
-        // relativistic mhd conserves a larger density on a moving row, the one its conversion
-        // stores under any field
-        let relativistic = zero_field_density!(Rmhd, Rmhd, &eos, &row);
-        assert!(relativistic > 1.2 * row[0], "the moving row's lorentz factor raises the conserved density: {relativistic}");
-        let magnetized = MhdPrim::new(Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])), Tensor::new([0.6, -0.4, 0.3]));
-        let under_field = symbi_hydro::state::SeedableCons::hydro_part(&<Rmhd as Regime<f64, 3>>::to_conserved(&Rmhd, &eos, &magnetized)).den();
-        assert_eq!(relativistic.to_bits(), under_field.to_bits(), "the field leaves the conserved density unchanged");
-    }
-
-    #[test]
-    fn the_seed_report_names_where_the_densities_came_from() {
-        assert_eq!(tile_seed_source(true, 1, 0), ("checkpoint", 0));
-        assert_eq!(tile_seed_source(true, 4, 0), ("checkpoint", 0));
-        assert_eq!(tile_seed_source(false, 1, 256), ("whole-grid-state", 256));
-        assert_eq!(tile_seed_source(false, 2, 256), ("held-rows", 0));
-    }
-}
-
-/// the number of scheduled checkpoint boundaries already at or before `resume_time`, i.e. the
-/// count a restart must skip so the next write lands on the first boundary strictly in the future.
-/// `boundary(fired)` is the (fired+1)-th scheduled checkpoint time and is monotonic increasing
-/// (log: anchor*10^((fired+1)*dlogt); linear: (fired+1)*interval). this skip keeps a restart from
-/// re-dumping the checkpoint it resumed from, which would duplicate a file and shift every later
-/// index by one, whenever the schedule is anchored at a fixed reference below the resume clock.
-/// a fresh run (`is_restart` false) skips nothing. the loop terminates: a finite monotonic
-/// cadence exceeds any finite `resume_time`, and a disabled cadence (`boundary` returns a
-/// non-finite sentinel) stops at once.
-fn checkpoints_at_or_before(
-    is_restart: bool,
-    resume_time: f64,
-    boundary: impl Fn(u64) -> f64,
-) -> u64 {
-    if !is_restart {
-        return 0;
-    }
-    let mut fired = 0u64;
-    while boundary(fired).is_finite() && time_at_or_after(resume_time, boundary(fired)) {
-        fired += 1;
-    }
-    fired
-}
-
-/// the checkpoint schedule every driver walks, single grid, host tiles and launched workers
-/// alike. a log cadence (`dlogt > 0` over a positive anchor, `checkpoint_log_anchor` or else the
-/// start time) lands the k-th checkpoint at anchor*10^(k*dlogt); a linear one at k*interval from
-/// time zero, so a resumed run walks the fresh run's boundaries. a restart skips every boundary
-/// at or before its clock, so its first write lands on the next future one and reuses no index.
-/// a log run names its files by index, zero-padded to the projected count; a linear one by time.
-#[derive(Debug, Clone)]
-struct CheckpointCadence {
-    log: bool,
-    anchor: f64,
-    dlogt: f64,
-    interval: f64,
-    fired: u64,
-    next: f64,
-    /// the index of the next file written
-    index: u64,
-    idx_width: usize,
-}
-
-impl CheckpointCadence {
-    fn of(cfg: &Config) -> Self {
-        let interval = if cfg.checkpoint_interval > 0.0 { cfg.checkpoint_interval * cfg.time_unit } else { f64::INFINITY };
-        let anchor = if cfg.checkpoint_log_anchor > 0.0 { cfg.checkpoint_log_anchor } else { cfg.start_time };
-        let log = cfg.dlogt > 0.0 && anchor > 0.0;
-        let mut cadence = Self { log, anchor, dlogt: cfg.dlogt, interval, fired: 0, next: f64::INFINITY, index: cfg.checkpoint_index + 1, idx_width: 0 };
-        cadence.fired = checkpoints_at_or_before(cfg.checkpoint_index > 0, cfg.start_time, |k| cadence.boundary(k));
-        cadence.next = cadence.boundary(cadence.fired);
-        // `ceil(log10(max_index + 1))` digits: robust at a power-of-ten boundary; an overshoot only
-        // widens later names, every reader sorting numerically
-        if log {
-            let projected = (cfg.t_final / anchor).log10() / cfg.dlogt + cfg.checkpoint_index as f64;
-            cadence.idx_width = ((projected.max(1.0) + 1.0).log10().ceil() as usize).max(1);
-        }
-        cadence
-    }
-
-    /// the (k+1)-th scheduled checkpoint time
-    fn boundary(&self, k: u64) -> f64 {
-        if self.log {
-            self.anchor * 10f64.powf((k + 1) as f64 * self.dlogt)
-        } else if self.interval.is_finite() {
-            (k + 1) as f64 * self.interval
-        } else {
-            f64::INFINITY
-        }
-    }
-
-    /// a scheduled checkpoint is due at `time`
-    fn due(&self, time: f64) -> bool {
-        self.next.is_finite() && time_at_or_after(time, self.next)
-    }
-
-    /// the name tag of a file written at `time` under index `index`
-    fn tag(&self, cfg: &Config, time_width: usize, time: f64, index: u64) -> String {
-        checkpoint_tag(cfg, self.idx_width, time_width, time, index)
-    }
-
-    /// after the scheduled write at `time`: the next index, and the schedule advanced past every
-    /// boundary the step crossed, one write covering them all
-    fn advance(&mut self, time: f64) {
-        self.index += 1;
-        self.fired += 1;
-        self.next = self.boundary(self.fired);
-        while self.due(time) {
-            self.fired += 1;
-            self.next = self.boundary(self.fired);
-        }
-    }
-}
-
-#[cfg(test)]
-mod checkpoint_schedule_tests {
-    use super::{checkpoints_at_or_before, time_at_or_after};
-
-    #[test]
-    fn clock_boundary_comparison_tracks_time_units() {
-        for factor in [1e-100_f64, 1.0, 1e100] {
-            let boundary = factor;
-            let roundoff = 16.0 * f64::EPSILON * factor;
-            assert!(time_at_or_after(boundary - roundoff, boundary));
-            assert!(!time_at_or_after(0.9 * boundary, boundary));
-        }
-    }
-
-    // log cadence anchored at a fixed reference: the k-th checkpoint lands at anchor*10^(k*dlogt).
-    // cp_at(fired) is the (fired+1)-th boundary. a restart at index k resumes with the clock at the
-    // k-th boundary, so the skip must consume exactly k boundaries and leave the next write on the
-    // (k+1)-th — same index it would carry in an uninterrupted run, writing exactly once at the
-    // resume time. this is the "restart from the correct index" invariant.
-    #[test]
-    fn log_restart_skips_to_the_next_future_boundary() {
-        let anchor = 1.0_f64;
-        let dlogt = 0.1_f64;
-        let cp_at = |fired: u64| anchor * 10f64.powf((fired + 1) as f64 * dlogt);
-
-        for k in 1..=8u64 {
-            let resume_time = anchor * 10f64.powf(k as f64 * dlogt);
-            let skipped = checkpoints_at_or_before(true, resume_time, cp_at);
-            assert_eq!(skipped, k, "restart at index {k} must skip {k} boundaries");
-            // the next scheduled write is strictly in the future and is the (k+1)-th boundary.
-            assert!(
-                cp_at(skipped) > resume_time + 1e-12,
-                "restart at index {k} would re-dump the resumed checkpoint"
-            );
-            assert!((cp_at(skipped) - anchor * 10f64.powf((k + 1) as f64 * dlogt)).abs() < 1e-12);
-        }
-    }
-
-    // when the anchor defaults to the resume clock (no fixed checkpoint_log_anchor) the schedule
-    // re-anchors at start_time, so the first boundary is already in the future and nothing is
-    // skipped — cp_fired stays 0, matching the pre-existing correct behavior for that anchoring.
-    #[test]
-    fn log_restart_reanchored_at_resume_skips_nothing() {
-        let resume_time = 4.2_f64;
-        let dlogt = 0.1_f64;
-        let cp_at = |fired: u64| resume_time * 10f64.powf((fired + 1) as f64 * dlogt);
-        assert_eq!(checkpoints_at_or_before(true, resume_time, cp_at), 0);
-    }
-
-    // linear cadence: boundary (fired+1) at (fired+1)*interval. a restart at index k (clock at
-    // k*interval) skips k boundaries and resumes on the (k+1)-th.
-    #[test]
-    fn linear_restart_skips_to_the_next_future_boundary() {
-        let interval = 0.2_f64;
-        let cp_at = |fired: u64| (fired + 1) as f64 * interval;
-        let resume_time = 5.0 * interval;
-        assert_eq!(checkpoints_at_or_before(true, resume_time, cp_at), 5);
-        assert!((cp_at(5) - 6.0 * interval).abs() < 1e-12);
-    }
-
-    // a fresh run skips zero boundaries, regardless of the schedule, so the first checkpoint keeps index 0->1.
-    #[test]
-    fn fresh_run_skips_nothing() {
-        let cp_at = |fired: u64| (fired + 1) as f64 * 0.2;
-        assert_eq!(checkpoints_at_or_before(false, 1_000.0, cp_at), 0);
-    }
-
-    // a disabled cadence returns a non-finite sentinel; the skip loop must terminate at once
-    // on that sentinel.
-    #[test]
-    fn disabled_cadence_terminates() {
-        let cp_at = |_fired: u64| f64::INFINITY;
-        assert_eq!(checkpoints_at_or_before(true, 1_000.0, cp_at), 0);
-    }
 }
 
 /// 1-level `Hierarchy` (`Hierarchy::single`), an AMR run is a multi-level one — the
@@ -1829,7 +1146,7 @@ where
         .iter()
         .map(|level| level.state.tracers.as_ref().map_or(0, |set| set.len()) + level.state.continuous_tracers.as_ref().map_or(0, |set| set.len))
         .sum();
-    report_tile_tracer_seed(cfg, 1, built);
+    tracers::report_tile_tracer_seed(cfg, 1, built);
     if let Some(path) = cfg.restart_path.as_deref() {
         // a restart may run deeper than the file it resumes from — the bootstrap ladder, where a
         // rung converges at its own resolution and the next resumes it with one more level. the
@@ -1874,7 +1191,7 @@ where
     // terminal, plain appended frames when piped to a file). the row tracks the
     // root level's clock; checkpoint writes post to the message board.
     let t_final = cfg.t_final;
-    let setup = problem_setup_rows(cfg);
+    let setup = report::setup::problem_setup_rows(cfg);
     let setup_ref: Vec<[&str; 3]> = setup
         .iter()
         .map(|r| [r[0].as_str(), r[1].as_str(), r[2].as_str()])
@@ -1895,7 +1212,7 @@ where
     table.set_field_count(hier.levels[0].state.field_count());
     table.set_problem_setup(&setup_ref);
     table.set_header(&["Iteration", "Time", "dt", "zone-cyc/s"]);
-    if let Some(p) = log_path(cfg) {
+    if let Some(p) = report::log_path(cfg) {
         let _ = table.set_log_file(std::path::Path::new(&p));
     }
 
@@ -1922,7 +1239,7 @@ where
     // when the run has bodies and a positive interval. one `<dir>diagnostics.dat`
     // table for the whole run, continued from the file on disk; a table from a later
     // history ends the run here, ahead of the display and of any checkpoint.
-    let mut body_table = body_diagnostics_table(cfg)?;
+    let mut body_table = samples::body_diagnostics_table(cfg)?;
     // the table's path, for the board lines that announce its samples
     let body_table_path = body_table.as_ref().map(|table| table.path().to_string()).unwrap_or_default();
     let start = std::time::Instant::now();
@@ -1980,7 +1297,7 @@ where
             let r = &hier.levels[0].state;
             (r.iteration, r.time, r.dt)
         };
-        if publishes_opening_checkpoint(cfg) {
+        if checkpoint::publishes_opening_checkpoint(cfg) {
             let states: Vec<&_> = hier.levels.iter().map(|l| &l.state).collect();
             let ic = checkpoint_name(
                 cfg,
@@ -1989,24 +1306,24 @@ where
             match write_hierarchy_checkpoint(
                 &states,
                 &ic,
-                &checkpoint_metadata(cfg, cfg.checkpoint_index),
+                &metadata::checkpoint_metadata(cfg, cfg.checkpoint_index),
             ) {
                 Ok(_) => table.post_success(&format!(
                     "checkpoint {ic}  ({}, initial condition)",
-                    fmt_time_msg(cfg, t0),
+                    checkpoint::fmt_time_msg(cfg, t0),
                 )),
                 Err(e) => table.post_error(&format!("initial checkpoint failed: {e:?}")),
             }
         }
         let bodies = hier.levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies);
-        if record_start_sample(body_table.as_ref(), cfg.start_time, bodies) {
+        if samples::record_start_sample(body_table.as_ref(), cfg.start_time, bodies) {
             table.post_diagnostic(&format!(
                 "diagnostics {body_table_path}  ({}, initial)",
-                fmt_time_msg(cfg, cfg.start_time)
+                checkpoint::fmt_time_msg(cfg, cfg.start_time)
             ));
         }
-        set_row(&mut table, i0, t0, d0, t_final, 0.0);
-        publish_or_refresh(dash.as_ref(), &mut table);
+        report::set_row(&mut table, i0, t0, d0, t_final, 0.0);
+        report::publish_or_refresh(dash.as_ref(), &mut table);
     }
 
     // live-dashboard control flags, toggled by keypresses inside the callback.
@@ -2067,12 +1384,12 @@ where
             );
             let t_io = std::time::Instant::now();
             let res =
-                write_hierarchy_checkpoint(&states, &path, &checkpoint_metadata(cfg, cadence.index));
+                write_hierarchy_checkpoint(&states, &path, &metadata::checkpoint_metadata(cfg, cadence.index));
             io_secs.set(io_secs.get() + t_io.elapsed().as_secs_f64());
             match res {
                 Ok(_) => table.post_success(&format!(
                     "checkpoint {path}  ({}, manual)",
-                    fmt_time_msg(cfg, time)
+                    checkpoint::fmt_time_msg(cfg, time)
                 )),
                 Err(e) => table.post_error(&format!("manual checkpoint failed: {e:?}")),
             }
@@ -2090,7 +1407,7 @@ where
             let restart =
                 checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Interrupted));
             let _ =
-                write_hierarchy_checkpoint(&states, &restart, &checkpoint_metadata(cfg, cadence.index));
+                write_hierarchy_checkpoint(&states, &restart, &metadata::checkpoint_metadata(cfg, cadence.index));
             let reason = if user_quit {
                 "quit".to_string()
             } else {
@@ -2098,7 +1415,7 @@ where
             };
             table.post_warning(&format!(
                 "interrupted ({reason}) at {}, step {iter} — restart checkpoint {restart}",
-                fmt_time_msg(cfg, time),
+                checkpoint::fmt_time_msg(cfg, time),
             ));
             return std::ops::ControlFlow::Break(());
         }
@@ -2110,11 +1427,11 @@ where
             table.set_dynamic(false);
             let states: Vec<&_> = h.levels.iter().map(|l| &l.state).collect();
             let crashed = checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Crashed));
-            let meta = failure_checkpoint_metadata(cfg, cadence.index, Some(c.restartable()));
+            let meta = metadata::failure_checkpoint_metadata(cfg, cadence.index, Some(c.restartable()));
             let _ = write_hierarchy_checkpoint(&states, &crashed, &meta);
             table.post_error(&format!(
                 "crashed at {} (step {}) — state checkpoint {crashed}",
-                fmt_time_msg(cfg, c.time),
+                checkpoint::fmt_time_msg(cfg, c.time),
                 c.iter,
             ));
             return std::ops::ControlFlow::Break(());
@@ -2135,12 +1452,12 @@ where
             );
             let t_io = std::time::Instant::now();
             let res = symbi_sim::driver::prof("checkpoint_io", || {
-                write_hierarchy_checkpoint(&states, &path, &checkpoint_metadata(cfg, cadence.index))
+                write_hierarchy_checkpoint(&states, &path, &metadata::checkpoint_metadata(cfg, cadence.index))
             });
             io_secs.set(io_secs.get() + t_io.elapsed().as_secs_f64());
             match res {
                 Ok(_) => {
-                    table.post_success(&format!("checkpoint {path}  ({})", fmt_time_msg(cfg, time)))
+                    table.post_success(&format!("checkpoint {path}  ({})", checkpoint::fmt_time_msg(cfg, time)))
                 }
                 Err(e) => table.post_error(&format!("checkpoint {:04} failed: {e:?}", cadence.index)),
             }
@@ -2156,8 +1473,8 @@ where
         // a dt that spans several intervals collapses to a single notice) and mark
         // the frame dirty so the write is visible the moment it happens.
         let bodies = h.levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies);
-        if record_step_sample(body_table.as_mut(), time, bodies) {
-            table.post_diagnostic(&format!("diagnostics {body_table_path}  ({})", fmt_time_msg(cfg, time)));
+        if samples::record_step_sample(body_table.as_mut(), time, bodies) {
+            table.post_diagnostic(&format!("diagnostics {body_table_path}  ({})", checkpoint::fmt_time_msg(cfg, time)));
             dirty = true;
         }
 
@@ -2176,7 +1493,7 @@ where
             };
             last_inst = now;
             last_iter = iter;
-            set_row(&mut table, iter, time, dt, t_final, rate);
+            report::set_row(&mut table, iter, time, dt, t_final, rate);
             // feed the live throughput chart with this window's instantaneous rate
             // (not the opening zero or the finalize cumulative average).
             table.push_throughput(rate);
@@ -2350,7 +1667,7 @@ where
         }
 
         if dirty {
-            publish_or_refresh(dash.as_ref(), &mut table);
+            report::publish_or_refresh(dash.as_ref(), &mut table);
         }
         std::ops::ControlFlow::Continue(())
     };
@@ -2405,7 +1722,7 @@ where
         // maximum signal speed fell and is not itself unsafe. asserting one diagnosis for all
         // sends every investigation down the same wrong path.
         let cause = crash_cause(c.dt_cfl, c.panic.as_deref(), c.halt.as_ref());
-        let summary = halt_summary(segment_steps(start_iteration, c.iter), c.iter, c.time, &cause, &crashed);
+        let summary = halt_summary(report::segment_steps(start_iteration, c.iter), c.iter, c.time, &cause, &crashed);
         table.post_error(&summary);
         table.exit_frame(ExitKind::Crash, &summary);
         // every crash ends with a failing exit, so schedulers and chains read a failure signal: a
@@ -2426,7 +1743,7 @@ where
     if !final_finite {
         let states: Vec<&_> = hier.levels.iter().map(|level| &level.state).collect();
         let crashed = checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Crashed));
-        write_hierarchy_checkpoint(&states, &crashed, &failure_checkpoint_metadata(cfg, cadence.index, Some(false)))?;
+        write_hierarchy_checkpoint(&states, &crashed, &metadata::failure_checkpoint_metadata(cfg, cadence.index, Some(false)))?;
         screen.leave();
         table.set_dynamic(false);
         let summary = format!(
@@ -2443,7 +1760,7 @@ where
     let final_path = checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Completed));
     let t_io = std::time::Instant::now();
     symbi_sim::driver::prof("checkpoint_io", || {
-        write_hierarchy_checkpoint(&states, &final_path, &checkpoint_metadata(cfg, cadence.index))
+        write_hierarchy_checkpoint(&states, &final_path, &metadata::checkpoint_metadata(cfg, cadence.index))
     })?;
     io_secs.set(io_secs.get() + t_io.elapsed().as_secs_f64());
     let wall = start.elapsed().as_secs_f64();
@@ -2451,7 +1768,7 @@ where
     // delivers between writes, and the number comparable across run lengths
     // (wall-based rates dilute with checkpoint cadence on short runs).
     let compute = (wall - io_secs.get()).max(1e-9);
-    let steps = segment_steps(start_iteration, root.iteration);
+    let steps = report::segment_steps(start_iteration, root.iteration);
     let avg = if wall > 1e-9 { n_zones as f64 * steps as f64 / compute } else { 0.0 };
     // leave the alternate screen, then render the green success exit frame so the
     // run's summary persists on the primary buffer.
@@ -2463,7 +1780,7 @@ where
         root.time,
         wall,
         io_secs.get(),
-        humanize_rate(avg),
+        report::humanize_rate(avg),
     );
     table.post_success(&summary);
     // FOFC run total: report the deliberate fallbacks over the whole run (a quiet run shows
@@ -2486,512 +1803,9 @@ where
         }
     }
     table.exit_frame(ExitKind::Success, &summary);
-    dump_profile_if_enabled(segment_steps(start_iteration, root.iteration), n_zones, wall);
-    dump_dispatch_profile_if_enabled();
+    report::dump_profile_if_enabled(report::segment_steps(start_iteration, root.iteration), n_zones, wall);
+    report::dump_dispatch_profile_if_enabled();
     Ok(diagnostics)
-}
-
-/// dump the dispatch micro-profile to stderr when `SYMBI_DISPATCH_PROF` is set. the
-/// accumulators are written only under that variable, so a zero call count means it was
-/// unset and there is nothing to report.
-///
-/// the question it answers: of the per-call cost in the AMR transfer path, how much is the
-/// registry name lookup (a wide match over kernel names) against the kernel execution
-/// itself. a lookup share rivalling execution says the dispatch is the cost rather than the
-/// arithmetic, which is a scheduling problem and not a numerics one.
-/// the KE/e_int ratio above which the energy split is reported as ill-conditioned.
-///
-/// an ordinary mach-M flow carries `gamma (gamma - 1) M^2 / 2`, which is about 56 at
-/// M = 10 and 500 at M = 30 for gamma = 5/3, so this sits above any merely supersonic run
-/// and marks a cold, kinetically dominated one. at this ratio the recovered internal
-/// energy is a 0.1 percent fraction of the total and c2p sheds ~3 significant digits per
-/// inversion.
-const KE_OVER_EINT_WARN: f64 = 1.0e3;
-
-fn dump_dispatch_profile_if_enabled() {
-    let (calls, lookup_ns, exec_ns) = symbi::symbi_exec::policy::report_dispatch_profile();
-    let total = (lookup_ns + exec_ns) as f64;
-    if calls == 0 || total <= 0.0 {
-        return;
-    }
-    let row = |label: &str, ns: u64| {
-        eprintln!(
-            "  {label:<18} {:>8.1} ms  ({:>4.1}%)   {:.0} ns/call",
-            ns as f64 / 1e6,
-            100.0 * ns as f64 / total,
-            ns as f64 / calls as f64,
-        );
-    };
-    eprintln!("\n--- dispatch overhead over {calls} calls (SYMBI_DISPATCH_PROF) ---");
-    row("registry lookup", lookup_ns);
-    row("kernel execution", exec_ns);
-    eprintln!(
-        "  {:<18} {:>8.1} ms  ({:.0} ns/call)\n",
-        "TOTAL",
-        total / 1e6,
-        total / calls as f64
-    );
-}
-
-/// the root steps one run segment took: its end iteration less the iteration it started from (the
-/// checkpoint's iteration on a restart), which the segment's rate and profile divide by
-fn segment_steps(start_iteration: u64, end_iteration: u64) -> u64 {
-    end_iteration.saturating_sub(start_iteration)
-}
-
-/// dump the accumulated per-phase wall-time profile to stderr when `SYMBI_PROFILE` is set (the
-/// `prof()` accumulator is otherwise a no-op). mirrors the zone-cycle bench: per phase the wall ms,
-/// its share of the instrumented total, and ns/zone-cycle (normalized by steps * interior zones),
-/// slowest first. empty (no-op) when profiling is off.
-fn dump_profile_if_enabled(steps: u64, n_zones: u64, window_s: f64) {
-    let mut rows = symbi::sim::evolve::report_profile();
-    if rows.is_empty() {
-        return;
-    }
-    rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    let total: f64 = rows.iter().map(|(_, ms)| ms).sum();
-    let zc = (steps as f64) * (n_zones as f64);
-    let calls: std::collections::BTreeMap<&str, u64> = symbi::sim::evolve::report_phase_calls().into_iter().collect();
-    eprintln!("\n--- per-phase wall time over {steps} steps (SYMBI_PROFILE) ---");
-    for (name, ms) in &rows {
-        let ns_zc = if zc > 0.0 { ms * 1e6 / zc } else { 0.0 };
-        let entries = calls.get(name).copied().unwrap_or(0);
-        eprintln!(
-            "  {name:<18} {ms:>8.1} ms  ({:>4.1}%)   {ns_zc:.0} ns/zone-cycle   {:.2} calls/step",
-            100.0 * ms / total,
-            entries as f64 / steps.max(1) as f64
-        );
-    }
-    eprintln!(
-        "  {:<18} {total:>8.1} ms  (sum of instrumented phases)",
-        "TOTAL"
-    );
-    let window = window_s * 1e3;
-    let covered = symbi::sim::evolve::report_covered();
-    eprintln!(
-        "  {:<18} {covered:>8.1} ms  (time inside at least one phase)\n  {:<18} {:>8.1} ms  (rows counted more than once: nested phases)\n  {:<18} {window:>8.1} ms  (run window: the loop, checkpoints included)\n  {:<18} {:>8.1} ms  (window less the covered time)\n",
-        "COVERED",
-        "OVERLAP",
-        total - covered,
-        "WINDOW",
-        "UNATTRIBUTED",
-        window - covered
-    );
-    let traffic = symbi::sim::evolve::report_halo_traffic();
-    if !traffic.is_empty() {
-        let (startup_strips, startup_payloads) = symbi::sim::evolve::report_halo_startup();
-        let total = |rows: &[((i32, i32), (u64, u64))]| rows.iter().fold((0, 0), |sum, (_, (count, size))| (sum.0 + count, sum.1 + size));
-        let (strips, cells) = total(&startup_strips);
-        let payloads = if startup_payloads.is_empty() { (strips, 8 * cells) } else { total(&startup_payloads) };
-        eprintln!("--- halo startup, the priming exchange: {strips} strips, {} payload transfers, {} payload bytes ---", payloads.0, payloads.1);
-        eprintln!("--- halo traffic over {steps} steps, startup apart: strips and bytes per step from each logical device to each other ---");
-        for ((src, dst), (strips, cells)) in traffic {
-            let per_step = |count: u64| count as f64 / steps.max(1) as f64;
-            eprintln!("  device {src} -> {dst}: {:.2} strips/step, {:.0} bytes/step", per_step(strips), per_step(cells * 8));
-        }
-        let transfers = symbi::sim::evolve::report_halo_transfers();
-        if transfers.is_empty() {
-            eprintln!("  payload transfers: one per strip");
-        } else {
-            for ((src, dst), (count, bytes)) in transfers {
-                let per_step = |count: u64| count as f64 / steps.max(1) as f64;
-                eprintln!("  device {src} -> {dst}: {:.2} payload transfers/step, {:.0} payload bytes/step", per_step(count), per_step(bytes));
-            }
-            eprintln!(
-                "  peak transport scratch: {} bytes of payload and offsets in use, {} bytes allocated",
-                symbi::sim::evolve::report_halo_scratch_peak(),
-                symbi::sim::evolve::report_halo_scratch_allocated_peak()
-            );
-        }
-    }
-}
-
-/// set the live monitor's benchmark row + progress bar without rendering — the
-/// caller decides when to refresh (the row cadence is decoupled from the message
-/// board). takes primitives (not the generic state) so it is monomorphization-free.
-fn set_row(table: &mut Table, iteration: u64, time: f64, dt: f64, t_final: f64, rate_zcps: f64) {
-    let frac = (time / t_final).clamp(0.0, 1.0);
-    table.update_row(&[
-        &iteration.to_string(),
-        &format!("{time:.6e}"),
-        &format!("{dt:.3e}"),
-        &humanize_rate(rate_zcps),
-    ]);
-    table.set_progress((frac * 100.0) as usize);
-}
-
-/// draw one frame: publish a snapshot to the render thread (live tty) or
-/// render the static string frame (headless, no render thread).
-fn publish_or_refresh(dash: Option<&LiveDashboard>, table: &mut Table) {
-    match dash {
-        Some(d) => d.publish(table.diagnostic_view()),
-        None => table.refresh(),
-    }
-}
-
-/// si-suffix a zone-cycle rate (k/M/G) for compact display. zero/undefined
-/// rate (first frame, no elapsed wall time yet) shows as a dash.
-fn humanize_rate(r: f64) -> String {
-    if r <= 0.0 {
-        "—".to_string()
-    } else if r >= 1e9 {
-        format!("{:.2}G", r / 1e9)
-    } else if r >= 1e6 {
-        format!("{:.2}M", r / 1e6)
-    } else if r >= 1e3 {
-        format!("{:.2}k", r / 1e3)
-    } else {
-        format!("{r:.0}")
-    }
-}
-
-/// the live-monitor "problem setup" sub-table rows (category, property, value).
-/// the single source of truth for run identification — the parts of the run
-/// summary a user actually watches: regime + eos, geometry + zone count, the
-/// numerical scheme, boundaries, and the resource estimate.
-/// the slope-limiter name for the PLM reconstruction, keyed on `plm_theta` (mirrors `plm_theta_gv`):
-/// theta < 0 = van Leer; theta == 1 = minmod; theta == 2 = MC (monotonized central); otherwise the
-/// theta-MC family with the compression value shown.
-fn limiter_label(theta: f64) -> String {
-    if theta < 0.0 {
-        "van Leer".to_string()
-    } else if (theta - 1.0).abs() < 1e-9 {
-        "minmod".to_string()
-    } else if (theta - 2.0).abs() < 1e-9 {
-        "MC (monotonized central)".to_string()
-    } else {
-        format!("minmod-MC (theta = {theta:.2})")
-    }
-}
-
-/// the narrowest physical cell width of a uniformly spaced grid, min over cells and grid axes
-/// of h_a dx_a: the length an explicit diffusion step crosses. the scale factors of the
-/// cylindrical and spherical charts take their extremes in the corner cells, so the corners are
-/// read. a cartesian grid returns its narrowest coordinate width, the (r, phi) disk the narrower
-/// of dr and its innermost arc, the (r, z) plane the narrower of dr and dz
-fn narrowest_physical_width(coord_system: &str, rz_plane: bool, x_lo: &[f64], dx: &[f64], n_cells: &[usize]) -> f64 {
-    let dims = dx.len();
-    // the coordinate each grid axis runs along: the cylindrical (r, z) plane skips phi
-    let coordinate = |axis: usize| if coord_system == "cylindrical" && dims == 2 && rz_plane && axis == 1 { 2 } else { axis };
-    let mut narrowest = f64::INFINITY;
-    for corner in 0..(1usize << dims) {
-        let mut pos = [0.0_f64; 3];
-        for axis in 0..dims {
-            let cell = if (corner >> axis) & 1 == 0 { 0 } else { n_cells[axis] - 1 };
-            pos[coordinate(axis)] = x_lo[axis] + (cell as f64 + 0.5) * dx[axis];
-        }
-        for axis in 0..dims {
-            let scale = match (coord_system, coordinate(axis)) {
-                ("spherical", 1) | ("cylindrical", 1) => pos[0],
-                ("spherical", 2) => pos[0] * pos[1].sin(),
-                _ => 1.0,
-            };
-            narrowest = narrowest.min(scale * dx[axis]);
-        }
-    }
-    narrowest
-}
-
-fn problem_setup_rows(cfg: &Config) -> Vec<[String; 3]> {
-    let n_zones: u64 = (0..cfg.dims).map(|ax| cfg.n_cells[ax] as u64).product();
-    let res = (0..cfg.dims)
-        .map(|ax| cfg.n_cells[ax].to_string())
-        .collect::<Vec<_>>()
-        .join(" x ");
-    // the run reports time in the natural unit. for code units (label "t") the
-    // suffix is dropped; otherwise the cadence + t_final read in that unit (the
-    // cadence is stored in natural units; t_final in code units -> /time_unit).
-    let unit = &cfg.time_unit_label;
-    let custom_unit = unit != "t" && cfg.time_unit != 1.0;
-    let suffix = if custom_unit {
-        format!(" {unit}")
-    } else {
-        String::new()
-    };
-    let cp = if cfg.checkpoint_interval > 0.0 {
-        format!("{:.4}{suffix}", cfg.checkpoint_interval)
-    } else {
-        "final only".to_string()
-    };
-    let t_final_disp = format!("{:.4}{suffix}", cfg.t_final / cfg.time_unit);
-    // physical domain extent per axis: [x_lo, x_lo + dx*n].
-    let domain = (0..cfg.dims)
-        .map(|ax| {
-            let hi = cfg.x_lo[ax] + cfg.dx[ax] * cfg.n_cells[ax] as f64;
-            format!("[{:.3}, {:.3}]", cfg.x_lo[ax], hi)
-        })
-        .collect::<Vec<_>>()
-        .join(" x ");
-    // build the panel section by section (the display renders each `[section, ..]` group under a
-    // divider header). order = the section order shown. keep each section's rows contiguous.
-    let mut rows: Vec<[String; 3]> = Vec::new();
-    let mut push = |sec: &str, prop: &str, val: String| rows.push([sec.into(), prop.into(), val]);
-
-    // physics: the regime, EOS, and whatever physics the run actually engages (present-only).
-    push("Physics", "regime", cfg.regime.clone());
-    push("Physics", "eos", eos_label(cfg));
-    if !cfg.bodies.is_empty() {
-        push("Physics", "immersed bodies", cfg.bodies.len().to_string());
-    }
-    // the operator support of every sink on a refined staggered grid, in finest cells: the
-    // accretion sphere, the drain mask and the slip shell to their f64 support, and the stencil
-    // reach. the finest level contains it, so the margin from the sink to the innermost region's
-    // boundary is the number to read when a run is refused.
-    if cfg.refinement_enabled && cfg.regime.contains("mhd") {
-        if let Some(inner) = cfg.refinement_regions.last() {
-            let levels = cfg.refinement_regions.len() as i32;
-            let dx_fine = cfg.dx[0] / 2f64.powi(levels);
-            let widths = symbi_ib::sdf::mask_support_widths();
-            for (idx, b) in cfg.bodies.iter().enumerate() {
-                if b.capability & 2 == 0 {
-                    continue;
-                }
-                let r = b.accretion_radius;
-                let drain = r + widths * dx_fine;
-                let slip = b.magnetic_slip.map_or(r, |m| r + m.placement * m.shell_width + widths * m.shell_width);
-                let support = drain.max(slip) + 3.0 * dx_fine;
-                let margin = (0..cfg.dims)
-                    .map(|ax| {
-                        let (lo, hi) = (inner[2 * ax], inner[2 * ax + 1]);
-                        let p = b.position.get(ax).copied().unwrap_or(0.0);
-                        (p - lo).min(hi - p)
-                    })
-                    .fold(f64::INFINITY, f64::min);
-                push(
-                    "Physics",
-                    &format!("sink {idx} support"),
-                    format!(
-                        "{:.1} fine cells of {:.1} to the innermost boundary",
-                        support / dx_fine,
-                        margin / dx_fine
-                    ),
-                );
-            }
-        }
-    }
-    if !cfg.source_jsons.is_empty() {
-        push("Physics", "source term", "active".into());
-    }
-    if cfg.motion_json.is_some() {
-        push("Physics", "mesh motion", "active".into());
-    }
-    let n_bc = cfg.driven_exprs.len() + cfg.gradient_bcs.len();
-    if n_bc > 0 {
-        push("Physics", "driven/gradient BCs", n_bc.to_string());
-    }
-
-    // geometry
-    push("Geometry", "coords", cfg.coord_system.clone());
-    push("Geometry", "dimensions", format!("{}D", cfg.dims));
-    push(
-        "Geometry",
-        "resolution",
-        format!("{res}  ({n_zones} zones)"),
-    );
-    push("Geometry", "domain", domain);
-    push("Geometry", "boundaries", boundary_label(cfg));
-
-    // numerics: the discretization + solver knobs.
-    push("Numerics", "solver", cfg.solver_name.clone());
-    push(
-        "Numerics",
-        "reconstruction",
-        cfg.reconstruction_name.clone(),
-    );
-    if cfg.reconstruction_name == "plm" {
-        push("Numerics", "limiter", limiter_label(cfg.plm_theta));
-    }
-    if cfg.eos_name != "ideal" {
-        push("Numerics", "eos", cfg.eos_name.clone());
-    }
-    if cfg.ppm_flatten_full > cfg.ppm_flatten_onset && cfg.ppm_flatten_full > 0.0 {
-        push(
-            "Numerics",
-            "ppm flatten",
-            format!(
-                "{:.3} -> {:.3}",
-                cfg.ppm_flatten_onset, cfg.ppm_flatten_full
-            ),
-        );
-    }
-    push(
-        "Numerics",
-        "timestepping",
-        timestepping_label(cfg.timestepping),
-    );
-    push("Numerics", "cfl", format!("{:.3}", cfg.cfl));
-    if cfg.n_gpus > 1 {
-        push("Numerics", "gpus", cfg.n_gpus.to_string());
-    }
-
-    // scales: characteristic numbers the physics sets (present-only). timescales
-    // are quoted at a unit fiducial radius r = 1 (code units); Omega_k = sqrt(GM/r^3)
-    // uses the central body's mass. shown only when the run engages viscosity — the
-    // viscous dt cap in particular explains a step pinned far below the advective CFL.
-    if cfg.viscosity > 0.0 || cfg.alpha > 0.0 {
-        let pi = std::f64::consts::PI;
-        let rz_plane = cfg.cyl_plane == symbi_sim::state::CylPlane::Rz;
-        let min_dx = narrowest_physical_width(&cfg.coord_system, rz_plane, &cfg.x_lo[..cfg.dims], &cfg.dx[..cfg.dims], &cfg.n_cells[..cfg.dims]);
-        // central mass + center: body 0 when present, else GM = 1 about the origin.
-        let gm = cfg.bodies.first().map(|b| b.mass).unwrap_or(1.0);
-        let center = cfg
-            .bodies
-            .first()
-            .map(|b| b.position.clone())
-            .unwrap_or_else(|| vec![0.0; cfg.dims]);
-        let omega_k = |r: f64| (gm / (r * r * r)).sqrt();
-        // outer radius: the farthest domain corner from the center in the disk plane
-        // (first two axes) — where alpha's nu(r) = alpha cs^2 / Omega_k(r) is largest,
-        // so it sets the viscous CFL cap (matches the substrate's nu_max).
-        let plane = cfg.dims.min(2);
-        let mut r_out2 = 0.0_f64;
-        for corner in 0..(1usize << plane) {
-            let mut d2 = 0.0;
-            for a in 0..plane {
-                let hi = cfg.x_lo[a] + cfg.dx[a] * cfg.n_cells[a] as f64;
-                let x = if corner & (1 << a) != 0 {
-                    hi
-                } else {
-                    cfg.x_lo[a]
-                };
-                let d = x - center.get(a).copied().unwrap_or(0.0);
-                d2 += d * d;
-            }
-            r_out2 = r_out2.max(d2);
-        }
-        let r_out = r_out2.sqrt().max(1e-30);
-        let is_alpha = cfg.alpha > 0.0;
-        let nu_at = |r: f64| {
-            if is_alpha {
-                cfg.alpha * cfg.cs * cfg.cs / omega_k(r)
-            } else {
-                cfg.viscosity
-            }
-        };
-        // the explicit parabolic CFL cap dt <= C_visc w^2 / nu_max, C_visc = 0.1
-        // (the 2D/3D Navier-Stokes von-Neumann factor), w the narrowest physical cell
-        // width. nu_max at the outer radius.
-        let dt_cap = 0.1 * min_dx * min_dx / nu_at(r_out);
-        push(
-            "Scales",
-            if is_alpha { "alpha" } else { "nu" },
-            format!("{:.4}", if is_alpha { cfg.alpha } else { cfg.viscosity }),
-        );
-        push("Scales", "viscous dt cap", format!("{dt_cap:.2e}"));
-        // viscous diffusion time t_nu = r^2 / nu at the fiducial radius.
-        let nu1 = nu_at(1.0);
-        let t_nu = 1.0 / nu1;
-        if cfg.bodies.is_empty() {
-            push("Scales", "viscous time @r=1", format!("{t_nu:.3}"));
-        } else {
-            let t_orb = 2.0 * pi / omega_k(1.0);
-            push(
-                "Scales",
-                "viscous time @r=1",
-                format!("{t_nu:.2}  ({:.1} orbits)", t_nu / t_orb),
-            );
-            push("Scales", "orbital time @r=1", format!("{t_orb:.3}"));
-            // Reynolds = r v_kep / nu, Mach = v_kep / cs, with v_kep = Omega_k r at r=1.
-            let v_kep = omega_k(1.0);
-            push("Scales", "Reynolds @r=1", format!("{:.0}", v_kep / nu1));
-            if cfg.cs > 0.0 {
-                push("Scales", "Mach @r=1", format!("{:.1}", v_kep / cfg.cs));
-            }
-        }
-    }
-
-    // run: the schedule + outputs.
-    push("Run", "t_final", t_final_disp);
-    push("Run", "checkpoint dt", cp);
-    push("Run", "backend build", build_source_label());
-    push(
-        "Run",
-        "config sha256",
-        cfg.config_sha256.chars().take(12).collect(),
-    );
-    if custom_unit {
-        push(
-            "Run",
-            "time unit",
-            format!("1 {unit} = {:.4} code", cfg.time_unit),
-        );
-    }
-    push(
-        "Run",
-        "est. memory",
-        format!("{:.3} GB", est_memory_gb(cfg)),
-    );
-    push("Run", "output", cfg.data_dir.clone());
-
-    drop(push);
-    // the config author's own params, grouped by their ProblemParam(group=...); appended last so the
-    // core panel reads first, then each config's bespoke parameters.
-    rows.extend(cfg.custom_params.iter().cloned());
-    rows
-}
-
-/// equation-of-state one-liner: ideal gas carries gamma; isothermal regimes
-/// carry the (global or position-dependent) sound speed instead. the taub-mathews
-/// gas is parameter-free — the gamma it carries is an inert placeholder, and printing
-/// it would name a closure the run is not integrating.
-fn eos_label(cfg: &Config) -> String {
-    let isothermal = cfg.regime.contains("iso") || cfg.regime == "imhd";
-    if cfg.locally_isothermal {
-        "locally isothermal cs(x)".to_string()
-    } else if isothermal {
-        format!("isothermal (cs = {:.4})", cfg.cs)
-    } else if cfg.eos_name == "synge" {
-        "taub-mathews (gamma_eff: 5/3 cold -> 4/3 hot)".to_string()
-    } else {
-        format!("ideal gas (gamma = {:.4})", cfg.gamma)
-    }
-}
-
-/// per-axis boundary tags joined for display (e.g., "reflecting | outflow").
-fn boundary_label(cfg: &Config) -> String {
-    if cfg.boundaries.is_empty() {
-        "—".to_string()
-    } else {
-        cfg.boundaries
-            .iter()
-            .map(|b| format!("{b:?}").to_lowercase())
-            .collect::<Vec<_>>()
-            .join(" | ")
-    }
-}
-
-fn timestepping_label(ts: Timestepping) -> String {
-    match ts {
-        Timestepping::Euler => "euler (rk1)".to_string(),
-        Timestepping::Rk2 => "rk2".to_string(),
-        Timestepping::Rk3 => "rk3".to_string(),
-    }
-}
-
-/// the working-set memory estimate (gb), mirroring the python rich summary:
-/// (cons + prim + flux) buffers of `nvars` f64 per zone, plus the rk2 stage
-/// copy. mhd carries 9 vars (rho, v3, B3, e, chi); hydro carries dims + 3.
-fn est_memory_gb(cfg: &Config) -> f64 {
-    let n_zones: f64 = (0..cfg.dims).map(|ax| cfg.n_cells[ax] as f64).product();
-    let is_mhd = cfg.regime.contains("mhd");
-    let nvars = if is_mhd { 9.0 } else { cfg.dims as f64 + 3.0 };
-    let zbytes = 8.0 * nvars * n_zones;
-    let (ncons, nprims, nfluxes) = (1.0, 1.0, cfg.dims as f64);
-    let mut bytes = (ncons + nprims + nfluxes) * zbytes;
-    if matches!(cfg.timestepping, Timestepping::Rk2) {
-        bytes += 2.0 * ncons * zbytes;
-    }
-    bytes / 1024f64.powi(3)
-}
-
-/// the on-disk message log path: `<data_dir>simbi.log`. mirrors every posted
-/// message so a redirected/headless run keeps an auditable record.
-fn log_path(cfg: &Config) -> Option<String> {
-    if cfg.data_dir.is_empty() {
-        None
-    } else {
-        Some(format!("{}simbi.log", cfg.data_dir))
-    }
 }
 
 /// build `RefinementRegion<D>` boxes from the flat per-region [lo_0, hi_0, lo_1,
@@ -3095,241 +1909,13 @@ fn announce_retry_guard<const D: usize, const DOF: usize, Mem: symbi::symbi_xpu:
     let changed = store.retry_guard_recorded.is_some_and(|recorded| recorded != guard);
     let notable = guard != symbi_sim::retry_guard::RetryGuard::default() || store.severe_streak > 0 || changed;
     let report = symbi_sim::retry_guard::opening_report(&guard, store.retry_guard_recorded.as_ref(), store.severe_streak);
-    opening_record(cfg, &report, notable);
+    report::opening_record(cfg, &report, notable);
     let exclusion = store.retry_exclusion;
-    opening_record(
+    report::opening_record(
         cfg,
         &format!("retry exclusion: {exclusion}"),
         exclusion != symbi_sim::substrate_seam::RetryExclusion::None,
     );
-}
-
-/// one line of the run's opening record, appended to the run log (`<data_dir>simbi.log`) in the
-/// format of the posted messages; a `notable` line is printed on stderr as well
-fn opening_record(cfg: &Config, line: &str, notable: bool) {
-    use std::io::Write;
-    if notable {
-        for part in line.lines() {
-            eprintln!("SIMBI {part}");
-        }
-    }
-    let Some(path) = log_path(cfg) else { return };
-    if !cfg.data_dir.is_empty() {
-        let _ = std::fs::create_dir_all(&cfg.data_dir);
-    }
-    if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let ts = symbi_display::table::timestamp();
-        for part in line.lines() {
-            let _ = writeln!(log, "{ts} [{:<7}] {part}", "INFO");
-        }
-    }
-}
-
-/// build a typed `BodyCollection<f64, D>` from the parsed params. an accretion
-/// body becomes a black-hole sink (gravity + accretion onto the body);
-/// otherwise it is a fixed-potential gravitating mass. the `two_way_coupling`
-/// feedback flag is carried from config.
-/// parse each body's optional shape wire into an `SdfExpr`, parallel to `build_bodies`. `None` =
-/// the analytic sphere. `get_shape_json` admits only a wire the shape parser accepts, so every
-/// stored wire parses here.
-fn build_body_shapes(params: &[BodyParams]) -> Vec<Option<symbi_ib::sdf::SdfExpr<f64, 3>>> {
-    params
-        .iter()
-        .map(|b| {
-            b.shape_json.as_ref().map(|j| {
-                symbi_ib::sdf::SdfExpr::<f64, 3>::from_json(j).unwrap_or_else(|e| {
-                    panic!("immersed body shape admitted at configuration fails to parse: {e}")
-                })
-            })
-        })
-        .collect()
-}
-
-fn build_bodies<const D: usize>(
-    params: &[BodyParams],
-    binary: Option<&BinaryCfg>,
-) -> BodyCollection<f64, D> {
-    const ACCRETION: u64 = 2;
-    const RIGID: u64 = 1 << 4;
-    let mut coll = BodyCollection::new();
-    for (idx, b) in params.iter().enumerate() {
-        // the body position and velocity are cartesian components on every grid: the
-        // immersed-body kernels map the cell centroid to cartesian and take |x_cart - position|.
-        // a 3D spherical or cylindrical run gives (x, y, z); the 2D spherical (r, theta) and
-        // cylindrical (R, z) planes are the meridional x-z plane and give (x, z); the cylindrical
-        // (R, phi) plane gives (x, y). a centered accretor is the origin on every chart.
-        let pos = Tensor::new(std::array::from_fn(|ax| {
-            b.position.get(ax).copied().unwrap_or(0.0)
-        }));
-        let vel = Tensor::new(std::array::from_fn(|ax| {
-            b.velocity.get(ax).copied().unwrap_or(0.0)
-        }));
-        let body = if b.capability & ACCRETION != 0 {
-            let bh = Body::black_hole(
-                idx,
-                pos,
-                vel,
-                b.mass,
-                b.radius,
-                b.softening,
-                b.sink_rate,
-                // sink_delta: the sunset dittmann torque-free dial. the baked
-                // uniform-scaling drain ignores it; the backend field lingers
-                // only as the body_{idx}_delta expression scalar (defaults 1.0).
-                1.0,
-                b.accretion_radius,
-            );
-            // the declared surface stack selects the penalization kernel: a
-            // torque-free xi or a porosity dial
-            // switches off the pure drain. they are mutually exclusive
-            // (the python config rejects declaring both).
-            match (b.torque_free_xi, b.porosity) {
-                (Some(xi), _) => bh.with_surface(symbi_ib::SurfaceSpec::TorqueFree { xi }),
-                (None, Some(porosity)) => bh.with_surface(symbi_ib::SurfaceSpec::Porous {
-                    porosity,
-                    k_eta_n: b.k_eta_n,
-                    k_eta_t: b.k_eta_t,
-                }),
-                (None, None) => bh,
-            }
-        } else if b.capability & RIGID != 0 {
-            // a rigid wall: the drain-off porous surface. porosity 0 seals the drain
-            // channel (no mass removed); the normal channel (k_eta_n) enforces
-            // no-penetration and the tangential channel (k_eta_t, zero for free slip)
-            // enforces no-slip, both relaxing the gas velocity toward the body.
-            {
-                let mut body =
-                    Body::rigid_sphere(idx, pos, vel, b.mass, b.radius, b.inertia, b.no_slip)
-                        .with_surface(symbi_ib::SurfaceSpec::Porous {
-                            porosity: 0.0,
-                            k_eta_n: b.k_eta_n,
-                            k_eta_t: b.k_eta_t,
-                        })
-                        .with_spin_about(b.omega, Tensor::new(b.spin_axis));
-                // anisotropic principal moments override the isotropic default when specified
-                // (all-zero sentinel = unspecified).
-                if b.inertia_principal.iter().any(|&m| m > 0.0) {
-                    body = body.with_inertia_principal(b.inertia_principal);
-                }
-                body
-            }
-        } else {
-            Body::gravitational(idx, pos, vel, b.mass, b.radius, b.softening)
-        };
-        // the softening family, applied after the capability branch so neither arm can miss it.
-        // an accreting body and a bare gravitating one both carry a softening length, and both
-        // need to say which field that length describes.
-        let body = body.with_softening_kind(if b.softening_kind > 0.5 {
-            symbi_ib::SofteningKind::Compact
-        } else {
-            symbi_ib::SofteningKind::Plummer
-        });
-        // the magnetic coupling, applied on top of the surface stack: the force-selective slip when
-        // the wire carries the `magnetic.slip` group, the Ohmic sink for a positive resistivity, and
-        // transparency otherwise (a no-op on B for a hydro body). `validate_magnetic_slip_bodies`
-        // has already refused a body declaring both.
-        let body = match (b.magnetic_slip, b.magnetic_resistivity) {
-            (Some(slip), _) => body.with_magnetic(symbi_ib::MagneticSpec::Slip {
-                diffusivity_ratio: slip.diffusivity_ratio,
-                shell_width: slip.shell_width,
-                slip_length_ratio: slip.slip_length_ratio,
-                field_regularization: slip.field_regularization,
-                placement: slip.placement,
-            }),
-            (None, Some(eta)) if eta > 0.0 => {
-                body.with_magnetic(symbi_ib::MagneticSpec::Resistive { eta })
-            }
-            _ => body,
-        };
-        coll = coll.add(body.with_two_way_coupling(b.two_way_coupling));
-    }
-    // attach the prescribed binary orbit so `apply_body_deltas` advances the two components on their
-    // Keplerian orbit each step (the components were built at the Keplerian ICs in parse_binary_components).
-    if let Some(bin) = binary {
-        // `as_binary` flips the orbital-advance capability `advance_binary` gates on; `with_binary_params`
-        // supplies the orbit. both are required (the flag and the params are separate).
-        coll = coll
-            .as_binary()
-            .with_frame(bin.frame)
-            .with_binary_params(symbi_ib::BinaryParams::new(
-                bin.total_mass,
-                bin.semi_major,
-                bin.eccentricity,
-                bin.mass_ratio,
-            ));
-    }
-    coll
-}
-
-/// build the immersed bodies and, for a cartesian kerr-schild excision run, auto-append the GR
-/// excision horizon as a first-class diagnostic body. the horizon is not a user-placed body — it is
-/// the excision surface itself — so it is synthesized from the spacetime config: the shell-flux
-/// accretion ledger is measured through a coordinate sphere at `diagnostic_radius = 1.5 r_+ = 3 M`
-/// (outside the horizon, where the flux is well-posed and, with the covariant energy, radius-
-/// invariant at steady state). cartesian GR always uses the kerr-schild chart (schwarzschild is
-/// spherical), so `spacetime != minkowski && coord == cartesian && r_exc > 0` selects it.
-/// append the bonded-assembly fragments beyond the source prefix and build
-/// the pair-physics carrier. every fragment is a sealed rigid sphere (the
-/// drain-off porous wall); bond indices shift by the source-body count. the
-/// caller pushes the returned physics through `attach_fragment_physics` and
-/// keeps `shapes` parallel to the collection (fragments are analytic spheres).
-fn append_fragments<const D: usize>(
-    coll: BodyCollection<f64, D>,
-    shapes: &mut Vec<Option<symbi_ib::sdf::SdfExpr<f64, 3>>>,
-    asm: &BondedAssemblyParams,
-) -> (BodyCollection<f64, D>, symbi_ib::FragmentPhysics) {
-    let base = coll.len();
-    let mut coll = coll;
-    for k in 0..asm.positions.len() {
-        let pos = Tensor::new(std::array::from_fn(|ax| {
-            asm.positions[k].get(ax).copied().unwrap_or(0.0)
-        }));
-        let vel = Tensor::new(std::array::from_fn(|ax| {
-            asm.velocities[k].get(ax).copied().unwrap_or(0.0)
-        }));
-        let body = Body::rigid_sphere(
-            base + k,
-            pos,
-            vel,
-            asm.masses[k],
-            asm.radii[k],
-            asm.inertias[k],
-            true,
-        )
-        .with_surface(symbi_ib::SurfaceSpec::Porous {
-            porosity: 0.0,
-            k_eta_n: asm.k_eta_n,
-            k_eta_t: asm.k_eta_t,
-        })
-        .with_two_way_coupling(asm.mobile[k]);
-        coll = coll.add_fragment(body);
-        shapes.push(None);
-    }
-    let bonds = asm
-        .bonds
-        .iter()
-        .map(|&(i, j)| {
-            symbi_ib::Bond::form(
-                base + i,
-                base + j,
-                coll.get(base + i),
-                coll.get(base + j),
-                asm.bond_material,
-            )
-        })
-        .collect();
-    let physics = symbi_ib::FragmentPhysics {
-        bonds,
-        contacts: asm.contact.map(symbi_ib::Contacts::new),
-        gravity: asm.gravity,
-    };
-    (coll, physics)
-}
-
-/// whether a run carries the horizon body, whose ledger books the accretion through the shell
-/// around the excised core: an excised curved spacetime on the cartesian chart
-fn builds_horizon_body(cfg: &Config) -> bool {
-    cfg.spacetime != "minkowski" && cfg.coord_system == "cartesian" && cfg.excision_radius > 0.0
 }
 
 /// the single hierarchy's root ghost depth for the isothermal closure's whole patch: the builder's
@@ -3416,940 +2002,6 @@ macro_rules! install_refined_closure {
         }
         eprintln!("SIMBI closure: the whole-patch closure peaked at {} MiB of temporary storage", peak.div_ceil(1 << 20));
     }};
-}
-
-/// the radius of the horizon ledger's diagnostic shell: 1.5 r_+ of the schwarzschild hole, outside
-/// the horizon and the excised core
-fn horizon_diagnostic_radius(cfg: &Config) -> f64 {
-    3.0 * cfg.schwarzschild_mass
-}
-
-/// whether the run books a horizon ledger: the run asks for it (`horizon_ledger`) on an excised
-/// cartesian kerr-schild box, and the horizon body that books it is the run's only body there
-fn carries_horizon_ledger(cfg: &Config) -> bool {
-    builds_horizon_body(cfg) && cfg.horizon_ledger
-}
-
-/// whether the run carries an immersed body: a declared one, or the horizon body of a ledger
-fn carries_bodies(cfg: &Config) -> bool {
-    !cfg.bodies.is_empty() || carries_horizon_ledger(cfg)
-}
-
-/// the horizon ledger is the root's (single owning level): the root books the flux through the
-/// diagnostic shell once per accepted root step, as an unrefined grid does, and every refinement
-/// region keeps clear of the shell and the band of root cells whose state the shell faces read. a
-/// patch over that band would replace the root's evolution there with restricted and refluxed fine
-/// data, so the ledger would book a flux the root never applied. the shell stays where the horizon
-/// sets it; a patch that needs to cross it is refused, and a composite ledger booking each level's
-/// share of the shell is the alternative this restriction defers.
-///
-/// the band reaches `(reach + 1) dx + diagonal / 2` either side of the oblate kerr-schild shell
-/// `r_ks = r_diag`: a shell face reads root cells up to `reach` along its normal from a cell whose
-/// centroid lies within half a root-cell diagonal of the shell, and a covered cell beside one of
-/// those cells would have the reflux correct it, so a box farther than that from the shell covers
-/// no cell the shell faces read. a region box meets the band when it reaches inside the outer
-/// spheroid and does not lie wholly inside the inner one; the spheroid's quadratic form is
-/// separable, so its least and greatest values over a box are exact
-fn check_horizon_shell_clearance(cfg: &Config) -> Result<(), String> {
-    if !(cfg.refinement_enabled && carries_horizon_ledger(cfg)) {
-        return Ok(());
-    }
-    let reach = match cfg.reconstruction_name.as_str() {
-        "pcm" => 1.0,
-        "ppm" => 3.0,
-        _ => 2.0,
-    };
-    horizon_shell_clearance(&cfg.refinement_regions, &cfg.dx[..cfg.dims], reach, horizon_diagnostic_radius(cfg), cfg.kerr_spin)
-}
-
-/// the band test of `check_horizon_shell_clearance` over the regions' boxes on a root of spacing
-/// `dx` (one entry per axis), a stencil of `reach` cells, the shell `r_diag` and the spin
-fn horizon_shell_clearance(regions: &[Vec<f64>], dx: &[f64], reach: f64, r_diag: f64, spin: f64) -> Result<(), String> {
-    let dims = dx.len();
-    let diagonal = dx.iter().map(|d| d * d).sum::<f64>().sqrt();
-    let widest = dx.iter().copied().fold(0.0, f64::max);
-    let width = (reach + 1.0) * widest + 0.5 * diagonal;
-    let (r_out, r_in) = (r_diag + width, r_diag - width);
-    let a2 = spin * spin;
-    // the spheroid r_ks = r: (x^2 + y^2) / (r^2 + a^2) + z^2 / r^2 = 1; the polar axis is z in 3d
-    let weights = |r: f64| -> Vec<f64> {
-        (0..dims).map(|ax| if dims == 3 && ax == 2 { 1.0 / (r * r) } else { 1.0 / (r * r + a2) }).collect()
-    };
-    let least_square = |lo: f64, hi: f64| if lo > 0.0 { lo * lo } else if hi < 0.0 { hi * hi } else { 0.0 };
-    for region in regions.iter().filter(|r| r.len() >= 2 * dims) {
-        let w_out = weights(r_out);
-        let least: f64 = (0..dims).map(|ax| w_out[ax] * least_square(region[2 * ax], region[2 * ax + 1])).sum();
-        let inside_inner = r_in > 0.0 && {
-            let w_in = weights(r_in);
-            let greatest: f64 = (0..dims)
-                .map(|ax| w_in[ax] * region[2 * ax].powi(2).max(region[2 * ax + 1].powi(2)))
-                .sum();
-            greatest < 1.0
-        };
-        if least <= 1.0 && !inside_inner {
-            return Err(format!(
-                "refinement region {region:?} meets the horizon ledger's diagnostic shell (r_ks = \
-                 {r_diag:.3}) or its band of {width:.3} either side, the root cells the shell faces \
-                 read; the root books the horizon ledger and a patch there would replace the flux it \
-                 applies. keep the refinement region outside r_ks = {r_out:.3} or inside r_ks = \
-                 {:.3}",
-                r_in.max(0.0)
-            ));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod horizon_shell_clearance_tests {
-    use super::horizon_shell_clearance;
-
-    /// a plm root of spacing 0.1 around a unit-mass hole, the shell at r = 3: the band reaches
-    /// 3 cells and half a diagonal, 0.3 + 0.087 = 0.387, either side
-    fn check(region: [f64; 6], spin: f64) -> Result<(), String> {
-        horizon_shell_clearance(&[region.to_vec()], &[0.1; 3], 2.0, 3.0, spin)
-    }
-
-    #[test]
-    fn a_region_across_the_shell_is_refused_by_name() {
-        let err = check([2.5, 4.0, -0.2, 0.2, -0.2, 0.2], 0.0).expect_err("admitted");
-        assert!(err.contains("meets the horizon ledger's diagnostic shell"), "{err}");
-    }
-
-    #[test]
-    fn a_region_inside_the_band_is_refused_and_one_clear_of_it_admitted() {
-        assert!(check([3.3, 4.5, -0.1, 0.1, -0.1, 0.1], 0.0).is_err());
-        assert!(check([3.45, 4.5, -0.1, 0.1, -0.1, 0.1], 0.0).is_ok());
-    }
-
-    #[test]
-    fn a_region_inside_the_inner_spheroid_is_admitted() {
-        // wholly inside r_ks = 3 - 0.387 = 2.61, and refused when it reaches into the band
-        assert!(check([1.5, 2.0, -0.3, 0.3, -0.3, 0.3], 0.0).is_ok());
-        assert!(check([1.5, 2.7, -0.3, 0.3, -0.3, 0.3], 0.0).is_err());
-    }
-
-    #[test]
-    fn the_shell_is_the_oblate_spheroid_of_the_spin() {
-        // a = 0.9 widens the equator to sqrt(r^2 + a^2): a box clear of the a = 0 band at x = 3.45
-        // meets the spinning shell, and along the spin axis the same box stays clear
-        assert!(check([3.45, 4.5, -0.1, 0.1, -0.1, 0.1], 0.9).is_err());
-        assert!(check([-0.1, 0.1, -0.1, 0.1, 3.45, 4.5], 0.9).is_ok());
-    }
-}
-
-/// the shapes parallel to `build_bodies_and_horizon`: each user body's shape, then the horizon's
-/// analytic sphere when the run carries it
-fn build_body_shapes_and_horizon(cfg: &Config) -> Vec<Option<symbi_ib::sdf::SdfExpr<f64, 3>>> {
-    let mut shapes = build_body_shapes(&cfg.bodies);
-    if carries_horizon_ledger(cfg) {
-        shapes.push(None);
-    }
-    shapes
-}
-
-fn build_bodies_and_horizon<const D: usize>(cfg: &Config) -> BodyCollection<f64, D> {
-    let mut coll = build_bodies::<D>(&cfg.bodies, cfg.binary.as_ref());
-    if carries_horizon_ledger(cfg) {
-        let diagnostic_radius = horizon_diagnostic_radius(cfg);
-        let idx = coll.len();
-        coll = coll.add(symbi_ib::Body::horizon(
-            idx,
-            cfg.excision_radius,
-            diagnostic_radius,
-        ));
-    }
-    coll
-}
-
-/// the body diagnostics table of a run that samples its bodies at a positive cadence, continued
-/// from the file its data directory holds; `None` for every other run, which reads and writes
-/// no table. the cadence is in natural units, as the checkpoint cadence is. every driver opens
-/// its table here, so each refuses a table from a later history the same way.
-fn body_diagnostics_table(cfg: &Config) -> Result<Option<DiagnosticsTable>, String> {
-    if !(cfg.diagnostic_interval > 0.0 && carries_bodies(cfg)) {
-        return Ok(None);
-    }
-    let interval = (cfg.diagnostic_interval * cfg.time_unit).max(f64::MIN_POSITIVE);
-    DiagnosticsTable::open(format!("{}diagnostics.dat", cfg.data_dir), interval, cfg.start_time).map(Some)
-}
-
-/// the body diagnostics table on a launch: the coordinator's alone, every worker's bodies
-/// being the same
-fn coordinator_body_table(cfg: &Config, me: symbi_fabric::WorkerId) -> Result<Option<DiagnosticsTable>, String> {
-    if me == symbi_fabric::WorkerId(0) { body_diagnostics_table(cfg) } else { Ok(None) }
-}
-
-/// every body's row of the diagnostics table: the instantaneous body state, position, velocity,
-/// the gas reaction force and torque (the body-feedback accumulator's per-step consolidation),
-/// mass, and for black-hole sinks the cumulative accreted mass and the instantaneous accretion
-/// rate. a row is three-component for every grid dimension, an axis beyond the grid's reading
-/// exactly zero: one schema serves 1d, 2d and 3d runs, and a 3d run keeps its z components.
-fn body_rows<const D: usize>(bodies: &BodyCollection<f64, D>) -> Vec<BodyRow> {
-    let comp = |t: &Tensor<f64, D>, ax: usize| if ax < D { t[ax] } else { 0.0 };
-    (0..bodies.len())
-        .map(|bb| {
-            let b = bodies.get(bb);
-            let (accreted, rate) = match b.kind {
-                BodyKind::BlackHole {
-                    total_accreted_mass,
-                    accretion_rate,
-                    ..
-                } => (total_accreted_mass, accretion_rate),
-                _ => (0.0, 0.0),
-            };
-            [
-                comp(&b.position, 0),
-                comp(&b.position, 1),
-                comp(&b.position, 2),
-                comp(&b.velocity, 0),
-                comp(&b.velocity, 1),
-                comp(&b.velocity, 2),
-                comp(&b.force, 0),
-                comp(&b.force, 1),
-                comp(&b.force, 2),
-                b.torque[0],
-                b.torque[1],
-                b.torque[2],
-                b.mass,
-                accreted,
-                rate,
-            ]
-        })
-        .collect()
-}
-
-/// the sample of the clock a run starts from, written where the table leaves it to this run: a
-/// new table, or one that ends before that clock. reports whether the sample was written.
-fn record_start_sample<const D: usize>(table: Option<&DiagnosticsTable>, time: f64, bodies: Option<&BodyCollection<f64, D>>) -> bool {
-    match (table, bodies) {
-        (Some(table), Some(bodies)) if table.owes_start_sample() => {
-            let _ = table.append(time, &body_rows(bodies));
-            true
-        }
-        _ => false,
-    }
-}
-
-/// the sample of a step that reached the table's cadence. every driver samples through this
-/// cursor, so their cadences agree. reports whether the step reached the cadence.
-fn record_step_sample<const D: usize>(table: Option<&mut DiagnosticsTable>, time: f64, bodies: Option<&BodyCollection<f64, D>>) -> bool {
-    let Some(table) = table else {
-        return false;
-    };
-    if !table.due(time) {
-        return false;
-    }
-    if let Some(bodies) = bodies {
-        let _ = table.append(time, &body_rows(bodies));
-    }
-    true
-}
-
-// the public boundary of the magnetic-slip sink: the parsed body wire becomes `MagneticSpec::Slip`,
-// the contract refuses runs the operator is not built for, and a configured slip body allocates its
-// workspace and drives the palindromic coupled step through the ordinary root advance.
-#[cfg(test)]
-mod magnetic_slip_boundary_tests {
-    use crate::config::MagneticSlipParams;
-    use super::*;
-    use symbi::sim::refinement::Hierarchy;
-    use symbi::sim::refinement::hierarchy::{slip_schedule_arm, slip_schedule_take};
-    use symbi::sim::state::{Boundaries, BoundaryType, SimStateGeneric};
-    use symbi::symbi_xpu::{CpuSpace, HostMemory};
-    use symbi_geometry::Cartesian;
-    use symbi_hydro::eos::IdealGas;
-    use symbi_hydro::mhd_state::MhdPrim;
-    use symbi_hydro::newtonian_mhd::NewtonianMhd;
-    use symbi_hydro::state::Prim;
-
-    const SLIP: MagneticSlipParams = MagneticSlipParams {
-        diffusivity_ratio: 2.0,
-        shell_width: 0.12,
-        slip_length_ratio: 1.0,
-        field_regularization: 0.1,
-        placement: 0.0,
-    };
-
-    // a gravitating accretor with a plain drain at the box center: the surface stack a slip
-    // coupling closes on.
-    fn draining_sink(slip: Option<MagneticSlipParams>, resistivity: Option<f64>) -> BodyParams {
-        BodyParams {
-            capability: 3, // gravitational | accretion
-            mass: 1.0,
-            radius: 0.22,
-            position: vec![0.5, 0.5, 0.5],
-            velocity: vec![0.0, 0.0, 0.0],
-            softening: 0.05,
-            softening_kind: 0.0,
-            accretion_radius: 0.22,
-            sink_rate: 1.0,
-            porosity: None,
-            k_eta_n: 0.0,
-            k_eta_t: 0.0,
-            torque_free_xi: None,
-            inertia: 0.0,
-            no_slip: false,
-            shape_json: None,
-            omega: 0.0,
-            spin_axis: [0.0, 0.0, 1.0],
-            inertia_principal: [0.0; 3],
-            two_way_coupling: false,
-            magnetic_resistivity: resistivity,
-            magnetic_slip: slip,
-        }
-    }
-
-    #[test]
-    fn build_bodies_carries_exactly_one_magnetic_coupling() {
-        let slip = build_bodies::<3>(&[draining_sink(Some(SLIP), None)], None);
-        assert_eq!(
-            slip.get(0).spec.magnetic,
-            symbi_ib::MagneticSpec::Slip {
-                diffusivity_ratio: 2.0,
-                shell_width: 0.12,
-                slip_length_ratio: 1.0,
-                field_regularization: 0.1,
-                placement: 0.0,
-            }
-        );
-        let resistive = build_bodies::<3>(&[draining_sink(None, Some(0.1))], None);
-        assert_eq!(resistive.get(0).spec.magnetic, symbi_ib::MagneticSpec::Resistive { eta: 0.1 });
-        let transparent = build_bodies::<3>(&[draining_sink(None, None)], None);
-        assert_eq!(transparent.get(0).spec.magnetic, symbi_ib::MagneticSpec::None);
-    }
-
-    #[test]
-    fn prescribed_binary_build_keeps_each_components_magnetic_coupling() {
-        let params = vec![
-            draining_sink(Some(SLIP), None),
-            draining_sink(None, Some(0.25)),
-        ];
-        let binary = BinaryCfg {
-            total_mass: 2.0,
-            semi_major: 1.0,
-            eccentricity: 0.0,
-            mass_ratio: 1.0,
-            frame: symbi_ib::ReferenceFrame::Inertial,
-        };
-        let bodies = build_bodies::<2>(&params, Some(&binary));
-        assert!(bodies.is_binary());
-        assert!(matches!(
-            bodies.get(0).spec.magnetic,
-            symbi_ib::MagneticSpec::Slip { .. }
-        ));
-        assert_eq!(
-            bodies.get(1).spec.magnetic,
-            symbi_ib::MagneticSpec::Resistive { eta: 0.25 }
-        );
-    }
-
-    #[test]
-    fn a_magnetized_drain_is_admitted_on_cartesian_grids_alone() {
-        let sink = draining_sink(None, None);
-        validate_magnetized_drain_bodies(std::slice::from_ref(&sink), "nmhd", 3, "cartesian")
-            .expect("a 3D cartesian magnetized drain");
-        validate_magnetized_drain_bodies(std::slice::from_ref(&sink), "imhd", 2, "cartesian")
-            .expect("a 2.5D cartesian isothermal magnetized drain");
-        validate_magnetized_drain_bodies(std::slice::from_ref(&sink), "newtonian", 2, "spherical")
-            .expect("a hydro drain runs on every chart");
-        let err = validate_magnetized_drain_bodies(std::slice::from_ref(&sink), "nmhd", 2, "cylindrical")
-            .expect_err("a magnetized drain on the cylindrical section is refused");
-        assert!(err.contains("local Alfven rate") && err.contains("2D cylindrical"), "{err}");
-        let err = validate_magnetized_drain_bodies(std::slice::from_ref(&sink), "rmhd", 3, "spherical")
-            .expect_err("a magnetized drain on a spherical grid is refused");
-        assert!(err.contains("3D spherical"), "{err}");
-    }
-
-    #[test]
-    fn the_boundary_admits_the_slip_only_where_the_operator_is_built() {
-        let check = |bodies: &[BodyParams], regime: &str, dims: usize, coords: &str, iso: bool| {
-            validate_magnetic_slip_bodies(bodies, regime, dims, coords, iso)
-        };
-        check(&[draining_sink(Some(SLIP), None)], "nmhd", 3, "cartesian", false)
-            .expect("an adiabatic 3D cartesian draining sink carries the slip");
-        check(&[draining_sink(Some(SLIP), None)], "nmhd", 2, "cartesian", false)
-            .expect("an adiabatic 2.5D cartesian draining sink carries the slip");
-        // the contract binds slip bodies only; other couplings run wherever they already run.
-        check(&[draining_sink(None, Some(0.1))], "imhd", 2, "spherical", true)
-            .expect("a resistive sink is outside this contract");
-        let open_porous = {
-            let mut b = draining_sink(Some(SLIP), None);
-            b.porosity = Some(0.5);
-            b
-        };
-        check(&[open_porous], "nmhd", 3, "cartesian", false).expect("an open porous surface drains");
-        let torque_free = {
-            let mut b = draining_sink(Some(SLIP), None);
-            b.torque_free_xi = Some(0.5);
-            b
-        };
-        check(&[torque_free], "nmhd", 3, "cartesian", false).expect("a torque-free drain drains");
-
-        let sealed = {
-            let mut b = draining_sink(Some(SLIP), None);
-            b.porosity = Some(0.0);
-            b
-        };
-        let no_sink = {
-            let mut b = draining_sink(Some(SLIP), None);
-            b.capability = 1;
-            b
-        };
-        // the isothermal slip is built too: its heat leaves through the cooling reservoir.
-        check(&[draining_sink(Some(SLIP), None)], "imhd", 3, "cartesian", false)
-            .expect("an isothermal 3D cartesian draining sink carries the slip");
-        let refused: [(&str, Vec<BodyParams>, &str, usize, &str, bool); 7] = [
-            ("both couplings", vec![draining_sink(Some(SLIP), Some(0.1))], "nmhd", 3, "cartesian", false),
-            ("relativistic regime", vec![draining_sink(Some(SLIP), None)], "rmhd", 3, "cartesian", false),
-            ("locally isothermal", vec![draining_sink(Some(SLIP), None)], "nmhd", 3, "cartesian", true),
-            ("one dimension", vec![draining_sink(Some(SLIP), None)], "nmhd", 1, "cartesian", false),
-            ("spherical chart", vec![draining_sink(Some(SLIP), None)], "nmhd", 3, "spherical", false),
-            ("sealed porous surface", vec![sealed], "nmhd", 3, "cartesian", false),
-            ("no sink", vec![no_sink], "nmhd", 3, "cartesian", false),
-        ];
-        for (label, bodies, regime, dims, coords, iso) in refused {
-            let err = check(&bodies, regime, dims, coords, iso)
-                .expect_err(&format!("{label}: the boundary admitted the slip"));
-            assert!(err.contains("magnetic slip") || err.contains("immersed body"), "{label}: {err}");
-        }
-    }
-
-    // the same wire on a 2.5D grid: the workspace carries the cell B_z complex, and the root advance
-    // runs the coupled composition.
-    #[test]
-    fn a_configured_slip_body_drives_the_coupled_step_on_a_2p5d_grid() {
-        let n = 12usize;
-        let dx = 1.0 / n as f64;
-        let k = 2.0 * std::f64::consts::PI;
-        let (a0, b0) = (0.3, 0.2);
-        let sim = SimStateGeneric::<NewtonianMhd, 2, 3, Cartesian, IdealGas<f64>, CpuSpace, HostMemory, f64>::build(
-            NewtonianMhd,
-            IdealGas { gamma: 5.0 / 3.0 },
-            Cartesian,
-        )
-        .cells([n, n])
-        .origin([0.0, 0.0])
-        .spacing([dx, dx])
-        .boundaries(Boundaries::uniform(BoundaryType::Periodic))
-        .cfl(0.3)
-        .allocate()
-        .expect("sim construction")
-        .set_initial(move |[x, y]| {
-            let bx = |xf: f64| -a0 * (k * xf).cos() * (k * y).sin();
-            let by = |yf: f64| a0 * (k * x).sin() * (k * yf).cos();
-            MhdPrim::new(
-                Prim::adiabatic(Density(1.0), Tensor::new([0.0, 0.0, 0.0]), Pressure(1.0)),
-                Tensor::new([
-                    0.5 * (bx(x - 0.5 * dx) + bx(x + 0.5 * dx)),
-                    0.5 * (by(y - 0.5 * dx) + by(y + 0.5 * dx)),
-                    b0 * (k * x).cos() * (k * y).cos(),
-                ]),
-            )
-        })
-        .seed_faces(move |axis, [x, y]| match axis {
-            0 => -a0 * (k * x).cos() * (k * y).sin(),
-            _ => a0 * (k * x).sin() * (k * y).cos(),
-        })
-        .build();
-        let mut body = draining_sink(Some(SLIP), None);
-        body.position = vec![0.5, 0.5];
-        body.velocity = vec![0.0, 0.0];
-        let sim = sim.with_bodies(build_bodies::<2>(&[body], None));
-        {
-            let mhd = sim.fields.mhd.as_ref().expect("mhd fields");
-            let ws = mhd.magnetic_slip.as_ref().expect("the slip workspace was not allocated");
-            assert!(ws.z.is_some(), "the 2.5D workspace carries no cell B_z complex");
-        }
-        let sub = symbi::regimes::substrate_newtonian_mhd::NewtonianMhdSubstrateKernelSet::<
-            HostMemory,
-            f64,
-            2,
-        >::new(5.0 / 3.0, 0.3, 1.0, &sim.geom.allocated);
-        let mut hier = Hierarchy::single(sim, sub);
-        hier.prime();
-        slip_schedule_arm();
-        hier.step_root_with_dt(2.0e-3);
-        let trace = slip_schedule_take().expect("the schedule spy was armed");
-        let ops: Vec<&str> = trace.iter().map(|(op, _)| *op).collect();
-        assert_eq!(ops, ["D", "M", "H", "M", "D"], "the 2.5D root advance did not run the coupled step");
-    }
-
-    // the wire a config produces, built into a 3D adiabatic MHD state: the slip workspace and the
-    // quadrature scratch are allocated when the bodies attach, and one root advance runs the
-    // palindromic D(dt/2) M(dt/2) H(dt) M(dt/2) D(dt/2) composition.
-    #[test]
-    fn a_configured_slip_body_allocates_its_workspace_and_drives_the_coupled_step() {
-        let n = 12usize;
-        let dx = 1.0 / n as f64;
-        let k = 2.0 * std::f64::consts::PI;
-        let a0 = 0.3;
-        let sim = SimStateGeneric::<
-            NewtonianMhd,
-            3,
-            3,
-            Cartesian,
-            IdealGas<f64>,
-            CpuSpace,
-            HostMemory,
-            f64,
-        >::build(NewtonianMhd, IdealGas { gamma: 5.0 / 3.0 }, Cartesian)
-        .cells([n, n, n])
-        .origin([0.0, 0.0, 0.0])
-        .spacing([dx, dx, dx])
-        .boundaries(Boundaries::uniform(BoundaryType::Periodic))
-        .cfl(0.3)
-        .allocate()
-        .expect("sim construction")
-        // the cell field is the exact average of its bounding faces, so the seeding deposits the
-        // magnetic energy the first primitive recovery subtracts.
-        .set_initial(move |[x, y, _z]| {
-            let bx = |xf: f64| -a0 * (k * xf).cos() * (k * y).sin();
-            let by = |yf: f64| a0 * (k * x).sin() * (k * yf).cos();
-            MhdPrim::new(
-                Prim::adiabatic(Density(1.0), Tensor::new([0.0, 0.0, 0.0]), Pressure(1.0)),
-                Tensor::new([
-                    0.5 * (bx(x - 0.5 * dx) + bx(x + 0.5 * dx)),
-                    0.5 * (by(y - 0.5 * dx) + by(y + 0.5 * dx)),
-                    0.0,
-                ]),
-            )
-        })
-        .seed_faces(move |axis, [x, y, _z]| match axis {
-            0 => -a0 * (k * x).cos() * (k * y).sin(),
-            1 => a0 * (k * x).sin() * (k * y).cos(),
-            _ => 0.0,
-        })
-        .build();
-        let sim = sim.with_bodies(build_bodies::<3>(&[draining_sink(Some(SLIP), None)], None));
-        {
-            let mhd = sim.fields.mhd.as_ref().expect("mhd fields");
-            assert!(mhd.magnetic_slip.is_some(), "the slip midpoint workspace was not allocated");
-            assert!(mhd.slip_quadrature.is_some(), "the slip quadrature scratch was not allocated");
-        }
-        let sub = symbi::regimes::substrate_newtonian_mhd::NewtonianMhdSubstrateKernelSet3D::<
-            HostMemory,
-            f64,
-        >::new(5.0 / 3.0, 0.3, 1.0, &sim.geom.allocated);
-        let mut hier = Hierarchy::single(sim, sub);
-        hier.prime();
-        slip_schedule_arm();
-        hier.step_root_with_dt(2.0e-3);
-        let trace = slip_schedule_take().expect("the schedule spy was armed");
-        let ops: Vec<&str> = trace.iter().map(|(op, _)| *op).collect();
-        assert_eq!(ops, ["D", "M", "H", "M", "D"], "the root advance did not run the coupled step");
-    }
-}
-
-#[cfg(test)]
-mod diagnostics_tests {
-    use super::*;
-
-    fn porous_body(x: f64) -> BodyParams {
-        BodyParams {
-            capability: 2,
-            mass: 1.0,
-            radius: 0.0,
-            position: vec![x, 0.0],
-            velocity: vec![0.0, 0.0],
-            softening: 0.05,
-            softening_kind: 0.0,
-            accretion_radius: 0.2,
-            sink_rate: 1.0,
-            porosity: Some(0.5),
-            k_eta_n: 1.0,
-            k_eta_t: 0.0,
-            torque_free_xi: None,
-            inertia: 0.0,
-            no_slip: false,
-            shape_json: None,
-            omega: 0.0,
-            spin_axis: [0.0, 0.0, 1.0],
-            inertia_principal: [0.0; 3],
-            two_way_coupling: false,
-            magnetic_resistivity: None,
-            magnetic_slip: None,
-        }
-    }
-
-    #[test]
-    fn porous_masks_reject_order_dependent_overlap() {
-        let error = validate_porous_body_overlaps(&[porous_body(0.0), porous_body(0.3)])
-            .expect_err("overlapping porous masks were accepted");
-        assert!(error.contains("order-dependent"), "{error}");
-        validate_porous_body_overlaps(&[porous_body(0.0), porous_body(0.5)])
-            .expect("separated porous masks were rejected");
-    }
-
-    // the diagnostics row carries all three components for every grid
-    // dimension — a 3d run's z position/velocity/force and the full torque
-    // vector survive, and the header names every column (readers parse it).
-    #[test]
-    fn diagnostics_row_is_three_component_in_3d() {
-        let mut b = symbi_ib::Body::<f64, 3>::black_hole(
-            0,
-            Tensor::new([1.0, 2.0, 3.0]),
-            Tensor::new([0.1, 0.2, 0.3]),
-            1.0,
-            0.1,
-            0.05,
-            0.5,
-            0.0,
-            0.2,
-        );
-        b.force = Tensor::new([4.0, 5.0, 6.0]);
-        b.torque = Tensor::new([7.0, 8.0, 9.0]);
-        let bodies = BodyCollection::new().add(b);
-
-        // the process id keeps concurrent test binaries off each other's file. a fixed
-        // path under the system temp directory is shared by every run on the machine,
-        // and a second one appending while this one reads yields a row that parses as
-        // text rather than as numbers.
-        let dir = std::env::temp_dir().join(format!("symbi_diag_dat_3d_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("diagnostics.dat");
-        let _ = std::fs::remove_file(&path);
-        let written = DiagnosticsTable::open(path.to_str().unwrap().to_string(), 1.0, 0.5).unwrap();
-        written.append(0.5, &body_rows(&bodies)).unwrap();
-
-        let text = std::fs::read_to_string(&path).unwrap();
-        let mut lines = text.lines();
-        let header: Vec<&str> = lines
-            .next()
-            .unwrap()
-            .trim_start_matches('#')
-            .split_whitespace()
-            .collect();
-        let row: Vec<f64> = lines
-            .next()
-            .unwrap()
-            .split_whitespace()
-            .map(|v| v.parse().unwrap())
-            .collect();
-        assert_eq!(header.len(), row.len(), "header names every column");
-        let col = |name: &str| row[header.iter().position(|h| *h == name).unwrap()];
-        assert_eq!(col("z"), 3.0);
-        assert_eq!(col("vz"), 0.3);
-        assert_eq!(col("fz"), 6.0);
-        assert_eq!(col("torque_x"), 7.0);
-        assert_eq!(col("torque_z"), 9.0);
-        assert_eq!(col("mass"), 1.0);
-    }
-
-    // a 2d run pads the unused axis with exact zeros — one schema for every D.
-    #[test]
-    fn diagnostics_row_pads_2d_with_zeros() {
-        let bodies = BodyCollection::new().add(symbi_ib::Body::<f64, 2>::gravitational(
-            0,
-            Tensor::new([1.0, 2.0]),
-            Tensor::zeros(),
-            1.0,
-            0.1,
-            0.05,
-        ));
-        // the process id keeps concurrent test binaries off each other's file. a fixed
-        // path under the system temp directory is shared by every run on the machine,
-        // and a second one appending while this one reads yields a row that parses as
-        // text rather than as numbers.
-        let dir = std::env::temp_dir().join(format!("symbi_diag_dat_2d_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("diagnostics.dat");
-        let _ = std::fs::remove_file(&path);
-        let written = DiagnosticsTable::open(path.to_str().unwrap().to_string(), 1.0, 0.0).unwrap();
-        written.append(0.0, &body_rows(&bodies)).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        let header: Vec<&str> = text
-            .lines()
-            .next()
-            .unwrap()
-            .trim_start_matches('#')
-            .split_whitespace()
-            .collect();
-        let row: Vec<f64> = text
-            .lines()
-            .nth(1)
-            .unwrap()
-            .split_whitespace()
-            .map(|v| v.parse().unwrap())
-            .collect();
-        let col = |name: &str| row[header.iter().position(|h| *h == name).unwrap()];
-        assert_eq!(col("z"), 0.0);
-        assert_eq!(col("vz"), 0.0);
-        assert_eq!(col("fz"), 0.0);
-    }
-
-    // the two-way-coupling flag reaches the built body: build_bodies must carry
-    // it from config (feedback onto a non-accreting gravitating mass is opt-in
-    // via this flag; a hardcoded coupling = false would drop it).
-    #[test]
-    fn build_bodies_carries_two_way_coupling() {
-        let params = vec![BodyParams {
-            capability: 2, // accretion
-            mass: 1.0,
-            radius: 0.1,
-            position: vec![0.0, 0.0],
-            velocity: vec![0.0, 0.0],
-            softening: 0.05,
-            softening_kind: 0.0,
-            accretion_radius: 0.2,
-            sink_rate: 0.5,
-            porosity: None,
-            k_eta_n: 0.0,
-            k_eta_t: 0.0,
-            torque_free_xi: None,
-            inertia: 0.0,
-            no_slip: true,
-            shape_json: None,
-            omega: 0.0,
-            spin_axis: [0.0, 0.0, 1.0],
-            inertia_principal: [0.0, 0.0, 0.0],
-            two_way_coupling: true,
-            magnetic_resistivity: None,
-            magnetic_slip: None,
-        }];
-        let coll = build_bodies::<2>(&params, None);
-        assert!(coll.get(0).two_way_coupling);
-    }
-
-    // the softening family must survive `build_bodies` on both capability arms. an accreting body
-    // and a bare gravitating one are constructed by different branches, and each carries a
-    // softening length that means a different field: plummer is below newtonian at every radius
-    // (0.354 of it at r = h), compact is exactly newtonian outside h. a body that lost the
-    // selector would silently run plummer, weakening gravity across the whole domain rather than
-    // only within h -- a systematic bias in any measurement that fits a power law in radius.
-    #[test]
-    fn build_bodies_carries_the_softening_family_on_every_capability() {
-        let body = |capability: u64, softening_kind: f64| {
-            let params = vec![BodyParams {
-                capability,
-                mass: 1.0,
-                radius: 0.1,
-                position: vec![0.0, 0.0],
-                velocity: vec![0.0, 0.0],
-                softening: 0.05,
-                softening_kind,
-                accretion_radius: 0.2,
-                sink_rate: 0.5,
-                porosity: None,
-                k_eta_n: 0.0,
-                k_eta_t: 0.0,
-                torque_free_xi: None,
-                inertia: 0.0,
-                no_slip: true,
-                shape_json: None,
-                omega: 0.0,
-                spin_axis: [0.0, 0.0, 1.0],
-                inertia_principal: [0.0, 0.0, 0.0],
-                two_way_coupling: false,
-                magnetic_resistivity: None,
-                magnetic_slip: None,
-            }];
-            *build_bodies::<2>(&params, None).get(0)
-        };
-
-        // capability 2 = accretion, 1 = gravitational: the two arms of the construction branch.
-        for capability in [2, 1] {
-            assert_eq!(
-                body(capability, 1.0).softening_kind(),
-                Some(symbi_ib::SofteningKind::Compact.as_scalar()),
-                "capability {capability}: a compact-softened body was built as plummer, so its \
-                 field is below newtonian everywhere instead of exact outside the softening length"
-            );
-            assert_eq!(
-                body(capability, 0.0).softening_kind(),
-                Some(symbi_ib::SofteningKind::Plummer.as_scalar()),
-                "capability {capability}: the default softening family is not plummer"
-            );
-        }
-    }
-
-    // regression: a gravitational binary (`body_system.binary_config`) must build two orbiting
-    // accretors with the prescribed Keplerian orbit attached -- the `body_system` payload was being
-    // dropped (parse_bodies read only `immersed_bodies`), yielding zero bodies.
-    #[test]
-    fn binary_cfg_builds_a_prescribed_orbiting_pair() {
-        let accretor = |x: f64| BodyParams {
-            capability: 2, // accretion
-            mass: 0.5,
-            radius: 0.0,
-            position: vec![x, 0.0],
-            velocity: vec![0.0, 0.0],
-            softening: 0.05,
-            softening_kind: 0.0,
-            accretion_radius: 0.2,
-            sink_rate: 0.0,
-            porosity: None,
-            k_eta_n: 0.0,
-            k_eta_t: 0.0,
-            torque_free_xi: None,
-            inertia: 0.0,
-            no_slip: true,
-            shape_json: None,
-            omega: 0.0,
-            spin_axis: [0.0, 0.0, 1.0],
-            inertia_principal: [0.0, 0.0, 0.0],
-            two_way_coupling: false,
-            magnetic_resistivity: None,
-            magnetic_slip: None,
-        };
-        let params = vec![accretor(0.5), accretor(-0.5)];
-        let binary = BinaryCfg {
-            total_mass: 1.0,
-            semi_major: 1.0,
-            eccentricity: 0.0,
-            mass_ratio: 1.0,
-            frame: symbi_ib::ReferenceFrame::Inertial,
-        };
-        let coll = build_bodies::<2>(&params, Some(&binary));
-        assert_eq!(coll.len(), 2, "the binary must build two bodies");
-        assert!(
-            coll.is_binary(),
-            "the collection must carry the prescribed binary orbit"
-        );
-        assert!(
-            coll.get(0).has_gravity() && coll.get(1).has_gravity(),
-            "both components gravitate"
-        );
-        // guard: without the binary cfg the same bodies are not a prescribed binary (the orbit is the
-        // thing the body_system payload adds).
-        assert!(!build_bodies::<2>(&params, None).is_binary());
-        // the collection carries the frame the config names
-        for frame in [symbi_ib::ReferenceFrame::Inertial, symbi_ib::ReferenceFrame::Corotating, symbi_ib::ReferenceFrame::Stationary] {
-            let named = BinaryCfg { frame, ..binary };
-            assert_eq!(build_bodies::<2>(&params, Some(&named)).frame, frame);
-        }
-    }
-
-    // a rigid-capability body builds a non-accreting rigid sphere with the drain-off
-    // porous wall (porosity 0), so it penalizes but removes no mass; free slip
-    // (no_slip false) zeroes the tangential channel.
-    #[test]
-    fn build_bodies_rigid_is_drain_off_porous_wall() {
-        let params = vec![BodyParams {
-            capability: 1 << 4, // rigid
-            mass: 0.0,
-            radius: 0.3,
-            position: vec![0.0, 0.0],
-            velocity: vec![0.0, 0.0],
-            softening: 0.0,
-            softening_kind: 0.0,
-            accretion_radius: 0.0,
-            sink_rate: 0.0,
-            porosity: None,
-            k_eta_n: 2.0,
-            k_eta_t: 0.0, // free slip: the parse zeroes the tangential dial
-            torque_free_xi: None,
-            inertia: 1.0,
-            no_slip: false,
-            shape_json: None,
-            omega: 0.0,
-            spin_axis: [0.0, 0.0, 1.0],
-            inertia_principal: [0.0, 0.0, 0.0],
-            two_way_coupling: false,
-            magnetic_resistivity: None,
-            magnetic_slip: None,
-        }];
-        let coll = build_bodies::<2>(&params, None);
-        let body = coll.get(0);
-        // shape stays None here: the rigid body defaults to its analytic sphere.
-        assert!(build_body_shapes(&params)[0].is_none());
-        // the wall masks to the body's physical radius (not an accretion radius).
-        assert_eq!(body.accretion_radius(), None);
-        assert_eq!(body.mask_radius(), Some(0.3));
-        // the surface is the sealed (porosity 0) porous wall, tangential channel off.
-        match body.spec.surface {
-            symbi_ib::SurfaceSpec::Porous {
-                porosity,
-                k_eta_n,
-                k_eta_t,
-            } => {
-                assert_eq!(porosity, 0.0);
-                assert_eq!(k_eta_n, 2.0);
-                assert_eq!(k_eta_t, 0.0);
-            }
-            other => panic!("rigid body must be a porous wall, got {other:?}"),
-        }
-    }
-
-    // a shape wire on a rigid body parses to the corresponding SdfExpr (the runtime-JIT'd
-    // arbitrary wall); the bodyless / shapeless entries stay None.
-    #[test]
-    fn build_body_shapes_parses_the_wire() {
-        let rigid = |shape_json: Option<String>| BodyParams {
-            capability: 1 << 4,
-            mass: 0.0,
-            radius: 0.3,
-            position: vec![0.0, 0.0],
-            velocity: vec![0.0, 0.0],
-            softening: 0.0,
-            softening_kind: 0.0,
-            accretion_radius: 0.0,
-            sink_rate: 0.0,
-            porosity: None,
-            k_eta_n: 1.0,
-            k_eta_t: 1.0,
-            torque_free_xi: None,
-            inertia: 1.0,
-            no_slip: true,
-            shape_json,
-            omega: 0.0,
-            spin_axis: [0.0, 0.0, 1.0],
-            inertia_principal: [0.0, 0.0, 0.0],
-            two_way_coupling: false,
-            magnetic_resistivity: None,
-            magnetic_slip: None,
-        };
-        let params = vec![
-            rigid(Some(
-                r#"{"kind":"box","center":[0.0,0.0,0.0],"half_extents":[0.5,0.3,0.2]}"#.to_string(),
-            )),
-            rigid(None),
-        ];
-        let shapes = build_body_shapes(&params);
-        assert!(matches!(
-            shapes[0],
-            Some(symbi_ib::sdf::SdfExpr::Cuboid { .. })
-        ));
-        assert!(shapes[1].is_none());
-    }
-
-    // the prescribed spin rate reaches the built body (Body::with_spin), so a shaped wall rotates.
-    #[test]
-    fn build_bodies_carries_spin() {
-        let params = vec![BodyParams {
-            capability: 1 << 4,
-            mass: 0.0,
-            radius: 0.3,
-            position: vec![0.0, 0.0],
-            velocity: vec![0.0, 0.0],
-            softening: 0.0,
-            softening_kind: 0.0,
-            accretion_radius: 0.0,
-            sink_rate: 0.0,
-            porosity: None,
-            k_eta_n: 1.0,
-            k_eta_t: 1.0,
-            torque_free_xi: None,
-            inertia: 1.0,
-            no_slip: true,
-            shape_json: Some(
-                r#"{"kind":"box","center":[0.0,0.0,0.0],"half_extents":[0.2,0.1,1.0]}"#.to_string(),
-            ),
-            omega: 3.5,
-            spin_axis: [0.0, 0.0, 1.0],
-            inertia_principal: [0.0, 0.0, 0.0],
-            two_way_coupling: false,
-            magnetic_resistivity: None,
-            magnetic_slip: None,
-        }];
-        let coll = build_bodies::<2>(&params, None);
-        // omega = rate * spin_axis = 3.5 * (0,0,1).
-        let w = coll.get(0).omega;
-        assert!(
-            w[0] == 0.0 && w[1] == 0.0 && (w[2] - 3.5).abs() < 1e-12,
-            "spin omega = {w:?}"
-        );
-    }
 }
 
 /// the coarse->fine prolongation order: degree above the reach of the evolution kernel
@@ -4561,9 +2213,9 @@ macro_rules! into_hierarchy {
             h.seed_fine_from_coarse().map_err(|e| format!("fine-level seed: {e:?}"))?;
             if $cfg.n_tracers > 0 {
                 h.attach_mass_tracers($cfg.n_tracers);
-                if let Some(order) = configured_ito_order($cfg)? {
+                if let Some(order) = tracers::configured_ito_order($cfg)? {
                     for level in &mut h.levels {
-                        convert_seeded_tracers(&mut level.state, order)?;
+                        tracers::convert_seeded_tracers(&mut level.state, order)?;
                     }
                 }
             }
@@ -4585,8 +2237,8 @@ macro_rules! into_hierarchy {
 macro_rules! attach_bodies_and_shapes {
     ($sim:expr, $cfg:expr, $d:literal) => {{
         let cfg: &Config = $cfg;
-        let mut sim = $sim.with_bodies(build_bodies_and_horizon::<$d>(cfg));
-        sim.attach_body_shapes(build_body_shapes_and_horizon(cfg));
+        let mut sim = $sim.with_bodies(bodies::build_bodies_and_horizon::<$d>(cfg));
+        sim.attach_body_shapes(bodies::build_body_shapes_and_horizon(cfg));
         sim
     }};
 }
@@ -4594,10 +2246,10 @@ macro_rules! attach_bodies_and_shapes {
 macro_rules! attach_bodies_and_fragments {
     ($sim:expr, $cfg:expr, $d:literal) => {{
         let cfg: &Config = $cfg;
-        let mut coll = build_bodies_and_horizon::<$d>(cfg);
-        let mut shapes = build_body_shapes_and_horizon(cfg);
+        let mut coll = bodies::build_bodies_and_horizon::<$d>(cfg);
+        let mut shapes = bodies::build_body_shapes_and_horizon(cfg);
         let physics = cfg.bonded_assembly.as_ref().map(|asm| {
-            let (with_frags, physics) = append_fragments::<$d>(coll.clone(), &mut shapes, asm);
+            let (with_frags, physics) = bodies::append_fragments::<$d>(coll.clone(), &mut shapes, asm);
             coll = with_frags;
             physics
         });
@@ -4693,7 +2345,7 @@ macro_rules! build_and_run_hydro {
         // declares any. a refined run attaches them to the hierarchy instead (finest level owns
         // the sinks), so skip the sim-level attach here and defer to `hier.with_bodies` after
         // `into_hierarchy` (fragments reject refinement upstream).
-        let has_any_body = carries_bodies(cfg) || cfg.bonded_assembly.is_some();
+        let has_any_body = bodies::carries_bodies(cfg) || cfg.bonded_assembly.is_some();
         let sim = if !has_any_body || cfg.refinement_enabled {
             sim
         } else {
@@ -4734,7 +2386,7 @@ macro_rules! build_and_run_hydro {
         let sim = {
             let mut sim = sim;
             if cfg.seeds_tracers() {
-                attach_configured_tracers(&mut sim, cfg)?;
+                tracers::attach_configured_tracers(&mut sim, cfg)?;
             }
             // unconditional: the census list is empty on a run that registered none, so this
             // costs nothing there, and a run that did register one must carry it. attaching
@@ -4752,9 +2404,9 @@ macro_rules! build_and_run_hydro {
         // a refined run attaches its immersed bodies to the hierarchy: the finest level owns the full
         // (accreting) bodies, coarser levels carry a gravity-only proxy (finest-owns-bodies, so the
         // sink applies once). the sink sphere must lie inside the finest level (asserted there).
-        if carries_bodies(cfg) && cfg.refinement_enabled {
-            hier = hier.with_bodies(build_bodies_and_horizon::<$d>(cfg));
-            hier.attach_body_shapes(build_body_shapes_and_horizon(cfg));
+        if bodies::carries_bodies(cfg) && cfg.refinement_enabled {
+            hier = hier.with_bodies(bodies::build_bodies_and_horizon::<$d>(cfg));
+            hier.attach_body_shapes(bodies::build_body_shapes_and_horizon(cfg));
         }
 
         // the run's stationary target, when one is declared: its discrete imbalance is measured
@@ -5016,7 +2668,7 @@ where
         .iter()
         .map(|(tile, _)| tile.tracers.as_ref().map_or(0, |set| set.len()) + tile.continuous_tracers.as_ref().map_or(0, |set| set.len))
         .sum();
-    report_tile_tracer_seed(cfg, tiles.len(), built);
+    tracers::report_tile_tracer_seed(cfg, tiles.len(), built);
     // a restart reads each tile's own block of the checkpoint's global grid, whatever partition
     // wrote it; the exchange rebuilds the cut halos when the march primes. the censuses continue
     // the file's sampling schedule and accumulations on every tile
@@ -5062,7 +2714,7 @@ where
             header: None,
         };
         let t_io = std::time::Instant::now();
-        write_partitioned_checkpoint::<R, D, DOF, Mem, _>(&identity, &[level], path, &failure_checkpoint_metadata(cfg, cp_index, crash_mark.get()))
+        write_partitioned_checkpoint::<R, D, DOF, Mem, _>(&identity, &[level], path, &metadata::failure_checkpoint_metadata(cfg, cp_index, crash_mark.get()))
             .map_err(|e| checkpoint_write_error(path, e))?;
         Ok(t_io.elapsed().as_secs_f64())
     };
@@ -5126,7 +2778,7 @@ where
     // feedback to all tiles), so any tile's bodies are the global diagnostic. one
     // `<dir>diagnostics.dat` for the whole run, continued from the file on disk; a table from a
     // later history ends the run here, ahead of any checkpoint.
-    let mut body_table = body_diagnostics_table(cfg)?;
+    let mut body_table = samples::body_diagnostics_table(cfg)?;
 
     // pin every tile's physical clock to the start time (nonzero on restart): the decomposed
     // loop advances the tiles' clocks in lockstep, and a checkpoint records the first tile's
@@ -5155,14 +2807,14 @@ where
     // a fresh run publishes the state its first step meets, once the march has primed it:
     // primitives recovered, physical ghosts filled and cut halos exchanged, as the single
     // grid's opening checkpoint carries them
-    let opening = publishes_opening_checkpoint(cfg)
+    let opening = checkpoint::publishes_opening_checkpoint(cfg)
         .then(|| checkpoint_name(cfg, &cadence.tag(cfg, cp_width, cfg.start_time, cfg.checkpoint_index)));
     let opened: std::cell::Cell<Option<f64>> = std::cell::Cell::new(None);
 
     // the starting clock's sample follows the table, independent of the checkpoint guard above:
     // a new file, or a tail before the starting clock, records it even on restart, while a tail
     // at the starting clock keeps the sample it holds.
-    record_start_sample(body_table.as_ref(), cfg.start_time, tiles[0].0.immersed.as_ref().map(|im| &im.bodies));
+    samples::record_start_sample(body_table.as_ref(), cfg.start_time, tiles[0].0.immersed.as_ref().map(|im| &im.bodies));
 
     let cp_error: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
     // a run resumed at its step cap takes no step and ends through the same epilogue
@@ -5270,7 +2922,7 @@ where
                 }
                 // body diagnostics at their own cadence: any tile's bodies carry the global
                 // (cross-tile-summed) force/torque/accreted-mass after step_bodies_decomposed.
-                record_step_sample(body_table.as_mut(), time, sh[0].immersed.as_ref().map(|im| &im.bodies));
+                samples::record_step_sample(body_table.as_mut(), time, sh[0].immersed.as_ref().map(|im| &im.bodies));
                 std::ops::ControlFlow::Continue(())
             },
         )
@@ -5297,7 +2949,7 @@ where
             reporter.fail(&msg);
             return Err(msg);
         }
-        let summary = halt_summary(segment_steps(start_iteration, h.iter), h.iter, h.time, &crash_cause(h.dt_cfl, None, h.step.as_ref()), &crashed);
+        let summary = halt_summary(report::segment_steps(start_iteration, h.iter), h.iter, h.time, &crash_cause(h.dt_cfl, None, h.step.as_ref()), &crashed);
         reporter.fail(&summary);
         // a halted march ends with a failing exit, a timestep it could not take included
         return Err(summary);
@@ -5309,7 +2961,7 @@ where
     match write_tiles(&sh, &final_path, cadence.index) {
         Ok(io) => {
             reporter.checkpoint_written(cfg, &final_path, time, io);
-            reporter.finish(segment_steps(start_iteration, iter), iter, time, &final_path);
+            reporter.finish(report::segment_steps(start_iteration, iter), iter, time, &final_path);
         }
         Err(msg) => {
             reporter.fail(&msg);
@@ -5446,7 +3098,7 @@ where
     // body diagnostics at their own cadence, from the finest bodies, as the single hierarchy
     // records them: every tile's finest bodies carry the cross-tile-summed reaction. a table from
     // a later history ends the run here, ahead of any checkpoint
-    let mut body_table = body_diagnostics_table(cfg)?;
+    let mut body_table = samples::body_diagnostics_table(cfg)?;
 
     // per refined level: the sub-grid of the tiles carrying it, each tile's offset on the level's
     // global grid, and that grid. a tile's level-l interior starts at 2^l times its root offset
@@ -5598,7 +3250,7 @@ where
         let halos: Vec<Vec<_>> =
             tiles.iter().map(|h| h.levels.iter().map(|l| l.state.prepare_checkpoint_halo()).collect()).collect();
         let t_io = std::time::Instant::now();
-        let meta = failure_checkpoint_metadata(cfg, cp_index, crash_mark);
+        let meta = metadata::failure_checkpoint_metadata(cfg, cp_index, crash_mark);
         let written = write_partitioned_checkpoint::<R, D, DOF, Mem, _>(&identity, &levels, path, &meta)
             .map_err(|e| checkpoint_write_error(path, e))
             .map(|()| t_io.elapsed().as_secs_f64());
@@ -5613,7 +3265,7 @@ where
     // the run decides its conservation receipts before its first checkpoint, as its march will
     symbi_sim::conservation_ledger::declare(symbi::sim::refinement::hierarchy::receipts_status(tiles.len(), true, tiles[0].levels.len()));
     // t=start initial condition. every device finishes its seeding before the staging reads.
-    if publishes_opening_checkpoint(cfg) {
+    if checkpoint::publishes_opening_checkpoint(cfg) {
         symbi::sim::decomp::drain_devices::<Mem>(&devices);
         let tag = cadence.tag(cfg, cp_width, cfg.start_time, cfg.checkpoint_index);
         let path = checkpoint_name(cfg, &tag);
@@ -5626,7 +3278,7 @@ where
         }
     }
 
-    record_start_sample(body_table.as_ref(), cfg.start_time, tiles[0].levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies));
+    samples::record_start_sample(body_table.as_ref(), cfg.start_time, tiles[0].levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies));
 
     let cp_error: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
     let guard = retry_guard_of(cfg);
@@ -5678,7 +3330,7 @@ where
                 }
                 cadence.advance(time);
             }
-            record_step_sample(body_table.as_mut(), time, tiles[0].levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies));
+            samples::record_step_sample(body_table.as_mut(), time, tiles[0].levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies));
             std::ops::ControlFlow::Continue(())
         },
     )
@@ -5694,7 +3346,7 @@ where
     // the single grid does, and a halted step or a panic ends with a failing exit
     if let Some(c) = tiles.iter().find_map(|h| h.crash.as_ref()) {
         let crashed = checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Crashed));
-        let summary = halt_summary(segment_steps(start_iteration, c.iter), c.iter, c.time, &crash_cause(c.dt_cfl, c.panic.as_deref(), c.halt.as_ref()), &crashed);
+        let summary = halt_summary(report::segment_steps(start_iteration, c.iter), c.iter, c.time, &crash_cause(c.dt_cfl, c.panic.as_deref(), c.halt.as_ref()), &crashed);
 
         if let Err(msg) = write_cp(&tiles, &crashed, cadence.index, Some(c.restartable())) {
             reporter.fail(&msg);
@@ -5711,7 +3363,7 @@ where
             let root = &tiles[0].levels[0].state;
             let (iter, time) = (root.iteration, root.time);
             reporter.checkpoint_written(cfg, &final_path, time, io);
-            reporter.finish(segment_steps(start_iteration, iter), iter, time, &final_path);
+            reporter.finish(report::segment_steps(start_iteration, iter), iter, time, &final_path);
         }
         Err(msg) => {
             reporter.fail(&msg);
@@ -5874,9 +3526,9 @@ macro_rules! build_and_run_hydro_decomposed_refined {
                 // across tiles and advances every tile's bodies identically; the clipped sink
                 // containment (sphere overlap with a tile must lie inside its fine level) is
                 // asserted each step.
-                if carries_bodies(cfg) {
-                    h = h.with_bodies(build_bodies_and_horizon::<$d>(cfg));
-                    h.attach_body_shapes(build_body_shapes_and_horizon(cfg));
+                if bodies::carries_bodies(cfg) {
+                    h = h.with_bodies(bodies::build_bodies_and_horizon::<$d>(cfg));
+                    h.attach_body_shapes(bodies::build_body_shapes_and_horizon(cfg));
                 }
                 // the root exchange closes a periodic axis cut into tiles across its seam; a refined
                 // patch keeps clear of the seam, whose faces are cuts to the refinement build
@@ -6018,10 +3670,10 @@ macro_rules! build_and_run_hydro_decomposed_refined {
             symbi::sim::refinement::seed_decomposed_hierarchy_tracers(&global, &mut tiles, cfg.n_tracers);
             // an ito run carries the seeded population as continuous tracers on every level of every
             // tile, as the single hierarchy converts its own
-            if let Some(order) = configured_ito_order(cfg)? {
+            if let Some(order) = tracers::configured_ito_order(cfg)? {
                 for tile in &mut tiles {
                     for level in &mut tile.levels {
-                        convert_seeded_tracers(&mut level.state, order)?;
+                        tracers::convert_seeded_tracers(&mut level.state, order)?;
                     }
                 }
             }
@@ -6123,8 +3775,8 @@ macro_rules! build_and_run_magnetized_decomposed_refined {
                 };
                 // the sinks on each tile's finest level at their global positions, gravity-only
                 // proxies below, as on the single hierarchy
-                if carries_bodies(cfg) {
-                    h = h.try_with_bodies(build_bodies_and_horizon::<$d>(cfg)).map_err(|e| format!("tile {flat}: {e}"))?;
+                if bodies::carries_bodies(cfg) {
+                    h = h.try_with_bodies(bodies::build_bodies_and_horizon::<$d>(cfg)).map_err(|e| format!("tile {flat}: {e}"))?;
                 }
                 h.set_root_layout(n, tile_lo, std::array::from_fn(|ax| ring.is_periodic(ax)));
                 Ok(h)
@@ -6182,10 +3834,10 @@ macro_rules! build_and_run_magnetized_decomposed_refined {
                 gh
             };
             symbi::sim::refinement::seed_decomposed_hierarchy_tracers(&global, &mut tiles, cfg.n_tracers);
-            if let Some(order) = configured_ito_order(cfg)? {
+            if let Some(order) = tracers::configured_ito_order(cfg)? {
                 for tile in &mut tiles {
                     for level in &mut tile.levels {
-                        convert_seeded_tracers(&mut level.state, order)?;
+                        tracers::convert_seeded_tracers(&mut level.state, order)?;
                     }
                 }
             }
@@ -6284,7 +3936,7 @@ macro_rules! build_and_run_hydro_decomposed {
                 // tile at their global positions (refinement takes the refined decomposed path
                 // earlier, so no hierarchy branch here). unshaped point bodies get an empty shape
                 // list (a no-op), so only shaped / fragment runs differ from a bare with_bodies.
-                let has_any_body = carries_bodies(cfg) || cfg.bonded_assembly.is_some();
+                let has_any_body = bodies::carries_bodies(cfg) || cfg.bonded_assembly.is_some();
                 let mut sim = if !has_any_body {
                     sim
                 } else {
@@ -6317,7 +3969,7 @@ macro_rules! build_and_run_hydro_decomposed {
         // density times the lorentz factor of the row's velocity
         if cfg.seeds_tracers() {
             let eos = host_eos(cfg);
-            let per_tile = seed_held_tiles(
+            let per_tile = tracers::seed_held_tiles(
                 &whole,
                 cfg.n_tracers,
                 &cfg.cohort_ic,
@@ -6329,9 +3981,9 @@ macro_rules! build_and_run_hydro_decomposed {
                     <$regime_ty as Regime<f64, $dof>>::to_conserved(&$regime, &eos, &prim).den()
                 },
             )?;
-            let order = configured_ito_order(cfg)?;
+            let order = tracers::configured_ito_order(cfg)?;
             for ((tile, _), set) in tiles.iter_mut().zip(per_tile) {
-                attach_tracer_set(tile, set, order)?;
+                tracers::attach_tracer_set(tile, set, order)?;
             }
         }
         let residuals = tiled_equilibrium!(tiles, cfg, counts, $d);
@@ -6685,7 +4337,7 @@ macro_rules! build_and_run_mhd {
         // body-free runs keep the original sim untouched. a refined run attaches them to the
         // hierarchy instead: the finest level owns the sinks, the coarser levels carry
         // gravity-only proxies.
-        let sim = if !carries_bodies(cfg) || cfg.refinement_enabled {
+        let sim = if !bodies::carries_bodies(cfg) || cfg.refinement_enabled {
             sim
         } else {
             attach_bodies_and_shapes!(sim, cfg, $d)
@@ -6693,7 +4345,7 @@ macro_rules! build_and_run_mhd {
         let sim = {
             let mut sim = sim;
             if cfg.seeds_tracers() {
-                attach_configured_tracers(&mut sim, cfg)?;
+                tracers::attach_configured_tracers(&mut sim, cfg)?;
             }
             // unconditional: the census list is empty on a run that registered none, so this
             // costs nothing there, and a run that did register one must carry it. attaching
@@ -6711,8 +4363,8 @@ macro_rules! build_and_run_mhd {
         // the sinks on the finest level, gravity-only proxies below; a sink whose operator
         // support (accretion sphere, drain mask, slip shell, stencil reach) leaves the finest
         // level is a configuration fault reported here.
-        if carries_bodies(cfg) && cfg.refinement_enabled {
-            hier = hier.try_with_bodies(build_bodies_and_horizon::<$d>(cfg))?;
+        if bodies::carries_bodies(cfg) && cfg.refinement_enabled {
+            hier = hier.try_with_bodies(bodies::build_bodies_and_horizon::<$d>(cfg))?;
         }
         run_loop(&mut hier, cfg).map_err(|e| e.to_string())
     }};
@@ -6813,7 +4465,7 @@ macro_rules! build_and_run_imhd {
         // body-free runs keep the original sim untouched. a refined run attaches them to the
         // hierarchy instead: the finest level owns the sinks, the coarser levels carry
         // gravity-only proxies.
-        let sim = if !carries_bodies(cfg) || cfg.refinement_enabled {
+        let sim = if !bodies::carries_bodies(cfg) || cfg.refinement_enabled {
             sim
         } else {
             attach_bodies_and_shapes!(sim, cfg, $d)
@@ -6821,7 +4473,7 @@ macro_rules! build_and_run_imhd {
         let sim = {
             let mut sim = sim;
             if cfg.seeds_tracers() {
-                attach_configured_tracers(&mut sim, cfg)?;
+                tracers::attach_configured_tracers(&mut sim, cfg)?;
             }
             // unconditional: the census list is empty on a run that registered none, so this
             // costs nothing there, and a run that did register one must carry it. attaching
@@ -6837,8 +4489,8 @@ macro_rules! build_and_run_imhd {
         });
         // the sinks on the finest level, gravity-only proxies below; a sink whose operator
         // support leaves the finest level is a configuration fault reported here.
-        if carries_bodies(cfg) && cfg.refinement_enabled {
-            hier = hier.try_with_bodies(build_bodies_and_horizon::<$d>(cfg))?;
+        if bodies::carries_bodies(cfg) && cfg.refinement_enabled {
+            hier = hier.try_with_bodies(bodies::build_bodies_and_horizon::<$d>(cfg))?;
         }
         run_loop(&mut hier, cfg).map_err(|e| e.to_string())
     }};
@@ -6917,7 +4569,7 @@ macro_rules! build_and_run_magnetized_decomposed_flat {
                 // decomposed loop sums the backward feedback across tiles + advances the prescribed
                 // binary orbit identically.
 
-                let sim = if !carries_bodies(cfg) {
+                let sim = if !bodies::carries_bodies(cfg) {
                     sim
                 } else {
                     attach_bodies_and_shapes!(sim, cfg, $d)
@@ -6941,7 +4593,7 @@ macro_rules! build_and_run_magnetized_decomposed_flat {
         // grid's rows apportion it, and each tile constructs the tracers of its own cells
         if cfg.seeds_tracers() {
             let density = $density;
-            let per_tile = seed_held_tiles(
+            let per_tile = tracers::seed_held_tiles(
                 &whole,
                 cfg.n_tracers,
                 &cfg.cohort_ic,
@@ -6949,9 +4601,9 @@ macro_rules! build_and_run_magnetized_decomposed_flat {
                 &mut tiles.iter().enumerate().map(|(flat, (sim, _))| (flat, &**sim, offsets[flat].map(|cell| cell as usize))),
                 &density,
             )?;
-            let order = configured_ito_order(cfg)?;
+            let order = tracers::configured_ito_order(cfg)?;
             for ((tile, _), set) in tiles.iter_mut().zip(per_tile) {
-                attach_tracer_set(tile, set, order)?;
+                tracers::attach_tracer_set(tile, set, order)?;
             }
         }
         run_decomposed_loop(cfg, tiles, offsets, grid, counts, None)
@@ -6986,7 +4638,7 @@ macro_rules! build_and_run_mhd_decomposed {
             ),
             density = {
                 let eos = host_eos(cfg);
-                move |address: usize| zero_field_density!($regime, $regime_ty, &eos, &prims[address])
+                move |address: usize| tracers::zero_field_density!($regime, $regime_ty, &eos, &prims[address])
             }
         )
     }};
@@ -7284,7 +4936,7 @@ macro_rules! build_and_run_iso_decomposed {
 
                 // gravity / accretion sinks plus bonded fragments and shaped walls, attached per
                 // tile at their global positions, as the energy-regime tiles attach them
-                let has_any_body = carries_bodies(cfg) || cfg.bonded_assembly.is_some();
+                let has_any_body = bodies::carries_bodies(cfg) || cfg.bonded_assembly.is_some();
                 let sim = if !has_any_body {
                     sim
                 } else {
@@ -7317,7 +4969,7 @@ macro_rules! build_and_run_iso_decomposed {
         // state, which an isothermal gas conserves, apportion it, and each tile constructs the
         // tracers of its own cells
         if cfg.seeds_tracers() {
-            let per_tile = seed_held_tiles(
+            let per_tile = tracers::seed_held_tiles(
                 &whole,
                 cfg.n_tracers,
                 &cfg.cohort_ic,
@@ -7325,9 +4977,9 @@ macro_rules! build_and_run_iso_decomposed {
                 &mut tiles.iter().enumerate().map(|(flat, (sim, _))| (flat, &**sim, offsets[flat].map(|cell| cell as usize))),
                 &|address: usize| prims[address][0],
             )?;
-            let order = configured_ito_order(cfg)?;
+            let order = tracers::configured_ito_order(cfg)?;
             for ((tile, _), set) in tiles.iter_mut().zip(per_tile) {
-                attach_tracer_set(tile, set, order)?;
+                tracers::attach_tracer_set(tile, set, order)?;
             }
         }
 
@@ -7417,7 +5069,7 @@ macro_rules! build_and_run_iso {
         // attach immersed bodies (gravity / accretion sinks + bonded fragments) when
         // declared. a refined run attaches them to the hierarchy instead (finest level
         // owns the sinks), exactly like the energy-regime hydro macro.
-        let has_any_body = carries_bodies(cfg) || cfg.bonded_assembly.is_some();
+        let has_any_body = bodies::carries_bodies(cfg) || cfg.bonded_assembly.is_some();
         let sim = if !has_any_body || cfg.refinement_enabled {
             sim
         } else {
@@ -7438,7 +5090,7 @@ macro_rules! build_and_run_iso {
         let sim = {
             let mut sim = sim;
             if cfg.seeds_tracers() {
-                attach_configured_tracers(&mut sim, cfg)?;
+                tracers::attach_configured_tracers(&mut sim, cfg)?;
             }
             // unconditional: the census list is empty on a run that registered none, so this
             // costs nothing there, and a run that did register one must carry it. attaching
@@ -7487,9 +5139,9 @@ macro_rules! build_and_run_iso {
         // a refined run attaches its immersed bodies to the hierarchy: the finest
         // level owns the full (accreting) bodies, coarser levels a gravity-only
         // proxy (finest-owns-bodies, so the sink applies once).
-        if carries_bodies(cfg) && cfg.refinement_enabled {
-            hier = hier.with_bodies(build_bodies_and_horizon::<$d>(cfg));
-            hier.attach_body_shapes(build_body_shapes_and_horizon(cfg));
+        if bodies::carries_bodies(cfg) && cfg.refinement_enabled {
+            hier = hier.with_bodies(bodies::build_bodies_and_horizon::<$d>(cfg));
+            hier.attach_body_shapes(bodies::build_body_shapes_and_horizon(cfg));
         }
 
         // locally isothermal + refinement: the per-cell cs^2(x) "temperature"
@@ -7701,174 +5353,6 @@ fn validate_axis_boundaries(cfg: &Config) -> Result<(), String> {
     };
     violation.map_or(Ok(()), Err)
 }
-
-
-/// the one-process report of a decomposed run: the setup panel, the initialization milestones,
-/// the periodic progress row, checkpoint notices, and the completion or failure frame, on the
-/// same table the single-grid run draws. throughput is zone-cycles per second: the interior
-/// cells summed over every tile, times the iterations completed in a wall-clock window,
-/// divided by that window, so it is comparable to the single-grid figure for the same grid.
-/// the row's dt is the mean step over the window. one table for the whole run; no tile
-/// posts on its own and nothing here synchronizes a device.
-struct DecomposedReporter {
-    table: Table,
-    dash: Option<LiveDashboard>,
-    screen: ScreenGuard,
-    n_zones: u64,
-    t_final: f64,
-    start: std::time::Instant,
-    last_inst: std::time::Instant,
-    last_iter: u64,
-    last_time: f64,
-    io_secs: f64,
-    live: bool,
-}
-
-impl DecomposedReporter {
-    fn new(cfg: &Config, n_zones: u64, counts: &[usize], slabs: &[Vec<usize>]) -> Self {
-        let mut setup = problem_setup_rows(cfg);
-        setup.push(["Decomposition".into(), "gpus".into(), cfg.n_gpus.to_string()]);
-        setup.push([
-            "Decomposition".into(),
-            "tile grid".into(),
-            counts.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(" x "),
-        ]);
-        for (ax, widths) in slabs.iter().enumerate() {
-            if widths.len() > 1 {
-                setup.push([
-                    "Decomposition".into(),
-                    format!("axis {ax} slabs"),
-                    widths.iter().map(|w| w.to_string()).collect::<Vec<_>>().join(", "),
-                ]);
-            }
-        }
-        setup.push([
-            "Decomposition".into(),
-            "global zones".into(),
-            (0..cfg.dims).map(|ax| cfg.n_cells[ax].to_string()).collect::<Vec<_>>().join(" x "),
-        ]);
-        let setup_ref: Vec<[&str; 3]> = setup
-            .iter()
-            .map(|r| [r[0].as_str(), r[1].as_str(), r[2].as_str()])
-            .collect();
-        let title = if cfg.name.is_empty() {
-            "SIMBI".to_string()
-        } else {
-            format!("SIMBI  -  {}", cfg.name)
-        };
-        let mut table = Table::new(&title, true);
-        table.set_subtitle(&format!(
-            "{} · {} zones · {} gpus",
-            cfg.regime,
-            (0..cfg.dims).map(|ax| cfg.n_cells[ax] as u64).product::<u64>(),
-            cfg.n_gpus
-        ));
-        table.set_regime(&cfg.regime.to_uppercase());
-        table.set_cfl(cfg.cfl, 1.0);
-        table.set_problem_setup(&setup_ref);
-        table.set_header(&["Iteration", "Time", "dt", "zone-cyc/s"]);
-        if let Some(p) = log_path(cfg) {
-            let _ = table.set_log_file(std::path::Path::new(&p));
-        }
-        table.set_host(Some(symbi_display::hostinfo::HostStats::sample()));
-        let screen = ScreenGuard::enter();
-        let dash = LiveDashboard::spawn();
-        let now = std::time::Instant::now();
-        let mut me = Self {
-            table,
-            dash,
-            screen,
-            n_zones,
-            t_final: cfg.t_final,
-            start: now,
-            last_inst: now,
-            last_iter: 0,
-            last_time: cfg.start_time,
-            io_secs: 0.0,
-            live: cfg.live_monitor,
-        };
-        me.milestone(&format!(
-            "decomposed run: {} tiles over {} gpus, {} zones per root step",
-            counts.iter().product::<usize>(),
-            cfg.n_gpus,
-            n_zones
-        ));
-        me
-    }
-
-    fn refresh(&mut self) {
-        publish_or_refresh(self.dash.as_ref(), &mut self.table);
-    }
-
-    /// an initialization step completed; visible at once, so a stall shows where it stopped.
-    fn milestone(&mut self, msg: &str) {
-        self.table.post_info(msg);
-        self.refresh();
-    }
-
-    /// the progress row every hundred iterations, rated over the window since the last row.
-    fn progress(&mut self, iter: u64, time: f64) {
-        if iter == 0 || iter % 100 != 0 {
-            return;
-        }
-        let now = std::time::Instant::now();
-        let elapsed = now.duration_since(self.last_inst).as_secs_f64();
-        let d_iter = iter.saturating_sub(self.last_iter);
-        let rate = if elapsed > 1e-9 && d_iter > 0 {
-            self.n_zones as f64 * d_iter as f64 / elapsed
-        } else {
-            0.0
-        };
-        let dt = if d_iter > 0 { (time - self.last_time) / d_iter as f64 } else { 0.0 };
-        self.last_inst = now;
-        self.last_iter = iter;
-        self.last_time = time;
-        set_row(&mut self.table, iter, time, dt, self.t_final, rate);
-        self.table.push_throughput(rate);
-        self.table.push_metrics(iter, time, dt, rate);
-        self.refresh();
-    }
-
-    /// a checkpoint landed; the write's wall time is kept out of the sustained rate.
-    fn checkpoint_written(&mut self, cfg: &Config, path: &str, time: f64, io: f64) {
-        self.io_secs += io;
-        self.table.post_success(&format!("checkpoint {path}  ({})", fmt_time_msg(cfg, time)));
-        self.refresh();
-    }
-
-    /// the completion line: the root steps this segment took, the root iteration it ended at (the
-    /// two differ on a restart), and the segment's zone-cycle rate over its compute time
-    fn finish(mut self, steps: u64, end_iteration: u64, time: f64, final_path: &str) {
-        let wall = self.start.elapsed().as_secs_f64();
-        let compute = (wall - self.io_secs).max(1e-9);
-        let avg = self.n_zones as f64 * steps as f64 / compute;
-        self.screen.leave();
-        self.table.set_dynamic(false);
-        let summary = format!(
-            "complete — {steps} steps to iteration {end_iteration}, t = {time:.4}, {wall:.2}s ({:.2}s io), {}/s sustained · final {final_path}",
-            self.io_secs,
-            humanize_rate(avg),
-        );
-        self.table.post_success(&summary);
-        self.table.exit_frame(ExitKind::Success, &summary);
-        let _ = self.live;
-        dump_profile_if_enabled(steps, self.n_zones as u64, wall);
-    }
-
-    fn fail(mut self, msg: &str) {
-        self.screen.leave();
-        self.table.set_dynamic(false);
-        self.table.post_error(msg);
-        self.table.exit_frame(ExitKind::Crash, msg);
-    }
-}
-
-/// the error a failed checkpoint write raises: the target path and the writer's own detail,
-/// so a run never reports success over a missing or partial file.
-fn checkpoint_write_error(path: &str, err: impl std::fmt::Debug) -> String {
-    format!("checkpoint write failed: {path}: {err:?}")
-}
-
 
 /// the mesh motion a run admits: hydro on an unrefined grid
 fn validate_mesh_motion(cfg: &Config) -> Result<(), String> {
@@ -8098,7 +5582,7 @@ fn single_precision_refusal(cfg: &Config) -> Option<String> {
     if cfg.eos_name != "ideal" {
         return named(&format!("the {} equation of state", cfg.eos_name));
     }
-    if carries_bodies(cfg) || cfg.bonded_assembly.is_some() {
+    if bodies::carries_bodies(cfg) || cfg.bonded_assembly.is_some() {
         return named("immersed bodies");
     }
     if cfg.n_tracers > 0 || !cfg.cohort_ic.is_empty() {
@@ -8264,7 +5748,7 @@ where
             for pass in [RestorePass::Check, RestorePass::Apply] {
                 for (tile, sim) in sims.iter_mut().enumerate() {
                     partitioned_fields_pass(sim, path, 0, offsets[tile], &grid, pass).map_err(|e| format!("checkpoint '{path}': {e}"))?;
-                    restore_tile_censuses(path, &mut sim.store.censuses, sim.store.time, pass, tile, tile == 0)?;
+                    restart::restore_tile_censuses(path, &mut sim.store.censuses, sim.store.time, pass, tile, tile == 0)?;
                 }
             }
             let stores: Vec<_> = sims.iter().map(|sim| &sim.store).collect();
@@ -8286,7 +5770,7 @@ where
     let mut cadence = CheckpointCadence::of(cfg);
     let time_width = checkpoint_time_width(cfg);
     let mut table = Table::new(&if cfg.name.is_empty() { "SIMBI".to_string() } else { format!("SIMBI  -  {}", cfg.name) }, false);
-    if let Some(log) = log_path(cfg) {
+    if let Some(log) = report::log_path(cfg) {
         let _ = table.set_log_file(std::path::Path::new(&log));
     }
     table.post_success(&format!("field precision {}", Sc::DTYPE.name()));
@@ -8294,11 +5778,11 @@ where
         table.post_success(&format!("{} in-process tiles", sims.len()));
     }
     // the un-evolved state of a fresh run, under the run's start index
-    if publishes_opening_checkpoint(cfg) {
+    if checkpoint::publishes_opening_checkpoint(cfg) {
         let initial = checkpoint_name(cfg, &checkpoint_tag(cfg, cadence.idx_width, time_width, sims[0].time, cfg.checkpoint_index));
         let state: Vec<&State<R, D, DOF, M, E, Sc>> = sims.iter().map(|sim| &**sim).collect();
-        write(&state, &initial, &checkpoint_metadata(cfg, cfg.checkpoint_index))?;
-        table.post_success(&format!("checkpoint {initial}  ({}, initial condition)", fmt_time_msg(cfg, sims[0].time)));
+        write(&state, &initial, &metadata::checkpoint_metadata(cfg, cfg.checkpoint_index))?;
+        table.post_success(&format!("checkpoint {initial}  ({}, initial condition)", checkpoint::fmt_time_msg(cfg, sims[0].time)));
     }
     let guard = SignalGuard::install();
     let mut failed_write: Option<String> = None;
@@ -8312,15 +5796,15 @@ where
             }
             if guard.stop_requested() {
                 let restart = checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Interrupted));
-                if let Err(e) = write(state, &restart, &checkpoint_metadata(cfg, cadence.index)) {
+                if let Err(e) = write(state, &restart, &metadata::checkpoint_metadata(cfg, cadence.index)) {
                     failed_write = Some(e);
                 }
                 return std::ops::ControlFlow::Break(());
             }
             if cadence.due(state[0].time) {
                 let path = checkpoint_name(cfg, &cadence.tag(cfg, time_width, state[0].time, cadence.index));
-                match write(state, &path, &checkpoint_metadata(cfg, cadence.index)) {
-                    Ok(()) => table.post_success(&format!("checkpoint {path}  ({})", fmt_time_msg(cfg, state[0].time))),
+                match write(state, &path, &metadata::checkpoint_metadata(cfg, cadence.index)) {
+                    Ok(()) => table.post_success(&format!("checkpoint {path}  ({})", checkpoint::fmt_time_msg(cfg, state[0].time))),
                     Err(e) => {
                         failed_write = Some(e);
                         return std::ops::ControlFlow::Break(());
@@ -8346,18 +5830,18 @@ where
         // the state the march stopped on: the entry a halted step restored, which a restart may
         // resume, or the state a failed timestep estimate was taken from, for inspection alone
         let crashed = checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Crashed));
-        write(&state, &crashed, &failure_checkpoint_metadata(cfg, cadence.index, Some(halt.restartable())))?;
+        write(&state, &crashed, &metadata::failure_checkpoint_metadata(cfg, cadence.index, Some(halt.restartable())))?;
         let cause = crash_cause(halt.dt_cfl, halt.panic.as_deref(), halt.step.as_ref());
-        let summary = halt_summary(segment_steps(start_iteration, halt.iter), halt.iter, halt.time, &cause, &crashed);
+        let summary = halt_summary(report::segment_steps(start_iteration, halt.iter), halt.iter, halt.time, &cause, &crashed);
         table.post_error(&summary);
         table.exit_frame(ExitKind::Crash, &summary);
         return Err(summary);
     }
     let final_path = checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Completed));
-    write(&state, &final_path, &checkpoint_metadata(cfg, cadence.index))?;
+    write(&state, &final_path, &metadata::checkpoint_metadata(cfg, cadence.index))?;
     let summary = format!(
         "complete — {} steps to iteration {iteration}, t = {time:.4}, fields {} · final {final_path}",
-        segment_steps(start_iteration, iteration),
+        report::segment_steps(start_iteration, iteration),
         Sc::DTYPE.name()
     );
     table.post_success(&summary);
@@ -8756,7 +6240,7 @@ fn compact_axial_plane_refusal(cfg: &Config, dof: usize) -> Option<String> {
         ));
     }
     let asked: [(bool, &str); 13] = [
-        (carries_bodies(cfg) || cfg.binary.is_some() || cfg.bonded_assembly.is_some(), "immersed bodies"),
+        (bodies::carries_bodies(cfg) || cfg.binary.is_some() || cfg.bonded_assembly.is_some(), "immersed bodies"),
         (cfg.wb_reconstruction, "the well-balanced reconstruction"),
         (cfg.viscosity != 0.0 && cfg.regime == "rhd", "viscosity"),
         (cfg.alpha != 0.0, "the alpha viscosity"),
@@ -8894,19 +6378,6 @@ fn validate_declared_target(cfg: &Config, dof: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// which workers of a launch put field values in a checkpoint file. SIMBI_CHECKPOINT_WRITERS
-/// names it for every worker alike: `coordinator`, the default, sends every block to worker 0;
-/// `owners` has every worker write the boxes of its own tiles into the one file, which every
-/// worker reaches at the same path.
-fn checkpoint_writers() -> Result<symbi_sim::distributed_checkpoint::CheckpointWriters, String> {
-    use symbi_sim::distributed_checkpoint::CheckpointWriters;
-    match std::env::var("SIMBI_CHECKPOINT_WRITERS").ok().as_deref() {
-        None | Some("") | Some("coordinator") => Ok(CheckpointWriters::Coordinator),
-        Some("owners") => Ok(CheckpointWriters::Owners),
-        Some(other) => Err(format!("SIMBI_CHECKPOINT_WRITERS={other}: the checkpoint writers are `coordinator` or `owners`")),
-    }
-}
-
 /// whether SIMBI_CUT_TRACE=1 asks each worker to print, after every step, the troubled cells of
 /// its tiles and the flags and fluxes it holds at the troubled faces of its cuts. the trace reads
 /// the fields through the host view, so a device build refuses it
@@ -8967,7 +6438,7 @@ fn owner_writes_line(worker: usize, workers: usize) -> Option<String> {
 /// either reaches the kernels the run dispatches or is refused here by name. the single grid, the
 /// host tiles and the launched workers all call it, so a capability decision lives in one place
 fn validate_run(cfg: &Config) -> Result<(), String> {
-    validate_porous_body_overlaps(&cfg.bodies)?;
+    admission::validate_porous_body_overlaps(&cfg.bodies)?;
     // the relativistic regimes carry no immersed-body operator: their kernel sets have no body
     // source, feedback or penalization fit for relativistic conserved variables, so a declared
     // body would either leave the gas untouched (rhd) or meet the newtonian penalization (rmhd).
@@ -9009,7 +6480,7 @@ fn validate_run(cfg: &Config) -> Result<(), String> {
     }
     // the horizon ledger books the flux through the diagnostic shell of an excised cartesian
     // kerr-schild box
-    if cfg.horizon_ledger && !builds_horizon_body(cfg) {
+    if cfg.horizon_ledger && !bodies::builds_horizon_body(cfg) {
         return Err(
             "horizon_ledger books the flux through the horizon's diagnostic shell on an excised \
              cartesian kerr-schild box (a curved spacetime, a cartesian chart and excision_radius > 0)"
@@ -9025,15 +6496,15 @@ fn validate_run(cfg: &Config) -> Result<(), String> {
     wrap_capability(cfg.boundaries.contains(&BoundaryType::Periodic), cfg.wb_reconstruction, !cfg.bodies.is_empty())?;
     validate_axis_boundaries(cfg)?;
     validate_spherical_origin(cfg)?;
-    validate_magnetic_slip_bodies(
+    admission::validate_magnetic_slip_bodies(
         &cfg.bodies,
         &cfg.regime,
         cfg.dims,
         &cfg.coord_system,
         cfg.locally_isothermal,
     )?;
-    validate_magnetized_drain_bodies(&cfg.bodies, &cfg.regime, cfg.dims, &cfg.coord_system)?;
-    check_horizon_shell_clearance(cfg)?;
+    admission::validate_magnetized_drain_bodies(&cfg.bodies, &cfg.regime, cfg.dims, &cfg.coord_system)?;
+    admission::check_horizon_shell_clearance(cfg)?;
     // static mesh refinement is wired for hydro (incl. globally-isothermal). the two cases
     // refused below need fine-level prolongation the transfer set does not carry:
     if cfg.refinement_enabled
@@ -9053,7 +6524,7 @@ fn validate_run(cfg: &Config) -> Result<(), String> {
     // proxies; the coupled root step is a transaction over every level. a rigid or shaped body
     // on a refined staggered grid is refused.
     if !cfg.bodies.is_empty() && cfg.refinement_enabled && cfg.regime.contains("mhd") {
-        validate_refined_mhd_bodies(&cfg.bodies, &cfg.regime, cfg.dims, &cfg.coord_system, cfg.locally_isothermal)?;
+        admission::validate_refined_mhd_bodies(&cfg.bodies, &cfg.regime, cfg.dims, &cfg.coord_system, cfg.locally_isothermal)?;
     }
     // a curved spacetime is a relativistic construct: only the relativistic regimes compose
     // with it (the non-relativistic kernel rows are never baked with a spacetime slug).
@@ -9363,239 +6834,6 @@ fn nested_patch_on_cut_periodic_face<const D: usize>(cfg: &Config) -> Result<Opt
     Ok(None)
 }
 
-/// author the metadata the frozen v2.0 reader requires beyond what
-/// `write_checkpoint` derives from SimState (it already writes gamma, cfl, time,
-/// dt, iteration, dimensions, halo_radius, regime, coord_system, timestepping,
-/// is_mhd, is_relativistic). these are the spatial-scheme + run-control fields,
-/// authored from the python config dict (the single source of truth).
-fn checkpoint_metadata(cfg: &Config, checkpoint_index: u64) -> Metadata {
-    let boundary_conditions = cfg
-        .boundaries
-        .iter()
-        .map(|boundary| match boundary {
-            BoundaryType::Periodic => "periodic",
-            BoundaryType::Outflow => "outflow",
-            BoundaryType::Reflect => "reflecting",
-            BoundaryType::Axis => "axis",
-            BoundaryType::CoarseFine => "coarse_fine",
-            BoundaryType::Driven(_) => "dynamic",
-            BoundaryType::Neumann(_) => "neumann",
-            BoundaryType::Robin(_) => "robin",
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    with_conservation_ledger(Metadata::new()
-        .with("build_git_sha", BUILD_GIT_SHA)
-        .with("build_git_dirty", BUILD_GIT_DIRTY)
-        .with("build_source_id", build_source_id())
-        .with("config_source", cfg.config_source.as_str())
-        .with("config_sha256", cfg.config_sha256.as_str())
-        .with("solver", cfg.solver_name.as_str())
-        .with("reconstruction", cfg.reconstruction_name.as_str())
-        .with("eos", cfg.eos_name.as_str())
-        .with("ppm_flatten_onset", cfg.ppm_flatten_onset)
-        .with("ppm_flatten_full", cfg.ppm_flatten_full)
-        .with("plm_theta", cfg.plm_theta)
-        .with("viscosity", cfg.viscosity)
-        .with("tend", cfg.t_final)
-        .with("dlogt", cfg.dlogt)
-        .with("checkpoint_index", checkpoint_index)
-        .with("checkpoint_interval", cfg.checkpoint_interval)
-        .with("x1_spacing", cfg.x1_spacing.as_str())
-        .with("x1_spacing_ratio", cfg.x1_spacing_ratio)
-        .with("x2_spacing", cfg.x2_spacing.as_str())
-        .with("x2_spacing_ratio", cfg.x2_spacing_ratio)
-        .with("x3_spacing", cfg.x3_spacing.as_str())
-        .with("x3_spacing_ratio", cfg.x3_spacing_ratio)
-        .with("boundary_conditions", boundary_conditions)
-        // the reconstruction-balance discriminator. `solver = hllc_lm` changed meaning when
-        // the clamped variant was retired (2026-08-15): a checkpoint recording the solver
-        // name without this attribute is clamp-era by construction, and the python restart
-        // guard refuses to continue it under the new numerics. every new file must record
-        // it, else the guard would refuse its own series on first resume.
-        .with("wb_reconstruction", cfg.wb_reconstruction)
-        .with("initial_time", cfg.start_time)
-        .with("time_unit", cfg.time_unit)
-        .with("time_unit_label", cfg.time_unit_label.as_str())
-        // the stationary target the scheme is well-balanced against, verbatim. it is not a field,
-        // so nothing else in the file records it, and a run resumed against a different target
-        // integrates different equations while looking identical from the outside. an empty string
-        // records the ordinary case of no declared target.
-        .with(
-            "equilibrium_target",
-            cfg.equilibrium_json.as_deref().unwrap_or(""),
-        )
-        // the edge EMF of a magnetized run: a scheme choice with no field of its own, so a run
-        // resumed under the other scheme would continue the file's faces under a different
-        // induction update. an empty string records a run without a staggered field.
-        .with("ct_method", ct_method_name(cfg))
-        // the walls that pass outflow and refuse inflow, one flag per face of the first two axes
-        // (axis 0 low and high, then axis 1), so a reader names the boundary method the file evolved
-        .with("outward_only_walls", outward_walls_text(cfg)))
-    .with_excision_scales(cfg)
-}
-
-/// the scales of the excision floors in a checkpoint's metadata
-trait ExcisionScales {
-    fn with_excision_scales(self, cfg: &Config) -> Self;
-}
-
-impl ExcisionScales for Metadata {
-    /// an excised run records the two scales its kernels hold: the floors follow the initial
-    /// state, which no field of the file carries, and a resumed run continues under them
-    fn with_excision_scales(self, cfg: &Config) -> Self {
-        if cfg.excision_radius > 0.0 {
-            let (rho, pre) = cfg.agreed_excision_scales.get().copied().unwrap_or((cfg.excision_rho_scale, cfg.excision_pre_scale));
-            self.with(EXCISION_SCALE_KEYS[0], rho).with(EXCISION_SCALE_KEYS[1], pre)
-        } else {
-            self
-        }
-    }
-}
-
-const EXCISION_SCALE_KEYS: [&str; 2] = ["excision_rho_scale", "excision_pre_scale"];
-
-/// the scales of the excision floors the metadata of checkpoint `path` carries: the pair a
-/// resumed run continues under, or `None` for a file written before the scales were recorded,
-/// whose run reduces them from its initial rows. a file that carries one of the two, or a
-/// value that is not a positive finite number, is refused
-fn excision_scales_in(path: &str, metadata: &[(String, symbi_io::Attr)]) -> Result<Option<(f64, f64)>, String> {
-    let held = |key: &str| metadata.iter().find(|(name, _)| name == key).map(|(_, value)| value);
-    let scale = |key: &str, value: &symbi_io::Attr| match value {
-        symbi_io::Attr::F64(scale) if scale.is_finite() && *scale > 0.0 => Ok(*scale),
-        other => Err(format!("checkpoint '{path}' records {key} = {other:?}; a scale of the excision floors is a positive finite number")),
-    };
-    match (held(EXCISION_SCALE_KEYS[0]), held(EXCISION_SCALE_KEYS[1])) {
-        (None, None) => Ok(None),
-        (Some(rho), Some(pre)) => Ok(Some((scale(EXCISION_SCALE_KEYS[0], rho)?, scale(EXCISION_SCALE_KEYS[1], pre)?))),
-        (rho, _) => {
-            let (present, absent) = if rho.is_some() { (0, 1) } else { (1, 0) };
-            Err(format!(
-                "checkpoint '{path}' records {} without {}; the excision floors continue under both scales of the run that wrote it",
-                EXCISION_SCALE_KEYS[present], EXCISION_SCALE_KEYS[absent]
-            ))
-        }
-    }
-}
-
-/// the scales of the excision floors an excised run resumes under, read from its checkpoint
-/// before any state is applied; `None` on a fresh run, a run without an excision, and a
-/// checkpoint written before the scales were recorded
-fn resumed_excision_scales(cfg: &Config) -> Result<Option<(f64, f64)>, String> {
-    match cfg.restart_path.as_deref().filter(|_| cfg.excision_radius > 0.0) {
-        Some(path) => {
-            let metadata = symbi_io::read_attrs(std::path::Path::new(path), "metadata").map_err(|e| format!("checkpoint '{path}': {e}"))?;
-            excision_scales_in(path, &metadata)
-        }
-        None => Ok(None),
-    }
-}
-
-/// the checkpoint group that holds the tracer population of a scheme: the discrete
-/// population, or the continuous positions of the ito schemes
-fn population_group(scheme: &str) -> &'static str {
-    if scheme == "discrete" { "tracers" } else { "continuous_tracers" }
-}
-
-/// whether the checkpoint a launched flat run resumes from holds the population of the run's
-/// tracer scheme. the restart then hands every tile the tracers its cells own, and a worker
-/// seeds no population and reads no cohort label. a checkpoint without that group leaves the
-/// workers their seeded population, and a refined run seeds its levels as a fresh one does
-fn checkpoint_holds_population(cfg: &Config) -> bool {
-    match cfg.restart_path.as_deref() {
-        Some(path) if cfg.n_tracers > 0 && !cfg.refinement_enabled => {
-            symbi_io::read_attrs(std::path::Path::new(path), population_group(&cfg.tracer_scheme)).is_ok()
-        }
-        _ => false,
-    }
-}
-
-/// whether a run on one grid or on in-process tiles resumed from a checkpoint reads the first
-/// row of the config's gas iterator alone: an unmagnetized gas under one closure for the whole grid and no
-/// declared stationary target, of a regime, chart and feature set whose launched workers would
-/// each hold their own cells' rows, with the scales of any excision floors in the checkpoint
-/// (`scales_stored`). the checkpoint then restores every field the rows would seed
-fn resume_reads_one_row(cfg: &Config, scales_stored: bool) -> bool {
-    let magnetized = matches!(cfg.regime.as_str(), "nmhd" | "imhd" | "rmhd");
-    let narrow = matches!(field_precision_of(cfg), Ok(FieldPrecision::Single));
-    !cfg.locally_isothermal
-        && cfg.equilibrium_json.is_none()
-        && resumed_iterator_rows_stand(cfg.restart_path.is_some(), magnetized, whole_iterator_reason(cfg, true, true, false, narrow), cfg.excision_radius > 0.0 && !scales_stored)
-}
-
-/// whether a resumed worker of a config that states its gas as an iterator reads that
-/// iterator's first row alone, for the row contract: the run is one whose workers would hold
-/// their own cells' rows were the gas stated cell by cell (`by_cells` is the reason they
-/// would not), it is unmagnetized, and the checkpoint supplies whatever the rows would, the
-/// scales of the excision floors (`scales_needed`) included
-fn resumed_iterator_rows_stand(resumed: bool, magnetized: bool, by_cells: Option<&str>, scales_needed: bool) -> bool {
-    resumed && !magnetized && by_cells.is_none() && !scales_needed
-}
-
-#[cfg(test)]
-mod resumed_seed_tests {
-    use super::{population_group, resumed_iterator_rows_stand};
-
-    #[test]
-    fn each_scheme_names_its_checkpoint_group() {
-        assert_eq!(population_group("discrete"), "tracers");
-        assert_eq!(population_group("ito2"), "continuous_tracers");
-        assert_eq!(population_group("ito3"), "continuous_tracers");
-    }
-
-    #[test]
-    fn a_resumed_unmagnetized_run_the_checkpoint_fully_restores_reads_one_iterator_row() {
-        assert!(resumed_iterator_rows_stand(true, false, None, false));
-        assert!(!resumed_iterator_rows_stand(false, false, None, false), "a fresh run walks its iterator");
-        assert!(!resumed_iterator_rows_stand(true, true, None, false), "a magnetized run's field iterators are drained with its rows");
-        assert!(!resumed_iterator_rows_stand(true, false, Some("a seeded tracer population"), false), "a consumer of the whole grid's rows keeps them");
-        assert!(!resumed_iterator_rows_stand(true, false, None, true), "floors scaled by the initial atmosphere read it off the rows");
-    }
-}
-
-/// one line, under SIMBI_EXPLAIN_PLAN=1, for the seeding of a worker's tracers: the cells of
-/// the whole-grid state built for the seeding, the densities and cohort labels read, the
-/// tracers constructed, and the tracers its own tiles keep
-fn report_tracer_seed(launch: &WorkerLaunch, source: &str, state_cells: usize, densities: usize, cohorts: usize, built: usize, kept: usize) {
-    use std::io::Write;
-    if std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1") {
-        let line = format!(
-            "SIMBI initial tracers: worker={}/{} source={source} state_cells_built={state_cells} densities_read={densities} cohort_values_read={cohorts} tracers_built={built} tracers_kept={kept}\n",
-            launch.worker, launch.workers
-        );
-        let _ = std::io::stderr().write_all(line.as_bytes());
-    }
-}
-
-/// one line, under SIMBI_EXPLAIN_PLAN=1, for the seeding of a traced run on one grid (one tile)
-/// or on in-process tiles: the source of the densities, the root cells of the whole-grid state
-/// they were read from, the densities and cohort labels read, and the tracers the tiles hold as
-/// built, ahead of any checkpoint
-fn report_tile_tracer_seed(cfg: &Config, tiles: usize, built: usize) {
-    use std::io::Write;
-    if cfg.n_tracers > 0 && std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1") {
-        let cells: usize = if cfg.seeds_tracers() { cfg.n_cells[..cfg.dims.min(3)].iter().product() } else { 0 };
-        let (source, state_cells) = tile_seed_source(cfg.population_restored, tiles, cells);
-        let line = format!(
-            "SIMBI initial tracers: tiles={tiles} source={source} state_cells_built={state_cells} densities_read={cells} cohort_values_read={} tracers_built={built}\n",
-            cfg.cohort_ic.len()
-        );
-        let _ = std::io::stderr().write_all(line.as_bytes());
-    }
-}
-
-/// the source of a traced run's seeding densities and the root cells of the whole-grid state
-/// they were read from: a restored population comes from the checkpoint, one grid reads its own
-/// state of `cells` root cells, and in-process tiles read the rows of the whole grid's cells
-/// directly, which counts zero state cells
-fn tile_seed_source(restored: bool, tiles: usize, cells: usize) -> (&'static str, usize) {
-    match (restored, tiles) {
-        (true, _) => ("checkpoint", 0),
-        (false, 1) => ("whole-grid-state", cells),
-        (false, _) => ("held-rows", 0),
-    }
-}
-
 /// one line, under SIMBI_EXPLAIN_PLAN=1, for the scales of the excision floors a worker holds
 /// and where they came from
 fn report_excision_scales(worker: usize, workers: usize, source: &str, scales: (f64, f64), rows: usize) {
@@ -9603,292 +6841,6 @@ fn report_excision_scales(worker: usize, workers: usize, source: &str, scales: (
     if std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1") {
         let line = format!("SIMBI initial excision: worker={worker}/{workers} source={source} rho_scale={:e} pre_scale={:e} rows_reduced={rows}\n", scales.0, scales.1);
         let _ = std::io::stderr().write_all(line.as_bytes());
-    }
-}
-
-/// the conservation receipts a restart continues: the accepted totals its checkpoint carried and
-/// the steps they cover, set on the run's thread for the driver's scope to open from
-fn seed_conservation_ledger(cfg: &Config) {
-    use symbi_sim::conservation_ledger::{self as ledger, Coverage};
-    // the run's own choice, stated before its drivers decide what they book; a run that asks
-    // for no receipts continues none
-    ledger::request(cfg.receipts);
-    if !cfg.receipts {
-        return;
-    }
-    let Some(path) = cfg.restart_path.as_deref() else {
-        return;
-    };
-    let Ok(attrs) = symbi_io::read_attrs(std::path::Path::new(path), "metadata") else {
-        return;
-    };
-    let text = |key: &str| match attrs.iter().find(|(k, _)| k == key) {
-        Some((_, symbi_io::Attr::Str(text))) => Some(text.as_str()),
-        _ => None,
-    };
-    let totals = text("conservation_ledger").map(|words| {
-        let values: Vec<f64> = words.split_whitespace().map(|w| f64::from_bits(u64::from_str_radix(w, 16).expect("a ledger word"))).collect();
-        ledger::from_values(&values)
-    });
-    let iteration = symbi_io::read_attrs(std::path::Path::new(path), "level_0")
-        .ok()
-        .and_then(|level| {
-            level.into_iter().find(|(k, _)| k == "iteration").map(|(_, value)| match value {
-                symbi_io::Attr::U64(n) => n,
-                symbi_io::Attr::I64(n) => n as u64,
-                other => panic!("the checkpoint's root iteration is a {}", other.type_name()),
-            })
-        })
-        .expect("a restart checkpoint holds its root iteration");
-    let recorded = text("conservation_receipts_from").map(|text| Coverage::parse(text).unwrap_or_else(|detail| panic!("restart from '{path}': {detail}")));
-    // the stages per step of the integrator the file was written under, where it names one
-    let stages_per_step = text("timestepping").and_then(|name| timestepping_from_str(name).ok()).map(|ts| ts.stages().len() as u64);
-    let verified = text("conservation_receipts_verified") == Some(ledger::COVERAGE_VERIFIED);
-    let coverage = Coverage::of_restart(totals.as_ref().map(|l| l.stages), recorded, verified, iteration, stages_per_step);
-    if coverage == Coverage::Unknown && recorded != Some(Coverage::Unknown) {
-        eprintln!(
-            "warning: the conservation receipts in '{path}' hold {} stages at root iteration {iteration}, which {} establishes as the stages of no set of its steps; \
-             the totals continue, marked as covering unknown steps",
-            totals.as_ref().map_or(0, |l| l.stages),
-            match recorded {
-                Some(recorded) => format!("the unverified record {:?}", recorded.text()),
-                None => "the absence of a record".to_string(),
-            },
-        );
-    }
-    ledger::set_coverage(coverage);
-    if let Some(totals) = totals {
-        ledger::set_restart_seed(totals);
-    }
-    // the per-cell correction counts as `i,j,k,n` entries separated by spaces
-    let counts = match attrs.iter().find(|(k, _)| k == "conservation_corrections") {
-        Some((_, symbi_io::Attr::Str(text))) => text
-            .split_whitespace()
-            .map(|entry| {
-                let v: Vec<i64> = entry.split(',').map(|x| x.parse().expect("a correction entry")).collect();
-                ([v[0] as isize, v[1] as isize, v[2] as isize], v[3] as u64)
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    symbi_sim::conservation_ledger::set_corrections_seed(counts);
-}
-
-/// the conservation receipts beside a checkpoint: the accepted totals, bit-exact, for a restart
-/// to continue, and the window minima since the previous checkpoint, readable
-fn with_conservation_ledger(meta: Metadata) -> Metadata {
-    // every checkpoint says what its run decided: a run that books none gives its reason
-    assert!(symbi_sim::conservation_ledger::decided(), "a checkpoint is written after its run decided whether it books conservation receipts");
-    // the run's choice, which a restart takes up where its command line states none
-    let meta = meta.with("conservation_receipts_requested", if symbi_sim::conservation_ledger::requested() { "on" } else { "off" }.to_string());
-    if let Some(reason) = symbi_sim::conservation_ledger::absent() {
-        return meta.with("conservation_receipts", format!("absent: {reason}"));
-    }
-    // the final checkpoint follows the march, after the scope has closed on this run thread; a
-    // checkpoint written before the scope opens carries the totals the run starts from
-    let accepted = symbi_sim::conservation_ledger::carried().expect("a run that books receipts carries totals");
-    // the attempted totals are a partial diagnostic: beside the accepted stages they hold the wall
-    // parts the tiles that finished a rejected stage booked, so their stage count follows the
-    // partition and counts no retries
-    let (attempted, _) = symbi_sim::conservation_ledger::ledger_report();
-    let hex = |l| symbi_sim::conservation_ledger::to_values(l).iter().map(|v: &f64| format!("{:016x}", v.to_bits())).collect::<Vec<_>>().join(" ");
-    let words = hex(&accepted);
-    // the attempted totals of this process, rejected attempts included; a restart starts them anew
-    let attempted_words = hex(&attempted);
-    let (density, specific) = symbi_sim::conservation_ledger::take_window();
-    let window: Vec<String> = [density, specific].iter().map(|e| format!("{:e} {} {}", e.value, e.cell[0], e.cell[1])).collect();
-    // the accepted correction count per cell, `i,j,k,n` by whole-grid index
-    let corrections: Vec<String> =
-        symbi_sim::conservation_ledger::corrections_report().iter().map(|(c, n)| format!("{},{},{},{n}", c[0], c[1], c[2])).collect();
-    meta.with("conservation_ledger", words)
-        .with("conservation_attempted", attempted_words)
-        .with("conservation_window", window.join(" "))
-        .with("conservation_corrections", corrections.join(" "))
-        // the steps the totals cover: the root iteration they start from, zero where they cover
-        // the run from its start, or that the file they continue establishes none
-        .with("conservation_receipts_from", symbi_sim::conservation_ledger::coverage().text())
-        // the record above follows the stage-count rule: a later restart hands it on as written
-        .with("conservation_receipts_verified", symbi_sim::conservation_ledger::COVERAGE_VERIFIED)
-}
-
-/// whether a run publishes the state it starts from as its opening checkpoint: a fresh run
-/// does, once, under its start index. a resumed run starts from a state its checkpoint
-/// already holds, whatever that checkpoint's index, and writes its first file at the next
-/// scheduled time
-fn publishes_opening_checkpoint(cfg: &Config) -> bool {
-    cfg.restart_path.is_none()
-}
-
-/// the metadata of a checkpoint, with a crash file's mark: `Some(true)` where a halted step
-/// restored the state to its entry, which a restart resumes; `Some(false)` where the failure left
-/// a state no accepted step produced, or one no timestep advances, so the file serves inspection
-/// alone; `None` for an ordinary checkpoint
-fn failure_checkpoint_metadata(cfg: &Config, checkpoint_index: u64, crash_mark: Option<bool>) -> Metadata {
-    let meta = checkpoint_metadata(cfg, checkpoint_index);
-    match crash_mark {
-        Some(restartable) => meta.with("restartable", restartable),
-        None => meta,
-    }
-}
-
-/// the outward-only wall flags as `"0,1,0,0"`: axis 0 low and high, then axis 1 low and high
-fn outward_walls_text(cfg: &Config) -> String {
-    let w = cfg.outward_only_walls;
-    [w[0][0], w[0][1], w[1][0], w[1][1]].map(|on| if on { "1" } else { "0" }).join(",")
-}
-
-/// the recorded edge-EMF name of a magnetized run, empty for a run without a staggered field
-fn ct_method_name(cfg: &Config) -> &'static str {
-    if !cfg.regime.contains("mhd") {
-        return "";
-    }
-    match cfg.ct_method {
-        CtMethod::Contact => "contact",
-        CtMethod::Uct => "uct",
-    }
-}
-
-/// the integer-digit width for the time portion of a checkpoint name, sized
-/// from `t_final / time_unit` so every file in a run shares the same width and
-/// a directory listing sorts chronologically. minimum 3 (the default).
-fn checkpoint_time_width(cfg: &Config) -> usize {
-    let t_units = (cfg.t_final / cfg.time_unit).max(1.0);
-    let digits = t_units.log10().floor() as usize + 1;
-    digits.max(3)
-}
-
-/// insert underscores every 3 digits from the right of a zero-padded integer string,
-/// as thousands separators: "001234" -> "001_234", "001234567" -> "001_234_567". `digits`
-/// must already be padded to a multiple of 3 so every file in a run shares the grouping.
-fn group_thousands(digits: &str) -> String {
-    let n = digits.len();
-    let mut out = String::with_capacity(n + n / 3);
-    for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (n - i) % 3 == 0 {
-            out.push('_');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-/// the time portion of a checkpoint name: the sim time in the natural unit, decimal point
-/// rendered as an underscore, fixed 3-digit fraction, and the integer part thousand-grouped
-/// so large times stay readable: t/unit = 1.0 -> "001_000", 0.5 -> "000_500", 1234.567 ->
-/// "001_234_567". the last underscore group is always the fraction; earlier groups are the
-/// integer. the integer is zero-padded to a multiple of 3 (sized from t_final) so a directory
-/// listing still sorts chronologically. carries on the .9995+ rounding edge (frac never "1000").
-fn format_sim_time(value: f64, int_width: usize) -> String {
-    let v = value.max(0.0);
-    let mut int_part = v.floor() as u64;
-    let mut frac = ((v - v.floor()) * 1000.0).round() as u64;
-    if frac >= 1000 {
-        int_part += 1;
-        frac -= 1000;
-    }
-    // pad the integer to a multiple of 3 so the thousand-grouping is uniform across the run.
-    let grouped_width = (int_width + 2) / 3 * 3;
-    let padded = format!("{int_part:0grouped_width$}");
-    format!("{}_{frac:03}", group_thousands(&padded))
-}
-
-/// the `tnow` segment of a checkpoint name. linear runs use the human-readable time
-/// (`000_790`); log-spaced runs (`idx_width > 0`) use the zero-padded monotonic index
-/// (`00042`) instead, because the fixed-decimal time collides at small times. either way the
-/// exact physical time is preserved in metadata/time (the source of truth for all readers).
-fn checkpoint_tag(
-    cfg: &Config,
-    idx_width: usize,
-    time_width: usize,
-    time: f64,
-    index: u64,
-) -> String {
-    if idx_width > 0 {
-        format!("{index:0idx_width$}")
-    } else {
-        format_sim_time(time / cfg.time_unit, time_width)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CheckpointOutcome {
-    Completed,
-    Interrupted,
-    Crashed,
-}
-
-/// the canonical checkpoint status is mutually exclusive: `final` certifies
-/// completion, while interrupted and crashed states remain distinguishable.
-fn checkpoint_status_tag(outcome: CheckpointOutcome) -> &'static str {
-    match outcome {
-        CheckpointOutcome::Completed => "final",
-        CheckpointOutcome::Interrupted => "interrupted",
-        CheckpointOutcome::Crashed => "crashed",
-    }
-}
-
-#[cfg(test)]
-mod checkpoint_status_tests {
-    use super::{CheckpointOutcome, checkpoint_status_tag};
-
-    #[test]
-    fn final_is_reserved_for_successful_completion() {
-        assert_eq!(checkpoint_status_tag(CheckpointOutcome::Completed), "final");
-        assert_eq!(
-            checkpoint_status_tag(CheckpointOutcome::Interrupted),
-            "interrupted"
-        );
-        assert_eq!(checkpoint_status_tag(CheckpointOutcome::Crashed), "crashed");
-    }
-}
-
-/// the full checkpoint path: `<dir><zones>.chkpt.<tnow>[.<unit>].h5`. `tnow` is
-/// either a formatted time or a status word (final / interrupted / crashed). the unit
-/// segment is appended only for a non-default time unit, so ordinary runs keep
-/// the terse `<zones>.chkpt.<time>.h5` form (e.g., `262144.chkpt.000_500.h5`).
-fn checkpoint_name(cfg: &Config, tnow: &str) -> String {
-    let label = sanitize_unit_label(&cfg.time_unit_label);
-    let unit = if label.is_empty() || label == "t" {
-        String::new()
-    } else {
-        format!(".{label}")
-    };
-    format!(
-        "{}{}.chkpt.{tnow}{unit}.h5",
-        cfg.data_dir,
-        resolution_tag(cfg)
-    )
-}
-
-/// the per-axis resolution tag for a checkpoint name: the interior cell counts
-/// joined by `x` (the standard resolution notation, distinct from the `_`
-/// decimal in the time). e.g., 1d 100 -> "100", 2d 256x256 -> "256x256",
-/// 3d 64x64x64 -> "64x64x64".
-fn resolution_tag(cfg: &Config) -> String {
-    (0..cfg.dims)
-        .map(|ax| cfg.n_cells[ax].to_string())
-        .collect::<Vec<_>>()
-        .join("x")
-}
-
-/// make a user time-unit label safe as a filename segment: keep alphanumerics
-/// and underscores, drop everything else (so `t_bondi`, `tjet`, `t/ff`, `t dyn`
-/// all become valid path components). the raw label is still used verbatim in
-/// the live display, messages, and checkpoint metadata.
-fn sanitize_unit_label(label: &str) -> String {
-    label
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect()
-}
-
-/// the natural-unit time string for a checkpoint message: "t = 1.0000" in code
-/// units, or "t = 0.5000 orbit" when a custom unit is set.
-fn fmt_time_msg(cfg: &Config, time: f64) -> String {
-    if cfg.time_unit_label == "t" || cfg.time_unit == 1.0 {
-        format!("t = {time:.4}")
-    } else {
-        format!("t = {:.4} {}", time / cfg.time_unit, cfg.time_unit_label)
     }
 }
 
@@ -10086,7 +7038,7 @@ fn run_simulation(
 ) -> PyResult<NativeRunDiagnostics> {
     let mut cfg = parse_config(sim_info)?;
     validate_config_preflight(&cfg).map_err(PyValueError::new_err)?;
-    opening_record(
+    report::opening_record(
         &cfg,
         &format!(
             "provenance: backend={} config={} config_sha256={}",
@@ -10101,7 +7053,7 @@ fn run_simulation(
     cfg.chi_ic = drain_dye(chi_field)?;
     // a run resumed from a checkpoint that holds its tracer population seeds none: the cohort
     // labels of a fresh population stay unread
-    cfg.population_restored = checkpoint_holds_population(&cfg);
+    cfg.population_restored = restart::checkpoint_holds_population(&cfg);
     if !cfg.population_restored {
         cfg.cohort_ic = drain_cohort(cohort_field)?;
     }
@@ -10116,10 +7068,10 @@ fn run_simulation(
     sample_scale_factor(&mut cfg, Some(a), Some(adot))?;
     // a resumed excised run continues under the scales its checkpoint records; a fresh one, and
     // one resumed from a file written before they were recorded, reduces them from its rows
-    let stored = resumed_excision_scales(&cfg).map_err(PyValueError::new_err)?;
+    let stored = metadata::resumed_excision_scales(&cfg).map_err(PyValueError::new_err)?;
     // a resumed run whose checkpoint restores every field reads the iterator's first row, for
     // the row contract; it stands in every cell until the checkpoint is read
-    let (prims, rows_read) = if resume_reads_one_row(&cfg, stored.is_some()) {
+    let (prims, rows_read) = if restart::resume_reads_one_row(&cfg, stored.is_some()) {
         let row: Vec<f64> = match prim_gen.try_iter()?.next() {
             Some(row) => row?.extract()?,
             None => return Err(PyValueError::new_err("the config's initial state iterator yields no row")),
@@ -10144,7 +7096,7 @@ fn run_simulation(
     // gets real parallelism (and python stays responsive).
     let diagnostics = py
         .detach(|| on_run_stack(|| {
-            seed_conservation_ledger(&cfg);
+            metadata::seed_conservation_ledger(&cfg);
             explain_run_plan(&cfg, rows_read);
             dispatch_and_run(&cfg, &prims, &bfields)
         }))
@@ -11554,13 +8506,13 @@ where
     symbi::sim::refinement::seed_held_hierarchy_tracers(&global, tiles, cfg.n_tracers);
     // an ito run carries the seeded population as continuous tracers, advancing against the whole
     // domain's extent and boundaries where a tile's own faces include cuts
-    if let Some(order) = configured_ito_order(cfg)? {
+    if let Some(order) = tracers::configured_ito_order(cfg)? {
         let bounds: [(f64, f64); D] = std::array::from_fn(|ax| (cfg.x_lo[ax], cfg.x_lo[ax] + cfg.n_cells[ax] as f64 * cfg.dx[ax]));
         let boundaries = boundaries_nd::<D>(&cfg.boundaries);
         for tile in tiles.iter_mut() {
             tile.set_continuous_domain(bounds, boundaries);
             for level in &mut tile.levels {
-                convert_seeded_tracers(&mut level.state, order)?;
+                tracers::convert_seeded_tracers(&mut level.state, order)?;
             }
         }
     }
@@ -11672,9 +8624,9 @@ where
     }
     // immersed bodies at their global positions: the finest level owns the full bodies, coarser
     // levels a gravity-only proxy, as on the in-process refined tiles
-    if carries_bodies(cfg) {
-        h = h.try_with_bodies(build_bodies_and_horizon::<D>(cfg)).map_err(|e| format!("tile {flat}: {e}"))?;
-        h.attach_body_shapes(build_body_shapes_and_horizon(cfg));
+    if bodies::carries_bodies(cfg) {
+        h = h.try_with_bodies(bodies::build_bodies_and_horizon::<D>(cfg)).map_err(|e| format!("tile {flat}: {e}"))?;
+        h.attach_body_shapes(bodies::build_body_shapes_and_horizon(cfg));
     }
     h.enable_face_stencil().map_err(|e| format!("tile {flat} face stencil: {e:?}"))?;
     h.enable_nested_face_stencils(1 + regions.len()).map_err(|e| format!("tile {flat} nested face stencils: {e:?}"))?;
@@ -12249,7 +9201,7 @@ where
         .collect::<Result<_, _>>()?;
     // a continuous population's ito coefficients cross every level's cuts through their own plans,
     // each on its level's partition with the level's own ghost width
-    let continuous_traced = cfg.n_tracers > 0 && configured_ito_order(cfg)?.is_some();
+    let continuous_traced = cfg.n_tracers > 0 && tracers::configured_ito_order(cfg)?.is_some();
     let coefficient_plans: Vec<ExchangePlan<D>> = if continuous_traced {
         let coefficient_schema = (0..3 * D).fold(symbi_sim::atlas::FieldSchema::new(), |schema, ii| schema.cell(&format!("ito_coefficient_{ii}")));
         let mut plans = vec![
@@ -12682,7 +9634,7 @@ where
     let write = |tiles: &[Hierarchy<R, D, DOF, M, E, DefaultSpace, DefaultMemory, K>], fabric: &mut symbi_fabric::Fabric<_>, path: &str, cp_index: u64, accepted: u64| -> Result<(), WorkerError> {
         let audit = certified.get() != Some(accepted);
         certified.set(Some(accepted));
-        let extras = failure_checkpoint_metadata(cfg, cp_index, crash_mark.get());
+        let extras = metadata::failure_checkpoint_metadata(cfg, cp_index, crash_mark.get());
         let req = CheckpointRequest {
             path,
             extras: &extras,
@@ -12696,15 +9648,15 @@ where
         };
         refined_checkpoint(tiles, &held, &plans, &grids, &identity, &req, fabric, accepted, audit)
     };
-    let write_initial = publishes_opening_checkpoint(cfg);
+    let write_initial = checkpoint::publishes_opening_checkpoint(cfg);
     // the body diagnostics, written by the coordinator from its first tile's finest bodies, which
     // carry the cross-tile-summed reaction as every tile's do; one `<dir>diagnostics.dat` per run.
     // a table from a later history ends the session ahead of any checkpoint, every peer told why
-    let mut body_table = match coordinator_body_table(cfg, me) {
+    let mut body_table = match samples::coordinator_body_table(cfg, me) {
         Ok(table) => table,
         Err(refusal) => return end_launch(cfg, &mut fabric, reporter, start_iteration, Err(refusal)),
     };
-    record_start_sample(body_table.as_ref(), cfg.start_time, tiles[0].levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies));
+    samples::record_start_sample(body_table.as_ref(), cfg.start_time, tiles[0].levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies));
     let guard = retry_guard_of(cfg);
     let exclusion = retry_exclusion_of(cfg);
     for tile in tiles.iter_mut() {
@@ -12748,7 +9700,7 @@ where
             }
             cadence.advance(time);
         }
-        record_step_sample(body_table.as_mut(), time, tiles[0].levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies));
+        samples::record_step_sample(body_table.as_mut(), time, tiles[0].levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies));
         Ok(std::ops::ControlFlow::Continue(()))
     });
     let result: Result<(u64, f64, Option<String>), String> = outcome.map_err(|e| e.to_string()).and_then(|report| {
@@ -12808,7 +9760,7 @@ fn run_worker_process(
         return run_refined_worker_process(cfg, prims, bufs, launch, fault, drained);
     }
     if cfg.population_restored {
-        report_tracer_seed(launch, "checkpoint", 0, 0, 0, 0, 0);
+        tracers::report_tracer_seed(launch, "checkpoint", 0, 0, 0, 0, 0);
     }
     // the tiles are built and evolved at the grid's dimension; every helper below is
     // dimension-generic, so one body serves the plane and the volume
@@ -12880,7 +9832,7 @@ fn run_worker_process(
         };
         ($tiles:ident, $density:expr) => {{
             let density = $density;
-            let per_tile = seed_held_tiles(
+            let per_tile = tracers::seed_held_tiles(
                 &whole,
                 cfg.n_tracers,
                 &cfg.cohort_ic,
@@ -12889,7 +9841,7 @@ fn run_worker_process(
                 &density,
             )?;
             let kept: usize = per_tile.iter().map(|set| set.len()).sum();
-            report_tracer_seed(launch, "held-rows", 0, total, cfg.cohort_ic.len(), kept, kept);
+            tracers::report_tracer_seed(launch, "held-rows", 0, total, cfg.cohort_ic.len(), kept, kept);
             per_tile
         }};
     }
@@ -12930,7 +9882,7 @@ fn run_worker_process(
                 let sim = with_tile_dye!(sim, cfg, tile_lo, n, flat);
                 // gravity / accretion sinks plus bonded fragments and shaped walls, every tile
                 // holding the whole set at their global positions
-                let sim = if !carries_bodies(cfg) && cfg.bonded_assembly.is_none() {
+                let sim = if !bodies::carries_bodies(cfg) && cfg.bonded_assembly.is_none() {
                     sim
                 } else {
                     attach_bodies_and_fragments!(sim, cfg, $d)
@@ -12962,9 +9914,9 @@ fn run_worker_process(
                     let prim = Prim::adiabatic(Density(row[0]), Tensor::new(std::array::from_fn(|k| row[1 + k])), Pressure(row[1 + $dof]));
                     <$regime_ty as Regime<f64, $dof>>::to_conserved(&$regime, &eos, &prim).den()
                 });
-                let order = configured_ito_order(cfg)?;
+                let order = tracers::configured_ito_order(cfg)?;
                 for ((sim, _), &flat) in tiles.iter_mut().zip(&mine) {
-                    attach_tracer_set(sim, std::mem::take(&mut per_tile[flat]), order)?;
+                    tracers::attach_tracer_set(sim, std::mem::take(&mut per_tile[flat]), order)?;
                 }
             }
             // the declared stationary target, seeded on each tile at its cell centres (t = 0) for the
@@ -13043,7 +9995,7 @@ fn run_worker_process(
                     .seed_faces_indexed(&magnetic[0..$d])
                     .build();
                 // the immersed bodies and their shaped walls, every tile holding the whole set
-                let sim = if !carries_bodies(cfg) { sim } else { attach_bodies_and_shapes!(sim, cfg, $d) };
+                let sim = if !bodies::carries_bodies(cfg) { sim } else { attach_bodies_and_shapes!(sim, cfg, $d) };
                 // the numerics, sources, driven boundaries and gradient walls the single grid
                 // installs, each tile evaluating them at the whole grid's coordinates of its cells
                 let settings = KernelSettings::of(cfg, <$regime_ty as Regime<f64, $d>>::SPEC);
@@ -13054,9 +10006,9 @@ fn run_worker_process(
             // grid's rows apportion it, and each tile constructs its own share
             if cfg.seeds_tracers() {
                 let mut per_tile = own_tracers!(tiles, $density);
-                let order = configured_ito_order(cfg)?;
+                let order = tracers::configured_ito_order(cfg)?;
                 for ((sim, _), &flat) in tiles.iter_mut().zip(&mine) {
-                    attach_tracer_set(sim, std::mem::take(&mut per_tile[flat]), order)?;
+                    tracers::attach_tracer_set(sim, std::mem::take(&mut per_tile[flat]), order)?;
                 }
             }
             // the write of a tile from the rows and points evaluated under agreed values: the
@@ -13095,7 +10047,7 @@ fn run_worker_process(
         ($geom:expr, $geom_ty:ty) => {
             magnetized_gas_tiles!($geom, $geom_ty, Rmhd, Rmhd, {
                 let eos = host_eos(cfg);
-                move |address: usize| zero_field_density!(Rmhd, Rmhd, &eos, &prims[address])
+                move |address: usize| tracers::zero_field_density!(Rmhd, Rmhd, &eos, &prims[address])
             })
         };
     }
@@ -13135,7 +10087,7 @@ fn run_worker_process(
                 let sim = with_tile_dye!(sim, cfg, tile_lo, n, flat);
                 // gravity / accretion sinks plus bonded fragments and shaped walls, every tile
                 // holding the whole set at their global positions
-                let sim = if !carries_bodies(cfg) && cfg.bonded_assembly.is_none() {
+                let sim = if !bodies::carries_bodies(cfg) && cfg.bonded_assembly.is_none() {
                     sim
                 } else {
                     attach_bodies_and_fragments!(sim, cfg, $d)
@@ -13159,9 +10111,9 @@ fn run_worker_process(
             // regime conserves as stated, apportion it, and each tile constructs its own share
             if cfg.seeds_tracers() {
                 let mut per_tile = own_tracers!(tiles);
-                let order = configured_ito_order(cfg)?;
+                let order = tracers::configured_ito_order(cfg)?;
                 for ((sim, _), &flat) in tiles.iter_mut().zip(&mine) {
-                    attach_tracer_set(sim, std::mem::take(&mut per_tile[flat]), order)?;
+                    tracers::attach_tracer_set(sim, std::mem::take(&mut per_tile[flat]), order)?;
                 }
             }
             // the declared stationary target, seeded on each tile at its cell centres (t = 0) for the
@@ -13216,7 +10168,7 @@ fn run_worker_process(
                     .seed_faces_indexed(&tile_faces)
                     .build();
                 // the immersed bodies and their shaped walls, every tile holding the whole set
-                let sim = if !carries_bodies(cfg) { sim } else { attach_bodies_and_shapes!(sim, cfg, $d) };
+                let sim = if !bodies::carries_bodies(cfg) { sim } else { attach_bodies_and_shapes!(sim, cfg, $d) };
                 // the numerics, sources, driven boundaries and gradient walls the single grid
                 // installs, each tile evaluating them at the whole grid's coordinates of its cells
                 let settings = KernelSettings::of(cfg, <IsothermalMhd as Regime<f64, $d>>::SPEC);
@@ -13228,9 +10180,9 @@ fn run_worker_process(
             // regime conserves as stated, apportion it, and each tile constructs its own share
             if cfg.seeds_tracers() {
                 let mut per_tile = own_tracers!(tiles);
-                let order = configured_ito_order(cfg)?;
+                let order = tracers::configured_ito_order(cfg)?;
                 for ((sim, _), &flat) in tiles.iter_mut().zip(&mine) {
-                    attach_tracer_set(sim, std::mem::take(&mut per_tile[flat]), order)?;
+                    tracers::attach_tracer_set(sim, std::mem::take(&mut per_tile[flat]), order)?;
                 }
             }
             session_over!(IsothermalMhd, 3, tiles)
@@ -13667,7 +10619,7 @@ where
     }
     // a continuous-tracer population's coefficients cross the cuts through their own plan, its
     // fabric ids after the state plan's
-    let continuous_traced = cfg.n_tracers > 0 && configured_ito_order(cfg)?.is_some();
+    let continuous_traced = cfg.n_tracers > 0 && tracers::configured_ito_order(cfg)?.is_some();
     let coefficient_plan = if continuous_traced {
         let schema = (0..3 * D).fold(symbi_sim::atlas::FieldSchema::new(), |schema, ii| schema.cell(&format!("ito_coefficient_{ii}")));
         let seam = polar_seam::<D>(&cfg.coord_system, &boundaries_nd::<D>(&cfg.boundaries), topology, partition.counts(), |az, i| partition.tile_range(az, i).1);
@@ -14005,7 +10957,7 @@ where
     let mut cadence = CheckpointCadence::of(cfg);
     let cp_width = checkpoint_time_width(cfg);
     let crash_mark = std::cell::Cell::new(None);
-    let extras_of = |cp_index: u64| failure_checkpoint_metadata(cfg, cp_index, crash_mark.get());
+    let extras_of = |cp_index: u64| metadata::failure_checkpoint_metadata(cfg, cp_index, crash_mark.get());
 
     // one checkpoint through the coordinator from this worker's tiles as they stand: the
     // shared interface faces are audited first when the plan has any, then the file is
@@ -14093,12 +11045,12 @@ where
         // the body diagnostics, on the coordinator alone: every worker's bodies are the same, at
         // the cadence the single grid keeps. a table from a later history ends the session ahead
         // of any checkpoint, every peer told why
-        let mut body_table = coordinator_body_table(cfg, me)?;
+        let mut body_table = samples::coordinator_body_table(cfg, me)?;
         // a fresh start publishes the state the march starts from once the worker has primed it:
         // the primitives recovered and every halo filled, as the single grid's initial checkpoint
         // carries them. the prime audit certified the shared faces and nothing has touched a face
         // since
-        let opening = publishes_opening_checkpoint(cfg)
+        let opening = checkpoint::publishes_opening_checkpoint(cfg)
             .then(|| checkpoint_name(cfg, &cadence.tag(cfg, cp_width, cfg.start_time, cfg.checkpoint_index)));
         let mut on_primed = |sh: &[&symbi_sim::state::FieldStore<D, DOF, DefaultMemory, f64>],
                              fabric: &mut Fabric<_>|
@@ -14113,7 +11065,7 @@ where
             Ok(())
         };
         // the starting clock's body diagnostics sample, on a new file or after a tail before that clock
-        record_start_sample(body_table.as_ref(), cfg.start_time, stores[0].immersed.as_ref().map(|im| &im.bodies));
+        samples::record_start_sample(body_table.as_ref(), cfg.start_time, stores[0].immersed.as_ref().map(|im| &im.bodies));
         let worker_cfg = WorkerConfig {
             regime: RegimeKind::of::<f64, D, R>(),
             timestepping: cfg.timestepping,
@@ -14208,7 +11160,7 @@ where
                     }
                     cadence.advance(time);
                 }
-                record_step_sample(body_table.as_mut(), time, sh[0].immersed.as_ref().map(|im| &im.bodies));
+                samples::record_step_sample(body_table.as_mut(), time, sh[0].immersed.as_ref().map(|im| &im.bodies));
                 Ok(std::ops::ControlFlow::Continue(()))
             },
         )
@@ -14495,7 +11447,7 @@ where
         for pass in [RestorePass::Check, RestorePass::Apply] {
             for (k, (&flat, (sim, _))) in mine.iter().zip(tiles.iter_mut()).enumerate() {
                 partitioned_fields_pass(sim, path, 0, offsets[flat], &grid, pass).map_err(|e| format!("restart of tile {flat} from '{path}': {e}"))?;
-                restore_tile_censuses(path, &mut sim.store.censuses, sim.store.time, pass, flat, k == 0 && me == WorkerId(0))?;
+                restart::restore_tile_censuses(path, &mut sim.store.censuses, sim.store.time, pass, flat, k == 0 && me == WorkerId(0))?;
             }
         }
     }
@@ -14538,7 +11490,7 @@ where
         symbi::sim::decomp::drain_devices::<DefaultMemory>(&devices);
         let halos: Vec<_> = sh.iter().map(|s| s.prepare_checkpoint_halo_with(&physics)).collect();
         let level = LevelTiles { tiles: sh.iter().zip(&my_offsets).map(|(s, &offset)| TileView { state: *s, offset }).collect(), grid: grid.clone(), header: None };
-        let extras = failure_checkpoint_metadata(cfg, cp_index, crash_mark.get());
+        let extras = metadata::failure_checkpoint_metadata(cfg, cp_index, crash_mark.get());
         let req = CheckpointRequest { path, extras: &extras, budget, deadline, drop_block: None, duplicate_first_block: false, vote_no: false, hold_close: std::time::Duration::ZERO, writers: checkpoint_writers()? };
         let written = audited_checkpoint::<R, D, DOF, _, Sc, _>(fabric, &exchange, &identity, &level, &tile_ids, &req, basis)
             .map(|cost| cost.checkpoint.as_secs_f64())
@@ -14556,7 +11508,7 @@ where
     }
     let outcome: Result<(u64, f64, Option<String>), String> = (|| {
         // a fresh start publishes the state the march starts from once the worker has primed it
-        let opening = publishes_opening_checkpoint(cfg).then(|| checkpoint_name(cfg, &cadence.tag(cfg, cp_width, cfg.start_time, cfg.checkpoint_index)));
+        let opening = checkpoint::publishes_opening_checkpoint(cfg).then(|| checkpoint_name(cfg, &cadence.tag(cfg, cp_width, cfg.start_time, cfg.checkpoint_index)));
         let mut on_primed = |sh: &[&Store<D, DOF, Sc>], fabric: &mut Fabric<_>| -> Result<(), WorkerError> {
             let Some(path) = opening.as_ref() else {
                 return Ok(());
@@ -14714,139 +11666,6 @@ fn halted_launch(cfg: &Config, reporter: Option<DecomposedReporter>, start_itera
     Err(summary)
 }
 
-/// the canonical form of one execution-configuration value. the supported set is exactly
-/// what the execution dict carries: none, booleans, integers, floats, strings (including
-/// the string-valued enums, which encode as their value), and sequences and mappings of
-/// those. a mapping encodes its entries in key order, so insertion order plays no part; a
-/// sequence keeps its order, since a sequence's order is data.
-#[derive(Debug, Clone, PartialEq)]
-enum Canon {
-    None,
-    Bool(bool),
-    Int(i128),
-    Float(f64),
-    Str(String),
-    Seq(Vec<Canon>),
-    Map(Vec<(String, Canon)>),
-}
-
-fn canon_of(value: &Bound<'_, PyAny>, path: &str) -> PyResult<Canon> {
-    use pyo3::types::{PyBool, PyDict, PyFloat, PyList, PyString, PyTuple};
-    if value.is_none() {
-        return Ok(Canon::None);
-    }
-    if value.is_instance_of::<PyBool>() {
-        return Ok(Canon::Bool(value.extract()?));
-    }
-    if value.is_instance_of::<PyFloat>() {
-        return Ok(Canon::Float(value.extract()?));
-    }
-    if value.is_instance_of::<PyString>() {
-        return Ok(Canon::Str(value.extract()?));
-    }
-    if let Ok(i) = value.extract::<i128>() {
-        return Ok(Canon::Int(i));
-    }
-    if value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>() {
-        let mut items = Vec::new();
-        for (i, item) in value.try_iter()?.enumerate() {
-            items.push(canon_of(&item?, &format!("{path}[{i}]"))?);
-        }
-        return Ok(Canon::Seq(items));
-    }
-    if let Ok(dict) = value.cast::<PyDict>() {
-        let mut entries = Vec::with_capacity(dict.len());
-        for (key, item) in dict.iter() {
-            let Ok(key) = key.extract::<String>() else {
-                return Err(PyValueError::new_err(format!(
-                    "configuration key at {path} is not a string"
-                )));
-            };
-            let canon = canon_of(&item, &format!("{path}.{key}"))?;
-            entries.push((key, canon));
-        }
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        return Ok(Canon::Map(entries));
-    }
-    // a prescribed-gradient wall (`Neumann` / `Robin`): its kind and its per-primitive
-    // coefficients, which are floats and tuples of floats
-    if let (Ok(kind), Ok(rho), Ok(velocity), Ok(pressure)) = (
-        value.getattr("value"),
-        value.getattr("rho"),
-        value.getattr("velocity"),
-        value.getattr("pressure"),
-    ) {
-        if let Ok(kind) = kind.extract::<String>() {
-            if matches!(kind.as_str(), "neumann" | "robin") {
-                return Ok(Canon::Map(vec![
-                    ("kind".to_string(), Canon::Str(kind)),
-                    ("pressure".to_string(), canon_of(&pressure, &format!("{path}.pressure"))?),
-                    ("rho".to_string(), canon_of(&rho, &format!("{path}.rho"))?),
-                    ("velocity".to_string(), canon_of(&velocity, &format!("{path}.velocity"))?),
-                ]));
-            }
-        }
-    }
-    Err(PyValueError::new_err(format!(
-        "configuration value at '{path}' has unsupported type {}",
-        value.get_type().name()?
-    )))
-}
-
-/// the canonical byte encoding, folded into the digest: a tag per value, lengths before
-/// containers and strings, integers as 128-bit little-endian, floats as their bit pattern.
-fn encode_canon(value: &Canon, h: &mut symbi_fabric::Fnv) {
-    match value {
-        Canon::None => h.u8(0),
-        Canon::Bool(b) => {
-            h.u8(1);
-            h.u8(u8::from(*b));
-        }
-        Canon::Int(i) => {
-            h.u8(2);
-            h.bytes(&i.to_le_bytes());
-        }
-        Canon::Float(f) => {
-            h.u8(3);
-            h.u64(f.to_bits());
-        }
-        Canon::Str(s) => {
-            h.u8(4);
-            h.str(s);
-        }
-        Canon::Seq(items) => {
-            h.u8(5);
-            h.u32(items.len() as u32);
-            for item in items {
-                encode_canon(item, h);
-            }
-        }
-        Canon::Map(entries) => {
-            h.u8(6);
-            h.u32(entries.len() as u32);
-            for (key, item) in entries {
-                h.str(key);
-                encode_canon(item, h);
-            }
-        }
-    }
-}
-
-fn digest_of_canon(source_sha256: &str, canon: &Canon) -> u64 {
-    let mut h = symbi_fabric::Fnv::new();
-    h.str(source_sha256);
-    encode_canon(canon, &mut h);
-    h.finish().0
-}
-
-/// the digest of the effective execution configuration: every resolved flag and
-/// environment-derived parameter, canonically encoded after the source digest. two workers
-/// agree on it exactly when their execution dicts are equal as values.
-fn effective_config_digest(sim_info: &Bound<'_, PyDict>, source_sha256: &str) -> PyResult<u64> {
-    let canon = canon_of(sim_info.as_any(), "")?;
-    Ok(digest_of_canon(source_sha256, &canon))
-}
-
 /// the effective configuration digest of an execution dict, as the launch handshake
 /// computes it: mappings in key order, sequences in order, unsupported values refused.
 #[pyfunction]
@@ -14856,47 +11675,7 @@ fn config_digest(sim_info: &Bound<'_, PyDict>) -> PyResult<u64> {
         .map(|v| v.extract::<String>())
         .transpose()?
         .unwrap_or_default();
-    effective_config_digest(sim_info, &source)
-}
-
-#[cfg(test)]
-mod canon_tests {
-    use super::{Canon, digest_of_canon};
-
-    fn nested(order: &[(&str, Canon)]) -> Canon {
-        let mut entries: Vec<(String, Canon)> = order.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        Canon::Map(entries)
-    }
-
-    #[test]
-    fn insertion_order_plays_no_part_at_any_depth() {
-        let inner_a = nested(&[("x", Canon::Int(1)), ("y", Canon::Float(0.5))]);
-        let inner_b = nested(&[("y", Canon::Float(0.5)), ("x", Canon::Int(1))]);
-        let a = nested(&[("cfl", Canon::Float(0.4)), ("inner", inner_a)]);
-        let b = nested(&[("inner", inner_b), ("cfl", Canon::Float(0.4))]);
-        assert_eq!(digest_of_canon("s", &a), digest_of_canon("s", &b));
-    }
-
-    #[test]
-    fn a_changed_numerical_parameter_changes_the_digest() {
-        let a = nested(&[("cfl", Canon::Float(0.4)), ("theta", Canon::Float(1.5))]);
-        let b = nested(&[("cfl", Canon::Float(0.4000001)), ("theta", Canon::Float(1.5))]);
-        assert_ne!(digest_of_canon("s", &a), digest_of_canon("s", &b));
-        let c = nested(&[("cfl", Canon::Float(0.4)), ("theta", Canon::Float(1.5)), ("n", Canon::Int(64))]);
-        let d = nested(&[("cfl", Canon::Float(0.4)), ("theta", Canon::Float(1.5)), ("n", Canon::Int(65))]);
-        assert_ne!(digest_of_canon("s", &c), digest_of_canon("s", &d));
-    }
-
-    #[test]
-    fn sequence_order_and_types_are_data() {
-        let a = Canon::Seq(vec![Canon::Int(1), Canon::Int(2)]);
-        let b = Canon::Seq(vec![Canon::Int(2), Canon::Int(1)]);
-        assert_ne!(digest_of_canon("s", &a), digest_of_canon("s", &b));
-        assert_ne!(digest_of_canon("s", &Canon::Int(1)), digest_of_canon("s", &Canon::Float(1.0)));
-        assert_ne!(digest_of_canon("s", &Canon::Bool(true)), digest_of_canon("s", &Canon::Int(1)));
-        assert_ne!(digest_of_canon("a", &Canon::None), digest_of_canon("b", &Canon::None));
-    }
+    digest::effective_config_digest(sim_info, &source)
 }
 
 /// drain the tracer-cohort generator (None = no cohort field): one label per interior cell in
@@ -14961,7 +11740,7 @@ fn launch_worker(
         bind: get("bind")?.extract()?,
         advertise: get("advertise")?.extract()?,
         staging_cells: get("staging_cells")?.extract()?,
-        config_digest: effective_config_digest(sim_info, &cfg.config_sha256)?,
+        config_digest: digest::effective_config_digest(sim_info, &cfg.config_sha256)?,
     };
     cfg.n_gpus = params.owner.len();
     cfg.decompose = cuts;
@@ -15073,7 +11852,7 @@ fn launch_worker(
     }
     // a resumed run whose checkpoint holds its tracer population seeds none: the cohort labels
     // of a fresh population stay unread
-    cfg.population_restored = checkpoint_holds_population(&cfg);
+    cfg.population_restored = restart::checkpoint_holds_population(&cfg);
     if !cfg.population_restored {
         cfg.cohort_ic = drain_cohort(cohort_field)?;
     }
@@ -15100,7 +11879,7 @@ fn launch_worker(
     let excised = cfg.excision_radius > 0.0;
     // the scales a resumed excised run's checkpoint records, read before any state is applied:
     // with them a resumed worker needs no initial row
-    let stored = resumed_excision_scales(&cfg).map_err(PyValueError::new_err)?;
+    let stored = metadata::resumed_excision_scales(&cfg).map_err(PyValueError::new_err)?;
     let reduce_scales = excised && stored.is_none();
     let (prims, owned, bufs) = match (reason, prim_cells, boxes) {
         // a run whose workers agree on values over the grid before they seed, the values a
@@ -15169,7 +11948,7 @@ fn launch_worker(
         // restores every field of its tiles: the iterator's first row stands in every cell
         // until then, read for the row contract
         (Some(_), None, Ok(_))
-            if resumed_iterator_rows_stand(cfg.restart_path.is_some(), magnetized, whole_iterator_reason(&cfg, true, true, reductions.is_some(), narrow), reduce_scales) =>
+            if restart::resumed_iterator_rows_stand(cfg.restart_path.is_some(), magnetized, whole_iterator_reason(&cfg, true, true, reductions.is_some(), narrow), reduce_scales) =>
         {
             let row: Vec<f64> = match prim_gen.try_iter()?.next() {
                 Some(row) => row?.extract()?,
@@ -15207,7 +11986,7 @@ fn launch_worker(
     py.detach(|| {
         on_run_stack(|| {
             // every worker continues the totals and the coverage the restart checkpoint carried
-            seed_conservation_ledger(&cfg);
+            metadata::seed_conservation_ledger(&cfg);
             run_worker_process(&cfg, &prims, owned.as_ref(), agreed.as_ref(), &bufs, &params, drained)
         })
     })
@@ -15319,27 +12098,6 @@ mod tests {
         BUILD_GIT_DIRTY, BUILD_GIT_SHA, build_source_id, build_source_label, wrap_capability,
     };
     use symbi::sim::decomp::Topology;
-
-    // the width of the viscous cap is a length on every chart: the coordinate width of a
-    // cartesian grid, the innermost arc of a disk whose arc is its narrowest width, min(dr, dz)
-    // on the (r, z) plane at any radius, and the azimuthal arc beside the pole of a sphere
-    #[test]
-    fn the_narrowest_physical_width_is_a_length_on_every_chart() {
-        use super::narrowest_physical_width as width;
-        let pi = std::f64::consts::PI;
-        assert_eq!(width("cartesian", true, &[0.0, 0.0], &[0.25, 0.125], &[8, 8]), 0.125);
-        let (dr, dphi) = (0.25 / 8.0, 2.0 * pi / 64.0);
-        assert_eq!(width("cylindrical", false, &[0.25, 0.0], &[dr, dphi], &[8, 64]), (0.25 + 0.5 * dr) * dphi);
-        assert_eq!(width("cylindrical", false, &[4.0, 0.0], &[dr, dphi], &[8, 64]), dr);
-        for r0 in [0.25, 2.0, 10.0] {
-            assert_eq!(width("cylindrical", true, &[r0, 0.0], &[dr, 0.0625], &[8, 16]), dr);
-            assert_eq!(width("cylindrical", true, &[r0, 0.0], &[0.125, 0.0625], &[8, 16]), 0.0625);
-        }
-        let (dtheta, daz) = (pi / 16.0, 2.0 * pi / 32.0);
-        let polar = (1.0 + 0.5 * 0.5) * (0.5 * dtheta).sin() * daz;
-        assert_eq!(width("spherical", true, &[1.0, 0.0, 0.0], &[0.5, dtheta, daz], &[4, 16, 32]), polar);
-        assert_eq!(width("spherical", true, &[1.0], &[0.5], &[4]), 0.5);
-    }
 
     // the seam exists exactly when an axis face meets a wrapping azimuth cut into tiles, and
     // carries each azimuth tile's width
