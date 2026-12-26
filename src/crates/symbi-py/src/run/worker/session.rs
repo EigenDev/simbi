@@ -12,11 +12,11 @@ use symbi::sim::decomp::Partition;
 use symbi_hydro::regime::Regime;
 use symbi_seed::rows::OwnedRows;
 
-use super::{closing_snapshot, end_launch, session_device_binding};
+use super::{DEADLINE, agree_devices, closing_snapshot, connection, end_launch, records, worker_config};
 
 use crate::{
-    AgreedSeed, LaunchFault, WorkerLaunch, attach_configured_censuses, build_source_id, checkpoint,
-    cut_trace_requested, owner_writes_line, tracers,
+    AgreedSeed, LaunchFault, WorkerLaunch, attach_configured_censuses, checkpoint,
+    cut_trace_requested, tracers,
 };
 use crate::bodies::samples;
 use crate::checkpoint::{
@@ -60,15 +60,14 @@ where
     <R as Regime<f64, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<f64, DOF>,
 {
     use symbi::sim::decomp::{LocalCopy, plan_schema};
-    use symbi_fabric::rendezvous::{Identity, Rendezvous, connect};
     use symbi_fabric::{Fabric, WorkerId};
     use symbi_sim::atlas::{ExchangePlan, TileId};
     use symbi_sim::checkpoint::{LevelTiles, PhysicsIdentity, TileView};
-    use symbi_sim::distributed_checkpoint::{AuditBasis, CheckpointRequest, audited_checkpoint, block_credit_for};
+    use symbi_sim::distributed_checkpoint::{AuditBasis, CheckpointRequest, audited_checkpoint};
     use symbi_sim::plan_exchange::PlanExchange;
     use symbi_sim::phase_table::PhaseTable;
     use symbi_sim::substrate_seam::RegimeKind;
-    use symbi_sim::worker::{WorkerConfig, WorkerError};
+    use symbi_sim::worker::WorkerError;
 
     let n: [usize; D] = std::array::from_fn(|ax| cfg.n_cells[ax]);
     let total: usize = n.iter().product();
@@ -151,82 +150,15 @@ where
         let offset = slip_offset + slip_shared.as_ref().map_or(0, |p| p.lens().len()) + slip_cells.as_ref().map_or(0, |p| p.lens().len());
         PlanExchange::new(p, &placement, me, table.clone()).with_role(symbi_sim::plan_exchange::PlanRole::Closure, offset as u32)
     });
-    let budget = launch.staging_cells.max(1);
-    let credit = block_credit_for(budget, D);
-    let bind: std::net::IpAddr = launch
-        .bind
-        .parse()
-        .map_err(|e| format!("bind address '{}': {e}", launch.bind))?;
-    let rendezvous = Rendezvous {
-        me,
-        coordinator: std::net::SocketAddr::new(bind, 0),
-        announce: Some(std::path::PathBuf::from(&launch.rendezvous)),
-        bind: Some(bind),
-        advertise: Some(launch.advertise.clone()),
-        identity: Identity {
-            credential: launch.credential,
-            build_id: build_source_id(),
-            config_digest: symbi_fabric::Digest(launch.config_digest),
-            plan_digest: plan.digest,
-            placement_digest: placement.digest(),
-            phase_table_digest: exchange.table().digest(),
-            ng: ng as u32,
-            workers: launch.workers as u32,
-            block_credit: credit,
-            field_element: symbi_fabric::Element::F64,
-        },
-        startup: std::time::Duration::from_secs(120),
-    };
-    let deadline = std::time::Duration::from_secs(600);
-    let mut lens = exchange.lens().to_vec();
-    if let Some(c) = coefficients.as_ref() {
-        lens.extend(c.lens().iter().copied());
-    }
-    for p in slip_shared.iter().chain(slip_cells.iter()).chain(closure.iter()) {
-        lens.extend(p.lens().iter().copied());
-    }
-    let max_payload = (lens.iter().max().copied().unwrap_or(0) * 8).max(credit as usize);
-    let connect_clock = std::time::Instant::now();
-    let (link, session) = connect(&rendezvous, max_payload).map_err(|e| e.to_string())?;
-    // the startup timeline, one write: the generator drain (python, under the interpreter
-    // lock), the tile build with its kernel compilation, and the rendezvous
-    {
-        use std::io::Write;
-        // the pool this worker's kernels run in, and whether the march thread is one of its threads
-        let (pool_threads, run_thread_in_pool) = symbi::symbi_exec::policy::pool_of_caller();
-        let line = format!(
-            "SIMBI launch startup: worker={}/{} drain={:.3}s build={:.3}s connect={:.3}s cpus={} pool_threads={} run_thread={}\n",
-            launch.worker,
-            launch.workers,
-            drained.as_secs_f64(),
-            built.as_secs_f64(),
-            connect_clock.elapsed().as_secs_f64(),
-            std::thread::available_parallelism().map_or(0, |n| n.get()),
-            pool_threads,
-            if run_thread_in_pool { "pool" } else { "outside" },
-        );
-        let _ = std::io::stderr().write_all(line.as_bytes());
-        // the tiles this worker holds under the session's placement
-        let held: Vec<String> = mine.iter().map(|flat| flat.to_string()).collect();
-        let line = format!(
-            "SIMBI launch placement: worker={}/{} tiles={} placement={:016x}\n",
-            launch.worker,
-            launch.workers,
-            held.join(","),
-            placement.digest().0
-        );
-        let _ = std::io::stderr().write_all(line.as_bytes());
-    }
+    let budget = launch.checkpoint_budget();
+    let mut plans = vec![&exchange];
+    plans.extend(coefficients.iter());
+    plans.extend(slip_shared.iter());
+    plans.extend(slip_cells.iter());
+    plans.extend(closure.iter());
+    let (mut fabric, connected) = connection::open(launch, &plans, plan.digest, symbi_fabric::Element::F64)?;
+    records::startup(launch, drained, built, connected, mine, placement.digest());
     let sends_per_peer_axis = exchange.sends_per_peer_axis();
-    let mut fabric = {
-        let mut plans: Vec<&PlanExchange<'_, D>> = vec![&exchange];
-        plans.extend(coefficients.iter());
-        plans.extend(slip_shared.iter());
-        plans.extend(slip_cells.iter());
-        plans.extend(closure.iter());
-        symbi_sim::plan_exchange::fabric_for(&plans, link, session)
-    }
-    .with_block_credit(credit);
     let slip_context = match (slip_shared.as_ref(), slip_cells.as_ref()) {
         (Some(shared), Some(cells)) => Some(symbi_sim::worker::SlipPlans { shared, cells }),
         _ => None,
@@ -246,13 +178,7 @@ where
             }))
         },
     });
-    // a worker computes on the one gpu its process sees: the launcher (or the scheduler's
-    // per-task binding) masks the others, so logical device 0 is this worker's own. the session
-    // compares the physical bindings before any state moves and ends on every worker together
-    // when two share a gpu or one could not bind
-    let binding = session_device_binding(launch.worker, &fault);
-    symbi_sim::device_identity::agree_device_bindings(&mut fabric, launch.worker, launch.workers, &binding, deadline)
-        .map_err(|e| e.to_string())?;
+    agree_devices(&mut fabric, launch, &fault)?;
     // the values the workers agree on before any tile holds its state: every worker contributes
     // its own tiles' value at its own place in a list as long as the session and takes the
     // largest or the smallest of the list. a worker whose tiles hold no cell a value selects
@@ -266,7 +192,7 @@ where
         // every worker then holds first-hand
         let peer_ended = std::cell::Cell::new(false);
         let seeded = seed.seed(&mut |largest, local| {
-            let listed = fabric.assemble_windowed(workers, &[(u64::from(me.0), local.to_bits())], deadline).map_err(|e| {
+            let listed = fabric.assemble_windowed(workers, &[(u64::from(me.0), local.to_bits())], DEADLINE).map_err(|e| {
                 peer_ended.set(matches!(e, symbi_fabric::FabricError::PeerAborted { .. }));
                 format!("worker {} agreeing on an initial value: {e}", me.0)
             })?;
@@ -300,7 +226,7 @@ where
     if let (Some(closure), None) = (closure.as_ref(), cfg.restart_path.as_deref()) {
         let stores: Vec<&symbi_sim::state::FieldStore<D, DOF, DefaultMemory, f64>> = tiles.iter().map(|(sim, _)| &**sim).collect();
         let kernels: Vec<&K> = tiles.iter().map(|(_, k)| k).collect();
-        symbi_sim::worker::refresh_closure_halo(closure, &tile_ids, &stores, &kernels, &devices, &LocalCopy, &mut fabric, deadline).map_err(|e| e.to_string())?;
+        symbi_sim::worker::refresh_closure_halo(closure, &tile_ids, &stores, &kernels, &devices, &LocalCopy, &mut fabric, DEADLINE).map_err(|e| e.to_string())?;
     }
     // a declared stationary target's imbalance, read off one probe stage of the launched pipeline
     // before the restart restores the state, as the single hierarchy reads its level's: the
@@ -321,10 +247,8 @@ where
             for (sim, _) in tiles.iter() {
                 seed(sim);
             }
-            let tile_ids: Vec<TileId> = mine.iter().map(|&f| TileId(f as u32)).collect();
             let sh: Vec<&symbi_sim::state::FieldStore<D, DOF, DefaultMemory, f64>> = tiles.iter().map(|(s, _)| &**s).collect();
             let kernels: Vec<&K> = tiles.iter().map(|(_, k)| k).collect();
-            let deadline = std::time::Duration::from_secs(600);
             let mut anchors = Vec::new();
             let probe_dt = symbi_sim::worker::probe_equilibrium(
                 &exchange,
@@ -334,7 +258,7 @@ where
                 &devices,
                 &LocalCopy,
                 &mut fabric,
-                deadline,
+                DEADLINE,
                 &mut |fabric: &mut Fabric<_>| {
                     anchors = sh
                         .iter()
@@ -345,7 +269,7 @@ where
                         symbi_sim::stage::fold_flux_with_its_operands(*store, *kernel);
                     }
                     let local = sh.iter().zip(&kernels).map(|(store, kernel)| kernel.cfl(*store)).fold(f64::INFINITY, f64::min);
-                    let agreed = f64::from_bits(fabric.collective(symbi_fabric::OpKind::Min, local.to_bits(), deadline)?);
+                    let agreed = f64::from_bits(fabric.collective(symbi_fabric::OpKind::Min, local.to_bits(), DEADLINE)?);
                     if !(agreed.is_finite() && agreed > 0.0) {
                         return Err(WorkerError::Numerics(format!(
                             "the stationary target has no finite cfl step ({agreed:.3e}), so it cannot be advanced to read off its imbalance"
@@ -357,7 +281,7 @@ where
             .map_err(|e| format!("the stationary target is not a state the scheme can carry: {e}"))?;
             // every worker learns whether any tile's probe left an unrecoverable state
             let unrecoverable = sh.iter().any(|store| symbi_sim::hydro_ops::scan_c2p_errors(*store).is_err());
-            if fabric.collective(symbi_fabric::OpKind::Any, u64::from(unrecoverable), deadline).map_err(|e| e.to_string())? != 0 {
+            if fabric.collective(symbi_fabric::OpKind::Any, u64::from(unrecoverable), DEADLINE).map_err(|e| e.to_string())? != 0 {
                 return Err("advancing the stationary target by one cfl step left an unrecoverable state, so its imbalance cannot be read off a linear response".to_string());
             }
             if sh.iter().any(|store| store.immersed.as_ref().is_some_and(|im| !im.diagnostics.consolidate().is_empty())) {
@@ -421,7 +345,7 @@ where
         if let Some(closure) = closure.as_ref() {
             let stores: Vec<&symbi_sim::state::FieldStore<D, DOF, DefaultMemory, f64>> = tiles.iter().map(|(sim, _)| &**sim).collect();
             let kernels: Vec<&K> = tiles.iter().map(|(_, k)| k).collect();
-            symbi_sim::worker::refresh_closure_halo(closure, &tile_ids, &stores, &kernels, &devices, &LocalCopy, &mut fabric, deadline).map_err(|e| e.to_string())?;
+            symbi_sim::worker::refresh_closure_halo(closure, &tile_ids, &stores, &kernels, &devices, &LocalCopy, &mut fabric, DEADLINE).map_err(|e| e.to_string())?;
         }
     }
 
@@ -486,12 +410,12 @@ where
             path,
             extras: &extras,
             budget,
-            deadline,
+            deadline: DEADLINE,
             drop_block: None,
             duplicate_first_block: false,
             vote_no: false,
             hold_close: std::time::Duration::ZERO,
-                writers: checkpoint_writers()?,
+            writers: checkpoint_writers()?,
         };
         let cost = audited_checkpoint::<R, D, DOF, _, _, _>(
             fabric, &exchange, &identity, &level, &tile_ids, &req, basis,
@@ -555,18 +479,7 @@ where
         };
         // the starting clock's body diagnostics sample, on a new file or after a tail before that clock
         samples::record_start_sample(body_table.as_ref(), cfg.start_time, stores[0].immersed.as_ref().map(|im| &im.bodies));
-        let worker_cfg = WorkerConfig {
-            regime: RegimeKind::of::<f64, D, R>(),
-            timestepping: cfg.timestepping,
-            start_time: cfg.start_time,
-            t_final: cfg.t_final,
-            max_steps: cfg.max_steps,
-            deadline,
-            injection: fault.injection,
-            // SIMBI_FABRIC_AUDIT=all audits the shared interface faces after every exchange
-            // point; the default audits them after the prime exchange
-            audit_every_point: std::env::var("SIMBI_FABRIC_AUDIT").is_ok_and(|v| v == "all"),
-        };
+        let worker_cfg = worker_config(cfg, RegimeKind::of::<f64, D, R>(), fault.injection);
         let guard = retry_guard_of(cfg);
         let exclusion = retry_exclusion_of(cfg);
         for store in stores.iter_mut() {
@@ -668,135 +581,8 @@ where
         if let Some(r) = reporter.borrow_mut().as_mut() {
             r.checkpoint_written(cfg, &final_path, report.time, io);
         }
-        fabric.finish(deadline).map_err(|e| e.to_string())?;
-        // one write, so the lines of concurrent workers sharing a stream stay whole
-        {
-            use std::io::Write;
-            let t = report.timing;
-            // the interface audits run before each checkpoint transaction opened, apart from
-            // the checkpoints' own time: their count, the faces compared, the bytes sent, and
-            // their wall time
-            let (audits, audit) = audit_total.get();
-            let line = format!(
-                "SIMBI launch: worker={}/{} steps={} rejections={} compute={:.6}s collectives={:.6}s \
-                 exchange={:.6}s callback={:.6}s march={:.6}s final_checkpoint={:.6}s checkpoint_audits={} \
-                 audit_faces={} audit_bytes={} checkpoint_audit={:.6}s rejections_raised={}\n",
-                launch.worker,
-                launch.workers,
-                report.steps,
-                report.rejections,
-                t.compute.as_secs_f64(),
-                t.collectives.as_secs_f64(),
-                t.exchange.as_secs_f64(),
-                t.callback.as_secs_f64(),
-                t.march.as_secs_f64(),
-                io,
-                audits,
-                audit.faces,
-                audit.wire_bytes,
-                audit.elapsed.as_secs_f64(),
-                report.rejections_raised,
-            );
-            let _ = std::io::stderr().write_all(line.as_bytes());
-            // what the first-order fallback did on this worker's tiles, and the interface audits
-            // outside the checkpoints: one as the launch primes and, under SIMBI_FABRIC_AUDIT=all,
-            // one after every stage's exchange. the counts are the worker's own, held in host
-            // counters on every backend: the stages whose troubled flags crossed the cuts, the
-            // tiles that corrected for a neighbor's trouble alone, the accepted fallback and
-            // frozen cell-stages, and the audits with the faces they compared
-            let line = format!(
-                "SIMBI launch fallback: worker={}/{} troubled_exchanges={} neighbor_corrections={} troubled_cells={} \
-                 frozen_cells={} point_audits={} point_audit_faces={}\n",
-                launch.worker,
-                launch.workers,
-                report.troubled_exchanges,
-                report.neighbor_corrections,
-                report.troubled_cells,
-                report.frozen_cells,
-                report.audits,
-                report.audit_cost.faces,
-            );
-            let _ = std::io::stderr().write_all(line.as_bytes());
-            if let Some(line) = owner_writes_line(launch.worker, launch.workers) {
-                let _ = std::io::stderr().write_all(line.as_bytes());
-            }
-            if let Some(profile) = report.exchange_profile.as_ref() {
-                let mut lines = String::new();
-                for (part, axes) in symbi_sim::plan_exchange::PROFILE_PARTS.iter().zip(&profile.parts) {
-                    for (axis, c) in axes.iter().enumerate() {
-                        lines.push_str(&format!(
-                            "SIMBI launch exchange profile: worker={}/{} part={part} axis={axis} phases={} \
-                             pack_strips={} pack_bytes={} pack_ns={} unpack_strips={} unpack_bytes={} unpack_ns={} \
-                             copy_strips={} copy_bytes={} copy_ns={} stage_ns={} wait_ns={} finish_ns={}\n",
-                            launch.worker, launch.workers, c.phases,
-                            c.pack.strips, c.pack.bytes, c.pack.nanos, c.unpack.strips, c.unpack.bytes, c.unpack.nanos,
-                            c.copy.strips, c.copy.bytes, c.copy.nanos, c.stage_nanos, c.wait_nanos, c.finish_nanos,
-                        ));
-                    }
-                }
-                let _ = std::io::stderr().write_all(lines.as_bytes());
-            }
-            if let Some((entered, completed)) = report.timed_exchange {
-                let line = format!(
-                    "SIMBI launch faults: worker={}/{} exchange_holds={} entered_us={entered} completed_us={completed}\n",
-                    launch.worker, launch.workers, report.exchange_holds
-                );
-                let _ = std::io::stderr().write_all(line.as_bytes());
-            }
-            // the schedule this worker chose for its tile-local operators and why, on request
-            if let (true, Some(plan)) = (std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1"), report.tile_plan) {
-                let line = format!(
-                    "SIMBI plan: worker={}/{} tiles={} pool_threads={} schedule={} phases={} stages={} updates={} recoveries={} reason: {}\n",
-                    launch.worker,
-                    launch.workers,
-                    plan.facts.tiles,
-                    plan.facts.pool_threads,
-                    plan.name(),
-                    plan.phases(),
-                    report.flux_stages_together,
-                    report.update_stages_together,
-                    report.recovery_stages_together,
-                    plan.reason
-                );
-                let _ = std::io::stderr().write_all(line.as_bytes());
-            }
-            // what moving the conservation receipts between the workers cost this one, in
-            // 8-byte words; a run that books none moves none
-            let r = report.receipts;
-            if r.rounds > 0 {
-                let line = format!(
-                    "SIMBI launch receipts: worker={}/{} rounds={} added_rounds={} words_sent={} words_received={} \
-                     peak_payload_words={} peak_decoded_words={} largest_payload={} cell_words_sent={}\n",
-                    launch.worker, launch.workers, r.rounds, r.added_rounds, r.words_sent, r.words_received, r.peak_payload_words, r.peak_decoded_words, r.largest_payload, r.cell_words_sent,
-                );
-                let _ = std::io::stderr().write_all(line.as_bytes());
-            }
-            // the tracers that crossed tiles, every move and those through a corner
-            if cfg.n_tracers > 0 {
-                let line = format!(
-                    "SIMBI launch tracers: worker={}/{} migrations={} corner_migrations={}
-",
-                    launch.worker, launch.workers, report.tracer_migrations.moved, report.tracer_migrations.corner,
-                );
-                let _ = std::io::stderr().write_all(line.as_bytes());
-            }
-            // the halo frames one exchange point sends each peer on each axis, and how the
-            // session's waiting passes divided between advancing and idle
-            let st = fabric.stats();
-            let line = format!(
-                "SIMBI launch link: worker={}/{} sends_per_peer_axis={:?} halo_frames_sent={} \
-                 halo_frames_received={} passes={} advancing_passes={} idle_pauses={}\n",
-                launch.worker,
-                launch.workers,
-                sends_per_peer_axis,
-                st.halo_frames_sent,
-                st.halo_frames_received,
-                st.passes,
-                st.advancing_passes,
-                st.idle_pauses,
-            );
-            let _ = std::io::stderr().write_all(line.as_bytes());
-        }
+        fabric.finish(DEADLINE).map_err(|e| e.to_string())?;
+        records::summary(launch, &report, io, audit_total.get(), &sends_per_peer_axis, fabric.stats(), cfg.n_tracers);
         Ok((report.steps, report.time, report.halt))
     })();
     end_launch(cfg, &mut fabric, reporter.into_inner(), start_iteration, outcome)

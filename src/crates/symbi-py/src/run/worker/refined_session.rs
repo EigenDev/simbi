@@ -11,11 +11,11 @@ use symbi::prelude::{DefaultMemory, DefaultSpace, KernelSet, Metric};
 use symbi::sim::refinement::Hierarchy;
 use symbi_hydro::regime::Regime;
 
-use super::{closing_snapshot, end_launch, record_line, session_device_binding};
+use super::{DEADLINE, agree_devices, closing_snapshot, connection, end_launch, record_line, worker_config};
 use super::refined::RefinedLayout;
 
 use crate::{
-    LaunchFault, WorkerLaunch, attach_configured_censuses, build_source_id, checkpoint,
+    LaunchFault, WorkerLaunch, attach_configured_censuses, checkpoint,
     launched_band_seams, tracers,
 };
 use crate::bodies::samples;
@@ -59,15 +59,14 @@ where
         Held, NestedHeld, NestedPlans, RefinedConfig, RefinedGrids, RefinedPlans, evolve_refined_worker, face_stencil_boxes_of_tile,
         load_refined_tiles, refined_checkpoint,
     };
-    use symbi_fabric::rendezvous::{Identity, Rendezvous, connect};
     use symbi_fabric::{Fnv, WorkerId};
     use symbi_sim::atlas::{ExchangePlan, Placement, Span, TileId};
     use symbi_sim::checkpoint::PhysicsIdentity;
-    use symbi_sim::distributed_checkpoint::{CheckpointRequest, block_credit_for};
+    use symbi_sim::distributed_checkpoint::CheckpointRequest;
     use symbi_sim::phase_table::PhaseTable;
-    use symbi_sim::plan_exchange::{PlanExchange, PlanRole, fabric_for};
+    use symbi_sim::plan_exchange::{PlanExchange, PlanRole};
     use symbi_sim::substrate_seam::RegimeKind;
-    use symbi_sim::worker::{WorkerConfig, WorkerError};
+    use symbi_sim::worker::WorkerError;
 
     // the hierarchies compute on device memory under the gpu build; a tracer population, a horizon
     // body and a magnetic-slip body have no device path there, so each is refused before any
@@ -521,30 +520,7 @@ where
         }
         h.finish()
     };
-    let budget = launch.staging_cells.max(1);
-    let credit = block_credit_for(budget, D);
-    let bind: std::net::IpAddr = launch.bind.parse().map_err(|e| format!("bind address '{}': {e}", launch.bind))?;
-    let rendezvous = Rendezvous {
-        me,
-        coordinator: std::net::SocketAddr::new(bind, 0),
-        announce: Some(std::path::PathBuf::from(&launch.rendezvous)),
-        bind: Some(bind),
-        advertise: Some(launch.advertise.clone()),
-        identity: Identity {
-            credential: launch.credential,
-            build_id: build_source_id(),
-            config_digest: symbi_fabric::Digest(launch.config_digest),
-            plan_digest,
-            placement_digest: placement.digest(),
-            phase_table_digest: table.digest(),
-            ng: ng as u32,
-            workers: launch.workers as u32,
-            block_credit: credit,
-            field_element: symbi_fabric::Element::F64,
-        },
-        startup: std::time::Duration::from_secs(120),
-    };
-    let deadline = std::time::Duration::from_secs(600);
+    let budget = launch.checkpoint_budget();
     let mut all: Vec<&PlanExchange<'_, D>> = vec![&root, &seed, &fine];
     all.extend(flux.as_ref());
     all.extend(emf.as_ref());
@@ -570,30 +546,13 @@ where
     all.extend(bands.iter());
     all.extend(slip_shared.iter());
     all.extend(slip_cells.iter());
-    let max_payload = (all.iter().flat_map(|p| p.lens()).max().unwrap_or(0) * 8).max(credit as usize);
     let built = build_clock.elapsed();
-    let connect_clock = std::time::Instant::now();
-    let (link, session) = connect(&rendezvous, max_payload).map_err(|e| e.to_string())?;
-    {
-        use std::io::Write;
-        let line = format!(
-            "SIMBI launch startup: worker={}/{} drain={:.3}s build={:.3}s connect={:.3}s refined=1\n",
-            launch.worker,
-            launch.workers,
-            drained.as_secs_f64(),
-            built.as_secs_f64(),
-            connect_clock.elapsed().as_secs_f64(),
-        );
-        let _ = std::io::stderr().write_all(line.as_bytes());
-    }
-    let mut fabric = fabric_for(&all, link, session).with_block_credit(credit);
-    // a worker computes on the one gpu its process sees: the launcher (or the scheduler's per-task
-    // binding) masks the others, so logical device 0 is this worker's own. the session compares
-    // the physical bindings before any state moves and ends on every worker together when two
-    // share a gpu or one could not bind
-    let binding = session_device_binding(launch.worker, &fault);
-    symbi_sim::device_identity::agree_device_bindings(&mut fabric, launch.worker, launch.workers, &binding, deadline)
-        .map_err(|e| e.to_string())?;
+    let (mut fabric, connected) = connection::open(launch, &all, plan_digest, symbi_fabric::Element::F64)?;
+    record_line(&format!(
+        "SIMBI launch startup: worker={}/{} drain={:.3}s build={:.3}s connect={:.3}s refined=1",
+        launch.worker, launch.workers, drained.as_secs_f64(), built.as_secs_f64(), connected.as_secs_f64(),
+    ));
+    agree_devices(&mut fabric, launch, &fault)?;
     // by plan role, the transfers this worker's compiled plans schedule to other workers, summed
     // over every point of the phase table, the initialization points included: a property of the
     // plans, read before any exchange runs
@@ -669,16 +628,7 @@ where
     }
     let identity = PhysicsIdentity::of(&tiles[0].levels[0].state);
     let refined_cfg = RefinedConfig {
-        base: WorkerConfig {
-            regime: RegimeKind::of::<f64, D, R>(),
-            timestepping: cfg.timestepping,
-            start_time: cfg.start_time,
-            t_final: cfg.t_final,
-            max_steps: cfg.max_steps,
-            deadline,
-            injection: fault.injection.clone(),
-            audit_every_point: std::env::var("SIMBI_FABRIC_AUDIT").is_ok_and(|v| v == "all"),
-        },
+        base: worker_config(cfg, RegimeKind::of::<f64, D, R>(), fault.injection),
         invalid_level_cfl_at: None,
         fine_trouble_at: None,
         contribution_fault: None,
@@ -708,7 +658,7 @@ where
             path,
             extras: &extras,
             budget,
-            deadline,
+            deadline: DEADLINE,
             drop_block: None,
             duplicate_first_block: false,
             vote_no: false,
@@ -780,15 +730,11 @@ where
         if let Some(r) = reporter.as_mut() {
             r.checkpoint_written(cfg, &final_path, report.time, 0.0);
         }
-        fabric.finish(deadline).map_err(|e| e.to_string())?;
-        {
-            use std::io::Write;
-            let line = format!(
-                "SIMBI launch: worker={}/{} steps={} rejections={} refined=1\n",
-                launch.worker, launch.workers, report.steps, report.rejections
-            );
-            let _ = std::io::stderr().write_all(line.as_bytes());
-        }
+        fabric.finish(DEADLINE).map_err(|e| e.to_string())?;
+        record_line(&format!(
+            "SIMBI launch: worker={}/{} steps={} rejections={} refined=1",
+            launch.worker, launch.workers, report.steps, report.rejections
+        ));
         Ok((report.steps, report.time, report.halt))
     });
     end_launch(cfg, &mut fabric, reporter, start_iteration, result)

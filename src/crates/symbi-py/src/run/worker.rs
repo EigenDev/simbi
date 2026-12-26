@@ -8,17 +8,37 @@
 // =============================================================================
 
 pub(super) mod build;
+mod connection;
 mod grid_session;
+mod records;
 mod refined;
 mod refined_session;
 mod session;
 
 use super::halt_summary;
 
-use crate::LaunchFault;
+use symbi_sim::substrate_seam::RegimeKind;
+use symbi_sim::worker::{Injection, WorkerConfig};
+
+use crate::{LaunchFault, WorkerLaunch};
 use crate::checkpoint::{CheckpointOutcome, checkpoint_name, checkpoint_status_tag};
 use crate::config::Config;
 use crate::report::DecomposedReporter;
+
+const DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn worker_config(cfg: &Config, regime: RegimeKind, injection: Injection) -> WorkerConfig {
+    WorkerConfig {
+        regime,
+        timestepping: cfg.timestepping,
+        start_time: cfg.start_time,
+        t_final: cfg.t_final,
+        max_steps: cfg.max_steps,
+        deadline: DEADLINE,
+        injection,
+        audit_every_point: std::env::var("SIMBI_FABRIC_AUDIT").is_ok_and(|v| v == "all"),
+    }
+}
 
 /// the name of the host this process runs on
 pub(crate) fn host_name() -> String {
@@ -86,6 +106,17 @@ fn session_device_binding(worker: usize, fault: &LaunchFault) -> symbi_sim::devi
             DeviceBinding::Refused
         }
     }
+}
+
+/// every peer agrees on the physical devices before any state moves.
+fn agree_devices<L: symbi_fabric::Link>(
+    fabric: &mut symbi_fabric::Fabric<L>,
+    launch: &WorkerLaunch,
+    fault: &LaunchFault,
+) -> Result<(), String> {
+    let binding = session_device_binding(launch.worker, fault);
+    symbi_sim::device_identity::agree_device_bindings(fabric, launch.worker, launch.workers, &binding, DEADLINE)
+        .map_err(|e| e.to_string())
 }
 
 /// the name of the snapshot a launched march ends on: the final one of a completed march, the

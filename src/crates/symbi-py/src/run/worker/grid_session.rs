@@ -11,12 +11,9 @@ use symbi::prelude::{DefaultMemory, KernelSet};
 use symbi::sim::decomp::Partition;
 use symbi_hydro::regime::Regime;
 
-use super::{closing_snapshot, end_launch, session_device_binding};
+use super::{DEADLINE, agree_devices, closing_snapshot, connection, end_launch, records, worker_config};
 
-use crate::{
-    LaunchFault, WorkerLaunch, attach_configured_censuses, build_source_id, checkpoint,
-    owner_writes_line,
-};
+use crate::{LaunchFault, WorkerLaunch, attach_configured_censuses, checkpoint};
 use crate::checkpoint::{
     CheckpointCadence, checkpoint_name, checkpoint_time_width, checkpoint_write_error,
     checkpoint_writers, metadata, restart,
@@ -56,15 +53,14 @@ where
     <R as Regime<Sc, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, DOF>,
 {
     use symbi::sim::decomp::{LocalCopy, plan_schema};
-    use symbi_fabric::rendezvous::{Identity, Rendezvous, connect};
     use symbi_fabric::{Fabric, HaloValue, WorkerId};
     use symbi_sim::atlas::{ExchangePlan, TileId};
     use symbi_sim::checkpoint::{LevelTiles, PhysicsIdentity, RestorePass, TileView, partitioned_fields_pass};
-    use symbi_sim::distributed_checkpoint::{AuditBasis, CheckpointRequest, audited_checkpoint, block_credit_for};
+    use symbi_sim::distributed_checkpoint::{AuditBasis, CheckpointRequest, audited_checkpoint};
     use symbi_sim::phase_table::PhaseTable;
     use symbi_sim::plan_exchange::PlanExchange;
     use symbi_sim::substrate_seam::RegimeKind;
-    use symbi_sim::worker::{WorkerConfig, WorkerError};
+    use symbi_sim::worker::WorkerError;
     type Store<const D: usize, const DOF: usize, Sc> = symbi_sim::state::FieldStore<D, DOF, DefaultMemory, Sc>;
 
     // the conservation receipts are booked from double-precision fields
@@ -89,63 +85,12 @@ where
         None
     };
     let closure = closure_plan.as_ref().map(|p| PlanExchange::new(p, &placement, me, table.clone()).with_role(symbi_sim::plan_exchange::PlanRole::Closure, exchange.lens().len() as u32));
-    let budget = launch.staging_cells.max(1);
-    let credit = block_credit_for(budget, D);
-    let bind: std::net::IpAddr = launch.bind.parse().map_err(|e| format!("bind address '{}': {e}", launch.bind))?;
-    let rendezvous = Rendezvous {
-        me,
-        coordinator: std::net::SocketAddr::new(bind, 0),
-        announce: Some(std::path::PathBuf::from(&launch.rendezvous)),
-        bind: Some(bind),
-        advertise: Some(launch.advertise.clone()),
-        identity: Identity {
-            credential: launch.credential,
-            build_id: build_source_id(),
-            config_digest: symbi_fabric::Digest(launch.config_digest),
-            plan_digest: plan.digest,
-            placement_digest: placement.digest(),
-            phase_table_digest: exchange.table().digest(),
-            ng: ng as u32,
-            workers: launch.workers as u32,
-            block_credit: credit,
-            field_element: <Sc as HaloValue>::ELEMENT,
-        },
-        startup: std::time::Duration::from_secs(120),
-    };
-    let deadline = std::time::Duration::from_secs(600);
-    let max_payload = (exchange.lens().into_iter().chain(closure.iter().flat_map(|c| c.lens())).max().unwrap_or(0) * 8).max(credit as usize);
-    let connect_clock = std::time::Instant::now();
-    let (link, session) = connect(&rendezvous, max_payload).map_err(|e| e.to_string())?;
-    {
-        use std::io::Write;
-        let (pool_threads, run_thread_in_pool) = symbi::symbi_exec::policy::pool_of_caller();
-        let held: Vec<String> = mine.iter().map(|flat| flat.to_string()).collect();
-        let lines = format!(
-            "SIMBI launch startup: worker={}/{} drain={:.3}s build={:.3}s connect={:.3}s cpus={} pool_threads={} run_thread={}\nSIMBI launch placement: worker={}/{} tiles={} placement={:016x}\n",
-            launch.worker,
-            launch.workers,
-            drained.as_secs_f64(),
-            built.as_secs_f64(),
-            connect_clock.elapsed().as_secs_f64(),
-            std::thread::available_parallelism().map_or(0, |n| n.get()),
-            pool_threads,
-            if run_thread_in_pool { "pool" } else { "outside" },
-            launch.worker,
-            launch.workers,
-            held.join(","),
-            placement.digest().0
-        );
-        let _ = std::io::stderr().write_all(lines.as_bytes());
-    }
-    let mut fabric = {
-        let mut plans: Vec<&PlanExchange<'_, D>> = vec![&exchange];
-        plans.extend(closure.iter());
-        symbi_sim::plan_exchange::fabric_for(&plans, link, session)
-    }
-    .with_block_credit(credit);
-    // the session compares the workers' device bindings before any state moves
-    let binding = session_device_binding(launch.worker, &fault);
-    symbi_sim::device_identity::agree_device_bindings(&mut fabric, launch.worker, launch.workers, &binding, deadline).map_err(|e| e.to_string())?;
+    let budget = launch.checkpoint_budget();
+    let mut plans = vec![&exchange];
+    plans.extend(closure.iter());
+    let (mut fabric, connected) = connection::open(launch, &plans, plan.digest, <Sc as HaloValue>::ELEMENT)?;
+    records::startup(launch, drained, built, connected, mine, placement.digest());
+    agree_devices(&mut fabric, launch, &fault)?;
     let devices = vec![0i32; partition.n_tiles()];
     for (sim, _) in tiles.iter_mut() {
         sim.time = cfg.start_time;
@@ -169,7 +114,7 @@ where
     if let Some(closure) = closure.as_ref() {
         let stores: Vec<&Store<D, DOF, Sc>> = tiles.iter().map(|(sim, _)| &sim.store).collect();
         let kernels: Vec<&K> = tiles.iter().map(|(_, k)| k).collect();
-        symbi_sim::worker::refresh_closure_halo(closure, &tile_ids, &stores, &kernels, &devices, &LocalCopy, &mut fabric, deadline).map_err(|e| e.to_string())?;
+        symbi_sim::worker::refresh_closure_halo(closure, &tile_ids, &stores, &kernels, &devices, &LocalCopy, &mut fabric, DEADLINE).map_err(|e| e.to_string())?;
     }
     let slabs: Vec<Vec<usize>> = (0..D).map(|ax| (0..counts[ax]).map(|i| partition.tile_range(ax, i).1).collect()).collect();
     // the root iteration this segment starts from: the checkpoint's on a restart
@@ -204,7 +149,7 @@ where
         let halos: Vec<_> = sh.iter().map(|s| s.prepare_checkpoint_halo_with(&physics)).collect();
         let level = LevelTiles { tiles: sh.iter().zip(&my_offsets).map(|(s, &offset)| TileView { state: *s, offset }).collect(), grid: grid.clone(), header: None };
         let extras = metadata::failure_checkpoint_metadata(cfg, cp_index, crash_mark.get());
-        let req = CheckpointRequest { path, extras: &extras, budget, deadline, drop_block: None, duplicate_first_block: false, vote_no: false, hold_close: std::time::Duration::ZERO, writers: checkpoint_writers()? };
+        let req = CheckpointRequest { path, extras: &extras, budget, deadline: DEADLINE, drop_block: None, duplicate_first_block: false, vote_no: false, hold_close: std::time::Duration::ZERO, writers: checkpoint_writers()? };
         let written = audited_checkpoint::<R, D, DOF, _, Sc, _>(fabric, &exchange, &identity, &level, &tile_ids, &req, basis)
             .map(|cost| cost.checkpoint.as_secs_f64())
             .map_err(|e| checkpoint_write_error(path, symbi_io::IoError::Backend(e.to_string())));
@@ -232,16 +177,7 @@ where
             }
             Ok(())
         };
-        let worker_cfg = WorkerConfig {
-            regime: RegimeKind::of::<Sc, D, R>(),
-            timestepping: cfg.timestepping,
-            start_time: cfg.start_time,
-            t_final: cfg.t_final,
-            max_steps: cfg.max_steps,
-            deadline,
-            injection: fault.injection,
-            audit_every_point: std::env::var("SIMBI_FABRIC_AUDIT").is_ok_and(|v| v == "all"),
-        };
+        let worker_cfg = worker_config(cfg, RegimeKind::of::<Sc, D, R>(), fault.injection);
         let guard = retry_guard_of(cfg);
         let exclusion = retry_exclusion_of(cfg);
         for store in stores.iter_mut() {
@@ -282,38 +218,8 @@ where
             r.checkpoint_written(cfg, &final_path, report.time, io);
         }
         let stats = fabric.stats();
-        fabric.finish(deadline).map_err(|e| e.to_string())?;
-        {
-            use std::io::Write;
-            let t = report.timing;
-            // one write, so the lines of concurrent workers sharing a stream stay whole
-            let lines = format!(
-                "SIMBI launch: worker={}/{} steps={} rejections={} compute={:.6}s collectives={:.6}s exchange={:.6}s callback={:.6}s march={:.6}s final_checkpoint={io:.6}s\n\
-                 SIMBI launch fields: worker={}/{} precision={} troubled_exchanges={} neighbor_corrections={} troubled_cells={} frozen_cells={} halo_frames_sent={} halo_payload_bytes_sent={}\n",
-                launch.worker,
-                launch.workers,
-                report.steps,
-                report.rejections,
-                t.compute.as_secs_f64(),
-                t.collectives.as_secs_f64(),
-                t.exchange.as_secs_f64(),
-                t.callback.as_secs_f64(),
-                t.march.as_secs_f64(),
-                launch.worker,
-                launch.workers,
-                Sc::DTYPE.name(),
-                report.troubled_exchanges,
-                report.neighbor_corrections,
-                report.troubled_cells,
-                report.frozen_cells,
-                stats.halo_frames_sent,
-                stats.halo_payload_bytes_sent,
-            );
-            let _ = std::io::stderr().write_all(lines.as_bytes());
-            if let Some(line) = owner_writes_line(launch.worker, launch.workers) {
-                let _ = std::io::stderr().write_all(line.as_bytes());
-            }
-        }
+        fabric.finish(DEADLINE).map_err(|e| e.to_string())?;
+        records::grid_summary(launch, &report, io, Sc::DTYPE.name(), stats);
         Ok((report.steps, report.time, report.halt))
     })();
     end_launch(cfg, &mut fabric, reporter.into_inner(), start_iteration, outcome)

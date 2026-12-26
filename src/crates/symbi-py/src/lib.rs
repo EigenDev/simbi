@@ -1643,22 +1643,6 @@ fn explain_run_plan(cfg: &Config, rows: usize) {
     let _ = std::io::stderr().write_all(line.as_bytes());
 }
 
-/// the closing line of a worker whose checkpoints its owners wrote: the positional writes it
-/// issued and the field bytes they carried, summed over every checkpoint of the launch
-fn owner_writes_line(worker: usize, workers: usize) -> Option<String> {
-    use symbi_sim::distributed_checkpoint::{CheckpointWriters, coordinator_block_totals, owner_write_totals};
-    if checkpoint_writers() == Ok(CheckpointWriters::Owners) {
-        let (writes, bytes) = owner_write_totals();
-        return Some(format!("SIMBI launch checkpoint writers: worker={worker}/{workers} mode=owners positional_writes={writes} payload_bytes={bytes}\n"));
-    }
-    // the writing coordinator of a launch asked to explain itself: the blocks the other
-    // workers sent it and the bytes of their payloads, over every checkpoint of the launch
-    (worker == 0 && std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1")).then(|| {
-        let (blocks, bytes) = coordinator_block_totals();
-        format!("SIMBI launch checkpoint coordinator: worker={worker}/{workers} blocks_received={blocks} payload_bytes_received={bytes}\n")
-    })
-}
-
 /// the semantic admission every driver applies before it builds anything: a configured setting
 /// either reaches the kernels the run dispatches or is refused here by name. the single grid, the
 /// host tiles and the launched workers all call it, so a capability decision lives in one place
