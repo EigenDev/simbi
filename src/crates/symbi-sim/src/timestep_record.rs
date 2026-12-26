@@ -123,6 +123,12 @@ where
     Mem: MemoryStorage,
     Sc: Scalar + OrderedNumeric,
 {
+    /// check the dimensional losses at step entry when enforcing depletion limits.
+    /// a finite fractional rate can still produce an unrepresentable source.
+    fn validate_losses(&self, _store: &FieldStore<D, DOF, Mem, Sc>) -> Result<(), String> {
+        Ok(())
+    }
+
     /// report the depletion of every reservoir the draws act on, at the state `store` holds.
     fn depletions(&self, store: &FieldStore<D, DOF, Mem, Sc>, report: &mut dyn FnMut(Depletion));
 }
@@ -142,8 +148,8 @@ where
 /// the condition a depleted reservoir sets on the next step.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StageCondition {
-    /// every stage keeps the reservoir positive for a step strictly below the bound; a step at
-    /// the bound or above it takes a stage to zero or below
+    /// strict bound for the isolated draw at its entry rate. coupled updates and
+    /// rates that change during a step require a separate stage admissibility check.
     Below(f64),
     /// the depletion rate is nonfinite and admits no step; the rate is kept as reported
     InvalidRate(f64),

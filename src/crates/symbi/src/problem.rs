@@ -24,7 +24,8 @@
 // the run owns: the step and what limited it, the labeled cfl limits, the
 // stage condition of the thermal energy its cooling laws draw on, recorded
 // beside the step as a strict bound or an invalid rate, and the cells each
-// stage froze.
+// stage froze. the default march records the conditions. a call to
+// `limit_thermal_steps` also applies them to timestep selection.
 //
 // usage:
 //   struct Sod;
@@ -48,7 +49,7 @@ use symbi_xpu::{CpuSpace, HostMemory};
 
 use crate::regimes::regime_substrate::SimSubstrate;
 use crate::regimes::substrate_newton::AdiabaticSubstrateKernelSet;
-use crate::sim::evolve::{KernelSet, c2p_status, evolve_recorded};
+use crate::sim::evolve::{DepletionPolicy, KernelSet, c2p_status, evolve_with_depletion_policy};
 use crate::sim::state::{Boundaries as EngineBoundaries, BoundaryType, ConfigError, SimState};
 pub use symbi_sim::timestep_record::{
     ReservoirCondition, ReservoirConditions, StageCondition, StepLimit, StepRecord, TimestepCandidate, TimestepCandidates,
@@ -59,7 +60,7 @@ mod cooling;
 mod drains;
 mod gravity;
 
-use cooling::{CoolingLaw, linear_cooling, pressure_squared_cooling};
+use cooling::{linear_cooling, pressure_squared_cooling};
 use drains::ThermalDrains;
 use gravity::{uniform_gravity_parameters, uniform_gravity_specs};
 
@@ -229,19 +230,32 @@ pub struct Realized {
     sim: Sim,
     kernels: Kernels,
     drains: ThermalDrains,
+    policy: DepletionPolicy,
     record: TimestepRecord,
 }
 
 impl Realized {
     /// march the gas to time `t_final`, booking every accepted step into the run's record.
     pub fn advance_to(&mut self, t_final: f64) -> Result<(), ProblemError> {
-        evolve_recorded(&mut self.sim, &self.kernels, t_final, &self.drains, &mut self.record)
+        evolve_with_depletion_policy(&mut self.sim, &self.kernels, t_final, &self.drains, self.policy, &mut self.record)
             .map_err(ProblemError::Engine)
     }
 
     /// the record of the accepted steps of this run.
     pub fn timesteps(&self) -> &TimestepRecord {
         &self.record
+    }
+
+    /// limit each step to `fraction` of the thermal depletion time at entry.
+    /// choose a fraction strictly between zero and one. smaller fractions resolve
+    /// cooling more finely. the accumulated error depends on the law and duration.
+    ///
+    /// a cooling step that would freeze a cell is restored and retried at a smaller
+    /// timestep. each `advance_to` checks the fraction and allows `max_steps`
+    /// accepted steps. the default policy only records the depletion condition.
+    pub fn limit_thermal_steps(&mut self, fraction: f64, max_steps: u64) {
+        self.policy = DepletionPolicy::Limit { fraction, max_steps };
+        self.kernels.retry_on_freeze = self.drains.is_active();
     }
 
     /// keep the records of the next `capacity` accepted steps, in storage reserved here.
@@ -337,10 +351,10 @@ pub fn realize(problem: &impl Problem) -> Result<Realized, ProblemError> {
             ThermalDrains::none(),
         ),
         [Source::LinearCooling { rate }] => {
-            cooled(&sim, linear_cooling(*rate, gamma).map_err(ProblemError::SourceParameter)?, gamma)?
+            ThermalDrains::attach(sim.substrate(), linear_cooling(*rate, gamma).map_err(ProblemError::SourceParameter)?, gamma)?
         }
-        [Source::PressureSquaredCooling { coefficient }] => cooled(
-            &sim,
+        [Source::PressureSquaredCooling { coefficient }] => ThermalDrains::attach(
+            sim.substrate(),
             pressure_squared_cooling(*coefficient).map_err(ProblemError::SourceParameter)?,
             gamma,
         )?,
@@ -355,15 +369,7 @@ pub fn realize(problem: &impl Problem) -> Result<Realized, ProblemError> {
     if verdict.is_err() {
         return Err(ProblemError::InitialState(verdict.to_string()));
     }
-    Ok(Realized { sim, kernels, drains, record: TimestepRecord::default() })
-}
-
-/// the kernel set carrying the energy contribution of `law`, and the draw of `law` on the thermal
-/// energy of a gas of adiabatic index `gamma`.
-fn cooled(sim: &Sim, law: CoolingLaw, gamma: f64) -> Result<(Kernels, ThermalDrains), ProblemError> {
-    let admitted = admit(std::slice::from_ref(&law.contribution))?;
-    let drains = ThermalDrains::new(&[&law], gamma).map_err(ProblemError::SourceRejected)?;
-    Ok((sim.substrate().with_runtime_source(admitted, law.parameters), drains))
+    Ok(Realized { sim, kernels, drains, policy: DepletionPolicy::Record, record: TimestepRecord::default() })
 }
 
 /// the contributions of one source, held to their declarations on the newtonian line.
@@ -385,6 +391,7 @@ fn engine_boundaries(b: Boundaries) -> EngineBoundaries<1> {
 
 #[cfg(test)]
 mod tests {
+    use super::cooling::CoolingLaw;
     use super::gravity::GRAVITY_MOMENTUM;
     use super::*;
     use symbi_ir::SourceProgram;
@@ -775,13 +782,22 @@ mod tests {
         candidates.as_slice().iter().map(|candidate| candidate.process).collect()
     }
 
-    /// the draws of `laws` on a gas at gamma = 1.4
+    /// simultaneous draws on a gas at gamma = 1.4
     fn thermal(laws: &[&CoolingLaw]) -> ThermalDrains {
-        ThermalDrains::new(laws, 1.4).expect("every rate passes admission")
+        let run = realize(&translating_line(vec![])).unwrap();
+        ThermalDrains::simultaneous(&run.sim, laws, 1.4)
+    }
+
+    pub(super) fn cooling_fixture(law: CoolingLaw, pressure: f64) -> Realized {
+        let mut line = translating_line(vec![]);
+        line.gas.pressure = pressure;
+        let mut run = realize(&line).unwrap();
+        (run.kernels, run.drains) = ThermalDrains::attach(run.sim.substrate(), law, 1.4).unwrap();
+        run
     }
 
     /// the one thermal depletion rate `drains` reports on `run`
-    fn thermal_rate(drains: &ThermalDrains, run: &Realized) -> f64 {
+    pub(super) fn thermal_rate(drains: &ThermalDrains, run: &Realized) -> f64 {
         let seen = depletions(drains, run);
         assert!(seen.len() == 1 && seen[0].reservoir == "thermal energy", "{seen:?}");
         seen[0].rate

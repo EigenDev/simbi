@@ -780,10 +780,8 @@ pub(crate) fn fofc_orchestrate<const D: usize, const DOF: usize, Mem, Sc>(
     // of the source ray instead of blending whole cell states, so the flux and CT operators stay
     // untouched. every other regime reports the shared redo.
     source_replay: impl Fn() -> SourceReplayOutcome,
-    // whether an exterior cell the projection could not recover should reject the step (replay it
-    // at a smaller dt) rather than freeze. true only where a projection exists to have tried and
-    // failed first. a regime with no projection keeps a freeze that lands in the admissible set
-    // and rejects one that leaves the cell outside it.
+    // true requests whole-step replay for any exterior freeze. false accepts a
+    // frozen state only if the recovery certifies it as admissible.
     retry_on_freeze: bool,
 ) -> FofcReport
 where
@@ -961,13 +959,9 @@ where
              {c2p_errors}; first host error: {first_error}; first state: {first_state}."
         );
     }
-    // tier 3, the last resort below the projection: an exterior cell that even the projection could
-    // not land in G has an inadmissible anchor — its stage input is already unrecoverable — so the
-    // substage cannot be completed at this timestep. replaying the whole step at a smaller dt is
-    // strictly better than the freeze, which holds the cell at that same anchor and waives its
-    // conservation. bounded by the same streak the halt uses, so a state no timestep can rescue
-    // still fails loudly instead of halving forever.
-    //
+    // a freeze discards the flux update on one side of a shared face. runs
+    // requiring conservative replay retry the step even for an admissible
+    // frozen state. other runs test the recovered state after the select.
     // the accepted substage is admissible on every exterior cell, judged by the recovery's
     // certificate of the raw recovered state (positive density and pressure, finite velocity,
     // finite field), which applies no floor. a frozen magnetized cell holds its stage-input gas

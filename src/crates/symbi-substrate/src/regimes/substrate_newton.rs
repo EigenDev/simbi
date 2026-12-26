@@ -346,6 +346,8 @@ pub struct AdiabaticSubstrateKernelSet<
     pub balance: symbi_discretize::coords::Balance,
     /// consecutive substages the FOFC freeze tier fired (persistent-freeze fail-loud; see fofc.rs).
     pub freeze_streak: std::sync::atomic::AtomicU32,
+    /// replay the whole step when a local freeze would discard a shared flux.
+    pub retry_on_freeze: bool,
     /// constant kinematic viscosity nu. 0 = inviscid. >0 runs the Navier-Stokes shear plus the
     /// viscous heating (div(tau.v) onto the total energy) and caps dt at C_visc dx^2 / nu. cartesian
     /// 2D (the adiabatic energy-flux kernel).
@@ -380,6 +382,7 @@ impl<Mem: MemoryStorage, Sc: Scalar + OrderedNumeric, const D: usize>
             balance: symbi_discretize::coords::Balance::Plain,
             recon: symbi_discretize::Recon::Plm,
             freeze_streak: std::sync::atomic::AtomicU32::new(0),
+            retry_on_freeze: false,
             viscosity: 0.0,
             alpha: 0.0,
             azimuthal_source_control: false,
@@ -1208,7 +1211,7 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
             sim.immersed.is_some().then(|| (ac * dt, self.gamma)),
             crate::regimes::fofc::CtHooks::none(),
             || symbi_sim::substrate_seam::SourceReplayOutcome::SharedRedo, // hydro: no source replay
-            false, // no projection tier below the freeze; keep the parachute
+            self.retry_on_freeze,
         )
     }
 

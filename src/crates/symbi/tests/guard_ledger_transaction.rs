@@ -20,14 +20,17 @@
 //   stage, the freeze acts of the accepted attempt alone;
 // - a recorded standalone march counts the steps that meet or pass a reservoir
 //   bound apart from the steps taken with an invalid depletion rate, and keeps
-//   the invalid rate in the step's record.
+//   the invalid rate in the step's record;
+// - a limited standalone march refuses an invalid rate with its reservoir named,
+//   a fraction outside (0, 1) and a step that leaves the clock unchanged, and
+//   keeps the retry and freeze of a march its limit does not bind.
 // =============================================================================
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use symbi::sim::decomp::LocalCopy;
-use symbi::sim::evolve::evolve_recorded;
+use symbi::sim::evolve::{DepletionPolicy, evolve_recorded, evolve_with_depletion_policy};
 use symbi::sim::refinement::{
     Hierarchy, ProlongOrder, RefinementRegion, evolve_hierarchy_decomposed,
 };
@@ -454,4 +457,154 @@ fn a_recorded_march_counts_invalid_depletion_rates_apart_from_violated_bounds() 
             _ => panic!("rate {rate:e}: {conditions:?}"),
         }
     }
+}
+
+/// the limiting policy at the fraction 0.2 with a budget no test march spends.
+const LIMIT: DepletionPolicy = DepletionPolicy::Limit { fraction: 0.2, max_steps: 64 };
+
+/// a limited march refuses a reservoir whose rate is NaN before its first step, with the
+/// reservoir and the rate named, and books no step
+#[test]
+fn a_limited_march_refuses_a_nan_rate_with_its_reservoir_named() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut sim = recorded_line();
+    let mut record = TimestepRecord::default();
+    let error = evolve_with_depletion_policy(&mut sim, &GuardMock::new(&calls, None, None), 0.1, &FixedDepletion { rate: f64::NAN }, LIMIT, &mut record)
+        .expect_err("a NaN rate admits no step");
+    assert!(error.detail.contains("the test reservoir depletion rate NaN at iter 0"), "{error:?}");
+    assert_eq!((record.steps(), sim.iteration, calls.load(Ordering::SeqCst)), (0, 0, 0));
+}
+
+/// a limited step advances the clock or ends the march: at t = 1e17, where an ulp of the clock is
+/// 16, the rate 10 sets the bound 0.1 and the limited step 0.02, below the mock's cfl limit 0.1,
+/// which leaves the clock unchanged. the march ends before the step with the step and the time
+/// named, and books no step
+#[test]
+fn a_limited_step_that_leaves_the_clock_unchanged_ends_the_march() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut sim = recorded_line();
+    sim.time = 1.0e17;
+    assert_eq!(sim.time + 0.2 * (1.0 / 10.0), sim.time, "premise: the limited step is below half an ulp of the clock");
+    let mut record = TimestepRecord::default();
+    let error = evolve_with_depletion_policy(&mut sim, &GuardMock::new(&calls, None, None), 1.0e17 + 64.0, &FixedDepletion { rate: 10.0 }, LIMIT, &mut record)
+        .expect_err("the clock does not advance");
+    let step = 0.2 * (1.0 / 10.0);
+    assert_eq!(error.detail, format!("evolve: the step {step:e} at time 1e17 leaves the clock unchanged at iter 0"));
+    assert_eq!((record.steps(), sim.time, calls.load(Ordering::SeqCst)), (0, 1.0e17, 0));
+}
+
+/// a limiting fraction outside (0, 1) is refused before any step: zero, one (a step at the bound
+/// violates it), above one, negative and NaN
+#[test]
+fn a_limiting_fraction_outside_the_open_unit_interval_is_refused() {
+    for fraction in [0.0, 1.0, 1.5, -0.2, f64::NAN] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut sim = recorded_line();
+        let mut record = TimestepRecord::default();
+        let policy = DepletionPolicy::Limit { fraction, max_steps: 64 };
+        let error = evolve_with_depletion_policy(&mut sim, &GuardMock::new(&calls, None, None), 0.1, &FixedDepletion { rate: 1.0 }, policy, &mut record)
+            .expect_err("the fraction is refused");
+        assert!(error.detail.contains(&format!("the depletion step fraction {fraction:e} lies outside (0, 1)")), "{error:?}");
+        assert_eq!((record.steps(), calls.load(Ordering::SeqCst)), (0, 0), "fraction {fraction}");
+    }
+}
+
+/// the limit keeps the retry and the freeze of a march it does not bind: at the rate 0.5 the
+/// limited step 0.2 / 0.5 = 0.4 lies above the mock's cfl limit 0.1, and the march rejects its
+/// first attempt, retries at 0.05 and books the same steps, freezes and rejection as the
+/// record-only march, with the limit standing among the candidates
+#[test]
+fn a_limit_that_does_not_bind_keeps_the_retry_and_freezes_of_the_march() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut sim = recorded_line();
+    let mut record = TimestepRecord::default();
+    record.keep_history(4);
+    evolve_with_depletion_policy(&mut sim, &GuardMock::new(&calls, Some(1), None), 0.1, &FixedDepletion { rate: 0.5 }, LIMIT, &mut record)
+        .expect("the mock run completes");
+    assert_eq!(calls.load(Ordering::SeqCst), 5, "premise: one rejected and four accepted fofc passes");
+    let history = record.history().expect("the history was asked for");
+    let steps: Vec<_> = history.iter().map(|step| (step.time, step.dt, step.limit, step.frozen, step.rejected)).collect();
+    assert_eq!(
+        steps,
+        [(0.0, 0.05, StepLimit::Retry, [2, 3, 0], 1), (0.05, 0.05, StepLimit::FinalTime, [4, 5, 0], 0)]
+    );
+    for step in history {
+        let candidates: Vec<_> = step.candidates.as_slice().iter().map(|candidate| (candidate.process, candidate.dt)).collect();
+        assert_eq!(candidates, [("cfl", 0.1), ("test reservoir", 0.2 * (1.0 / 0.5))]);
+    }
+    assert_eq!((record.steps(), record.rejected_attempts(), record.frozen_cell_stages()), (2, 1, 14));
+}
+
+struct Reservoirs(usize);
+
+impl DepletionSource<1, 1, HostMemory, f64> for Reservoirs {
+    fn depletions(&self, _store: &FieldStore<1, 1, HostMemory>, report: &mut dyn FnMut(Depletion)) {
+        for reservoir in ["a", "b", "c", "d", "e", "f", "g", "h", "i"].into_iter().take(self.0) {
+            report(Depletion { reservoir, rate: 1.0 });
+        }
+    }
+}
+
+#[test]
+fn full_timestep_records_accept_the_last_slot_and_refuse_the_next_before_stepping() {
+    use symbi_sim::timestep_record::CANDIDATE_CAPACITY;
+    assert_eq!(CANDIDATE_CAPACITY, 8, "the fixture supplies nine distinct reservoirs and one CFL candidate");
+    for (policy, capacity, overflow) in [(LIMIT, 7, "h"), (DepletionPolicy::Record, 8, "i")] {
+        for count in [capacity, capacity + 1] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut sim = recorded_line();
+            let mut record = TimestepRecord::default();
+            let result = evolve_with_depletion_policy(
+                &mut sim, &GuardMock::new(&calls, None, None), 0.1, &Reservoirs(count), policy, &mut record,
+            );
+            if count == capacity {
+                result.unwrap();
+                let step = record.last().unwrap();
+                assert_eq!(step.conditions.as_slice().len(), count);
+                assert_eq!(step.candidates.as_slice().len(), if policy == LIMIT { 8 } else { 1 });
+                assert_eq!(step.limit, StepLimit::Candidate("cfl"));
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.detail.contains(&format!("'{overflow}' exceeds the capacity of 8")), "{error:?}");
+                assert_eq!((record.steps(), sim.iteration, calls.load(Ordering::SeqCst)), (0, 0, 0));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_scaled_limit_must_be_representable_strictly_inside_the_bound() {
+    let rate = f64::MAX;
+    let bound = 1.0 / rate;
+    assert!(bound.is_subnormal());
+    for (fraction, rounded) in [(1.0_f64.next_down(), bound), (f64::MIN_POSITIVE, 0.0)] {
+        assert_eq!(fraction * bound, rounded, "premise: the product rounds onto an endpoint");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut sim = recorded_line();
+        let mut record = TimestepRecord::default();
+        let policy = DepletionPolicy::Limit { fraction, max_steps: 1 };
+        let error = evolve_with_depletion_policy(
+            &mut sim, &GuardMock::new(&calls, None, None), bound, &FixedDepletion { rate }, policy, &mut record,
+        ).unwrap_err();
+        assert!(error.detail.contains("test reservoir"), "{error:?}");
+        assert!(error.detail.contains(&format!("scaled step {rounded:e}")), "{error:?}");
+        assert_eq!((record.steps(), sim.iteration, calls.load(Ordering::SeqCst)), (0, 0, 0));
+    }
+}
+
+#[test]
+fn a_binding_limit_charges_the_accepted_retry_and_renews_the_budget_on_resume() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut sim = recorded_line();
+    let mut record = TimestepRecord::default();
+    let policy = DepletionPolicy::Limit { fraction: 0.25, max_steps: 1 };
+    let drains = FixedDepletion { rate: 4.0 };
+    let kernels = GuardMock::new(&calls, Some(1), None);
+    let err = evolve_with_depletion_policy(&mut sim, &kernels, 0.09375, &drains, policy, &mut record).unwrap_err();
+    assert!(err.detail.contains("budget"), "{err:?}");
+    let step = record.last().unwrap();
+    assert_eq!((step.limit, step.dt, step.rejected), (StepLimit::Retry, 0.03125, 1));
+    evolve_with_depletion_policy(&mut sim, &kernels, 0.09375, &drains, policy, &mut record).unwrap();
+    assert_eq!((record.steps(), sim.time), (2, 0.09375));
+    assert_eq!(record.last().unwrap().limit, StepLimit::Candidate("test reservoir"));
 }

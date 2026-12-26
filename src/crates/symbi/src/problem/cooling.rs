@@ -10,10 +10,9 @@
 //   receive nothing, so a uniform gas keeps its kinetic energy
 // - the parameter vector binds the law's coefficients once, after checking
 //   their ranges
-// - a law whose depletion rate is uniform over the gas states it; a law whose
-//   depletion rate follows the state supplies its rate Lambda alone, traced
-//   from the expression its contribution lifts and admitted under the same
-//   declaration, for the integrator to divide by e cell by cell
+// - linear cooling has a spatially uniform fractional loss. state-dependent
+//   losses use the energy program attached to the solver, with its sign
+//   reversed and its value divided by e cell by cell
 // the linear law: de/dt = -k e = -(k / (gamma - 1)) p at a finite nonnegative
 // rate k, Lambda = c * pre with c = k / (gamma - 1), so the pressure of a
 // uniform gas decays as exp(-k t) and the depletion rate is k at every cell.
@@ -23,17 +22,20 @@
 //
 // usage:
 //   let law = linear_cooling(rate, gamma)?;
-//   let admitted = AdmittedSources::admit_specs(&[&law.contribution], &NEWTONIAN_SPEC, 1)?;
-//   let kernels = sim.substrate().with_runtime_source(admitted, law.parameters.clone());
+//   let (kernels, drains) = ThermalDrains::attach(sim.substrate(), law, gamma)?;
 // =============================================================================
 
-use symbi_ir::{Gv, SourceProgram, TraceCx};
+use std::ops::Mul;
+
+use symbi_hydro::quantity::Pressure;
+use symbi_ir::{Gv, SourceProgram};
 use symbi_source_compile::source_spec::source_params::ReadFamily;
 use symbi_source_compile::source_spec::user_params::{UserParam, UserVocabulary};
 use symbi_source_compile::source_spec::{SourceSpec, user_defined_source};
 
 /// a cooling law in the vocabulary of its declaration: the contribution to the energy, the
 /// coefficients it binds, and the depletion rate of its draw on the thermal energy.
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct CoolingLaw {
     pub(super) process: &'static str,
     pub(super) contribution: SourceSpec,
@@ -42,33 +44,30 @@ pub(super) struct CoolingLaw {
 }
 
 /// the depletion rate lambda = Lambda / e of a law's draw on the thermal energy, in 1/time.
+#[derive(Clone, Copy)]
 pub(super) enum ThermalDepletion {
     /// the same rate at every cell and every step
     Uniform(f64),
-    /// a rate that follows the state: the law's rate Lambda alone, traced from the expression its
-    /// contribution lifts and admitted under the same declaration
-    OfState(SourceSpec),
+    /// the draw is the loss in the attached energy program.
+    OfState,
 }
 
-/// the traced rate Lambda of a cooling law, energy per volume per time.
-type Rate = for<'t> fn(TraceCx<'t>) -> Gv<'t>;
-
-/// the energy contribution of the rate: the cooling lift applied to it.
-fn contribution(rate: Rate) -> SourceProgram {
-    SourceProgram::trace(|cx| vec![symbi_hydro::source_term::cooling(rate(cx))])
-}
-
-/// the rate alone, as the one output of its program.
-fn rate_program(rate: Rate) -> SourceProgram {
-    SourceProgram::trace(|cx| vec![rate(cx)])
+/// bind the declared pressure and coefficient in one trace. a loss is positive
+/// for cooling and the energy source carries its negative.
+fn pressure_loss(loss: impl for<'t> FnOnce(Pressure<Gv<'t>>, Gv<'t>) -> Gv<'t>) -> SourceProgram {
+    SourceProgram::trace(|cx| {
+        let pressure = Pressure(cx.scalar("pre"));
+        let coefficient = cx.scalar(COEFFICIENT_KNOB);
+        vec![symbi_hydro::source_term::cooling(loss(pressure, coefficient))]
+    })
 }
 
 /// the runtime knob the coefficient k / (gamma - 1) binds to: the first numbered scalar of the
 /// runtime source's parameter vector.
 const COEFFICIENT_KNOB: &str = "p0";
 
-/// `S_nrg = -c * pre` observes the pressure alone.
-pub(super) const LINEAR_COOLING: UserVocabulary = UserVocabulary::Families {
+/// the pressure laws observe pressure and one bound coefficient.
+const PRESSURE_INPUTS: UserVocabulary = UserVocabulary::Families {
     reads: &[ReadFamily::Pre],
     parameters: &[UserParam::Scalar(COEFFICIENT_KNOB)],
 };
@@ -78,7 +77,7 @@ pub(super) const LINEAR_COOLING: UserVocabulary = UserVocabulary::Families {
 pub(super) fn linear_cooling(rate: f64, gamma: f64) -> Result<CoolingLaw, String> {
     Ok(CoolingLaw {
         process: "linear cooling",
-        contribution: user_defined_source("nrg", LINEAR_COOLING, linear_cooling_program),
+        contribution: user_defined_source("nrg", PRESSURE_INPUTS, linear_cooling_program),
         parameters: linear_cooling_parameters(rate, gamma)?,
         depletion: ThermalDepletion::Uniform(rate),
     })
@@ -110,22 +109,13 @@ fn linear_cooling_parameters(rate: f64, gamma: f64) -> Result<Vec<f64>, String> 
     Ok(vec![coefficient])
 }
 
-/// Lambda = c * pre.
-fn linear_cooling_rate<'t>(cx: TraceCx<'t>) -> Gv<'t> {
-    let pre = cx.scalar("pre");
-    let coefficient = cx.scalar(COEFFICIENT_KNOB);
-    coefficient * pre
+pub(super) fn linear_loss<S: Mul<Output = S>>(Pressure(p): Pressure<S>, c: S) -> S {
+    c * p
 }
 
 fn linear_cooling_program(_d: usize) -> SourceProgram {
-    contribution(linear_cooling_rate)
+    pressure_loss(|p, c| linear_loss(p, c))
 }
-
-/// `S_nrg = -c * pre^2` observes the pressure alone.
-pub(super) const PRESSURE_SQUARED_COOLING: UserVocabulary = UserVocabulary::Families {
-    reads: &[ReadFamily::Pre],
-    parameters: &[UserParam::Scalar(COEFFICIENT_KNOB)],
-};
 
 /// the pressure-squared cooling at the coefficient `coefficient`, element 0 of its parameter
 /// vector; its depletion rate follows the pressure. the coefficient is finite and nonnegative;
@@ -138,39 +128,63 @@ pub(super) fn pressure_squared_cooling(coefficient: f64) -> Result<CoolingLaw, S
     }
     Ok(CoolingLaw {
         process: "pressure-squared cooling",
-        contribution: user_defined_source("nrg", PRESSURE_SQUARED_COOLING, pressure_squared_cooling_program),
+        contribution: user_defined_source("nrg", PRESSURE_INPUTS, pressure_squared_cooling_program),
         parameters: vec![coefficient],
-        depletion: ThermalDepletion::OfState(user_defined_source(
-            "nrg",
-            PRESSURE_SQUARED_COOLING,
-            pressure_squared_cooling_rate_program,
-        )),
+        depletion: ThermalDepletion::OfState,
     })
 }
 
-/// Lambda = c * pre^2.
-fn pressure_squared_cooling_rate<'t>(cx: TraceCx<'t>) -> Gv<'t> {
-    let pre = cx.scalar("pre");
-    let coefficient = cx.scalar(COEFFICIENT_KNOB);
-    coefficient * pre * pre
+fn quadratic_loss<S: Copy + Mul<Output = S>>(Pressure(p): Pressure<S>, c: S) -> S {
+    c * p * p
 }
 
 fn pressure_squared_cooling_program(_d: usize) -> SourceProgram {
-    contribution(pressure_squared_cooling_rate)
-}
-
-fn pressure_squared_cooling_rate_program(_d: usize) -> SourceProgram {
-    rate_program(pressure_squared_cooling_rate)
+    pressure_loss(|p, c| quadratic_loss(p, c))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::problem::{StageCondition, tests::{cooling_fixture, thermal_rate}};
     use symbi_hydro::NEWTONIAN_SPEC;
     use symbi_source_compile::AdmittedSources;
     use symbi_source_compile::SourceEvaluator;
     use symbi_source_compile::simulation_laws::CompositionError;
     use symbi_source_compile::source_spec::source_params::Read;
+
+    // changing the loss formula changes both its depletion and the accepted update.
+    // at p = 1 the doubled loss gives dp/dt = -2 p^2 and a bound of 1/2.
+    #[test]
+    fn the_step_condition_and_the_energy_update_follow_the_same_pressure_law() {
+        fn doubled(_: usize) -> SourceProgram {
+            pressure_loss(|p, c| {
+                let loss = quadratic_loss(p, c);
+                loss + loss
+            })
+        }
+        let mut law = pressure_squared_cooling(2.5).unwrap();
+        law.contribution = user_defined_source("nrg", PRESSURE_INPUTS, doubled);
+        let mut run = cooling_fixture(law, 1.0);
+        let dt = 1.0 / 1024.0;
+        run.advance_to(dt).unwrap();
+        let step = run.timesteps().last().unwrap();
+        assert_eq!((run.steps(), step.dt, step.frozen_cell_stages()), (1, dt, 0));
+        let predictor = 1.0 - dt * 2.0;
+        let expected = 0.5 * (1.0 + predictor - dt * 2.0 * predictor * predictor);
+        for cell in run.state() {
+            assert!((cell.pressure - expected).abs() < 4.0 * f64::EPSILON, "{cell:?}");
+        }
+        let [entry] = step.conditions.as_slice() else { panic!("one draw required") };
+        let StageCondition::Below(bound) = entry.condition else { panic!("expected a positive loss") };
+        assert!((bound - 0.5).abs() < 4.0 * f64::EPSILON, "bound {bound}");
+    }
+
+    #[test]
+    fn pressure_laws_evaluate_on_numbers_in_the_traced_operand_order() {
+        let p = Pressure(0.75_f64);
+        assert_eq!(linear_loss(p, 2.5), 1.875);
+        assert_eq!(quadratic_loss(p, 2.5), 1.40625);
+    }
 
     fn admitted() -> AdmittedSources {
         let law = linear_cooling(0.6, 1.4).expect("an admissible rate");
@@ -253,7 +267,7 @@ mod tests {
         fn reads_density(_d: usize) -> SourceProgram {
             SourceProgram::trace(|cx| vec![cx.lit(0.0) - cx.scalar("p0") * cx.scalar("rho")])
         }
-        let off_declaration = user_defined_source("nrg", LINEAR_COOLING, reads_density);
+        let off_declaration = user_defined_source("nrg", PRESSURE_INPUTS, reads_density);
         match AdmittedSources::admit_specs(&[&off_declaration], &NEWTONIAN_SPEC, 1) {
             Err(CompositionError::UndeclaredRead { read, target, .. }) => {
                 assert_eq!(read, Read::Rho);
@@ -311,16 +325,14 @@ mod tests {
         let line = text.lines().find(|line| line.contains("out_0[i] =")).expect("one output line");
         assert_eq!(line.trim(), "out_0[i] = (0.0 - ((p0 * pre) * pre));");
 
-        let ThermalDepletion::OfState(rate) = &law.depletion else {
-            panic!("the pressure-squared law depletes with the state");
-        };
-        let rate = AdmittedSources::admit_specs(&[rate], &NEWTONIAN_SPEC, 1).expect("the declared rate");
+        assert!(matches!(law.depletion, ThermalDepletion::OfState));
         let values = [("pre", 0.75), ("p0", 2.5)];
         let lifted = SourceEvaluator::from_built(&admitted).eval("nrg", &values).expect("an energy program");
-        let drawn = SourceEvaluator::from_built(&rate).eval("nrg", &values).expect("a rate program");
         let expected = (2.5_f64 * 0.75 * 0.75).to_bits();
         assert_eq!(lifted.iter().map(|value| (-value).to_bits()).collect::<Vec<_>>(), [expected]);
-        assert_eq!(drawn.iter().map(|value| value.to_bits()).collect::<Vec<_>>(), [expected]);
+        let run = cooling_fixture(law, 0.75);
+        let drawn = thermal_rate(&run.drains, &run);
+        assert_eq!(drawn.to_bits(), (f64::from_bits(expected) / (0.75 / (1.4 - 1.0))).to_bits());
 
         let kernel = symbi_discretize::source_apply_gv(
             symbi_discretize::Coords::Cartesian,
@@ -343,7 +355,7 @@ mod tests {
         fn reads_density(_d: usize) -> SourceProgram {
             SourceProgram::trace(|cx| vec![cx.lit(0.0) - cx.scalar("p0") * cx.scalar("pre") * cx.scalar("rho")])
         }
-        let off_declaration = user_defined_source("nrg", PRESSURE_SQUARED_COOLING, reads_density);
+        let off_declaration = user_defined_source("nrg", PRESSURE_INPUTS, reads_density);
         match AdmittedSources::admit_specs(&[&off_declaration], &NEWTONIAN_SPEC, 1) {
             Err(CompositionError::UndeclaredRead { read, target, .. }) => {
                 assert_eq!(read, Read::Rho);

@@ -6,26 +6,28 @@
 // them. the depletion rates lambda = Lambda / e of the laws drawing on the
 // thermal energy add:
 // - the laws depleting uniformly over the gas sum their stated rates once and
-//   read no state
-// - each law whose depletion follows the state admits its rate Lambda under
-//   the law's declaration and binds its own coefficients by name; per cell the
-//   rates add and divide by e, and the largest over the interior joins the
+//   read no state for step selection. enforcement also checks the dimensional
+//   loss at entry for overflow
+// - each state-dependent draw shares the solver's admitted energy source.
+//   the losses add per cell and divide by e. the largest joins the
 //   uniform sum. a rate runs as its native function where it compiled to one,
 //   allocation-free, and through the interpreter otherwise
 // a run with no cooling law reports no depletion.
 //
 // usage:
-//   let drains = ThermalDrains::new(&[&law], gamma)?;
+//   let (kernels, drains) = ThermalDrains::attach(sim.substrate(), law, gamma)?;
 //   evolve_recorded(&mut sim, &kernels, t_final, &drains, &mut record)?;
 // =============================================================================
 
-use symbi_hydro::NEWTONIAN_SPEC;
+use std::sync::Arc;
+
+use symbi_hydro::quantity::Pressure;
 use symbi_sim::timestep_record::{Depletion, DepletionSource};
-use symbi_source_compile::source_spec::SourceSpec;
-use symbi_source_compile::{AdmittedSources, SourceEvaluator};
 use symbi_xpu::HostMemory;
 
-use super::cooling::{CoolingLaw, ThermalDepletion};
+use super::cooling::{CoolingLaw, ThermalDepletion, linear_loss};
+use super::{Kernels, ProblemError, admit};
+use crate::regimes::substrate_kernels::RuntimeSource;
 use crate::sim::state::FieldStore;
 
 /// the reservoir every cooling law draws on.
@@ -47,7 +49,7 @@ enum Input {
 
 /// one state-dependent law's rate Lambda, admitted, with the value of each of its inputs.
 struct Draw {
-    rate: SourceEvaluator,
+    source: Arc<RuntimeSource>,
     inputs: Vec<Input>,
 }
 
@@ -61,6 +63,8 @@ struct StateDraws {
 pub(super) struct ThermalDrains {
     /// the summed depletion rate of the uniform laws, `None` without one
     uniform: Option<f64>,
+    /// largest linear loss per unit pressure, for the finite source check
+    linear_coefficient: f64,
     /// the state-dependent draws, `None` without one
     state: Option<StateDraws>,
 }
@@ -68,40 +72,65 @@ pub(super) struct ThermalDrains {
 impl ThermalDrains {
     /// a run whose gas loses no thermal energy to a source.
     pub(super) fn none() -> Self {
-        Self { uniform: None, state: None }
+        Self { uniform: None, linear_coefficient: 0.0, state: None }
     }
 
-    /// the draws of `laws` on a gas of adiabatic index `gamma`: the uniform rates summed in the
-    /// order of the laws, and each state-dependent rate admitted under its law's declaration. the
-    /// reason names a rate that fails the door or reads an input the draw binds no value to.
-    pub(super) fn new(laws: &[&CoolingLaw], gamma: f64) -> Result<Self, String> {
-        let mut uniform = None;
-        let mut draws = Vec::new();
+    pub(super) fn is_active(&self) -> bool {
+        self.uniform.is_some() || self.state.is_some()
+    }
+
+    /// attach one cooling law. the stage and the depletion evaluator share
+    /// the admitted program and its parameter storage for the life of the run.
+    pub(super) fn attach(kernels: Kernels, law: CoolingLaw, gamma: f64) -> Result<(Kernels, Self), ProblemError> {
+        let mut drains = Self::none();
+        let kernels = drains.bind(kernels, law, gamma)?;
+        Ok((kernels, drains))
+    }
+
+    #[cfg(test)]
+    pub(super) fn simultaneous(sim: &super::Sim, laws: &[&CoolingLaw], gamma: f64) -> Self {
+        use crate::regimes::regime_substrate::SimSubstrate;
+        let mut drains = Self::none();
         for law in laws {
-            match &law.depletion {
-                ThermalDepletion::Uniform(rate) => uniform = Some(uniform.unwrap_or(0.0) + rate),
-                ThermalDepletion::OfState(rate) => draws.push(Draw::admit(law.process, rate, &law.parameters)?),
+            drains.bind(sim.substrate(), (*law).clone(), gamma).expect("every rate passes admission");
+        }
+        drains
+    }
+
+    fn bind(&mut self, kernels: Kernels, law: CoolingLaw, gamma: f64) -> Result<Kernels, ProblemError> {
+        let program = admit(&[law.contribution])?;
+        let kernels = kernels.with_runtime_source(program, law.parameters);
+        let source = kernels.runtime_source.as_ref().expect("attached cooling source");
+        match law.depletion {
+            ThermalDepletion::Uniform(rate) => {
+                self.uniform = Some(self.uniform.unwrap_or(0.0) + rate);
+                self.linear_coefficient = self.linear_coefficient.max(source.params[0]);
+            }
+            ThermalDepletion::OfState => {
+                let draw = Draw::bind(law.process, source).map_err(ProblemError::SourceRejected)?;
+                let state = self.state.get_or_insert_with(|| StateDraws { draws: Vec::new(), gamma });
+                if state.draws.len() == DRAW_CAPACITY {
+                    return Err(ProblemError::SourceRejected(format!("{} exceeds the capacity of {DRAW_CAPACITY} draws", law.process)));
+                }
+                state.draws.push(draw);
             }
         }
-        assert!(draws.len() <= DRAW_CAPACITY, "{} state-dependent cooling laws exceed the capacity of {DRAW_CAPACITY}", draws.len());
-        Ok(Self { uniform, state: (!draws.is_empty()).then_some(StateDraws { draws, gamma }) })
+        Ok(kernels)
     }
 }
 
 impl Draw {
-    /// the rate of `process` admitted under its declaration, each input bound to the cell pressure,
-    /// the cell density or the coefficient `p<index>` of `parameters`.
-    fn admit(process: &str, rate: &SourceSpec, parameters: &[f64]) -> Result<Self, String> {
-        let admitted = AdmittedSources::admit_specs(&[rate], &NEWTONIAN_SPEC, 1)
-            .map_err(|verdict| format!("the rate of the {process}: {verdict:?}"))?;
-        let rate = SourceEvaluator::from_built(&admitted);
-        let names = rate.params_for("nrg").ok_or_else(|| format!("the rate of the {process} targets no energy"))?;
-        assert!(names.len() <= INPUT_CAPACITY, "the rate of the {process} reads {} inputs", names.len());
+    /// resolve the admitted inputs once, in the order used by the source evaluator.
+    fn bind(process: &str, source: &Arc<RuntimeSource>) -> Result<Self, String> {
+        let names = source.eval.params_for("nrg").ok_or_else(|| format!("the rate of the {process} targets no energy"))?;
+        if names.len() > INPUT_CAPACITY {
+            return Err(format!("the rate of the {process} reads {} inputs, capacity {INPUT_CAPACITY}", names.len()));
+        }
         let inputs = names
             .iter()
-            .map(|name| bind(name, parameters).ok_or_else(|| format!("the rate of the {process} reads `{name}`, which the thermal draw binds no value to")))
+            .map(|name| bind(name, &source.params).ok_or_else(|| format!("the rate of the {process} reads `{name}`, which the thermal draw binds no value to")))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { rate, inputs })
+        Ok(Self { source: Arc::clone(source), inputs })
     }
 
     /// the inputs of the rate at a cell of pressure `pressure` and density `density`, in the order
@@ -118,11 +147,11 @@ impl Draw {
         values
     }
 
-    /// the rate at the inputs `values` through the interpreter, which allocates per call.
+    /// the signed energy contribution at `values` through the interpreter, which allocates per call.
     fn interpreted(&self, values: &[f64]) -> f64 {
-        let names = self.rate.params_for("nrg").expect("the admitted rate targets the energy");
+        let names = self.source.eval.params_for("nrg").expect("the admitted rate targets the energy");
         let named: Vec<(&str, f64)> = names.iter().map(String::as_str).zip(values.iter().copied()).collect();
-        self.rate.eval("nrg", &named).expect("the admitted rate targets the energy")[0]
+        self.source.eval.eval("nrg", &named).expect("the admitted rate targets the energy")[0]
     }
 }
 
@@ -145,7 +174,7 @@ impl StateDraws {
     fn largest(&self, store: &FieldStore<1, 1, HostMemory, f64>) -> f64 {
         let mut native = [None; DRAW_CAPACITY];
         for (slot, draw) in native.iter_mut().zip(&self.draws) {
-            *slot = draw.rate.jit_components("nrg").map(|components| &components[0]);
+            *slot = draw.source.eval.jit_components("nrg").map(|components| &components[0]);
         }
         let pre = store.fields.prim.pre_field().expect("newtonian gas carries pressure").view();
         let rho = store.fields.prim.rho.view();
@@ -156,11 +185,11 @@ impl StateDraws {
             for (draw, function) in self.draws.iter().zip(native) {
                 let values = draw.values(pressure, density);
                 let values = &values[..draw.inputs.len()];
-                drawn += match function {
+                drawn -= match function {
                     Some(function) => {
-                        let mut lambda = [0.0];
-                        function.call(values, &mut lambda);
-                        lambda[0]
+                        let mut energy = [0.0];
+                        function.call(values, &mut energy);
+                        energy[0]
                     }
                     None => draw.interpreted(values),
                 };
@@ -173,8 +202,22 @@ impl StateDraws {
 }
 
 impl DepletionSource<1, 1, HostMemory, f64> for ThermalDrains {
+    fn validate_losses(&self, store: &FieldStore<1, 1, HostMemory, f64>) -> Result<(), String> {
+        // multiplying finite pressure by a coefficient at most one is always finite.
+        if self.linear_coefficient > 1.0 {
+            let pre = store.fields.prim.pre_field().expect("newtonian gas carries pressure").view();
+            for cell in store.geom.interior.iter() {
+                let loss = linear_loss(Pressure(*pre.at(cell)), self.linear_coefficient);
+                if !loss.is_finite() {
+                    return Err(format!("linear cooling thermal energy loss {loss:e} at cell {cell:?} at iter {}", store.iteration));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn depletions(&self, store: &FieldStore<1, 1, HostMemory, f64>, report: &mut dyn FnMut(Depletion)) {
-        if self.uniform.is_none() && self.state.is_none() {
+        if !self.is_active() {
             return;
         }
         // rounded addition is monotone, so the uniform sum added to the largest state rate is the
@@ -186,7 +229,7 @@ impl DepletionSource<1, 1, HostMemory, f64> for ThermalDrains {
 
 #[cfg(test)]
 mod tests {
-    use super::super::cooling::pressure_squared_cooling;
+    use crate::problem::{cooling::pressure_squared_cooling, tests::cooling_fixture};
     use super::*;
 
     // the interpreter and the native function evaluate one rate alike: the pressure-squared rate
@@ -194,18 +237,20 @@ mod tests {
     #[test]
     fn the_interpreted_rate_is_the_native_rate() {
         let law = pressure_squared_cooling(2.5).expect("an admissible coefficient");
-        let drains = ThermalDrains::new(&[&law], 1.4).expect("the rate passes admission");
+        let run = cooling_fixture(law, 0.75);
+        let drains = &run.drains;
         let [draw] = drains.state.as_ref().expect("a state-dependent draw").draws.as_slice() else {
             panic!("one draw");
         };
-        let native = draw.rate.jit_components("nrg").expect("premise: the rate compiles natively, so both paths run");
+        assert!(Arc::ptr_eq(&draw.source, run.kernels.runtime_source.as_ref().unwrap()));
+        let native = draw.source.eval.jit_components("nrg").expect("premise: the rate compiles natively, so both paths run");
         for pressure in [1.0e-3, 0.75, 3.0, 1.0e3] {
             let values = draw.values(pressure, 1.0);
             let values = &values[..draw.inputs.len()];
-            let mut lambda = [0.0];
-            native[0].call(values, &mut lambda);
+            let mut energy = [0.0];
+            native[0].call(values, &mut energy);
             let expected = (2.5 * pressure * pressure).to_bits();
-            assert_eq!((draw.interpreted(values).to_bits(), lambda[0].to_bits()), (expected, expected), "pressure {pressure}");
+            assert_eq!(((-draw.interpreted(values)).to_bits(), (-energy[0]).to_bits()), (expected, expected), "pressure {pressure}");
         }
     }
 }

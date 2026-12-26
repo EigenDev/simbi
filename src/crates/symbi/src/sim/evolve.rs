@@ -30,7 +30,8 @@ use crate::sim::driver::{
 };
 use symbi_sim::step_transaction::{RootAttempt, take_local_step, take_root_step_report};
 use symbi_sim::timestep_record::{
-    DepletionSource, NoDepletion, ReservoirConditions, STAGE_CAPACITY, StepLimit, StepRecord, TimestepRecord,
+    CANDIDATE_CAPACITY, Depletion, DepletionSource, NoDepletion, ReservoirConditions, STAGE_CAPACITY, StageCondition, StepLimit, StepRecord,
+    TimestepCandidates, TimestepRecord,
 };
 pub use crate::sim::driver::{
     check_dt, report_covered, report_halo_scratch_allocated_peak, report_halo_scratch_peak, report_halo_startup, report_halo_traffic, report_halo_transfers, report_phase_calls, report_profile, reset_profile,
@@ -105,11 +106,96 @@ fn attempted_freezes() -> u64 {
     symbi_sim::guard_ledger::report().0.frozen_cells.total
 }
 
+/// how the integrator treats the condition each depleted reservoir sets on the next step
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DepletionPolicy {
+    /// the conditions are recorded beside each step; the cfl limits alone choose it
+    Record,
+    /// each representable scaled entry bound joins the CFL limits. rounding
+    /// onto zero or the strict upper endpoint terminates the march.
+    /// each call has a budget of `max_steps` accepted steps, including successful retries.
+    Limit { fraction: f64, max_steps: u64 },
+}
+
 /// a march's booking of its accepted steps into a run-owned record
 struct Recording<'r, P> {
     record: &'r mut TimestepRecord,
     drains: &'r P,
+    policy: DepletionPolicy,
+    /// the accepted steps this march has booked
+    taken: u64,
     freezes: StageFreezes,
+}
+
+/// the error that ends a recorded march, with its cause
+fn policy_error(detail: String) -> symbi_xpu::XpuError {
+    symbi_xpu::XpuError { operation: "evolve", code: -1, detail: format!("evolve: {detail}") }
+}
+
+impl<P> Recording<'_, P> {
+    /// collect the entry conditions and append the selected limits to the CFL candidates.
+    /// the folded CFL value remains a separate input to timestep validation.
+    fn limits<const D: usize, const DOF: usize, Mem: MemoryStorage>(
+        &self,
+        store: &FieldStore<D, DOF, Mem, f64>,
+        candidates: &mut TimestepCandidates,
+    ) -> symbi_xpu::Result<(ReservoirConditions, Option<f64>)>
+    where
+        P: DepletionSource<D, DOF, Mem, f64>,
+    {
+        if matches!(self.policy, DepletionPolicy::Limit { .. }) {
+            self.drains.validate_losses(store).map_err(policy_error)?;
+        }
+        let mut conditions = ReservoirConditions::new();
+        let mut tightest: Option<f64> = None;
+        let mut add = |Depletion { reservoir: name, rate }: Depletion| {
+            let condition = store.timestepping.depletion_condition(rate);
+            if let Some(condition) = condition {
+                if conditions.as_slice().len() == CANDIDATE_CAPACITY {
+                    return Err(policy_error(format!("reservoir '{name}' exceeds the capacity of {CANDIDATE_CAPACITY} conditions")));
+                }
+                conditions.push(name, condition);
+            }
+            let DepletionPolicy::Limit { fraction, .. } = self.policy else {
+                return Ok(());
+            };
+            let (dt, bound) = match condition {
+                Some(StageCondition::Below(bound)) => (fraction * bound, bound),
+                Some(StageCondition::InvalidRate(rate)) => {
+                    return Err(policy_error(format!(
+                        "the {name} depletion rate {rate:e} at iter {} (time {:.4e}) admits no step",
+                        store.iteration, store.time
+                    )));
+                }
+                // the reciprocal overflowed. scaling before division can still give a finite cap.
+                None if rate > 0.0 => {
+                    let scaled = fraction / rate;
+                    if scaled.is_infinite() {
+                        return Ok(());
+                    }
+                    (scaled, f64::INFINITY)
+                }
+                None => return Ok(()),
+            };
+            if !(dt > 0.0 && dt < bound) {
+                return Err(policy_error(format!("the {name} scaled step {dt:e} lies outside (0, {bound:e})")));
+            }
+            if candidates.as_slice().len() == CANDIDATE_CAPACITY {
+                return Err(policy_error(format!("reservoir '{name}' exceeds the capacity of {CANDIDATE_CAPACITY} candidates")));
+            }
+            candidates.push(name, dt);
+            tightest = Some(tightest.map_or(dt, |prior| prior.min(dt)));
+            Ok(())
+        };
+        let mut result = Ok(());
+        self.drains.depletions(store, &mut |draw| {
+            if result.is_ok() {
+                result = add(draw);
+            }
+        });
+        result?;
+        Ok((conditions, tightest))
+    }
 }
 
 /// the attempts of one standalone single-grid step: the retry snapshot when the step can end in
@@ -204,13 +290,7 @@ where
     march(sim, kernels, t_final, interval, callback, None::<Recording<'_, NoDepletion>>)
 }
 
-/// march to `t_final` as `evolve` does and book every accepted step into the run's `record`: its
-/// size and limit, the labeled cfl limits it was chosen from, the stage condition of each
-/// reservoir `drains` depletes, the cells each stage of the accepted attempt froze, and the
-/// attempts rejected before it. the step is chosen from the cfl
-/// limits alone, so the march takes the steps `evolve` takes, bit for bit; the reservoir
-/// conditions are recorded beside them. the freeze acts book into a guard scope this call opens
-/// on its thread for the duration of the march.
+/// book each accepted step and its depletion conditions using the ordinary CFL step.
 pub fn evolve_recorded<R, const D: usize, const DOF: usize, M, E, S, Mem, P>(
     sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
     kernels: &impl KernelSet<D, DOF, Mem, f64>,
@@ -226,8 +306,40 @@ where
     Mem: MemoryStorage + Sync,
     P: DepletionSource<D, DOF, Mem, f64>,
 {
+    evolve_with_depletion_policy(sim, kernels, t_final, drains, DepletionPolicy::Record, record)
+}
+
+/// march to `t_final` as `evolve` does and book every accepted step into the run's `record`: its
+/// size and limit, the labeled cfl limits it was chosen from, the stage condition of each
+/// reservoir `drains` depletes, the cells each stage of the accepted attempt froze, and the
+/// attempts rejected before it. under `DepletionPolicy::Record` the step is chosen from the cfl
+/// limits alone, so the march takes the steps `evolve` takes, bit for bit, and the reservoir
+/// conditions are recorded beside them; under `DepletionPolicy::Limit` each scaled bound joins
+/// the cfl limits. the freeze acts book into a guard scope this call opens on its thread for the
+/// duration of the march.
+pub fn evolve_with_depletion_policy<R, const D: usize, const DOF: usize, M, E, S, Mem, P>(
+    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+    kernels: &impl KernelSet<D, DOF, Mem, f64>,
+    t_final: f64,
+    drains: &P,
+    policy: DepletionPolicy,
+    record: &mut TimestepRecord,
+) -> symbi_xpu::Result<()>
+where
+    R: Regime<f64, D>,
+    M: Metric<f64, D> + Copy + Send + Sync,
+    E: Eos<f64> + Send + Sync,
+    S: ExecutionSpace,
+    Mem: MemoryStorage + Sync,
+    P: DepletionSource<D, DOF, Mem, f64>,
+{
+    if let DepletionPolicy::Limit { fraction, .. } = policy
+        && !(fraction > 0.0 && fraction < 1.0)
+    {
+        return Err(policy_error(format!("the depletion step fraction {fraction:e} lies outside (0, 1)")));
+    }
     let _guards = symbi_sim::guard_ledger::open_scope();
-    let recording = Recording { record, drains, freezes: StageFreezes::default() };
+    let recording = Recording { record, drains, policy, taken: 0, freezes: StageFreezes::default() };
     march(sim, kernels, t_final, u64::MAX, |_| {}, Some(recording))
 }
 
@@ -347,27 +459,29 @@ where
 
     // the projection ledger opens its scope on the backend's tile driver, not
     // this standalone single-grid driver; a run here books no ledger evidence.
+    let limiting = matches!(recording.as_ref().map(|r| r.policy), Some(DepletionPolicy::Limit { .. }));
     let advance = |sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>, remaining: f64| {
         // a recording march states the cfl limits with their labels and folds them as `cfl` does,
         // and evaluates the stage condition of each depleted reservoir beside them
-        let (cfl, limits) = match recording.as_ref() {
-            None => (prof("cfl", || kernels.cfl(sim)), None),
+        let (cfl, selected, limits) = match recording.as_ref() {
+            None => (prof("cfl", || kernels.cfl(sim)), None, None),
             Some(recording) => {
-                let candidates = prof("cfl", || kernels.cfl_candidates(sim));
-                let mut conditions = ReservoirConditions::new();
-                let timestepping = sim.timestepping;
-                prof("depletion", || {
-                    recording.drains.depletions(sim, &mut |depletion| {
-                        if let Some(condition) = timestepping.depletion_condition(depletion.rate) {
-                            conditions.push(depletion.reservoir, condition);
-                        }
-                    })
-                });
+                if let DepletionPolicy::Limit { max_steps, .. } = recording.policy
+                    && recording.taken >= max_steps
+                {
+                    return Err(policy_error(format!(
+                        "the limited march spent its budget of {max_steps} steps at iter {} (time {:.4e}) before its final time {t_final:.4e}",
+                        sim.iteration, sim.time
+                    )));
+                }
+                let mut candidates = prof("cfl", || kernels.cfl_candidates(sim));
                 let cfl = candidates.folded().expect("a kernel set states at least one cfl limit");
-                (cfl, Some((candidates, conditions)))
+                let (conditions, selected) = prof("depletion", || recording.limits(sim, &mut candidates))?;
+                (cfl, selected, Some((candidates, conditions)))
             }
         };
-        let agreed = match local_timestep([cfl], sim.max_dt, remaining) {
+        let chosen = std::iter::once(cfl).chain(selected);
+        let agreed = match local_timestep(chosen, sim.max_dt, remaining) {
             Ok(agreed) => agreed,
             Err(bad) => {
                 let (iter, time) = (sim.iteration, sim.time);
@@ -395,8 +509,14 @@ where
         let mut attempt = GridAttempt { sim: &mut *sim, kernels, restorable: false, freezes };
         let Ok(report) = take_root_step_report(&mut attempt, &guard, agreed.dt, time);
         let rejected = report.rejected;
-        let dt = report.into_result()
-            .map_err(|halt| symbi_xpu::XpuError { operation: "evolve", code: -1, detail: halt.detail().to_string() })?;
+        let dt = report.into_result().map_err(|halt| {
+            let detail = if limiting && matches!(halt, symbi_sim::step_transaction::StepHalt::Timestep { .. }) {
+                format!("{} at iter {}", halt.detail(), sim.iteration)
+            } else {
+                halt.detail().to_string()
+            };
+            symbi_xpu::XpuError { operation: "evolve", code: -1, detail }
+        })?;
         if let (Some(recording), Some((candidates, conditions))) = (recording.as_mut(), limits) {
             let stages = sim.timestepping.stages().len();
             recording.record.book(StepRecord {
@@ -409,6 +529,7 @@ where
                 stages,
                 rejected,
             });
+            recording.taken += 1;
         }
         // no per-step host-side scans: the `if !dt.is_finite()` check
         // above catches NaN/Inf cascades on the very next iteration
