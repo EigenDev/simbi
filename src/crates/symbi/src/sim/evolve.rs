@@ -25,10 +25,10 @@ pub use crate::sim::substrate_seam::KernelSet;
 // sim-state core so the AMR driver shares them dry. the public profiler API is
 // re-exported at the `sim::evolve::` path for the bench examples.
 use crate::sim::driver::{
-    advance_state_clock, book_horizon_receipt, evolve_bodies, horizon_request, needs_step_snapshot,
-    local_timestep, prof, set_stage_motion, stage_schedule,
+    Publication, advance_state_clock, book_horizon_receipt, evolve_bodies, horizon_request,
+    local_timestep, march_local, needs_step_snapshot, prof, set_stage_motion, stage_schedule,
 };
-use symbi_sim::step_transaction::{RootAttempt, RootStep, take_root_step};
+use symbi_sim::step_transaction::{RootAttempt, take_local_step};
 use symbi_sim::timestep_record::{
     DepletionSource, NoDepletion, ReservoirConditions, STAGE_CAPACITY, StepLimit, StepRecord, TimestepRecord,
 };
@@ -75,9 +75,8 @@ pub fn step_once<R, const D: usize, const DOF: usize, M, E, S, Mem>(
     // the clock and own the step boundary, so a projection here books nothing.
     let (guard, time) = (sim.retry_guard, sim.time);
     let mut attempt = GridAttempt { sim, kernels, restorable: false, freezes: None };
-    match take_root_step(&mut attempt, &guard, dt, time) {
-        Ok::<_, std::convert::Infallible>(RootStep::Accepted { .. }) => {}
-        Ok(RootStep::Halted(halt)) => panic!("{}", halt.detail()),
+    if let Err(halt) = take_local_step(&mut attempt, &guard, dt, time) {
+        panic!("{}", halt.detail());
     }
 }
 
@@ -351,9 +350,7 @@ where
 
     // the projection ledger opens its scope on the backend's tile driver, not
     // this standalone single-grid driver; a run here books no ledger evidence.
-    let end = symbi_sim::driver::MarchEnd::at(t_final);
-    let mut observations = symbi_sim::driver::Observations::new(sim.iteration, interval);
-    while let Some(remaining) = end.remaining(sim.time, sim.iteration) {
+    let advance = |sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>, remaining: f64| {
         // a recording march states the cfl limits with their labels and folds them as `cfl` does,
         // and evaluates the stage condition of each depleted reservoir beside them
         let (cfl, limits) = match recording.as_ref() {
@@ -399,18 +396,14 @@ where
         let (guard, time) = (sim.retry_guard, sim.time);
         let freezes = recording.as_mut().map(|recording| &mut recording.freezes);
         let mut attempt = GridAttempt { sim: &mut *sim, kernels, restorable: false, freezes };
-        match take_root_step(&mut attempt, &guard, agreed.dt, time) {
-            Ok::<_, std::convert::Infallible>(RootStep::Accepted { .. }) => {}
-            Ok(RootStep::Halted(halt)) => {
-                return Err(symbi_xpu::XpuError { operation: "evolve", code: -1, detail: halt.detail().to_string() });
-            }
-        }
+        let dt = take_local_step(&mut attempt, &guard, agreed.dt, time)
+            .map_err(|halt| symbi_xpu::XpuError { operation: "evolve", code: -1, detail: halt.detail().to_string() })?;
         if let (Some(recording), Some((candidates, conditions))) = (recording.as_mut(), limits) {
             let stages = sim.timestepping.stages().len();
             recording.record.book(StepRecord {
                 time,
-                dt: sim.dt,
-                limit: StepLimit::of(agreed.dt, agreed.raw, remaining, sim.dt, &candidates),
+                dt,
+                limit: StepLimit::of(agreed.dt, agreed.raw, remaining, dt, &candidates),
                 candidates,
                 conditions,
                 frozen: recording.freezes.counts,
@@ -431,7 +424,6 @@ where
 
         // the scale factor advances for homologous expansion only; uniform
         // translation keeps a = 1 (the offset is a_dot * time, derivable).
-        let dt = sim.dt;
         advance_state_clock(sim, dt);
         if sim.has_tracers() {
             let sim = sim.host_mut_only("tracer transport");
@@ -547,16 +539,15 @@ where
             );
         }
 
-        if observations.due(sim.iteration) {
-            // the callback reads fields from the host: drain the device queue
-            // first (the host-read barrier; no-op on a host backend).
+        Ok(())
+    };
+    march_local(sim, t_final, interval, |sim| (sim.time, sim.iteration), advance, |sim, event| {
+        if event != Publication::Halt {
             crate::regimes::substrate_gpu::device_sync::<Mem>();
             callback(sim);
         }
-    }
-    crate::regimes::substrate_gpu::device_sync::<Mem>();
-    callback(sim);
-    Ok(())
+        std::ops::ControlFlow::Continue(())
+    })
 }
 
 /// the combined c2p status of the decision regions. host-dereferenceable storage scans the status

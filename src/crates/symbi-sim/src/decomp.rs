@@ -20,7 +20,9 @@
 // =============================================================================
 
 use crate::atlas::FieldLayout;
-use crate::driver::{advance_state_clock, book_horizon_receipt, horizon_request};
+use crate::driver::{Publication, advance_state_clock, book_horizon_receipt, horizon_request, march_local};
+use crate::run_diagnostics::MarchHalt;
+use crate::step_transaction::{StepHalt, take_local_step};
 use crate::state::{Boundaries, BoundaryType, FieldStore, PartitionGeometry, Timestepping};
 use crate::substrate_seam::KernelSet;
 use std::ops::ControlFlow;
@@ -3634,27 +3636,21 @@ where
         [lo, hi]
     }));
 
-    // a fresh shared reborrow of the tiles for the field phases (kernels / exchange / checkpoint).
-    // rebuilt per phase so the per-step body bookkeeping can take `&mut` between phases -- the
-    // bodies live on the same FieldStore the fields do, so the shared slice must be dropped before
-    // `step_bodies_decomposed` mutates them.
-    macro_rules! shared {
-        () => {{
-            let sh: Vec<&FieldStore<D, DOF, M, f64>> = stores.iter().map(|s| &**s).collect();
-            sh
-        }};
+    // each field phase borrows the tiles until body bookkeeping takes them exclusively.
+    fn shared<'a, T>(stores: &'a [&mut T]) -> Vec<&'a T> {
+        stores.iter().map(|store| &**store).collect()
     }
     // a tile touching a pole or the R = 0 line of a 3D curvilinear grid holds axis edges whose
     // copies the stage reconciles over the whole ring, across tiles
     let has_axis_rings = {
-        let sh = shared!();
+        let sh = shared(stores);
         sh.iter().any(|s| !crate::axis_ring::axis_rings(*s).is_empty())
     };
 
     // prime prim + ghosts (the stage entry contract), then seed the cut halos. a resumed tile
     // keeps the primitives its checkpoint stored, as the single grid's resume does
     {
-        let sh = shared!();
+        let sh = shared(stores);
         for i in 0..n {
             symbi_xpu::with_device(devices[i], || {
                 if !sh[i].primitives_loaded {
@@ -3705,7 +3701,7 @@ where
     // caller's open scope takes the receipts as they are; tiles whose sums round separately book
     // none, and the run declares so
     let conservation_scope = {
-        let sh = shared!();
+        let sh = shared(stores);
         match receipts_status(&sh, kernels) {
             _ if crate::conservation_ledger::scope_is_open() => None,
             Ok(()) => Some(crate::conservation_ledger::open_scope_from(crate::conservation_ledger::take_restart_seed().unwrap_or_default())),
@@ -3715,36 +3711,25 @@ where
             }
         }
     };
-    let run_diagnostics = || crate::run_diagnostics::RunDiagnostics {
-        projection: crate::projection_ledger::ProjectionLedger::default(),
-        guards: guard_scope.accepted(),
-        halt: None,
-    };
-    // a timestep the march cannot take halts it on its last state, reported to the caller
-    let mut halt: Option<crate::run_diagnostics::MarchHalt> = None;
-    let mut dt_prev = 0.0_f64;
 
-    let mut t = start_time;
-    let mut iter: u64 = 0;
-    let end = symbi_march::MarchEnd::at(t_final);
-    let mut observations = symbi_march::Observations::new(iter, interval);
-    'march: while let Some(remaining) = end.remaining(t, iter) {
-        // global dt = min over tiles' cfl, clamped so the last step lands exactly on t_final.
-        let dt = {
-            let sh = shared!();
-            let candidates: Vec<f64> =
-                crate::driver::prof("cfl", || (0..n).map(|i| symbi_xpu::with_device(devices[i], || kernels[i].cfl(sh[i]))).collect());
-            match crate::driver::local_timestep(candidates, sh[0].max_dt, remaining) {
-                Ok(agreed) => {
-                    dt_prev = agreed.raw;
-                    agreed.dt
-                }
-                Err(bad) => {
-                    halt = Some(crate::run_diagnostics::MarchHalt { iter: sh[0].iteration, time: t, dt_cfl: bad.value, dt_prev, step: None, panic: None });
-                    break 'march;
-                }
-            }
-        };
+    // checkpoint callbacks count accepted steps since launch. the tile clocks
+    // carry the absolute iteration from the restart into the halt report.
+    struct Segment<T> {
+        stores: T,
+        time: f64,
+        steps: u64,
+    }
+    let mut segment = Segment { stores, time: start_time, steps: 0 };
+    let mut dt_prev = 0.0;
+    let advance = |segment: &mut Segment<&mut [&mut FieldStore<D, DOF, M, f64>]>, remaining: f64| {
+        let (t, iter) = (segment.time, segment.steps);
+        let stores = &mut *segment.stores;
+        let candidates: Vec<f64> = crate::driver::prof("cfl", || {
+            (0..n).map(|ii| symbi_xpu::with_device(devices[ii], || kernels[ii].cfl(&*stores[ii]))).collect()
+        });
+        let agreed = crate::driver::local_timestep(candidates, stores[0].max_dt, remaining)
+            .map_err(|bad| MarchHalt::invalid_estimate(stores[0].iteration, t, dt_prev, bad.value))?;
+        dt_prev = agreed.raw;
         // homologous mesh motion: each stage's dispatches bind geometry / grid-velocity
         // scalars from the tile's motion state, which must hold a(t) at the stage's
         // shu-osher entry time — the same per-stage refresh the single-grid step performs,
@@ -3772,19 +3757,15 @@ where
             tracer_entry: None,
         };
         let guard = attempt.stores[0].retry_guard;
-        let dt = match crate::step_transaction::take_root_step(&mut attempt, &guard, dt, t) {
-            Ok::<_, std::convert::Infallible>(crate::step_transaction::RootStep::Accepted { dt }) => dt,
-            Ok(crate::step_transaction::RootStep::Halted(step)) => {
-                let dt_cfl = match &step {
-                    crate::step_transaction::StepHalt::Timestep { dt, .. } => {
-                        if crate::driver::advances_clock(t, *dt) { 0.5 * dt } else { *dt }
-                    }
-                    crate::step_transaction::StepHalt::Guard(_) | crate::step_transaction::StepHalt::Unrecoverable { .. } => f64::NAN,
-                };
-                halt = Some(crate::run_diagnostics::MarchHalt { iter: stores[0].iteration, time: t, dt_cfl, dt_prev, step: Some(step), panic: None });
-                break 'march;
+        let dt = take_local_step(&mut attempt, &guard, agreed.dt, t).map_err(|step| {
+            // the flat tile report records the failed increment. a retry
+            // tests half the rejected duration carried by the transaction.
+            let mut halt = MarchHalt::from_step(attempt.stores[0].iteration, t, dt_prev, step);
+            if let Some(StepHalt::Timestep { dt, .. }) = &halt.step {
+                halt.dt_cfl = if crate::driver::advances_clock(t, *dt) { 0.5 * dt } else { *dt };
             }
-        };
+            halt
+        })?;
         let injection_ledgers = attempt.injection_ledgers;
         if has_discrete_tracers {
             spawn_decomposed_injection(stores, &schedule, injection_ledgers.clone());
@@ -3808,7 +3789,7 @@ where
         }
         let mut horizon_receipt = None;
         {
-            let sh = shared!();
+            let sh = shared(stores);
             // the post-step recipe once per step after the final halo exchange, every tile
             // on its device: the viscous transport reads the neighbor's exchanged edge and
             // needs no refresh; every excision sweep and the rebuild are followed by the
@@ -3885,24 +3866,18 @@ where
         if std::env::var_os("SYMBI_TRACE_DT").is_some() {
             eprintln!("SYMBI_TRACE_DT iter={iter} t={t:.6e} dt={dt:.6e}");
         }
-        (t, iter) = crate::driver::advance_clock(t, iter, dt);
-        if observations.due(iter) {
-            drain_devices::<M>(devices);
-            let sh = shared!();
-            if on_checkpoint(iter, t, &sh).is_break() {
-                return run_diagnostics();
-            }
+        (segment.time, segment.steps) = crate::driver::advance_clock(t, iter, dt);
+        Ok(())
+    };
+    let result = march_local(&mut segment, t_final, interval, |s| (s.time, s.steps), advance, |s, event| {
+        drain_devices::<M>(devices);
+        if event == Publication::Halt {
+            // the caller writes the crash snapshot from the drained stores.
+            return ControlFlow::Continue(());
         }
-    }
-    drain_devices::<M>(devices);
-    // a halted march publishes nothing further: the caller reports the halt and writes the state
-    // as crashed
-    if halt.is_some() {
-        return crate::run_diagnostics::RunDiagnostics { halt, ..run_diagnostics() };
-    }
-    let sh = shared!();
-    let _ = on_checkpoint(iter, t, &sh);
-    run_diagnostics()
+        on_checkpoint(s.steps, s.time, &shared(s.stores))
+    });
+    crate::run_diagnostics::RunDiagnostics { projection: Default::default(), guards: guard_scope.accepted(), halt: result.err() }
 }
 
 // the gather/scatter kernels for `StagedCopy`: pack a strided strip into a contiguous

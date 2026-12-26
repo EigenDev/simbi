@@ -127,9 +127,10 @@ use symbi_sim::decomp::{
     HaloTransport, Topology, drain_devices, exchange_grid, flatten, schedule_of_tiles, unflatten,
 };
 use symbi_sim::collective_stage::StageCollective;
-use symbi_sim::step_transaction::{RootAttempt, RootStep, StepHalt, take_root_step};
+use symbi_sim::run_diagnostics::MarchHalt;
+use symbi_sim::step_transaction::{RootAttempt, StepHalt, take_local_step};
 use symbi_sim::driver::{
-    advance_clock, advance_state_clock, local_timestep, book_horizon_receipt, evolve_bodies,
+    Publication, advance_clock, advance_state_clock, book_horizon_receipt, evolve_bodies, local_timestep, march_local,
     horizon_partial_of, horizon_request, needs_step_snapshot, prof, stage_time_fractions,
 };
 use symbi_sim::hydro_ops::scan_c2p_errors;
@@ -370,11 +371,18 @@ pub struct CrashReport {
     pub time: f64,
     pub dt_cfl: f64,
     pub dt_prev: f64,
-    /// the payload of a panic caught inside the step; the dt fields carry NaN in that case
+    /// a panic outside a complete capture retains the previous raw estimate
     pub panic: Option<String>,
     /// the root step the retry guard, the timestep floor or an unrecoverable attempt ended, with
     /// its evidence
     pub halt: Option<symbi_sim::step_transaction::StepHalt>,
+}
+
+impl From<MarchHalt> for CrashReport {
+    fn from(report: MarchHalt) -> Self {
+        let MarchHalt { iter, time, dt_cfl, dt_prev, step, panic } = report;
+        Self { iter, time, dt_cfl, dt_prev, halt: step, panic }
+    }
 }
 
 impl CrashReport {
@@ -3315,28 +3323,14 @@ where
     /// NaN, infinite or non-positive one.
     fn record_cfl_crash(&mut self, dt_cfl: f64) {
         let root = &self.levels[0].state;
-        self.crash = Some(CrashReport {
-            iter: root.iteration,
-            time: root.time,
-            dt_cfl,
-            dt_prev: self.prev_dt_cfl,
-            panic: None,
-            halt: None,
-        });
+        self.crash = Some(MarchHalt::invalid_estimate(root.iteration, root.time, self.prev_dt_cfl, dt_cfl).into());
     }
 
     /// record a root step the shared transaction halted: the entry it restored is the state the
     /// crash publishes
-    fn record_step_halt(&mut self, halt: &StepHalt) {
+    fn record_step_halt(&mut self, halt: StepHalt) {
         let root = &self.levels[0].state;
-        self.crash = Some(CrashReport {
-            iter: root.iteration,
-            time: root.time,
-            dt_cfl: f64::NAN,
-            dt_prev: self.prev_dt_cfl,
-            panic: None,
-            halt: Some(halt.clone()),
-        });
+        self.crash = Some(MarchHalt::from_step(root.iteration, root.time, self.prev_dt_cfl, halt).into());
     }
 
     /// whether a root attempt can be rejected: a level's FOFC can request a retry, a forced
@@ -3355,10 +3349,10 @@ where
         let time = self.levels[0].state.time;
         let guard = self.levels[0].state.retry_guard;
         let mut attempt = SingleRootAttempt { hier: self, restorable: false, sidecars: None };
-        let dt = match take_root_step(&mut attempt, &guard, candidate, time) {
-            Ok::<_, std::convert::Infallible>(RootStep::Accepted { dt }) => dt,
-            Ok(RootStep::Halted(halt)) => {
-                self.record_step_halt(&halt);
+        let dt = match take_local_step(&mut attempt, &guard, candidate, time) {
+            Ok(dt) => dt,
+            Err(halt) => {
+                self.record_step_halt(halt);
                 return;
             }
         };
@@ -7836,26 +7830,12 @@ where
         exchange_level_halos(tiles, 0, &root_order, counts, devices, transport);
     }
 
-    let end = symbi_sim::driver::MarchEnd::at(t_final);
-    let mut observations = symbi_sim::driver::Observations::new(tiles[0].levels[0].state.iteration, interval);
-    while let Some(remaining) = end.remaining(tiles[0].levels[0].state.time, tiles[0].levels[0].state.iteration) {
-        // the agreed timestep: every tile runs the watchdog-screened selection, and the
-        // minimum drives the lockstep step. a fatal estimate records the crash on its
-        // tile and the march halts on the last computed state below.
+    let advance = |tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>], remaining: f64| {
         for tile in tiles.iter() {
             tile.assert_cf_order_pairing();
         }
-        let agreed = agree_tiles_dt(tiles, decomp.map(|(devices, _, _)| devices), remaining);
-        let dt_crashed = agreed.is_none();
-        let gdt = agreed.unwrap_or(f64::INFINITY);
-        if !dt_crashed {
-            // a panic inside a captured attempt (the FOFC freeze-streak halt, a poisoned-cell
-            // assertion) ends in the step transaction: the entry is restored and the step
-            // reports an unrecoverable halt carrying the message. a panic outside a captured
-            // attempt arrives here: it becomes a crash report carrying the panic message, and
-            // the observer snapshots the state the panic fired on as a `.crashed` checkpoint
-            // marked `restartable = false`, for inspection alone. the default panic hook has
-            // already printed the message and backtrace to stderr at the panic site.
+        if let Some(gdt) = agree_tiles_dt(tiles, decomp.map(|(devices, _, _)| devices), remaining) {
+            // a panic outside a complete capture leaves the hierarchy for inspection.
             let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 match decomp {
                     Some((devices, counts, transport)) => {
@@ -7870,62 +7850,39 @@ where
                 }
             }));
             if let Err(payload) = step {
-                let msg = payload
-                    .downcast_ref::<&'static str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "panic with a non-string payload".to_string());
-                let (iter, time) = {
-                    let r = &tiles[0].levels[0].state;
-                    (r.iteration, r.time)
-                };
-                tiles[0].crash = Some(CrashReport {
-                    iter,
-                    time,
-                    dt_cfl: f64::NAN,
-                    dt_prev: tiles[0].prev_dt_cfl,
-                    panic: Some(msg),
-                    halt: None,
-                });
+                let root = &tiles[0].levels[0].state;
+                let report = MarchHalt::panicked(root.iteration, root.time, tiles[0].prev_dt_cfl, &*payload);
+                tiles[0].crash = Some(report.into());
             }
         }
-        // a crashed step records the crash and leaves the clock where it was: let the
-        // observer snapshot the `.crashed` checkpoint + report it, then stop the march.
-        // marching on would spin on the frozen time and clamp dt to t_final on garbage.
-        if tiles.iter().any(|h| h.crash.is_some()) {
-            // a crashed step never reached its accepted-step boundary, so its
-            // projection receipts describe a state that did not survive: discard
-            // the pending bucket before the scope closes.
+        if tiles.iter().any(|tile| tile.crash.is_some()) {
+            return Err(());
+        }
+        Ok(())
+    };
+    let clock = |tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>]| {
+        let root = &tiles[0].levels[0].state;
+        (root.time, root.iteration)
+    };
+    // the failed tile owns the crash report. discard pending receipts
+    // before the observer reads the hierarchy for its crash snapshot.
+    let _ = march_local(tiles, t_final, interval, clock, advance, |tiles, event| {
+        if event == Publication::Halt {
             if ledger_scope.is_some() {
                 symbi_sim::projection_ledger::step_discard();
             }
             if conservation_scope.is_some() {
                 symbi_sim::conservation_ledger::step_discard();
             }
-            // the crashed step never reached its accepted boundary, so its guard
-            // acts describe a state that did not survive: discard the pending
-            // bucket before the scope closes.
             symbi_sim::guard_ledger::step_discard();
-            drain(decomp);
-            let _ = callback(tiles);
-            return run_diagnostics();
         }
-        let it = tiles[0].levels[0].state.iteration;
-        if observations.due(it) {
+        drain(decomp);
+        let flow = callback(tiles);
+        if event == Publication::Interval && flow.is_break() {
             drain(decomp);
-            // a `Break` from the observer (e.g., a caught signal) stops the march early;
-            // the observer has already snapshotted state for restart. drain the queue so
-            // the host read in the caller is coherent, then return.
-            if callback(tiles).is_break() {
-                drain(decomp);
-                return run_diagnostics();
-            }
         }
-    }
-    // the caller reads fields next: drain the device queue (the host-read barrier;
-    // no-op on a host backend).
-    drain(decomp);
-    let _ = callback(tiles);
+        flow
+    });
     run_diagnostics()
 }
 
@@ -8577,10 +8534,10 @@ where
     let guard = tiles[0].levels[0].state.retry_guard;
     let mut attempt =
         TiledRootAttempt { tiles: &mut *tiles, counts, devices, transport, fine, root_order, nstages, restorable: false, sidecars: None };
-    let dt = match take_root_step(&mut attempt, &guard, candidate, t) {
-        Ok::<_, std::convert::Infallible>(RootStep::Accepted { dt }) => dt,
-        Ok(RootStep::Halted(halt)) => {
-            tiles[0].record_step_halt(&halt);
+    let dt = match take_local_step(&mut attempt, &guard, candidate, t) {
+        Ok(dt) => dt,
+        Err(halt) => {
+            tiles[0].record_step_halt(halt);
             return None;
         }
     };

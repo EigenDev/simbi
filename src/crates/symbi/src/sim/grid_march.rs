@@ -33,7 +33,7 @@
 // =============================================================================
 use std::ops::ControlFlow;
 
-use crate::sim::driver::{local_timestep, needs_step_snapshot, prof, stage_schedule};
+use crate::sim::driver::{Publication, local_timestep, march_local, needs_step_snapshot, prof, stage_schedule};
 use crate::sim::state::*;
 use crate::sim::substrate_seam::KernelSet;
 use symbi_algebra::OrderedNumeric;
@@ -44,7 +44,7 @@ use symbi_hydro::regime::Regime;
 use symbi_sim::decomp::{HaloTransport, LocalCopy, Schedule, Tallied, refresh_halos, tile_stage};
 use symbi_sim::run_diagnostics::{MarchHalt, RunDiagnostics};
 use symbi_sim::stage::StageArgs;
-use symbi_sim::step_transaction::{RootAttempt, RootStep, take_root_step};
+use symbi_sim::step_transaction::{RootAttempt, take_local_step};
 use symbi_xpu::{ExecutionSpace, MemorySpace, MemoryStorage};
 
 /// why this march leaves `sim` to the hierarchy driver, or `None` where it carries the state
@@ -367,73 +367,37 @@ where
     let axis_rings = sims.iter().any(|sim| !symbi_sim::axis_ring::axis_rings(&sim.store).is_empty());
     // the guard acts of the accepted steps book into this run's scope
     let guard_scope = symbi_sim::guard_ledger::open_scope();
-    let diagnostics = |halt: Option<MarchHalt>| RunDiagnostics { projection: Default::default(), guards: guard_scope.accepted(), halt };
-    macro_rules! seen {
-        () => {{
-            crate::regimes::substrate_gpu::device_sync::<Mem>();
-            let tiles: Vec<&SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>> = sims.iter().map(|sim| &**sim).collect();
-            observe(&tiles)
-        }};
-    }
-    let end = symbi_sim::driver::MarchEnd::at(t_final);
-    let mut observations = symbi_sim::driver::Observations::new(sims[0].iteration, interval);
     let mut previous_cfl = f64::NAN;
-    while let Some(remaining) = end.remaining(sims[0].time, sims[0].iteration) {
+    let advance = |sims: &mut [&mut SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>], remaining: f64| {
         let candidates: Vec<f64> = prof("cfl", || (0..n).map(|tile| symbi_xpu::with_device(devices[tile], || kernels[tile].cfl(&sims[tile].store))).collect());
         let (iter, time, prior) = (sims[0].iteration, sims[0].time, previous_cfl);
-        // the halt of a march that stops on this step: a failed estimate carries the estimate, a
-        // step the transaction ended carries the step
-        let halted = move |dt_cfl: f64, step: Option<symbi_sim::step_transaction::StepHalt>| MarchHalt { iter, time, dt_cfl, dt_prev: prior, step, panic: None };
-        let dt = match local_timestep(candidates, sims[0].max_dt, remaining) {
-            Ok(agreed) => {
-                previous_cfl = agreed.raw;
-                agreed.dt
-            }
-            Err(bad) => {
-                symbi_sim::guard_ledger::step_discard();
-                let _ = seen!();
-                return diagnostics(Some(halted(bad.value, None)));
-            }
-        };
+        let agreed = local_timestep(candidates, sims[0].max_dt, remaining)
+            .map_err(|bad| MarchHalt::invalid_estimate(iter, time, prior, bad.value))?;
+        previous_cfl = agreed.raw;
         let guard = sims[0].retry_guard;
         let mut attempt = GridAttempt { sims: &mut *sims, kernels, schedule, devices, transport, axis_rings, restorable: false };
-        // a panic inside an attempt that holds a restorable entry ends in the transaction, which
-        // restores the entry and reports the step halted. a panic that leaves the transaction
-        // fired where no entry was held: the march halts on the state it fired on, which a
-        // restart refuses, and reports the message. the panic hook has printed it at its site
-        let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| take_root_step(&mut attempt, &guard, dt, time)));
-        match step {
-            Ok(Ok::<_, std::convert::Infallible>(RootStep::Accepted { .. })) => {}
-            Ok(Ok(RootStep::Halted(step))) => {
-                symbi_sim::guard_ledger::step_discard();
-                let _ = seen!();
-                return diagnostics(Some(halted(f64::NAN, Some(step))));
-            }
-            Err(payload) => {
-                symbi_sim::guard_ledger::step_discard();
-                let message = payload
-                    .downcast_ref::<&'static str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "panic with a non-string payload".to_string());
-                let _ = seen!();
-                return diagnostics(Some(MarchHalt { panic: Some(message), ..halted(f64::NAN, None) }));
-            }
-        }
+        // the transaction restores captured attempts. an escaping panic leaves
+        // the current fields available for inspection at the crash observer.
+        let dt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| take_local_step(&mut attempt, &guard, agreed.dt, time)))
+            .map_err(|payload| MarchHalt::panicked(iter, time, prior, &*payload))?
+            .map_err(|step| MarchHalt::from_step(iter, time, prior, step))?;
         for sim in sims.iter_mut() {
-            (sim.time, sim.iteration) = symbi_sim::driver::advance_clock(sim.time, sim.iteration, sim.dt);
+            (sim.time, sim.iteration) = symbi_sim::driver::advance_clock(sim.time, sim.iteration, dt);
         }
         // the registered censuses at the tail of the accepted step, at the state's new clock
         {
             let mut stores: Vec<&mut symbi_sim::state::FieldStore<D, DOF, Mem, Sc>> = sims.iter_mut().map(|sim| &mut sim.store).collect();
             symbi_sim::census::sample_tile_censuses(&mut stores, kernels, devices);
         }
-        if observations.due(sims[0].iteration) {
-            if seen!().is_break() {
-                return diagnostics(None);
-            }
+        Ok(())
+    };
+    let result = march_local(sims, t_final, interval, |sims| (sims[0].time, sims[0].iteration), advance, |sims, event| {
+        if event == Publication::Halt {
+            symbi_sim::guard_ledger::step_discard();
         }
-    }
-    let _ = seen!();
-    diagnostics(None)
+        crate::regimes::substrate_gpu::device_sync::<Mem>();
+        let tiles: Vec<_> = sims.iter().map(|sim| &**sim).collect();
+        observe(&tiles)
+    });
+    RunDiagnostics { projection: Default::default(), guards: guard_scope.accepted(), halt: result.err() }
 }

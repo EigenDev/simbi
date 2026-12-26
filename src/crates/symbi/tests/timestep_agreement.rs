@@ -378,3 +378,126 @@ fn a_rounded_away_cap_stops_each_driver_before_a_step_is_published() {
         assert_eq!((tile.iteration, tile.time), (0, time));
     }
 }
+
+/// a restored clock and a nonzero iteration distinguish the root count from
+/// the number of steps taken since entry. the cap is below the raw estimate.
+const ENTRY: u64 = 11;
+const START: f64 = 0.375;
+const CAP: f64 = 1.0 / 128.0;
+
+fn resumed(cells: usize, offset: usize, lo: BoundaryType, hi: BoundaryType) -> Sim {
+    let mut sim = store(cells, offset, lo, hi, CAP);
+    sim.iteration = ENTRY;
+    sim.time = START;
+    sim
+}
+
+#[test]
+fn interval_and_final_observers_see_the_same_accepted_clocks_on_every_local_route() {
+    let kernels = FixedCfl::uniform(None);
+    let end = START + 3.5 * CAP;
+    let expected = [(ENTRY + 2, START + 2.0 * CAP), (ENTRY + 4, end), (ENTRY + 4, end)];
+    let make = || resumed(16, 0, BoundaryType::Outflow, BoundaryType::Outflow);
+
+    let mut seen = Vec::new();
+    let mut sim = make();
+    symbi::sim::evolve::evolve_with_callback(&mut sim, &kernels, end, 2, |sim| {
+        seen.push((sim.iteration, sim.time));
+    }).unwrap();
+    assert_eq!(seen, expected);
+
+    seen.clear();
+    let mut sim = make();
+    let result = symbi::sim::grid_march::march(&mut sim, &kernels, end, 2, |sim| {
+        seen.push((sim.iteration, sim.time));
+        ControlFlow::Continue(())
+    });
+    assert!(result.halt.is_none());
+    assert_eq!(seen, expected);
+
+    seen.clear();
+    let mut hier = Hierarchy::single(make(), kernels);
+    hier.evolve_with_callback(end, 2, |hier| {
+        let root = &hier.levels[0].state;
+        seen.push((root.iteration, root.time));
+        ControlFlow::Continue(())
+    }).unwrap();
+    assert!(hier.crash.is_none());
+    assert_eq!(seen, expected);
+
+    seen.clear();
+    let mut left = resumed(8, 0, BoundaryType::Outflow, BoundaryType::CoarseFine);
+    let mut right = resumed(8, 8, BoundaryType::CoarseFine, BoundaryType::Outflow);
+    let result = evolve_decomposed(
+        &mut [&mut *left, &mut *right], &[&kernels, &kernels], [2], &[0, 0], Timestepping::Euler,
+        START, end, 2, &LocalCopy, |steps, time, stores| {
+            assert_eq!(stores.len(), 2);
+            for store in stores {
+                assert_eq!((store.iteration, store.time), (ENTRY + steps, time));
+            }
+            seen.push((ENTRY + steps, time));
+            ControlFlow::Continue(())
+        },
+    );
+    assert!(result.halt.is_none());
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn a_failed_estimate_after_an_interval_only_publishes_to_crash_observers() {
+    let kernels = FixedCfl::uniform(Some(ENTRY + 3));
+    let end = START + 5.0 * CAP;
+    let interval = (ENTRY + 2, START + 2.0 * CAP);
+    let failed = (ENTRY + 3, START + 3.0 * CAP);
+    let make = || resumed(16, 0, BoundaryType::Outflow, BoundaryType::Outflow);
+    let mut seen = Vec::new();
+    let mut sim = make();
+    let error = symbi::sim::evolve::evolve_with_callback(&mut sim, &kernels, end, 2, |sim| {
+        seen.push((sim.iteration, sim.time));
+    }).unwrap_err();
+    assert!(error.detail.contains("invalid CFL candidate"));
+    assert_eq!(seen, [interval]);
+    assert_eq!((sim.iteration, sim.time), failed);
+
+    seen.clear();
+    let mut sim = make();
+    let result = symbi::sim::grid_march::march(&mut sim, &kernels, end, 2, |sim| {
+        seen.push((sim.iteration, sim.time));
+        ControlFlow::Continue(())
+    });
+    let halt = result.halt.unwrap();
+    assert_eq!((halt.iter, halt.time), failed);
+    assert!(!halt.restartable() && halt.dt_cfl.is_nan() && halt.panic.is_none());
+    assert_eq!(halt.dt_prev, DT);
+    assert_eq!(seen, [interval, failed]);
+
+    seen.clear();
+    let mut hier = Hierarchy::single(make(), kernels);
+    hier.evolve_with_callback(end, 2, |hier| {
+        let root = &hier.levels[0].state;
+        seen.push((root.iteration, root.time));
+        assert_eq!(hier.crash.is_some(), root.iteration == failed.0);
+        ControlFlow::Continue(())
+    }).unwrap();
+    let crash = hier.crash.unwrap();
+    assert_eq!((crash.iter, crash.time), failed);
+    assert!(!crash.restartable() && crash.dt_cfl.is_nan() && crash.panic.is_none());
+    assert_eq!(crash.dt_prev, DT);
+    assert_eq!(seen, [interval, failed]);
+
+    seen.clear();
+    let mut left = resumed(8, 0, BoundaryType::Outflow, BoundaryType::CoarseFine);
+    let mut right = resumed(8, 8, BoundaryType::CoarseFine, BoundaryType::Outflow);
+    let result = evolve_decomposed(
+        &mut [&mut *left, &mut *right], &[&kernels, &kernels], [2], &[0, 0], Timestepping::Euler,
+        START, end, 2, &LocalCopy, |steps, time, _| {
+            seen.push((ENTRY + steps, time));
+            ControlFlow::Continue(())
+        },
+    );
+    let halt = result.halt.unwrap();
+    assert_eq!((halt.iter, halt.time), failed);
+    assert!(!halt.restartable() && halt.dt_cfl.is_nan() && halt.panic.is_none());
+    assert_eq!(halt.dt_prev, DT);
+    assert_eq!(seen, [interval]);
+}

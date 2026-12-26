@@ -56,7 +56,7 @@ pub fn check_dt(dt: f64, iter: u64, time: f64) -> symbi_xpu::Result<()> {
 pub use symbi_march::timestep::{
     AgreedTimestep, InvalidCandidate, TimestepFailure, agree_timestep, local_timestep,
 };
-pub use symbi_march::{MarchEnd, Observations, advance_clock, advances_clock};
+pub use symbi_march::{MarchEnd, Observations, Publication, advance_clock, advances_clock, march_local};
 
 /// reduce a rejected explicit timestep while preserving a representable clock
 /// increment. rejection is a numerical recovery action, not a state update.

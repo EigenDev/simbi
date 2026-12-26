@@ -181,7 +181,7 @@ fn discard_pending() {
 }
 
 /// the text of a panic payload
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     payload
         .downcast_ref::<&'static str>()
         .map(|s| s.to_string())
@@ -273,6 +273,21 @@ pub fn take_root_step<A: RootAttempt>(
     attempt.set_severe_streak(streak);
     commit_pending();
     Ok(RootStep::Accepted { dt })
+}
+
+/// local attempts have an infallible transport. their callers receive the
+/// accepted duration after retries or the cause that ended the transaction.
+pub fn take_local_step<A: RootAttempt<Error = std::convert::Infallible>>(
+    attempt: &mut A,
+    guard: &RetryGuard,
+    candidate: f64,
+    time: f64,
+) -> Result<f64, StepHalt> {
+    let Ok(step) = take_root_step(attempt, guard, candidate, time);
+    match step {
+        RootStep::Accepted { dt } => Ok(dt),
+        RootStep::Halted(halt) => Err(halt),
+    }
 }
 
 #[cfg(test)]

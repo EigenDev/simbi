@@ -14,11 +14,11 @@
 
 use crate::guard_ledger::GuardTotals;
 use crate::projection_ledger::ProjectionLedger;
+use crate::step_transaction::{StepHalt, panic_message};
 
-/// a march that stopped short of its final time: the root iteration and time its last state
-/// holds, the cfl estimate that failed (non-finite or non-positive; NaN when a root step halted)
-/// and the estimate before it, the root step the retry guard or the timestep floor ended, with
-/// its evidence, and the message of a panic that ended a step outside a contained attempt.
+/// the root clock and estimate history at a halt. a failed estimate records
+/// its raw value. a halted transaction carries the step evidence, with the
+/// failed increment in `dt_cfl` on the decomposed driver and NaN otherwise.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarchHalt {
     pub iter: u64,
@@ -32,6 +32,21 @@ pub struct MarchHalt {
 }
 
 impl MarchHalt {
+    /// a raw candidate failed before a step could start.
+    pub fn invalid_estimate(iter: u64, time: f64, dt_prev: f64, dt_cfl: f64) -> Self {
+        Self { iter, time, dt_cfl, dt_prev, step: None, panic: None }
+    }
+
+    /// a halted transaction leaves its step entry available for restart.
+    pub fn from_step(iter: u64, time: f64, dt_prev: f64, step: StepHalt) -> Self {
+        Self { iter, time, dt_cfl: f64::NAN, dt_prev, step: Some(step), panic: None }
+    }
+
+    /// a panic outside a complete capture leaves a state for inspection.
+    pub fn panicked(iter: u64, time: f64, dt_prev: f64, payload: &(dyn std::any::Any + Send)) -> Self {
+        Self { iter, time, dt_cfl: f64::NAN, dt_prev, step: None, panic: Some(panic_message(payload)) }
+    }
+
     /// whether the state the halt left is the last accepted one, which a restart may resume
     pub fn restartable(&self) -> bool {
         halt_leaves_accepted_state(self.step.as_ref())

@@ -10,7 +10,10 @@
 
 pub mod checkpoint;
 pub mod diagnostics_table;
+mod local;
 pub mod timestep;
+
+pub use local::{Publication, march_local};
 
 /// a root step must reach a later, finite clock after rounding.
 pub fn advances_clock(time: f64, dt: f64) -> bool {
