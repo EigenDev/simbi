@@ -12,7 +12,7 @@ use symbi_ib::{BodyCollection, BodyKind};
 
 use super::carries_bodies;
 use crate::config::Config;
-use crate::diagnostics_table::{BodyRow, DiagnosticsTable};
+use symbi_march::diagnostics_table::{BodyRow, DiagnosticsTable};
 
 /// the body diagnostics table of a run that samples its bodies at a positive cadence, continued
 /// from the file its data directory holds; `None` for every other run, which reads and writes

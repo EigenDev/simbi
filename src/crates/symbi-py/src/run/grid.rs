@@ -16,7 +16,7 @@ use super::{crash_cause, halt_summary, retry_exclusion_of, retry_guard_of, step_
 
 use crate::{attach_configured_censuses, checkpoint, report};
 use crate::checkpoint::{
-    CheckpointCadence, CheckpointOutcome, checkpoint_name, checkpoint_status_tag, checkpoint_tag,
+    checkpoint_cadence, CheckpointOutcome, checkpoint_name, checkpoint_status_tag, checkpoint_tag,
     checkpoint_time_width, checkpoint_write_error, metadata, restart,
 };
 use crate::config::Config;
@@ -101,7 +101,7 @@ where
             prime_tiles(&sims, &kernels, schedule, &devices, &transport).map_err(|e| e.to_string())?;
         }
     }
-    let mut cadence = CheckpointCadence::of(cfg);
+    let mut cadence = checkpoint_cadence(cfg);
     let time_width = checkpoint_time_width(cfg);
     let mut table = Table::new(&if cfg.name.is_empty() { "SIMBI".to_string() } else { format!("SIMBI  -  {}", cfg.name) }, false);
     if let Some(log) = report::log_path(cfg) {
@@ -136,7 +136,7 @@ where
                 return std::ops::ControlFlow::Break(());
             }
             if cadence.due(state[0].time) {
-                let path = checkpoint_name(cfg, &cadence.tag(cfg, time_width, state[0].time, cadence.index));
+                let path = checkpoint_name(cfg, &checkpoint_tag(cfg, cadence.idx_width, time_width, state[0].time, cadence.index));
                 match write(state, &path, &metadata::checkpoint_metadata(cfg, cadence.index)) {
                     Ok(()) => table.post_success(&format!("checkpoint {path}  ({})", checkpoint::fmt_time_msg(cfg, state[0].time))),
                     Err(e) => {

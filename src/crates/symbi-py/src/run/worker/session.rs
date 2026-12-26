@@ -22,7 +22,7 @@ use crate::{
 };
 use crate::bodies::samples;
 use crate::checkpoint::{
-    CheckpointCadence, checkpoint_name, checkpoint_time_width, checkpoint_write_error,
+    checkpoint_cadence, checkpoint_tag, checkpoint_name, checkpoint_time_width, checkpoint_write_error,
     checkpoint_writers, metadata,
 };
 use crate::report::DecomposedReporter;
@@ -354,7 +354,7 @@ where
         None
     });
     // the checkpoint schedule the single grid walks
-    let mut cadence = CheckpointCadence::of(cfg);
+    let mut cadence = checkpoint_cadence(cfg);
     let cp_width = checkpoint_time_width(cfg);
     let crash_mark = std::cell::Cell::new(None);
     let extras_of = |cp_index: u64| metadata::failure_checkpoint_metadata(cfg, cp_index, crash_mark.get());
@@ -451,7 +451,7 @@ where
         // carries them. the prime audit certified the shared faces and nothing has touched a face
         // since
         let opening = checkpoint::publishes_opening_checkpoint(cfg)
-            .then(|| checkpoint_name(cfg, &cadence.tag(cfg, cp_width, cfg.start_time, cfg.checkpoint_index)));
+            .then(|| checkpoint_name(cfg, &checkpoint_tag(cfg, cadence.idx_width, cp_width, cfg.start_time, cfg.checkpoint_index)));
         let mut on_primed = |sh: &[&symbi_sim::state::FieldStore<D, DOF, DefaultMemory, f64>],
                              fabric: &mut Fabric<_>|
          -> Result<(), WorkerError> {
@@ -540,7 +540,7 @@ where
                     return Ok(std::ops::ControlFlow::Continue(()));
                 }
                 if cadence.due(time) {
-                    let tag = cadence.tag(cfg, cp_width, time, cadence.index);
+                    let tag = checkpoint_tag(cfg, cadence.idx_width, cp_width, time, cadence.index);
                     let path = checkpoint_name(cfg, &tag);
                     // the state completed step `iter`, whose exchanges ran under step index iter - 1
                     let io = write(sh, fabric, &path, cadence.index, AuditBasis::AfterStep(iter - 1)).map_err(WorkerError::Checkpoint)?;

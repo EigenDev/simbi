@@ -20,7 +20,7 @@ use super::layout::{boundaries_nd, chart_topology, polar_seam, whole_grid};
 use crate::{attach_configured_censuses, checkpoint, report, tracers};
 use crate::bodies::samples;
 use crate::checkpoint::{
-    CheckpointCadence, CheckpointOutcome, checkpoint_name, checkpoint_status_tag,
+    checkpoint_cadence, checkpoint_tag, CheckpointOutcome, checkpoint_name, checkpoint_status_tag,
     checkpoint_time_width, checkpoint_write_error, metadata,
 };
 use crate::config::Config;
@@ -272,7 +272,7 @@ where
     eprintln!("halo transport: {}", transport.name());
 
     // the checkpoint schedule the single grid walks
-    let mut cadence = CheckpointCadence::of(cfg);
+    let mut cadence = checkpoint_cadence(cfg);
     let cp_width = checkpoint_time_width(cfg);
 
     // body diagnostics at their own cadence (natural units), as on the single grid. the body
@@ -310,7 +310,7 @@ where
     // primitives recovered, physical ghosts filled and cut halos exchanged, as the single
     // grid's opening checkpoint carries them
     let opening = checkpoint::publishes_opening_checkpoint(cfg)
-        .then(|| checkpoint_name(cfg, &cadence.tag(cfg, cp_width, cfg.start_time, cfg.checkpoint_index)));
+        .then(|| checkpoint_name(cfg, &checkpoint_tag(cfg, cadence.idx_width, cp_width, cfg.start_time, cfg.checkpoint_index)));
     let opened: std::cell::Cell<Option<f64>> = std::cell::Cell::new(None);
 
     // the starting clock's sample follows the table, independent of the checkpoint guard above:
@@ -411,7 +411,7 @@ where
                     return std::ops::ControlFlow::Break(());
                 }
                 if cadence.due(time) {
-                    let tag = cadence.tag(cfg, cp_width, time, cadence.index);
+                    let tag = checkpoint_tag(cfg, cadence.idx_width, cp_width, time, cadence.index);
                     let path = checkpoint_name(cfg, &tag);
                     match write_tiles(sh, &path, cadence.index) {
                         Ok(io) => reporter.checkpoint_written(cfg, &path, time, io),

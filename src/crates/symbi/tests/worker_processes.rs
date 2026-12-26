@@ -987,3 +987,32 @@ fn a_viscous_run_matches_one_worker() {
         assert_eq!(global_density(&outcomes), want, "{label}: density differs from one worker under the same viscosity");
     }
 }
+
+/// the first step sets a positive time. on the second agreement every
+/// worker sees a positive cap too small to change that clock.
+#[test]
+fn a_stalled_clock_halts_both_workers_on_the_last_accepted_state() {
+    if in_worker_role() {
+        worker_main();
+    }
+    let test = "a_stalled_clock_halts_both_workers_on_the_last_accepted_state";
+    let arm = even();
+    let cap = f64::MIN_POSITIVE;
+    let outcomes = run_arm(
+        test, "stalled", &arm,
+        &[("W_CAP_DT_STEP", "1".to_string()), ("W_CAP_DT_BITS", cap.to_bits().to_string())],
+    );
+    assert_eq!(outcomes.len(), 2);
+    for (ii, outcome) in outcomes.iter().enumerate() {
+        let report = outcome.report.as_ref().unwrap_or_else(|| panic!("worker {ii}: {}", outcome.stderr));
+        let time = f64::from_bits(report.time);
+        assert!(time > 0.0 && time.is_finite());
+        assert_eq!(time + cap, time, "the positive cap rounds away at the first accepted clock");
+        assert_eq!(report.dts, [report.time]);
+        assert_eq!((report.steps, report.rejections), (1, 0));
+        assert_ne!(outcome.code, Some(0));
+        assert!(outcome.stderr.contains("leaves the clock unchanged"), "worker {ii}: {}", outcome.stderr);
+    }
+    assert_eq!(outcomes[0].report.as_ref().unwrap().time, outcomes[1].report.as_ref().unwrap().time);
+    assert_tiles_match(&outcomes, &reference_after(&arm, 1), "the step before the clock stall");
+}

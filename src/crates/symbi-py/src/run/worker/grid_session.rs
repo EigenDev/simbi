@@ -17,7 +17,7 @@ use super::{DEADLINE, agree_devices, closing_snapshot, end_launch, records, work
 
 use crate::{attach_configured_censuses, checkpoint};
 use crate::checkpoint::{
-    CheckpointCadence, checkpoint_name, checkpoint_time_width, checkpoint_write_error,
+    checkpoint_cadence, checkpoint_tag, checkpoint_name, checkpoint_time_width, checkpoint_write_error,
     checkpoint_writers, metadata, restart,
 };
 use crate::report::DecomposedReporter;
@@ -121,7 +121,7 @@ where
     } else {
         None
     });
-    let mut cadence = CheckpointCadence::of(cfg);
+    let mut cadence = checkpoint_cadence(cfg);
     let cp_width = checkpoint_time_width(cfg);
     let crash_mark = std::cell::Cell::new(None);
     // the last step whose state an audit certified: a second checkpoint of the same step reuses it
@@ -161,7 +161,7 @@ where
     }
     let outcome: Result<(u64, f64, Option<String>), String> = (|| {
         // a fresh start publishes the state the march starts from once the worker has primed it
-        let opening = checkpoint::publishes_opening_checkpoint(cfg).then(|| checkpoint_name(cfg, &cadence.tag(cfg, cp_width, cfg.start_time, cfg.checkpoint_index)));
+        let opening = checkpoint::publishes_opening_checkpoint(cfg).then(|| checkpoint_name(cfg, &checkpoint_tag(cfg, cadence.idx_width, cp_width, cfg.start_time, cfg.checkpoint_index)));
         let mut on_primed = |sh: &[&Store<D, DOF, Sc>], fabric: &mut Fabric<_>| -> Result<(), WorkerError> {
             let Some(path) = opening.as_ref() else {
                 return Ok(());
@@ -193,7 +193,7 @@ where
                 return Ok(std::ops::ControlFlow::Continue(()));
             }
             if cadence.due(time) {
-                let path = checkpoint_name(cfg, &cadence.tag(cfg, cp_width, time, cadence.index));
+                let path = checkpoint_name(cfg, &checkpoint_tag(cfg, cadence.idx_width, cp_width, time, cadence.index));
                 // the state completed step `iter`, whose exchanges ran under step index iter - 1
                 let io = write(sh, fabric, &path, cadence.index, AuditBasis::AfterStep(iter - 1)).map_err(WorkerError::Checkpoint)?;
                 if let Some(r) = reporter.borrow_mut().as_mut() {

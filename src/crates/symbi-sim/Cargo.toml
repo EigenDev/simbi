@@ -10,6 +10,7 @@ cuda = ["gpu", "symbi-xpu/cuda", "symbi-grid/cuda"]
 hip = ["gpu", "symbi-xpu/hip", "symbi-grid/hip"]
 
 [dependencies]
+symbi-march = { path = "../symbi-march" }
 symbi-algebra = { path = "../symbi-algebra" }
 symbi-geometry = { path = "../symbi-geometry" }
 symbi-hydro = { path = "../symbi-hydro" }

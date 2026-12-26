@@ -1330,7 +1330,8 @@ where
         Err(e) => return Err(fail(fabric, e)),
     }
     // the cap bounds the root iteration itself, a resumed run's checkpointed iterations included
-    while report.time < base.t_final && (base.max_steps == 0 || tiles[0].levels[0].state.iteration < base.max_steps) {
+    let end = symbi_sim::driver::MarchEnd { time: base.t_final, max_steps: base.max_steps };
+    while let Some(remaining) = end.remaining(report.time, tiles[0].levels[0].state.iteration) {
         // the entry of this step: the time the march stands at and the steps this launch accepted
         let (t, iter) = (report.time, report.steps);
         // the global timestep: the minimum root cfl over the held hierarchies, then over the
@@ -1349,7 +1350,7 @@ where
             }
         }
         let max_dt = tiles[0].levels[0].state.max_dt;
-        let agreed = symbi_sim::worker::agree_worker_timestep(candidates, max_dt, base.t_final - t, fabric, deadline, &mut timing.collectives)
+        let agreed = symbi_sim::worker::agree_worker_timestep(candidates, max_dt, remaining, fabric, deadline, &mut timing.collectives)
             .map_err(|e| fail(fabric, e))?;
         let site = |index: usize| {
             let (k, ll) = origin[index];

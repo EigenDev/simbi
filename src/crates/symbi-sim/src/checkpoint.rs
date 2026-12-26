@@ -52,10 +52,7 @@ fn motion_axis_scale(geometry: symbi_geometry::Geometry, ax: usize, d: usize, a:
 }
 
 
-pub fn time_at_or_after(time: f64, boundary: f64) -> bool {
-    let tolerance = 32.0 * f64::EPSILON * time.abs().max(boundary.abs());
-    time >= boundary || (time - boundary).abs() <= tolerance
-}
+pub use symbi_march::time_at_or_after;
 
 // =============================================================================
 // Snapshot — the materialized Vec<f64> buffers a write needs to borrow

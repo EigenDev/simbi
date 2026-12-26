@@ -351,8 +351,9 @@ where
 
     // the projection ledger opens its scope on the backend's tile driver, not
     // this standalone single-grid driver; a run here books no ledger evidence.
-    let mut last_cb = sim.iteration;
-    while sim.time < t_final {
+    let end = symbi_sim::driver::MarchEnd::at(t_final);
+    let mut observations = symbi_sim::driver::Observations::new(sim.iteration, interval);
+    while let Some(remaining) = end.remaining(sim.time, sim.iteration) {
         // a recording march states the cfl limits with their labels and folds them as `cfl` does,
         // and evaluates the stage condition of each depleted reservoir beside them
         let (cfl, limits) = match recording.as_ref() {
@@ -372,7 +373,6 @@ where
                 (cfl, Some((candidates, conditions)))
             }
         };
-        let remaining = t_final - sim.time;
         let agreed = match agree_timestep([cfl], sim.max_dt, remaining, Ok::<f64, std::convert::Infallible>) {
             Ok(agreed) => agreed,
             Err(failure) => {
@@ -550,8 +550,7 @@ where
             );
         }
 
-        if sim.iteration - last_cb >= interval {
-            last_cb = sim.iteration;
+        if observations.due(sim.iteration) {
             // the callback reads fields from the host: drain the device queue
             // first (the host-read barrier; no-op on a host backend).
             crate::regimes::substrate_gpu::device_sync::<Mem>();

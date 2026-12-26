@@ -3289,7 +3289,8 @@ where
         // full-grid read of prim on every level, once per step, and sits outside the substage loop:
         // at a small domain / high step count it is a large fraction of the step that per-phase
         // timing inside the substage loop would leave unattributed.
-        let Some(dt) = agree_tiles_dt(std::slice::from_mut(self), None, t_final) else {
+        let remaining = t_final - self.levels[0].state.time;
+        let Some(dt) = agree_tiles_dt(std::slice::from_mut(self), None, remaining) else {
             return;
         };
         let dt = match self.forced_dt_cap {
@@ -7711,7 +7712,7 @@ fn migrate_continuous_to_finest_decomposed<R, const NDIM: usize, const DOF: usiz
 fn agree_tiles_dt<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>(
     tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
     devices: Option<&[i32]>,
-    t_final: f64,
+    remaining: f64,
 ) -> Option<f64>
 where
     R: Regime<f64, NDIM> + Copy,
@@ -7728,7 +7729,7 @@ where
         })
         .collect();
     let root = &tiles[0].levels[0].state;
-    match agree_timestep(raws.iter().copied(), root.max_dt, t_final - root.time, Ok::<f64, std::convert::Infallible>) {
+    match agree_timestep(raws.iter().copied(), root.max_dt, remaining, Ok::<f64, std::convert::Infallible>) {
         Ok(agreed) => {
             for (tile, raw) in tiles.iter_mut().zip(&raws) {
                 tile.prev_dt_cfl = *raw;
@@ -7836,15 +7837,16 @@ where
         exchange_level_halos(tiles, 0, &root_order, counts, devices, transport);
     }
 
-    let mut last_cb = tiles[0].levels[0].state.iteration;
-    while tiles[0].levels[0].state.time < t_final {
+    let end = symbi_sim::driver::MarchEnd::at(t_final);
+    let mut observations = symbi_sim::driver::Observations::new(tiles[0].levels[0].state.iteration, interval);
+    while let Some(remaining) = end.remaining(tiles[0].levels[0].state.time, tiles[0].levels[0].state.iteration) {
         // the agreed timestep: every tile runs the watchdog-screened selection, and the
         // minimum drives the lockstep step. a fatal estimate records the crash on its
         // tile and the march halts on the last computed state below.
         for tile in tiles.iter() {
             tile.assert_cf_order_pairing();
         }
-        let agreed = agree_tiles_dt(tiles, decomp.map(|(devices, _, _)| devices), t_final);
+        let agreed = agree_tiles_dt(tiles, decomp.map(|(devices, _, _)| devices), remaining);
         let dt_crashed = agreed.is_none();
         let gdt = agreed.unwrap_or(f64::INFINITY);
         if !dt_crashed {
@@ -7910,8 +7912,7 @@ where
             return run_diagnostics();
         }
         let it = tiles[0].levels[0].state.iteration;
-        if it.saturating_sub(last_cb) >= interval {
-            last_cb = it;
+        if observations.due(it) {
             drain(decomp);
             // a `Break` from the observer (e.g., a caught signal) stops the march early;
             // the observer has already snapshotted state for restart. drain the queue so

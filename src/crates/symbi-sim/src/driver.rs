@@ -112,11 +112,13 @@ pub fn agree_timestep<E>(
     Ok(AgreedTimestep { dt, raw })
 }
 
+pub use symbi_march::{MarchEnd, Observations, advance_clock, advances_clock};
+
 /// reduce a rejected explicit timestep while preserving a representable clock
 /// increment. rejection is a numerical recovery action, not a state update.
 pub fn retry_timestep(dt: f64, time: f64) -> symbi_xpu::Result<f64> {
     let retry = 0.5 * dt;
-    if !retry.is_finite() || retry <= 0.0 || time + retry == time {
+    if !advances_clock(time, retry) {
         return Err(symbi_xpu::XpuError {
             operation: "evolve",
             code: -1,
@@ -126,11 +128,6 @@ pub fn retry_timestep(dt: f64, time: f64) -> symbi_xpu::Result<f64> {
         });
     }
     Ok(retry)
-}
-
-/// return the simulation clock after one accepted step.
-pub fn advance_clock(time: f64, iteration: u64, dt: f64) -> (f64, u64) {
-    (time + dt, iteration + 1)
 }
 
 /// a multistage SSP scheme needs the step-entry state for later convex blends.

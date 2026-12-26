@@ -2694,6 +2694,7 @@ fn agree_entry_timestep<const D: usize, const DOF: usize, M, Sc, K, L>(
     fabric: &mut Fabric<L>,
     cfg: &WorkerConfig,
     time: f64,
+    remaining: f64,
     iter: u64,
     collectives: &mut Duration,
 ) -> Result<Result<f64, String>, WorkerError>
@@ -2709,7 +2710,7 @@ where
             if kk == 0 && cfg.injection.invalid_cfl_at == Some(iter) { f64::NAN } else { candidate }
         })
         .collect();
-    let agreed = agree_worker_timestep(candidates, stores[0].max_dt, cfg.t_final - time, fabric, cfg.deadline, collectives).map_err(|e| fail(fabric, e))?;
+    let agreed = agree_worker_timestep(candidates, stores[0].max_dt, remaining, fabric, cfg.deadline, collectives).map_err(|e| fail(fabric, e))?;
     Ok(entry_timestep(agreed, iter, time, &cfg.injection, |index| format!("tile {:?}", tiles[index])))
 }
 
@@ -3202,14 +3203,15 @@ where
     };
     let mut tile_run = None;
     // the cap bounds the root iteration itself, a resumed run's checkpointed iterations included
-    while report.time < cfg.t_final && (cfg.max_steps == 0 || stores[0].iteration < cfg.max_steps) {
+    let end = symbi_march::MarchEnd { time: cfg.t_final, max_steps: cfg.max_steps };
+    while let Some(remaining) = end.remaining(report.time, stores[0].iteration) {
         // the entry of this step: the time the march stands at and the steps this launch accepted
         let (t, iter) = (report.time, report.steps);
         // the timestep: every tile's candidate judged before the fold, the fabric minimum over
         // the workers consumed as the coordinator's bits, then the final-time clamp and the cap
         let entered = {
             let sh = shared!();
-            agree_entry_timestep(tiles, &sh, kernels, devices, fabric, cfg, t, iter, &mut timing.collectives)?
+            agree_entry_timestep(tiles, &sh, kernels, devices, fabric, cfg, t, remaining, iter, &mut timing.collectives)?
         };
         let Some(dt) = entered_timestep(entered, &mut report) else { break };
         // homologous mesh motion: each stage's dispatches bind the geometry and grid-velocity
@@ -3694,14 +3696,15 @@ where
         agree_retry_guard(&sh, fabric, deadline).map_err(|e| fail(fabric, e))?;
     }
     let mut tile_run = None;
-    while report.time < cfg.t_final && (cfg.max_steps == 0 || stores[0].iteration < cfg.max_steps) {
+    let end = symbi_march::MarchEnd { time: cfg.t_final, max_steps: cfg.max_steps };
+    while let Some(remaining) = end.remaining(report.time, stores[0].iteration) {
         // the entry of this step: the time the march stands at and the steps this launch accepted
         let (t, iter) = (report.time, report.steps);
         // the timestep: every tile's candidate judged before the fold, the fabric minimum over
         // the workers consumed as the coordinator's bits, then the final-time clamp and the cap
         let entered = {
             let sh = shared!();
-            agree_entry_timestep(tiles, &sh, kernels, devices, fabric, cfg, t, iter, &mut timing.collectives)?
+            agree_entry_timestep(tiles, &sh, kernels, devices, fabric, cfg, t, remaining, iter, &mut timing.collectives)?
         };
         let Some(dt) = entered_timestep(entered, &mut report) else { break };
         let guard = stores[0].retry_guard;

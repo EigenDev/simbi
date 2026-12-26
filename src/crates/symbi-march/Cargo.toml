@@ -1,0 +1,8 @@
+[package]
+name = "symbi-march"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true

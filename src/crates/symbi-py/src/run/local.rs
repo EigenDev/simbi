@@ -23,7 +23,7 @@ use super::{
 use crate::{checkpoint, device_stats, report, tracers};
 use crate::bodies::samples;
 use crate::checkpoint::{
-    CheckpointCadence, CheckpointOutcome, checkpoint_name, checkpoint_status_tag, checkpoint_tag,
+    checkpoint_cadence, CheckpointOutcome, checkpoint_name, checkpoint_status_tag, checkpoint_tag,
     checkpoint_time_width, metadata,
 };
 use crate::config::Config;
@@ -99,7 +99,7 @@ where
     // orbital `time_unit` means "every 0.1 orbits". default time_unit = 1.0 keeps
     // the cadence in code units, unchanged for ordinary runs.
     // the checkpoint schedule: log or linear, a restart skipping the boundaries already behind it
-    let mut cadence = CheckpointCadence::of(cfg);
+    let mut cadence = checkpoint_cadence(cfg);
     let cp_idx_width = cadence.idx_width;
 
     // the live monitor. dynamic mode self-detects a tty (clearing redraw on a
@@ -295,7 +295,7 @@ where
             let states: Vec<&_> = h.levels.iter().map(|l| &l.state).collect();
             let path = checkpoint_name(
                 cfg,
-                &cadence.tag(cfg, cp_width, time, cadence.index),
+                &checkpoint_tag(cfg, cadence.idx_width, cp_width, time, cadence.index),
             );
             let t_io = std::time::Instant::now();
             let res =
@@ -363,7 +363,7 @@ where
             let states: Vec<&_> = h.levels.iter().map(|l| &l.state).collect();
             let path = checkpoint_name(
                 cfg,
-                &cadence.tag(cfg, cp_width, time, cadence.index),
+                &checkpoint_tag(cfg, cadence.idx_width, cp_width, time, cadence.index),
             );
             let t_io = std::time::Instant::now();
             let res = symbi_sim::driver::prof("checkpoint_io", || {

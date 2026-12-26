@@ -1,6 +1,6 @@
 # The symbi workspace
 
-The Rust code is split into twenty-eight crates. This page is a guide to what's
+The Rust code is split into twenty-nine crates. This page is a guide to what's
 where and how the pieces fit together.
 
 ## Where to begin
@@ -103,6 +103,7 @@ compilation. The kernels generated at build time use the same machinery.
 | --- | --- |
 | `symbi-admission` | Admission rules of a configured run, stated over plain values. No dependencies. |
 | `symbi-seed` | Placement of generated initial values on cells, faces, and the tiles a worker holds. No dependencies. |
+| `symbi-march` | Root clock, stopping conditions, observation cadence, checkpoint schedule and body diagnostics tables. No dependencies. |
 | `symbi-launch` | Worker placement, refinement plans, transfer IDs and the connection handshake for a distributed run. Depends on `symbi-sim` and `symbi-fabric`. |
 | `symbi-fabric` | Process-to-process transport beneath a decomposed run. No dependencies. |
 | `symbi-sim` | Simulation state, shared stepping routines, and checkpoints. |

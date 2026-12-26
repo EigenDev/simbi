@@ -139,7 +139,8 @@ impl<E, F: FnMut(AttemptOp) -> Result<AttemptReply, E>> RootAttempt for ScopedAt
 pub enum StepHalt {
     /// the retry guard ended it: a rejection past the limit or a sustained reduction
     Guard(RetryGuardFailure),
-    /// the rejected timestep halved can no longer advance the clock
+    /// the first candidate or a retry cannot advance the clock. `dt` holds
+    /// the first candidate or the rejected step before halving, respectively.
     Timestep { dt: f64, detail: String },
     /// the attempt panicked: a failure no replay at this step resolves, with the panic message
     Unrecoverable { detail: String },
@@ -211,6 +212,14 @@ pub fn take_root_step<A: RootAttempt>(
     candidate: f64,
     time: f64,
 ) -> Result<RootStep, A::Error> {
+    if !crate::driver::advances_clock(time, candidate) {
+        let detail = if time + candidate == time {
+            format!("evolve: the step {candidate:e} at time {time:e} leaves the clock unchanged")
+        } else {
+            format!("evolve: the step {candidate:e} at time {time:e} requires a later finite clock")
+        };
+        return Ok(RootStep::Halted(StepHalt::Timestep { dt: candidate, detail }));
+    }
     let mut ledger = RetryLedger::new(candidate);
     let mut dt = candidate;
     let restorable = attempt.rejectable() || guard.refuses_unreduced_steps();
@@ -474,14 +483,60 @@ mod tests {
     }
 
     #[test]
+    fn an_unrepresentable_first_step_halts_before_capture() {
+        let scope = guard_ledger::open_scope();
+        for dt in [1.0e-20, f64::EPSILON / 2.0] {
+            let time = 1.0;
+            assert_eq!(time + dt, time, "the step rounds back to the entry clock");
+            for rejected in [vec![], vec![1]] {
+                let mut march = Scripted::new(rejected);
+                march.streak = 3;
+                let step = take_root_step(&mut march, &RetryGuard::default(), dt, time).unwrap();
+                let RootStep::Halted(StepHalt::Timestep { dt: stopped, detail }) = step else {
+                    panic!("an unrepresentable step reached the attempt: {step:?}")
+                };
+                assert_eq!(stopped, dt);
+                assert!(detail.contains("leaves the clock unchanged"), "{detail}");
+                assert!(march.log.is_empty(), "{:?}", march.log);
+                assert_eq!((march.attempts, march.state, march.streak), (0, 0, 3));
+            }
+        }
+        assert_eq!(scope.accepted().troubled_cells.total, 0);
+    }
+
+    #[test]
+    fn invalid_candidates_and_overflow_halt_at_entry() {
+        for (time, dt) in [(1.0, -1.0), (1.0, 0.0), (1.0, f64::INFINITY), (1.0, f64::NAN), (f64::MAX, f64::MAX)] {
+            let mut march = Scripted::new(vec![]);
+            let step = take_root_step(&mut march, &RetryGuard::default(), dt, time).unwrap();
+            assert!(matches!(step, RootStep::Halted(StepHalt::Timestep { .. })));
+            assert!(march.log.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_ulp_of_the_entry_clock_is_an_admissible_step() {
+        let _scope = guard_ledger::open_scope();
+        let mut march = Scripted::new(vec![]);
+        let dt = f64::EPSILON;
+        assert_eq!(1.0 + dt, 1.0_f64.next_up());
+        let step = take_root_step(&mut march, &RetryGuard::default(), dt, 1.0).unwrap();
+        assert_eq!(step, RootStep::Accepted { dt });
+        assert_eq!((march.attempts, march.state), (1, 1));
+    }
+
+    #[test]
     fn a_timestep_that_can_no_longer_advance_time_restores_the_entry_and_halts() {
         let scope = guard_ledger::open_scope();
         let mut march = Scripted::new(vec![1]);
-        let step = take_root_step(&mut march, &RetryGuard::default(), 1.0e-20, 1.0).unwrap();
+        let candidate = f64::EPSILON;
+        assert!(1.0 + candidate > 1.0, "the first attempt can advance");
+        assert_eq!(1.0 + 0.5 * candidate, 1.0, "only the retry rounds back");
+        let step = take_root_step(&mut march, &RetryGuard::default(), candidate, 1.0).unwrap();
         let RootStep::Halted(StepHalt::Timestep { dt, .. }) = step else {
             panic!("the vanishing retry ran: {step:?}")
         };
-        assert_eq!(dt, 1.0e-20);
+        assert_eq!(dt, candidate);
         assert_eq!(march.state, 0);
         assert_eq!(march.attempts, 1);
         assert_eq!(scope.accepted().troubled_cells.total, 0);

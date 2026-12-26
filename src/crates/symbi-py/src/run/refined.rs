@@ -19,7 +19,7 @@ use super::{
 use crate::{LaunchFault, attach_configured_censuses, checkpoint, report};
 use crate::bodies::samples;
 use crate::checkpoint::{
-    CheckpointCadence, CheckpointOutcome, checkpoint_name, checkpoint_status_tag,
+    checkpoint_cadence, checkpoint_tag, CheckpointOutcome, checkpoint_name, checkpoint_status_tag,
     checkpoint_time_width, checkpoint_write_error, metadata,
 };
 use crate::config::Config;
@@ -122,7 +122,7 @@ where
     let transport = symbi::sim::decomp::LocalCopy;
 
     // the checkpoint schedule the single grid walks
-    let mut cadence = CheckpointCadence::of(cfg);
+    let mut cadence = checkpoint_cadence(cfg);
     let cp_width = checkpoint_time_width(cfg);
     // body diagnostics at their own cadence, from the finest bodies, as the single hierarchy
     // records them: every tile's finest bodies carry the cross-tile-summed reaction. a table from
@@ -296,7 +296,7 @@ where
     // t=start initial condition. every device finishes its seeding before the staging reads.
     if checkpoint::publishes_opening_checkpoint(cfg) {
         symbi::sim::decomp::drain_devices::<Mem>(&devices);
-        let tag = cadence.tag(cfg, cp_width, cfg.start_time, cfg.checkpoint_index);
+        let tag = checkpoint_tag(cfg, cadence.idx_width, cp_width, cfg.start_time, cfg.checkpoint_index);
         let path = checkpoint_name(cfg, &tag);
         match write_cp(&tiles, &path, cfg.checkpoint_index, None) {
             Ok(io) => reporter.checkpoint_written(cfg, &path, cfg.start_time, io),
@@ -348,7 +348,7 @@ where
                 return std::ops::ControlFlow::Break(());
             }
             if cadence.due(time) {
-                let tag = cadence.tag(cfg, cp_width, time, cadence.index);
+                let tag = checkpoint_tag(cfg, cadence.idx_width, cp_width, time, cadence.index);
                 let path = checkpoint_name(cfg, &tag);
                 match write_cp(tiles, &path, cadence.index, None) {
                     Ok(io) => reporter.checkpoint_written(cfg, &path, time, io),

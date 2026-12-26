@@ -22,7 +22,7 @@ use crate::{
 };
 use crate::bodies::samples;
 use crate::checkpoint::{
-    CheckpointCadence, checkpoint_name, checkpoint_time_width, checkpoint_writers, metadata,
+    checkpoint_cadence, checkpoint_tag, checkpoint_name, checkpoint_time_width, checkpoint_writers, metadata,
 };
 use crate::config::Config;
 use crate::report::DecomposedReporter;
@@ -513,7 +513,7 @@ where
     // its accepted root steps from zero, and each advances the root iteration by one
     let start_iteration = tiles[0].levels[0].state.iteration;
     // the checkpoint schedule the single grid walks
-    let mut cadence = CheckpointCadence::of(cfg);
+    let mut cadence = checkpoint_cadence(cfg);
     let cp_width = checkpoint_time_width(cfg);
     // the last accepted step whose state an audit certified: the final checkpoint after a cadence
     // write of the same step reuses that certification, its audit epoch being spent
@@ -560,7 +560,7 @@ where
     let outcome = evolve_refined_worker(&mut tiles, &held, &plans, &LocalCopy, &mut fabric, &refined_cfg, seed_target, on_seeded, |accepted, time, tiles, fabric| {
         if accepted == 0 {
             if write_initial {
-                let tag = cadence.tag(cfg, cp_width, cfg.start_time, cfg.checkpoint_index);
+                let tag = checkpoint_tag(cfg, cadence.idx_width, cp_width, cfg.start_time, cfg.checkpoint_index);
                 let path = checkpoint_name(cfg, &tag);
                 write(tiles, fabric, &path, cfg.checkpoint_index, 0)?;
                 if let Some(r) = reporter.as_mut() {
@@ -581,7 +581,7 @@ where
             return Ok(std::ops::ControlFlow::Continue(()));
         }
         if cadence.due(time) {
-            let tag = cadence.tag(cfg, cp_width, time, cadence.index);
+            let tag = checkpoint_tag(cfg, cadence.idx_width, cp_width, time, cadence.index);
             let path = checkpoint_name(cfg, &tag);
             write(tiles, fabric, &path, cadence.index, accepted)?;
             if let Some(r) = reporter.as_mut() {

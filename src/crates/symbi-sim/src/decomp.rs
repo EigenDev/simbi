@@ -3726,14 +3726,15 @@ where
 
     let mut t = start_time;
     let mut iter: u64 = 0;
-    let mut last_cb: u64 = 0;
-    'march: while t < t_final {
+    let end = symbi_march::MarchEnd::at(t_final);
+    let mut observations = symbi_march::Observations::new(iter, interval);
+    'march: while let Some(remaining) = end.remaining(t, iter) {
         // global dt = min over tiles' cfl, clamped so the last step lands exactly on t_final.
         let dt = {
             let sh = shared!();
             let candidates: Vec<f64> =
                 crate::driver::prof("cfl", || (0..n).map(|i| symbi_xpu::with_device(devices[i], || kernels[i].cfl(sh[i]))).collect());
-            match crate::driver::agree_timestep(candidates.into_iter(), sh[0].max_dt, t_final - t, Ok::<f64, std::convert::Infallible>) {
+            match crate::driver::agree_timestep(candidates.into_iter(), sh[0].max_dt, remaining, Ok::<f64, std::convert::Infallible>) {
                 Ok(agreed) => {
                     dt_prev = agreed.raw;
                     agreed.dt
@@ -3776,7 +3777,9 @@ where
             Ok::<_, std::convert::Infallible>(crate::step_transaction::RootStep::Accepted { dt }) => dt,
             Ok(crate::step_transaction::RootStep::Halted(step)) => {
                 let dt_cfl = match &step {
-                    crate::step_transaction::StepHalt::Timestep { dt, .. } => 0.5 * dt,
+                    crate::step_transaction::StepHalt::Timestep { dt, .. } => {
+                        if crate::driver::advances_clock(t, *dt) { 0.5 * dt } else { *dt }
+                    }
                     crate::step_transaction::StepHalt::Guard(_) | crate::step_transaction::StepHalt::Unrecoverable { .. } => f64::NAN,
                 };
                 halt = Some(crate::run_diagnostics::MarchHalt { iter: stores[0].iteration, time: t, dt_cfl, dt_prev, step: Some(step), panic: None });
@@ -3884,8 +3887,7 @@ where
             eprintln!("SYMBI_TRACE_DT iter={iter} t={t:.6e} dt={dt:.6e}");
         }
         (t, iter) = crate::driver::advance_clock(t, iter, dt);
-        if iter - last_cb >= interval {
-            last_cb = iter;
+        if observations.due(iter) {
             drain_devices::<M>(devices);
             let sh = shared!();
             if on_checkpoint(iter, t, &sh).is_break() {

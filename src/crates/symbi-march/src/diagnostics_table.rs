@@ -26,11 +26,11 @@
 //  }
 // =============================================================================
 
-use symbi_sim::checkpoint::time_at_or_after;
+use crate::time_at_or_after;
 
 /// one body's values in a sample, in the header's column order after `time body`: position,
 /// velocity, force and torque by component, the mass, the accreted mass and the accretion rate
-pub(crate) type BodyRow = [f64; 15];
+pub type BodyRow = [f64; 15];
 
 /// the schema declaration: readers take the column names from this line
 const HEADER: &str = "# time body x y z vx vy vz fx fy fz torque_x torque_y torque_z mass accreted_mass accretion_rate";
@@ -101,7 +101,7 @@ fn first_boundary_after(time: f64, interval: f64) -> f64 {
 /// the table one run appends to: its file, its cadence, the next boundary a step has to reach,
 /// and whether the sample of the starting clock is this run's to write
 #[derive(Debug)]
-pub(crate) struct DiagnosticsTable {
+pub struct DiagnosticsTable {
     path: String,
     interval: f64,
     next: f64,
@@ -116,7 +116,7 @@ impl DiagnosticsTable {
     /// cursor stood on after that step, so a stamp rounded above the clock leaves the boundary
     /// between them to be sampled. a tail beyond the starting clock is a later history: appending
     /// would interleave two timelines, and trimming the file is the caller's decision to state.
-    pub(crate) fn open(path: String, interval: f64, start_time: f64) -> Result<Self, String> {
+    pub fn open(path: String, interval: f64, start_time: f64) -> Result<Self, String> {
         let owes_start_sample = match tail_against(last_sample_time(&path), start_time) {
             Tail::Absent | Tail::Earlier => true,
             Tail::AtStart => false,
@@ -135,19 +135,19 @@ impl DiagnosticsTable {
         })
     }
 
-    pub(crate) fn path(&self) -> &str {
+    pub fn path(&self) -> &str {
         &self.path
     }
 
     /// whether the sample of the starting clock is this run's to write
-    pub(crate) fn owes_start_sample(&self) -> bool {
+    pub fn owes_start_sample(&self) -> bool {
         self.owes_start_sample
     }
 
     /// advance the cadence cursor past every boundary at or before `time`, reporting whether a
     /// sample is due. one call per step collapses a step that spans many intervals to a single
     /// sample stamped at `time`, so the table's sample times increase strictly.
-    pub(crate) fn due(&mut self, time: f64) -> bool {
+    pub fn due(&mut self, time: f64) -> bool {
         if !time_at_or_after(time, self.next) {
             return false;
         }
@@ -159,7 +159,7 @@ impl DiagnosticsTable {
 
     /// append one sample at `time`: a row for every body, in body order, under the header a new
     /// file opens with
-    pub(crate) fn append(&self, time: f64, bodies: &[BodyRow]) -> std::io::Result<()> {
+    pub fn append(&self, time: f64, bodies: &[BodyRow]) -> std::io::Result<()> {
         use std::io::Write;
         let fresh = !std::path::Path::new(&self.path).exists();
         let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&self.path)?;

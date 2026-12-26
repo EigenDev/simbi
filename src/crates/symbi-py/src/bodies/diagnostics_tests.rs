@@ -14,7 +14,7 @@ use super::admission::validate_porous_body_overlaps;
 use super::samples::body_rows;
 use super::{build_bodies, build_body_shapes};
 use crate::config::{BinaryCfg, BodyParams};
-use crate::diagnostics_table::DiagnosticsTable;
+use symbi_march::diagnostics_table::DiagnosticsTable;
 
 fn porous_body(x: f64) -> BodyParams {
     BodyParams {

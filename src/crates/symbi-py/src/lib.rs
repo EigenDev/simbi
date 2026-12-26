@@ -22,7 +22,6 @@ mod afterglow;
 mod bodies;
 mod checkpoint;
 mod config;
-mod diagnostics_table;
 mod digest;
 mod kernels;
 mod parse;

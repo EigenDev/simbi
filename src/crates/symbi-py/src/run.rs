@@ -102,7 +102,7 @@ fn crash_cause(dt_cfl: f64, panic: Option<&str>, step: Option<&symbi_sim::step_t
 /// `max_steps` bounds the root iteration itself, a resumed run's checkpointed iterations included,
 /// so a run resumed at or past the cap takes no step; zero leaves the march unbounded.
 fn step_cap_reached(cfg: &Config, iteration: u64) -> bool {
-    cfg.max_steps > 0 && iteration >= cfg.max_steps
+    symbi_march::MarchEnd { time: cfg.t_final, max_steps: cfg.max_steps }.step_cap_reached(iteration)
 }
 
 /// pin a state's clock to the run's start time and give it the user timestep clamp. the march

@@ -21,6 +21,7 @@ hip = ["gpu", "symbi/hip"]
 symbi-admission = { path = "../symbi-admission" }
 symbi = { path = "../symbi" }
 symbi-launch = { path = "../symbi-launch" }
+symbi-march = { path = "../symbi-march" }
 symbi-seed = { path = "../symbi-seed" }
 symbi-sim = { path = "../symbi-sim" }
 symbi-fabric = { path = "../symbi-fabric" }

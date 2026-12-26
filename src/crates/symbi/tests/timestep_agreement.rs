@@ -304,3 +304,77 @@ fn the_standalone_driver_steps_at_the_user_cap() {
     symbi::sim::evolve::evolve(&mut sim, &FixedCfl::uniform(None), 0.02).expect("the capped run completes");
     assert_eq!(sim.iteration, 5, "the run stepped at {} per step", sim.time / sim.iteration as f64);
 }
+
+/// at time one a half-ulp user cap rounds back to one. the mock supplies a
+/// valid, larger cfl candidate and becomes invalid after one step to bound a
+/// regression that accepts the stalled clock.
+#[test]
+fn a_rounded_away_cap_stops_each_driver_before_a_step_is_published() {
+    let time = 1.0_f64;
+    let end = time.next_up();
+    let cap = f64::EPSILON / 2.0;
+    assert!(time + DT > end);
+    assert_eq!(time + cap, time);
+    let kernels = FixedCfl::uniform(Some(1));
+    let make = || {
+        let mut sim = store(16, 0, BoundaryType::Outflow, BoundaryType::Outflow, cap);
+        sim.time = time;
+        sim
+    };
+    let mut sim = make();
+    let error = symbi::sim::evolve::evolve(&mut sim, &kernels, end).unwrap_err();
+    assert!(error.detail.contains("leaves the clock unchanged"), "{error:?}");
+    assert_eq!((sim.iteration, sim.time), (0, time));
+
+    let mut sim = make();
+    let mut record = symbi_sim::timestep_record::TimestepRecord::default();
+    let error = symbi::sim::evolve::evolve_recorded(
+        &mut sim,
+        &kernels,
+        end,
+        &symbi_sim::timestep_record::NoDepletion,
+        &mut record,
+    ).unwrap_err();
+    assert!(error.detail.contains("leaves the clock unchanged"), "{error:?}");
+    assert_eq!((record.steps(), sim.iteration, sim.time), (0, 0, time));
+
+    let mut sim = make();
+    let mut seen = Vec::new();
+    let outcome = symbi::sim::grid_march::march(&mut sim, &kernels, end, 1, |sim| {
+        seen.push((sim.iteration, sim.time));
+        ControlFlow::Continue(())
+    });
+    let halt = outcome.halt.expect("the grid march must report the stalled step");
+    assert!(halt.restartable());
+    assert!(halt.step.unwrap().detail().contains("leaves the clock unchanged"));
+    assert_eq!(seen, [(0, time)]);
+
+    let mut hier = Hierarchy::single(make(), kernels);
+    let mut seen = Vec::new();
+    hier.evolve_with_callback(end, 1, |hier| {
+        let root = &hier.levels[0].state;
+        seen.push((root.iteration, root.time));
+        ControlFlow::Continue(())
+    }).unwrap();
+    let crash = hier.crash.expect("the hierarchy must report the stalled step");
+    assert!(crash.restartable());
+    assert!(crash.halt.unwrap().detail().contains("leaves the clock unchanged"));
+    assert_eq!(seen, [(0, time)]);
+
+    let mut left = store(8, 0, BoundaryType::Outflow, BoundaryType::CoarseFine, cap);
+    let mut right = store(8, 8, BoundaryType::CoarseFine, BoundaryType::Outflow, cap);
+    left.time = time;
+    right.time = time;
+    let mut stores = [&mut *left, &mut *right];
+    let outcome = evolve_decomposed(
+        &mut stores, &[&kernels, &kernels], [2], &[0, 0], Timestepping::Euler,
+        time, end, 1, &LocalCopy, |_, _, _| panic!("a stalled tile step reached the observer"),
+    );
+    let halt = outcome.halt.expect("the tiled march must report the stalled step");
+    assert!(halt.restartable());
+    assert_eq!(halt.dt_cfl, cap);
+    assert!(halt.step.unwrap().detail().contains("leaves the clock unchanged"));
+    for tile in stores {
+        assert_eq!((tile.iteration, tile.time), (0, time));
+    }
+}

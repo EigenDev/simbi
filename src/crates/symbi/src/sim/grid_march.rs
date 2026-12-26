@@ -375,15 +375,16 @@ where
             observe(&tiles)
         }};
     }
-    let mut last_observed = sims[0].iteration;
+    let end = symbi_sim::driver::MarchEnd::at(t_final);
+    let mut observations = symbi_sim::driver::Observations::new(sims[0].iteration, interval);
     let mut previous_cfl = f64::NAN;
-    while sims[0].time < t_final {
+    while let Some(remaining) = end.remaining(sims[0].time, sims[0].iteration) {
         let candidates: Vec<f64> = prof("cfl", || (0..n).map(|tile| symbi_xpu::with_device(devices[tile], || kernels[tile].cfl(&sims[tile].store))).collect());
         let (iter, time, prior) = (sims[0].iteration, sims[0].time, previous_cfl);
         // the halt of a march that stops on this step: a failed estimate carries the estimate, a
         // step the transaction ended carries the step
         let halted = move |dt_cfl: f64, step: Option<symbi_sim::step_transaction::StepHalt>| MarchHalt { iter, time, dt_cfl, dt_prev: prior, step, panic: None };
-        let dt = match agree_timestep(candidates, sims[0].max_dt, t_final - time, Ok::<f64, std::convert::Infallible>) {
+        let dt = match agree_timestep(candidates, sims[0].max_dt, remaining, Ok::<f64, std::convert::Infallible>) {
             Ok(agreed) => {
                 previous_cfl = agreed.raw;
                 agreed.dt
@@ -428,8 +429,7 @@ where
             let mut stores: Vec<&mut symbi_sim::state::FieldStore<D, DOF, Mem, Sc>> = sims.iter_mut().map(|sim| &mut sim.store).collect();
             symbi_sim::census::sample_tile_censuses(&mut stores, kernels, devices);
         }
-        if sims[0].iteration.saturating_sub(last_observed) >= interval {
-            last_observed = sims[0].iteration;
+        if observations.due(sims[0].iteration) {
             if seen!().is_break() {
                 return diagnostics(None);
             }
