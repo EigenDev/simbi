@@ -4,12 +4,18 @@ Stream plot component for visualization.
 This component is a simple renderer. It expects to be given
 a list of two 2D FieldData objects (U, V) and will render them
 as a stream plot.
+
+The lines are the field lines of the in-plane vector (U, V) of one
+checkpoint: the integral curves of that instantaneous field, for a
+velocity and a magnetic field alike. A movie redraws them from the
+field of each checkpoint.
 """
 
 from typing import List, Optional, Tuple
 
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
+from matplotlib.patches import Patch
 from matplotlib.streamplot import StreamplotSet
 from pydantic import ValidationInfo, field_validator
 
@@ -45,6 +51,8 @@ class StreamPlotComponent(Component):
     def __init__(self, props: StreamPlotProps):
         self.props = props
         self._streamplot: Optional[StreamplotSet] = None
+        # the arrowhead patches of the streamlines on the axes
+        self._arrowheads: list[Patch] = []
         self._initialized: bool = False
 
     def initialize(self, fig: Figure, ax: Axes) -> None:
@@ -76,8 +84,14 @@ class StreamPlotComponent(Component):
             raise ValueError("StreamPlotComponent fields must be 2D.")
 
         # streamplot needs 1D coordinate arrays.
-        # the pipeline provides pcolormesh-style "edge" coordinates
-        x, y = u_field.domain
+        # the pipeline provides pcolormesh-style "edge" coordinates, stored
+        # slow axis first: on a cartesian chart the domain is (y edges, x
+        # edges) and the values have shape (ny, nx). a polar chart reads the
+        # domain in stored order.
+        if self.ax.name == "polar":
+            x, y = u_field.domain
+        else:
+            y, x = u_field.domain
         u_values, v_values = u_field.values, v_field.values
 
         # matplotlib convention: U and V are (N, M) with x of length M and y of length N
@@ -103,6 +117,7 @@ class StreamPlotComponent(Component):
         x = 0.5 * (x[1:] + x[:-1])
         y = 0.5 * (y[1:] + y[:-1])
 
+        patches_before = set(self.ax.patches)
         self._streamplot = self.ax.streamplot(
             x,
             y,
@@ -115,6 +130,11 @@ class StreamPlotComponent(Component):
             arrowsize=self.props.arrowsize,
         )
         self._streamplot.lines.set_alpha(self.props.alpha)
+        # matplotlib adds each arrowhead to the axes as a patch of its own;
+        # the collection it returns in `arrows` stays off the axes
+        self._arrowheads = [
+            patch for patch in self.ax.patches if patch not in patches_before
+        ]
 
         return RenderResult(
             artists={"streamplot": self._streamplot},
@@ -122,14 +142,11 @@ class StreamPlotComponent(Component):
         )
 
     def cleanup(self) -> None:
+        """remove the streamlines and their arrowheads from the axes."""
         if self._streamplot:
-            # streamplot returns a composite object
-            # remove its lines
-            if hasattr(self._streamplot, "lines") and self._streamplot.lines:
-                self.ax.collections.remove(self._streamplot.lines)
-
-            # and its arrows (if they exist)
-            if hasattr(self._streamplot, "arrows") and self._streamplot.arrows:
-                self._streamplot.arrows.remove()
+            self._streamplot.lines.remove()
+        for patch in self._arrowheads:
+            patch.remove()
 
         self._streamplot = None
+        self._arrowheads = []

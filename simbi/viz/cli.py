@@ -176,8 +176,10 @@ def setup_parser(parser: argparse.ArgumentParser) -> None:
         "--norm",
         default=None,
         metavar="VALUE|max|min",
-        help="normalize each field by: a number (e.g., 5e-7), or 'max'/'min' (the field's own "
-        "extremum). for M&DZ-style 'relative to max initial value', pass that number.",
+        help="normalize each scalar field by: a number (e.g., 5e-7), or 'max'/'min' (the field's own "
+        "extremum). for M&DZ-style 'relative to max initial value', pass that number. "
+        "a --vector-fields overlay stays in the units of the checkpoint under every "
+        "choice, a number included; size its arrows with --props quiver.scale=VALUE.",
     )
 
     # =========================================================================
@@ -301,7 +303,8 @@ def setup_parser(parser: argparse.ArgumentParser) -> None:
         "--vector-fields",
         nargs="+",
         default=None,
-        help="vector field components (e.g., v1 v2)",
+        help="the two in-plane components of a vector overlay, in the units of the "
+        "checkpoint (e.g., v1 v2 for the velocity or b1 b2 for the magnetic field)",
     )
     parser.add_argument(
         "--vector-type",

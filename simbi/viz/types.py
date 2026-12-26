@@ -197,6 +197,9 @@ class PlotData(BaseModel):
         fields: what gets drawn: fields on a mesh, or the PolygonData a level
                 hierarchy composes to when a single quadmesh cannot hold cells
                 of two different sizes
+        vectors: the (vi, vj) mesh fields a vector overlay draws, in drawing
+                 order; kept apart from `fields`, so a quantity can be a scalar
+                 panel and a vector component at once
         time: simulation time (float)
         dimensions: Number of spatial dimensions in the simulation
         coord_system: Coordinate system used
@@ -204,6 +207,7 @@ class PlotData(BaseModel):
     """
 
     fields: Sequence[FieldData | PolygonData]
+    vectors: Optional[Sequence[FieldData]] = None
     time: Optional[float] = None
     dimensions: Optional[int] = None
     coord_system: Optional[CoordSystem] = None

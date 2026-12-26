@@ -18,103 +18,27 @@ from .components import (
     CoordinateProfileProps,
     LinePlotComponent,
     LinePlotProps,
-    PolygonPlotComponent,
-    PolygonPlotProps,
-    QuadPlotComponent,
-    QuadPlotProps,
-    QuiverPlotComponent,
-    QuiverPlotProps,
-    StreamPlotComponent,
-    StreamPlotProps,
 )
-from .components.interface import Component, ComponentProps
+from .components.interface import ComponentProps
 from .components.time_series import TimeSeriesPlotComponent, TimeSeriesPlotProps
 from .config import VisualizationConfig
 from .figure import Figure
 from .pipeline import create_plot_data, load_data, prepare_figure
 from .pipeline.coord_binning import create_coordinate_profile_data
 from .pipeline.time_series import create_time_series_data
-from .pipeline.transforms import _compose_pcolormesh, _compose_polygons
-from .types import CoordSystem, FieldData, PolygonData
+from .props_registry import get_props as _get_props
+
+# the panel helpers stay importable from this module.
+from .scalar import (
+    PANEL_CMAPS,
+    _has_color_range,
+    _panel_cmap,
+    _panel_props,
+    attach_scalar_components,
+)
+from .types import CoordSystem, FieldData
 from .utility import get_field_str, get_tracer_field_str, normalization_label
-
-
-# colormaps handed to successive panels of a shared chart. two quantities that
-# share a chart and a colormap read as one field, so each panel takes a
-# different one; they are perceptually uniform, so the structure a panel shows
-# is the structure its data holds.
-PANEL_CMAPS = ("viridis", "magma", "cividis", "plasma")
-
-
-def _get_props(
-    component_props: Optional[dict[str, ComponentProps]],
-    key: str,
-    default_factory,
-) -> ComponentProps:
-    """Get props from dict or create default."""
-    if component_props and key in component_props:
-        return component_props[key]
-    return default_factory()
-
-
-def _panel_cmap(base: str, index: int) -> str:
-    """the default colormap for panel `index`.
-
-    the first panel keeps the configured map and the rest take distinct ones."""
-    if index == 0:
-        return base
-    alternatives = [cmap for cmap in PANEL_CMAPS if cmap != base]
-    return alternatives[(index - 1) % len(alternatives)]
-
-
-def _panel_props(
-    component_props: Optional[dict[str, ComponentProps]],
-    key: str,
-    default_factory,
-    field_name: str,
-    index: int,
-    npanels: int,
-    color_ranges: Optional[dict] = None,
-) -> ComponentProps:
-    """props for the panel drawing `field_name`.
-
-    the shared component props carry a distinct colormap per panel, then a
-    colour scale swept over the sequence if one was taken, then whatever the
-    user asked for that specific quantity: two quantities on one chart rarely
-    want the same scaling, and an explicit request outranks anything derived
-    from the data."""
-    from .pipeline.panels import base_field_name
-
-    quantity = base_field_name(field_name)
-    props = _get_props(component_props, key, default_factory)
-
-    if npanels > 1:
-        props = props.model_copy(
-            update={"cmap": _panel_cmap(props.cmap, index)}
-        )
-
-    swept = (color_ranges or {}).get(quantity)
-    if swept is not None and not _has_color_range(props):
-        props = props.model_copy(update={"color_range": swept})
-
-    override = (component_props or {}).get(f"{key}:{quantity}")
-    if override is not None:
-        props = props.model_copy(
-            update={
-                name: getattr(override, name)
-                for name in override.model_fields_set
-            }
-        )
-
-    return props
-
-
-def _has_color_range(props: ComponentProps) -> bool:
-    """whether the caller pinned the colour scale themselves."""
-    color_range = getattr(props, "color_range", None)
-    return color_range is not None and (
-        color_range.min is not None or color_range.max is not None
-    )
+from .vector import attach_vector_component, vector_pair
 
 
 def _animation_color_ranges(
@@ -305,11 +229,16 @@ def plot(
         config: visualization configuration (figure, refinement, etc.)
         files: checkpoint file path(s)
         fields: field names to visualize
-        vector_fields: optional vector field components for quiver/stream
+        vector_fields: optional vector field components for quiver/stream,
+            e.g. ["v1", "v2"] or ["b1", "b2"]
         save_as: optional output file path
         show: whether to display the plot
         component_props: dict mapping component names to props instances
         **kwargs: additional arguments (vector_type, etc.)
+
+    `config.plot.norm` divides the scalar fields. The vector overlay is drawn
+    in the units of the checkpoint under every norm, a numeric divisor
+    included; the `scale` prop of the quiver sets the drawn arrow length.
     """
     if isinstance(files, str):
         files = [files]
@@ -350,102 +279,17 @@ def plot(
     # dispatch scalar components
     npanels = _panel_layout(scalar_fields, final_fields)
 
-    for panel, field_data in enumerate(final_fields):
-        component: Component
+    attach_scalar_components(
+        figure, final_fields, npanels, use_polygons, component_props
+    )
 
-        if isinstance(field_data, PolygonData):
-            component = PolygonPlotComponent(
-                _panel_props(
-                    component_props,
-                    "polygon",
-                    PolygonPlotProps,
-                    field_data.name,
-                    panel,
-                    npanels,
-                )
-            )
-
-        elif field_data.ndim == 1:
-            # line plot
-            props = _get_props(component_props, "line", LinePlotProps)
-            component = LinePlotComponent(props)
-
-        elif field_data.ndim == 2:
-            if use_polygons:
-                component = PolygonPlotComponent(
-                    _panel_props(
-                        component_props,
-                        "polygon",
-                        PolygonPlotProps,
-                        field_data.name,
-                        panel,
-                        npanels,
-                    )
-                )
-            else:
-                component = QuadPlotComponent(
-                    _panel_props(
-                        component_props,
-                        "quad",
-                        QuadPlotProps,
-                        field_data.name,
-                        panel,
-                        npanels,
-                    )
-                )
-
-        elif field_data.ndim == 3:
-            raise ValueError(
-                f"field '{field_data.name}' is 3D. use --slice to reduce."
-            )
-        else:
-            raise ValueError(
-                f"field '{field_data.name}' has unsupported ndim={field_data.ndim}"
-            )
-
-        if figure.fig is None:
-            raise RuntimeError("figure not initialized")
-
-        component.initialize(figure.fig, figure.axes["main"])
-        figure.add_component(component, field_data)
-
-    # dispatch vector components
     if vector_fields:
-        vector_plot_data = create_plot_data(sim_data, vector_fields, config)
-
-        if len(vector_fields) != 2:
-            raise ValueError(
-                f"--vector-fields needs exactly 2 component names (vi, vj); got "
-                f"{len(vector_fields)}: {list(vector_fields)}"
-            )
-        vi_levels = [
-            f
-            for f in vector_plot_data.fields
-            if f.name.startswith(vector_fields[0])
-        ]
-        vj_levels = [
-            f
-            for f in vector_plot_data.fields
-            if f.name.startswith(vector_fields[1])
-        ]
-
-        v1_field = _compose_pcolormesh(vi_levels)
-        v2_field = _compose_pcolormesh(vj_levels)
-        vector_data = [v1_field, v2_field]
-
-        vector_type = kwargs.get("vector_type", "quiver")
-        if vector_type == "quiver":
-            props = _get_props(component_props, "quiver", QuiverPlotProps)
-            component = QuiverPlotComponent(props)
-        else:
-            props = _get_props(component_props, "stream", StreamPlotProps)
-            component = StreamPlotComponent(props)
-
-        if figure.fig is None:
-            raise RuntimeError("figure not initialized")
-
-        component.initialize(figure.fig, figure.axes["main"])
-        figure.add_component(component, vector_data)
+        attach_vector_component(
+            figure,
+            vector_pair(sim_data, vector_fields, config),
+            kwargs.get("vector_type", "quiver"),
+            component_props,
+        )
 
     figure.render()
 
@@ -531,12 +375,26 @@ def animate(
         show: whether to display after rendering
         component_props: dict mapping component names to props instances
         **kwargs: additional arguments (vector_fields, vector_type, fps, etc.)
+
+    `config.plot.norm` divides the scalar fields. A `vector_fields` overlay,
+    e.g. ["v1", "v2"] or ["b1", "b2"], is drawn in the units of the checkpoint
+    under every norm, a numeric divisor included; the `scale` prop of the
+    quiver sets the drawn arrow length.
     """
     if isinstance(files, str):
         files = [files]
 
     if len(files) < 2:
         raise ValueError("animation requires at least 2 files")
+
+    # `fields` is the scalar selection: it sets the panels, their composition,
+    # the projection and the color sweep. the figure builds the scalar panels
+    # of every frame from the field list of its config, so that list is the
+    # selection of this call, held in a local copy; the caller's config keeps
+    # its own list. the vector pair travels beside it, by name.
+    config = config.model_copy(
+        update={"plot": config.plot.model_copy(update={"fields": list(fields)})}
+    )
 
     sim_data = load_data(files[0])
     vector_fields = kwargs.get("vector_fields")
@@ -554,14 +412,10 @@ def animate(
     else:
         use_polygons = config.refinement.render_mode == "polygons"
 
-    # compose fields for first frame
-    final_fields: Sequence[FieldData] = []
-    if scalar_fields:
-        is_2d = scalar_fields[0].ndim == 2
-        if is_2d and use_polygons:
-            final_fields = [_compose_polygons(list(scalar_fields))]
-        else:
-            final_fields = scalar_fields
+    # the first frame is composed as every later frame is: per quantity
+    from .pipeline.transforms import compose_fields_for_render
+
+    final_fields = compose_fields_for_render(scalar_fields, config)
 
     # determine projection
     projection = "cartesian"
@@ -583,102 +437,20 @@ def animate(
     # one scale for the whole movie, so colour means the same in every frame
     color_ranges = _animation_color_ranges(files, fields, config)
 
-    for panel, field_data in enumerate(final_fields):
-        component: Component
+    attach_scalar_components(
+        figure, final_fields, npanels, use_polygons, component_props, color_ranges
+    )
 
-        if isinstance(field_data, PolygonData):
-            component = PolygonPlotComponent(
-                _panel_props(
-                    component_props,
-                    "polygon",
-                    PolygonPlotProps,
-                    field_data.name,
-                    panel,
-                    npanels,
-                    color_ranges,
-                )
-            )
-
-        elif field_data.ndim == 1:
-            props = _get_props(component_props, "line", LinePlotProps)
-            component = LinePlotComponent(props)
-
-        elif field_data.ndim == 2:
-            if use_polygons:
-                component = PolygonPlotComponent(
-                    _panel_props(
-                        component_props,
-                        "polygon",
-                        PolygonPlotProps,
-                        field_data.name,
-                        panel,
-                        npanels,
-                        color_ranges,
-                    )
-                )
-            else:
-                component = QuadPlotComponent(
-                    _panel_props(
-                        component_props,
-                        "quad",
-                        QuadPlotProps,
-                        field_data.name,
-                        panel,
-                        npanels,
-                        color_ranges,
-                    )
-                )
-
-        elif field_data.ndim == 3:
-            raise ValueError(
-                f"field '{field_data.name}' is 3D. use --slice to reduce."
-            )
-        else:
-            raise ValueError(
-                f"field '{field_data.name}' has unsupported ndim={field_data.ndim}"
-            )
-
-        if figure.fig is None:
-            raise RuntimeError("figure not initialized")
-
-        component.initialize(figure.fig, figure.axes["main"])
-        figure.add_component(component, field_data)
-
-    # dispatch vector components
     if vector_fields:
-        vector_plot_data = create_plot_data(sim_data, vector_fields, config)
-
-        vi_levels = [
-            f
-            for f in vector_plot_data.fields
-            if f.name.startswith(vector_fields[0])
-        ]
-        vj_levels = [
-            f
-            for f in vector_plot_data.fields
-            if f.name.startswith(vector_fields[1])
-        ]
-
-        v1_field = _compose_pcolormesh(vi_levels)
-        v2_field = _compose_pcolormesh(vj_levels)
-        vector_data = [v1_field, v2_field]
-
-        vector_type = kwargs.get("vector_type", "quiver")
-        if vector_type == "quiver":
-            props = _get_props(component_props, "quiver", QuiverPlotProps)
-            component = QuiverPlotComponent(props)
-        else:
-            props = _get_props(component_props, "stream", StreamPlotProps)
-            component = StreamPlotComponent(props)
-
-        if figure.fig is None:
-            raise RuntimeError("figure not initialized")
-
-        component.initialize(figure.fig, figure.axes["main"])
-        figure.add_component(component, vector_data)
+        attach_vector_component(
+            figure,
+            vector_pair(sim_data, vector_fields, config),
+            kwargs.get("vector_type", "quiver"),
+            component_props,
+        )
 
     fps = kwargs.get("fps") or config.animation.frame_rate
-    figure.animate(files, fps=fps)
+    figure.animate(files, fps=fps, vector_fields=vector_fields)
 
     if save_as:
         figure.save(save_as)

@@ -8,8 +8,9 @@
 #   from simbi.viz.props_registry import PROPS_REGISTRY
 #   props_cls = PROPS_REGISTRY["polygon"]
 #   props = props_cls(**config_dict)
+#   props = get_props(component_props, "polygon", props_cls)
 # =============================================================================
-from typing import Type
+from typing import Callable, Optional, Type
 
 from .components.coord_binning import CoordinateProfileProps
 from .components.interface import ComponentProps
@@ -47,3 +48,14 @@ def get_props_class(name: str) -> Type[ComponentProps]:
         valid = ", ".join(sorted(PROPS_REGISTRY.keys()))
         raise KeyError(f"unknown component '{name}'. valid: {valid}")
     return PROPS_REGISTRY[key]
+
+
+def get_props(
+    component_props: Optional[dict[str, ComponentProps]],
+    key: str,
+    default_factory: Callable[[], ComponentProps],
+) -> ComponentProps:
+    """the props supplied under `key`, or the defaults of `default_factory`."""
+    if component_props and key in component_props:
+        return component_props[key]
+    return default_factory()

@@ -27,6 +27,7 @@ from matplotlib.animation import FuncAnimation
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure as MplFigure
 
+from simbi.reader.computation import FieldComputationError
 from simbi.simulation.problem import ConfigError
 from simbi.viz.components.coord_binning import CoordinateProfileComponent
 from simbi.viz.components.time_series import TimeSeriesPlotComponent
@@ -76,6 +77,8 @@ class Figure:
         self.axes: dict[str, Axes] = {}
         self._components: list[tuple[Component, Any]] = []
         self._anim: Optional[FuncAnimation] = None
+        # the (vi, vj) names of a movie's vector overlay; see animate()
+        self._vector_fields: Optional[Sequence[str]] = None
         self.coord_system: CoordSystem = CoordSystem.CARTESIAN
         # matplotlib settings this figure draws under; see styled()
         self.theme_rc: Optional[dict] = None
@@ -282,6 +285,7 @@ class Figure:
         files: Sequence[str],
         fps: int = 30,
         frame_data: Optional[Any] = None,
+        vector_fields: Optional[Sequence[str]] = None,
     ):
         """
         create an animation from a sequence of checkpoint files.
@@ -297,6 +301,8 @@ class Figure:
           frame_data: maps a checkpoint path to the PlotData drawn for it. this
                       is the whole of what separates one kind of animation from
                       another; it defaults to the field pipeline.
+          vector_fields: the (vi, vj) names the field pipeline prepares beside
+                         the scalar panels of each frame, for a vector overlay.
         """
         from matplotlib.animation import FuncAnimation
 
@@ -307,6 +313,7 @@ class Figure:
             raise RuntimeError("figure must be prepared before animating")
 
         self._frame_failures = 0
+        self._vector_fields = vector_fields
         build = frame_data or self._field_frame_data
 
         # components are held against the payload they were built with, and each
@@ -386,8 +393,17 @@ class Figure:
         )
         composed = compose_fields_for_render(plot_data.fields, self.config)
 
+        # the overlay is prepared from the checkpoint already loaded, as mesh
+        # fields, whatever the scalar panels composed to
+        vectors = None
+        if self._vector_fields:
+            from simbi.viz.vector import vector_pair
+
+            vectors = vector_pair(sim_data, self._vector_fields, self.config)
+
         return PlotData(
             fields=composed,
+            vectors=vectors,
             time=plot_data.time,
             dimensions=composed[0].ndim if composed else 0,
             coord_system=plot_data.coord_system,
@@ -400,11 +416,15 @@ class Figure:
         a single failed frame is tolerated -- a checkpoint can be short or
         truncated -- but a run of them is a movie frozen from that point on,
         shipped with a zero exit code, so it aborts instead.
+
+        a readable checkpoint that lacks a requested quantity ends the movie
+        at once, with the quantity named: the frame would otherwise be saved
+        showing the previous checkpoint's data.
         """
         try:
             self.draw_frame(build(file_path), full=full, file_path=file_path)
             self._frame_failures = 0
-        except ConfigError:
+        except (ConfigError, FieldComputationError):
             raise
         except Exception as exc:
             self._frame_failures += 1
@@ -489,16 +509,20 @@ class Figure:
         return rendered
 
     @staticmethod
-    def _find_field(plot_data: Any, name: str):
-        """the field of this frame that answers to `name`, preferring an exact
-        match over the level-suffixed ones."""
-        for field in plot_data.fields:
+    def _named(fields: Any, name: str, role: str):
+        """the one of `fields` carrying exactly `name`.
+
+        a name identifies a quantity and its level in full, so `p` and `ptot`,
+        or `rho` and `rho_L1`, are different fields. a frame that lacks the
+        name is refused, which keeps a component from drawing another
+        quantity under its own label."""
+        for field in fields or ():
             if field.name == name:
                 return field
-        for field in plot_data.fields:
-            if field.name.startswith(name):
-                return field
-        return None
+        raise ConfigError(
+            f"frame has no {role} '{name}';"
+            f" it holds {[field.name for field in fields or ()]}"
+        )
 
     def _payload_for(self, signature: Any, plot_data: Any):
         """this frame's payload for a component set up against `signature`.
@@ -506,23 +530,21 @@ class Figure:
         the fields of each frame are new objects carrying the same names, so a
         component is matched to its quantity rather than to a position. that
         holds whichever way the quantity is drawn -- a field on a mesh or a
-        composed set of polygons -- since both carry the name."""
+        composed set of polygons -- since both carry the name. a vector
+        overlay is set up against its ordered pair and takes the pair of the
+        same names from the frame's vector slot."""
         from .types import FieldData, PolygonData
 
         if isinstance(signature, (FieldData, PolygonData)):
-            found = self._find_field(plot_data, signature.name)
-            if found is not None:
-                return found
-            return plot_data.fields[0] if plot_data.fields else None
+            return self._named(plot_data.fields, signature.name, "field")
 
         if isinstance(signature, (list, tuple)):
-            matched = [
-                found
+            return [
+                self._named(
+                    getattr(plot_data, "vectors", None), elt.name, "vector component"
+                )
                 for elt in signature
-                if hasattr(elt, "name")
-                and (found := self._find_field(plot_data, elt.name)) is not None
             ]
-            return matched or list(plot_data.fields)
 
         # a component given the whole plot data keeps taking the whole of it
         return plot_data

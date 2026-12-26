@@ -86,8 +86,9 @@ class PlotConfig(BaseModel):
     fields: list[str]
     ndim: int = 1
     slice: Optional[dict[str, float]] = None
-    # field-value normalization: a numeric string (divide by the constant), or "max"/"min"
-    # (divide by the field's own extremum). None = no normalization.
+    # scalar field-value normalization: a numeric string (divide by the constant), or
+    # "max"/"min" (divide by the field's own extremum). None = no normalization. a vector
+    # overlay keeps the units of the checkpoint under every choice.
     norm: Optional[str] = None
     # which data an animation's colour scale is taken from. "sequence" sweeps
     # every checkpoint and pins one scale, so colour means the same thing in

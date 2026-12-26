@@ -83,8 +83,14 @@ class QuiverPlotComponent(Component):
         if u_field.ndim != 2 or v_field.ndim != 2:
             raise ValueError("QuiverPlotComponent fields must be 2D.")
 
-        # the pipeline provides pcolormesh-style "edge" coordinates
-        x_edges, y_edges = u_field.domain
+        # the pipeline provides pcolormesh-style "edge" coordinates, stored
+        # slow axis first: on a cartesian chart the domain is (y edges, x
+        # edges) and the values have shape (ny, nx). a polar chart reads the
+        # domain in stored order.
+        if self.ax.name == "polar":
+            x_edges, y_edges = u_field.domain
+        else:
+            y_edges, x_edges = u_field.domain
         u_values, v_values = u_field.values, v_field.values
 
         # quiver plots on cell *centers*.
