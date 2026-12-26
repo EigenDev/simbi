@@ -190,27 +190,27 @@ fn every_production_source_path_carries_the_admission_witness() {
     // consumer accepts it.
     let doors: &[(&str, &str, &str)] = &[
         (
-            "symbi-source-compile/src/source_spec.rs",
+            "symbi-source-compile/src/source_spec/configured.rs",
             "user_defined_source",
             "UserVocabulary",
         ),
         (
-            "symbi-source-compile/src/expr_bridge.rs",
+            "symbi-source-compile/src/expr_bridge/sources.rs",
             "build_user_source",
             "AdmittedSources",
         ),
         (
-            "symbi-source-compile/src/expr_bridge.rs",
+            "symbi-source-compile/src/expr_bridge/sources.rs",
             "build_user_source_with_law",
             "AdmittedSources",
         ),
         (
-            "symbi-source-compile/src/expr_bridge.rs",
+            "symbi-source-compile/src/expr_bridge/sources.rs",
             "build_user_sources",
             "AdmittedSources",
         ),
         (
-            "symbi-source-compile/src/expr_bridge.rs",
+            "symbi-source-compile/src/expr_bridge/sources.rs",
             "build_user_sources_with_law",
             "AdmittedSources",
         ),
