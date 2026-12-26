@@ -270,12 +270,9 @@ fn resolution_gate_flags_split_line_formulas() {
 
 #[test]
 fn ct_builders_register_fields_through_typed_keys_only() {
-    // the CT builder file: every runtime binding is a typed CtScratchKey (or a
-    // FieldRef), so an unrecognized spelling is a compile error at the door
-    // instead of a silently free scratch name. the pattern below matches a
-    // string literal in the runtime-argument position of the field doors.
+    // every CT builder supplies a typed scratch key or field reference.
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let text = std::fs::read_to_string(here.join("src/gv/ct_emf.rs")).expect("ct_emf.rs");
+    let files = module_sources(&here.join("src/gv/ct_emf"));
     let doors = [
         "gv_register_field(",
         "gv_field_at(",
@@ -283,17 +280,22 @@ fn ct_builders_register_fields_through_typed_keys_only() {
         ".field_shifted(",
     ];
     let mut hits = Vec::new();
-    for (number, line) in production_lines(&text) {
-        if !doors.iter().any(|d| line.contains(d)) {
-            continue;
-        }
-        // a stringly runtime binding spells two consecutive string-literal
-        // arguments: `"key", "runtime"`. typed sites have a typed second slot.
-        let lits = string_literals(line);
-        if lits.len() >= 2 && line.contains("\", \"") {
-            hits.push(format!("ct_emf.rs:{number}: {}", line.trim()));
+    let mut seen = 0;
+    for path in files {
+        let text = std::fs::read_to_string(&path).expect("CT builder source");
+        for (number, line) in production_lines(&text) {
+            if !doors.iter().any(|d| line.contains(d)) {
+                continue;
+            }
+            seen += 1;
+            // a string key followed by a string runtime name bypasses the typed binding.
+            let lits = string_literals(line);
+            if lits.len() >= 2 && line.contains("\", \"") {
+                hits.push(format!("{}:{number}: {}", path.display(), line.trim()));
+            }
         }
     }
+    assert!(seen > 0, "the CT builder scan found no field bindings");
     assert!(
         hits.is_empty(),
         "string-typed runtime bindings inside the CT builders:\n{}",
