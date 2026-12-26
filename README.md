@@ -33,6 +33,8 @@ SIMBI is a finite-volume code for astrophysical fluid simulations. If you want t
 
 SIMBI started life as a C++ code. I eventually rewrote the compute backend in Rust after getting interested in graph theory and the possibility of generating architecture-agnostic code from one description of the physics. [Sethi and Ullman (1970)](https://dl.acm.org/doi/10.1145/321607.321620), and the work that followed it, provided some of the inspiration. The physics stayed the same, but years of experience gave me a chance to make the code faster and much easier to reason about. You still drive the whole thing from Python; the Rust API is there when you want it.
 
+**SIMBI** is the simulator. **SYMBI** (*Symbolic SIMBI*) is its scientific computing language, embedded in Rust. You'll see `simbi` in Python and on the command line, and `symbi` in the [Rust crate names](src/crates/README.md).
+
 **What you get:**
 - Six fluid regimes in one code: Newtonian hydro, relativistic hydro (RHD), Newtonian and relativistic MHD, plus isothermal variants of both
 - Spacetime as its own axis: hand the relativistic regimes a Minkowski or horizon-penetrating Kerr-Schild metric (nonspinning or Kerr) the same way you would pick a coordinate system
@@ -1076,9 +1078,7 @@ refinement_subcycling_mode: Annotated[
 
 ## Architecture
 
-Here is a quick tour of how the Rust side fits together.
-
-The physics is written once, generically over a carrier type, and traced into an intermediate
+In SYMBI, the physics is written once, generically over a carrier type, and traced into an intermediate
 representation (IR). I like this part of the design because it lets the code stay close to the
 mathematics while serving several backends. The IR becomes native CPU code at build time, CUDA or
 HIP source at run time, or, for Python source terms, machine code compiled at startup with
