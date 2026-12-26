@@ -930,6 +930,20 @@ fn iso_hlle_flux_gv<const D: usize>(ndim: u8, dir: u8, coord_n: usize) -> Kernel
 /// Expr builder + `lower_rmhd_side`. RMHD vectors are 3-component on every grid; `ndim` selects the
 /// reconstruction grid + emit loop. writes the 8 conserved fluxes (D, S_k, tau, B_k).
 pub fn rmhd_flux_gv(ndim: u8, dir: u8, coord_n: usize) -> KernelProgram {
+    rmhd_flux_with_states_gv(ndim, dir, coord_n, false)
+}
+
+/// the RMHD face flux of `rmhd_flux_gv` that also writes, as `face.mag_{k}`, the magnetic field
+/// the HLLE fan resolves on the face (`riemann::hlle_state_with_speeds` of the same reconstructed
+/// states and fan speeds): the upwind field where the fan lies to one side of the face, the fan
+/// average inside it. the poynting energy-flux transfer of the constrained-transport edge field
+/// reads the tangential component.
+pub fn rmhd_flux_poynting_gv(ndim: u8, dir: u8, coord_n: usize) -> KernelProgram {
+    rmhd_flux_with_states_gv(ndim, dir, coord_n, true)
+}
+
+/// the RMHD face flux, with the resolved face field among the writes when `face_states` holds.
+fn rmhd_flux_with_states_gv(ndim: u8, dir: u8, coord_n: usize, face_states: bool) -> KernelProgram {
     let (k, writes) = trace(|cx| {
         // scalar params in the substrate order: gamma (EOS) then theta (limiter compression).
         let gamma = cx.scalar("gamma");
@@ -1023,6 +1037,10 @@ pub fn rmhd_flux_gv(ndim: u8, dir: u8, coord_n: usize) -> KernelProgram {
                 format!("flux.mag_{k}"),
                 flux.mag()[k].node(),
             ));
+        }
+        if face_states {
+            let state = hlle_state_with_speeds(&Rmhd, &eos, &left, &right, &nhat, Gv::ZERO, s_l, s_r);
+            write_face_field(&mut writes, state.mag());
         }
 
         writes
@@ -1763,6 +1781,29 @@ pub fn rmhd_hlld_flux_gv(ndim: u8, dir: u8, coord_n: usize) -> KernelProgram {
             &SpatialMetric::flat(),
         );
         nmhd_flux_writes(&flux)
+    })
+}
+
+fn write_face_field(writes: &mut KernelWrites, field: &Tensor<Gv<'_>, 3>) {
+    for kk in 0..3 {
+        writes.push(KernelWrite::new(
+            format!("face_mag_{kk}"),
+            FieldRef::FaceMag(kk as u8),
+            field[kk].node(),
+        ));
+    }
+}
+
+/// retain the magnetic field resolved by the same fan that transports the energy.
+pub fn rmhd_hlld_flux_poynting_gv(ndim: u8, dir: u8, coord_n: usize) -> KernelProgram {
+    trace_kernel(|cx| {
+        let (eos, left, right, nhat) = nmhd_reconstruct(cx, ndim, dir, coord_n);
+        let face = symbi_hydro::riemann::hlld_rmhd_face(
+            &Rmhd, &eos, &left, &right, &nhat, Gv::ZERO, &SpatialMetric::flat(),
+        );
+        let mut writes = nmhd_flux_writes(&face.flux);
+        write_face_field(&mut writes, &face.field);
+        writes
     })
 }
 

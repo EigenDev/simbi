@@ -247,6 +247,7 @@ where
     Mem: MemoryStorage + Sync,
     P: DepletionSource<D, DOF, Mem, f64>,
 {
+    kernels.prepare_standalone(sim)?;
     // mesh motion is supported for single-grid hydro: homologous expansion on any geometry
     // (curvilinear scales the radial axis), and uniform translation on cartesian axis 0 (`a` is
     // unused there and must stay 1). immersed bodies and the mhd substrates need a comoving-

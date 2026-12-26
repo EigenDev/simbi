@@ -34,6 +34,8 @@ impl FieldSet {
     pub const EMF: Self = FieldSet(1 << 7);
     /// the magnetic field: the staggered faces and the cell field interpolated from them
     pub const MAG: Self = FieldSet(1 << 8);
+    /// the resolved transverse field and unmodified face energy from the Riemann solve
+    pub const RIEMANN_FACE: Self = FieldSet(1 << 9);
     pub const fn or(self, o: Self) -> Self {
         FieldSet(self.0 | o.0)
     }
@@ -46,7 +48,7 @@ impl FieldSet {
     }
     /// the fields of the set by name
     pub fn name(self) -> String {
-        const NAMES: [(FieldSet, &str); 9] = [
+        const NAMES: [(FieldSet, &str); 10] = [
             (FieldSet::CONS, "the conserved state"),
             (FieldSet::PRIM, "the primitives"),
             (FieldSet::FLUX, "the face fluxes"),
@@ -56,6 +58,7 @@ impl FieldSet {
             (FieldSet::WAVE_SPEEDS, "the wave speeds"),
             (FieldSet::EMF, "the edge electric field"),
             (FieldSet::MAG, "the magnetic field"),
+            (FieldSet::RIEMANN_FACE, "the Riemann field and energy flux"),
         ];
         NAMES.iter().filter(|(field, _)| self.meets(*field)).map(|(_, name)| *name).collect::<Vec<_>>().join(" and ")
     }
@@ -145,7 +148,34 @@ pub struct Phase {
 }
 
 /// the canonical stage order shared by every driver.
-pub const STAGE_PIPELINE: &[Phase] = &[
+pub const STAGE_PIPELINE: &[Phase] = &PHASES;
+
+/// the CT solve consumes the Riemann data and rewrites face energy
+/// from the same edge field that enters the curl. a first-order correction
+/// repeats the transfer on the spliced faces and edges.
+pub const POYNTING_PIPELINE: &[Phase] = &{
+    let mut phases = PHASES;
+    let mut ii = 0;
+    while ii < phases.len() {
+        let phase = &mut phases[ii];
+        match phase.kind {
+            PhaseKind::Flux => phase.writes = phase.writes.or(FieldSet::RIEMANN_FACE),
+            PhaseKind::Efield => {
+                phase.reads = phase.reads.or(FieldSet::RIEMANN_FACE);
+                phase.writes = phase.writes.or(FieldSet::FLUX);
+            }
+            PhaseKind::Fofc => {
+                phase.reads = phase.reads.or(FieldSet::RIEMANN_FACE).or(FieldSet::EMF).or(FieldSet::FLUX);
+                phase.writes = phase.writes.or(FieldSet::EMF).or(FieldSet::MAG).or(FieldSet::RIEMANN_FACE);
+            }
+            _ => {}
+        }
+        ii += 1;
+    }
+    phases
+};
+
+const PHASES: [Phase; 14] = [
     Phase {
         name: "snapshot_stage",
         kind: PhaseKind::SnapshotStage,

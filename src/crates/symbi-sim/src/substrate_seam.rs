@@ -368,6 +368,21 @@ where
     Mem: MemoryStorage,
     Sc: Scalar + OrderedNumeric,
 {
+    /// materialize the operator's per-grid storage before standalone evolution.
+    fn prepare_standalone(&self, store: &mut FieldStore<NDIM, DOF, Mem, Sc>) -> symbi_xpu::Result<()> {
+        self.validate_grid(store, false)
+    }
+
+    /// check the operator's domain before the first step or construction of fine levels.
+    fn validate_grid(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>, _refined: bool) -> symbi_xpu::Result<()> {
+        Ok(())
+    }
+
+    /// the field effects folded by this method at each stage.
+    fn stage_pipeline(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>) -> &'static [crate::stage::Phase] {
+        crate::stage::STAGE_PIPELINE
+    }
+
     fn flux(&self, store: &FieldStore<NDIM, DOF, Mem, Sc>, dir: usize);
 
     /// `flux` as a value that owns everything it reads besides the store, for a thread other

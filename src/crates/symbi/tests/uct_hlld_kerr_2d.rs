@@ -127,6 +127,7 @@ fn spinning_kerr_2d_uct_hlld_preserves_divb() {
         steps = st.iteration;
     })
     .expect("kerr evolve");
+    assert!(s.fields.mhd.as_ref().unwrap().poynting.is_none());
     assert!(steps >= 5, "only {steps} steps; the gate barely ran");
 }
 
@@ -153,6 +154,10 @@ fn zero_mass_kerr_2d_uct_hlld_matches_flat_to_roundoff() {
     evolve_with_callback(&mut flat, &k, T_ONE, 1, |_| {}).expect("flat evolve");
     assert_eq!(gr.iteration, flat.iteration, "the step counts diverged at M = 0");
     let (mg, mf) = (gr.fields.mhd.as_ref().unwrap(), flat.fields.mhd.as_ref().unwrap());
+    assert_eq!(gr.iteration, 1);
+    assert_eq!(gr.time, T_ONE);
+    assert_eq!(flat.time, T_ONE);
+    assert!(mg.poynting.is_some() && mf.poynting.is_some());
     let mut worst = 0.0f64;
     let mut moved = 0.0f64;
     for c in gr.geom.interior.iter() {
@@ -163,7 +168,9 @@ fn zero_mass_kerr_2d_uct_hlld_matches_flat_to_roundoff() {
         for a in 0..2 {
             pairs.push((*mg.bface[a].view().at(c), *mf.bface[a].view().at(c)));
         }
+        pairs.push((*gr.fields.cons.nrg_field().unwrap().view().at(c), *flat.fields.cons.nrg_field().unwrap().view().at(c)));
         for (g, f) in pairs {
+            assert!(g.is_finite() && f.is_finite(), "nonfinite field at {c:?}");
             worst = worst.max((g - f).abs() / f.abs().max(1.0));
         }
         moved = moved.max((*mf.bface[1].view().at(c)).abs());

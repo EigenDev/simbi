@@ -627,6 +627,27 @@ pub struct MhdStepSnapshot<
     pub bface: BfaceFields<D, M, Sc>,
 }
 
+/// the face and edge data of the poynting energy-flux transfer, which moves each face's energy
+/// flux onto the corner electric field the constrained-transport curl integrates. present only on
+/// a run that enables the transfer.
+pub struct PoyntingTransferFields<
+    const D: usize,
+    const DOF: usize,
+    M: MemoryStorage = DefaultMemory,
+    Sc: Scalar + OrderedNumeric = f64,
+> {
+    /// the magnetic field each face's riemann fan resolves, per sweep axis and component: the
+    /// upwind field where the fan lies to one side of the face, the fan average inside it
+    pub face_mag: [BfluxFields<D, DOF, M, Sc>; D],
+    /// the high-order `face_mag` the first-order redo splices back on the faces it keeps
+    pub face_mag_ho: [BfluxFields<D, DOF, M, Sc>; D],
+    /// the riemann energy flux of each face ahead of the transfer, per sweep axis
+    pub face_nrg: [Field<Sc, D, M>; D],
+    /// the stage's own edge field ahead of the RK2 average, saved at the high-order edge phase:
+    /// the first-order redo rebuilds the transfer from it on the edges it keeps
+    pub efield_own: EfieldFields<D, M, Sc>,
+}
+
 /// MHD field storage: cell-centered B + staggered CT fields.
 /// the cell-centered B is used for reconstruction and flux computation.
 /// the face-centered B is the CT "truth" (2D/3D only).
@@ -747,6 +768,10 @@ pub struct MhdStaggeredFields<
     /// the solve is transactional: it reads the substep input, iterates in these buffers, and
     /// returns a converged candidate without mutating the production bface/bcell/cons.nrg.
     pub magnetic_slip: Option<MagneticSlipWorkspace<D, DOF, M, Sc>>,
+
+    /// the poynting energy-flux transfer's face and edge data, present only when a run enables
+    /// the transfer (allocated by `alloc_poynting`); every other MHD run carries its usual fields
+    pub poynting: Option<PoyntingTransferFields<D, DOF, M, Sc>>,
 
     /// whether a call has written the staggered face field. set by a face seed of any single
     /// axis (`seed_face_with`, `seed_face`, `seed_face_indexed`; the builder's `seed_faces*`
@@ -909,8 +934,36 @@ impl<const D: usize, const DOF: usize, M: MemoryStorage, Sc: Scalar + OrderedNum
             // allocated on demand at attach_bodies when a slip body is present.
             slip_quadrature: None,
             magnetic_slip: None,
+            poynting: None,
             bface_initialized: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// allocate the poynting energy-flux transfer's fields: the resolved face field and its
+    /// high-order save on the flux domain of `bflux`, the riemann energy flux on the flux domain,
+    /// and the own edge field on the `efield` edge domains. idempotent: a store that carries the
+    /// fields keeps them as they are.
+    pub fn alloc_poynting(&mut self, allocated: &Domain<D>) -> symbi_xpu::Result<()> {
+        if self.poynting.is_some() {
+            return Ok(());
+        }
+        let mut face_mag: Vec<BfluxFields<D, DOF, M, Sc>> = Vec::with_capacity(D);
+        let mut face_mag_ho: Vec<BfluxFields<D, DOF, M, Sc>> = Vec::with_capacity(D);
+        let mut face_nrg: Vec<Field<Sc, D, M>> = Vec::with_capacity(D);
+        let mut efield_own: Vec<Field<Sc, D, M>> = Vec::with_capacity(D);
+        for dd in 0..D {
+            face_mag.push(BfluxFields { f: array_field_zeros::<D, DOF, M, Cell, Sc>(allocated)? });
+            face_mag_ho.push(BfluxFields { f: array_field_zeros::<D, DOF, M, Cell, Sc>(allocated)? });
+            face_nrg.push(Field::zeros(allocated)?);
+            efield_own.push(Field::zeros(self.efield.e[dd].domain())?);
+        }
+        self.poynting = Some(PoyntingTransferFields {
+            face_mag: face_mag.try_into().unwrap_or_else(|_| unreachable!()),
+            face_mag_ho: face_mag_ho.try_into().unwrap_or_else(|_| unreachable!()),
+            face_nrg: face_nrg.try_into().unwrap_or_else(|_| unreachable!()),
+            efield_own: EfieldFields { e: efield_own.try_into().unwrap_or_else(|_| unreachable!()) },
+        });
+        Ok(())
     }
 
     /// allocate the magnetic-slip cell-quadrature scratch `F_q` (three cell-centered

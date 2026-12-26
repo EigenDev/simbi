@@ -25,7 +25,7 @@ use crate::substrate_seam::KernelSet;
 use symbi_algebra::OrderedNumeric;
 use symbi_carrier::Scalar;
 use symbi_xpu::MemoryStorage;
-pub use symbi_march::stage::{FieldSet, Gate, Phase, PhaseKind, STAGE_PIPELINE, flux_operand_phases, flux_operand_unmet};
+pub use symbi_march::stage::{FieldSet, Gate, Phase, PhaseKind, POYNTING_PIPELINE, STAGE_PIPELINE, flux_operand_phases, flux_operand_unmet};
 use symbi_march::stage::{StageExit, StageSpan, flux_leads_the_stage};
 use crate::stage_readiness::dispatch_gates;
 
@@ -346,7 +346,7 @@ where
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    fold_flux_with_its_operands_of(STAGE_PIPELINE, sim, kernels)
+    fold_flux_with_its_operands_of(kernels.stage_pipeline(sim), sim, kernels)
 }
 
 /// `fold_flux_with_its_operands` over a stated pipeline
@@ -635,7 +635,7 @@ where
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
     let gates = dispatch_gates(sim, kernels);
-    let schedule = span.schedule();
+    let schedule = span.schedule_for(kernels.stage_pipeline(sim));
 
     // at the first stage of a multi-stage scheme the per-step snapshot wrote
     // `cons -> u_n` and nothing has touched cons since, so u_n already holds

@@ -29,8 +29,8 @@ use symbi_hydro::regime::Regime;
 use symbi_hydro::rhd::{Rhd, rhd_recover};
 use symbi_hydro::riemann::{
     HlldStates, hllc, hllc_newtonian, hllc_rhd, hllc_rmhd, hlld_isothermal, hlld_isothermal_coeffs,
-    hlld_newtonian, hlld_newtonian_coeffs, hlld_rmhd, hlld_rmhd_gr_ortho, hlld_rmhd_states,
-    hlld_rmhd_states_gr_ortho, hlle, hlle_with_speeds,
+    hlld_newtonian, hlld_newtonian_coeffs, hlld_rmhd, hlld_rmhd_gr_ortho,
+    hlld_rmhd_states_gr_ortho, hlle, hlle_state_with_speeds, hlle_with_speeds,
 };
 use symbi_hydro::rmhd::{
     Rmhd, RmhdGr, rmhd_magnetosonic_cfl_speeds, rmhd_recover, rmhd_source_quantities,

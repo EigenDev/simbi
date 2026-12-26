@@ -1328,6 +1328,20 @@ fn emit_rmhd_flux_gv(out_dir: &str, name: &str, ndim: u8, dir: u8) {
     emit_gv(out_dir, name, ndim, &program);
 }
 
+fn gen_rmhd_poynting(out_dir: &str, ndim: u8, dir: u8) {
+    use symbi_discretize::gv::{
+        rmhd_flux_poynting_gv, rmhd_hlld_flux_poynting_gv, rmhd_poynting_transfer_gv,
+    };
+    let axis = SweepAxis::new(dir as usize, ndim as usize);
+    let suffix = format!("poynting_{ndim}d_{dir}");
+    let hlle = rmhd_flux_poynting_gv(ndim, dir, dir as usize);
+    let hlld = rmhd_hlld_flux_poynting_gv(ndim, dir, dir as usize);
+    let transfer = rmhd_poynting_transfer_gv(ndim as usize, axis);
+    emit_gv(out_dir, &format!("rmhd_face_flux_{suffix}"), ndim, &hlle);
+    emit_gv(out_dir, &format!("rmhd_face_flux_hlld_{suffix}"), ndim, &hlld);
+    emit_gv(out_dir, &format!("rmhd_poynting_transfer_{ndim}d_{dir}"), ndim, &transfer);
+}
+
 fn gen_rmhd_face_flux(out_dir: &str, ndim: u8) {
     emit_rmhd_flux_gv(out_dir, &format!("rmhd_face_flux_{ndim}d"), ndim, 0);
 }
@@ -3795,6 +3809,7 @@ fn main() {
     // single-kernels, the EOS-generic godunov/snapshot/rk2 (hydro D/S/tau).
     for dir in 0..3 {
         gen_rmhd_face_flux_3d(&out_dir, dir);
+        gen_rmhd_poynting(&out_dir, 3, dir);
         gen_rmhd_edge_emf(
             &out_dir,
             dir,
@@ -3971,6 +3986,7 @@ fn main() {
         gen_rmhd_c2p(&out_dir, 2, symbi_hydro::c2p_result::C2P_MAX_ITER);
         for dir in 0..2 {
             emit_rmhd_flux_gv(&out_dir, &format!("rmhd_face_flux_2d_{dir}"), 2, dir);
+            gen_rmhd_poynting(&out_dir, 2, dir);
             // HLLC / HLLD 2.5D RMHD fluxes (cartesian, coord_n == dir) — parity with the 1D + 3D
             // emission so `--solver hllc|hlld` works on a 2D RMHD sim (e.g., rmhd_orszag_tang).
             gen_rmhd_hllc_face_flux(&out_dir, 2, dir);

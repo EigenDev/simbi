@@ -1713,6 +1713,7 @@ where
         cut_faces: CutFaces,
         layout: Option<([usize; NDIM], [bool; NDIM])>,
     ) -> symbi_xpu::Result<Self> {
+        coarse_kernels.validate_grid(&coarse, !whole.is_empty())?;
         assert_eq!(regions.len(), whole.len(), "one whole patch per clipped region");
         // the axes along which the whole first patch spans a root that wraps: the patch has no
         // face there, on any tile
@@ -2524,6 +2525,13 @@ where
         self.evolve_with_callback_impl(t_final, interval, false, callback)
     }
 
+    fn validate_grids(&self) -> symbi_xpu::Result<()> {
+        for level in &self.levels {
+            level.kernels.validate_grid(&level.state, self.levels.len() > 1)?;
+        }
+        Ok(())
+    }
+
     fn evolve_with_callback_impl(
         &mut self,
         t_final: f64,
@@ -2531,6 +2539,7 @@ where
         prepare_initial_state: bool,
         mut callback: impl FnMut(&Self) -> std::ops::ControlFlow<()>,
     ) -> symbi_xpu::Result<symbi_sim::run_diagnostics::RunDiagnostics> {
+        self.validate_grids()?;
         symbi_sim::retry_guard::assert_one_retry_exclusion(self.levels.iter().map(|l| &l.state.retry_exclusion));
         // homologous mesh motion applies on a single grid: the hierarchy's flux
         // registers and transfer operators are written for a fixed mesh. a
@@ -2586,6 +2595,7 @@ where
 
     /// advance exactly `nsteps` root steps (the smoke/diagnostic driver).
     pub fn evolve_steps(&mut self, nsteps: u64) -> symbi_xpu::Result<()> {
+        self.validate_grids()?;
         self.init_levels();
         for _ in 0..nsteps {
             self.step_root(f64::INFINITY);

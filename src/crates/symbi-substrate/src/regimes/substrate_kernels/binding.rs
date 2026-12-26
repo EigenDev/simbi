@@ -432,6 +432,18 @@ where
         // in the dispatch's sweep direction.
         FieldRef::ConsMag(c) => &mhd().bcell[c as usize],
         FieldRef::FluxMag(c) => &mhd().bflux[dir][c as usize],
+        // the resolved face field of the sweep direction, present on a run with the poynting
+        // energy-flux transfer
+        FieldRef::FaceMag(c) => &mhd()
+            .poynting
+            .as_ref()
+            .expect("face.mag bound but the run carries no poynting transfer fields")
+            .face_mag[dir][c as usize],
+        FieldRef::FaceNrg => &mhd()
+            .poynting
+            .as_ref()
+            .expect("face.nrg bound but the run carries no poynting transfer fields")
+            .face_nrg[dir],
     }
 }
 

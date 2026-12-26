@@ -293,8 +293,24 @@ impl Step {
 
 #[test]
 fn the_blast_keeps_both_mirror_symmetries_to_the_last_bit() {
+    check_mirrors(false);
+}
+
+#[test]
+fn the_in_plane_energy_transfer_keeps_both_blast_mirrors() {
+    check_mirrors(true);
+}
+
+fn check_mirrors(transfer: bool) {
     let mut sim = build();
     let kernels = kernels(&sim);
+    let kernels = if transfer {
+        let domain = sim.geom.allocated.clone();
+        sim.fields.mhd.as_mut().unwrap().alloc_poynting(&domain).unwrap();
+        kernels.with_poynting_energy_flux().unwrap()
+    } else {
+        kernels
+    };
     let seeded = mirror_defects(&state(&sim));
     assert!(seeded.is_empty(), "the seeded state departs from its mirror images:\n{}", seeded.join("\n"));
     // the march calls back after every accepted step and once more with its final state

@@ -44,6 +44,7 @@ use crate::regimes::substrate_kernels::{
     dispatch_runtime_source, geom_scalar, kernel_bindings, kernel_geom, mhd_flux_suffix,
     mhd_geom_suffix, motion_scalar, scalars_for, spacetime_slug,
 };
+use crate::regimes::mhd_substrate::transport_metric;
 use symbi_sim::state::CtMethod;
 use symbi_sim::state::FieldStore;
 use symbi_sim::substrate_seam::KernelSet;
@@ -234,6 +235,8 @@ pub struct MhdSubstrateKernelSet<R, Mem: MemorySpace, Sc: Scalar + OrderedNumeri
     /// resistive edge EMF before the CT curl). 0 = ideal MHD (bit-identical). the resistive CFL
     /// `dt <= 1/2 dx^2 / eta` folds into the wave-speed reduction.
     pub resistivity: f64,
+    /// an explicit requirement on callers that fold raw stages themselves.
+    poynting_energy_flux: bool,
     /// the horizon-excision radius on a cartesian kerr-schild background (0 = no
     /// excision). the gas fill + magnetized conserved rebuild run once per step;
     /// the staggered faces stay ct-owned, so div(sqrt(gamma) b) is untouched.
@@ -315,6 +318,7 @@ where
             freeze_streak: std::sync::atomic::AtomicU32::new(0),
             min_source_fraction: std::sync::atomic::AtomicU64::new(1.0f64.to_bits()),
             resistivity: 0.0,
+            poynting_energy_flux: false,
             viscosity: 0.0,
             excision_radius: 0.0,
             excision_rho: 1.0,
@@ -408,6 +412,88 @@ where
         self
     }
 
+    /// require CT energy storage for direct stage folds. standalone evolution
+    /// allocates the fields automatically on supported grids.
+    pub fn with_poynting_energy_flux(mut self) -> Result<Self, String> {
+        self.poynting_energy_flux = true;
+        match self.poynting_configuration_refusal() {
+            Some(reason) => Err(format!("the poynting energy-flux transfer refuses {reason}")),
+            None => Ok(self),
+        }
+    }
+
+    /// kernel capabilities of the ideal flat RMHD energy transfer.
+    fn poynting_configuration_refusal(&self) -> Option<String> {
+        if Self::kernel_prefix() != "rmhd" {
+            Some(format!("the {} regime", R::SPEC.name))
+        } else if !matches!(D, 2 | 3) {
+            Some(format!("a {D}-dimensional grid"))
+        } else if Mem::IS_DEVICE_ACCESSIBLE || std::any::TypeId::of::<Sc>() != std::any::TypeId::of::<f64>() {
+            Some("a backend other than CPU f64".into())
+        } else if self.eos_param.value() != 4.0 / 3.0 || self.dual_energy.is_some() {
+            Some("a closure other than the ideal gas at gamma = 4/3".into())
+        } else if !matches!(self.solver, Solver::Hlle | Solver::Hlld) {
+            Some(format!("the {:?} solver", self.solver))
+        } else if self.resistivity != 0.0 || self.viscosity != 0.0 || self.alpha != 0.0 {
+            Some("a resistive or viscous term".to_string())
+        } else if self.runtime_source.is_some() || !self.boundary_dags.is_empty() {
+            Some("a user source or a driven face".to_string())
+        } else {
+            None
+        }
+    }
+
+    /// the setting or store the poynting transfer refuses, if any: the kernel-set scope of
+    /// `poynting_configuration_refusal`, on a flat cartesian undivided single grid in host memory
+    /// with the gas alone (immersed bodies refused)
+    fn poynting_refusal(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> Option<String> {
+        use symbi_sim::state::BoundaryType;
+        let b = &sim.boundaries;
+        if let Some(reason) = self.poynting_configuration_refusal() {
+            Some(reason)
+        } else if transport_metric(&sim.geom) != symbi_geometry::Spacetime::Minkowski {
+            Some(format!("the {:?} spacetime", sim.geom.spacetime))
+        } else if sim.geom.coords != symbi_geometry::Geometry::Cartesian {
+            Some(format!("the {:?} chart", sim.geom.coords))
+        } else if sim.geom.whole_span.is_some() {
+            Some("a tile of a decomposed grid".to_string())
+        } else if (0..D).any(|ax| b.lo(ax) == BoundaryType::CoarseFine || b.hi(ax) == BoundaryType::CoarseFine) {
+            Some("a refined level".to_string())
+        } else if sim.immersed.is_some() {
+            Some("an immersed body".to_string())
+        } else {
+            None
+        }
+    }
+
+    fn transfers_energy(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> bool {
+        self.poynting_energy_flux || sim.fields.mhd.as_ref().is_some_and(|mhd| mhd.poynting.is_some())
+    }
+
+    fn transfer_refusal(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> Option<String> {
+        self.poynting_refusal(sim).or_else(|| {
+            sim.fields.mhd.as_ref().is_none_or(|mhd| mhd.poynting.is_none())
+                .then(|| "a store without its fields (MhdStaggeredFields::alloc_poynting)".into())
+        })
+    }
+
+    fn refuse_outside_poynting_scope(&self, sim: &FieldStore<D, 3, Mem, Sc>) {
+        if self.transfers_energy(sim) {
+            if let Some(reason) = self.transfer_refusal(sim) {
+                panic!("the poynting energy-flux transfer refuses {reason}");
+            }
+        }
+    }
+
+    /// each transfer kernel retains the field sampled by its own fan.
+    fn flat_flux_suffix(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> &'static str {
+        match (self.transfers_energy(sim), self.solver) {
+            (true, Solver::Hlle) => "_poynting",
+            (true, Solver::Hlld) => "_hlld_poynting",
+            _ => self.solver.kernel_suffix(),
+        }
+    }
+
     /// pick the Riemann solver; rejects one invalid for this regime. fluent.
     pub fn with_solver(mut self, solver: Solver) -> Result<Self, symbi_sim::state::ConfigError> {
         let regime = RegimeKind::of::<Sc, D, R>();
@@ -481,7 +567,13 @@ where
         // the chart on the r-z plane alone; curved keys it on the full grid-axis set, since a
         // curved kernel is baked per chart), and that difference is real; the order is not, and
         // now lives in `face_flux_name` with every other flux.
-        let flat = spacetime_slug(sim.geom.spacetime).is_empty();
+        // the transfer needs the face field from the same flat fan as its edge flux.
+        let spacetime = if sim.fields.mhd.as_ref().is_some_and(|mhd| mhd.poynting.is_some()) {
+            transport_metric(&sim.geom)
+        } else {
+            sim.geom.spacetime
+        };
+        let flat = spacetime_slug(spacetime).is_empty();
         let (solver_sfx, chart_sfx) = if flat {
             (
                 flat_suffix,
@@ -494,7 +586,7 @@ where
             prefix: Self::kernel_prefix(),
             solver: solver_sfx,
             geom: chart_sfx,
-            spacetime: sim.geom.spacetime,
+            spacetime,
             ndim: D,
             dir,
             ..Default::default()
@@ -534,7 +626,7 @@ where
 
     /// the face-flux kernel the production sweep runs for `dir` under the configured solver.
     fn face_flux_kernel(&self, sim: &FieldStore<D, 3, Mem, Sc>, dir: usize) -> String {
-        Self::flux_kernel_name(sim, dir, self.solver.kernel_suffix(), self.curved_solver_tag(sim))
+        Self::flux_kernel_name(sim, dir, self.flat_flux_suffix(sim), self.curved_solver_tag(sim))
     }
 
     /// the solver tag of the curved flux family for the configured solver: "" for HLLE and
@@ -657,6 +749,12 @@ where
                 }
                 ct::body_resistive_emf_on(sim, &stage_faces);
             }
+            // the poynting transfer rebuilt from the stage's own edge field, ahead of its RK2
+            // average; it writes energy fluxes only, and the curl integrates the averaged,
+            // spliced stored edge field
+            if self.transfers_energy(sim) {
+                ct::fofc_poynting_rebuild(sim, prefix, flag);
+            }
             if stage == 2 {
                 ct::average_with_predictor_emf(sim);
             }
@@ -693,7 +791,10 @@ where
                 // stage-entry faces. the live interior faces already hold this stage's curl.
                 let stage_faces = &sim.workspace.flux_reads_stage_faces;
                 stage_faces.store(true, std::sync::atomic::Ordering::Relaxed);
-                self.flux_impl(sim, dir, "", "_rusanov", 0.0);
+                // the first-order flux is the HLLE fan at theta 0; under the poynting transfer
+                // it also writes the resolved face field the rebuild splices
+                let first_order = if self.transfers_energy(sim) { "_poynting" } else { "" };
+                self.flux_impl(sim, dir, first_order, "_rusanov", 0.0);
                 stage_faces.store(false, std::sync::atomic::Ordering::Relaxed);
             },
             || self.c2p(sim),
@@ -753,7 +854,12 @@ where
             // gravity on magnetized gas.
             None,
             crate::regimes::fofc::CtHooks {
-                save: || crate::regimes::mhd_substrate::fofc_ct_save(sim),
+                save: || {
+                    crate::regimes::mhd_substrate::fofc_ct_save(sim);
+                    if self.transfers_energy(sim) {
+                        crate::regimes::mhd_substrate::fofc_poynting_save(sim);
+                    }
+                },
                 restore: || crate::regimes::mhd_substrate::fofc_restore_bcell_stage(sim),
                 flux_and_curl: rebuild_spliced_ct,
                 resync: resync_ct,
@@ -884,11 +990,12 @@ where
                 apply_additive();
                 SourceReplayOutcome::ConservativeReplay
             },
-            // curved GRMHD alone has the projection tier; where it ran and still left an exterior
-            // cell outside G, replaying the step beats waiving that cell's conservation.
-            Self::kernel_prefix() == "rmhd"
-                && has_energy
-                && sim.geom.spacetime != symbi_geometry::Spacetime::Minkowski,
+            // a gas-only freeze would lose the energy exchanged across shared
+            // faces. replay the whole step with both fields at the same clock.
+            self.transfers_energy(sim)
+                || (Self::kernel_prefix() == "rmhd"
+                    && has_energy
+                    && sim.geom.spacetime != symbi_geometry::Spacetime::Minkowski),
         )
     }
 }
@@ -1004,8 +1111,10 @@ where
     }
 
     fn flux(&self, sim: &FieldStore<D, 3, Mem, Sc>, dir: usize) {
+        // the sweep is the first phase of a stage that binds the transfer's fields
+        self.refuse_outside_poynting_scope(sim);
         // the production sweep: the configured solver + slope limiter.
-        self.flux_impl(sim, dir, self.solver.kernel_suffix(), self.curved_solver_tag(sim), self.theta);
+        self.flux_impl(sim, dir, self.flat_flux_suffix(sim), self.curved_solver_tag(sim), self.theta);
     }
 
     fn snapshot_stage_faces(&self, sim: &FieldStore<D, 3, Mem, Sc>) {
@@ -1709,9 +1818,81 @@ where
             self.eos_param.value(),
             self.theta,
         );
+        // the stage's own edge field is complete here, ahead of the RK2 average: the transfer
+        // moves the energy flux onto it before the conserved update reads the flux
+        if self.transfers_energy(sim) {
+            self.refuse_outside_poynting_scope(sim);
+            crate::regimes::mhd_substrate::save_own_emf(sim);
+            crate::regimes::mhd_substrate::poynting_transfer(sim);
+        }
     }
     fn runs_speed_pass(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> bool {
         self.speed_pass_runs(sim)
+    }
+
+    fn prepare_standalone(&self, sim: &mut FieldStore<D, 3, Mem, Sc>) -> symbi_xpu::Result<()> {
+        if sim.timestepping == symbi_sim::state::Timestepping::Rk2
+            && self.poynting_refusal(sim).is_none()
+        {
+            sim.fields.mhd.as_mut().expect("magnetic grid").alloc_poynting(&sim.geom.allocated)?;
+        }
+        self.validate_grid(sim, false)
+    }
+
+    fn validate_grid(&self, sim: &FieldStore<D, 3, Mem, Sc>, refined: bool) -> symbi_xpu::Result<()> {
+        if !self.transfers_energy(sim) {
+            return Ok(());
+        }
+        let refuse = |detail: &str| symbi_xpu::XpuError {
+            operation: "poynting_energy_flux",
+            code: -1,
+            detail: format!("poynting_energy_flux refuses {detail}"),
+        };
+        if refined {
+            return Err(refuse("a refined hierarchy"));
+        }
+        if let Some(reason) = self.transfer_refusal(sim) {
+            return Err(refuse(&reason));
+        }
+        if sim.timestepping != symbi_sim::state::Timestepping::Rk2 {
+            return Err(refuse("a march other than RK2"));
+        }
+        // every RK stage reads the unmodified fan at the edge solve and the
+        // transferred flux at the gas update. the curl reads the completed EMF.
+        use symbi_sim::stage::PhaseKind;
+        use symbi_sim::stage_readiness::{gates_of, ready_at_its_place};
+        let gates = gates_of(sim, self);
+        for (kind, inputs) in [
+            (PhaseKind::Efield, self.efield_inputs(sim)),
+            (PhaseKind::Godunov, self.godunov_inputs(sim)),
+            (PhaseKind::StageCurl, self.curl_inputs(sim)),
+        ] {
+            let inputs = inputs.ok_or_else(|| refuse("undeclared stage inputs"))?;
+            for stage in 0..sim.timestepping.stages().len() {
+                ready_at_its_place(self.stage_pipeline(sim), gates, kind, &inputs, stage)
+                    .map_err(|reason| refuse(&format!("{kind:?} inputs at stage {stage}: {reason:?}")))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_pipeline(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> &'static [symbi_sim::stage::Phase] {
+        use symbi_sim::stage::{POYNTING_PIPELINE, STAGE_PIPELINE};
+        if self.transfers_energy(sim) { POYNTING_PIPELINE } else { STAGE_PIPELINE }
+    }
+
+    fn godunov_inputs(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> Option<Vec<symbi_sim::stage_readiness::StageInput>> {
+        use symbi_sim::stage::{FieldSet, PhaseKind};
+        use symbi_sim::stage_readiness::{Part, StageInput, Version};
+        if !self.transfers_energy(sim) {
+            return None;
+        }
+        let own = |field, version| StageInput { field, part: Part::Interior, version, reach: 0 };
+        Some(vec![
+            own(FieldSet::CONS, Version::StageEntry),
+            own(FieldSet::UN, Version::StepEntry),
+            own(FieldSet::FLUX, Version::After(PhaseKind::Efield)),
+        ])
     }
 
     fn flux_inputs(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> Option<Vec<symbi_sim::stage_readiness::StageInput>> {
@@ -1750,7 +1931,7 @@ where
         Some(inputs)
     }
 
-    fn efield_inputs(&self, _sim: &FieldStore<D, 3, Mem, Sc>) -> Option<Vec<symbi_sim::stage_readiness::StageInput>> {
+    fn efield_inputs(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> Option<Vec<symbi_sim::stage_readiness::StageInput>> {
         use symbi_sim::stage::{FieldSet, PhaseKind};
         use symbi_sim::stage_readiness::{Part, StageInput, Version};
         let own = |field, version| StageInput { field, part: Part::Interior, version, reach: 0 };
@@ -1761,6 +1942,9 @@ where
             own(FieldSet::PRIM, Version::StageEntry),
             own(FieldSet::MAG, Version::StageEntry),
         ];
+        if self.transfers_energy(sim) {
+            inputs.push(own(FieldSet::RIEMANN_FACE, Version::After(PhaseKind::Flux)));
+        }
         if self.edge_ct_method() == CtMethod::Uct {
             inputs.push(own(FieldSet::WAVE_SPEEDS, Version::After(PhaseKind::WaveSpeeds)));
         }

@@ -258,6 +258,38 @@ pub fn rmhd_ct_curl_2d_dir_gv(dir: SweepAxis) -> KernelProgram {
     })
 }
 
+/// replace each in-plane induction flux in the electromagnetic energy transport
+/// with the oriented mean of the two incident edge fields. the saved fan energy
+/// lets a first-order redo rebuild the transfer exactly once after splicing.
+pub fn rmhd_poynting_transfer_gv(ndim: usize, dir: SweepAxis) -> KernelProgram {
+    let dir = dir.index();
+    trace_kernel(|cx| {
+        let riemann = cx.field("flux_nrg", FieldRef::flux_nrg());
+        let mut change = Gv::ZERO;
+        for tt in (0..ndim).filter(|&tt| tt != dir) {
+            let cyclic = tt == (dir + 1) % 3;
+            let key = if ndim == 2 {
+                CtScratchKey::edge(CtEdgeCt::Emf, CtWireName::Ez)
+            } else if cyclic {
+                CtScratchKey::edge(CtEdgeCt::EmfIncident(Transverse::B), CtWireName::EP2)
+            } else {
+                CtScratchKey::edge(CtEdgeCt::EmfIncident(Transverse::A), CtWireName::EP1)
+            };
+            let mut offsets = vec![0; ndim];
+            offsets[tt] = 1;
+            let mean = Gv::from_f64(0.5) * (ct_field(cx, key) + ct_field_at(cx, key, ndim, &offsets));
+            let induction = cx.field(&format!("flux_mag_{tt}"), FieldRef::FluxMag(tt as u8));
+            let resolved = cx.field(&format!("face_mag_{tt}"), FieldRef::FaceMag(tt as u8));
+            let oriented = if cyclic { Gv::ZERO - mean } else { mean };
+            change = change + (oriented - induction) * resolved;
+        }
+        vec![
+            KernelWrite::new("face_nrg", FieldRef::FaceNrg, riemann.node()),
+            KernelWrite::new("flux_nrg_new", FieldRef::flux_nrg(), (riemann + change).node()),
+        ]
+    })
+}
+
 /// the 2.5D cartesian ohmic resistive edge EMF: adds the anomalous/ohmic contribution `eta * J_z`
 /// to the out-of-plane edge EMF `ez` (efield[0]) in place, where `J_z = dB_y/dx - dB_x/dy` is the
 /// current on the z-edge from the staggered face field (`bx` = bface[0], `by` = bface[1]). the
@@ -1349,19 +1381,34 @@ fn uct_hllc_coeffs<'t>(
     }
 }
 
-/// the UCT edge EMF in master form (mignone & del zanna 2020, Eq. 33) — the structure that
-/// generalizes across riemann solvers by swapping only the per-direction (a^L, a^R, d) coefficients
-/// (`uct_*_coeffs`). for the out-of-plane (z) edge:
-/// ```text
-///   Ez = -vbar_x (a^L_x B_y^E + a^R_x B_y^W) + d_x (B_y^E - B_y^W)   [x: advect + diffuse B_y]
-///       + vbar_y (a^L_y B_x^N + a^R_y B_x^S) - d_y (B_x^N - B_x^S)   [y: advect + diffuse B_x]
-/// ```
-/// `vbar_t` is the upwind transverse velocity (Eq. 29, from the edge speeds); the `B` are the
-/// staggered div-free face fields (B_y on y-faces E/W, B_x on x-faces N/S); the edge speeds are the
-/// max over the 4 surrounding cells (the paper-sanctioned maximal-diffusion edge reconstruction).
-/// reduces to `v_y B_x - v_x B_y` in the symmetric-speed limit; the diffusion matches the verified
-/// compact Eq. 27. div(B)=0 preserved (a CT curl of one edge EMF, independent of the coefficients).
-/// component-agnostic: only the gather offsets are geometric (g1/g2 = the perpendicular grid plane).
+/// reconstruct each quadrant's velocity at the corner and pair it with
+/// its own staggered fields before averaging. a plane-parallel stencil then
+/// retains the correlation between transverse field and normal velocity.
+fn corner_advection<'t>(
+    cx: TraceCx<'t>, ndim: usize, g1: usize, g2: usize, theta: Gv<'t>,
+    keys: [&str; 2], bx: [Gv<'t>; 2], by: [Gv<'t>; 2],
+    wx: [Gv<'t>; 2], wy: [Gv<'t>; 2],
+) -> Gv<'t> {
+    let [ne, nw, se, sw] = edge_corner_offsets(ndim, g1, g2);
+    let quadrant = |base: &[i32], ii: usize, jj: usize| {
+        let velocity = |key: &str, component| {
+            let role = CtCellCt::Vel(component);
+            let center = gv_field_at(cx, key, role, ndim, base);
+            let face = |axis, side| {
+                let sign = if side == 0 { 1.0 } else { -1.0 };
+                recon_cell_to_face(cx, ndim, theta, key, role, base, axis, sign)
+            };
+            center + ((face(g1, ii) - center) + (face(g2, jj) - center))
+        };
+        let vx = velocity(keys[0], PlaneComp::P1);
+        let vy = velocity(keys[1], PlaneComp::P2);
+        (wx[ii] * wy[jj]) * (vy * bx[jj] - vx * by[ii])
+    };
+    (quadrant(&sw, 0, 0) + quadrant(&se, 1, 0))
+        + (quadrant(&nw, 0, 1) + quadrant(&ne, 1, 1))
+}
+
+/// flat RMHD UCT with two-wave corner weights and staggered magnetic jumps.
 pub fn rmhd_edge_emf_uct_gv(ndim: usize, g1: usize, g2: usize) -> KernelProgram {
     trace_kernel(|cx| {
         gv_register_field(cx, "edge_vp1", CtCellCt::Vel(PlaneComp::P1));
@@ -1382,14 +1429,6 @@ pub fn rmhd_edge_emf_uct_gv(ndim: usize, g1: usize, g2: usize) -> KernelProgram 
         let zero = vec![0i32; ndim];
         let half = Gv::from_f64(0.5);
         let zero_g = Gv::ZERO;
-        // cell velocity gathers. corners about the edge (lower-left of cell NE): NE=0, NW=-g1, SE=-g2,
-        // SW=-g1-g2. the side velocities are the 2-cell averages straddling the edge.
-        let vp1 = |o: &[i32]| gv_field_at(cx, "edge_vp1", CtCellCt::Vel(PlaneComp::P1), ndim, o);
-        let vp2 = |o: &[i32]| gv_field_at(cx, "edge_vp2", CtCellCt::Vel(PlaneComp::P2), ndim, o);
-        let vx_e = (vp1(&zero) + vp1(&cm(&[g2]))) * half; // East cells (NE, SE)
-        let vx_w = (vp1(&cm(&[g1])) + vp1(&cm(&[g1, g2]))) * half; // West (NW, SW)
-        let vy_n = (vp2(&zero) + vp2(&cm(&[g1]))) * half; // North (NE, NW)
-        let vy_s = (vp2(&cm(&[g2])) + vp2(&cm(&[g1, g2]))) * half; // South (SE, SW)
         // edge signal speeds: max over the 4 surrounding cells (maximal-diffusion edge reconstruction).
         let max4 = |key: &str, path: CtFaceCt| {
             let v0 = gv_field_at(cx, key, path, ndim, &zero);
@@ -1412,10 +1451,6 @@ pub fn rmhd_edge_emf_uct_gv(ndim: usize, g1: usize, g2: usize) -> KernelProgram 
         // the solver-specific coefficients; HLL here, and the only piece an hllc/hlld variant replaces.
         let ux = uct_hll_coeffs(apx, amx);
         let uy = uct_hll_coeffs(apy, amy);
-        // upwind transverse velocities (Eq. 29): vbar_x upwind in x (alpha^+ carries the West/left state),
-        // vbar_y upwind in y (alpha^+ carries the South/lower state).
-        let vbar_x = weighted_average(apx, vx_w, amx, vx_e);
-        let vbar_y = weighted_average(apy, vy_s, amy, vy_n);
         // staggered face B PLM-reconstructed a half-cell to the edge (M&DZ: the staggered transverse
         // field reconstructed from the adjacent interface — the load-bearing 2nd-order piece). geometry
         // verified vs the CT curl: Ez[i,j] is the corner (i-1/2,j-1/2); B_y is at the corner's y but
@@ -1463,7 +1498,11 @@ pub fn rmhd_edge_emf_uct_gv(ndim: usize, g1: usize, g2: usize) -> KernelProgram 
             g2,
             1.0,
         ); // B_x[i,j-1], recon +1/2 in y
-        let emf = uct_master_emf(&ux, &uy, vbar_x, vbar_y, by_e, by_w, bx_n, bx_s);
+        let adv = corner_advection(
+            cx, ndim, g1, g2, theta, ["edge_vp1", "edge_vp2"],
+            [bx_s, bx_n], [by_w, by_e], [ux.al, ux.ar], [uy.al, uy.ar],
+        );
+        let emf = adv + (ux.dl * (by_e - by_w) - uy.dl * (bx_n - bx_s));
         vec![KernelWrite::new(
             CtWireName::Emf.render(),
             CtEdgeCt::Emf,
@@ -2478,21 +2517,13 @@ impl EmfFace {
     }
 }
 
-/// chart plumbing for [`rmhd_edge_emf_uct_hlld_impl`] — everything the wave-sum composition does
-/// not own: where each riemann's geometry lives and which solver runs its fan. the builder calls
-/// the tracing methods in a fixed order (corner prelude, then each face's position/ADM data ahead
-/// of that face's reconstructions and its fan after them, then the corner transport factors), so
-/// every chart keeps its own op sequence in the traced graph.
+/// curved charts trace metric data at the corner and each face center.
+/// the interface speed and transport factors use those same locations.
 trait WaveSumChart {
-    fn ndim(&self) -> usize;
-    /// `(g1, g2, pc1, pc2, out)`: the in-plane grid axes, the world components they carry, and
-    /// the out-of-plane world component. flat charts are plane-local: `(g1, g2, 0, 1, 2)`.
-    fn plane(&self) -> (usize, usize, usize, usize, usize);
-    /// traces the corner world position (the densitization point). nothing on the flat chart.
+    fn components(&self) -> (usize, usize, usize);
     fn corner_prelude<'t>(&mut self, cx: TraceCx<'t>, half: Gv<'t>);
-    /// traces the face-center position + ADM data and returns the moving-interface speed
-    /// `beta^n/alpha`; None on the flat chart (zero shift — no speed shift enters the fan).
-    fn face_vf<'t>(&mut self, cx: TraceCx<'t>, face: EmfFace, half: Gv<'t>) -> Option<Gv<'t>>;
+    /// traces the face-center ADM data and the moving-interface speed beta^n/alpha.
+    fn face_vf<'t>(&mut self, cx: TraceCx<'t>, face: EmfFace, half: Gv<'t>) -> Gv<'t>;
     /// traces the per-face riemann fan from the reconstructed L/R states along the face's world
     /// normal.
     fn face_states<'t>(
@@ -2503,20 +2534,18 @@ trait WaveSumChart {
         l: &MhdPrim<Gv<'t>, 3>,
         r: &MhdPrim<Gv<'t>, 3>,
     ) -> HlldStates<Gv<'t>, 3>;
-    /// traces the corner transport factors `(alpha, sqrt(gamma), beta_pc1, beta_pc2)`; None on
-    /// the flat chart (plain 2-cell-average advection, no densitization).
-    fn transport<'t>(&mut self, cx: TraceCx<'t>) -> Option<(Gv<'t>, Gv<'t>, Gv<'t>, Gv<'t>)>;
+    /// traces the corner transport factors (alpha, sqrt(gamma), beta_pc1, beta_pc2).
+    fn transport<'t>(&mut self, cx: TraceCx<'t>) -> (Gv<'t>, Gv<'t>, Gv<'t>, Gv<'t>);
 }
 
-/// the wave-sum UCT-HLLD edge-EMF graph traced once, generic over the chart plumbing: the flat,
-/// schwarzschild and kerr kernels are the same wave-sum composition (M&DZ Eq. 39 dissipation +
-/// Eq. 34 edge average + centered advection) up to where the geometry enters — the per-face
-/// riemann fan, the moving-interface speed, and the corner transport/densitization — so one
-/// builder carries all of them through [`WaveSumChart`].
-fn rmhd_edge_emf_uct_hlld_impl(chart: &mut impl WaveSumChart) -> KernelProgram {
+/// both edge solvers use the same staggered data and reconstructed states.
+/// the flat fan supplies induction residuals. curved charts supply shifted
+/// wave sums and densitize the corner transport.
+fn rmhd_edge_emf_uct_hlld_impl(
+    ndim: usize, g1: usize, g2: usize, mut chart: Option<&mut dyn WaveSumChart>,
+) -> KernelProgram {
     trace_kernel(|cx| {
-        let ndim = chart.ndim();
-        let (g1, g2, pc1, pc2, out) = chart.plane();
+        let (pc1, pc2, out) = chart.as_ref().map_or((0, 1, 2), |metric| metric.components());
         gv_register_field(cx, "e_rho", CtCellCt::Rho);
         gv_register_field(cx, "e_vp1", CtCellCt::Vel(PlaneComp::P1));
         gv_register_field(cx, "e_vp2", CtCellCt::Vel(PlaneComp::P2));
@@ -2533,7 +2562,9 @@ fn rmhd_edge_emf_uct_hlld_impl(chart: &mut impl WaveSumChart) -> KernelProgram {
         let eos = IdealGas { gamma };
         let avg2 = |a, b| (a + b) * half;
         let [ne, nw, se, sw] = edge_corner_offsets(ndim, g1, g2);
-        chart.corner_prelude(cx, half);
+        if let Some(metric) = chart.as_mut() {
+            metric.corner_prelude(cx, half);
+        }
         // the per-face riemann uses the same PLM-reconstructed L/R states the gas flux solves
         // (recon_cell_to_face); a 2-cell-averaged single edge riemann uses cell states that make the
         // EMF fan inconsistent with the flux at sharp reconstruction (the plm=2 checkerboard).
@@ -2611,30 +2642,66 @@ fn rmhd_edge_emf_uct_hlld_impl(chart: &mut impl WaveSumChart) -> KernelProgram {
         let bx_s_face = gv_field_at(cx, "e_bface_a", CtFaceCt::BFace(Transverse::A), ndim, &se);
         let by_w_face = gv_field_at(cx, "e_bface_b", CtFaceCt::BFace(Transverse::B), ndim, &nw);
         let by_e_face = gv_field_at(cx, "e_bface_b", CtFaceCt::BFace(Transverse::B), ndim, &ne);
-        // the wave-sum dissipative flux Phi (M&DZ Eq. 39) for a riemann whose transverse component is
-        // `t`, with staggered endpoints `bt_l`,`bt_r` and the single-/double-star fields from `st`.
-        // gated on `success` -> HLL dissipation (NaN-safe true select; the HLL branch uses only the
-        // finite lam). `vf` is the moving-interface speed (beta^n/alpha): a shifted chart evaluates
-        // the fan at x/t = vf, so every wave speed enters relative to it (lambda - vf) — matching the
-        // shifted gas HLLD flux, which is what keeps the edge EMF flux-consistent. the flat chart
-        // passes None: zero shift, and no speed shift enters the graph.
+        let xn = || [
+            prim_face(&nw, g1, 1.0, pc1, bx_n_face, pc2, by_w),
+            prim_face(&ne, g1, -1.0, pc1, bx_n_face, pc2, by_e),
+        ];
+        let xs = || [
+            prim_face(&sw, g1, 1.0, pc1, bx_s_face, pc2, by_w),
+            prim_face(&se, g1, -1.0, pc1, bx_s_face, pc2, by_e),
+        ];
+        let yw = || [
+            prim_face(&sw, g2, 1.0, pc2, by_w_face, pc1, bx_s),
+            prim_face(&nw, g2, -1.0, pc2, by_w_face, pc1, bx_n),
+        ];
+        let ye = || [
+            prim_face(&se, g2, 1.0, pc2, by_e_face, pc1, bx_s),
+            prim_face(&ne, g2, -1.0, pc2, by_e_face, pc1, bx_n),
+        ];
+        let Some(chart) = chart else {
+            // the residual uses the selected induction flux, including both
+            // supersonic branches and the actual HLLE fallback of the fan.
+            fn residual<'t>(
+                eos: &IdealGas<Gv<'t>>,
+                left: &MhdPrim<Gv<'t>, 3>,
+                right: &MhdPrim<Gv<'t>, 3>,
+                normal: usize,
+                tangent: usize,
+            ) -> Gv<'t> {
+                let ideal = |side: &MhdPrim<Gv<'t>, 3>| {
+                    side.vel()[normal] * side.mag()[tangent] - side.vel()[tangent] * side.mag()[normal]
+                };
+                let flux = hlld_rmhd(
+                    &Rmhd, eos, left, right, &Normalized::axis(normal), Gv::ZERO, &SpatialMetric::flat(),
+                );
+                Gv::HALF * (ideal(left) + ideal(right)) - flux.mag()[tangent]
+            }
+            let [xn_l, xn_r] = xn();
+            let [xs_l, xs_r] = xs();
+            let [yw_l, yw_r] = yw();
+            let [ye_l, ye_r] = ye();
+            let dx = half * (residual(&eos, &xn_l, &xn_r, pc1, pc2) + residual(&eos, &xs_l, &xs_r, pc1, pc2));
+            let dy = half * (residual(&eos, &yw_l, &yw_r, pc2, pc1) + residual(&eos, &ye_l, &ye_r, pc2, pc1));
+            let adv = corner_advection(
+                cx, ndim, g1, g2, theta, ["e_vp1", "e_vp2"],
+                [bx_s, bx_n], [by_w, by_e], [half; 2], [half; 2],
+            );
+            let emf = adv + (dx - dy);
+            return vec![KernelWrite::new(CtWireName::Emf.render(), CtEdgeCt::Emf, emf.node())];
+        };
+        // wave speeds relative to the shifted interface. a failed fan
+        // contributes the two-wave dissipation on the same staggered jump.
         fn wave_sum<'t>(
             st: &HlldStates<Gv<'t>, 3>,
             t: usize,
             bt_l: Gv<'t>,
             bt_r: Gv<'t>,
-            vf: Option<Gv<'t>>,
+            vf: Gv<'t>,
             half: Gv<'t>,
             zero_g: Gv<'t>,
         ) -> Gv<'t> {
-            let (l0, a0, a1, l1) = match vf {
-                Some(vf) => {
-                    let (l0, l1) = (st.lam[0] - vf, st.lam[1] - vf);
-                    let (a0, a1) = (st.alf[0] - vf, st.alf[1] - vf);
-                    (l0, a0, a1, l1)
-                }
-                None => (st.lam[0], st.alf[0], st.alf[1], st.lam[1]),
-            };
+            let (l0, l1) = (st.lam[0] - vf, st.lam[1] - vf);
+            let (a0, a1) = (st.alf[0] - vf, st.alf[1] - vf);
             let phi_hlld = half
                 * hlld_wave_sum_terms(
                     l0.abs(),
@@ -2657,12 +2724,10 @@ fn rmhd_edge_emf_uct_hlld_impl(chart: &mut impl WaveSumChart) -> KernelProgram {
         // Phi_x = 1/2(Phi_N + Phi_S) (M&DZ Eq. 34 edge average). normal B = the staggered face value;
         // transverse B = by_w / by_e.
         let vf_xn = chart.face_vf(cx, EmfFace::XNorth, half);
-        let xn_l = prim_face(&nw, g1, 1.0, pc1, bx_n_face, pc2, by_w);
-        let xn_r = prim_face(&ne, g1, -1.0, pc1, bx_n_face, pc2, by_e);
+        let [xn_l, xn_r] = xn();
         let st_xn = chart.face_states(cx, EmfFace::XNorth, &eos, &xn_l, &xn_r);
         let vf_xs = chart.face_vf(cx, EmfFace::XSouth, half);
-        let xs_l = prim_face(&sw, g1, 1.0, pc1, bx_s_face, pc2, by_w);
-        let xs_r = prim_face(&se, g1, -1.0, pc1, bx_s_face, pc2, by_e);
+        let [xs_l, xs_r] = xs();
         let st_xs = chart.face_states(cx, EmfFace::XSouth, &eos, &xs_l, &xs_r);
         let phi_x = avg2(
             wave_sum(&st_xn, pc2, by_w, by_e, vf_xn, half, zero_g),
@@ -2671,12 +2736,10 @@ fn rmhd_edge_emf_uct_hlld_impl(chart: &mut impl WaveSumChart) -> KernelProgram {
         // the grid-g2-face riemann (world normal pc2) dissipates the transverse pc1 field. per-face:
         // West (SW->NW) and East (SE->NE). normal B = the staggered face value; transverse B = bx_s / bx_n.
         let vf_yw = chart.face_vf(cx, EmfFace::YWest, half);
-        let yw_l = prim_face(&sw, g2, 1.0, pc2, by_w_face, pc1, bx_s);
-        let yw_r = prim_face(&nw, g2, -1.0, pc2, by_w_face, pc1, bx_n);
+        let [yw_l, yw_r] = yw();
         let st_yw = chart.face_states(cx, EmfFace::YWest, &eos, &yw_l, &yw_r);
         let vf_ye = chart.face_vf(cx, EmfFace::YEast, half);
-        let ye_l = prim_face(&se, g2, 1.0, pc2, by_e_face, pc1, bx_s);
-        let ye_r = prim_face(&ne, g2, -1.0, pc2, by_e_face, pc1, bx_n);
+        let [ye_l, ye_r] = ye();
         let st_ye = chart.face_states(cx, EmfFace::YEast, &eos, &ye_l, &ye_r);
         let phi_y = avg2(
             wave_sum(&st_yw, pc1, bx_s, bx_n, vf_yw, half, zero_g),
@@ -2685,32 +2748,18 @@ fn rmhd_edge_emf_uct_hlld_impl(chart: &mut impl WaveSumChart) -> KernelProgram {
         // advective velocities at the corner (2-cell averages straddling the edge). a curved chart
         // upgrades them to the transport velocity vtilde = alpha v - beta on each in-plane axis, and
         // densitizes the coordinate EMF to Etilde = sqrt(gamma)(corner) * E.
-        let tp = chart.transport(cx);
+        let (alpha, sqrtg, beta_x, beta_y) = chart.transport(cx);
         let vp1 = |o: &[i32]| gv_field_at(cx, "e_vp1", CtCellCt::Vel(PlaneComp::P1), ndim, o);
         let vp2 = |o: &[i32]| gv_field_at(cx, "e_vp2", CtCellCt::Vel(PlaneComp::P2), ndim, o);
-        let (vx_w, vx_e, vy_s, vy_n) = match tp {
-            Some((alpha_c, _, beta_x_c, beta_y_c)) => (
-                alpha_c * avg2(vp1(&nw), vp1(&sw)) - beta_x_c,
-                alpha_c * avg2(vp1(&ne), vp1(&se)) - beta_x_c,
-                alpha_c * avg2(vp2(&sw), vp2(&se)) - beta_y_c,
-                alpha_c * avg2(vp2(&nw), vp2(&ne)) - beta_y_c,
-            ),
-            None => (
-                avg2(vp1(&nw), vp1(&sw)),
-                avg2(vp1(&ne), vp1(&se)),
-                avg2(vp2(&sw), vp2(&se)),
-                avg2(vp2(&nw), vp2(&ne)),
-            ),
-        };
-        // E = -1/2(v_x^E B_y^E + v_x^W B_y^W) + 1/2(v_y^N B_x^N + v_y^S B_x^S) + Phi_x - Phi_y.
+        let vx_w = alpha * avg2(vp1(&nw), vp1(&sw)) - beta_x;
+        let vx_e = alpha * avg2(vp1(&ne), vp1(&se)) - beta_x;
+        let vy_s = alpha * avg2(vp2(&sw), vp2(&se)) - beta_y;
+        let vy_n = alpha * avg2(vp2(&nw), vp2(&ne)) - beta_y;
         let ez = zero_g - half * (vx_e * by_e + vx_w * by_w)
             + half * (vy_n * bx_n + vy_s * bx_s)
             + phi_x
             - phi_y;
-        let emf = match tp {
-            Some((_, sqrtg_c, _, _)) => sqrtg_c * ez,
-            None => ez,
-        };
+        let emf = sqrtg * ez;
         vec![KernelWrite::new(
             CtWireName::Emf.render(),
             CtEdgeCt::Emf,
@@ -2719,71 +2768,10 @@ fn rmhd_edge_emf_uct_hlld_impl(chart: &mut impl WaveSumChart) -> KernelProgram {
     })
 }
 
-/// the flat-spacetime chart: per-face MUB09 fans on the flat metric, unshifted speeds, no
-/// densitization.
-struct FlatWaveSum {
-    ndim: usize,
-    g1: usize,
-    g2: usize,
-}
-
-impl WaveSumChart for FlatWaveSum {
-    fn ndim(&self) -> usize {
-        self.ndim
-    }
-    fn plane(&self) -> (usize, usize, usize, usize, usize) {
-        (self.g1, self.g2, 0, 1, 2)
-    }
-    fn corner_prelude<'t>(&mut self, _cx: TraceCx<'t>, _half: Gv<'t>) {}
-    fn face_vf<'t>(&mut self, _cx: TraceCx<'t>, _face: EmfFace, _half: Gv<'t>) -> Option<Gv<'t>> {
-        None
-    }
-    fn face_states<'t>(
-        &mut self,
-        _cx: TraceCx<'t>,
-        face: EmfFace,
-        eos: &IdealGas<Gv<'t>>,
-        l: &MhdPrim<Gv<'t>, 3>,
-        r: &MhdPrim<Gv<'t>, 3>,
-    ) -> HlldStates<Gv<'t>, 3> {
-        let n = face.normal(0, 1);
-        hlld_rmhd_states(
-            &Rmhd,
-            eos,
-            l,
-            r,
-            &Normalized::axis(n),
-            &SpatialMetric::flat(),
-        )
-    }
-    fn transport<'t>(&mut self, _cx: TraceCx<'t>) -> Option<(Gv<'t>, Gv<'t>, Gv<'t>, Gv<'t>)> {
-        None
-    }
-}
-
-/// the relativistic UCT-HLLD edge EMF (RMHD). built from the wave-sum dissipative flux (mignone &
-/// del zanna 2020 Eq. 39 + MUB09 star states). the classical coefficient form (Eq. 44) bakes in a
-/// classical velocity-chi valid only in the newtonian limit, and it breaks the
-/// energy-telescoping property, which is why the wave-sum form serves here.
-///
-/// the EMF is the centered advection minus the per-direction dissipative flux Phi:
-/// ```text
-///   E_z = -1/2 (v_x^E B_y^E + v_x^W B_y^W) + 1/2 (v_y^N B_x^N + v_y^S B_x^S) + Phi_x - Phi_y
-/// ```
-/// where Phi is the exact HLLD induction-flux dissipation over the true star fields (M&DZ Eq. 39):
-/// ```text
-///   Phi = 1/2 [ |lambda^L|(B_t^{sL}-B_t^L) + |lambda^{sL}|(B_c-B_t^{sL})
-///             + |lambda^{sR}|(B_t^{sR}-B_c) + |lambda^R|(B_t^R-B_t^{sR}) ]
-/// ```
-/// `B_t^{sL,sR}` single-star (`hlld_rmhd_states.bstar`), `B_c` contact (`.bc`); `lambda` fast (`lam`),
-/// `lambda^{s}` alfven (`alf`). bounded by construction — field differences times |speed|, a pure
-/// polynomial in the star fields with no floor or clamp. reduces exactly to `-F_hlld_rmhd[B_t]` in
-/// 1D (verified to machine precision). the staggered transverse face fields are the riemann L/R (CT
-/// consistency, M&DZ p.8) so Phi damps the staggered checkerboard; cell velocities/rho/pre are the
-/// 2-cell edge average. gated on `success`: where the secant fails, Phi falls back to the HLL
-/// dissipation, which stays finite because the lam are finite.
+/// flat RMHD UCT with centered corner transport and the two oriented
+/// residuals of the induction flux selected by HLLD on each adjacent face.
 pub fn rmhd_edge_emf_uct_hlld_gv(ndim: usize, g1: usize, g2: usize) -> KernelProgram {
-    rmhd_edge_emf_uct_hlld_impl(&mut FlatWaveSum { ndim, g1, g2 })
+    rmhd_edge_emf_uct_hlld_impl(ndim, g1, g2, None)
 }
 
 /// the curved-spacetime 2.5D poloidal-plane chart (schwarzschild + spinning kerr): per-face
@@ -2810,11 +2798,8 @@ struct Gr2dWaveSum<'a> {
 }
 
 impl WaveSumChart for Gr2dWaveSum<'_> {
-    fn ndim(&self) -> usize {
-        2
-    }
-    fn plane(&self) -> (usize, usize, usize, usize, usize) {
-        (self.g1, self.g2, self.pc1, self.pc2, self.out)
+    fn components(&self) -> (usize, usize, usize) {
+        (self.pc1, self.pc2, self.out)
     }
     // the corner (grid-0 face, grid-1 face) — the advective-EMF densitization point.
     fn corner_prelude<'t>(&mut self, cx: TraceCx<'t>, _half: Gv<'t>) {
@@ -2826,7 +2811,7 @@ impl WaveSumChart for Gr2dWaveSum<'_> {
     // other grid axis on a cell center — the ADM data and the fan's metric are read at each
     // riemann's own face center, matching the gas HLLD flux. vf = beta^n/alpha is zero for the
     // zero-shift schwarzschild chart and for the theta-direction fan (beta^theta = 0).
-    fn face_vf<'t>(&mut self, cx: TraceCx<'t>, face: EmfFace, half: Gv<'t>) -> Option<Gv<'t>> {
+    fn face_vf<'t>(&mut self, cx: TraceCx<'t>, face: EmfFace, half: Gv<'t>) -> Gv<'t> {
         let (fa, co) = face.grid(self.g1, self.g2);
         let ca = 1 - fa;
         let cell = |d: usize, o: i64| {
@@ -2844,7 +2829,7 @@ impl WaveSumChart for Gr2dWaveSum<'_> {
             gr_plane_pos(self.coords, self.axes, c[0], c[1]),
         );
         self.face_pos[face.idx()] = Some((c[0].node(), c[1].node()));
-        Some(beta[face.normal(self.pc1, self.pc2)] / alpha)
+        beta[face.normal(self.pc1, self.pc2)] / alpha
     }
     fn face_states<'t>(
         &mut self,
@@ -2863,7 +2848,7 @@ impl WaveSumChart for Gr2dWaveSum<'_> {
         );
         hlld_rmhd_states_gr_ortho(eos, l, r, face.normal(self.pc1, self.pc2), &m)
     }
-    fn transport<'t>(&mut self, cx: TraceCx<'t>) -> Option<(Gv<'t>, Gv<'t>, Gv<'t>, Gv<'t>)> {
+    fn transport<'t>(&mut self, cx: TraceCx<'t>) -> (Gv<'t>, Gv<'t>, Gv<'t>, Gv<'t>) {
         let (r_f, th_f) = self.corner.expect("corner_prelude traces the corner first");
         let (alpha_c, sqrtg_c, beta_c) = gr_adm_at(
             cx,
@@ -2871,7 +2856,7 @@ impl WaveSumChart for Gr2dWaveSum<'_> {
             self.coords,
             gr_plane_pos(self.coords, self.axes, cx.gv(r_f), cx.gv(th_f)),
         );
-        Some((alpha_c, sqrtg_c, beta_c[self.pc1], beta_c[self.pc2]))
+        (alpha_c, sqrtg_c, beta_c[self.pc1], beta_c[self.pc2])
     }
 }
 
@@ -2896,7 +2881,7 @@ pub fn rmhd_edge_emf_uct_hlld_gr_gv(
 ) -> KernelProgram {
     let (pc1, pc2, g1, g2) = gr_ct_plane(axes);
     let out = 3 - pc1 - pc2;
-    rmhd_edge_emf_uct_hlld_impl(&mut Gr2dWaveSum {
+    rmhd_edge_emf_uct_hlld_impl(2, g1, g2, Some(&mut Gr2dWaveSum {
         spacetime,
         coords,
         spacing,
@@ -2908,7 +2893,7 @@ pub fn rmhd_edge_emf_uct_hlld_gr_gv(
         out,
         corner: None,
         face_pos: [None; 4],
-    })
+    }))
 }
 
 /// the curved-spacetime full-3D chart along edge axis `dir` (identity chart: world component ==
@@ -2937,11 +2922,8 @@ impl Gr3dWaveSum<'_> {
 }
 
 impl WaveSumChart for Gr3dWaveSum<'_> {
-    fn ndim(&self) -> usize {
-        3
-    }
-    fn plane(&self) -> (usize, usize, usize, usize, usize) {
-        (self.g1, self.g2, self.g1, self.g2, self.dir)
+    fn components(&self) -> (usize, usize, usize) {
+        (self.g1, self.g2, self.dir)
     }
     // the edge midpoint: cell-centered along `dir`, faces on the transverse pair — the
     // advective-EMF densitization point.
@@ -2954,7 +2936,7 @@ impl WaveSumChart for Gr3dWaveSum<'_> {
     }
     // the 3d position of the face point: the face's grid axis on the face, the other transverse
     // axis on a cell center, the edge axis cell-centered.
-    fn face_vf<'t>(&mut self, cx: TraceCx<'t>, face: EmfFace, half: Gv<'t>) -> Option<Gv<'t>> {
+    fn face_vf<'t>(&mut self, cx: TraceCx<'t>, face: EmfFace, half: Gv<'t>) -> Gv<'t> {
         let (fa, co) = face.grid(self.g1, self.g2);
         let ca = if fa == self.g1 { self.g2 } else { self.g1 };
         let mut c = [Gv::ZERO; 3];
@@ -2964,7 +2946,7 @@ impl WaveSumChart for Gr3dWaveSum<'_> {
         let pos = Tensor::new(c);
         let (alpha, _, beta) = gr_adm_at(cx, self.spacetime, self.coords, pos);
         self.face_pos[face.idx()] = Some(c.map(|v| v.node()));
-        Some(beta[face.normal(self.g1, self.g2)] / alpha)
+        beta[face.normal(self.g1, self.g2)] / alpha
     }
     fn face_states<'t>(
         &mut self,
@@ -2979,11 +2961,11 @@ impl WaveSumChart for Gr3dWaveSum<'_> {
         let m = gr_spatial_metric_at(cx, self.spacetime, self.coords, pos);
         hlld_rmhd_states_gr_ortho(eos, l, r, face.normal(self.g1, self.g2), &m)
     }
-    fn transport<'t>(&mut self, cx: TraceCx<'t>) -> Option<(Gv<'t>, Gv<'t>, Gv<'t>, Gv<'t>)> {
+    fn transport<'t>(&mut self, cx: TraceCx<'t>) -> (Gv<'t>, Gv<'t>, Gv<'t>, Gv<'t>) {
         let ids = self.corner.expect("corner_prelude traces the corner first");
         let corner = Tensor::new(ids.map(|id| cx.gv(id)));
         let (alpha_c, sqrtg_c, beta_c) = gr_adm_at(cx, self.spacetime, self.coords, corner);
-        Some((alpha_c, sqrtg_c, beta_c[self.g1], beta_c[self.g2]))
+        (alpha_c, sqrtg_c, beta_c[self.g1], beta_c[self.g2])
     }
 }
 
@@ -3005,7 +2987,7 @@ pub fn rmhd_edge_emf_uct_hlld_gr_3d_gv(
         "the 3d GR UCT-HLLD EMF is baked for the cartesian charts"
     );
     let dir = dir.index();
-    rmhd_edge_emf_uct_hlld_impl(&mut Gr3dWaveSum {
+    rmhd_edge_emf_uct_hlld_impl(3, (dir + 1) % 3, (dir + 2) % 3, Some(&mut Gr3dWaveSum {
         dir,
         spacetime,
         coords,
@@ -3014,7 +2996,7 @@ pub fn rmhd_edge_emf_uct_hlld_gr_3d_gv(
         g2: (dir + 2) % 3,
         corner: None,
         face_pos: [None; 4],
-    })
+    }))
 }
 
 /// the RK2 edge-EMF save `e_n = e` (pointwise copy; the generic 2-buffer copy the runtime also

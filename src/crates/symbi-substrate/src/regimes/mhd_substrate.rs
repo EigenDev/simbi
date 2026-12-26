@@ -20,7 +20,7 @@
 //  mhd_substrate::complete_stage_emf(sim, stage, eta); mhd_substrate::curl_stage_emf(sim, has_energy, dt, stage);
 // =============================================================================
 
-use symbi_ir::{CtCellCt, CtEdgeCt, CtFaceCt, CtScratch, FieldBind, Transverse};
+use symbi_ir::{CtCellCt, CtEdgeCt, CtFaceCt, CtScratch, FieldBind, FieldRef, Transverse};
 
 use symbi_algebra::OrderedNumeric;
 use symbi_carrier::Scalar;
@@ -1012,6 +1012,114 @@ pub(crate) fn fofc_ct_save<const D: usize, const DOF: usize, Mem, Sc>(
     fofc_copy_fields(&pairs);
 }
 
+/// the poynting transfer's fields of a store that enabled it.
+fn poynting_fields<const D: usize, const DOF: usize, Mem, Sc>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
+) -> &symbi_sim::state::PoyntingTransferFields<D, DOF, Mem, Sc>
+where
+    Mem: MemorySpace + Sync,
+    Sc: Scalar + OrderedNumeric,
+{
+    sim.fields
+        .mhd
+        .as_ref()
+        .and_then(|mhd| mhd.poynting.as_ref())
+        .expect("the poynting energy-flux transfer runs on a store with MhdStaggeredFields::alloc_poynting")
+}
+
+/// the poynting energy-flux transfer on the interior faces of every sweep axis
+/// (`rmhd_poynting_transfer_{D}d_{dir}`): from the live edge field, induction flux, resolved face
+/// field and energy flux, the riemann energy flux to `face_nrg` and the transferred flux in place
+/// to `flux.nrg`.
+pub(crate) fn poynting_transfer<const D: usize, const DOF: usize, Mem, Sc>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
+) where
+    Mem: MemorySpace + Sync,
+    Sc: Scalar + OrderedNumeric,
+{
+    let mhd = sim.fields.mhd.as_ref().expect("MHD requires mhd fields");
+    let poynting = poynting_fields(sim);
+    for dir in 0..D {
+        let (incident, _) = ct_face_curl::<D>(dir, &sim.geom.axes);
+        let incident = incident.expect("CT energy transport requires incident edges");
+        let name = format!("rmhd_poynting_transfer_{D}d_{dir}");
+        let energy_flux = sim.fields.flux[dir].nrg_field().expect("the poynting transfer moves the energy flux");
+        let slot = |b: &FieldBind| -> &Field<Sc, D, Mem> {
+            match b {
+                FieldBind::Ref(FieldRef::FluxMag(c)) => &mhd.bflux[dir][*c as usize],
+                FieldBind::Ref(FieldRef::FaceMag(c)) => &poynting.face_mag[dir][*c as usize],
+                FieldBind::Ref(FieldRef::FaceNrg) => &poynting.face_nrg[dir],
+                FieldBind::Ref(r) if *r == FieldRef::flux_nrg() => energy_flux,
+                _ => match ct_role(b) {
+                    Some(CtScratch::Edge(CtEdgeCt::Emf)) => &mhd.efield[incident.a],
+                    Some(CtScratch::Edge(CtEdgeCt::EmfIncident(t))) => &mhd.efield[incident.of(t)],
+                    _ => panic!("poynting_transfer: unknown slot '{}'", b.name()),
+                },
+            }
+        };
+        let (inputs, outputs) = bind_by_manifest(&name, slot);
+        let faces = sim.geom.interior.extend(dir, 0, 1);
+        dispatch_fields_each::<Sc, Mem, D>(&name, &faces, &inputs, &outputs, &[], &[]);
+    }
+}
+
+/// save the stage's own edge field `efield -> efield_own` ahead of the RK2 average, the edge
+/// field the first-order redo keeps on the edges outside its rebuild.
+pub(crate) fn save_own_emf<const D: usize, const DOF: usize, Mem, Sc>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
+) where
+    Mem: MemorySpace + Sync,
+    Sc: Scalar + OrderedNumeric,
+{
+    let mhd = sim.fields.mhd.as_ref().expect("MHD requires mhd fields");
+    let poynting = poynting_fields(sim);
+    let pairs: Vec<(&Field<Sc, D, Mem>, &Field<Sc, D, Mem>)> =
+        (0..D).map(|e| (&mhd.efield[e], &poynting.efield_own[e])).collect();
+    fofc_copy_fields(&pairs);
+}
+
+/// FOFC save of the poynting transfer, after the high-order gas flux save: the resolved face
+/// field `face_mag -> face_mag_ho`, and the riemann energy flux `face_nrg -> flux_ho.nrg`, so the
+/// gas splice keeps the high-order riemann flux on every face outside the replaced set and the
+/// rebuild applies the transfer to it once.
+pub(crate) fn fofc_poynting_save<const D: usize, const DOF: usize, Mem, Sc>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
+) where
+    Mem: MemorySpace + Sync,
+    Sc: Scalar + OrderedNumeric,
+{
+    let poynting = poynting_fields(sim);
+    let mut pairs: Vec<(&Field<Sc, D, Mem>, &Field<Sc, D, Mem>)> = Vec::with_capacity(D * DOF + D);
+    for d in 0..D {
+        for c in 0..DOF {
+            pairs.push((&poynting.face_mag[d][c], &poynting.face_mag_ho[d][c]));
+        }
+        let saved = sim.workspace.flux_ho[d].nrg_field().expect("the poynting redo saves the energy flux");
+        pairs.push((&poynting.face_nrg[d], saved));
+    }
+    fofc_copy_fields(&pairs);
+}
+
+/// FOFC rebuild of the poynting transfer once the redo has recomputed the stage's own edge field
+/// from the spliced induction flux and before the RK2 average: the own edge field keeps its
+/// high-order value on every edge touching no flagged cell, the resolved face field takes the
+/// face rule of the gas splice, and the transfer runs again on every face. a face whose riemann
+/// flux, induction flux, resolved field and both edges are the high-order ones reproduces its
+/// high-order transferred flux bit for bit.
+pub(crate) fn fofc_poynting_rebuild<const D: usize, const DOF: usize, Mem, Sc>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
+    prefix: &str,
+    flag: &Field<Sc, D, Mem>,
+) where
+    Mem: MemorySpace + Sync,
+    Sc: Scalar + OrderedNumeric,
+{
+    let poynting = poynting_fields(sim);
+    fofc_emf_splice_from(sim, flag, &poynting.efield_own);
+    fofc_splice_face_fields(sim, prefix, flag, &poynting.face_mag, &poynting.face_mag_ho);
+    poynting_transfer(sim);
+}
+
 /// FOFC: restore the stage-input cell B `bcell <- bcell_stage_input()`, so the cell-B
 /// predictor + the recomputed edge EMF read the correct base (matching the high-order
 /// stage). the accessor resolves the stage-0 elision: `snapshot_stage` (which captures
@@ -1070,16 +1178,33 @@ pub(crate) fn fofc_splice_induction<const D: usize, const DOF: usize, Mem, Sc>(
     Mem: MemorySpace + Sync,
     Sc: Scalar + OrderedNumeric,
 {
-    use crate::kernels::support::FaceDomain;
     let mhd = sim.fields.mhd.as_ref().expect("MHD requires mhd fields");
+    fofc_splice_face_fields(sim, prefix, flag, &mhd.bflux, &mhd.bflux_ho);
+}
+
+/// FOFC: the face splice `live[d][c] = face_flag ? live : high_order` of a per-axis, per-component
+/// face-field group, by the induction-flux splice kernel and over its window. the induction flux
+/// and the resolved face field of the poynting transfer splice by the same face rule as the gas
+/// flux.
+pub(crate) fn fofc_splice_face_fields<const D: usize, const DOF: usize, Mem, Sc>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
+    prefix: &str,
+    flag: &Field<Sc, D, Mem>,
+    live: &[symbi_sim::state::BfluxFields<D, DOF, Mem, Sc>; D],
+    high_order: &[symbi_sim::state::BfluxFields<D, DOF, Mem, Sc>; D],
+) where
+    Mem: MemorySpace + Sync,
+    Sc: Scalar + OrderedNumeric,
+{
+    use crate::kernels::support::FaceDomain;
     for dir in 0..D {
         let name = format!("{prefix}_fofc_bflux_splice_{D}d_{dir}");
         let slot = |b: &FieldBind| -> &Field<Sc, D, Mem> {
             match ct_role(b) {
                 Some(CtScratch::Cell(CtCellCt::FofcFlag)) => flag,
-                Some(CtScratch::Face(CtFaceCt::BFluxFirstOrder(c))) => &mhd.bflux[dir][c.index()],
-                Some(CtScratch::Face(CtFaceCt::BFluxHighOrder(c))) => &mhd.bflux_ho[dir][c.index()],
-                _ => panic!("fofc_splice_induction: unknown slot '{}'", b.name()),
+                Some(CtScratch::Face(CtFaceCt::BFluxFirstOrder(c))) => &live[dir][c.index()],
+                Some(CtScratch::Face(CtFaceCt::BFluxHighOrder(c))) => &high_order[dir][c.index()],
+                _ => panic!("fofc_splice_face_fields: unknown slot '{}'", b.name()),
             }
         };
         let (inputs, outputs) = bind_by_manifest(&name, slot);
@@ -1108,14 +1233,28 @@ pub(crate) fn fofc_emf_splice<const D: usize, const DOF: usize, Mem, Sc>(
     Sc: Scalar + OrderedNumeric,
 {
     let mhd = sim.fields.mhd.as_ref().expect("MHD requires mhd fields");
+    fofc_emf_splice_from(sim, flag, &mhd.efield_ho);
+}
+
+/// FOFC: the edge splice `efield[edge] = edge_flag ? efield : high_order` with the high-order
+/// edge field taken from `high_order`, by the edge-EMF splice kernel over the edge domain.
+pub(crate) fn fofc_emf_splice_from<const D: usize, const DOF: usize, Mem, Sc>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
+    flag: &Field<Sc, D, Mem>,
+    high_order: &symbi_sim::state::EfieldFields<D, Mem, Sc>,
+) where
+    Mem: MemorySpace + Sync,
+    Sc: Scalar + OrderedNumeric,
+{
+    let mhd = sim.fields.mhd.as_ref().expect("MHD requires mhd fields");
     for edge in ct_edges::<D>(&sim.geom.axes) {
         let name = format!("fofc_emf_splice_{D}d_{}", edge.name_k.index());
         let slot = |b: &FieldBind| -> &Field<Sc, D, Mem> {
             match ct_role(b) {
                 Some(CtScratch::Cell(CtCellCt::FofcFlag)) => flag,
                 Some(CtScratch::Edge(CtEdgeCt::Emf)) => &mhd.efield[edge.slot],
-                Some(CtScratch::Edge(CtEdgeCt::EmfHighOrder)) => &mhd.efield_ho[edge.slot],
-                _ => panic!("fofc_emf_splice: unknown slot '{}'", b.name()),
+                Some(CtScratch::Edge(CtEdgeCt::EmfHighOrder)) => &high_order[edge.slot],
+                _ => panic!("fofc_emf_splice_from: unknown slot '{}'", b.name()),
             }
         };
         let (inputs, outputs) = bind_by_manifest(&name, slot);
@@ -1377,6 +1516,23 @@ fn edge_emf_kernel_name<const D: usize>(
     }
 }
 
+/// the metric seen by the magnetic transport operator. the cartesian
+/// kerr-schild perturbation is proportional to the geometric mass, including
+/// for finite spin. other coordinate systems retain their chart factors.
+pub(crate) fn transport_metric<const D: usize>(
+    geom: &symbi_sim::state::PartitionGeometry<D>,
+) -> symbi_geometry::Spacetime {
+    use symbi_geometry::{Geometry, Spacetime};
+    if geom.coords == Geometry::Cartesian
+        && matches!(geom.spacetime, Spacetime::SchwarzschildKS | Spacetime::KerrKS)
+        && geom.spacetime_scalars.iter().any(|(name, mass)| name == "schwarzschild_mass" && *mass == 0.0)
+    {
+        Spacetime::Minkowski
+    } else {
+        geom.spacetime
+    }
+}
+
 /// the refusal of a constrained-transport method on a chart: the message naming the method, the
 /// chart and the first edge whose EMF kernel `built` does not hold, or `None` when every edge of
 /// the chart has one. `built` answers whether a kernel of the given name was emitted; production
@@ -1415,7 +1571,7 @@ pub(crate) fn refuse_unbuilt_edge_emf<const D: usize, const DOF: usize, Mem, Sc>
     Mem: MemorySpace + Sync,
     Sc: Scalar + OrderedNumeric,
 {
-    let st = spacetime_slug(sim.geom.spacetime);
+    let st = spacetime_slug(transport_metric(&sim.geom));
     let refusal = unbuilt_edge_emf::<D>(
         sim.geom.coords,
         &sim.geom.axes,
@@ -1448,7 +1604,7 @@ pub(crate) fn efield<const D: usize, const DOF: usize, Mem, Sc>(
     // the RMHD UCT-HLLD edge EMF declares the EOS scalar (gamma); the UCT edge EMFs declare the PLM
     // slope limiter (theta, for the transverse R+/- reconstruction of the staggered fields); the rest
     // have an empty scalar manifest. resolve by manifest so one call serves all.
-    let st = spacetime_slug(sim.geom.spacetime);
+    let st = spacetime_slug(transport_metric(&sim.geom));
     let sfx = mhd_geom_suffix(sim.geom.coords, &sim.geom.axes);
     // the GR EMF reads the metric mass (+ spin) and the log-aware face-position scalars.
     let (x_lo_k, dx_k) = kernel_geom(

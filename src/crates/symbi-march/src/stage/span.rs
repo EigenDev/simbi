@@ -52,17 +52,22 @@ pub struct Schedule {
 impl StageSpan {
     /// the endpoints follow named phases of the same table that supplies their operands.
     pub fn schedule(self) -> Schedule {
+        self.schedule_for(STAGE_PIPELINE)
+    }
+
+    /// slice the shared phase order with the field effects of this method.
+    pub fn schedule_for(self, pipeline: &'static [Phase]) -> Schedule {
         use PhaseKind::{AxisEmf, C2p, Fofc, Godunov, StageCurl};
         use StageExit::{Complete, Handoff, Mark};
         use StageSpan::*;
 
         let place = |kind| {
-            STAGE_PIPELINE
+            pipeline
                 .iter()
                 .position(|phase| phase.kind == kind)
                 .expect("stage boundary in the pipeline")
         };
-        let end = STAGE_PIPELINE.len();
+        let end = pipeline.len();
         let (start, stop, exit) = match self {
             Whole => (0, end, Complete),
             ThroughMark | WithFluxThroughMark => (0, place(Fofc), Mark),
@@ -76,7 +81,7 @@ impl StageSpan {
             AfterStageCurlThroughMark => (place(StageCurl) + 1, place(Fofc), Mark),
             FromCorrection => (place(Fofc), end, Complete),
         };
-        let (prior, phases) = STAGE_PIPELINE[..stop].split_at(start);
+        let (prior, phases) = pipeline[..stop].split_at(start);
         Schedule {
             prior,
             phases,

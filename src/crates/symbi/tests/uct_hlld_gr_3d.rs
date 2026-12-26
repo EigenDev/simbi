@@ -112,13 +112,13 @@ fn swirl_prim(x: f64, y: f64, z: f64) -> MhdPrim<f64, 3> {
 }
 
 macro_rules! gr_divb_gate {
-    ($metric:expr, $metric_ty:ty, $x_lo:expr, $t_final:expr, $min_steps:expr, $solver:expr, $ct:expr, $what:literal) => {{
+    ($metric:expr, $metric_ty:ty, $x_lo:expr, $t_final:expr, $min_steps:expr, $solver:expr, $ct:expr, $gamma:expr, $what:literal) => {{
         type Sim = SimState<Rmhd, 3, $metric_ty, IdealGas<f64>, CpuSpace, HostMemory>;
         let dx = 1.0 / N as f64;
         // seed the densitized flux uniform: bface = B0 / sqrt(gamma)(face), so
         // the densitized divergence is exactly zero at t = 0 (flat: sqrt = 1).
         let metric = $metric;
-        let mut sim = Sim::build(Rmhd, IdealGas { gamma: GAMMA }, $metric)
+        let mut sim = Sim::build(Rmhd, IdealGas { gamma: $gamma }, $metric)
             .cells([N; 3])
             .origin([$x_lo; 3])
             .spacing([dx; 3])
@@ -146,7 +146,7 @@ macro_rules! gr_divb_gate {
             $what
         );
         let sub =
-            RmhdSubstrateKernelSet3D::<HostMemory, f64>::new(GAMMA, CFL, 1.0, &sim.geom.allocated)
+            RmhdSubstrateKernelSet3D::<HostMemory, f64>::new($gamma, CFL, 1.0, &sim.geom.allocated)
                 .with_solver($solver)
                 .expect("solver")
                 .ct_method($ct);
@@ -169,6 +169,8 @@ macro_rules! gr_divb_gate {
             "{}: only {steps} steps — gate barely exercised",
             $what
         );
+        let flat_transfer = metric.mass == 0.0 && $gamma == 4.0 / 3.0;
+        assert_eq!(sim.fields.mhd.as_ref().unwrap().poynting.is_some(), flat_transfer);
         sim
     }};
 }
@@ -185,6 +187,7 @@ fn schwarzschild_ks_3d_uct_hlld_preserves_divb() {
         5,
         Solver::Hlld,
         CtMethod::Uct,
+        GAMMA,
         "ks 3d uct-hlld"
     );
 }
@@ -202,6 +205,7 @@ fn spinning_kerr_3d_uct_hlld_preserves_divb() {
         5,
         Solver::Hlld,
         CtMethod::Uct,
+        GAMMA,
         "kerr 3d uct-hlld"
     );
 }
@@ -222,9 +226,9 @@ fn spinning_kerr_3d_uct_hlld_preserves_divb() {
 // bounds — free stepping would diverge in step count while agreeing on physics).
 const T_ONE: f64 = 0.005;
 
-fn flat_reference(solver: Solver, ct: CtMethod) -> FlatSim {
+fn flat_reference(solver: Solver, ct: CtMethod, gamma: f64) -> FlatSim {
     let dx = 1.0 / N as f64;
-    let mut flat = FlatSim::build(Rmhd, IdealGas { gamma: GAMMA }, Cartesian)
+    let mut flat = FlatSim::build(Rmhd, IdealGas { gamma }, Cartesian)
         .cells([N; 3])
         .origin([1.2; 3])
         .spacing([dx; 3])
@@ -236,7 +240,7 @@ fn flat_reference(solver: Solver, ct: CtMethod) -> FlatSim {
         .seed_faces(|axis, _| if axis == 0 { B0 } else { 0.0 })
         .build();
     let sub =
-        RmhdSubstrateKernelSet3D::<HostMemory, f64>::new(GAMMA, CFL, 1.0, &flat.geom.allocated)
+        RmhdSubstrateKernelSet3D::<HostMemory, f64>::new(gamma, CFL, 1.0, &flat.geom.allocated)
             .with_solver(solver)
             .expect("solver")
             .ct_method(ct);
@@ -257,6 +261,9 @@ fn assert_gr_matches_flat(
     );
     let mhd_g = sim_gr.fields.mhd.as_ref().expect("mhd");
     let mhd_f = flat.fields.mhd.as_ref().expect("mhd");
+    assert_eq!(sim_gr.time, T_ONE);
+    assert_eq!(flat.time, T_ONE);
+    assert_eq!(sim_gr.iteration, 1);
     let mut worst = 0.0_f64;
     let mut worst_at = (0usize, [0isize; 3]);
     for c in sim_gr.geom.interior.iter() {
@@ -280,9 +287,14 @@ fn assert_gr_matches_flat(
             (*mhd_g.bface[0].view().at(c), *mhd_f.bface[0].view().at(c)),
             (*mhd_g.bface[1].view().at(c), *mhd_f.bface[1].view().at(c)),
             (*mhd_g.bface[2].view().at(c), *mhd_f.bface[2].view().at(c)),
+            (
+                *sim_gr.fields.cons.nrg_field().unwrap().view().at(c),
+                *flat.fields.cons.nrg_field().unwrap().view().at(c),
+            ),
         ];
         for (fi, (g, f)) in pairs.into_iter().enumerate() {
             let rel = (g - f).abs() / f.abs().max(1.0);
+            assert!(rel.is_finite(), "{what}: field {fi} at {c:?}");
             if rel > worst {
                 worst = rel;
                 worst_at = (fi, c);
@@ -307,24 +319,20 @@ fn zero_mass_ks_3d_matches_flat_to_roundoff() {
         1,
         Solver::Hlld,
         CtMethod::Uct,
+        GAMMA,
         "ks M=0 hlld-uct"
     );
     assert_gr_matches_flat(
         &sim_gr,
-        &flat_reference(Solver::Hlld, CtMethod::Uct),
+        &flat_reference(Solver::Hlld, CtMethod::Uct, GAMMA),
         "hlld + uct",
     );
 }
 
 #[test]
 fn zero_mass_ks_3d_hlle_contact_matches_flat_to_roundoff() {
-    // the HLLE + contact combination, which neither the divergence gates above nor any other
-    // curved test exercises. it is the one arm whose fan is assembled entirely from the
-    // materialized per-cell speeds — HLLD solves its own five-wave fan and the rusanov fallback
-    // uses the state-independent light-cone bound, so both are blind to whether that pass ran, and
-    // UCT forces it to run for its own edge coefficients. only here does the flux stand or fall on
-    // the producer, and only here does the whole cylindrical GRMHD family live: those charts bake
-    // no HLLD arm at all.
+    // contact CT leaves the HLLE flux as the only consumer of the
+    // materialized per-cell magnetosonic speeds.
     let sim_gr = gr_divb_gate!(
         SchwarzschildKSCartesian { mass: 0.0 },
         SchwarzschildKSCartesian<f64>,
@@ -333,11 +341,57 @@ fn zero_mass_ks_3d_hlle_contact_matches_flat_to_roundoff() {
         1,
         Solver::Hlle,
         CtMethod::Contact,
+        GAMMA,
         "ks M=0 hlle-contact"
     );
     assert_gr_matches_flat(
         &sim_gr,
-        &flat_reference(Solver::Hlle, CtMethod::Contact),
+        &flat_reference(Solver::Hlle, CtMethod::Contact, GAMMA),
         "hlle + contact",
+    );
+}
+
+#[test]
+fn zero_mass_hlle_with_the_covariant_face_fan_matches_flat() {
+    // gamma = 5/3 exercises the covariant face solver and its per-cell
+    // speed pass separately from the gamma = 4/3 CT energy transfer.
+    let gamma = 5.0 / 3.0;
+    let sim_gr = gr_divb_gate!(
+        SchwarzschildKSCartesian { mass: 0.0 },
+        SchwarzschildKSCartesian<f64>,
+        1.2,
+        T_ONE,
+        1,
+        Solver::Hlle,
+        CtMethod::Contact,
+        gamma,
+        "ks M=0 covariant hlle-contact"
+    );
+    assert_gr_matches_flat(
+        &sim_gr,
+        &flat_reference(Solver::Hlle, CtMethod::Contact, gamma),
+        "covariant hlle + contact",
+    );
+}
+
+#[test]
+fn zero_mass_hlld_with_the_covariant_face_fan_matches_flat() {
+    // the orthonormal frame at zero mass reduces to the cartesian fan.
+    let gamma = 5.0 / 3.0;
+    let sim_gr = gr_divb_gate!(
+        SchwarzschildKSCartesian { mass: 0.0 },
+        SchwarzschildKSCartesian<f64>,
+        1.2,
+        T_ONE,
+        1,
+        Solver::Hlld,
+        CtMethod::Uct,
+        gamma,
+        "ks M=0 covariant hlld-uct"
+    );
+    assert_gr_matches_flat(
+        &sim_gr,
+        &flat_reference(Solver::Hlld, CtMethod::Uct, gamma),
+        "covariant hlld + uct",
     );
 }

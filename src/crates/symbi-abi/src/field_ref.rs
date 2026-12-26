@@ -154,6 +154,15 @@ pub enum FieldRef {
     /// the mhd `bflux[dir][k]` for the dispatch's `dir` (the standalone face-flux spelling of the
     /// fused god+bcell's `bf_{d}_{c}`).
     FluxMag(u8),
+    /// the magnetic component `face.mag_{k}` the riemann fan resolves on a face of the sweep
+    /// direction (the upwind field where the fan lies to one side, the fan average inside it) ==
+    /// the mhd poynting `face_mag[dir][k]` for the dispatch's `dir`. written by the flux sweep of
+    /// a run with the poynting energy-flux transfer, read by the transfer.
+    FaceMag(u8),
+    /// the riemann energy flux `face.nrg` of a face of the sweep direction ahead of the poynting
+    /// transfer == the mhd poynting `face_nrg[dir]`; the transfer writes it beside the
+    /// transferred `flux.nrg`.
+    FaceNrg,
 }
 
 impl FieldRef {
@@ -182,6 +191,8 @@ impl FieldRef {
                 | FieldRef::MomFlux { .. }
                 | FieldRef::BFlux { .. }
                 | FieldRef::FluxMag(_)
+                | FieldRef::FaceMag(_)
+                | FieldRef::FaceNrg
                 | FieldRef::WaveSpeedL(_)
                 | FieldRef::WaveSpeedR(_)
         )
@@ -306,6 +317,8 @@ impl FieldRef {
             FieldRef::WaveSpeedR(k) => format!("wave_speed_r[{k}]"),
             FieldRef::ConsMag(k) => format!("cons.mag_{k}"),
             FieldRef::FluxMag(k) => format!("flux.mag_{k}"),
+            FieldRef::FaceMag(k) => format!("face.mag_{k}"),
+            FieldRef::FaceNrg => "face.nrg".to_string(),
         }
     }
 
@@ -322,6 +335,7 @@ impl FieldRef {
             "scratch" => return Some(FieldRef::Scratch),
             "c" => return Some(FieldRef::ScratchC),
             "bface_n" => return Some(FieldRef::BFaceNormal),
+            "face.nrg" => return Some(FieldRef::FaceNrg),
             _ => {}
         }
 
@@ -340,6 +354,9 @@ impl FieldRef {
         }
         if let Some(r) = path.strip_prefix("flux.mag_") {
             return r.parse().ok().map(FieldRef::FluxMag);
+        }
+        if let Some(r) = path.strip_prefix("face.mag_") {
+            return r.parse().ok().map(FieldRef::FaceMag);
         }
         // `mhd.bcell[k]` — the iso lattice-map ghost-fill's spelling of the cell B; an alias of
         // the canonical `BCell(k)` (which mints `bc_{k}`), like `prim.vel_k` aliases `prim.vel[k]`.
@@ -522,6 +539,7 @@ mod tests {
             FieldRef::Scratch,
             FieldRef::ScratchC,
             FieldRef::BFaceNormal,
+            FieldRef::FaceNrg,
         ];
         for k in 0..3u8 {
             v.push(FieldRef::PrimVel(k));
@@ -535,6 +553,7 @@ mod tests {
             v.push(FieldRef::WaveSpeedR(k));
             v.push(FieldRef::ConsMag(k));
             v.push(FieldRef::FluxMag(k));
+            v.push(FieldRef::FaceMag(k));
         }
         for slot in [
             StateSlot::Cons,
