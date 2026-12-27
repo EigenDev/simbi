@@ -21,6 +21,15 @@ pub struct FusionWindow<'a> {
     pub admission: Result<(), FusionError>,
 }
 
+impl FusionWindow<'_> {
+    /// materialize one candidate and retain the original plan for comparison.
+    /// the enclosing window supplies the sweep for a directional launch.
+    pub fn fuse(&self) -> Result<KernelProgram, FusionError> {
+        self.admission.clone()?;
+        crate::gv::try_fuse(self.first.clone(), self.second.clone())
+    }
+}
+
 impl Composition {
     /// enumerate local opportunities in semantic order. each sequential
     /// boundary and each change of sweep closes the preceding window.
@@ -66,7 +75,6 @@ impl Composition {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gv::try_fuse;
     use crate::{KernelWrite, trace_kernel_for_domain};
     use symbi_algebra::{Space, domain};
 
@@ -102,7 +110,7 @@ mod tests {
         assert_eq!(windows.len(), 1);
         let pair = &windows[0];
         assert!(pair.admission.is_ok());
-        let fused = try_fuse(pair.first.clone(), pair.second.clone()).unwrap();
+        let fused = pair.fuse().unwrap();
         assert_eq!(fused.kernel().field_inputs().len(), 1);
         assert_eq!(
             fused
@@ -131,7 +139,7 @@ mod tests {
             windows[0].admission,
             Err(FusionError::GradeMismatch { .. })
         ));
-        let result = try_fuse(windows[0].first.clone(), windows[0].second.clone());
+        let result = windows[0].fuse();
         assert!(matches!(result, Err(FusionError::GradeMismatch { .. })));
     }
 }
