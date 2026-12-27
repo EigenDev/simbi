@@ -49,11 +49,19 @@ impl GodunovStage<'_> {
     /// operator applies its gravity kick and drain to that result using
     /// rates evaluated on the stage input.
     pub fn trace(self, sources: &AdmittedSources) -> KernelProgram {
+        trace_kernel(self.operator(sources))
+    }
+
+    /// bind the stage terms once. the caller supplies the launch domain
+    /// when tracing the cell update for composition.
+    pub fn operator(self, sources: &AdmittedSources)
+        -> impl for<'t> FnOnce(symbi_ir::TraceCx<'t>) -> symbi_ir::KernelWrites
+    {
         let Self {
             coords, spacetime, spacing, axes, ndim, ncomp, has_energy, source,
             mag_from_bcell, n_bodies, weighted_geo_source,
         } = self;
-        trace_kernel(|cx| {
+        move |cx| {
             let dt = cx.scalar("dt");
             let a0 = cx.scalar("a0");
             let ac = cx.scalar("ac");
@@ -438,7 +446,7 @@ impl GodunovStage<'_> {
                 ));
             }
             writes
-        })
+        }
     }
 
     /// contract the gas or magnetic stress with the metric derivatives at

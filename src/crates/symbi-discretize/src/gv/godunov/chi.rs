@@ -79,7 +79,12 @@ pub fn chi_flux_gv(ndim: usize, dir: usize) -> KernelProgram {
 /// per-stage convex coefficients as runtime scalars (forward-euler = (0, 1)) —
 /// one kernel serves every explicit SSP scheme.
 pub fn chi_godunov_gv(ndim: usize) -> KernelProgram {
-    trace_kernel(|cx| {
+    trace_kernel(dye_update(ndim))
+}
+
+/// advance dye mass from the two flux faces along each grid axis.
+pub fn dye_update(ndim: usize) -> impl for<'t> FnOnce(TraceCx<'t>) -> symbi_ir::KernelWrites {
+    move |cx| {
         let chin = cx.field("un_chi", FieldRef::un_chi());
         let dchi = cx.field("cons_chi", FieldRef::cons_chi());
         let dt = cx.scalar("dt");
@@ -100,7 +105,7 @@ pub fn chi_godunov_gv(ndim: usize) -> KernelProgram {
             new.node(),
         )];
         writes
-    })
+    }
 }
 
 /// the dye concentration recovery: `prim.chi = cons.chi / cons.den` — chi's whole
