@@ -9,6 +9,7 @@
 //   let report = run.solve(&mut rhs, dx, rtol, Method::TwoScans)?;
 // =============================================================================
 
+use super::operators::TRIPLE;
 use super::{Error, Session};
 use crate::poisson::{Failure, Method, Solution, residual};
 use rayon::prelude::*;
@@ -65,7 +66,7 @@ impl<L: Link> Session<'_, 1, L> {
             return Err(Failure::InvalidInput.into());
         }
         let (sum, peak) = self
-            .held
+            .overwrite()
             .par_iter_mut()
             .zip(rhs)
             .map(|(tile, values)| {
@@ -97,7 +98,7 @@ impl<L: Link> Session<'_, 1, L> {
                 sum.value()
             })?;
             self.center()?;
-            self.held.par_iter_mut().for_each(|tile| {
+            self.overwrite().par_iter_mut().for_each(|tile| {
                 for p in tile.cells.iter() {
                     tile.current.set(p, *tile.current.at(p) * dx);
                 }
@@ -113,18 +114,17 @@ impl<L: Link> Session<'_, 1, L> {
         let error = residual(dx);
         let mut sweeps = 0;
         loop {
-            self.exchange()?;
             // damping by 2/3 on the diagonal -2/dx^2.
             let pending = sweeps < limit;
             let local = self
-                .held
+                .begin(self.plan.line_ops().residual)?
                 .par_iter_mut()
                 .zip(rhs)
                 .map(|(tile, source)| {
                     let mut norm = 0.0_f64;
                     for (ii, &f) in source.as_ref().iter().enumerate() {
                         let pos = ii as isize;
-                        let cells = [-1, 0, 1].map(|dd| *tile.current.at([pos + dd]));
+                        let cells = TRIPLE.map(|dd| *tile.current.at([pos + dd as isize]));
                         let r = error(cells, f);
                         if !r.is_finite() {
                             return f64::INFINITY;
@@ -148,7 +148,7 @@ impl<L: Link> Session<'_, 1, L> {
             if !pending {
                 return Err(Failure::Residual { sweeps, norm }.into());
             }
-            for tile in &mut self.held {
+            for tile in self.overwrite() {
                 tile.swap();
             }
             self.center()?;
@@ -197,7 +197,7 @@ impl<L: Link> Session<'_, 1, L> {
 
     fn center(&mut self) -> Result<(), Error> {
         let local = self
-            .held
+            .resident()
             .par_iter()
             .map(total)
             .reduce_with(|mut a, b| {
@@ -206,7 +206,7 @@ impl<L: Link> Session<'_, 1, L> {
             })
             .unwrap();
         let mean = self.mean(local)?;
-        self.held.par_iter_mut().for_each(|tile| {
+        self.overwrite().par_iter_mut().for_each(|tile| {
             for p in tile.cells.iter() {
                 tile.current.set(p, *tile.current.at(p) - mean);
             }
@@ -215,10 +215,10 @@ impl<L: Link> Session<'_, 1, L> {
     }
 
     fn scan(&mut self, sample: impl Fn(&mut ExactSum, f64) -> f64 + Sync) -> Result<(), Error> {
-        let mut offsets = self.held.par_iter().map(total).collect::<Vec<_>>();
+        let mut offsets = self.resident().par_iter().map(total).collect::<Vec<_>>();
         if !self.single() {
             let mut entries = Vec::with_capacity(offsets.len() * ExactSum::WORDS);
-            for (part, sum) in self.held.iter().zip(&offsets) {
+            for (part, sum) in self.resident().iter().zip(&offsets) {
                 let base = part.layout.tile.0 as usize * ExactSum::WORDS;
                 entries.extend(
                     sum.to_words()
@@ -239,7 +239,7 @@ impl<L: Link> Session<'_, 1, L> {
                 .map_err(Error::Layout)?;
         }
         exclusive_offsets(&mut offsets);
-        let bad = self.held.par_iter_mut().any(|tile| {
+        let bad = self.overwrite().par_iter_mut().any(|tile| {
             let mut offset = offsets[tile.layout.tile.0 as usize].clone();
             for p in tile.cells.iter() {
                 let value = sample(&mut offset, *tile.current.at(p));

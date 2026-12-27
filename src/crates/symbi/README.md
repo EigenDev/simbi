@@ -46,14 +46,23 @@ let mut run = plan.local()?;
 let mut tiles = [&mut left[..], &mut right[..]];
 let stats = run.solve(&mut tiles, 1., 1e-10, Method::TwoScans)?;
 assert_eq!(stats.residual, 0.);
+assert_eq!(run.halo_exchanges(), 1);
 run.diffuse(&mut tiles, 1., 1., 0.25)?;
+assert_eq!(run.halo_exchanges(), 3);
 assert_eq!(left, [-0.3125, 0.]);
 assert_eq!(right, [0.3125, 0.]);
 ```
 
-The plan uses the slice lengths to set the cuts. The session keeps the
-communication schedule and scratch fields. You can pass different fields
-on the next call. A numerical refusal leaves your input slices intact.
+The slice lengths set the cuts. SYMBI traces each operator to find the
+farthest neighbor it reads. That distance sets `plan.halo_width()`.
+The first reader of a field exchanges its boundary cells with adjacent
+tiles. Further readers can reuse them until a write changes the field.
+
+In this example the Poisson residual accounts for one exchange. Diffusion
+reads the potential and then its predictor, adding two more. A gravity
+trial keeps the potential inside the solve, so its face gradients share
+the final residual's exchange. Each public call can take new input slices.
+A numerical refusal leaves them intact.
 
 For multiple CPU processes, give each worker the same partition and
 placement. Build `Plan::line` or `Plan::plane`, then open a session with

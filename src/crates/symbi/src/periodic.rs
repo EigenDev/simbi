@@ -35,8 +35,10 @@
 //! # Ok::<(), symbi::periodic::Error>(())
 //! ```
 
+mod dependencies;
 mod exchange;
 mod gravity;
+mod operators;
 mod parcels;
 mod solve;
 mod stencil;
@@ -44,6 +46,7 @@ mod stencil;
 use crate::poisson::Failure;
 use crate::stencil::{Schedule, StencilError};
 pub use exchange::Session;
+use operators::{Line, Operators, Staged};
 pub use parcels::ParcelPlan;
 use std::time::Duration;
 pub use symbi_fabric::WorkerId;
@@ -94,10 +97,17 @@ pub struct Plan<const D: usize> {
     placement: Placement,
     cells: [usize; D],
     uncut: [bool; D],
-    schedule: Schedule,
+    operators: &'static Operators,
 }
 
 impl Plan<1> {
+    fn line_ops(&self) -> &Line {
+        let Operators::Line(line) = self.operators else {
+            unreachable!("line plan")
+        };
+        line
+    }
+
     /// prepare the layout of a local line from the lengths of contiguous parts.
     pub fn for_parts(parts: &[&[f64]]) -> Result<Self, Error> {
         let n = parts
@@ -117,29 +127,38 @@ impl Plan<1> {
         placement: Placement,
         schedule: Schedule,
     ) -> Result<Self, Error> {
-        Self::prepare(partition, placement, schedule)
+        Self::prepare(partition, placement, Operators::line(schedule)?)
     }
 }
 
 impl Plan<2> {
+    fn plane_ops(&self) -> Staged {
+        let Operators::Plane(stages) = self.operators else {
+            unreachable!("plane plan")
+        };
+        *stages
+    }
+
     /// the mixed derivative reads the corners after both axis exchanges.
     pub fn plane(partition: &Partition<2>, placement: Placement) -> Result<Self, Error> {
-        Self::prepare(partition, placement, Schedule::Staged)
+        Self::prepare(partition, placement, Operators::plane()?)
     }
 }
 
 impl<const D: usize> Plan<D> {
+    /// maximum neighbor reach of the plan's traced operators, in cells.
+    pub fn halo_width(&self) -> usize {
+        self.exchange.reach
+    }
+
     fn prepare(
         partition: &Partition<D>,
         placement: Placement,
-        schedule: Schedule,
+        operators: &'static Operators,
     ) -> Result<Self, Error> {
         let cells = partition.n_cells();
         let counts = partition.counts();
-        let reach = match schedule {
-            Schedule::Staged => 1,
-            Schedule::Fused => 2,
-        };
+        let reach = operators.width();
         let count = counts.iter().try_fold(1usize, |n, &k| n.checked_mul(k));
         if count != Some(placement.owner.len())
             || placement.owner.len() > u32::MAX as usize / (2 * D)
@@ -180,7 +199,7 @@ impl<const D: usize> Plan<D> {
             placement,
             cells,
             uncut: counts.map(|n| n == 1),
-            schedule,
+            operators,
         })
     }
 

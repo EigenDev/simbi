@@ -184,3 +184,80 @@ fn local_failure_reports_the_earliest_stage_across_tiles_and_accepts_a_clean_rep
     apply(0.25, &mut cells, &mut rate, &mut run).unwrap();
     assert_eq!(cells, [0.625; 4]);
 }
+
+#[test]
+fn each_published_iterate_owns_one_halo_until_its_last_reader() {
+    use symbi::self_gravity::{CrossedMass, PeriodicGravity};
+
+    let parts = Partition::explicit([12], [vec![3, 6, 8]]).unwrap();
+    let rho = [2.; 12];
+    let mut mass = [CrossedMass(0.); 12];
+    mass[11] = CrossedMass(0.5);
+    let cuts = |v: &[f64; 12]| {
+        [
+            v[0..3].to_vec(),
+            v[3..6].to_vec(),
+            v[6..8].to_vec(),
+            v[8..].to_vec(),
+        ]
+    };
+    let density = cuts(&rho);
+    let crossings = [&mass[0..3], &mass[3..6], &mass[6..8], &mass[8..]];
+    for (schedule, width, passes) in [(Schedule::Staged, 1, 2), (Schedule::Fused, 2, 1)] {
+        let plan = Plan::line(&parts, here(4), schedule).unwrap();
+        assert_eq!(plan.halo_width(), width);
+        let mut run = plan.local().unwrap();
+        let mut fields = density.clone();
+        let mut buffers = fields.each_mut().map(Vec::as_mut_slice);
+        run.diffuse(&mut buffers, 0., 1., 0.25).unwrap();
+        assert_eq!(run.halo_exchanges(), 0);
+        run.diffuse(&mut buffers, 1., 1., 0.25).unwrap();
+        assert_eq!(run.halo_exchanges(), passes);
+        run.react_diffuse(&mut buffers, 1., 4., 1., 1., 0.125)
+            .unwrap();
+        assert_eq!(run.halo_exchanges(), 2 * passes);
+        for method in [Method::TwoScans, Method::DampedJacobi { max_sweeps: 800 }] {
+            let mut rhs = [0.; 12];
+            rhs[0] = 0.25;
+            rhs[11] = -0.25;
+            let mut source = cuts(&rhs);
+            let before = run.halo_exchanges();
+            let result = run
+                .solve(
+                    &mut source.each_mut().map(Vec::as_mut_slice),
+                    1.,
+                    1e-9,
+                    method,
+                )
+                .unwrap();
+            let reads = result.sweeps as u64 + 1;
+            assert!(matches!(method, Method::TwoScans) || reads > 10);
+            assert_eq!(run.halo_exchanges() - before, reads);
+
+            let gravity = PeriodicGravity {
+                dx: 1.,
+                four_pi_g: 1.,
+                rtol: 1e-9,
+                method,
+            };
+            let before = run.halo_exchanges();
+            let trial = run
+                .gravity_trial(
+                    gravity,
+                    &density.each_ref().map(Vec::as_slice),
+                    &crossings,
+                    0.25,
+                )
+                .unwrap();
+            assert_eq!(trial[0].density[0], 2.5);
+            assert_ne!(trial[0].deposits[0].work, 0.);
+            assert_eq!(
+                trial[0].midpoint.residual.to_bits(),
+                result.residual.to_bits()
+            );
+            // one mass exchange and the residual sweeps. both face gradients
+            // consume the potential from the final residual sweep.
+            assert_eq!(run.halo_exchanges() - before, 1 + reads);
+        }
+    }
+}

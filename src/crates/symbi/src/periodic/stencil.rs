@@ -8,11 +8,13 @@
 //   run.conduct(&mut temperature, heat, spacing, dt)?;
 // =============================================================================
 
+use super::dependencies::Pass;
 use super::exchange::Grid;
+use super::operators::{Advance, FIVE, Staged, TRIPLE};
 use super::{Error, Session};
 use crate::integration::{correct, predict};
 use crate::stencil::{
-    Conduction, Schedule, check_diffusion, checked_fisher, diffusion, rk2_stencil, transport_2d,
+    Conduction, check_diffusion, checked_fisher, diffusion, rk2_stencil, transport_2d,
 };
 use rayon::prelude::*;
 use symbi_fabric::Link;
@@ -31,7 +33,7 @@ impl<L: Link> Session<'_, 1, L> {
         if k == 0. {
             return Ok(());
         }
-        self.line_step(values, diffusion(k, dx), dt)
+        self.line_step(values, diffusion(k, dx), dt, self.plan.line_ops().diffusion)
     }
 
     /// couple logistic growth and diffusion in each RK2 stage.
@@ -50,7 +52,7 @@ impl<L: Link> Session<'_, 1, L> {
             &[growth, capacity, k, dx, dt].map(f64::to_bits),
         )?;
         let rate = checked_fisher(growth, capacity, k, dx, dt).map_err(Error::Reaction)?;
-        self.line_step(values, rate, dt)
+        self.line_step(values, rate, dt, self.plan.line_ops().growth)
     }
 
     fn line_step(
@@ -58,16 +60,17 @@ impl<L: Link> Session<'_, 1, L> {
         values: &mut [&mut [f64]],
         rate: impl Fn([f64; 3]) -> f64 + Sync,
         dt: f64,
+        advance: Advance,
     ) -> Result<(), Error> {
         self.load(values)?;
-        match self.plan.schedule {
-            Schedule::Staged => self.staged(values, dt, |field, [ii]| {
-                rate([-1, 0, 1].map(|dd| *field.at([ii + dd])))
+        match advance {
+            Advance::Staged(stages) => self.staged(values, dt, stages, |field, [ii]| {
+                rate(TRIPLE.map(|dd| *field.at([ii + dd as isize])))
             }),
-            Schedule::Fused => {
+            Advance::Fused(pass) => {
                 let step = rk2_stencil(rate, dt);
-                self.sweep(values, |_, field, [ii]| {
-                    step([-2, -1, 0, 1, 2].map(|dd| *field.at([ii + dd])))
+                self.sweep(values, pass, |_, field, [ii]| {
+                    step(FIVE.map(|dd| *field.at([ii + dd as isize])))
                 })?;
                 self.publish(values);
                 Ok(())
@@ -97,23 +100,27 @@ impl<L: Link> Session<'_, 2, L> {
         }
         let rate = transport_2d(spacing, |g| heat.flux(g));
         self.load(values)?;
-        self.staged(values, dt, |field, [ii, jj]| {
-            rate([-1, 0, 1].map(|dy| [-1, 0, 1].map(|dx| *field.at([ii + dx, jj + dy]))))
+        self.staged(values, dt, self.plan.plane_ops(), |field, [ii, jj]| {
+            rate(TRIPLE.map(|dy| TRIPLE.map(|dx| *field.at([ii + dx as isize, jj + dy as isize]))))
         })
     }
 }
 
 impl<const D: usize, L: Link> Session<'_, D, L> {
     fn load(&mut self, values: &[&mut [f64]]) -> Result<(), Error> {
-        let bad = self.held.par_iter_mut().zip(values).any(|(tile, entry)| {
-            for (ii, &value) in entry.iter().enumerate() {
-                if !value.is_finite() {
-                    return true;
+        let bad = self
+            .overwrite()
+            .par_iter_mut()
+            .zip(values)
+            .any(|(tile, entry)| {
+                for (ii, &value) in entry.iter().enumerate() {
+                    if !value.is_finite() {
+                        return true;
+                    }
+                    tile.current.set(tile.cells.unflatten(ii), value);
                 }
-                tile.current.set(tile.cells.unflatten(ii), value);
-            }
-            false
-        });
+                false
+            });
         if self.any(bad)? {
             return Err(Error::NonFinite);
         }
@@ -124,10 +131,13 @@ impl<const D: usize, L: Link> Session<'_, D, L> {
         &mut self,
         values: &mut [&mut [f64]],
         dt: f64,
+        stages: Staged,
         rate: impl Fn(&Grid<D>, [isize; D]) -> f64 + Sync,
     ) -> Result<(), Error> {
-        self.sweep(values, |u, field, p| predict(u, dt, rate(field, p)))?;
-        self.sweep(values, |u, field, p| {
+        self.sweep(values, stages.predict, |u, field, p| {
+            predict(u, dt, rate(field, p))
+        })?;
+        self.sweep(values, stages.correct, |u, field, p| {
             correct(u, *field.at(p), dt, rate(field, p))
         })?;
         self.publish(values);
@@ -137,21 +147,25 @@ impl<const D: usize, L: Link> Session<'_, D, L> {
     fn sweep(
         &mut self,
         entry: &[&mut [f64]],
+        pass: Pass,
         update: impl Fn(f64, &Grid<D>, [isize; D]) -> f64 + Sync,
     ) -> Result<(), Error> {
-        self.exchange()?;
-        let bad = self.held.par_iter_mut().zip(entry).any(|(tile, initial)| {
-            for (ii, &u) in initial.iter().enumerate() {
-                let cell = tile.cells.unflatten(ii);
-                let value = update(u, &tile.current, cell);
-                if !value.is_finite() {
-                    return true;
+        let bad = self
+            .begin(pass)?
+            .par_iter_mut()
+            .zip(entry)
+            .any(|(tile, initial)| {
+                for (ii, &u) in initial.iter().enumerate() {
+                    let cell = tile.cells.unflatten(ii);
+                    let value = update(u, &tile.current, cell);
+                    if !value.is_finite() {
+                        return true;
+                    }
+                    tile.next.set(cell, value);
                 }
-                tile.next.set(cell, value);
-            }
-            tile.swap();
-            false
-        });
+                tile.swap();
+                false
+            });
         if self.any(bad)? {
             return Err(Error::NonFinite);
         }

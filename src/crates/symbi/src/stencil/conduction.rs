@@ -54,11 +54,12 @@ impl Conduction {
     /// # Ok::<(), symbi::stencil::StencilError>(())
     /// ```
     pub fn flux<S: Scalar>(self, gradient: [S; 2]) -> [S; 2] {
-        let b = self.unit.map(S::from_f64);
-        let along = b[0] * gradient[0] + b[1] * gradient[1];
-        let across = S::from_f64(self.perpendicular);
-        let contrast = S::from_f64(self.parallel - self.perpendicular);
-        [0, 1].map(|ii| -across * gradient[ii] - contrast * b[ii] * along)
+        heat_flux(
+            self.unit.map(S::from_f64),
+            S::from_f64(self.perpendicular),
+            S::from_f64(self.parallel - self.perpendicular),
+            gradient,
+        )
     }
 
     /// sufficient RK2 stability bound for the centered stencil. zero
@@ -103,4 +104,9 @@ impl PeriodicPlane {
         }
         Ok(())
     }
+}
+
+pub(crate) fn heat_flux<S: Scalar>(b: [S; 2], across: S, contrast: S, gradient: [S; 2]) -> [S; 2] {
+    let along = b[0] * gradient[0] + b[1] * gradient[1];
+    [0, 1].map(|ii| -across * gradient[ii] - contrast * b[ii] * along)
 }

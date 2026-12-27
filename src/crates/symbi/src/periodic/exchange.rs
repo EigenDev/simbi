@@ -1,13 +1,14 @@
 // =============================================================================
 // exchange.rs
 //
-// bind a placement to a worker's resident fields. each sweep publishes
-// one immutable halo epoch before the worker writes the other field.
+// bind a placement to a worker's resident fields. all sweeps reading
+// the same resident version share its halo.
 //
 // usage:
-//   session.exchange()?;
+//   session.begin(pass)?;
 // =============================================================================
 
+use super::dependencies::{Halo, Pass};
 use super::{Error, Plan};
 use rayon::prelude::*;
 use std::time::Duration;
@@ -83,11 +84,12 @@ impl<const D: usize> TileFields<f64, D, HostMemory> for Fields<'_, D> {
 /// one worker's reusable scratch storage and ordered communication stream.
 pub struct Session<'a, const D: usize, L: Link> {
     pub(super) plan: &'a Plan<D>,
-    pub(super) held: Vec<Tile<'a, D>>,
+    held: Vec<Tile<'a, D>>,
     pub(super) fabric: Fabric<L>,
     pub(super) deadline: Duration,
     exchange: PlanExchange<'a, D>,
     devices: Vec<i32>,
+    halo: Halo,
     epoch: u64,
 }
 
@@ -117,6 +119,7 @@ impl<'a, const D: usize, L: Link> Session<'a, D, L> {
             deadline,
             exchange,
             devices: vec![0; plan.exchange.n_tiles()],
+            halo: Halo::default(),
             epoch: 0,
         })
     }
@@ -192,7 +195,30 @@ impl<'a, const D: usize, L: Link> Session<'a, D, L> {
         Ok(())
     }
 
-    pub(super) fn exchange(&mut self) -> Result<(), Error> {
+    /// completed inter-tile halo rounds, including local tile copies.
+    pub fn halo_exchanges(&self) -> u64 {
+        self.epoch
+    }
+
+    pub(super) fn resident(&self) -> &[Tile<'a, D>] {
+        &self.held
+    }
+
+    /// replace resident values from a load, reduction, scan or buffer swap.
+    pub(super) fn overwrite(&mut self) -> &mut [Tile<'a, D>] {
+        self.halo.invalidate();
+        &mut self.held
+    }
+
+    pub(super) fn begin(&mut self, pass: Pass) -> Result<&mut [Tile<'a, D>], Error> {
+        debug_assert!(pass.radius <= self.plan.halo_width());
+        if self.halo.begin(pass) {
+            self.exchange()?;
+        }
+        Ok(&mut self.held)
+    }
+
+    fn exchange(&mut self) -> Result<(), Error> {
         if self.plan.exchange.n_tiles() > 1 {
             let fields = Fields {
                 index: self.exchange.held_tiles(),

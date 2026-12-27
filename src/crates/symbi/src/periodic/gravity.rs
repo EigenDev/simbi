@@ -8,6 +8,7 @@
 //   let trial = run.gravity_trial(gravity, &density, &crossings, dt)?;
 // =============================================================================
 
+use super::operators::{LEFT, RIGHT};
 use super::{Error, Session};
 use crate::self_gravity::{
     Acceleration, CrossedMass, Face, Failure, PeriodicGravity, Trial, acceleration, deposit,
@@ -53,7 +54,7 @@ impl<L: Link> Session<'_, 1, L> {
 
         // a tile owns each cell's right face. save the one incoming
         // crossing before reusing the scratch fields for the potential.
-        self.held
+        self.overwrite()
             .par_iter_mut()
             .zip(crossed)
             .for_each(|(tile, faces)| {
@@ -61,11 +62,10 @@ impl<L: Link> Session<'_, 1, L> {
                     tile.current.set([ii as isize], mass.0);
                 }
             });
-        self.exchange()?;
         let incoming: Vec<_> = self
-            .held
+            .begin(self.plan.line_ops().mass)?
             .iter()
-            .map(|t| CrossedMass(*t.current.at([-1])))
+            .map(|t| CrossedMass(*t.current.at([LEFT[0] as isize])))
             .collect();
         let next: Vec<Vec<_>> = density
             .par_iter()
@@ -83,15 +83,16 @@ impl<L: Link> Session<'_, 1, L> {
             })
             .collect();
         let fields = self.midpoint_field(gravity, density, &next)?;
+        let tiles = self.resident();
         let trials: Vec<_> = next
             .into_par_iter()
             .zip(fields)
             .enumerate()
             .map(|(ii, (density_out, midpoint))| {
-                let phi = &self.held[ii].current;
+                let phi = &tiles[ii].current;
                 let mut left = Face {
                     mass: incoming[ii],
-                    acceleration: acceleration([*phi.at([-1]), *phi.at([0])], gravity.dx),
+                    acceleration: acceleration(LEFT.map(|dd| *phi.at([dd as isize])), gravity.dx),
                 };
                 let mut deposits = Vec::with_capacity(density_out.len());
                 for (jj, (&a, &b)) in density[ii].iter().zip(&density_out).enumerate() {
@@ -146,7 +147,7 @@ impl<L: Link> Session<'_, 1, L> {
         why: impl FnOnce(usize) -> Failure,
     ) -> Result<(), Error> {
         let mut first = self
-            .held
+            .resident()
             .par_iter()
             .enumerate()
             .filter_map(|(ii, t)| find(ii).map(|jj| t.layout.offset[0] as usize + jj))
@@ -215,14 +216,15 @@ impl<L: Link> Session<'_, 1, L> {
             }
         });
         let stats = self.potential(&source, g.dx, g.rtol, g.method)?;
+        let field = self.begin(self.plan.line_ops().gradient)?;
         Ok(source
             .into_par_iter()
-            .zip(&self.held)
+            .zip(field.par_iter())
             .map(|(mut right, tile)| {
                 let phi = &tile.current;
                 for (ii, value) in right.iter_mut().enumerate() {
                     let pos = ii as isize;
-                    *value = acceleration([*phi.at([pos]), *phi.at([pos + 1])], g.dx);
+                    *value = acceleration(RIGHT.map(|dd| *phi.at([pos + dd as isize])), g.dx);
                 }
                 Acceleration {
                     right,

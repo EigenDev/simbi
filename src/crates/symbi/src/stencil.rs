@@ -15,6 +15,7 @@ use crate::integration::{correct, predict};
 use symbi_carrier::Scalar;
 
 mod conduction;
+pub(crate) use conduction::heat_flux;
 mod growth;
 pub use growth::{checked_fisher, fisher};
 mod line;

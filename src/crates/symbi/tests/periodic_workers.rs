@@ -82,6 +82,7 @@ fn line(launch: &WorkerLaunch, schedule: Schedule) {
         Err(Error::Disagreement)
     ));
     check(&indices, &tiles, &initial);
+    assert_eq!(run.halo_exchanges(), 0);
     let mut extremes = [0.; 12];
     extremes[8] = f64::MAX;
     extremes[9] = -f64::MAX;
@@ -92,8 +93,14 @@ fn line(launch: &WorkerLaunch, schedule: Schedule) {
     ));
     check(&indices, &overflow, &extremes);
     for _ in 0..3 {
+        let before = run.halo_exchanges();
         run.react_diffuse(&mut buffers(&mut tiles), 1., 2., 1., 1., 0.125)
             .unwrap();
+        let rounds = match schedule {
+            Schedule::Staged => 2,
+            Schedule::Fused => 1,
+        };
+        assert_eq!(run.halo_exchanges() - before, rounds);
         whole
             .step(
                 checked_fisher(1., 2., 1., 1., 0.125).unwrap(),
@@ -136,12 +143,14 @@ fn line(launch: &WorkerLaunch, schedule: Schedule) {
             Err(Error::Poisson(Failure::Residual { sweeps: 1, .. }))
         ));
         check(&indices, &values, &rhs);
+        let before = run.halo_exchanges();
         let stats = run
             .solve(&mut buffers(&mut values), 1., 1e-9, method)
             .unwrap();
         let reference = symbi::poisson::periodic(&rhs, 1., 1e-9, method).unwrap();
         assert_eq!(stats.residual.to_bits(), reference.residual.to_bits());
         assert_eq!(stats.sweeps, reference.sweeps);
+        assert_eq!(run.halo_exchanges() - before, 1 + stats.sweeps as u64);
         assert!(matches!(method, Method::TwoScans) || stats.sweeps > 10);
         assert!(reference.field[0].abs() > 0.25);
         check(&indices, &values, &reference.field);
@@ -184,6 +193,7 @@ fn line(launch: &WorkerLaunch, schedule: Schedule) {
         let mut bad = flows;
         bad[10] = CrossedMass(3.);
         let wrong = cut(&bad);
+        let before = run.halo_exchanges();
         let rejected = run.gravity_trial(
             gravity,
             &density,
@@ -194,7 +204,9 @@ fn line(launch: &WorkerLaunch, schedule: Schedule) {
             rejected,
             Err(Error::Gravity(GravityFailure::InvalidDensity(10)))
         ));
+        assert_eq!(run.halo_exchanges() - before, 1);
         let good = cut(&flows);
+        let before = run.halo_exchanges();
         let trials = run
             .gravity_trial(
                 gravity,
@@ -203,6 +215,19 @@ fn line(launch: &WorkerLaunch, schedule: Schedule) {
                 0.25,
             )
             .unwrap();
+        // the two right-face transfers move half their mass into the
+        // midpoint source. its final residual and both gradients share a halo.
+        let mut source = [0.; 12];
+        source[0] = 0.25;
+        source[5] = 0.125;
+        source[6] = -0.125;
+        source[11] = -0.25;
+        let solve = symbi::poisson::periodic(&source, 1., gravity.rtol, method).unwrap();
+        assert_eq!(
+            trials[0].midpoint.residual.to_bits(),
+            solve.residual.to_bits()
+        );
+        assert_eq!(run.halo_exchanges() - before, 2 + solve.sweeps as u64);
         let reference = gravity.couple(&rho, &flows, 0.25).unwrap();
         assert_eq!(reference.density[0], 2.5);
         assert_eq!(reference.density[5], 2.25);
@@ -237,6 +262,7 @@ fn line(launch: &WorkerLaunch, schedule: Schedule) {
         |[rate, capacity], y| logistic(rate, capacity)(y),
         |y| y.is_finite() && y >= 0.,
     );
+    let before = run.halo_exchanges();
     let mut group = samples(&indices, &[2.; 12]);
     population
         .advance(&mut run, &mut buffers(&mut group), 0.5)
@@ -303,6 +329,7 @@ fn line(launch: &WorkerLaunch, schedule: Schedule) {
             }
         }
     }
+    assert_eq!(run.halo_exchanges(), before);
     run.finish().unwrap();
 }
 
@@ -329,8 +356,10 @@ fn plane(launch: &WorkerLaunch) {
     let mut whole = PeriodicPlane::new([9, 7], &initial).unwrap();
     let mut values = samples(&indices, &initial);
     for _ in 0..3 {
+        let before = run.halo_exchanges();
         run.conduct(&mut buffers(&mut values), heat, [1., 1.], 0.03125)
             .unwrap();
+        assert_eq!(run.halo_exchanges() - before, 2);
         whole.conduct(heat, [1., 1.], 0.03125).unwrap();
         assert_ne!(whole.values()[62], 0.);
         assert_ne!(whole.values()[22], 0.);
