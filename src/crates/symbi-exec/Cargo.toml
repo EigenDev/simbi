@@ -5,6 +5,7 @@ edition = "2024"
 
 [features]
 default = []
+fusion-bench = ["symbi-aot/fusion-bench"]
 gpu = ["symbi-xpu/gpu"]
 cuda = ["gpu", "symbi-xpu/cuda"]
 hip = ["gpu", "symbi-xpu/hip"]
@@ -20,6 +21,15 @@ rayon = "1"
 # stack-resident small vectors for the per-dispatch buffer-layout list (bounded
 # by buffer count), so the per-buffer-layout executors don't heap-allocate per call.
 smallvec = "1"
+
+[[bench]]
+name = "fusion"
+harness = false
+required-features = ["fusion-bench"]
+
+[[test]]
+name = "stencil_fusion"
+required-features = ["fusion-bench"]
 
 [lints]
 workspace = true

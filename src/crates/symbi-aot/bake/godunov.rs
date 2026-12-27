@@ -65,14 +65,13 @@ pub(super) enum StageKernel {
 }
 
 impl RegimeBuild {
-    pub(super) fn emit_stage(self, out_dir: &str, geom: &Geom, kernel: StageKernel) {
-        use StageKernel::*;
+    pub(super) fn flat_stage(self, geom: &Geom) -> GodunovStage<'_> {
         let ndim = geom.axes.len() as u8;
         assert!(
             geom.spacetime == Spacetime::Minkowski,
             "curved stages require a matching face family"
         );
-        let mut stage = GodunovStage {
+        GodunovStage {
             coords: geom.coords,
             spacetime: geom.spacetime,
             spacing: &geom.spacing,
@@ -84,7 +83,13 @@ impl RegimeBuild {
             mag_from_bcell: false,
             n_bodies: 0,
             weighted_geo_source: false,
-        };
+        }
+    }
+
+    pub(super) fn emit_stage(self, out_dir: &str, geom: &Geom, kernel: StageKernel) {
+        use StageKernel::*;
+        let mut stage = self.flat_stage(geom);
+        let ndim = stage.ndim;
         let mut sources = AdmittedSources::none();
         let suffix = match kernel {
             Plain => String::new(),
