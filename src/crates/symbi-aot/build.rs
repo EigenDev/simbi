@@ -289,7 +289,7 @@ fn emit_gv(out_dir: &str, kernel_name: &str, ndim: u8, program: &symbi_ir::Kerne
     );
 }
 
-#[cfg(feature = "recovery-fusion-bench")]
+#[cfg(feature = "recovery-fusion")]
 fn emit_fusion_candidates(out_dir: &str) {
     use symbi_algebra::{Space, domain};
     use symbi_discretize::gv::{adiabatic_recovery, dye_recovery};
@@ -336,7 +336,7 @@ fn main() {
     hydro_kernels::emit(&out_dir);
     magnetic_kernels::emit(&out_dir);
     chart_kernels::emit(&out_dir);
-    #[cfg(feature = "recovery-fusion-bench")]
+    #[cfg(feature = "recovery-fusion")]
     emit_fusion_candidates(&out_dir);
 
     // log-radial curvilinear MHD needs no separate bake: the uniform curvilinear MHD kernels above
