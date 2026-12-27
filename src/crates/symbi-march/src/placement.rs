@@ -12,7 +12,7 @@
 mod execution;
 pub use execution::{ExecutionPlan, LevelSchedule, StagePlan};
 
-use crate::stage::{Gates, PhaseKind, STAGE_PIPELINE};
+use crate::stage::{Gates, Phase, PhaseKind};
 use crate::stage_readiness::{Declined, StageInput, StoreFacts, holds_at_stage_open, ready_at_its_place, ready_at_stage_open};
 
 /// what the launch asked of the schedule
@@ -92,6 +92,13 @@ pub fn held_in_tile_order(request: Request, facts: &Facts) -> Option<&'static st
     None
 }
 
+/// one tile's operands and the phase table its kernel set executes.
+pub struct TileInputs {
+    pub pipeline: &'static [Phase],
+    pub gates: Gates,
+    pub inputs: Vec<StageInput>,
+}
+
 /// the operators eligible for concurrent execution across a worker's host tiles,
 /// in dependency order. a batch ends at the last operator every tile can run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -117,19 +124,19 @@ impl Operator {
 
     /// the run-wide proof uses declared versions. each stage checks the changing
     /// interior and halo facts again before issuing any concurrent work.
-    pub fn check(self, gates: Gates, inputs: &[StageInput], stages: usize) -> Result<(), Declined> {
+    pub fn check(self, pipeline: &[Phase], gates: Gates, inputs: &[StageInput], stages: usize) -> Result<(), Declined> {
         let kind = match self {
             Self::Flux => {
                 let ready = StoreFacts {
                     interior_recovered: true,
                     halo_current: true,
                 };
-                return ready_at_stage_open(STAGE_PIPELINE, gates, PhaseKind::Flux, inputs, ready);
+                return ready_at_stage_open(pipeline, gates, PhaseKind::Flux, inputs, ready);
             }
             Self::Update => PhaseKind::Godunov,
             Self::Recovery => PhaseKind::C2p,
         };
-        (0..stages).try_for_each(|stage| ready_at_its_place(STAGE_PIPELINE, gates, kind, inputs, stage))
+        (0..stages).try_for_each(|stage| ready_at_its_place(pipeline, gates, kind, inputs, stage))
     }
 }
 
@@ -206,6 +213,7 @@ pub fn plan(request: Request, facts: Facts, hands: [bool; 3], ready: [Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stage::STAGE_PIPELINE;
 
     const MANY: Facts = Facts {
         tiles: 64,
@@ -404,18 +412,18 @@ mod tests {
             version: Version::StepEntry,
             reach: 0,
         };
-        assert_eq!(Operator::Update.check(gates, &[input], 1), Ok(()));
+        assert_eq!(Operator::Update.check(STAGE_PIPELINE, gates, &[input], 1), Ok(()));
         assert_eq!(
-            Operator::Update.check(gates, &[input], 2),
+            Operator::Update.check(STAGE_PIPELINE, gates, &[input], 2),
             Err(Declined::HoldsOtherVersion(input, Version::StageEntry))
         );
         let after = Version::AfterHook(PhaseKind::C2p);
         assert_eq!(
-            Operator::Recovery.check(gates, &[input], 2),
+            Operator::Recovery.check(STAGE_PIPELINE, gates, &[input], 2),
             Err(Declined::HoldsOtherVersion(input, after))
         );
         assert_eq!(
-            Operator::Recovery.check(gates, &[StageInput { version: after, ..input }], 2),
+            Operator::Recovery.check(STAGE_PIPELINE, gates, &[StageInput { version: after, ..input }], 2),
             Ok(())
         );
         let speeds = StageInput {
@@ -424,7 +432,7 @@ mod tests {
             ..input
         };
         assert_eq!(
-            Operator::Flux.check(Gates { speeds: true, ..gates }, &[speeds], 2),
+            Operator::Flux.check(STAGE_PIPELINE, Gates { speeds: true, ..gates }, &[speeds], 2),
             Err(Declined::ProducedInStage(speeds))
         );
     }

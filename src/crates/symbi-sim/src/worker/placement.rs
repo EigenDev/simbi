@@ -15,7 +15,7 @@ use crate::stage::{self, MadeApart, StageArgs};
 use crate::stage_readiness::gates_of;
 use crate::state::FieldStore;
 use crate::substrate_seam::{FluxApart, KernelSet, RecoveryApart, UpdateApart};
-use symbi_march::placement::{ExecutionPlan, Facts, LevelSchedule, Operator, StagePlan, TilePlan};
+use symbi_march::placement::{ExecutionPlan, Facts, LevelSchedule, Operator, StagePlan, TileInputs, TilePlan};
 use symbi_xpu::MemorySpace;
 
 fn facts<M: MemorySpace>(tiles: usize) -> Facts {
@@ -73,7 +73,11 @@ impl<const D: usize, const DOF: usize, M: MemorySpace, Sc: WorkerScalar> TileRun
                     Operator::Update => kernel.godunov_inputs(store),
                     Operator::Recovery => kernel.c2p_inputs(store),
                 }?;
-                Some((gates_of(store, kernel), inputs))
+                Some(TileInputs {
+                    pipeline: kernel.stage_pipeline(store),
+                    gates: gates_of(store, kernel),
+                    inputs,
+                })
             },
         );
         let selected = plan.placement();
