@@ -5,7 +5,7 @@
 // =============================================================================
 
 mod chi;
-pub use chi::{chi_flux_gv, chi_godunov_gv, chi_c2p_gv, chi_snapshot_gv};
+pub use chi::{dye_recovery, chi_flux_gv, chi_godunov_gv, chi_c2p_gv, chi_snapshot_gv};
 
 mod correction;
 pub use correction::{

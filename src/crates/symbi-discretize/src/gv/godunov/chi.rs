@@ -107,16 +107,18 @@ pub fn chi_godunov_gv(ndim: usize) -> KernelProgram {
 /// cons2prim, run after the stage's density is final so the concentration is
 /// consistent with the same-instant mass.
 pub fn chi_c2p_gv() -> KernelProgram {
-    trace_kernel(|cx| {
-        let dchi = cx.field("cons_chi", FieldRef::cons_chi());
-        let den = cx.field("cons_den", FieldRef::cons_den());
-        let writes = vec![KernelWrite::new(
-            "prim_chi_new",
-            FieldRef::PrimChi,
-            (dchi / den).node(),
-        )];
-        writes
-    })
+    trace_kernel(dye_recovery)
+}
+
+/// recover concentration from dye mass and total mass at one cell.
+pub fn dye_recovery(cx: TraceCx<'_>) -> symbi_ir::KernelWrites {
+    let dchi = cx.field("cons_chi", FieldRef::cons_chi());
+    let den = cx.field("cons_den", FieldRef::cons_den());
+    vec![KernelWrite::new(
+        "prim_chi_new",
+        FieldRef::PrimChi,
+        (dchi / den).node(),
+    )]
 }
 
 /// the dye step snapshot: `u_n.chi <- cons.chi`, the rk2 combine's step-start state.

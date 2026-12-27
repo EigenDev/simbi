@@ -37,44 +37,48 @@ fn c2p_status_write<'t>(status: KernelC2pStatus<GvMask<'t>>) -> KernelWrite {
 /// note: the `Regime::to_primitive` wrapper's native error-code branches are host-only
 /// diagnostics — the kernel traces the branch-free math `Cons::to_primitive`.
 pub fn adiabatic_c2p_gv<const D: usize>() -> KernelProgram {
-    trace_kernel(|cx| {
-        // input binding: the conserved fields + the eos scalar, as Gv leaves.
-        let den = cx.field("cons_den", FieldRef::cons_den());
-        let mom: Vec<Gv> = (0..D)
-            .map(|k| cx.field(&format!("cons_mom_{k}"), FieldRef::cons_mom(k as u8)))
-            .collect();
-        let nrg = cx.field("cons_nrg", FieldRef::cons_nrg());
-        let gamma = cx.scalar("gamma");
+    trace_kernel(adiabatic_recovery::<D>)
+}
 
-        // the single-source physics, instantiated at the tracing carrier.
-        let mom_arr: [Gv; D] = mom.try_into().expect("D momentum components");
-        let cons = Cons::<Gv, D>::adiabatic(Density(den), Tensor::new(mom_arr), EnergyDensity(nrg));
-        let prim: Prim<Gv, D> = cons.to_primitive(&IdealGas { gamma });
-        let (prim, c2p_status) = traced_recovery::newtonian(prim).into_parts();
+/// recover gas primitives and the admissibility code at one cell.
+/// `D` counts momentum components, including transverse velocities.
+pub fn adiabatic_recovery<const D: usize>(cx: TraceCx<'_>) -> symbi_ir::KernelWrites {
+    // input binding: the conserved fields + the eos scalar, as Gv leaves.
+    let den = cx.field("cons_den", FieldRef::cons_den());
+    let mom: Vec<Gv> = (0..D)
+        .map(|kk| cx.field(&format!("cons_mom_{kk}"), FieldRef::cons_mom(kk as u8)))
+        .collect();
+    let nrg = cx.field("cons_nrg", FieldRef::cons_nrg());
+    let gamma = cx.scalar("gamma");
 
-        // decompose the recovered primitive into field writes.
-        let mut writes = vec![KernelWrite::new(
-            "prim_rho",
-            FieldRef::PrimRho,
-            prim.rho().node(),
-        )];
-        for k in 0..D {
-            writes.push(KernelWrite::new(
-                format!("prim_vel_{k}"),
-                FieldRef::PrimVel(k as u8),
-                prim.vel()[k].node(),
-            ));
-        }
+    // the single-source physics, instantiated at the tracing carrier.
+    let mom_arr: [Gv; D] = mom.try_into().expect("D momentum components");
+    let cons = Cons::<Gv, D>::adiabatic(Density(den), Tensor::new(mom_arr), EnergyDensity(nrg));
+    let prim: Prim<Gv, D> = cons.to_primitive(&IdealGas { gamma });
+    let (prim, c2p_status) = traced_recovery::newtonian(prim).into_parts();
+
+    // decompose the recovered primitive into field writes.
+    let mut writes = vec![KernelWrite::new(
+        "prim_rho",
+        FieldRef::PrimRho,
+        prim.rho().node(),
+    )];
+    for kk in 0..D {
         writes.push(KernelWrite::new(
-            "prim_pre",
-            FieldRef::PrimPre,
-            prim.pre().node(),
+            format!("prim_vel_{kk}"),
+            FieldRef::PrimVel(kk as u8),
+            prim.vel()[kk].node(),
         ));
+    }
+    writes.push(KernelWrite::new(
+        "prim_pre",
+        FieldRef::PrimPre,
+        prim.pre().node(),
+    ));
 
-        writes.push(c2p_status_write(c2p_status));
+    writes.push(c2p_status_write(c2p_status));
 
-        writes
-    })
+    writes
 }
 
 /// trace the real isothermal c2p — symbi-hydro's `IsoNewtonian::to_primitive` (the pure
