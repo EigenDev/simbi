@@ -21,6 +21,9 @@
 //  for program in ordered.programs() { /* semantic order */ }
 // =============================================================================
 
+mod fusion;
+pub use fusion::FusionWindow;
+
 use std::fmt;
 
 use crate::effects::{AnalyzedKernelProgram, Dependence, Effects, Resource, dependence_order};
@@ -43,6 +46,7 @@ enum Form {
     Leaf {
         program: KernelProgram,
         effects: Effects,
+        sweep: Option<symbi_abi::SweepAxis>,
     },
     /// parts in program order; every earlier part precedes every later part.
     Sequential(Vec<Composition>),
@@ -139,6 +143,7 @@ impl From<AnalyzedKernelProgram> for Composition {
         Composition {
             form: Form::Leaf {
                 program: analyzed.into_program(),
+                sweep: None,
                 effects,
             },
         }
@@ -151,7 +156,7 @@ impl Composition {
     pub fn leaf(program: KernelProgram) -> Self {
         let effects = program.effects();
         Composition {
-            form: Form::Leaf { program, effects },
+            form: Form::Leaf { program, effects, sweep: None },
         }
     }
 
@@ -160,7 +165,7 @@ impl Composition {
     pub fn sweep(program: KernelProgram, axis: symbi_abi::SweepAxis) -> Self {
         let effects = program.effects().bind_fluxes(axis);
         Self {
-            form: Form::Leaf { program, effects },
+            form: Form::Leaf { program, effects, sweep: Some(axis) },
         }
     }
 

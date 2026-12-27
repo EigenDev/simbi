@@ -111,6 +111,7 @@ fn disjoint_flux_buffers_allow_parallel_sweeps() {
     let both = fan(0)
         .parallel(fan(1))
         .expect("each sweep has its own output buffers");
+    assert!(both.fusion_windows().is_empty(), "the sweeps bind different axes");
     assert!(fan(0).parallel(fan(0)).is_err());
     assert!(fan(0).parallel(chi_flux_gv(2, 1)).is_ok());
     let dye = chi_flux_gv(2, 1);

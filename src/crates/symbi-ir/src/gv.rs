@@ -29,6 +29,7 @@ pub use arithmetic::{Gv, GvMask};
 
 mod fusion;
 pub use fusion::try_fuse;
+pub(crate) use fusion::check_fusion;
 use fusion::coord_node;
 
 mod program;
