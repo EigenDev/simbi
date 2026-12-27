@@ -9,7 +9,7 @@
 // =============================================================================
 
 use super::dependencies::{Halo, Pass};
-use super::{Error, Plan};
+use super::{Collectives, Error, Plan};
 use rayon::prelude::*;
 use std::time::Duration;
 use symbi_algebra::Domain;
@@ -89,6 +89,7 @@ pub struct Session<'a, const D: usize, L: Link> {
     pub(super) deadline: Duration,
     exchange: PlanExchange<'a, D>,
     devices: Vec<i32>,
+    pub(super) calls: Collectives,
     halo: Halo,
     epoch: u64,
 }
@@ -119,6 +120,7 @@ impl<'a, const D: usize, L: Link> Session<'a, D, L> {
             deadline,
             exchange,
             devices: vec![0; plan.exchange.n_tiles()],
+            calls: Collectives::default(),
             halo: Halo::default(),
             epoch: 0,
         })
@@ -193,6 +195,11 @@ impl<'a, const D: usize, L: Link> Session<'a, D, L> {
             return Err(Error::InputShape);
         }
         Ok(())
+    }
+
+    /// logical global dependencies evaluated since this session opened.
+    pub fn collectives(&self) -> Collectives {
+        self.calls
     }
 
     /// completed inter-tile halo rounds, including local tile copies.

@@ -111,7 +111,55 @@ fn line(launch: &WorkerLaunch, schedule: Schedule) {
         assert!(whole.values()[5] > 0. && whole.values()[11] > 0.);
         check(&indices, &tiles, whole.values());
     }
+    use symbi::periodic::Collectives;
     let exact = Method::TwoScans;
+    // the inclusive prefix overflows only at global cell one. exact tile
+    // totals remain finite and every other cell has a representable prefix.
+    let mut extreme = [0.; 12];
+    extreme[..4].copy_from_slice(&[f64::MAX, f64::MAX, -f64::MAX, -f64::MAX]);
+    let mut overflow = samples(&indices, &extreme);
+    let before = run.collectives();
+    let halos = run.halo_exchanges();
+    assert!(matches!(
+        run.solve(&mut buffers(&mut overflow), 1., 1e-9, exact),
+        Err(Error::Poisson(Failure::NonFinite))
+    ));
+    check(&indices, &overflow, &extreme);
+    assert_eq!(run.halo_exchanges(), halos);
+    assert_eq!(
+        run.collectives() - before,
+        Collectives {
+            means: 1,
+            maxima: 1,
+            inclusive: 1,
+            checks: 1,
+            ..Default::default()
+        }
+    );
+    // five slopes of each sign sum to zero. the exclusive integral
+    // exceeds the finite range even though each centered slope fits.
+    let mut steep = [0.; 12];
+    steep[0] = f64::MAX / 2.;
+    steep[5] = -f64::MAX;
+    steep[10] = f64::MAX / 2.;
+    let mut overflow = samples(&indices, &steep);
+    let before = run.collectives();
+    assert!(matches!(
+        run.solve(&mut buffers(&mut overflow), 1., 1e-9, exact),
+        Err(Error::Poisson(Failure::NonFinite))
+    ));
+    check(&indices, &overflow, &steep);
+    assert_eq!(run.halo_exchanges(), halos);
+    assert_eq!(
+        run.collectives() - before,
+        Collectives {
+            means: 2,
+            maxima: 1,
+            inclusive: 1,
+            exclusive: 1,
+            checks: 2,
+        }
+    );
     let rhs = [1., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., -1.];
     for method in [exact, Method::DampedJacobi { max_sweeps: 800 }] {
         let mut bad = samples(&indices, &rhs);
@@ -144,9 +192,22 @@ fn line(launch: &WorkerLaunch, schedule: Schedule) {
         ));
         check(&indices, &values, &rhs);
         let before = run.halo_exchanges();
+        let prior = run.collectives();
         let stats = run
             .solve(&mut buffers(&mut values), 1., 1e-9, method)
             .unwrap();
+        let direct = u64::from(matches!(method, Method::TwoScans));
+        let updates = stats.sweeps as u64;
+        assert_eq!(
+            run.collectives() - prior,
+            Collectives {
+                means: 1 + updates + 2 * direct,
+                maxima: 2 + updates,
+                inclusive: direct,
+                exclusive: direct,
+                checks: 2 * direct,
+            }
+        );
         let reference = symbi::poisson::periodic(&rhs, 1., 1e-9, method).unwrap();
         assert_eq!(stats.residual.to_bits(), reference.residual.to_bits());
         assert_eq!(stats.sweeps, reference.sweeps);
@@ -207,6 +268,7 @@ fn line(launch: &WorkerLaunch, schedule: Schedule) {
         assert_eq!(run.halo_exchanges() - before, 1);
         let good = cut(&flows);
         let before = run.halo_exchanges();
+        let prior = run.collectives();
         let trials = run
             .gravity_trial(
                 gravity,
@@ -228,6 +290,12 @@ fn line(launch: &WorkerLaunch, schedule: Schedule) {
             solve.residual.to_bits()
         );
         assert_eq!(run.halo_exchanges() - before, 2 + solve.sweeps as u64);
+        let calls = run.collectives() - prior;
+        assert_eq!(
+            calls.means,
+            2 + solve.sweeps as u64 + 2 * u64::from(matches!(method, Method::TwoScans))
+        );
+        assert_eq!(calls.maxima, 2 + solve.sweeps as u64);
         let reference = gravity.couple(&rho, &flows, 0.25).unwrap();
         assert_eq!(reference.density[0], 2.5);
         assert_eq!(reference.density[5], 2.25);

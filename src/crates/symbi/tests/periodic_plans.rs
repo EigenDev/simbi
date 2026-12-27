@@ -261,3 +261,80 @@ fn each_published_iterate_owns_one_halo_until_its_last_reader() {
         }
     }
 }
+
+#[test]
+fn global_consumers_wait_for_the_field_version_they_read() {
+    use symbi::periodic::Collectives;
+
+    let plan = Plan::for_parts(&[&[0.; 1], &[0.; 4], &[0.; 3]]).unwrap();
+    let mut run = plan.local().unwrap();
+    let mut solve = |method, rhs: &mut [f64; 8]| {
+        let (left, rest) = rhs.split_at_mut(1);
+        let (middle, right) = rest.split_at_mut(4);
+        let before = run.collectives();
+        let result = run.solve(&mut [left, middle, right], 1., 1e-10, method);
+        (result, run.collectives() - before)
+    };
+    let source = [1., 0., 0., 0., 0., 0., 0., -1.];
+    let mut rhs = source;
+    let (direct, calls) = solve(Method::TwoScans, &mut rhs);
+    assert_eq!(direct.unwrap().residual, 0.);
+    assert_eq!(rhs, [-7., -5., -3., -1., 1., 3., 5., 7.].map(|x| x / 16.));
+    assert_eq!(
+        calls,
+        Collectives {
+            means: 3,
+            maxima: 2,
+            inclusive: 1,
+            exclusive: 1,
+            checks: 2
+        }
+    );
+
+    let mut rhs = source;
+    let (iterative, calls) = solve(Method::DampedJacobi { max_sweeps: 400 }, &mut rhs);
+    let updates = iterative.unwrap().sweeps as u64;
+    assert!(updates > 10);
+    assert_eq!(
+        calls,
+        Collectives {
+            means: 1 + updates,
+            maxima: 2 + updates,
+            ..Default::default()
+        }
+    );
+
+    let mut bad = [1.; 8];
+    let (aborted, calls) = solve(Method::TwoScans, &mut bad);
+    assert!(matches!(
+        aborted,
+        Err(Error::Poisson(Failure::IncompatibleMean { .. }))
+    ));
+    assert_eq!(bad, [1.; 8]);
+    assert_eq!(
+        calls,
+        Collectives {
+            means: 1,
+            maxima: 1,
+            ..Default::default()
+        }
+    );
+
+    let mut large = [f64::MAX, f64::MAX, 0., 0., 0., -f64::MAX, -f64::MAX, 0.];
+    let entry = large;
+    let (aborted, calls) = solve(Method::TwoScans, &mut large);
+    assert!(matches!(aborted, Err(Error::Poisson(Failure::NonFinite))));
+    assert_eq!(large, entry);
+    assert_eq!(
+        calls,
+        Collectives {
+            means: 1,
+            maxima: 1,
+            inclusive: 1,
+            checks: 1,
+            ..Default::default()
+        }
+    );
+    let mut rhs = source;
+    assert_eq!(solve(Method::TwoScans, &mut rhs).0.unwrap().residual, 0.);
+}

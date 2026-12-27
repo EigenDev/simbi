@@ -35,7 +35,9 @@
 //! # Ok::<(), symbi::periodic::Error>(())
 //! ```
 
+mod collectives;
 mod dependencies;
+mod equation;
 mod exchange;
 mod gravity;
 mod operators;
@@ -45,6 +47,7 @@ mod stencil;
 
 use crate::poisson::Failure;
 use crate::stencil::{Schedule, StencilError};
+pub use collectives::Collectives;
 pub use exchange::Session;
 use operators::{Line, Operators, Staged};
 pub use parcels::ParcelPlan;
