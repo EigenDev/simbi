@@ -10,6 +10,41 @@ roughly like this:
     let sub = sim.substrate();
     evolve(&mut sim, &sub, t_final)?;
 
+## What crosses a face?
+
+Put a stationary gas on either side of a face. Give both sides the
+same pressure and different densities. How much mass crosses the face?
+The physical answer is zero. Now ask HLLE.
+
+```rust
+use symbi::prelude::{Density, IdealGas, Newtonian, Pressure, Prim, Tensor};
+use symbi::{FaceNormal, Normalized, reconstruction::plm, riemann::hlle};
+
+let gas = IdealGas { gamma: 2.0 };
+let at_rest = |rho| Prim::adiabatic(Density(rho), Tensor::new([0.0]), Pressure(6.0));
+let (left, right) = plm([1.0, 2.0, 5.0, 6.0], 2.0);
+let normal = Normalized::axis(0);
+let flux = hlle(&Newtonian, &gas, &at_rest(left), &at_rest(right), &normal, 0.0);
+
+assert_eq!((left, right), (3.0, 4.0));
+assert_eq!([flux.den(), flux.mom()[0], flux.nrg()], [-1.0, 6.0, 0.0]);
+```
+
+The first four numbers are cell averages in order along the sweep.
+PLM reconstructs the two states at the middle face. HLLE spreads the
+density jump, so mass flows toward the less dense gas. Reverse the
+four averages and the mass flux changes sign.
+
+The [face test](tests/reconstructed_face.rs) runs these operators
+against the serial and parallel CPU kernels. For PPM, pass six cell
+averages to `symbi::reconstruction::ppm`. The face lies between the
+third and fourth cells.
+
+In MHD, both states get the same normal magnetic field from the face.
+On an (R, z) grid, z is the second grid axis and the third component
+of (R, phi, z). The [magnetic stress test](../symbi-discretize/tests/magnetic_face.rs)
+checks that distinction with eight Riemann solver configurations.
+
 ## Sharing an edge in constrained transport
 
 Can two tiles each preserve magnetic divergence and still disagree
