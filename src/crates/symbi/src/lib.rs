@@ -35,5 +35,5 @@ pub use symbi_algebra::*;
 pub use symbi_exec;
 pub use symbi_geometry;
 pub use symbi_grid;
-pub use symbi_hydro;
+pub use symbi_hydro::{self, riemann};
 pub use symbi_xpu;
