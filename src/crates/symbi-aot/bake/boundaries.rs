@@ -9,7 +9,7 @@
 
 use super::{
     Coords, GeoSource, Geom, MAX_SOURCE_BODIES, Spacetime, Spacing, coords_suffix, emit_gv,
-    geometric_momentum_source_probe_gv, geometry_probe_gv, godunov_mass_gv,
+    geometric_momentum_source_probe_gv, geometry_probe_gv,
     inertial_momentum_probe_gv, iso_ghost_fill_gv, iso_wave_speed_map_gv, neumann_ghost_fill_gv,
     robin_ghost_fill_gv, wb_ghost_fill_gv,
 };
@@ -89,16 +89,6 @@ pub(super) fn gen_rmhd_kerr_ghost_fill(out_dir: &str, geom: &Geom) {
     let name = format!("rmhd_ghost_fill{}_2d", geom.spacetime_suffix());
     let program = symbi_discretize::gv::rmhd_kerr_ghost_fill_gv(&geom.spacing);
     emit_gv(out_dir, &name, 2, &program);
-}
-
-// curvilinear: the spherical mass-law godunov — `rho_new = rho - dt*div(F)` with the
-// analytic area-weighted divergence `(1/V)(F_hi*A_hi - F_lo*A_lo)` from the gv `cell_geometry_gv`.
-// a host test extracts div = -rho_new (rho=0, dt=1) and bit-diffs it against the analytic
-// spherical-shell formula.
-pub(super) fn gen_godunov_mass_sph_1d(out_dir: &str) {
-    let g = Geom::sph(1);
-    let program = godunov_mass_gv(g.coords, &g.spacing, &g.axes, 1);
-    emit_gv(out_dir, "godunov_mass_sph_1d", 1, &program);
 }
 
 // curvilinear: the centrifugal/coriolis inertial momentum source on a 2D spherical

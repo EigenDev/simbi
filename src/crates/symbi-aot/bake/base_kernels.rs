@@ -9,12 +9,12 @@
 
 use super::{
     Coords, Spacetime, Spacing, emit_gv, fofc_flag_from_status_gv, gen_chi_kernels,
-    gen_geometry_probe, gen_godunov_mass_1d, gen_godunov_mass_sph_1d, gen_penalize,
+    gen_geometry_probe, Geom, godunov::emit_mass, gen_penalize,
     gen_penalize_dyed, gen_refine_transfer, gen_scalar_ghost_fill,
 };
 
 pub(super) fn emit(out_dir: &str) {
-    gen_godunov_mass_1d(out_dir);
+    emit_mass(out_dir, Geom::cart(1));
     for ndim in 1..=3u8 {
         gen_chi_kernels(out_dir, ndim);
         // the TroubledCell decode of the C2pStatus channel: pointwise and
@@ -296,5 +296,5 @@ pub(super) fn emit(out_dir: &str) {
         "geom_sph_log_2d",
     );
     // the spherical area-weighted mass-law divergence probe.
-    gen_godunov_mass_sph_1d(out_dir);
+    emit_mass(out_dir, Geom::sph(1));
 }

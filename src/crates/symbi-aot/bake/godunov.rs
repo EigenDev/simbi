@@ -139,3 +139,11 @@ impl RegimeBuild {
         }
     }
 }
+
+/// the scalar mass update writes the new density to a separate buffer.
+pub(super) fn emit_mass(out_dir: &str, geom: Geom) {
+    let ndim = geom.axes.len() as u8;
+    let name = format!("godunov_mass{}_{ndim}d", geom.suffix());
+    let program = super::godunov_mass_gv(geom.coords, &geom.spacing, &geom.axes, ndim);
+    emit_gv(out_dir, &name, ndim, &program);
+}

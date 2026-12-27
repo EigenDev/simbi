@@ -352,7 +352,7 @@ use bodies::{
 mod boundaries;
 use boundaries::{
     gen_wb_ghost_fill, gen_iso_ghost_fill, gen_neumann_ghost_fill, gen_robin_ghost_fill,
-    gen_rhd_kerr_ghost_fill, gen_rmhd_kerr_ghost_fill, gen_godunov_mass_sph_1d,
+    gen_rhd_kerr_ghost_fill, gen_rmhd_kerr_ghost_fill,
     gen_inertial_momentum_probe_sph_2d, gen_iso_wave_speed_map_sph_log_1d,
     gen_rmhd_geometric_source, gen_geometry_probe,
 };
@@ -426,4 +426,4 @@ use relativity::{
 
 #[path = "bake/transfers.rs"]
 mod transfers;
-use transfers::{gen_scalar_ghost_fill, gen_refine_transfer, gen_chi_kernels, gen_godunov_mass_1d};
+use transfers::{gen_scalar_ghost_fill, gen_refine_transfer, gen_chi_kernels};

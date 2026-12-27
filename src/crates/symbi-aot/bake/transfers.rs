@@ -8,8 +8,7 @@
 // =============================================================================
 
 use super::{
-    Geom, MAX_SOURCE_BODIES, chi_c2p_gv, chi_flux_gv, chi_godunov_gv, chi_snapshot_gv, emit_gv,
-    godunov_mass_gv,
+    MAX_SOURCE_BODIES, chi_c2p_gv, chi_flux_gv, chi_godunov_gv, chi_snapshot_gv, emit_gv,
 };
 
 // the single-scalar lattice-map ghost fill — the staggered bface transverse-halo
@@ -287,11 +286,4 @@ pub(super) fn gen_chi_kernels(out_dir: &str, ndim: u8) {
     emit_gv(out_dir, &format!("chi_c2p_{ndim}d"), ndim, &program);
     let program = chi_snapshot_gv();
     emit_gv(out_dir, &format!("chi_snapshot_{ndim}d"), ndim, &program);
-}
-
-// single mass law, writing to a separate output buffer — the gv divergence + update.
-pub(super) fn gen_godunov_mass_1d(out_dir: &str) {
-    let g = Geom::cart(1);
-    let program = godunov_mass_gv(g.coords, &g.spacing, &g.axes, 1);
-    emit_gv(out_dir, "godunov_mass_1d", 1, &program);
 }
