@@ -8,7 +8,8 @@
 //   cargo test -p symbi --test periodic_plans
 // =============================================================================
 
-use symbi::periodic::Plan;
+use symbi::periodic::{Error, Plan};
+use symbi::poisson::{Failure, Method, periodic};
 use symbi::stencil::{Conduction, PeriodicLine, PeriodicPlane, Schedule};
 use symbi_sim::atlas::{Placement, WorkerId};
 use symbi_sim::decomp::Partition;
@@ -61,6 +62,50 @@ fn thin_tiles_require_the_predictor_exchange_and_bad_inputs_leave_the_entry_inta
     assert_eq!(bb, [0.; 4]);
     run.diffuse(&mut [&mut aa, &mut bb], 1., 1., 0.25).unwrap();
     assert_eq!(bb, [0.125, 0.03125, 0.03125, 0.125]);
+}
+
+#[test]
+fn repeated_periodic_solves_reset_the_gauge_and_discard_failed_trials() {
+    let parts = Partition::explicit([9], [vec![1, 3, 8]]).unwrap();
+    let plan = Plan::line(&parts, here(4), Schedule::Staged).unwrap();
+    let mut run = plan.local().unwrap();
+    let mut rhs = [0.; 9];
+    rhs[0] = 1.;
+    rhs[8] = -1.;
+    let mut values = rhs;
+    let mut solve = |field: &mut [f64; 9], method| {
+        let (aa, rest) = field.split_at_mut(1);
+        let (bb, rest) = rest.split_at_mut(2);
+        let (cc, dd) = rest.split_at_mut(5);
+        run.solve(&mut [aa, bb, cc, dd], 1., 1e-10, method)
+    };
+    let zero = Method::DampedJacobi { max_sweeps: 0 };
+    assert!(matches!(
+        solve(&mut values, zero),
+        Err(Error::Poisson(Failure::Residual {
+            sweeps: 0,
+            norm: 1.
+        }))
+    ));
+    assert_eq!(values, rhs);
+    for method in [Method::TwoScans, Method::DampedJacobi { max_sweeps: 1000 }] {
+        values = rhs;
+        let reference = periodic(&rhs, 1., 1e-10, method).unwrap();
+        let stats = solve(&mut values, method).unwrap();
+        assert!(values[0].abs() > 0.1);
+        assert_eq!(reference.field, values);
+        assert_eq!(stats.residual, reference.residual);
+        assert_eq!(stats.sweeps, reference.sweeps);
+        assert!(values.iter().sum::<f64>().abs() < 1e-14);
+        for ii in 0..9 {
+            let laplace = values[(ii + 8) % 9] - 2. * values[ii] + values[(ii + 1) % 9];
+            assert!((laplace - rhs[ii]).abs() <= 1e-10);
+        }
+        values = [0.; 9];
+        assert_eq!(solve(&mut values, zero).unwrap().sweeps, 0);
+        assert_eq!(values, [0.; 9]);
+        rhs.rotate_left(3);
+    }
 }
 
 #[test]

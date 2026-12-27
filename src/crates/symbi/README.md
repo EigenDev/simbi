@@ -288,8 +288,8 @@ constant by setting the mean potential to zero.
 Both methods return a field only when the largest absolute residual
 is at most `rtol` times the largest absolute source. A failed solve
 returns a reason, including the achieved residual if the budget ran
-out. The [host implementation](src/poisson/host.rs) uses the Rayon
-pool and keeps the field partitioned. The [cell residual](src/poisson.rs)
+out. The [solver](src/periodic/solve.rs) exchanges tile totals for the
+scans and neighboring cells for Jacobi. The [cell residual](src/poisson.rs)
 uses the same scalar arithmetic as diffusion.
 
 Run `cargo run -p symbi --example poisson` from `src/` to compare

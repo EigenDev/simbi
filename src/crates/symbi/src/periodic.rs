@@ -10,17 +10,36 @@
 //   session.diffuse(&mut tiles, k, dx, dt)?;
 // =============================================================================
 
-//! reusable CPU execution for periodic stencils.
+//! reusable CPU execution for periodic stencils and the line Poisson equation.
 //! a plan owns the geometry and placement. each worker keeps its own two
 //! scratch fields per tile and the fabric's phase cursor across calls.
 //! supply tiles in [Session::tiles] order, with x contiguous inside each tile.
 //! calls are collective. every worker invokes the same method in the same
 //! order, even when its local input is invalid. a failed numerical trial leaves
 //! all caller buffers intact. a transport failure ends the session.
+//!
+//! ```
+//! use symbi::periodic::Plan;
+//! use symbi::poisson::Method;
+//!
+//! let mut left = [1., 0.];
+//! let mut right = [-1., 0.];
+//! let plan = Plan::for_parts(&[&left, &right])?;
+//! let mut run = plan.local()?;
+//! let mut tiles = [&mut left[..], &mut right[..]];
+//! let stats = run.solve(&mut tiles, 1., 1e-10, Method::TwoScans)?;
+//! assert_eq!(stats.residual, 0.);
+//! run.diffuse(&mut tiles, 1., 1., 0.25)?;
+//! assert_eq!(left, [-0.3125, 0.]);
+//! assert_eq!(right, [0.3125, 0.]);
+//! # Ok::<(), symbi::periodic::Error>(())
+//! ```
 
 mod exchange;
+mod solve;
 mod stencil;
 
+use crate::poisson::Failure;
 use crate::stencil::{Schedule, StencilError};
 pub use exchange::Session;
 use std::time::Duration;
@@ -41,6 +60,7 @@ pub enum Error {
     NonFinite,
     Stencil(StencilError),
     Reaction(&'static str),
+    Poisson(Failure),
     Worker(WorkerError),
 }
 
@@ -54,6 +74,7 @@ impl std::fmt::Display for Error {
             Self::NonFinite => f.write_str("nonfinite periodic stencil input or stage"),
             Self::Stencil(err) => err.fmt(f),
             Self::Reaction(reason) => f.write_str(reason),
+            Self::Poisson(err) => write!(f, "periodic Poisson: {err:?}"),
             Self::Worker(err) => err.fmt(f),
         }
     }
@@ -64,6 +85,7 @@ impl std::error::Error for Error {}
 pub struct Plan<const D: usize> {
     exchange: ExchangePlan<D>,
     placement: Placement,
+    cells: [usize; D],
     uncut: [bool; D],
     schedule: Schedule,
 }
@@ -149,6 +171,7 @@ impl<const D: usize> Plan<D> {
         Ok(Self {
             exchange,
             placement,
+            cells,
             uncut: counts.map(|n| n == 1),
             schedule,
         })

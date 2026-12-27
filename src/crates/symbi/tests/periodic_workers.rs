@@ -11,6 +11,7 @@
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 use symbi::periodic::{Error, Placement, Plan, WorkerId, WorkerLaunch};
+use symbi::poisson::{Failure, Method};
 use symbi::sim::decomp::Partition;
 use symbi::stencil::{Conduction, PeriodicLine, PeriodicPlane, Schedule, checked_fisher};
 
@@ -103,6 +104,63 @@ fn line(launch: &WorkerLaunch, schedule: Schedule) {
         assert!(whole.values()[5] > 0. && whole.values()[11] > 0.);
         check(&indices, &tiles, whole.values());
     }
+    let exact = Method::TwoScans;
+    let rhs = [1., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., -1.];
+    for method in [exact, Method::DampedJacobi { max_sweeps: 800 }] {
+        let mut bad = samples(&indices, &rhs);
+        if launch.worker == 2 {
+            bad[0][0] = f64::NAN;
+        }
+        let before = bad
+            .iter()
+            .flatten()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            run.solve(&mut buffers(&mut bad), 1., 1e-9, method),
+            Err(Error::Poisson(Failure::NonFinite))
+        ));
+        assert!(bad.iter().flatten().map(|x| x.to_bits()).eq(before));
+        let mut values = samples(&indices, &rhs);
+        if launch.worker == 2 {
+            values[0][0] = 1.;
+        }
+        assert!(matches!(
+            run.solve(&mut buffers(&mut values), 1., 1e-9, method),
+            Err(Error::Poisson(Failure::IncompatibleMean { .. }))
+        ));
+        let mut values = samples(&indices, &rhs);
+        let truncated = Method::DampedJacobi { max_sweeps: 1 };
+        assert!(matches!(
+            run.solve(&mut buffers(&mut values), 1., 1e-9, truncated),
+            Err(Error::Poisson(Failure::Residual { sweeps: 1, .. }))
+        ));
+        check(&indices, &values, &rhs);
+        let stats = run
+            .solve(&mut buffers(&mut values), 1., 1e-9, method)
+            .unwrap();
+        let reference = symbi::poisson::periodic(&rhs, 1., 1e-9, method).unwrap();
+        assert_eq!(stats.residual.to_bits(), reference.residual.to_bits());
+        assert_eq!(stats.sweeps, reference.sweeps);
+        assert!(matches!(method, Method::TwoScans) || stats.sweeps > 10);
+        assert!(reference.field[0].abs() > 0.25);
+        check(&indices, &values, &reference.field);
+    }
+    let mut wave = samples(
+        &indices,
+        &[1., -1., 1., -1., 1., -1., 1., -1., 1., -1., 1., -1.],
+    );
+    let stats = run
+        .solve(&mut buffers(&mut wave), 1., 1e-12, exact)
+        .unwrap();
+    assert_eq!(stats.residual, 0.);
+    check(
+        &indices,
+        &wave,
+        &[
+            -0.25, 0.25, -0.25, 0.25, -0.25, 0.25, -0.25, 0.25, -0.25, 0.25, -0.25, 0.25,
+        ],
+    );
     run.finish().unwrap();
 }
 

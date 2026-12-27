@@ -11,11 +11,9 @@
 //! periodic Poisson equation on a line. the source must have zero mean.
 //! the returned potential has zero mean and a checked maximum residual.
 
-use symbi_carrier::Scalar;
+use crate::periodic::{Error, Plan};
 use crate::stencil::diffusion;
-
-mod host;
-use host::Line;
+use symbi_carrier::Scalar;
 
 /// validate the global stencil domain while visiting each partition boundary.
 /// a part may own one cell on a line of at least three cells.
@@ -93,47 +91,21 @@ pub fn periodic_parts(
     rtol: f64,
     method: Method,
 ) -> Result<Solution<Vec<Vec<f64>>>, Failure> {
-    if !dx.is_finite() || dx <= 0.0 || !(0.0 < rtol && rtol < 1.0) {
-        return Err(Failure::InvalidInput);
-    }
-    let mut line = Line::new(rhs)?;
-    let (mean, peak) = line.source_stats()?;
-    // tolerate roundoff in a supplied contrast. every residual uses the original source.
-    if mean.abs() > 64.0 * f64::EPSILON * peak {
-        return Err(Failure::IncompatibleMean { mean });
-    }
-
-    let limit = match method {
-        Method::TwoScans => {
-            line.inclusive_scan(dx)?;
-            line.center()?;
-            line.exclusive_scan(dx)?;
-            line.center()?;
-            0
-        }
-        Method::DampedJacobi { max_sweeps } => max_sweeps,
-    };
-
-    let error = residual(dx);
-    // the diagonal is -2/dx^2. damping by 2/3 damps the alternating mode.
-    let relax = |u, r| u + (dx * dx / 3.0) * r;
-    let mut sweeps = 0;
-    loop {
-        let norm = line.measure(&error, (sweeps < limit).then_some(relax))?;
-        if norm <= rtol * peak {
-            return Ok(Solution {
-                field: line.into_parts(),
-                residual: norm,
-                sweeps,
-            });
-        }
-        if sweeps == limit {
-            return Err(Failure::Residual { sweeps, norm });
-        }
-        line.accept_sweep();
-        line.center()?;
-        sweeps += 1;
-    }
+    let plan = Plan::for_parts(rhs).map_err(|_| Failure::InvalidInput)?;
+    let mut run = plan.local().map_err(|_| Failure::InvalidInput)?;
+    let mut field: Vec<_> = rhs.iter().map(|s| s.to_vec()).collect();
+    let mut slices = field.iter_mut().map(Vec::as_mut_slice).collect::<Vec<_>>();
+    let report = run
+        .solve(&mut slices, dx, rtol, method)
+        .map_err(|err| match err {
+            Error::Poisson(failure) => failure,
+            _ => Failure::InvalidInput,
+        })?;
+    Ok(Solution {
+        field,
+        residual: report.residual,
+        sweeps: report.sweeps,
+    })
 }
 
 #[cfg(test)]
