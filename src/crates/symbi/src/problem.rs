@@ -34,6 +34,7 @@
 
 use symbi_algebra::Tensor;
 use symbi_geometry::Cartesian;
+use symbi_grid::Field;
 use symbi_hydro::eos::IdealGas;
 use symbi_hydro::newtonian::Newtonian;
 use symbi_hydro::quantity::{Density, Pressure};
@@ -231,6 +232,16 @@ impl std::error::Error for ProblemError {}
 type Sim = SimState<Newtonian, 1, Cartesian, IdealGas<f64>, CpuSpace, HostMemory, f64>;
 type Kernels = AdiabaticSubstrateKernelSet<HostMemory, f64, 1>;
 
+fn pressure_field(
+    store: &crate::sim::state::FieldStore<1, 1, HostMemory, f64>,
+) -> &Field<f64, 1, HostMemory> {
+    store
+        .fields
+        .prim
+        .pre_field()
+        .expect("newtonian gas carries pressure")
+}
+
 /// a problem realized on the engine: the seeded state, the kernel set that
 /// steps it, the draws of its sources on the thermal energy, and the record of
 /// its accepted steps.
@@ -281,46 +292,35 @@ impl Realized {
 
     /// the primitive state of every interior cell, in position order.
     pub fn state(&self) -> Vec<GasState> {
-        let pre = self
-            .sim
-            .fields
-            .prim
-            .pre_field()
-            .expect("newtonian gas carries pressure");
+        let density = self.sim.fields.prim.rho.view();
+        let velocity = self.sim.fields.prim.vel[0].view();
+        let pressure = pressure_field(&self.sim).view();
         self.sim
             .geom
             .interior
             .iter()
             .map(|c| GasState {
-                density: *self.sim.fields.prim.rho.view().at(c),
-                velocity: *self.sim.fields.prim.vel[0].view().at(c),
-                pressure: *pre.view().at(c),
+                density: *density.at(c),
+                velocity: *velocity.at(c),
+                pressure: *pressure.at(c),
             })
             .collect()
     }
 
     /// the total mass on the interior.
     pub fn mass(&self) -> f64 {
-        let dx = self.sim.geom.cell_width([0], 0);
-        self.sim
-            .geom
-            .interior
-            .iter()
-            .map(|c| *self.sim.fields.cons.den.view().at(c))
-            .sum::<f64>()
-            * dx
+        self.integral(&self.sim.fields.cons.den)
     }
 
     /// the total momentum along the line on the interior.
     pub fn momentum(&self) -> f64 {
+        self.integral(&self.sim.fields.cons.mom[0])
+    }
+
+    fn integral(&self, field: &Field<f64, 1, HostMemory>) -> f64 {
         let dx = self.sim.geom.cell_width([0], 0);
-        self.sim
-            .geom
-            .interior
-            .iter()
-            .map(|c| *self.sim.fields.cons.mom[0].view().at(c))
-            .sum::<f64>()
-            * dx
+        let values = field.view();
+        self.sim.geom.interior.iter().map(|c| *values.at(c)).sum::<f64>() * dx
     }
 }
 

@@ -144,12 +144,7 @@ impl Draw {
     /// largest fractional loss over the interior. a NaN in any cell stands.
     fn largest(&self, store: &FieldStore<1, 1, HostMemory, f64>, gamma: f64) -> f64 {
         let kernel = self.source.eval.kernel("nrg").expect("admitted energy loss");
-        let pre = store
-            .fields
-            .prim
-            .pre_field()
-            .expect("newtonian gas carries pressure")
-            .view();
+        let pre = super::pressure_field(store).view();
         let rho = store.fields.prim.rho.view();
         let mut largest = 0.0_f64;
         for cell in store.geom.interior.iter() {
@@ -177,12 +172,7 @@ impl DepletionSource<1, 1, HostMemory, f64> for ThermalDrains {
         if coefficients.len() == 1 && coefficients[0] <= 1.0 {
             return Ok(());
         }
-        let pre = store
-            .fields
-            .prim
-            .pre_field()
-            .expect("newtonian gas carries pressure")
-            .view();
+        let pre = super::pressure_field(store).view();
         for cell in store.geom.interior.iter() {
             let pressure = Pressure(*pre.at(cell));
             let mut total = 0.0;
