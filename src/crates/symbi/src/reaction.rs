@@ -16,6 +16,22 @@ pub use symbi_jit::JitError;
 
 use crate::integration::{correct, predict};
 
+/// logistic growth at a nonnegative rate `r` toward a positive capacity `k`.
+/// the caller supplies the parameters and a timestep for the complete rate.
+///
+/// ```
+/// use symbi::reaction::logistic;
+/// use symbi::stencil::{diffusion, rk2_stencil};
+/// let grow = logistic(2.0_f64, 2.0);
+/// let spread = diffusion(1.0, 1.0);
+/// let rate = |cells: [f64; 3]| grow(cells[1]) + spread(cells);
+/// let step = rk2_stencil(rate, 0.125);
+/// assert_eq!(step([0.0, 1.0, 0.0, 0.0, 0.0]), 119.0 / 1024.0);
+/// ```
+pub fn logistic<S: Scalar>(r: S, k: S) -> impl Fn(S) -> S {
+    move |y| r * y * (S::ONE - y / k)
+}
+
 /// build a two-stage update for dy/dt = rate(y). both evaluations use the
 /// complete rate, so simultaneous processes add inside the closure.
 ///

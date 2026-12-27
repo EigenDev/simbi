@@ -10,7 +10,7 @@
 
 use super::*;
 use symbi_ir::{
-    AnalyzedKernelProgram, AxisReach, FieldBind, KernelWrite, ReadFootprint, trace_kernel,
+    AnalyzedKernelProgram, AxisReach, FieldBind, Gv, KernelWrite, ReadFootprint, trace_kernel,
 };
 use symbi_jit::CompiledKernel;
 
@@ -36,9 +36,14 @@ struct PartitionKernel {
 }
 
 impl PartitionKernel {
-    fn compile(schedule: Schedule) -> Self {
+    fn compile<const N: usize>(
+        schedule: Schedule,
+        parameters: [&str; N],
+        law: impl for<'t> Fn([Gv<'t>; N], [Gv<'t>; 3]) -> Gv<'t>,
+    ) -> Self {
         let analyzed = AnalyzedKernelProgram::analyze(trace_kernel(|cx| {
-            let rate = diffusion(cx.scalar("k"), cx.scalar("dx"));
+            let args = parameters.map(|name| cx.scalar(name));
+            let rate = |cells| law(args, cells);
             let read = |offset| cx.field_shifted("u", FieldBind::user("u"), 1, 0, offset);
             let out = match schedule {
                 Schedule::Staged => rate([-1, 0, 1].map(read)),
@@ -87,10 +92,51 @@ impl PartitionKernel {
     }
 }
 
+// the two partitions touch at the internal cut and the periodic join.
+fn check_step(
+    rate: &PartitionKernel,
+    fused: &PartitionKernel,
+    partitions: &[Vec<f64>; 2],
+    params: &[f64],
+    dt: f64,
+) -> [Vec<f64>; 2] {
+    let step_params = [params, &[dt]].concat();
+    let predictions = [0, 1].map(|ii| {
+        let rhs = rate.apply(&partitions[ii], &partitions[1 - ii], params);
+        partitions[ii]
+            .iter()
+            .zip(rhs)
+            .map(|(&u, f)| predict(u, dt, f))
+            .collect::<Vec<_>>()
+    });
+    [0, 1].map(|ii| {
+        let local = &partitions[ii];
+        let result = fused.apply(local, &partitions[1 - ii], &step_params);
+        let second = rate.apply(&predictions[ii], &predictions[1 - ii], params);
+        let stale = rate.apply(&predictions[ii], &partitions[1 - ii], params);
+        for jj in 0..local.len() {
+            let finish = |f| correct(local[jj], predictions[ii][jj], dt, f);
+            assert_eq!(finish(second[jj]).to_bits(), result[jj].to_bits());
+            let wrong = finish(stale[jj]);
+            if jj == 0 || jj + 1 == local.len() {
+                assert!((wrong - result[jj]).abs() > 1e-6);
+            } else {
+                assert_eq!(wrong.to_bits(), result[jj].to_bits());
+            }
+        }
+        result
+    })
+}
+
 #[test]
 fn fresh_predictions_or_two_initial_neighbors_agree_across_both_cuts() {
-    let rate = PartitionKernel::compile(Schedule::Staged);
-    let fused = PartitionKernel::compile(Schedule::Fused);
+    let compile = |schedule| {
+        PartitionKernel::compile(schedule, ["k", "dx"], |[k, dx], cells| {
+            diffusion(k, dx)(cells)
+        })
+    };
+    let rate = compile(Schedule::Staged);
+    let fused = compile(Schedule::Fused);
     let initial: Vec<_> = (0..32)
         .map(|ii| {
             let x = (f64::from(ii) + 0.5) / 32.0;
@@ -102,34 +148,47 @@ fn fresh_predictions_or_two_initial_neighbors_agree_across_both_cuts() {
     let mut partitions = [initial[..11].to_vec(), initial[11..].to_vec()];
     for _ in 0..16 {
         whole.diffuse(k, dx, dt, Schedule::Staged).unwrap();
-        let predictions = [0, 1].map(|ii| {
-            let rhs = rate.apply(&partitions[ii], &partitions[1 - ii], &[k, dx]);
-            partitions[ii]
-                .iter()
-                .zip(rhs)
-                .map(|(&u, f)| predict(u, dt, f))
-                .collect::<Vec<_>>()
-        });
-        partitions = [0, 1].map(|ii| {
-            let local = &partitions[ii];
-            let result = fused.apply(local, &partitions[1 - ii], &[k, dx, dt]);
-            let second = rate.apply(&predictions[ii], &predictions[1 - ii], &[k, dx]);
-            let stale = rate.apply(&predictions[ii], &partitions[1 - ii], &[k, dx]);
-            for jj in 0..local.len() {
-                let finish = |f| correct(local[jj], predictions[ii][jj], dt, f);
-                assert_eq!(finish(second[jj]).to_bits(), result[jj].to_bits());
-                let wrong = finish(stale[jj]);
-                if jj == 0 || jj + 1 == local.len() {
-                    assert!((wrong - result[jj]).abs() > 1e-6);
-                } else {
-                    assert_eq!(wrong.to_bits(), result[jj].to_bits());
-                }
-            }
-            result
-        });
+        partitions = check_step(&rate, &fused, &partitions, &[k, dx], dt);
         assert_eq!(partitions.concat(), whole.values());
     }
     assert_eq!(16.0 * dt, 1.0 / 32.0);
+}
+
+#[test]
+fn adding_local_growth_preserves_the_halo_and_uses_the_predicted_neighbors() {
+    use crate::reaction::logistic;
+
+    let compile = |schedule| {
+        PartitionKernel::compile(
+            schedule,
+            ["growth", "capacity", "diffusivity", "dx"],
+            |[r, capacity, d, dx], cells| logistic(r, capacity)(cells[1]) + diffusion(d, dx)(cells),
+        )
+    };
+    let rate = compile(Schedule::Staged);
+    let fused = compile(Schedule::Fused);
+    let (r, capacity, d, dx, dt) = (1.5, 2.0, 1.0 / 128.0, 1.0 / 32.0, 1.0 / 64.0);
+    assert!(dt * (r + 2.0 * d / (dx * dx)) <= 1.0);
+    let initial: Vec<_> = (0..32)
+        .map(|ii| 0.5 + 0.2 * (std::f64::consts::TAU * f64::from(ii) * dx).cos())
+        .collect();
+    let mut whole = PeriodicLine::new(&initial).unwrap();
+    let mut partitions = [initial[..11].to_vec(), initial[11..].to_vec()];
+    let grow = logistic(r, capacity);
+    let spread = diffusion(d, dx);
+    for _ in 0..16 {
+        whole
+            .step(|cells| grow(cells[1]) + spread(cells), dt, Schedule::Staged)
+            .unwrap();
+        partitions = check_step(&rate, &fused, &partitions, &[r, capacity, d, dx], dt);
+        let values = partitions.concat();
+        assert_eq!(values.len(), whole.values().len());
+        for (a, b) in values.iter().zip(whole.values()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+    assert_eq!(16.0 * dt, 0.25);
+    assert!(whole.values().iter().sum::<f64>() > initial.iter().sum::<f64>());
 }
 
 #[test]
@@ -203,5 +262,51 @@ fn oblique_conduction_reads_the_corner_across_two_cuts() {
                 assert_eq!(missing[..corner], local[..corner]);
             }
         }
+    }
+}
+
+#[test]
+fn growth_and_diffusion_share_the_entry_field_and_precede_its_consumer() {
+    use crate::reaction::logistic;
+    use symbi_algebra::{Space, domain};
+    use symbi_ir::trace_kernel_for_domain;
+
+    let cells = domain([Space { name: "i", lo: 0, hi: 4 }]);
+    let growth = trace_kernel_for_domain(&cells, |cx| {
+        let y = cx.field("u", FieldBind::user("u"));
+        let rate = logistic(cx.lit(2.0), cx.lit(8.0))(y);
+        vec![KernelWrite::new("grow", FieldBind::user("grow"), rate.node())]
+    });
+    let spread = trace_kernel_for_domain(&cells, |cx| {
+        let samples = [-1, 0, 1].map(|offset| {
+            cx.field_shifted("u", FieldBind::user("u"), 1, 0, offset)
+        });
+        let rate = diffusion(cx.lit(0.5), cx.lit(1.0))(samples);
+        vec![KernelWrite::new("spread", FieldBind::user("spread"), rate.node())]
+    });
+    let combine = trace_kernel_for_domain(&cells, |cx| {
+        let rate = cx.field("grow", FieldBind::user("grow"))
+            + cx.field("spread", FieldBind::user("spread"));
+        vec![KernelWrite::new("total", FieldBind::user("total"), rate.node())]
+    });
+    let rates = growth.parallel(spread).unwrap();
+    assert!(rates.clone().parallel(combine.clone()).is_err());
+    let plan = rates.then(combine);
+    let windows = plan.fusion_windows();
+    assert_eq!(windows.len(), 1);
+    let fused = AnalyzedKernelProgram::analyze(windows[0].fuse().unwrap());
+    assert_eq!(halo_widths::<1>(&fused), [1]);
+
+    let input = [4.0, 1.0, 2.0, 0.5, 4.0, 1.0];
+    let [mut gain, mut exchange] = [[f64::NAN; 6]; 2];
+    let native = symbi_jit::compile_gv_kernel(fused.program(), 1).unwrap();
+    native.run(&[4], &[0], &[-1], &[6], &[&input], &[], &mut [&mut gain, &mut exchange]);
+    for ii in 1..=4 {
+        let y = input[ii];
+        assert_eq!(gain[ii], 2.0 * y * (1.0 - y / 8.0));
+        assert_eq!(exchange[ii], 0.5 * (input[ii - 1] + input[ii + 1]) - y);
+    }
+    for output in [gain, exchange] {
+        assert!(output[0].is_nan() && output[5].is_nan());
     }
 }

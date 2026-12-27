@@ -31,9 +31,10 @@ and capacity in that interval. Each law has its own timestep requirements.
 To apply two simultaneous rates, use `rk2(|y| gain(y) - loss(y))`. Both
 terms see the same population at each stage.
 
-The [logistic example](examples/logistic.rs) writes the formula once
-using `Scalar`. It evaluates the population, differentiates the step
-with respect to its initial value, and compiles the step for the CPU.
+The [logistic example](examples/logistic.rs) uses the shared
+[`reaction::logistic`](src/reaction.rs) function. It evaluates the
+population, differentiates the step with respect to its initial value,
+and compiles the step for the CPU.
 `compile_cpu` traces once. Pass a new population, growth rate, capacity
 and timestep on each call to the resulting function. The compiled path
 uses `f64`.
@@ -90,6 +91,37 @@ each cell is evaluated.
 The [diffusion example](examples/diffusion.rs) checks both schedules
 at every step and compares a wave with the discrete and continuum
 solutions. Run `cargo run -p symbi --example diffusion` from `src/`.
+
+## Combining growth and diffusion
+
+Can a population grow in a cell that started empty? Put one unit in
+the cell to its left. Add the two rates and take one step.
+
+```rust
+use symbi::reaction::logistic;
+use symbi::stencil::{diffusion, rk2_stencil};
+
+let grow = logistic(2.0_f64, 2.0);
+let spread = diffusion(1.0, 1.0);
+let rate = |cells: [f64; 3]| grow(cells[1]) + spread(cells);
+let step = rk2_stencil(rate, 0.125);
+
+assert_eq!(step([0.0, 1.0, 0.0, 0.0, 0.0]), 119.0 / 1024.0);
+```
+
+Diffusion brings `1/8` into the center cell during prediction. Both
+rates read that prediction, so growth contributes during correction.
+Running a full growth step followed by a diffusion step would miss it.
+
+The [traveling front example](examples/reaction_diffusion.rs) checks
+`dt * (r + 2 * D / dx^2) <= 1` before stepping. For nonnegative growth
+rate `r` and diffusivity `D`, positive capacity and spacing, this keeps
+the population between zero and capacity if it starts there. The
+application checks the combined bound. `PeriodicLine::step` takes a
+custom rate and a timestep you supply.
+
+Run `cargo run -p symbi --example reaction_diffusion` from `src/` to
+compare the computed front with its exact profile at four resolutions.
 
 ## Conducting heat along a field
 

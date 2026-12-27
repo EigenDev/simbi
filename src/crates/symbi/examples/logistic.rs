@@ -9,11 +9,7 @@
 //   cargo test --example logistic
 // =============================================================================
 
-use symbi::reaction::{Scalar, compile_cpu, rk2};
-
-fn logistic<S: Scalar>(r: S, k: S) -> impl Fn(S) -> S {
-    move |y| r * y * (S::ONE - y / k)
-}
+use symbi::reaction::{compile_cpu, logistic, rk2};
 
 // the ratio of unused capacity to population decays exponentially.
 fn exact(initial: f64, r: f64, k: f64, time: f64) -> f64 {
