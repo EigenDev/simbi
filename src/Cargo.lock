@@ -1412,6 +1412,7 @@ dependencies = [
  "symbi-io",
  "symbi-ir",
  "symbi-jit",
+ "symbi-launch",
  "symbi-refinement",
  "symbi-sim",
  "symbi-source-compile",

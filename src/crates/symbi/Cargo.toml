@@ -30,6 +30,8 @@ symbi-grid = { path = "../symbi-grid" }
 symbi-carrier = { path = "../symbi-carrier" }
 symbi-ir = { path = "../symbi-ir" }
 symbi-jit = { path = "../symbi-jit" }
+symbi-launch = { path = "../symbi-launch" }
+symbi-fabric = { path = "../symbi-fabric" }
 symbi-exec = { path = "../symbi-exec" }
 symbi-sim = { path = "../symbi-sim" }
 symbi-substrate = { path = "../symbi-substrate" }
@@ -45,7 +47,6 @@ symbi-xpu = { path = "../symbi-xpu" }
 [dev-dependencies]
 # crates the integration tests, benches and examples name directly
 symbi-aot = { path = "../symbi-aot" }
-symbi-fabric = { path = "../symbi-fabric" }
 symbi-ib = { path = "../symbi-ib" }
 symbi-io = { path = "../symbi-io" }
 # checkpoint files opened directly by two tests

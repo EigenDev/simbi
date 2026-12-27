@@ -70,6 +70,23 @@ impl Conduction {
         let k = self.parallel.max(self.perpendicular);
         Ok(0.5 / (k / dx / dx + k / dy / dy))
     }
+
+    pub(crate) fn parameters(self) -> [f64; 4] {
+        [
+            self.parallel,
+            self.perpendicular,
+            self.unit[0],
+            self.unit[1],
+        ]
+    }
+
+    pub(crate) fn active(self, spacing: [f64; 2], dt: f64) -> Result<bool, StencilError> {
+        check_dt(dt)?;
+        if dt > self.timestep_limit(spacing)? {
+            return Err(StencilError::ConductionLimit);
+        }
+        Ok(self.parallel != 0.0 || self.perpendicular != 0.0)
+    }
 }
 
 impl PeriodicPlane {
@@ -81,11 +98,7 @@ impl PeriodicPlane {
         spacing: [f64; 2],
         dt: f64,
     ) -> Result<(), StencilError> {
-        check_dt(dt)?;
-        if dt > heat.timestep_limit(spacing)? {
-            return Err(StencilError::ConductionLimit);
-        }
-        if heat.parallel != 0.0 || heat.perpendicular != 0.0 {
+        if heat.active(spacing, dt)? {
             self.apply(transport_2d(spacing, |g| heat.flux(g)), dt);
         }
         Ok(())

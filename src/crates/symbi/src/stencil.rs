@@ -15,6 +15,8 @@ use crate::integration::{correct, predict};
 use symbi_carrier::Scalar;
 
 mod conduction;
+mod growth;
+pub use growth::{checked_fisher, fisher};
 mod line;
 mod plane;
 pub use conduction::Conduction;
@@ -124,6 +126,24 @@ pub fn diffusion<S: Scalar>(k: S, dx: S) -> impl Fn([S; 3]) -> S {
     flux_difference(dx, move |left, right| -k * ((right - left) / dx))
 }
 
+pub(crate) fn check_diffusion(k: f64, dx: f64, dt: f64) -> Result<(), LineError> {
+    if !k.is_finite() || k < 0.0 {
+        return Err(LineError::Diffusivity);
+    }
+    if !dx.is_finite() || dx <= 0.0 {
+        return Err(LineError::Spacing);
+    }
+    check_dt(dt)?;
+    if k == 0.0 {
+        return Ok(());
+    }
+    let mu = (k / dx) * (dt / dx);
+    if !(0.0..=0.5).contains(&mu) {
+        return Err(LineError::DiffusionLimit);
+    }
+    Ok(())
+}
+
 impl PeriodicLine {
     /// advance constant diffusion by one checked RK2 step. the shortest
     /// resolvable wave persists at the upper stability limit.
@@ -142,19 +162,9 @@ impl PeriodicLine {
         dt: f64,
         schedule: Schedule,
     ) -> Result<(), LineError> {
-        if !k.is_finite() || k < 0.0 {
-            return Err(LineError::Diffusivity);
-        }
-        if !dx.is_finite() || dx <= 0.0 {
-            return Err(LineError::Spacing);
-        }
-        check_dt(dt)?;
+        check_diffusion(k, dx, dt)?;
         if k == 0.0 {
             return Ok(());
-        }
-        let mu = (k / dx) * (dt / dx);
-        if !(0.0..=0.5).contains(&mu) {
-            return Err(LineError::DiffusionLimit);
         }
         self.apply(diffusion(k, dx), dt, schedule);
         Ok(())

@@ -1,0 +1,244 @@
+// =============================================================================
+// periodic_workers.rs
+//
+// run one reusable session per process over a local TCP mesh. disjoint
+// tiles on worker zero interleave with tiles on two peers.
+//
+// usage:
+//   cargo test -p symbi --test periodic_workers
+// =============================================================================
+
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+use symbi::periodic::{Error, Placement, Plan, WorkerId, WorkerLaunch};
+use symbi::sim::decomp::Partition;
+use symbi::stencil::{Conduction, PeriodicLine, PeriodicPlane, Schedule, checked_fisher};
+
+const WAIT: Duration = Duration::from_secs(12);
+const OWNERS: [usize; 4] = [0, 1, 0, 2];
+
+fn placement(launch: &WorkerLaunch) -> Placement {
+    Placement::new(
+        launch.workers as u32,
+        launch.owner.iter().map(|&n| WorkerId(n as u32)).collect(),
+    )
+    .unwrap()
+}
+
+fn buffers(tiles: &mut [Vec<f64>]) -> Vec<&mut [f64]> {
+    tiles.iter_mut().map(Vec::as_mut_slice).collect()
+}
+
+fn check(indices: &[Vec<usize>], tiles: &[Vec<f64>], reference: &[f64]) {
+    assert_eq!(indices.len(), tiles.len());
+    assert!(!indices.is_empty());
+    for (cells, values) in indices.iter().zip(tiles) {
+        assert_eq!(cells.len(), values.len());
+        for (&ii, &u) in cells.iter().zip(values) {
+            assert_eq!(u.to_bits(), reference[ii].to_bits(), "cell {ii}");
+        }
+    }
+}
+
+fn samples(indices: &[Vec<usize>], values: &[f64]) -> Vec<Vec<f64>> {
+    indices
+        .iter()
+        .map(|part| part.iter().map(|&ii| values[ii]).collect())
+        .collect()
+}
+
+fn line(launch: &WorkerLaunch, schedule: Schedule) {
+    let parts = Partition::explicit([12], [vec![3, 6, 8]]).unwrap();
+    let plan = Plan::line(&parts, placement(launch), schedule).unwrap();
+    let mut run = plan.launch(launch, WAIT).unwrap();
+    let indices: Vec<Vec<_>> = run
+        .tiles()
+        .map(|tile| {
+            let start = tile.offset[0] as usize;
+            (start..start + tile.interior[0].size()).collect()
+        })
+        .collect();
+    if launch.worker == launch.owner[0] {
+        assert_eq!(indices, [vec![0, 1, 2], vec![6, 7]]);
+    }
+    let initial = [0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0.];
+    let mut tiles = samples(&indices, &initial);
+    let mut whole = PeriodicLine::new(&initial).unwrap();
+
+    // all ranks must refuse a missing value or divergent coefficient before
+    // any exchange, then agree on the next operation in the same session.
+    if launch.worker == 1 {
+        tiles[0].pop();
+    }
+    assert!(matches!(
+        run.diffuse(&mut buffers(&mut tiles), 1., 1., 0.125),
+        Err(Error::InputShape)
+    ));
+    tiles = samples(&indices, &initial);
+    let k = if launch.worker == 2 { 2. } else { 1. };
+    assert!(matches!(
+        run.diffuse(&mut buffers(&mut tiles), k, 1., 0.125),
+        Err(Error::Disagreement)
+    ));
+    check(&indices, &tiles, &initial);
+    let mut extremes = [0.; 12];
+    extremes[8] = f64::MAX;
+    extremes[9] = -f64::MAX;
+    let mut overflow = samples(&indices, &extremes);
+    assert!(matches!(
+        run.diffuse(&mut buffers(&mut overflow), 1., 1., 0.125),
+        Err(Error::NonFinite)
+    ));
+    check(&indices, &overflow, &extremes);
+    for _ in 0..3 {
+        run.react_diffuse(&mut buffers(&mut tiles), 1., 2., 1., 1., 0.125)
+            .unwrap();
+        whole
+            .step(
+                checked_fisher(1., 2., 1., 1., 0.125).unwrap(),
+                0.125,
+                schedule,
+            )
+            .unwrap();
+        assert!(whole.values()[5] > 0. && whole.values()[11] > 0.);
+        check(&indices, &tiles, whole.values());
+    }
+    run.finish().unwrap();
+}
+
+fn plane(launch: &WorkerLaunch) {
+    let parts = Partition::explicit([9, 7], [vec![4], vec![2]]).unwrap();
+    let plan = Plan::plane(&parts, placement(launch)).unwrap();
+    let mut run = plan.launch(launch, WAIT).unwrap();
+    let indices: Vec<Vec<_>> = run
+        .tiles()
+        .map(|tile| {
+            let [x, y] = tile.offset;
+            (0..tile.interior[1].size())
+                .flat_map(|jj| {
+                    (0..tile.interior[0].size())
+                        .map(move |ii| (y as usize + jj) * 9 + x as usize + ii)
+                })
+                .collect()
+        })
+        .collect();
+    let mut initial = [0.; 63];
+    initial[0] = 3.;
+    initial[12] = 1.;
+    let heat = Conduction::new(6., 1., [3., 4.]).unwrap();
+    let mut whole = PeriodicPlane::new([9, 7], &initial).unwrap();
+    let mut values = samples(&indices, &initial);
+    for _ in 0..3 {
+        run.conduct(&mut buffers(&mut values), heat, [1., 1.], 0.03125)
+            .unwrap();
+        whole.conduct(heat, [1., 1.], 0.03125).unwrap();
+        assert_ne!(whole.values()[62], 0.);
+        assert_ne!(whole.values()[22], 0.);
+        check(&indices, &values, whole.values());
+    }
+    run.finish().unwrap();
+}
+
+struct Workers(Vec<Child>);
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        for child in &mut self.0 {
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        }
+    }
+}
+
+#[test]
+fn periodic_operators_on_disjoint_workers() {
+    if let Ok(rank) = std::env::var("SYMBI_PERIODIC_RANK") {
+        let mut launch = WorkerLaunch {
+            worker: rank.parse().unwrap(),
+            workers: 3,
+            owner: OWNERS.to_vec(),
+            rendezvous: String::new(),
+            build_id: "periodic_operators".into(),
+            credential: 37,
+            bind: "127.0.0.1".into(),
+            advertise: "127.0.0.1".into(),
+            staging_cells: 256,
+            config_digest: 53,
+        };
+        for (name, schedule) in [
+            ("staged", Some(Schedule::Staged)),
+            ("fused", Some(Schedule::Fused)),
+            ("plane", None),
+        ] {
+            // the staged line must also carry the collectives at minimum credit.
+            launch.staging_cells = if name == "staged" { 1 } else { 256 };
+            launch.rendezvous =
+                format!("{}/{name}", std::env::var("SYMBI_PERIODIC_GROUP").unwrap());
+            if let Some(schedule) = schedule {
+                launch.owner = if matches!(schedule, Schedule::Fused) {
+                    vec![1, 0, 1, 2]
+                } else {
+                    OWNERS.to_vec()
+                };
+                line(&launch, schedule);
+            } else {
+                plane(&launch);
+            }
+        }
+        std::fs::write(
+            format!(
+                "{}/worker-{rank}",
+                std::env::var("SYMBI_PERIODIC_GROUP").unwrap()
+            ),
+            "complete",
+        )
+        .unwrap();
+        return;
+    }
+    let group = std::env::temp_dir().join(format!("symbi-periodic-{}", std::process::id()));
+    std::fs::create_dir(&group).unwrap();
+    let mut peers = Workers(vec![]);
+    for rank in 0..3 {
+        peers.0.push(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "periodic_operators_on_disjoint_workers",
+                    "--nocapture",
+                ])
+                .env("SYMBI_PERIODIC_RANK", rank.to_string())
+                .env("SYMBI_PERIODIC_GROUP", &group)
+                .spawn()
+                .unwrap(),
+        );
+    }
+    let start = Instant::now();
+    loop {
+        let mut done = 0;
+        for child in &mut peers.0 {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "periodic worker failed with {status}");
+                done += 1;
+            }
+        }
+        if done == 3 {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(75),
+            "periodic workers exceeded the deadline"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for rank in 0..3 {
+        let receipt = group.join(format!("worker-{rank}"));
+        assert_eq!(std::fs::read_to_string(&receipt).unwrap(), "complete");
+        std::fs::remove_file(receipt).unwrap();
+    }
+    for name in ["staged", "fused", "plane"] {
+        let _ = std::fs::remove_file(group.join(name));
+    }
+    std::fs::remove_dir(group).unwrap();
+}
