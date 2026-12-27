@@ -7,24 +7,62 @@
 //   cargo check -p symbi-discretize
 // =============================================================================
 
+use super::{
+    Coords, FieldRef, Gamma, GammaInv, Gv, IdealGas, KernelProgram, KernelWrites, KerrKS, Matrix,
+    Metric, Normalized, Rmhd, RmhdGr, Spacetime, Spacing, SpatialMetric, Tensor, TileSpec, TraceCx,
+    Valencia, cell_geometry_gv, gv_axis_face_at, gv_ungridded_slot, hlld_rmhd_gr_ortho,
+    hlle_state_with_speeds, hlle_with_speeds,
+    magnetic::{adiabatic_face, magnetic_flux_writes, magnetic_states},
+    trace, with_ks_metric, write_face_field,
+};
 use symbi_algebra::FaceNormal;
 use symbi_algebra::Numeric;
 use symbi_carrier::Scalar;
 use symbi_hydro::Regime;
-use super::{
-    Coords, Density, FieldRef, Gamma, GammaInv, Gv, IdealGas, KernelProgram, KernelWrite,
-    KerrKS, Matrix, Metric, MhdPrim, Normalized, Pressure, Prim, Rmhd, RmhdGr, Spacetime,
-    Spacing, SpatialMetric, Tensor, TileSpec, Valencia, cell_geometry_gv, gv_axis_face_at,
-    gv_ungridded_slot, hlld_rmhd_gr_ortho, hlle_state_with_speeds, hlle_with_speeds,
-    plm_theta_gv, trace, with_ks_metric, write_face_field,
-};
 
-/// trace the RMHD (relativistic MHD) face flux along sweep `dir` on an `ndim`-grid — the
-/// gv single source: theta-MC PLM-reconstruct (rho, vel_{0,1,2}, pre, mag_{0,1,2}) to the
-/// face, then `riemann::hlle(Rmhd, IdealGas, L, R, n_hat, 0)` (symbi-hydro — the quartic
-/// wave speeds + induction flux, all S::select-traceable). replaces the `rmhd_hlle_flux`
-/// Expr builder + `lower_rmhd_side`. RMHD vectors are 3-component on every grid; `ndim` selects the
-/// reconstruction grid + emit loop. writes the 8 conserved fluxes (D, S_k, tau, B_k).
+/// the cell kernels supply the two exact quartic speeds. take the
+/// outer Davis bounds from the cells straddling the face, restoring
+/// the face shift on curved charts before including zero in the fan.
+fn davis_bounds<'t>(cx: TraceCx<'t>, ndim: u8, dir: u8, shift: Option<Gv<'t>>) -> (Gv<'t>, Gv<'t>) {
+    let lo = format!("wave_speed_l[{dir}]");
+    let hi = format!("wave_speed_r[{dir}]");
+    let lower = [-1, 0].map(|offset| cx.field_shifted("ws_l", &lo, ndim, dir, offset));
+    let upper = [-1, 0].map(|offset| cx.field_shifted("ws_r", &hi, ndim, dir, offset));
+    let frame = |speed| match shift {
+        Some(beta) => speed + beta,
+        None => speed,
+    };
+    (
+        frame(lower[0].min(lower[1])).min(Gv::ZERO),
+        frame(upper[0].max(upper[1])).max(Gv::ZERO),
+    )
+}
+
+/// the PLM halo spans two cells on each side of the sweep.
+/// only the shifted fields of the traced operator need tile storage.
+fn tiled_face(
+    kernel: symbi_ir::GvKernel,
+    writes: KernelWrites,
+    ndim: usize,
+    dir: u8,
+) -> KernelProgram {
+    let keys = kernel.stencil_read_field_keys();
+    if keys.is_empty() {
+        return KernelProgram::new(kernel, writes);
+    }
+    let mut halo = vec![0; ndim];
+    halo[dir as usize] = 2;
+    KernelProgram::new(
+        kernel.with_tile_spec(TileSpec {
+            halo,
+            tiled_field_keys: keys,
+        }),
+        writes,
+    )
+}
+
+/// stationary relativistic HLLE with the materialized Davis bounds.
+/// the solver uses three physical components on each grid.
 pub fn rmhd_flux_gv(ndim: u8, dir: u8, coord_n: usize) -> KernelProgram {
     rmhd_flux_with_states_gv(ndim, dir, coord_n, false)
 }
@@ -41,122 +79,21 @@ pub fn rmhd_flux_poynting_gv(ndim: u8, dir: u8, coord_n: usize) -> KernelProgram
 /// the RMHD face flux, with the resolved face field among the writes when `face_states` holds.
 fn rmhd_flux_with_states_gv(ndim: u8, dir: u8, coord_n: usize, face_states: bool) -> KernelProgram {
     let (k, writes) = trace(|cx| {
-        // scalar params in the substrate order: gamma (EOS) then theta (limiter compression).
-        let gamma = cx.scalar("gamma");
-        let theta = cx.scalar("theta");
-        let (rho_l, rho_r) = plm_theta_gv(cx, "prim_rho", "prim.rho", ndim, dir, theta);
-        let mut vl = Vec::with_capacity(3);
-        let mut vr = Vec::with_capacity(3);
-        for k in 0..3 {
-            let (l, r) = plm_theta_gv(
-                cx,
-                &format!("prim_v{k}"),
-                FieldRef::PrimVel(k as u8),
-                ndim,
-                dir,
-                theta,
-            );
-            vl.push(l);
-            vr.push(r);
-        }
-        let (pre_l, pre_r) = plm_theta_gv(cx, "prim_pre", "prim.pre", ndim, dir, theta);
-        let mut bl = Vec::with_capacity(3);
-        let mut br = Vec::with_capacity(3);
-        for k in 0..3 {
-            let (l, r) = plm_theta_gv(
-                cx,
-                &format!("prim_b{k}"),
-                &format!("prim.mag[{k}]"),
-                ndim,
-                dir,
-                theta,
-            );
-            bl.push(l);
-            br.push(r);
-        }
-
-        // the single-source physics: reconstructed L/R MHD primitives -> canonical HLLE.
-        let eos = IdealGas { gamma };
-        let mk = |rho, v: &[_], p, b: &[_]| {
-            MhdPrim::<Gv, 3>::new(
-                Prim::adiabatic(Density(rho), Tensor::new([v[0], v[1], v[2]]), Pressure(p)),
-                Tensor::new([b[0], b[1], b[2]]),
-            )
-        };
-        // normal B from the staggered face field (gardiner-stone CT coupling) — reconstructed
-        // bcell gives bn_l != bn_r, breaking the constant-Bn assumption. see nmhd_reconstruct.
-        let bn_face = cx.field_shifted("bface_n", FieldRef::BFaceNormal, ndim, dir, 0);
-        bl[coord_n] = bn_face;
-        br[coord_n] = bn_face;
-        let left = mk(rho_l, &vl, pre_l, &bl);
-        let right = mk(rho_r, &vr, pre_r, &br);
-        let nhat = Normalized::axis(coord_n);
-
-        // the wave speeds are materialized once per cell by rmhd_wave_speeds_cell_gv into
-        // wave_speed_l[dir]/wave_speed_r[dir] (the exact quartic) and read here.
-        // the HLL fan is the cell-centered davis estimate over the two cells sharing this face:
-        // plm_theta_gv reconstructs L from cell `coord - e_dir` (offset -1) and R from cell `coord`
-        // (offset 0), so the fan reads those same two cells' speeds. the rmhd zero-clamp is applied
-        // here (the stored per-cell speeds are raw). this strips the 166-register / 12-transcendental
-        // quartic out of the flux kernel entirely.
-        let dim = ndim;
-        let lo = format!("wave_speed_l[{dir}]");
-        let hi = format!("wave_speed_r[{dir}]");
-        let wsl_m1 = cx.field_shifted("ws_l", &lo, dim, dir, -1);
-        let wsl_0 = cx.field_shifted("ws_l", &lo, dim, dir, 0);
-        let wsr_m1 = cx.field_shifted("ws_r", &hi, dim, dir, -1);
-        let wsr_0 = cx.field_shifted("ws_r", &hi, dim, dir, 0);
-        let s_l = wsl_m1.min(wsl_0).min(Gv::ZERO);
-        let s_r = wsr_m1.max(wsr_0).max(Gv::ZERO);
+        let (eos, left, right, nhat) = adiabatic_face(cx, ndim, dir, coord_n);
+        let (s_l, s_r) = davis_bounds(cx, ndim, dir, None);
         let flux = hlle_with_speeds(&Rmhd, &eos, &left, &right, &nhat, Gv::ZERO, s_l, s_r);
 
-        let mut writes = vec![KernelWrite::new(
-            "flux_den",
-            FieldRef::flux_den(),
-            flux.den().node(),
-        )];
-        for k in 0..3 {
-            writes.push(KernelWrite::new(
-                format!("flux_mom_{k}"),
-                FieldRef::flux_mom(k as u8),
-                flux.mom()[k].node(),
-            ));
-        }
-        writes.push(KernelWrite::new(
-            "flux_nrg",
-            FieldRef::flux_nrg(),
-            flux.nrg().node(),
-        ));
-        for k in 0..3 {
-            writes.push(KernelWrite::new(
-                format!("flux_mag_{k}"),
-                format!("flux.mag_{k}"),
-                flux.mag()[k].node(),
-            ));
-        }
+        let mut writes = magnetic_flux_writes(&flux);
         if face_states {
-            let state = hlle_state_with_speeds(&Rmhd, &eos, &left, &right, &nhat, Gv::ZERO, s_l, s_r);
+            let state =
+                hlle_state_with_speeds(&Rmhd, &eos, &left, &right, &nhat, Gv::ZERO, s_l, s_r);
             write_face_field(&mut writes, state.mag());
         }
 
         writes
     });
 
-    // the smem tile: reconstruction is 1D along `dir`, so the
-    // tile is a thin slab — halo on axis `dir`, transverse axes at their native extent.
-    // the tiled set is derived from the graph (the shifted `LoadAt` fields: the 8
-    // reconstructed prim + the 2 per-cell wave speeds), computed automatically from the trace.
-    let stencil_keys = k.stencil_read_field_keys();
-    if stencil_keys.is_empty() {
-        return KernelProgram::new(k, writes);
-    }
-    let mut halo = vec![0u8; ndim as usize];
-    halo[dir as usize] = 2;
-    let k = k.with_tile_spec(TileSpec {
-        halo,
-        tiled_field_keys: stencil_keys,
-    });
-    KernelProgram::new(k, writes)
+    tiled_face(k, writes, ndim as usize, dir)
 }
 
 /// the RMHD face flux on a curved spatial metric — the GRMHD path (valencia covariant U/F via
@@ -188,49 +125,10 @@ pub fn rmhd_flux_gr_gv(
         let coord_n = axes[dir as usize];
         let gamma_eos = cx.scalar("gamma");
         let theta_lim = cx.scalar("theta");
-        let (rho_l, rho_r) = plm_theta_gv(cx, "prim_rho", "prim.rho", ndim as u8, dir, theta_lim);
-        let mut vl = Vec::with_capacity(3);
-        let mut vr = Vec::with_capacity(3);
-        for k in 0..3 {
-            let (l, r) = plm_theta_gv(
-                cx,
-                &format!("prim_v{k}"),
-                FieldRef::PrimVel(k as u8),
-                ndim as u8,
-                dir,
-                theta_lim,
-            );
-            vl.push(l);
-            vr.push(r);
-        }
-        let (pre_l, pre_r) = plm_theta_gv(cx, "prim_pre", "prim.pre", ndim as u8, dir, theta_lim);
-        let mut bl = Vec::with_capacity(3);
-        let mut br = Vec::with_capacity(3);
-        for k in 0..3 {
-            let (l, r) = plm_theta_gv(
-                cx,
-                &format!("prim_b{k}"),
-                &format!("prim.mag[{k}]"),
-                ndim as u8,
-                dir,
-                theta_lim,
-            );
-            bl.push(l);
-            br.push(r);
-        }
-        // normal B from the staggered face field (gardiner-stone CT coupling) — shared by both sides.
-        let bn_face = cx.field_shifted("bface_n", FieldRef::BFaceNormal, ndim as u8, dir, 0);
-        bl[coord_n] = bn_face;
-        br[coord_n] = bn_face;
+        let [left, right] =
+            magnetic_states::<symbi_hydro::Adiabatic>(cx, ndim as u8, dir, coord_n, theta_lim);
+        let bn_face = left.mag()[coord_n];
         let eos = IdealGas { gamma: gamma_eos };
-        let mk = |rho, v: &[_], p, b: &[_]| {
-            MhdPrim::<Gv, 3>::new(
-                Prim::adiabatic(Density(rho), Tensor::new([v[0], v[1], v[2]]), Pressure(p)),
-                Tensor::new([b[0], b[1], b[2]]),
-            )
-        };
-        let left = mk(rho_l, &vl, pre_l, &bl);
-        let right = mk(rho_r, &vr, pre_r, &br);
         let nhat = Normalized::axis(coord_n);
 
         // the metric at the swept-axis face, transverse gridded slots at the cell centroid; the
@@ -326,8 +224,10 @@ pub fn rmhd_flux_gr_gv(
                 let vp = cx.field_shifted("prim_v2", FieldRef::PrimVel(2), ndim as u8, dir, off);
                 vp + q_at(off) * vr
             };
-            let (w_l, w_r) =
-                crate::reconstruction::plm([stencil(-2), stencil(-1), stencil(0), stencil(1)], theta_lim);
+            let (w_l, w_r) = crate::reconstruction::plm(
+                [stencil(-2), stencil(-1), stencil(0), stencil(1)],
+                theta_lim,
+            );
             let q_face = gamma[(0, 2)] / gamma[(2, 2)];
             let mut lv = left;
             let mut rv = right;
@@ -376,58 +276,14 @@ pub fn rmhd_flux_gr_gv(
             }
             let nrg_cov = covariant_nrg(&flux);
             flux = flux.with_hydro(flux.hydro().with_nrg(nrg_cov));
-            let mut writes = vec![KernelWrite::new(
-                "flux_den",
-                FieldRef::flux_den(),
-                flux.den().node(),
-            )];
-            for k in 0..3 {
-                writes.push(KernelWrite::new(
-                    format!("flux_mom_{k}"),
-                    FieldRef::flux_mom(k as u8),
-                    flux.mom()[k].node(),
-                ));
-            }
-            writes.push(KernelWrite::new(
-                "flux_nrg",
-                FieldRef::flux_nrg(),
-                flux.nrg().node(),
-            ));
-            for k in 0..3 {
-                writes.push(KernelWrite::new(
-                    format!("flux_mag_{k}"),
-                    format!("flux.mag_{k}"),
-                    flux.mag()[k].node(),
-                ));
-            }
-            return writes;
+            return magnetic_flux_writes(&flux);
         }
-        // the HLL fan speeds. rusanov / local lax-friedrichs (the FOFC first-order fallback):
-        // the light-cone speeds s = +/- alpha sqrt(gamma^{nn}) — the state-independent maximal
-        // signal bound (the shift is applied by the has_shift fan below); provably
-        // admissibility-preserving because it bounds every characteristic from above right up
-        // to the boundary of the physical set. otherwise: the per-cell exact-quartic speeds
-        // materialized by the wave-speed cell kernel, davis min/max over the two cells sharing
-        // this face — the same one-computation-many-consumers layout as the flat flux. the
-        // stored values are coordinate speeds (the writing kernel subtracts beta^d at each
-        // cell), so the face shift is added back to restore the frame speeds this fan
-        // consumes; the relativistic zero-clamp then pins the stationary state inside the fan
-        // (stored speeds are raw).
+        // the first-order Rusanov correction uses the light cone.
         let (s_l, s_r) = if rusanov {
             let lam = alpha * regime.metric.gamma_inv.diag(coord_n).sqrt();
             (Gv::ZERO - lam, lam)
         } else {
-            let lo = format!("wave_speed_l[{dir}]");
-            let hi = format!("wave_speed_r[{dir}]");
-            let wsl_m1 = cx.field_shifted("ws_l", &lo, ndim as u8, dir, -1);
-            let wsl_0 = cx.field_shifted("ws_l", &lo, ndim as u8, dir, 0);
-            let wsr_m1 = cx.field_shifted("ws_r", &hi, ndim as u8, dir, -1);
-            let wsr_0 = cx.field_shifted("ws_r", &hi, ndim as u8, dir, 0);
-            let beta_n = beta[coord_n];
-            (
-                (wsl_m1.min(wsl_0) + beta_n).min(Gv::ZERO),
-                (wsr_m1.max(wsr_0) + beta_n).max(Gv::ZERO),
-            )
+            davis_bounds(cx, ndim as u8, dir, Some(beta[coord_n]))
         };
         let flux = if has_shift {
             // the shifted-system HLL (the RHD GR fan) with the induction transpose add per side.
@@ -478,42 +334,8 @@ pub fn rmhd_flux_gr_gv(
         let nrg_cov = covariant_nrg(&flux);
         flux = flux.with_hydro(flux.hydro().with_nrg(nrg_cov));
 
-        let mut writes = vec![KernelWrite::new(
-            "flux_den",
-            FieldRef::flux_den(),
-            flux.den().node(),
-        )];
-        for k in 0..3 {
-            writes.push(KernelWrite::new(
-                format!("flux_mom_{k}"),
-                FieldRef::flux_mom(k as u8),
-                flux.mom()[k].node(),
-            ));
-        }
-        writes.push(KernelWrite::new(
-            "flux_nrg",
-            FieldRef::flux_nrg(),
-            flux.nrg().node(),
-        ));
-        for k in 0..3 {
-            writes.push(KernelWrite::new(
-                format!("flux_mag_{k}"),
-                format!("flux.mag_{k}"),
-                flux.mag()[k].node(),
-            ));
-        }
-        writes
+        magnetic_flux_writes(&flux)
     });
 
-    let stencil_keys = k.stencil_read_field_keys();
-    if stencil_keys.is_empty() {
-        return KernelProgram::new(k, writes);
-    }
-    let mut halo = vec![0u8; ndim];
-    halo[dir as usize] = 2;
-    let k = k.with_tile_spec(TileSpec {
-        halo,
-        tiled_field_keys: stencil_keys,
-    });
-    KernelProgram::new(k, writes)
+    tiled_face(k, writes, ndim, dir)
 }

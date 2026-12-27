@@ -17,7 +17,6 @@ use gas::{euler_reconstruct, euler_flux_writes, euler_hlle_flux_gv};
 pub use gas::{adiabatic_flux_gv, adiabatic_flux_lifted_gv, iso_flux_gv, iso_flux_lifted_gv};
 
 mod magnetic;
-use magnetic::{nmhd_reconstruct, nmhd_flux_writes};
 pub use magnetic::{
     nmhd_flux_gv, nmhd_hllc_flux_gv, nmhd_hlld_flux_gv, imhd_flux_gv, imhd_hlld_flux_gv,
 };
@@ -52,12 +51,6 @@ use symbi_hydro::spatial_metric::{Gamma, GammaInv, SpatialMetric};
 use symbi_hydro::state::Valencia;
 
 use symbi_ir::{KernelProgram, KernelWrite, KernelWrites, trace_kernel};
-
-// =============================================================================
-// face flux — PLM reconstruction (Gv stencil) composed with the carrier-generic
-// `riemann::hlle` (symbi-hydro). the reconstruction is codegen-only: the host runs
-// the compiled kernel; the HLLE physics has that one source.
-// =============================================================================
 
 /// the moving-mesh grid velocity at the face this thread owns:
 /// `vface = mesh_adot_{dir} * x_face + mesh_vtrans_{dir}`, with the face coordinate taken

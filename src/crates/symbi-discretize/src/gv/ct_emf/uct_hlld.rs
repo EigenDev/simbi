@@ -63,7 +63,7 @@ fn newtonian_edge_emf_uct_hlld_impl<E: UctHlldFan>(
             recon_cell_to_face(cx, theta, key, rt, base, naxis, sign)
         };
         // reconstruct the 8-component MHD prim to one side of a face; override the normal B with the
-        // staggered face value (M&DZ guideline 2, identical to nmhd_reconstruct). the coefficients read
+        // staggered face value (M&DZ guideline 2, identical to adiabatic_face). the coefficients read
         // the normal velocity + rho/p/|B| only, so the out-of-plane velocity stays zero.
         // the adiabatic prim reconstructs the pressure; the isothermal pressure slot is
         // zero-sized (pressure derives from the constant sound speed inside the fan).

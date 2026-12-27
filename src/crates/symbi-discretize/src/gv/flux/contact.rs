@@ -9,11 +9,12 @@
 
 use symbi_algebra::Numeric;
 use symbi_carrier::Scalar;
+use super::magnetic::{adiabatic_face, magnetic_flux_writes};
 use super::{
     Balance, Balanced, Coords, EosArm, FaceMotion, FieldRef, Gv, IdealGas, KernelProgram,
     KernelWrite, KernelWrites, Newtonian, Recon, Rmhd, ShockwaveLimiter, SpatialMetric, Tensor,
     TraceCx, euler_flux_writes, euler_hlle_flux_gv, euler_reconstruct, hllc, hllc_rhd,
-    hllc_rmhd, hlld_rmhd, nmhd_flux_writes, nmhd_reconstruct, trace_kernel,
+    hllc_rmhd, hlld_rmhd, trace_kernel,
 };
 
 // =============================================================================
@@ -343,7 +344,7 @@ pub fn rhd_hllc_plus_flux_gv<const D: usize>(dir: u8, eos_arm: EosArm) -> Kernel
 /// reconstructed L/R state through `riemann::hllc_rmhd`; `rmhd_flux_gv` routes through `hlle`.
 pub fn rmhd_hllc_flux_gv(ndim: u8, dir: u8, coord_n: usize) -> KernelProgram {
     trace_kernel(|cx| {
-        let (eos, left, right, nhat) = nmhd_reconstruct(cx, ndim, dir, coord_n);
+        let (eos, left, right, nhat) = adiabatic_face(cx, ndim, dir, coord_n);
         let flux = hllc_rmhd(
             &Rmhd,
             &eos,
@@ -353,7 +354,7 @@ pub fn rmhd_hllc_flux_gv(ndim: u8, dir: u8, coord_n: usize) -> KernelProgram {
             Gv::ZERO,
             ShockwaveLimiter::Standard,
         );
-        nmhd_flux_writes(&flux)
+        magnetic_flux_writes(&flux)
     })
 }
 
@@ -364,7 +365,7 @@ pub fn rmhd_hllc_flux_gv(ndim: u8, dir: u8, coord_n: usize) -> KernelProgram {
 /// shares the MHD primitive shape with HLLE/HLLC.
 pub fn rmhd_hlld_flux_gv(ndim: u8, dir: u8, coord_n: usize) -> KernelProgram {
     trace_kernel(|cx| {
-        let (eos, left, right, nhat) = nmhd_reconstruct(cx, ndim, dir, coord_n);
+        let (eos, left, right, nhat) = adiabatic_face(cx, ndim, dir, coord_n);
         let flux = hlld_rmhd(
             &Rmhd,
             &eos,
@@ -374,7 +375,7 @@ pub fn rmhd_hlld_flux_gv(ndim: u8, dir: u8, coord_n: usize) -> KernelProgram {
             Gv::ZERO,
             &SpatialMetric::flat(),
         );
-        nmhd_flux_writes(&flux)
+        magnetic_flux_writes(&flux)
     })
 }
 
@@ -391,11 +392,11 @@ pub(super) fn write_face_field(writes: &mut KernelWrites, field: &Tensor<Gv<'_>,
 /// retain the magnetic field resolved by the same fan that transports the energy.
 pub fn rmhd_hlld_flux_poynting_gv(ndim: u8, dir: u8, coord_n: usize) -> KernelProgram {
     trace_kernel(|cx| {
-        let (eos, left, right, nhat) = nmhd_reconstruct(cx, ndim, dir, coord_n);
+        let (eos, left, right, nhat) = adiabatic_face(cx, ndim, dir, coord_n);
         let face = symbi_hydro::riemann::hlld_rmhd_face(
             &Rmhd, &eos, &left, &right, &nhat, Gv::ZERO, &SpatialMetric::flat(),
         );
-        let mut writes = nmhd_flux_writes(&face.flux);
+        let mut writes = magnetic_flux_writes(&face.flux);
         write_face_field(&mut writes, &face.field);
         writes
     })
