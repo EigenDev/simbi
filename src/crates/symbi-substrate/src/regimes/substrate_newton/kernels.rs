@@ -71,11 +71,11 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
     }
 
     fn c2p_inputs(&self, sim: &FieldStore<D, DOF, Mem, Sc>) -> Option<Vec<symbi_sim::stage_readiness::StageInput>> {
-        super::recovery::inputs(sim, self.gamma, self.recovery_plan.as_ref())
+        super::recovery::inputs(sim, self.gamma, self.tile_recovery_plan.as_ref().or(self.recovery_plan.as_ref()))
     }
 
     fn c2p_apart(&self) -> Option<symbi_sim::substrate_seam::RecoveryApart<D, DOF, Mem, Sc>> {
-        let plan = self.recovery_plan;
+        let plan = self.tile_recovery_plan.or(self.recovery_plan);
         let gamma = self.gamma;
         Some(Box::new(move |sim| super::recovery::run(sim, gamma, plan.as_ref())))
     }

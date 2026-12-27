@@ -100,3 +100,23 @@ fn changing_pool_width_invalidates_a_prepared_plan() {
         assert_eq!(next.choice(), Choice::Separate);
     });
 }
+
+#[test]
+fn tile_calibration_matches_the_task_and_preserves_the_callers_policy() {
+    use crate::policy::{on_tile_thread, tasks_together};
+    let cells = line(0, 16);
+    let outside = pool_of_caller();
+    assert!(!outside.1);
+    let mut plans = HostPlans::default();
+    let plan = on_tile_thread(|| {
+        assert!(pool_of_caller().1);
+        plans
+            .prepare::<f64, ()>("a", &cells, &cells, || Ok(Choice::Fused))
+            .unwrap()
+    });
+    assert_eq!(outside, pool_of_caller());
+    assert_eq!(plan.fused_kernel::<f64>(&cells, &cells), None);
+    tasks_together(4, |_| {
+        assert_eq!(plan.fused_kernel::<f64>(&cells, &cells), Some("a"));
+    });
+}

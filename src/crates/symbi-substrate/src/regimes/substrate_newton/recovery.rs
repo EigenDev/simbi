@@ -90,4 +90,17 @@ impl<Sc: Scalar + OrderedNumeric> AdiabaticSubstrateKernelSet<HostMemory, Sc, 2>
             rounds,
         )
     }
+
+    /// prepare the recovery issued as a concurrent tile task. the initial
+    /// recovery and ordered stages keep the calling thread's own plan.
+    pub fn prepare_tile_recovery(
+        &mut self,
+        sim: &FieldStore<2, 2, HostMemory, Sc>,
+        plans: &mut HostPlans<2>,
+        rounds: NonZeroUsize,
+    ) -> symbi_xpu::Result<Choice> {
+        let operation = Operation::Recover { gamma: self.gamma };
+        let slot = &mut self.tile_recovery_plan;
+        symbi_exec::policy::on_tile_thread(|| operation.prepare(slot, sim, plans, rounds))
+    }
 }

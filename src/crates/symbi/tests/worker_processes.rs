@@ -127,6 +127,9 @@ impl Arm {
     }
 }
 
+#[path = "worker_processes/planned_dye.rs"]
+mod planned_dye;
+
 fn tile(arm: &Arm, flat: usize) -> (Sim, Kern) {
     let p = arm.partition();
     let counts = p.counts();
@@ -240,6 +243,10 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
         .filter(|&f| placement.owner_of(TileId(f as u32)) == me)
         .collect();
     let mut built: Vec<(Sim, Kern)> = mine.iter().map(|&f| tile(arm, f)).collect();
+    let dye = env_u64("W_DYE_PLAN");
+    if let Some(mode) = dye {
+        planned_dye::prepare(&mut built, mode == 1);
+    }
     let tiles: Vec<TileId> = mine.iter().map(|&f| TileId(f as u32)).collect();
     let schema = plan_schema(&*built[0].0);
     let plan = ExchangePlan::compile(&partition, &arm.topology(), &schema, built[0].0.geom.ng)
@@ -298,6 +305,11 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
         |_, _, _, _| Ok(ControlFlow::Continue(())),
     )?;
     fabric.finish(TRANSFER_DEADLINE)?;
+    if dye.is_some() {
+        let together = std::env::var("SYMBI_TILE_SCHEDULE").unwrap() == "together";
+        assert_eq!(report.recovery_stages_together, if together { 2 * STEPS } else { 0 });
+        eprintln!("launches={}", symbi_exec::policy::report_dispatch_profile().0);
+    }
     if let Some(prefix) = env_u64("W_EXPECT_PREFIX") {
         let plan = report.tile_plan.expect("the worker reached a stage");
         assert!(plan.facts.host);
@@ -550,6 +562,13 @@ fn reference_after(arm: &Arm, steps: u64) -> Vec<Vec<f64>> {
     let partition = arm.partition();
     let n = partition.n_tiles();
     let mut built: Vec<(Sim, Kern)> = (0..n).map(|f| tile(arm, f)).collect();
+    march_tiles(arm, steps, &mut built);
+    built.iter().map(|(s, _)| tile_values(s)).collect()
+}
+
+fn march_tiles(arm: &Arm, steps: u64, built: &mut [(Sim, Kern)]) {
+    let partition = arm.partition();
+    let n = partition.n_tiles();
     let mut stores: Vec<&mut Store> = Vec::new();
     let mut kernels: Vec<&Kern> = Vec::new();
     for (s, k) in built.iter_mut() {
@@ -575,7 +594,6 @@ fn reference_after(arm: &Arm, steps: u64) -> Vec<Vec<f64>> {
             }
         },
     );
-    built.iter().map(|(s, _)| tile_values(s)).collect()
 }
 
 fn assert_all_ok(outcomes: &[Outcome]) {

@@ -125,6 +125,16 @@ impl Drop for TaskScope {
     }
 }
 
+fn with_tile_policy<T>(task: impl FnOnce() -> T) -> T {
+    let _scope = TaskScope(ONE_TASK_PER_THREAD.replace(true));
+    task()
+}
+
+/// prepare a launch in the same pool and block policy used for concurrent tiles.
+pub fn on_tile_thread<T: Send>(task: impl FnOnce() -> T + Send) -> T {
+    rayon::scope(|_| with_tile_policy(task))
+}
+
 /// run `task(k)` for every `k` below `n`, one task to a pool thread at a time, and return when
 /// all have. a host dispatch a task makes over a window the block policy keeps whole runs as one
 /// serial block on the task's own thread, so the tasks are the parallel units; a window the
@@ -133,8 +143,7 @@ impl Drop for TaskScope {
 pub fn tasks_together(n: usize, task: impl Fn(usize) + Sync) {
     use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
     (0..n).into_par_iter().with_max_len(1).for_each(|kk| {
-        let _scope = TaskScope(ONE_TASK_PER_THREAD.replace(true));
-        task(kk);
+        with_tile_policy(|| task(kk));
     });
 }
 

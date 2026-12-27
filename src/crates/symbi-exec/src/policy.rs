@@ -14,7 +14,7 @@ mod blocking;
 mod pool;
 
 pub use blocking::{ExecPolicy, policy_for, run_policy};
-pub use pool::{march_in_own_pool, own_pool_threads, own_pools, pool_of_caller, tasks_together};
+pub use pool::{march_in_own_pool, on_tile_thread, own_pool_threads, own_pools, pool_of_caller, tasks_together};
 
 use symbi_algebra::{BlockGrid, Domain, OrderedNumeric};
 use symbi_grid::Field;
