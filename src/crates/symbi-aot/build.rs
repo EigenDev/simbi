@@ -289,6 +289,29 @@ fn emit_gv(out_dir: &str, kernel_name: &str, ndim: u8, program: &symbi_ir::Kerne
     );
 }
 
+#[cfg(feature = "recovery-fusion-bench")]
+fn emit_recovery_pair(out_dir: &str) {
+    use symbi_algebra::{Space, domain};
+    use symbi_discretize::gv::{adiabatic_recovery, dye_recovery};
+    use symbi_ir::trace_kernel_for_domain;
+
+    // both pointwise operators cover the same interior. the emitted loop
+    // takes its common extent and lower corner from the launch.
+    let cells = domain([
+        Space { name: "x", lo: 0, hi: 256 },
+        Space { name: "y", lo: 0, hi: 256 },
+    ]);
+    let gas = trace_kernel_for_domain(&cells, adiabatic_recovery::<2>);
+    let dye = trace_kernel_for_domain(&cells, dye_recovery);
+    let plan = gas.parallel(dye).expect("independent recovery outputs");
+    let windows = plan.fusion_windows();
+    let [pair] = windows.as_slice() else {
+        panic!("expected one gas and dye recovery window");
+    };
+    let fused = pair.fuse().expect("one recovery launch over the interior");
+    emit_gv(out_dir, "adiabatic_dye_c2p_2d", 2, &fused);
+}
+
 fn main() {
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR not set");
     base_kernels::emit(&out_dir);
@@ -296,6 +319,8 @@ fn main() {
     hydro_kernels::emit(&out_dir);
     magnetic_kernels::emit(&out_dir);
     chart_kernels::emit(&out_dir);
+    #[cfg(feature = "recovery-fusion-bench")]
+    emit_recovery_pair(&out_dir);
 
     // log-radial curvilinear MHD needs no separate bake: the uniform curvilinear MHD kernels above
     // (1D sph/cyl, 2D r-theta / cyl r-z / cyl r-phi) branch on the per-axis `map_kind` runtime
