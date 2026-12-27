@@ -24,58 +24,9 @@
 //! assert_eq!(next, Flux(6.0));
 //! ```
 
-use Axis::*;
 use symbi_algebra::Tensor;
-pub use symbi_algebra::domain::Axis;
 use symbi_carrier::Scalar;
-
-pub type Vertex = [usize; 3];
-
-// ordered so the cross product points along the positive normal.
-fn tangents(normal: Axis) -> [Axis; 2] {
-    match normal {
-        X => [Y, Z],
-        Y => [Z, X],
-        Z => [X, Y],
-    }
-}
-
-fn offset(mut at: Vertex, axis: Axis) -> Vertex {
-    at[axis.index()] += 1;
-    at
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Edge {
-    pub along: Axis,
-    pub at: Vertex,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Face {
-    pub normal: Axis,
-    pub at: Vertex,
-}
-
-/// each pair lists the positive contribution first and the negative second.
-pub fn boundary(at: Vertex) -> [(Face, Face); 3] {
-    [X, Y, Z].map(|normal| {
-        let face = |at| Face { normal, at };
-        (face(offset(at, normal)), face(at))
-    })
-}
-
-impl Face {
-    pub fn boundary(self) -> [(Edge, Edge); 2] {
-        let [u, v] = tangents(self.normal);
-        let at = self.at;
-        let edge = |along, at| Edge { along, at };
-        [
-            (edge(u, at), edge(u, offset(at, v))),
-            (edge(v, offset(at, u)), edge(v, at)),
-        ]
-    }
-}
+pub use symbi_discretize::constrained_transport::{Axis, Edge, Face, Vertex, boundary};
 
 fn signed_sum<T, S: Scalar, const N: usize>(pairs: [(T, T); N], read: impl Fn(T) -> S) -> S {
     pairs.into_iter().fold(S::ZERO, |sum, (plus, minus)| {

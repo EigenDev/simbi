@@ -22,6 +22,7 @@
 // geometry is traced in-kernel from the cell index (`gv::cell_geometry_gv`).
 // =============================================================================
 
+pub mod constrained_transport;
 pub mod coords;
 pub mod gv;
 pub mod gv_excise;

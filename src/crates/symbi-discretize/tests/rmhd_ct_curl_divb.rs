@@ -119,3 +119,60 @@ fn ct_curl_preserves_div_b() {
         }
     }
 }
+
+#[test]
+fn each_boundary_edge_moves_the_face_with_its_signed_inverse_width() {
+    use symbi_discretize::{Coords, Spacing, rmhd_ct_curl_3d_dir_gv};
+
+    // a unit electric sample for dt = 1/8, with inverse widths (2, 3, 5).
+    // each row lists the two positive neighbors and the changes due to
+    // unit samples at the near and far ends of each transverse difference.
+    let faces = [
+        ([0, 0, 1], [0, 1, 0], [-5., 5., 3., -3.]),
+        ([1, 0, 0], [0, 0, 1], [-2., 2., 5., -5.]),
+        ([0, 1, 0], [1, 0, 0], [-3., 3., 2., -2.]),
+    ];
+    for (dd, (first, second, weights)) in faces.into_iter().enumerate() {
+        let (inv_u, inv_v) = [(3., 5.), (5., 2.), (2., 3.)][dd];
+        for (ii, weight) in weights.into_iter().enumerate() {
+            let sample = move |at: &[usize], far: [usize; 3], slot: usize| {
+                if at == [0; 3] {
+                    f64::from(ii == slot)
+                } else if at == far {
+                    f64::from(ii == slot + 1)
+                } else {
+                    f64::NAN
+                }
+            };
+            let volume = KernelRun::new(rmhd_ct_curl_3d_dir_gv(
+                Coords::Cartesian,
+                &[Spacing::Uniform; 3],
+                dd,
+            ))
+            .grid([2; 3])
+            .compute_window([0; 3], [1; 3])
+            .fields(&[("b", 2.)])
+            .field_with("e_p1", move |at| sample(at, first, 0))
+            .field_with("e_p2", move |at| sample(at, second, 2))
+            .scalars(&[("dt", 0.125), ("id_p1", inv_u), ("id_p2", inv_v)])
+            .run();
+            let expected = 2. + weight / 8.;
+            assert_eq!(volume.values("b_new")[0], expected, "face {dd} edge {ii}");
+
+            // the xy plane retains the z-directed edges of the x and y faces.
+            let (far, slot, inverse) = match (dd, ii) {
+                (0, 2 | 3) => (second, 2, ("idy", 3.)),
+                (1, 0 | 1) => (first, 0, ("idx", 2.)),
+                _ => continue,
+            };
+            let plane = KernelRun::new(rmhd_ct_curl_2d_dir_gv(SweepAxis::new(dd, 2)))
+                .grid([2; 2])
+                .compute_window([0; 2], [1; 2])
+                .fields(&[("b", 2.)])
+                .field_with("ez", move |at| sample(&[at[0], at[1], 0], far, slot))
+                .scalars(&[("dt", 0.125), inverse])
+                .run();
+            assert_eq!(plane.values("b_new")[0], expected, "face {dd} edge {ii}");
+        }
+    }
+}

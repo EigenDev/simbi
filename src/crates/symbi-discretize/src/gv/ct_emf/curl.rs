@@ -15,6 +15,7 @@ use super::super::{
     gv_field_at, gv_scale_factor,
 };
 use super::{gr_adm_at, gr_ct_plane, gr_plane_pos};
+use crate::constrained_transport::{Axis, Edge, advance_xy, induction_rate};
 use symbi_ir::{
     CtEdgeCt, CtFaceCt, CtScratchKey, CtWireName, KernelProgram, KernelWrite, SweepAxis,
     Transverse, trace_kernel,
@@ -113,30 +114,20 @@ fn ct_curl_metric_gv<'t>(
 /// dir=1: dBy/dt = +dEz/dx -> b += dt*idx*(Ez[i+1]-Ez). div(B)=0 preserved.
 /// (the out-of-plane Bz rides the induction-flux divergence.)
 pub fn rmhd_ct_curl_2d_dir_gv(dir: SweepAxis) -> KernelProgram {
-    let dir = dir.index();
+    let normal = [Axis::X, Axis::Y][dir.index()];
     trace_kernel(|cx| {
         let b = ct_field(cx, CtFaceCt::BFaceSweep);
-        let ez = ct_field(cx, CtScratchKey::edge(CtEdgeCt::Emf, CtWireName::Ez));
+        let key = CtScratchKey::edge(CtEdgeCt::Emf, CtWireName::Ez);
+        let ez = ct_field(cx, key);
         let dt = cx.scalar("dt");
-        let b_new = if dir == 0 {
-            let idy = cx.scalar("idy");
-            let ez_jp = ct_field_at(
-                cx,
-                CtScratchKey::edge(CtEdgeCt::Emf, CtWireName::Ez),
-                2,
-                &[0, 1],
-            );
-            b - dt * idy * (ez_jp - ez)
-        } else {
-            let idx = cx.scalar("idx");
-            let ez_ip = ct_field_at(
-                cx,
-                CtScratchKey::edge(CtEdgeCt::Emf, CtWireName::Ez),
-                2,
-                &[1, 0],
-            );
-            b + dt * idx * (ez_ip - ez)
-        };
+        let b_new = advance_xy(
+            normal,
+            b,
+            ez,
+            dt,
+            |axis| cx.scalar(["idx", "idy"][axis.index()]),
+            |edge| ct_field_at(cx, key, 2, &edge.at.map(|ii| ii as i32)[..2]),
+        );
         vec![KernelWrite::new(
             "b_new",
             CtFaceCt::BFaceSweep,
@@ -403,20 +394,29 @@ pub fn rmhd_ct_curl_2d_sph_gr_gv(
 /// `ct_curl_metric_gv`). reads e_p1/e_p2 at the cell + `+e_p2`/`+e_p1`. div(B)=0 preserved.
 pub fn rmhd_ct_curl_3d_dir_gv(coords: Coords, spacing: &[Spacing], dir: usize) -> KernelProgram {
     trace_kernel(|cx| {
-        let p1 = (dir + 1) % 3;
-        let p2 = (dir + 2) % 3;
-        let cartesian = coords == Coords::Cartesian;
         let b = ct_field(cx, CtFaceCt::BFaceSweep);
         let dt = cx.scalar("dt");
-        let ids = cartesian.then(|| (cx.scalar("id_p1"), cx.scalar("id_p2")));
-        let metric = (!cartesian).then(|| ct_curl_metric_gv(cx, coords, spacing, dir));
-        // unit offset on a single axis (the +e_p read).
-        let off = |ax: usize| -> [i32; 3] {
-            let mut o = [0, 0, 0];
-            o[ax] = 1;
-            o
-        };
-        let curl = if let Some(m) = metric {
+        let curl = if coords == Coords::Cartesian {
+            let incident = |wire: CtWireName, side| {
+                let name = wire.render();
+                let field = CtEdgeCt::EmfIncident(side);
+                move |edge: Edge| gv_field_at(cx, &name, field, 3, &edge.at.map(|ii| ii as i32))
+            };
+            induction_rate(
+                [Axis::X, Axis::Y, Axis::Z][dir],
+                [cx.scalar("id_p1"), cx.scalar("id_p2")],
+                incident(CtWireName::EP1, Transverse::A),
+                incident(CtWireName::EP2, Transverse::B),
+            )
+        } else {
+            let p1 = (dir + 1) % 3;
+            let p2 = (dir + 2) % 3;
+            let m = ct_curl_metric_gv(cx, coords, spacing, dir);
+            let off = |ax: usize| -> [i32; 3] {
+                let mut o = [0, 0, 0];
+                o[ax] = 1;
+                o
+            };
             // (1/(h_p1c h_p2c)) [ d(h_p1 E_p1)/dx_p2 - d(h_p2 E_p2)/dx_p1 ], h-weighted edge EMFs.
             let de = |key: &str, runtime: CtEdgeCt, ax: usize, w_here, w_plus, inv_dx| {
                 let e_h = gv_field_at(cx, key, runtime, 3, &[0, 0, 0]);
@@ -440,26 +440,6 @@ pub fn rmhd_ct_curl_3d_dir_gv(coords: Coords, spacing: &[Spacing], dir: usize) -
                 m.inv_dx_p1,
             );
             m.inv_pref * (de1 - de2)
-        } else {
-            let (id_p1, id_p2) = ids.expect("cartesian CT curl needs id scalars");
-            let ddx = |key: &str, runtime: CtEdgeCt, ax: usize, inv| {
-                let h = gv_field_at(cx, key, runtime, 3, &[0, 0, 0]);
-                let p = gv_field_at(cx, key, runtime, 3, &off(ax));
-                inv * (p - h)
-            };
-            let de1 = ddx(
-                &CtWireName::EP1.render(),
-                CtEdgeCt::EmfIncident(Transverse::A),
-                p2,
-                id_p2,
-            );
-            let de2 = ddx(
-                &CtWireName::EP2.render(),
-                CtEdgeCt::EmfIncident(Transverse::B),
-                p1,
-                id_p1,
-            );
-            de1 - de2
         };
         let b_new = b + dt * curl;
         vec![KernelWrite::new(
