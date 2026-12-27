@@ -392,15 +392,15 @@ fn the_step_history_keeps_the_first_steps_up_to_its_capacity() {
     assert_eq!((record.steps(), record.omitted()), (5, 2));
 }
 
-/// a translating line at gamma = 3/2 under linear cooling, so that one cooled step of a dyadic
-/// length is exact: e = p / (gamma - 1) = 2 p, and the coefficient k / (gamma - 1) = 2 k
+/// a translating line whose cooling coefficients and thermal energy are exact in binary64.
 struct DyadicCoolingLine {
-    rate: f64,
+    gamma: f64,
+    source: Source,
 }
 
 impl Problem for DyadicCoolingLine {
     fn regime(&self) -> Regime {
-        Regime::newtonian(1.5)
+        Regime::newtonian(self.gamma)
     }
     fn geometry(&self) -> Geometry {
         Geometry::cartesian_line(0.0, 1.0, 16)
@@ -412,7 +412,35 @@ impl Problem for DyadicCoolingLine {
         CoolingLine::SEED
     }
     fn sources(&self) -> Vec<Source> {
-        vec![Source::LinearCooling { rate: self.rate }]
+        vec![self.source]
+    }
+}
+
+// at p = 1 the two laws agree on the first gas's entry rate and predictor.
+// the corrector sees q = 1 - a dt and gives (1 + q - a dt q^n) / 2,
+// with (a, n) = (k, 1) or ((gamma - 1) c, 2). changing gamma doubles
+// the squared law's entry rate and leaves the linear rate fixed.
+#[test]
+fn cooling_binds_the_entry_limit_and_both_stages_to_the_same_gas() {
+    let linear = Source::LinearCooling { rate: 16.0 };
+    let squared = Source::PressureSquaredCooling { coefficient: 64.0 };
+    let dt = 1.0 / 512.0;
+    for (gamma, source, bound, pressure) in [
+        (1.25, linear, 1.0 / 16.0, 1985.0 / 2048.0),
+        (1.25, squared, 1.0 / 16.0, 63551.0 / 65536.0),
+        (1.5, linear, 1.0 / 16.0, 1985.0 / 2048.0),
+        (1.5, squared, 1.0 / 32.0, 7711.0 / 8192.0),
+    ] {
+        let mut run = realize(&DyadicCoolingLine { gamma, source }).unwrap();
+        run.advance_to(dt).unwrap();
+        let step = run.timesteps().last().unwrap();
+        assert_eq!((run.steps(), step.dt, step.frozen), (1, dt, [0; 3]));
+        assert_eq!(thermal_bound(step), bound, "{source:?}, gamma {gamma}");
+        let gas = run.state();
+        assert_eq!(gas.len(), 16);
+        for cell in gas {
+            assert_eq!((cell.density, cell.velocity, cell.pressure), (1.0, 0.5, pressure), "{source:?}, gamma {gamma}");
+        }
     }
 }
 
@@ -438,7 +466,7 @@ fn the_thermal_condition_is_strict_at_the_zero_pressure_predictor() {
         (1.0 + part, [16, 0, 0], 0.5 - 2.0_f64.powi(-21)),
     ] {
         let rate = 512.0 * scale;
-        let mut run = realize(&DyadicCoolingLine { rate }).expect("the cooling passes admission");
+        let mut run = realize(&DyadicCoolingLine { gamma: 1.5, source: Source::LinearCooling { rate } }).expect("the cooling passes admission");
         run.advance_to(dt).expect("the march reports success");
         let step = *run.timesteps().last().expect("one accepted step");
         assert_eq!((run.steps(), step.dt, step.limit, step.frozen), (1, dt, StepLimit::FinalTime, frozen), "scale {scale}");

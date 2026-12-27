@@ -124,6 +124,67 @@ annuli. The example assumes a fixed grid, positive ordered radii and
 subluminal velocities measured by the normal observer. It covers
 mass transport and pointwise hydrostatic balance on the equator.
 
+## Cooling a gas on a line
+
+How much can you tell about a cooling law from its first timestep limit?
+Try two laws on the same periodic line. Both start with the same pressure
+and the same fractional energy loss. The gas is uniform and at rest, so
+you can check the answer without solving a transport problem.
+
+```rust
+use symbi::problem::{
+    Boundaries, Boundary, Cell, GasState, Geometry, Problem, Regime, Source, realize,
+};
+
+struct Line(Source);
+
+impl Problem for Line {
+    fn regime(&self) -> Regime {
+        Regime::newtonian(1.25)
+    }
+    fn geometry(&self) -> Geometry {
+        Geometry::cartesian_line(0.0, 1.0, 16)
+    }
+    fn boundaries(&self) -> Boundaries {
+        Boundaries::uniform(Boundary::Periodic)
+    }
+    fn initial_state(&self, _: Cell) -> GasState {
+        GasState::at_rest(1.0, 1.0)
+    }
+    fn sources(&self) -> Vec<Source> {
+        vec![self.0]
+    }
+}
+
+fn main() {
+    let linear = Line(Source::LinearCooling { rate: 16.0 });
+    let squared = Line(Source::PressureSquaredCooling { coefficient: 64.0 });
+
+    for line in [linear, squared] {
+        let mut gas = realize(&line).unwrap();
+        gas.advance_to(1.0 / 512.0).unwrap();
+        let step = gas.timesteps().last().unwrap();
+        println!("{:?}  p = {}", step.conditions.as_slice(), gas.state()[0].pressure);
+    }
+}
+```
+
+Both runs report `Below(0.0625)` at step entry. They even predict the same
+pressure at the first stage. At the second stage the gas has cooled, so the
+two losses differ. The linear law finishes at `0.96923828125` and the
+pressure-squared law at `0.9697113037109375`.
+
+The default records the condition. To have the integrator limit the step,
+call `gas.limit_thermal_steps(fraction, max_steps)` before `advance_to`.
+Choose a fraction strictly between zero and one. The step budget applies
+to each call.
+
+The [pressure laws](src/problem/cooling.rs) take a typed pressure and
+return an energy loss per volume per time. The adapter applies the cooling
+sign and binds the coefficient to the gas. The [timestep calculation](src/problem/drains.rs)
+uses the given fractional rate for linear cooling and evaluates the solver's
+own energy program for a pressure-dependent fractional rate.
+
 ## Dependencies
 
 This brings together most of the Rust workspace. `symbi-py` exposes it to Python.

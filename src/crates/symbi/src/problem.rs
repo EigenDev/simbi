@@ -60,7 +60,7 @@ mod cooling;
 mod drains;
 mod gravity;
 
-use cooling::{linear_cooling, pressure_squared_cooling};
+use cooling::{CoolingLaw, pressure_squared_cooling};
 use drains::ThermalDrains;
 use gravity::{uniform_gravity_parameters, uniform_gravity_specs};
 
@@ -350,14 +350,10 @@ pub fn realize(problem: &impl Problem) -> Result<Realized, ProblemError> {
             ),
             ThermalDrains::none(),
         ),
-        [Source::LinearCooling { rate }] => {
-            ThermalDrains::attach(sim.substrate(), linear_cooling(*rate, gamma).map_err(ProblemError::SourceParameter)?, gamma)?
+        [Source::LinearCooling { rate }] => ThermalDrains::attach(sim.substrate(), CoolingLaw::Linear { rate: *rate })?,
+        [Source::PressureSquaredCooling { coefficient }] => {
+            ThermalDrains::attach(sim.substrate(), pressure_squared_cooling(*coefficient))?
         }
-        [Source::PressureSquaredCooling { coefficient }] => ThermalDrains::attach(
-            sim.substrate(),
-            pressure_squared_cooling(*coefficient).map_err(ProblemError::SourceParameter)?,
-            gamma,
-        )?,
         more => return Err(ProblemError::TooManySources(more.len())),
     };
     // seeding writes the conserved fields; the recovery and ghost fill the march runs at its
@@ -391,7 +387,6 @@ fn engine_boundaries(b: Boundaries) -> EngineBoundaries<1> {
 
 #[cfg(test)]
 mod tests {
-    use super::cooling::CoolingLaw;
     use super::gravity::GRAVITY_MOMENTUM;
     use super::*;
     use symbi_ir::SourceProgram;
@@ -648,13 +643,14 @@ mod tests {
 
     /// a periodic line of 16 cells holding one gas state, under the listed sources
     struct UniformLine {
+        gamma: f64,
         gas: GasState,
         sources: Vec<Source>,
     }
 
     impl Problem for UniformLine {
         fn regime(&self) -> Regime {
-            Regime::newtonian(1.4)
+            Regime::newtonian(self.gamma)
         }
         fn geometry(&self) -> Geometry {
             Geometry::cartesian_line(0.0, 1.0, 16)
@@ -676,6 +672,7 @@ mod tests {
     #[test]
     fn the_engine_adds_the_work_of_the_shared_force_lift() {
         let line = UniformLine {
+            gamma: 1.4,
             gas: GasState { density: 0.1, velocity: 0.2, pressure: 0.02 },
             sources: vec![Source::UniformGravity { acceleration: 4.8 }],
         };
@@ -730,6 +727,7 @@ mod tests {
     #[test]
     fn cooling_beside_gravity_is_refused_by_the_count() {
         let line = UniformLine {
+            gamma: 1.4,
             gas: GasState::at_rest(1.0, 1.0),
             sources: vec![Source::UniformGravity { acceleration: G }, Source::LinearCooling { rate: 1.0 }],
         };
@@ -768,7 +766,40 @@ mod tests {
 
     /// the line of 16 cells at (rho, v, p) = (1, 0.5, 1) under the listed sources
     fn translating_line(sources: Vec<Source>) -> UniformLine {
-        UniformLine { gas: GasState { density: 1.0, velocity: 0.5, pressure: 1.0 }, sources }
+        UniformLine { gamma: 1.4, gas: GasState { density: 1.0, velocity: 0.5, pressure: 1.0 }, sources }
+    }
+
+    // the host can place the same law in a separate pass or in the godunov kernel.
+    // the entry limit binds before the final time and the corrector sees cooled gas.
+    #[test]
+    fn fusing_cooling_preserves_the_conserved_bits_and_step_history() {
+        for source in [Source::LinearCooling { rate: 400.0 }, Source::PressureSquaredCooling { coefficient: 1000.0 }] {
+            let line = translating_line(vec![source]);
+            let march = |fuse| {
+                let mut run = realize(&line).unwrap();
+                run.kernels.fuse_runtime = fuse;
+                if fuse {
+                    // the dispatcher prefers a compiled standalone pass when available.
+                    // withholding it selects fusion for this run alone.
+                    assert!(run.kernels.runtime_source.as_ref().unwrap().interpret_on_host());
+                }
+                run.limit_thermal_steps(0.2, 16);
+                run.keep_step_history(16);
+                run.advance_to(0.003).unwrap();
+
+                let runtime = run.kernels.runtime_source.as_ref().unwrap();
+                assert_eq!(runtime.fused_cpu_state(), fuse.then_some(true), "{source:?}");
+                let steps = run.timesteps().history().unwrap();
+                assert_eq!((run.time(), steps.len() as u64), (0.003, run.steps()));
+                assert!(steps.len() > 1);
+                assert_eq!(steps[0].limit, StepLimit::Candidate("thermal energy"));
+                assert_eq!(run.timesteps().frozen_cell_stages(), 0);
+                assert!(run.state().iter().all(|gas| gas.pressure > 0.0 && gas.pressure < 1.0));
+                let bits: Vec<_> = conserved(&run).into_iter().map(|cell| cell.map(f64::to_bits)).collect();
+                (bits, steps.to_vec())
+            };
+            assert_eq!(march(false), march(true), "{source:?}");
+        }
     }
 
     fn depletions(drains: &ThermalDrains, run: &Realized) -> Vec<symbi_sim::timestep_record::Depletion> {
@@ -783,16 +814,16 @@ mod tests {
     }
 
     /// simultaneous draws on a gas at gamma = 1.4
-    fn thermal(laws: &[&CoolingLaw]) -> ThermalDrains {
+    fn thermal(laws: &[CoolingLaw]) -> ThermalDrains {
         let run = realize(&translating_line(vec![])).unwrap();
-        ThermalDrains::simultaneous(&run.sim, laws, 1.4)
+        ThermalDrains::simultaneous(&run.sim, laws)
     }
 
     pub(super) fn cooling_fixture(law: CoolingLaw, pressure: f64) -> Realized {
         let mut line = translating_line(vec![]);
         line.gas.pressure = pressure;
         let mut run = realize(&line).unwrap();
-        (run.kernels, run.drains) = ThermalDrains::attach(run.sim.substrate(), law, 1.4).unwrap();
+        (run.kernels, run.drains) = ThermalDrains::attach(run.sim.substrate(), law).unwrap();
         run
     }
 
@@ -805,7 +836,7 @@ mod tests {
 
     /// the pressure-squared law whose depletion rate is `rate` at p = 2 on a gas at gamma = 1.4
     fn squared_at_two(rate: f64) -> CoolingLaw {
-        pressure_squared_cooling(rate / (0.4 * 2.0)).expect("an admissible coefficient")
+        pressure_squared_cooling(rate / (0.4 * 2.0))
     }
 
     // two laws drawing on the thermal energy at once add their rates. at the unequal rates 150 and
@@ -816,15 +847,15 @@ mod tests {
     #[test]
     fn simultaneous_draws_on_the_thermal_energy_add_their_rates() {
         let run = realize(&translating_line(vec![Source::LinearCooling { rate: 150.0 }])).expect("the line realizes");
-        let law = |rate: f64| linear_cooling(rate, 1.4).expect("an admissible rate");
+        let law = |rate: f64| CoolingLaw::Linear { rate };
         let rates = |drains: &ThermalDrains| -> Vec<(&'static str, f64)> {
             depletions(drains, &run).iter().map(|depletion| (depletion.reservoir, depletion.rate)).collect()
         };
         for (first, second) in [(150.0, 250.0), (250.0, 150.0), (200.0, 200.0)] {
             let (one, other) = (law(first), law(second));
-            assert_eq!(rates(&thermal(&[&one, &other])), [("thermal energy", 400.0)], "{first} + {second}");
-            assert_eq!(rates(&thermal(&[&one])), [("thermal energy", first)]);
-            assert_eq!(rates(&thermal(&[&other])), [("thermal energy", second)]);
+            assert_eq!(rates(&thermal(&[one, other])), [("thermal energy", 400.0)], "{first} + {second}");
+            assert_eq!(rates(&thermal(&[one])), [("thermal energy", first)]);
+            assert_eq!(rates(&thermal(&[other])), [("thermal energy", second)]);
         }
         assert!(rates(&ThermalDrains::none()).is_empty(), "no law, no depletion");
         assert!(rates(&thermal(&[])).is_empty(), "an empty law list, no depletion");
@@ -835,15 +866,18 @@ mod tests {
     // infinite rate, which the condition keeps as invalid; a zero rate sets none
     #[test]
     fn an_overflowing_rate_sum_reports_an_infinite_rate_as_invalid() {
-        let run = realize(&translating_line(vec![])).expect("the line realizes");
-        let law = linear_cooling(1.0e308, 2.0).expect("an admissible rate");
-        let [depletion] = depletions(&thermal(&[&law, &law]), &run)[..] else {
+        // gamma = 2 keeps the coefficient of each draw finite.
+        let line = UniformLine { gamma: 2.0, ..translating_line(vec![]) };
+        let run = realize(&line).expect("the line realizes");
+        let thermal = |laws: &[CoolingLaw]| ThermalDrains::simultaneous(&run.sim, laws);
+        let law = CoolingLaw::Linear { rate: 1.0e308 };
+        let [depletion] = depletions(&thermal(&[law, law]), &run)[..] else {
             panic!("one depletion");
         };
         assert_eq!(depletion.rate, f64::INFINITY);
         let scheme = run.sim.timestepping;
         assert_eq!(scheme.depletion_condition(depletion.rate), Some(StageCondition::InvalidRate(f64::INFINITY)));
-        let [zero] = depletions(&thermal(&[&linear_cooling(0.0, 2.0).expect("a zero rate")]), &run)[..] else {
+        let [zero] = depletions(&thermal(&[CoolingLaw::Linear { rate: 0.0 }]), &run)[..] else {
             panic!("one depletion");
         };
         assert_eq!((zero.rate, scheme.depletion_condition(zero.rate)), (0.0, None));
@@ -858,13 +892,13 @@ mod tests {
     // so 1e-14 holds with a margin above ten
     #[test]
     fn a_uniform_and_a_state_dependent_draw_add_their_rates() {
-        let hot = UniformLine { gas: GasState { density: 1.0, velocity: 0.5, pressure: 2.0 }, sources: vec![] };
+        let hot = UniformLine { gamma: 1.4, gas: GasState { density: 1.0, velocity: 0.5, pressure: 2.0 }, sources: vec![] };
         let (hot, warm) = (realize(&hot).expect("the line realizes"), realize(&translating_line(vec![])).expect("the line realizes"));
         for (linear, quadratic) in [(150.0, 250.0), (250.0, 150.0), (200.0, 200.0)] {
-            let (one, other) = (linear_cooling(linear, 1.4).expect("an admissible rate"), squared_at_two(quadratic));
-            let both = thermal_rate(&thermal(&[&one, &other]), &hot);
+            let (one, other) = (CoolingLaw::Linear { rate: linear }, squared_at_two(quadratic));
+            let both = thermal_rate(&thermal(&[one, other]), &hot);
             assert!((both / (linear + quadratic) - 1.0).abs() < 1.0e-14, "{linear} + {quadratic}: {both}");
-            let alone = thermal(&[&other]);
+            let alone = thermal(&[other]);
             let (at_two, at_one) = (thermal_rate(&alone, &hot), thermal_rate(&alone, &warm));
             assert!((at_two / quadratic - 1.0).abs() < 1.0e-14, "{quadratic} at p = 2: {at_two}");
             assert!((at_one / (0.5 * quadratic) - 1.0).abs() < 1.0e-14, "{quadratic} at p = 1: {at_one}");
@@ -877,10 +911,10 @@ mod tests {
     // and 200 give the same 400 under either binding
     #[test]
     fn two_state_dependent_draws_add_their_rates() {
-        let hot = UniformLine { gas: GasState { density: 1.0, velocity: 0.5, pressure: 2.0 }, sources: vec![] };
+        let hot = UniformLine { gamma: 1.4, gas: GasState { density: 1.0, velocity: 0.5, pressure: 2.0 }, sources: vec![] };
         let hot = realize(&hot).expect("the line realizes");
         for (first, second) in [(150.0, 250.0), (250.0, 150.0), (200.0, 200.0)] {
-            let both = thermal_rate(&thermal(&[&squared_at_two(first), &squared_at_two(second)]), &hot);
+            let both = thermal_rate(&thermal(&[squared_at_two(first), squared_at_two(second)]), &hot);
             assert!((both / (first + second) - 1.0).abs() < 1.0e-14, "{first} + {second}: {both}");
         }
     }
@@ -893,8 +927,8 @@ mod tests {
     #[test]
     fn a_nan_or_zero_pressure_cell_gives_a_nan_state_rate() {
         let run = realize(&translating_line(vec![])).expect("the line realizes");
-        let squared = thermal(&[&pressure_squared_cooling(2.5).expect("an admissible coefficient")]);
-        let linear = thermal(&[&linear_cooling(150.0, 1.4).expect("an admissible rate")]);
+        let squared = thermal(&[pressure_squared_cooling(2.5)]);
+        let linear = thermal(&[CoolingLaw::Linear { rate: 150.0 }]);
         let cells: Vec<[isize; 1]> = run.sim.geom.interior.iter().collect();
         let pre = run.sim.fields.prim.pre_field().expect("newtonian gas carries pressure");
         assert!(thermal_rate(&squared, &run).is_finite(), "premise: the seeded line gives a finite rate");

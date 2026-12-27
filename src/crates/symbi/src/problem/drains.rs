@@ -15,7 +15,7 @@
 // a run with no cooling law reports no depletion.
 //
 // usage:
-//   let (kernels, drains) = ThermalDrains::attach(sim.substrate(), law, gamma)?;
+//   let (kernels, drains) = ThermalDrains::attach(sim.substrate(), law)?;
 //   evolve_recorded(&mut sim, &kernels, t_final, &drains, &mut record)?;
 // =============================================================================
 
@@ -25,7 +25,7 @@ use symbi_hydro::quantity::Pressure;
 use symbi_sim::timestep_record::{Depletion, DepletionSource};
 use symbi_xpu::HostMemory;
 
-use super::cooling::{CoolingLaw, ThermalDepletion, linear_loss};
+use super::cooling::{CoolingLaw, EnergyLossRate, linear_loss};
 use super::{Kernels, ProblemError, admit};
 use crate::regimes::substrate_kernels::RuntimeSource;
 use crate::sim::state::FieldStore;
@@ -81,36 +81,36 @@ impl ThermalDrains {
 
     /// attach one cooling law. the stage and the depletion evaluator share
     /// the admitted program and its parameter storage for the life of the run.
-    pub(super) fn attach(kernels: Kernels, law: CoolingLaw, gamma: f64) -> Result<(Kernels, Self), ProblemError> {
+    pub(super) fn attach(kernels: Kernels, law: CoolingLaw) -> Result<(Kernels, Self), ProblemError> {
         let mut drains = Self::none();
-        let kernels = drains.bind(kernels, law, gamma)?;
+        let kernels = drains.bind(kernels, law)?;
         Ok((kernels, drains))
     }
 
     #[cfg(test)]
-    pub(super) fn simultaneous(sim: &super::Sim, laws: &[&CoolingLaw], gamma: f64) -> Self {
+    pub(super) fn simultaneous(sim: &super::Sim, laws: &[CoolingLaw]) -> Self {
         use crate::regimes::regime_substrate::SimSubstrate;
         let mut drains = Self::none();
-        for law in laws {
-            drains.bind(sim.substrate(), (*law).clone(), gamma).expect("every rate passes admission");
+        for &law in laws {
+            drains.bind(sim.substrate(), law).expect("every rate passes admission");
         }
         drains
     }
 
-    fn bind(&mut self, kernels: Kernels, law: CoolingLaw, gamma: f64) -> Result<Kernels, ProblemError> {
-        let program = admit(&[law.contribution])?;
-        let kernels = kernels.with_runtime_source(program, law.parameters);
+    fn bind(&mut self, kernels: Kernels, law: CoolingLaw) -> Result<Kernels, ProblemError> {
+        let (spec, parameters) = law.lower(kernels.gamma).map_err(ProblemError::SourceParameter)?;
+        let kernels = kernels.with_runtime_source(admit(&[spec])?, parameters);
         let source = kernels.runtime_source.as_ref().expect("attached cooling source");
-        match law.depletion {
-            ThermalDepletion::Uniform(rate) => {
+        match law {
+            CoolingLaw::Linear { rate } => {
                 self.uniform = Some(self.uniform.unwrap_or(0.0) + rate);
                 self.linear_coefficient = self.linear_coefficient.max(source.params[0]);
             }
-            ThermalDepletion::OfState => {
-                let draw = Draw::bind(law.process, source).map_err(ProblemError::SourceRejected)?;
-                let state = self.state.get_or_insert_with(|| StateDraws { draws: Vec::new(), gamma });
+            CoolingLaw::OfState { process, .. } => {
+                let draw = Draw::bind(process, source).map_err(ProblemError::SourceRejected)?;
+                let state = self.state.get_or_insert_with(|| StateDraws { draws: Vec::new(), gamma: kernels.gamma });
                 if state.draws.len() == DRAW_CAPACITY {
-                    return Err(ProblemError::SourceRejected(format!("{} exceeds the capacity of {DRAW_CAPACITY} draws", law.process)));
+                    return Err(ProblemError::SourceRejected(format!("{process} exceeds the capacity of {DRAW_CAPACITY} draws")));
                 }
                 state.draws.push(draw);
             }
@@ -207,7 +207,7 @@ impl DepletionSource<1, 1, HostMemory, f64> for ThermalDrains {
         if self.linear_coefficient > 1.0 {
             let pre = store.fields.prim.pre_field().expect("newtonian gas carries pressure").view();
             for cell in store.geom.interior.iter() {
-                let loss = linear_loss(Pressure(*pre.at(cell)), self.linear_coefficient);
+                let EnergyLossRate(loss) = linear_loss(Pressure(*pre.at(cell)), self.linear_coefficient);
                 if !loss.is_finite() {
                     return Err(format!("linear cooling thermal energy loss {loss:e} at cell {cell:?} at iter {}", store.iteration));
                 }
@@ -236,7 +236,7 @@ mod tests {
     // at c = 2.5 over six decades of pressure is (c pre) pre bit for bit on both paths
     #[test]
     fn the_interpreted_rate_is_the_native_rate() {
-        let law = pressure_squared_cooling(2.5).expect("an admissible coefficient");
+        let law = pressure_squared_cooling(2.5);
         let run = cooling_fixture(law, 0.75);
         let drains = &run.drains;
         let [draw] = drains.state.as_ref().expect("a state-dependent draw").draws.as_slice() else {
