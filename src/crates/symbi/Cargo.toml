@@ -62,6 +62,10 @@ rayon = "1"
 name = "constrained_transport"
 test = true
 
+[[example]]
+name = "disk"
+test = true
+
 # zone-cycle throughput benches (Mzcps). custom main(), so harness = false.
 # mhd_2p5d_bench runs on device under --features cuda, host cpu otherwise.
 [[bench]]
