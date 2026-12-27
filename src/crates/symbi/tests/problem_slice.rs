@@ -449,6 +449,8 @@ fn cooling_binds_the_entry_limit_and_both_stages_to_the_same_gas() {
 
 #[path = "problem_slice/composition.rs"]
 mod composition;
+#[path = "problem_slice/authoring.rs"]
+mod authoring;
 
 // the thermal stage condition is the strict bound k dt < 1: the recovery accepts positive
 // pressure alone. one step of dt = 2^-9, below the cfl step, at k = 512 s with s one part in

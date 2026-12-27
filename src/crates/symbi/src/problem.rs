@@ -8,15 +8,11 @@
 // gas, gravity, cooling and walls; the compiler's graphs, kernels and
 // manifests stay behind it.
 //
-// a source contribution reaches the engine through the source admission door
-// every configured source passes: it is lowered to a declared `SourceSpec`
-// and `AdmittedSources::admit_specs` holds the built program to that
-// declaration on the regime before any step runs. a rejected contribution
-// surfaces as `ProblemError::SourceRejected` at realization, and a parameter
-// outside its law's range as `ProblemError::SourceParameter`. a seeded state
-// the conserved-to-primitive recovery refuses, a nonpositive or nonfinite
-// pressure among them, surfaces as `ProblemError::InitialState` with the
-// recovery's verdict.
+// admission checks each traced program against the declared reads,
+// parameters and target of its law. realization reports a rejected
+// contribution as `ProblemError::SourceRejected`, an invalid coefficient
+// as `ProblemError::SourceParameter` and a failed primitive recovery
+// as `ProblemError::InitialState` with the recovery verdict.
 //
 // the slice covers a one-dimensional cartesian newtonian gas. every
 // realized problem runs on the host through the march `evolve` drives for
@@ -57,6 +53,7 @@ mod cooling;
 mod drains;
 mod gravity;
 mod inputs;
+pub mod law;
 mod sources;
 
 use drains::ThermalDrains;
@@ -156,7 +153,7 @@ pub struct Cell {
 }
 
 /// a source contribution to the gas equations.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub enum Source {
     /// a constant acceleration along the line: momentum gains
     /// `rho * acceleration`, energy gains `rho * v * acceleration`.
@@ -168,6 +165,12 @@ pub enum Source {
     /// nonnegative `coefficient`: energy gains `-coefficient * p^2`; mass and momentum receive
     /// nothing.
     PressureSquaredCooling { coefficient: f64 },
+    /// a local radiative loss defined by the application. see [`Source::cooling`].
+    Cooling {
+        name: &'static str,
+        coefficient: f64,
+        power: law::Formula,
+    },
 }
 
 /// a scientific problem: what the gas is, where it lives, how it starts,
@@ -767,7 +770,10 @@ mod tests {
     fn fusing_cooling_preserves_the_conserved_bits_and_step_history() {
         let linear = Source::LinearCooling { rate: 400.0 };
         let squared = Source::PressureSquaredCooling { coefficient: 1000.0 };
+        let two_body = Source::cooling("two-body", 1000.0, |gas, c| c * gas.density() * gas.pressure());
         for sources in [
+            vec![two_body],
+            vec![Source::UniformGravity { acceleration: -8.0 }, two_body, linear],
             vec![linear],
             vec![squared],
             vec![linear, squared],

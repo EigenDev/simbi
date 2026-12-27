@@ -124,6 +124,37 @@ annuli. The example assumes a fixed grid, positive ordered radii and
 subluminal velocities measured by the normal observer. It covers
 mass transport and pointwise hydrostatic balance on the equator.
 
+## Writing a cooling law
+
+Suppose your gas radiates energy at a rate proportional to density times
+pressure. Inside `Problem::sources`, write the power lost per unit volume
+per unit time.
+
+```rust
+use symbi::problem::Source;
+
+fn two_body(coefficient: f64) -> Source {
+    Source::cooling("two-body", coefficient, |gas, c| {
+        let rho = gas.density();
+        let p = gas.pressure();
+        c * rho * p
+    })
+}
+```
+
+Return `vec![two_body(16.0)]` from `sources`. SYMBI subtracts that power
+from total energy and uses it to calculate how fast the cell would lose
+its thermal energy. Change the last line to `c * rho * (rho * p).sqrt()`
+and both calculations follow the new law.
+
+The [formula](src/problem/law.rs) can be a function or a noncapturing
+closure. Rust checks that it produces a power. Start each term with the
+coefficient, multiply by factors built from density, pressure, products
+and square roots, and add powers with `+`. You supply the units of the
+coefficient. `realize` checks that it is finite and nonnegative and
+records the arithmetic once. Each stage evaluates the resulting program
+on its own gas state.
+
 ## Cooling a gas on a line
 
 How much can you tell about a cooling law from its first timestep limit?
@@ -161,7 +192,13 @@ fn main() {
     let squared = Source::PressureSquaredCooling { coefficient: 64.0 };
     let gravity = Source::UniformGravity { acceleration: -8.0 };
 
-    for line in [Line(vec![linear]), Line(vec![squared]), Line(vec![gravity, linear, squared])] {
+    let two_body = Source::cooling("two-body", 64.0, |gas, c| c * gas.density() * gas.pressure());
+    for line in [
+        Line(vec![linear]),
+        Line(vec![squared]),
+        Line(vec![two_body]),
+        Line(vec![gravity, linear, squared]),
+    ] {
         let mut gas = realize(&line).unwrap();
         gas.advance_to(1.0 / 512.0).unwrap();
         let step = gas.timesteps().last().unwrap();
@@ -175,6 +212,11 @@ The first two runs report `Below(0.0625)` at step entry. They even predict the s
 pressure at the first stage. At the second stage the gas has cooled, so the
 two losses differ. The linear law finishes at `0.96923828125` and the
 pressure-squared law at `0.9697113037109375`.
+
+The third run matches the linear law because density stays at one.
+Try `GasState::at_rest(2.0, 1.0)` in the initial state. The two-body
+rate doubles and its bound drops to `0.03125`. Both pressure laws keep
+their original bounds.
 
 ## Combining gravity and cooling
 
@@ -201,8 +243,8 @@ to each call.
 The [pressure laws](src/problem/cooling.rs) take a typed pressure and
 return an energy loss per volume per time. The adapter applies the cooling
 sign and binds the coefficient to the gas. The [timestep calculation](src/problem/drains.rs)
-sums the fractional rates directly for linear cooling. With a pressure-dependent
-fractional rate it sums the admitted cooling powers at each cell, divides
+sums the fractional rates directly for linear cooling. With any state-dependent
+law it sums the admitted cooling powers at each cell, divides
 by the local thermal energy, and takes the largest result.
 
 ## Dependencies

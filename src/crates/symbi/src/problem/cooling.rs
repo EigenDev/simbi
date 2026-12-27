@@ -20,18 +20,20 @@
 // depletion rate (gamma - 1) c p follows the pressure.
 //
 // usage:
-//   let (spec, parameters) = CoolingLaw::Linear { rate }.lower(gamma)?;
+//   let (programs, parameters) = CoolingLaw::Linear { rate }.admit(gamma)?;
 // =============================================================================
 
 use std::ops::Mul;
 
+use symbi_hydro::NEWTONIAN_SPEC;
 use symbi_hydro::quantity::Pressure;
-use symbi_ir::{Gv, SourceProgram};
+use symbi_ir::SourceProgram;
+use symbi_source_compile::AdmittedSources;
 use symbi_source_compile::source_spec::source_params::ReadFamily;
 use symbi_source_compile::source_spec::user_params::UserVocabulary;
-use symbi_source_compile::source_spec::{SourceSpec, user_defined_source};
 
-use super::inputs;
+use super::law::{Coefficient, Formula, Gas, Power};
+use super::{ProblemError, inputs};
 
 /// the energy radiated per unit volume per unit time, before the conservation lift.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -45,38 +47,49 @@ pub(super) enum CoolingLaw {
     OfState {
         process: &'static str,
         coefficient: f64,
-        program: fn(usize) -> SourceProgram,
+        power: Formula,
+        reads: &'static [ReadFamily],
     },
 }
 
 impl CoolingLaw {
     /// lower the law for the gas carrying the energy. the solver binds the
     /// coefficient once and uses the original rate for a uniform draw.
-    pub(super) fn lower(self, gamma: f64) -> Result<(SourceSpec, Vec<f64>), String> {
-        let (program, coefficient): (fn(usize) -> SourceProgram, f64) = match self {
-            Self::Linear { rate } => (linear_cooling_program, linear_coefficient(rate, gamma)?),
-            Self::OfState { process, coefficient, program } => {
+    fn lower(self, gamma: f64) -> Result<(SourceProgram, Vec<f64>), String> {
+        let coefficient = match self {
+            Self::Linear { rate } => linear_coefficient(rate, gamma)?,
+            Self::OfState { process, coefficient, .. } => {
                 if !(coefficient.is_finite() && coefficient >= 0.0) {
                     return Err(format!(
                         "the {process} coefficient is {coefficient}; the coefficient is finite and nonnegative"
                     ));
                 }
-                (program, coefficient)
+                coefficient
             }
         };
-        Ok((user_defined_source("nrg", PRESSURE_INPUTS, program), vec![coefficient]))
+        let program = SourceProgram::trace(|cx| {
+            let loss = match self {
+                Self::Linear { .. } => linear_loss(inputs::pressure(cx), inputs::coefficient(cx)).0,
+                Self::OfState { power, .. } => {
+                    let Power(loss) = power(Gas(cx), Coefficient(cx));
+                    loss
+                }
+            };
+            vec![symbi_hydro::source_term::cooling(loss)]
+        });
+        Ok((program, vec![coefficient]))
     }
-}
 
-/// bind the declared pressure and coefficient in one trace. a loss is positive
-/// for cooling and the energy source carries its negative.
-fn pressure_loss(loss: impl for<'t> FnOnce(Pressure<Gv<'t>>, Gv<'t>) -> EnergyLossRate<Gv<'t>>) -> SourceProgram {
-    SourceProgram::trace(|cx| {
-        let pressure = inputs::pressure(cx);
-        let coefficient = inputs::coefficient(cx);
-        let EnergyLossRate(rate) = loss(pressure, coefficient);
-        vec![symbi_hydro::source_term::cooling(rate)]
-    })
+    pub(super) fn admit(self, gamma: f64) -> Result<(AdmittedSources, Vec<f64>), ProblemError> {
+        let vocabulary = match self {
+            Self::Linear { .. } => PRESSURE_INPUTS,
+            Self::OfState { reads, .. } => inputs::vocabulary(reads),
+        };
+        let (program, parameters) = self.lower(gamma).map_err(ProblemError::SourceParameter)?;
+        let admitted = AdmittedSources::admit_user_programs([("nrg", program, vocabulary)], &NEWTONIAN_SPEC, 1)
+            .map_err(|error| ProblemError::SourceRejected(format!("{error:?}")))?;
+        Ok((admitted, parameters))
+    }
 }
 
 /// the pressure laws observe pressure and one bound coefficient.
@@ -109,29 +122,29 @@ pub(super) fn linear_loss<S: Mul<Output = S>>(Pressure(p): Pressure<S>, c: S) ->
     EnergyLossRate(c * p)
 }
 
-fn linear_cooling_program(_d: usize) -> SourceProgram {
-    pressure_loss(|p, c| linear_loss(p, c))
-}
-
 /// the coefficient multiplies the square of the local pressure.
 pub(super) fn pressure_squared_cooling(coefficient: f64) -> CoolingLaw {
     CoolingLaw::OfState {
         process: "pressure-squared cooling",
         coefficient,
-        program: |_| pressure_loss(|p, c| quadratic_loss(p, c)),
+        reads: &[ReadFamily::Pre],
+        power: |gas, c| quadratic_loss(Pressure(gas.pressure()), c),
     }
 }
 
-fn quadratic_loss<S: Copy + Mul<Output = S>>(Pressure(p): Pressure<S>, c: S) -> EnergyLossRate<S> {
-    EnergyLossRate(c * p * p)
+fn quadratic_loss<S: Copy, C, L>(Pressure(p): Pressure<S>, c: C) -> L
+where
+    C: Mul<S, Output = L>,
+    L: Mul<S, Output = L>,
+{
+    c * p * p
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::problem::{StageCondition, tests::{cooling_fixture, thermal_rate}};
-    use symbi_hydro::NEWTONIAN_SPEC;
-    use symbi_source_compile::AdmittedSources;
+    use symbi_source_compile::source_spec::user_defined_source;
     use symbi_source_compile::SourceEvaluator;
     use symbi_source_compile::simulation_laws::CompositionError;
     use symbi_source_compile::source_spec::source_params::Read;
@@ -140,16 +153,14 @@ mod tests {
     // at p = 1 the doubled loss gives dp/dt = -2 p^2 and a bound of 1/2.
     #[test]
     fn the_step_condition_and_the_energy_update_follow_the_same_pressure_law() {
-        fn doubled(_: usize) -> SourceProgram {
-            pressure_loss(|p, c| {
-                let EnergyLossRate(loss) = quadratic_loss(p, c);
-                EnergyLossRate(loss + loss)
-            })
-        }
         let law = CoolingLaw::OfState {
             process: "doubled pressure-squared cooling",
             coefficient: 2.5,
-            program: doubled,
+            reads: &[ReadFamily::Pre],
+            power: |gas, c| {
+                let loss = quadratic_loss(Pressure(gas.pressure()), c);
+                loss + loss
+            },
         };
         let mut run = cooling_fixture(law, 1.0);
         let dt = 1.0 / 1024.0;
@@ -170,12 +181,11 @@ mod tests {
     fn pressure_laws_evaluate_on_numbers_in_the_traced_operand_order() {
         let p = Pressure(0.75_f64);
         assert_eq!(linear_loss(p, 2.5), EnergyLossRate(1.875));
-        assert_eq!(quadratic_loss(p, 2.5), EnergyLossRate(1.40625));
+        assert_eq!(quadratic_loss(p, 2.5), 1.40625);
     }
 
     fn admitted() -> AdmittedSources {
-        let (spec, _) = CoolingLaw::Linear { rate: 0.6 }.lower(1.4).expect("an admissible rate");
-        AdmittedSources::admit_specs(&[&spec], &NEWTONIAN_SPEC, 1).expect("declared cooling")
+        CoolingLaw::Linear { rate: 0.6 }.admit(1.4).expect("declared cooling").0
     }
 
     // the declaration lowers to one energy program reading the pressure, then the coefficient;
@@ -301,9 +311,8 @@ mod tests {
     #[test]
     fn pressure_squared_cooling_is_one_energy_program_of_the_pressure_and_its_coefficient() {
         let law = pressure_squared_cooling(2.5);
-        let (spec, parameters) = law.lower(1.4).expect("an admissible coefficient");
+        let (admitted, parameters) = law.admit(1.4).expect("an admissible coefficient");
         assert_eq!(parameters.iter().map(|value| value.to_bits()).collect::<Vec<_>>(), [2.5_f64.to_bits()]);
-        let admitted = AdmittedSources::admit_specs(&[&spec], &NEWTONIAN_SPEC, 1).expect("declared cooling");
         let [(target, energy)] = admitted.pairs() else {
             panic!("{} admitted programs", admitted.pairs().len());
         };

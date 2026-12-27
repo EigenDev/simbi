@@ -10,6 +10,7 @@
 // =============================================================================
 
 use symbi_hydro::NEWTONIAN_SPEC;
+use symbi_source_compile::source_spec::source_params::ReadFamily;
 use symbi_source_compile::{AdmittedSources, SourceSpec};
 
 use super::cooling::{CoolingLaw, pressure_squared_cooling};
@@ -41,13 +42,26 @@ impl Contribution {
             Source::PressureSquaredCooling { coefficient } => {
                 Self::cooling(pressure_squared_cooling(coefficient), gamma)
             }
+            Source::Cooling {
+                name,
+                coefficient,
+                power,
+            } => Self::cooling(
+                CoolingLaw::OfState {
+                    process: name,
+                    coefficient,
+                    power,
+                    reads: &[ReadFamily::Rho, ReadFamily::Pre],
+                },
+                gamma,
+            ),
         }
     }
 
     fn cooling(law: CoolingLaw, gamma: f64) -> Result<Self, ProblemError> {
-        let (spec, parameters) = law.lower(gamma).map_err(ProblemError::SourceParameter)?;
+        let (programs, parameters) = law.admit(gamma)?;
         Ok(Self {
-            programs: admit(&[spec])?,
+            programs,
             parameters,
             cooling: Some(law),
         })
@@ -157,4 +171,41 @@ pub(super) fn attach_cooling(kernels: Kernels, laws: &[CoolingLaw]) -> (Kernels,
         .map(|&law| Contribution::cooling(law, kernels.gamma).unwrap())
         .collect();
     bind(kernels, &terms).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_authored_power_binds_only_the_fields_its_formula_reads() {
+        let law = Source::cooling("density squared", 2.5, |gas, c| {
+            let rho = gas.density();
+            c * rho * rho
+        });
+        let term = Contribution::lower(law, 1.5).unwrap();
+        let [(target, program)] = term.programs.pairs() else {
+            panic!("one energy contribution required")
+        };
+        assert_eq!(target, "nrg");
+        assert_eq!(term.parameters, [2.5]);
+        assert_eq!(program.params(), ["rho", "p0"]);
+    }
+
+    #[test]
+    fn pressure_only_admission_rejects_a_formula_that_reads_density() {
+        let law = CoolingLaw::OfState {
+            process: "pressure only",
+            coefficient: 1.0,
+            power: |gas, c| c * gas.density(),
+            reads: &[ReadFamily::Pre],
+        };
+        let Err(ProblemError::SourceRejected(reason)) = law.admit(1.5) else {
+            panic!("expected a rejected density read")
+        };
+        assert!(
+            reason.contains("UndeclaredRead") && reason.contains("Rho"),
+            "{reason}"
+        );
+    }
 }
