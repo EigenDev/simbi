@@ -27,8 +27,55 @@ at a time. From `src/`, run `cargo run -p symbi --example NAME`.
 | [poisson](#solving-poissons-equation-on-a-periodic-line), [self_gravity](#moving-mass-under-its-own-gravity) | A periodic solve spans all the host partitions. For gravity you supply the mass that crossed each face during the step. |
 
 The local and stencil examples use the gas solver's RK2 coefficients.
-Their callers own the clock and boundary data. The partitioned solves
-run on threads in one process.
+Their callers own the clock. To keep the same tiles across many steps,
+build a [periodic plan](src/periodic.rs) once.
+
+## Running on more than one tile
+
+Cut a periodic line in two. Solve for the potential, then diffuse that
+field for one step. Both operations see the two halves as one ring.
+
+```rust
+use symbi::periodic::Plan;
+use symbi::poisson::Method;
+
+let mut left = [1., 0.];
+let mut right = [-1., 0.];
+let plan = Plan::for_parts(&[&left, &right])?;
+let mut run = plan.local()?;
+let mut tiles = [&mut left[..], &mut right[..]];
+let stats = run.solve(&mut tiles, 1., 1e-10, Method::TwoScans)?;
+assert_eq!(stats.residual, 0.);
+run.diffuse(&mut tiles, 1., 1., 0.25)?;
+assert_eq!(left, [-0.3125, 0.]);
+assert_eq!(right, [0.3125, 0.]);
+```
+
+The plan uses the slice lengths to set the cuts. The session keeps the
+communication schedule and scratch fields. You can pass different fields
+on the next call. A numerical refusal leaves your input slices intact.
+
+For multiple CPU processes, give each worker the same partition and
+placement. Build `Plan::line` or `Plan::plane`, then open a session with
+`plan.launch(&launch, deadline)`. Pass only the tiles from `run.tiles()`,
+in that order, with x varying fastest. Every worker calls the same
+operations in sequence and ends with `run.finish()?`. The
+[three-worker test](tests/periodic_workers.rs) shows the complete setup.
+
+* On a line, `diffuse` and `react_diffuse` can exchange the predictor
+  or recompute it from two layers of neighbors. Recomputing requires at
+  least two cells per tile. On a plane, `conduct` exchanges the corners
+  as well as the sides.
+* On the same line, `solve`, `gravity_field` and `gravity_trial` agree on
+  the mean and residual across workers. Supply each cell's right-face
+  mass transfer to `gravity_trial`.
+* For independent cells, `ParcelPlan::advance` takes a local rate and
+  an admissibility check. Give each distinct formula and check a unique
+  name and pass its parameters in the coefficient array. Workers agree
+  on the name, parameters and timestep before they advance any parcels.
+
+These sessions use f64 on uniform Cartesian grids. The caller decides
+when to accept a gravity trial or retry a failed step.
 
 ## Growing a population
 
