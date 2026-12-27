@@ -86,8 +86,7 @@ mod tests {
         }
     }
 
-    /// a periodic column whose density and velocity vary from cell to cell as polynomials of
-    /// the body line of a program rendered as source text: the arithmetic and its grouping
+    /// the expression assigned to the first output, including product grouping.
     fn arithmetic(program: &SourceProgram) -> String {
         let text = program.cuda_source_kernel("program");
         let line = text
