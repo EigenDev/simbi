@@ -13,7 +13,7 @@ struct Line {
     width: f64,
     velocity: [f64; 2],
     pressure: f64,
-    source: Source,
+    sources: Vec<Source>,
 }
 
 impl Problem for Line {
@@ -34,7 +34,7 @@ impl Problem for Line {
         }
     }
     fn sources(&self) -> Vec<Source> {
-        vec![self.source]
+        self.sources.clone()
     }
 }
 
@@ -45,7 +45,7 @@ fn a_corrector_freeze_replays_the_whole_limited_step() {
         width: 1.,
         velocity: [17.5, -10.5],
         pressure: 1.,
-        source: Source::PressureSquaredCooling { coefficient: 2048. },
+        sources: vec![Source::PressureSquaredCooling { coefficient: 2048. }],
     };
     // compression increases the draw between stages. the unrestricted
     // corrector freezes one side of a shared mass flux at this step size.
@@ -81,11 +81,12 @@ fn a_corrector_freeze_replays_the_whole_limited_step() {
         gas
     };
     let cold = Line {
-        source: Source::PressureSquaredCooling { coefficient: 0. },
+        sources: vec![Source::PressureSquaredCooling { coefficient: 0. }],
         ..collision
     };
     let uniform = Line {
         velocity: [17.5; 2],
+        sources: collision.sources.clone(),
         ..collision
     };
     for line in [&cold, &uniform] {
@@ -108,6 +109,17 @@ fn a_corrector_freeze_replays_the_whole_limited_step() {
     );
     assert_eq!(gas.steps(), reference.steps());
     assert_eq!(gas.state(), reference.state());
+
+    // two identical half-strength contributions have the exact same sum at
+    // every cell, including the compression that forces the corrector retry.
+    let pair = Line {
+        sources: vec![Source::PressureSquaredCooling { coefficient: 1024. }; 2],
+        ..collision
+    };
+    let composed = run(&pair, false);
+    assert_eq!(composed.timesteps().history(), gas.timesteps().history());
+    assert_eq!(composed.timesteps().rejected_attempts(), 1);
+    assert_eq!(composed.state(), reference.state());
 
     let mut capped = realize(&collision).unwrap();
     capped.limit_thermal_steps(0.2, 1);
@@ -139,7 +151,7 @@ fn a_representable_scaled_bound_survives_reciprocal_overflow() {
             width: 1e305,
             velocity: [0.; 2],
             pressure: 1e-10,
-            source: Source::LinearCooling { rate },
+            sources: vec![Source::LinearCooling { rate }],
         })
         .unwrap();
         line.limit_thermal_steps(0.2, 4);
@@ -168,7 +180,7 @@ fn a_nonfinite_linear_drain_cannot_publish_a_frozen_step() {
         width: 1.,
         velocity: [0.; 2],
         pressure: 256.,
-        source: Source::LinearCooling { rate },
+        sources: vec![Source::LinearCooling { rate }],
     })
     .unwrap();
     let dt = 4e-307;
@@ -178,7 +190,7 @@ fn a_nonfinite_linear_drain_cannot_publish_a_frozen_step() {
         width: 1.,
         velocity: [0.; 2],
         pressure: 128.,
-        source: Source::LinearCooling { rate },
+        sources: vec![Source::LinearCooling { rate }],
     })
     .unwrap();
     ordinary.limit_thermal_steps(0.2, 4);
@@ -212,7 +224,7 @@ fn the_fraction_controls_resolution_and_is_validated_before_stepping() {
         width: 1.,
         velocity: [0.; 2],
         pressure: 1.,
-        source: Source::LinearCooling { rate: 1024. },
+        sources: vec![Source::LinearCooling { rate: 1024. }],
     };
     let mut gas = realize(&line).unwrap();
     let stop = 0.5 / 1024.;

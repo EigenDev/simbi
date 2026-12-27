@@ -9,9 +9,9 @@
 //   receive nothing, so a uniform gas keeps its kinetic energy
 // - the parameter vector binds the law's coefficients once, after checking
 //   their ranges
-// - linear cooling has a spatially uniform fractional loss. state-dependent
-//   losses use the energy program attached to the solver, with its sign
-//   reversed and its value divided by e cell by cell
+// - linear cooling has a spatially uniform fractional loss. a state-dependent
+//   fractional loss uses the admitted cooling sum, with its sign reversed
+//   and its value divided by e cell by cell
 // the linear law: de/dt = -k e = -(k / (gamma - 1)) p at a finite nonnegative
 // rate k, Lambda = c * pre with c = k / (gamma - 1), so the pressure of a
 // uniform gas decays as exp(-k t) and the depletion rate is k at every cell.
@@ -20,8 +20,7 @@
 // depletion rate (gamma - 1) c p follows the pressure.
 //
 // usage:
-//   let law = CoolingLaw::Linear { rate };
-//   let (kernels, drains) = ThermalDrains::attach(sim.substrate(), law)?;
+//   let (spec, parameters) = CoolingLaw::Linear { rate }.lower(gamma)?;
 // =============================================================================
 
 use std::ops::Mul;
@@ -29,8 +28,10 @@ use std::ops::Mul;
 use symbi_hydro::quantity::Pressure;
 use symbi_ir::{Gv, SourceProgram};
 use symbi_source_compile::source_spec::source_params::ReadFamily;
-use symbi_source_compile::source_spec::user_params::{UserParam, UserVocabulary};
+use symbi_source_compile::source_spec::user_params::UserVocabulary;
 use symbi_source_compile::source_spec::{SourceSpec, user_defined_source};
+
+use super::inputs;
 
 /// the energy radiated per unit volume per unit time, before the conservation lift.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -71,22 +72,15 @@ impl CoolingLaw {
 /// for cooling and the energy source carries its negative.
 fn pressure_loss(loss: impl for<'t> FnOnce(Pressure<Gv<'t>>, Gv<'t>) -> EnergyLossRate<Gv<'t>>) -> SourceProgram {
     SourceProgram::trace(|cx| {
-        let pressure = Pressure(cx.scalar("pre"));
-        let coefficient = cx.scalar(COEFFICIENT_KNOB);
+        let pressure = inputs::pressure(cx);
+        let coefficient = inputs::coefficient(cx);
         let EnergyLossRate(rate) = loss(pressure, coefficient);
         vec![symbi_hydro::source_term::cooling(rate)]
     })
 }
 
-/// the runtime knob the coefficient k / (gamma - 1) binds to: the first numbered scalar of the
-/// runtime source's parameter vector.
-const COEFFICIENT_KNOB: &str = "p0";
-
 /// the pressure laws observe pressure and one bound coefficient.
-const PRESSURE_INPUTS: UserVocabulary = UserVocabulary::Families {
-    reads: &[ReadFamily::Pre],
-    parameters: &[UserParam::Scalar(COEFFICIENT_KNOB)],
-};
+const PRESSURE_INPUTS: UserVocabulary = inputs::vocabulary(&[ReadFamily::Pre]);
 
 /// the pressure multiplier for a given fractional loss of thermal energy.
 fn linear_coefficient(rate: f64, gamma: f64) -> Result<f64, String> {

@@ -1,7 +1,7 @@
 // =============================================================================
 // problem_slice.rs
 //
-// two problems stated on the rust scientific surface and run end to end on
+// problems stated on the rust scientific surface and run end to end on
 // the engine:
 // - a Sod shock tube: regime, geometry, initial state and outflow walls, with
 //   no source. marched to t = 0.1 at n = 128, the rarefaction, contact and
@@ -31,6 +31,8 @@
 //   pressure and freezes it, and steps one part in 2^20 either side keep or
 //   freeze the predictor, each to the exact pressure; the record names the
 //   violated condition on the bound and above it.
+// - simultaneous gravity and cooling, independent coefficients and a shared
+//   thermal condition, including an overflow of the summed losses.
 // - a seed pressure the recovery refuses, nonpositive or nonfinite, refuses
 //   the problem at realization with the recovery's verdict.
 // - the experimental thermal step limit at 0.2 of the stage bound: strongly
@@ -393,17 +395,18 @@ fn the_step_history_keeps_the_first_steps_up_to_its_capacity() {
 }
 
 /// a translating line whose cooling coefficients and thermal energy are exact in binary64.
-struct DyadicCoolingLine {
+struct DyadicCoolingLine<const N: usize> {
     gamma: f64,
-    source: Source,
+    length: f64,
+    sources: [Source; N],
 }
 
-impl Problem for DyadicCoolingLine {
+impl<const N: usize> Problem for DyadicCoolingLine<N> {
     fn regime(&self) -> Regime {
         Regime::newtonian(self.gamma)
     }
     fn geometry(&self) -> Geometry {
-        Geometry::cartesian_line(0.0, 1.0, 16)
+        Geometry::cartesian_line(0.0, self.length, 16)
     }
     fn boundaries(&self) -> Boundaries {
         Boundaries::uniform(Boundary::Periodic)
@@ -412,7 +415,7 @@ impl Problem for DyadicCoolingLine {
         CoolingLine::SEED
     }
     fn sources(&self) -> Vec<Source> {
-        vec![self.source]
+        self.sources.to_vec()
     }
 }
 
@@ -431,7 +434,7 @@ fn cooling_binds_the_entry_limit_and_both_stages_to_the_same_gas() {
         (1.5, linear, 1.0 / 16.0, 1985.0 / 2048.0),
         (1.5, squared, 1.0 / 32.0, 7711.0 / 8192.0),
     ] {
-        let mut run = realize(&DyadicCoolingLine { gamma, source }).unwrap();
+        let mut run = realize(&DyadicCoolingLine { gamma, length: 1.0, sources: [source] }).unwrap();
         run.advance_to(dt).unwrap();
         let step = run.timesteps().last().unwrap();
         assert_eq!((run.steps(), step.dt, step.frozen), (1, dt, [0; 3]));
@@ -443,6 +446,9 @@ fn cooling_binds_the_entry_limit_and_both_stages_to_the_same_gas() {
         }
     }
 }
+
+#[path = "problem_slice/composition.rs"]
+mod composition;
 
 // the thermal stage condition is the strict bound k dt < 1: the recovery accepts positive
 // pressure alone. one step of dt = 2^-9, below the cfl step, at k = 512 s with s one part in
@@ -466,7 +472,8 @@ fn the_thermal_condition_is_strict_at_the_zero_pressure_predictor() {
         (1.0 + part, [16, 0, 0], 0.5 - 2.0_f64.powi(-21)),
     ] {
         let rate = 512.0 * scale;
-        let mut run = realize(&DyadicCoolingLine { gamma: 1.5, source: Source::LinearCooling { rate } }).expect("the cooling passes admission");
+        let line = DyadicCoolingLine { gamma: 1.5, length: 1.0, sources: [Source::LinearCooling { rate }] };
+        let mut run = realize(&line).expect("the cooling passes admission");
         run.advance_to(dt).expect("the march reports success");
         let step = *run.timesteps().last().expect("one accepted step");
         assert_eq!((run.steps(), step.dt, step.limit, step.frozen), (1, dt, StepLimit::FinalTime, frozen), "scale {scale}");

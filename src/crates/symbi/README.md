@@ -136,7 +136,7 @@ use symbi::problem::{
     Boundaries, Boundary, Cell, GasState, Geometry, Problem, Regime, Source, realize,
 };
 
-struct Line(Source);
+struct Line(Vec<Source>);
 
 impl Problem for Line {
     fn regime(&self) -> Regime {
@@ -152,27 +152,46 @@ impl Problem for Line {
         GasState::at_rest(1.0, 1.0)
     }
     fn sources(&self) -> Vec<Source> {
-        vec![self.0]
+        self.0.clone()
     }
 }
 
 fn main() {
-    let linear = Line(Source::LinearCooling { rate: 16.0 });
-    let squared = Line(Source::PressureSquaredCooling { coefficient: 64.0 });
+    let linear = Source::LinearCooling { rate: 16.0 };
+    let squared = Source::PressureSquaredCooling { coefficient: 64.0 };
+    let gravity = Source::UniformGravity { acceleration: -8.0 };
 
-    for line in [linear, squared] {
+    for line in [Line(vec![linear]), Line(vec![squared]), Line(vec![gravity, linear, squared])] {
         let mut gas = realize(&line).unwrap();
         gas.advance_to(1.0 / 512.0).unwrap();
         let step = gas.timesteps().last().unwrap();
-        println!("{:?}  p = {}", step.conditions.as_slice(), gas.state()[0].pressure);
+        let cell = gas.state()[0];
+        println!("{:?}  v = {}  p = {}", step.conditions.as_slice(), cell.velocity, cell.pressure);
     }
 }
 ```
 
-Both runs report `Below(0.0625)` at step entry. They even predict the same
+The first two runs report `Below(0.0625)` at step entry. They even predict the same
 pressure at the first stage. At the second stage the gas has cooled, so the
 two losses differ. The linear law finishes at `0.96923828125` and the
 pressure-squared law at `0.9697113037109375`.
+
+## Combining gravity and cooling
+
+The last line falls and radiates. Its velocity reaches `-0.015625`.
+Both cooling laws draw on the same thermal energy, so the initial loss
+rate doubles and the step condition becomes `Below(0.03125)`.
+
+Every law in `Problem::sources()` reads the same gas at each Runge-Kutta
+stage. SYMBI adds the contributions in declaration order for each field.
+The gravity term supplies both momentum and work. The energy update
+includes the work, while the thermal limit counts only radiative losses.
+Each law keeps its own coefficients, even if the same law appears twice.
+
+This Rust interface supports a one-dimensional Newtonian ideal gas on a
+Cartesian line with CPU execution in f64. The host evaluator accepts up
+to 32 scalar inputs per target, counting shared fields once and each
+coefficient separately. `realize` rejects a larger target before stepping.
 
 The default records the condition. To have the integrator limit the step,
 call `gas.limit_thermal_steps(fraction, max_steps)` before `advance_to`.
@@ -182,8 +201,9 @@ to each call.
 The [pressure laws](src/problem/cooling.rs) take a typed pressure and
 return an energy loss per volume per time. The adapter applies the cooling
 sign and binds the coefficient to the gas. The [timestep calculation](src/problem/drains.rs)
-uses the given fractional rate for linear cooling and evaluates the solver's
-own energy program for a pressure-dependent fractional rate.
+sums the fractional rates directly for linear cooling. With a pressure-dependent
+fractional rate it sums the admitted cooling powers at each cell, divides
+by the local thermal energy, and takes the largest result.
 
 ## Dependencies
 

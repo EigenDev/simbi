@@ -38,13 +38,10 @@
 
 use symbi_algebra::Tensor;
 use symbi_geometry::Cartesian;
-use symbi_hydro::NEWTONIAN_SPEC;
 use symbi_hydro::eos::IdealGas;
 use symbi_hydro::newtonian::Newtonian;
 use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::state::Prim;
-use symbi_source_compile::AdmittedSources;
-use symbi_source_compile::source_spec::SourceSpec;
 use symbi_xpu::{CpuSpace, HostMemory};
 
 use crate::regimes::regime_substrate::SimSubstrate;
@@ -59,10 +56,10 @@ pub use symbi_sim::timestep_record::{
 mod cooling;
 mod drains;
 mod gravity;
+mod inputs;
+mod sources;
 
-use cooling::{CoolingLaw, pressure_squared_cooling};
 use drains::ThermalDrains;
-use gravity::{uniform_gravity_parameters, uniform_gravity_specs};
 
 /// the fluid regime and its closure.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -180,7 +177,9 @@ pub trait Problem {
     fn geometry(&self) -> Geometry;
     fn boundaries(&self) -> Boundaries;
     fn initial_state(&self, cell: Cell) -> GasState;
-    /// the source contributions; empty for a free gas.
+    /// simultaneous contributions evaluated at the same stage input.
+    /// each target sums its rates in declaration order. cooling rates
+    /// share one thermal condition. an empty list gives a free gas.
     fn sources(&self) -> Vec<Source> {
         Vec::new()
     }
@@ -196,7 +195,7 @@ pub enum ProblemError {
     SourceRejected(String),
     /// a source parameter lies outside the range its law holds on; the reason names the value.
     SourceParameter(String),
-    /// the slice carries at most one source contribution.
+    /// a composed target exceeds the host evaluator input capacity.
     TooManySources(usize),
     /// the seeded state fails the conserved-to-primitive recovery every step applies; the
     /// verdict names the failed checks, combined over the refused cells.
@@ -211,7 +210,7 @@ impl std::fmt::Display for ProblemError {
             Self::Grid(e) => write!(f, "grid: {e:?}"),
             Self::SourceRejected(verdict) => write!(f, "source rejected: {verdict}"),
             Self::SourceParameter(reason) => write!(f, "source parameter: {reason}"),
-            Self::TooManySources(n) => write!(f, "{n} sources; the slice admits at most one"),
+            Self::TooManySources(n) => write!(f, "{n} sources exceed the input capacity of a host source target"),
             Self::InitialState(verdict) => write!(f, "initial state: the recovery refuses the seed ({verdict})"),
             Self::Engine(e) => write!(f, "engine: {e:?}"),
         }
@@ -340,22 +339,7 @@ pub fn realize(problem: &impl Problem) -> Result<Realized, ProblemError> {
         })
         .build();
 
-    let sources = problem.sources();
-    let (kernels, drains) = match sources.as_slice() {
-        [] => (sim.substrate(), ThermalDrains::none()),
-        [Source::UniformGravity { acceleration }] => (
-            sim.substrate().with_runtime_source(
-                admit(&uniform_gravity_specs())?,
-                uniform_gravity_parameters(*acceleration),
-            ),
-            ThermalDrains::none(),
-        ),
-        [Source::LinearCooling { rate }] => ThermalDrains::attach(sim.substrate(), CoolingLaw::Linear { rate: *rate })?,
-        [Source::PressureSquaredCooling { coefficient }] => {
-            ThermalDrains::attach(sim.substrate(), pressure_squared_cooling(*coefficient))?
-        }
-        more => return Err(ProblemError::TooManySources(more.len())),
-    };
+    let (kernels, drains) = sources::attach(sim.substrate(), &problem.sources())?;
     // seeding writes the conserved fields; the recovery and ghost fill the march runs at its
     // entry give the primitives `state` reads before the first step, and a seed the recovery
     // refuses at any cell refuses the problem with the recovery's verdict
@@ -366,13 +350,6 @@ pub fn realize(problem: &impl Problem) -> Result<Realized, ProblemError> {
         return Err(ProblemError::InitialState(verdict.to_string()));
     }
     Ok(Realized { sim, kernels, drains, policy: DepletionPolicy::Record, record: TimestepRecord::default() })
-}
-
-/// the contributions of one source, held to their declarations on the newtonian line.
-fn admit(specs: &[SourceSpec]) -> Result<AdmittedSources, ProblemError> {
-    let refs: Vec<&SourceSpec> = specs.iter().collect();
-    AdmittedSources::admit_specs(&refs, &NEWTONIAN_SPEC, 1)
-        .map_err(|verdict| ProblemError::SourceRejected(format!("{verdict:?}")))
 }
 
 fn engine_boundaries(b: Boundaries) -> EngineBoundaries<1> {
@@ -387,7 +364,10 @@ fn engine_boundaries(b: Boundaries) -> EngineBoundaries<1> {
 
 #[cfg(test)]
 mod tests {
-    use super::gravity::GRAVITY_MOMENTUM;
+    use super::cooling::{CoolingLaw, pressure_squared_cooling};
+    use super::gravity::{GRAVITY_MOMENTUM, uniform_gravity_specs};
+    use symbi_source_compile::{AdmittedSources, SourceSpec};
+    use symbi_hydro::NEWTONIAN_SPEC;
     use super::*;
     use symbi_ir::SourceProgram;
     use symbi_source_compile::simulation_laws::CompositionError;
@@ -723,15 +703,19 @@ mod tests {
         }
     }
 
-    // the one-source restriction counts contributions of every kind
+    // the declaration of a sibling law grants neither reads nor parameters to cooling.
     #[test]
-    fn cooling_beside_gravity_is_refused_by_the_count() {
-        let line = UniformLine {
-            gamma: 1.4,
-            gas: GasState::at_rest(1.0, 1.0),
-            sources: vec![Source::UniformGravity { acceleration: G }, Source::LinearCooling { rate: 1.0 }],
-        };
-        assert!(matches!(realize(&line), Err(ProblemError::TooManySources(2))));
+    fn gravity_and_cooling_keep_separate_inputs_and_share_one_energy_target() {
+        let line = translating_line(vec![
+            Source::UniformGravity { acceleration: G },
+            Source::LinearCooling { rate: 1.0 },
+        ]);
+        let run = realize(&line).unwrap();
+        let source = run.kernels.runtime_source.as_ref().unwrap();
+        assert_eq!(source.params, [G, 1.0 / (line.gamma - 1.0)]);
+        assert_eq!(source.eval.params_for("mom").unwrap(), ["rho", "p0"]);
+        assert_eq!(source.eval.params_for("nrg").unwrap(), ["rho", "vel_0", "p0", "pre", "p1"]);
+        assert_eq!(thermal_rate(&run.drains, &run), 1.0);
     }
 
     // a zero rate attaches the cooling with a zero coefficient and leaves every conserved bit of
@@ -752,15 +736,23 @@ mod tests {
         assert_eq!(fingerprint(&conserved(&cooled)), fingerprint(&conserved(&free)));
     }
 
-    // a second declared source is refused by the count of declarations, ahead of admission
+    // the energy program of n accelerations reads density, velocity and n coefficients.
     #[test]
-    fn a_second_source_is_refused_at_realization() {
-        match realize(&column(1.0, 2)) {
-            Err(error @ ProblemError::TooManySources(2)) => {
-                assert_eq!(error.to_string(), "2 sources; the slice admits at most one");
+    fn source_capacity_is_checked_on_the_composed_target_before_stepping() {
+        let capacity = crate::regimes::substrate_kernels::RuntimeSource::MAX_INPUTS;
+        let count = capacity - 2;
+        let mut full = realize(&column(1.0, count)).unwrap();
+        let energy = full.kernels.runtime_source.as_ref().unwrap().eval.params_for("nrg").unwrap();
+        assert_eq!(energy.len(), capacity);
+        full.advance_to(STEP).unwrap();
+        assert_eq!(full.time(), STEP);
+        match realize(&column(1.0, count + 1)) {
+            Err(error @ ProblemError::TooManySources(n)) => {
+                assert_eq!(n, count + 1);
+                assert_eq!(error.to_string(), format!("{n} sources exceed the input capacity of a host source target"));
             }
             Err(other) => panic!("refused as {other:?}"),
-            Ok(_) => panic!("two sources realized"),
+            Ok(_) => panic!("oversized target admitted"),
         }
     }
 
@@ -773,8 +765,15 @@ mod tests {
     // the entry limit binds before the final time and the corrector sees cooled gas.
     #[test]
     fn fusing_cooling_preserves_the_conserved_bits_and_step_history() {
-        for source in [Source::LinearCooling { rate: 400.0 }, Source::PressureSquaredCooling { coefficient: 1000.0 }] {
-            let line = translating_line(vec![source]);
+        let linear = Source::LinearCooling { rate: 400.0 };
+        let squared = Source::PressureSquaredCooling { coefficient: 1000.0 };
+        for sources in [
+            vec![linear],
+            vec![squared],
+            vec![linear, squared],
+            vec![Source::UniformGravity { acceleration: -8.0 }, squared, linear],
+        ] {
+            let line = translating_line(sources.clone());
             let march = |fuse| {
                 let mut run = realize(&line).unwrap();
                 run.kernels.fuse_runtime = fuse;
@@ -788,7 +787,7 @@ mod tests {
                 run.advance_to(0.003).unwrap();
 
                 let runtime = run.kernels.runtime_source.as_ref().unwrap();
-                assert_eq!(runtime.fused_cpu_state(), fuse.then_some(true), "{source:?}");
+                assert_eq!(runtime.fused_cpu_state(), fuse.then_some(true), "{sources:?}");
                 let steps = run.timesteps().history().unwrap();
                 assert_eq!((run.time(), steps.len() as u64), (0.003, run.steps()));
                 assert!(steps.len() > 1);
@@ -798,7 +797,7 @@ mod tests {
                 let bits: Vec<_> = conserved(&run).into_iter().map(|cell| cell.map(f64::to_bits)).collect();
                 (bits, steps.to_vec())
             };
-            assert_eq!(march(false), march(true), "{source:?}");
+            assert_eq!(march(false), march(true), "{sources:?}");
         }
     }
 
@@ -816,14 +815,14 @@ mod tests {
     /// simultaneous draws on a gas at gamma = 1.4
     fn thermal(laws: &[CoolingLaw]) -> ThermalDrains {
         let run = realize(&translating_line(vec![])).unwrap();
-        ThermalDrains::simultaneous(&run.sim, laws)
+        sources::attach_cooling(run.sim.substrate(), laws).1
     }
 
     pub(super) fn cooling_fixture(law: CoolingLaw, pressure: f64) -> Realized {
         let mut line = translating_line(vec![]);
         line.gas.pressure = pressure;
         let mut run = realize(&line).unwrap();
-        (run.kernels, run.drains) = ThermalDrains::attach(run.sim.substrate(), law).unwrap();
+        (run.kernels, run.drains) = sources::attach_cooling(run.sim.substrate(), &[law]);
         run
     }
 
@@ -857,7 +856,7 @@ mod tests {
             assert_eq!(rates(&thermal(&[one])), [("thermal energy", first)]);
             assert_eq!(rates(&thermal(&[other])), [("thermal energy", second)]);
         }
-        assert!(rates(&ThermalDrains::none()).is_empty(), "no law, no depletion");
+        assert!(rates(&ThermalDrains::None).is_empty(), "no law, no depletion");
         assert!(rates(&thermal(&[])).is_empty(), "an empty law list, no depletion");
     }
 
@@ -869,7 +868,7 @@ mod tests {
         // gamma = 2 keeps the coefficient of each draw finite.
         let line = UniformLine { gamma: 2.0, ..translating_line(vec![]) };
         let run = realize(&line).expect("the line realizes");
-        let thermal = |laws: &[CoolingLaw]| ThermalDrains::simultaneous(&run.sim, laws);
+        let thermal = |laws: &[CoolingLaw]| sources::attach_cooling(run.sim.substrate(), laws).1;
         let law = CoolingLaw::Linear { rate: 1.0e308 };
         let [depletion] = depletions(&thermal(&[law, law]), &run)[..] else {
             panic!("one depletion");
