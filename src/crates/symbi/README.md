@@ -47,6 +47,9 @@ let mut tiles = [&mut left[..], &mut right[..]];
 let stats = run.solve(&mut tiles, 1., 1e-10, Method::TwoScans)?;
 assert_eq!(stats.residual, 0.);
 assert_eq!(run.halo_exchanges(), 1);
+let calls = run.collectives();
+assert_eq!((calls.inclusive, calls.exclusive), (1, 1));
+assert_eq!((calls.means, calls.maxima), (3, 2));
 run.diffuse(&mut tiles, 1., 1., 0.25)?;
 assert_eq!(run.halo_exchanges(), 3);
 assert_eq!(left, [-0.3125, 0.]);
@@ -63,6 +66,19 @@ reads the potential and then its predictor, adding two more. A gravity
 trial keeps the potential inside the solve, so its face gradients share
 the final residual's exchange. Each public call can take new input slices.
 A numerical refusal leaves them intact.
+
+The [periodic equation](src/periodic/equation.rs) describes the direct
+solve as two centered integrals. The first ends at the cell's right
+face and includes the cell. The second ends at its left face and excludes
+it. SYMBI turns those reads into ordered prefix scans. Each scan must
+succeed on every worker before the next operation reads its output.
+
+The compatibility check needs the mean and peak magnitude of the source.
+Each integral needs a mean to remove its constant offset. The final check
+needs the largest absolute residual and reuses the source peak. Jacobi
+uses that same peak for the whole solve, with a fresh residual maximum
+for each iterate. `run.collectives()` counts these operations across calls,
+including on a single host. One global operation can send many messages.
 
 For multiple CPU processes, give each worker the same partition and
 placement. Build `Plan::line` or `Plan::plane`, then open a session with
