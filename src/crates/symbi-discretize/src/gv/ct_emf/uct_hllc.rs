@@ -11,6 +11,7 @@ use crate::constrained_transport::emf::{uct_master_emf, weighted_average};
 use symbi_algebra::algebra::Numeric;
 
 use super::super::{Gv, gv_field_at, gv_register_field};
+use super::EmfFace;
 use super::EmfFace::{XNorth, XSouth, YEast, YWest};
 use super::reconstruction::{edge_bounds, edge_corner_offsets, edge_field};
 use crate::constrained_transport::fan::{ContactPair, hllc_edge};
@@ -20,12 +21,9 @@ use symbi_ir::{
     trace_kernel,
 };
 
-/// the uct-hllc edge EMF (master Eq. 33 + HLLC coefficients Eq. 37-38). same master formula as the
-/// HLL kernel, but the diffusion uses the contact speed `lstar` (the three-wave fan) -> less
-/// dissipative. classical ideal-gas (NMHD): `lstar = m_n^hll/rho^hll` is the HLL-average normal
-/// velocity, computed in-kernel from the cell prims with the classical momentum flux
-/// `F[m_n] = rho v_n^2 + p + |B|^2/2 - B_n^2`. edge speeds & per-side states use the max-over-4-cells
-/// / 2-cell-average reconstruction. (IMHD: p = cs^2*rho; RMHD: relativistic conserved/flux.)
+/// Newtonian UCT-HLLC. the density and normal momentum of the HLL
+/// state give the contact speed at each face. the two parallel faces
+/// share their mean diffusivity at the edge.
 pub fn nmhd_edge_emf_uct_hllc_gv(ndim: usize, g1: usize, g2: usize) -> KernelProgram {
     trace_kernel(|cx| {
         gv_register_field(cx, "e_rho", CtCellCt::Rho);
@@ -65,88 +63,34 @@ pub fn nmhd_edge_emf_uct_hllc_gv(ndim: usize, g1: usize, g2: usize) -> KernelPro
             ["e_wsr1", "e_wsl1", "e_wsr2", "e_wsl2"],
         );
         // each HLLC contact uses its own two cells and Davis speeds.
-        let face_d = |l: &[i32],
-                      r: &[i32],
-                      vn: (&str, CtCellCt),
-                      bn: (&str, CtCellCt),
-                      wsr_k: &str,
-                      wsr_p: CtFaceCt,
-                      wsl_k: &str,
-                      wsl_p: CtFaceCt| {
-            let (rl, rr) = (rho(l), rho(r));
-            let (vl, vr) = (
-                gv_field_at(cx, vn.0, vn.1, ndim, l),
-                gv_field_at(cx, vn.0, vn.1, ndim, r),
+        let corners = [ne.as_slice(), &nw, &se, &sw];
+        let diffusion = |face: EmfFace| {
+            let pair = face.cells(corners);
+            let (sr, sl, side) = face.normal(
+                ("e_wsr1", "e_wsl1", Transverse::A),
+                ("e_wsr2", "e_wsl2", Transverse::B),
             );
-            let (pl, pr) = (pre(l), pre(r));
-            let (bsl, bsr) = (bsq(l), bsq(r));
-            let (bnl, bnr) = (
-                gv_field_at(cx, bn.0, bn.1, ndim, l),
-                gv_field_at(cx, bn.0, bn.1, ndim, r),
-            );
-            let sr = zero_g.max(
-                gv_field_at(cx, wsr_k, wsr_p, ndim, l).max(gv_field_at(cx, wsr_k, wsr_p, ndim, r)),
-            );
-            let sl = zero_g.min(
-                gv_field_at(cx, wsl_k, wsl_p, ndim, l).min(gv_field_at(cx, wsl_k, wsl_p, ndim, r)),
-            );
-            ContactPair {
-                density: [rl, rr],
-                velocity: [vl, vr],
-                pressure: [pl, pr],
-                magnetic_squared: [bsl, bsr],
-                normal_field: [bnl, bnr],
-            }
-            .diffusion([sl, sr])
+            let contact = ContactPair {
+                density: pair.map(rho),
+                velocity: match side {
+                    Transverse::A => pair.map(vp1),
+                    Transverse::B => pair.map(vp2),
+                },
+                pressure: pair.map(pre),
+                magnetic_squared: pair.map(bsq),
+                normal_field: match side {
+                    Transverse::A => pair.map(bp1),
+                    Transverse::B => pair.map(bp2),
+                },
+            };
+            let [l, r] = pair.map(|at| gv_field_at(cx, sr, CtFaceCt::WaveR(side), ndim, at));
+            let upper = zero_g.max(l.max(r));
+            let [l, r] = pair.map(|at| gv_field_at(cx, sl, CtFaceCt::WaveL(side), ndim, at));
+            let lower = zero_g.min(l.min(r));
+            contact.diffusion([lower, upper])
         };
-        // x-faces (normal p1): North NW->NE, South SW->SE; average the face diffusivities.
-        let vn1 = ("e_vp1", CtCellCt::Vel(PlaneComp::P1));
-        let bn1 = ("e_bp1", CtCellCt::BCell(PlaneComp::P1));
-        let fan_n = face_d(
-            &nw,
-            &ne,
-            vn1,
-            bn1,
-            "e_wsr1",
-            CtFaceCt::WaveR(Transverse::A),
-            "e_wsl1",
-            CtFaceCt::WaveL(Transverse::A),
-        );
-        let fan_s = face_d(
-            &sw,
-            &se,
-            vn1,
-            bn1,
-            "e_wsr1",
-            CtFaceCt::WaveR(Transverse::A),
-            "e_wsl1",
-            CtFaceCt::WaveL(Transverse::A),
-        );
-        let ux = hllc_edge(fan_n, fan_s);
-        // y-faces (normal p2): West SW->NW, East SE->NE.
-        let vn2 = ("e_vp2", CtCellCt::Vel(PlaneComp::P2));
-        let bn2 = ("e_bp2", CtCellCt::BCell(PlaneComp::P2));
-        let fan_w = face_d(
-            &sw,
-            &nw,
-            vn2,
-            bn2,
-            "e_wsr2",
-            CtFaceCt::WaveR(Transverse::B),
-            "e_wsl2",
-            CtFaceCt::WaveL(Transverse::B),
-        );
-        let fan_e = face_d(
-            &se,
-            &ne,
-            vn2,
-            bn2,
-            "e_wsr2",
-            CtFaceCt::WaveR(Transverse::B),
-            "e_wsl2",
-            CtFaceCt::WaveL(Transverse::B),
-        );
-        let uy = hllc_edge(fan_w, fan_e);
+        let ux = hllc_edge(diffusion(XNorth), diffusion(XSouth));
+        let uy = hllc_edge(diffusion(YWest), diffusion(YEast));
         // upwind transverse velocities (Eq. 29) for the advective part: alpha^+ carries West / South.
         let vx_w = avg2(vp1(&nw), vp1(&sw));
         let vx_e = avg2(vp1(&ne), vp1(&se));

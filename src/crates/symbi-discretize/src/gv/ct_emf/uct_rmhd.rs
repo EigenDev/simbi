@@ -11,7 +11,7 @@ use symbi_algebra::algebra::Numeric;
 
 use super::super::{Gv, IdealGas, MhdPrim, Prim, Tensor, gv_field_at, gv_register_field};
 use super::EmfFace::{XNorth, XSouth, YEast, YWest};
-use super::reconstruction::{edge_corner_offsets, edge_field, recon_cell_to_face};
+use super::reconstruction::{edge_corner_offsets, edge_field, normal_field, recon_cell_to_face};
 use super::{EmfFace, WaveSumChart, corner_advection};
 use crate::constrained_transport::fan::{residual, wave_sum};
 use crate::reconstruction::limited_slope;
@@ -89,40 +89,23 @@ pub(super) fn rmhd_edge_emf_uct_hlld_impl(
             limited_slope(q, theta)
         });
         let [bx_n, bx_s, by_w, by_e] = [XNorth, XSouth, YWest, YEast].map(field);
-        // the single div-free normal B at each face (the un-reconstructed staggered face value).
-        let bx_n_face = gv_field_at(cx, "e_bface_a", CtFaceCt::BFace(Transverse::A), ndim, &ne);
-        let bx_s_face = gv_field_at(cx, "e_bface_a", CtFaceCt::BFace(Transverse::A), ndim, &se);
-        let by_w_face = gv_field_at(cx, "e_bface_b", CtFaceCt::BFace(Transverse::B), ndim, &nw);
-        let by_e_face = gv_field_at(cx, "e_bface_b", CtFaceCt::BFace(Transverse::B), ndim, &ne);
-        let xn = || {
+        let corners = [ne.as_slice(), &nw, &se, &sw];
+        let normals = [XNorth, XSouth, YWest, YEast]
+            .map(|face| normal_field(cx, corners, ["e_bface_a", "e_bface_b"], face));
+        let transverse = |face: EmfFace| face.normal([by_w, by_e], [bx_s, bx_n]);
+        let states = |face: EmfFace| {
+            let [l, r] = face.cells(corners);
+            let (axis, normal, tangent) = face.normal((g1, pc1, pc2), (g2, pc2, pc1));
+            let bn = normals[face.idx()];
+            let [bl, br] = transverse(face);
             [
-                prim_face(&nw, g1, 1.0, pc1, bx_n_face, pc2, by_w),
-                prim_face(&ne, g1, -1.0, pc1, bx_n_face, pc2, by_e),
-            ]
-        };
-        let xs = || {
-            [
-                prim_face(&sw, g1, 1.0, pc1, bx_s_face, pc2, by_w),
-                prim_face(&se, g1, -1.0, pc1, bx_s_face, pc2, by_e),
-            ]
-        };
-        let yw = || {
-            [
-                prim_face(&sw, g2, 1.0, pc2, by_w_face, pc1, bx_s),
-                prim_face(&nw, g2, -1.0, pc2, by_w_face, pc1, bx_n),
-            ]
-        };
-        let ye = || {
-            [
-                prim_face(&se, g2, 1.0, pc2, by_e_face, pc1, bx_s),
-                prim_face(&ne, g2, -1.0, pc2, by_e_face, pc1, bx_n),
+                prim_face(l, axis, 1.0, normal, bn, tangent, bl),
+                prim_face(r, axis, -1.0, normal, bn, tangent, br),
             ]
         };
         let Some(chart) = chart else {
-            let [xn_l, xn_r] = xn();
-            let [xs_l, xs_r] = xs();
-            let [yw_l, yw_r] = yw();
-            let [ye_l, ye_r] = ye();
+            let [[xn_l, xn_r], [xs_l, xs_r], [yw_l, yw_r], [ye_l, ye_r]] =
+                [XNorth, XSouth, YWest, YEast].map(states);
             let dx = half
                 * (residual(&eos, &xn_l, &xn_r, pc1, pc2) + residual(&eos, &xs_l, &xs_r, pc1, pc2));
             let dy = half
@@ -146,32 +129,23 @@ pub(super) fn rmhd_edge_emf_uct_hlld_impl(
                 emf.node(),
             )];
         };
-        // the grid-g1-face riemann (world normal pc1) dissipates the transverse pc2 field. per-face:
-        // North (NW->NE) and South (SW->SE), each from reconstructed states (matching the gas flux);
-        // Phi_x = 1/2(Phi_N + Phi_S) (M&DZ Eq. 34 edge average). normal B = the staggered face value;
-        // transverse B = by_w / by_e.
-        let vf_xn = chart.face_vf(cx, EmfFace::XNorth, half);
-        let [xn_l, xn_r] = xn();
-        let st_xn = chart.face_states(cx, EmfFace::XNorth, &eos, &xn_l, &xn_r);
-        let vf_xs = chart.face_vf(cx, EmfFace::XSouth, half);
-        let [xs_l, xs_r] = xs();
-        let st_xs = chart.face_states(cx, EmfFace::XSouth, &eos, &xs_l, &xs_r);
-        let phi_x = avg2(
-            wave_sum(&st_xn, pc2, by_w, by_e, vf_xn),
-            wave_sum(&st_xs, pc2, by_w, by_e, vf_xs),
-        );
-        // the grid-g2-face riemann (world normal pc2) dissipates the transverse pc1 field. per-face:
-        // West (SW->NW) and East (SE->NE). normal B = the staggered face value; transverse B = bx_s / bx_n.
-        let vf_yw = chart.face_vf(cx, EmfFace::YWest, half);
-        let [yw_l, yw_r] = yw();
-        let st_yw = chart.face_states(cx, EmfFace::YWest, &eos, &yw_l, &yw_r);
-        let vf_ye = chart.face_vf(cx, EmfFace::YEast, half);
-        let [ye_l, ye_r] = ye();
-        let st_ye = chart.face_states(cx, EmfFace::YEast, &eos, &ye_l, &ye_r);
-        let phi_y = avg2(
-            wave_sum(&st_yw, pc1, bx_s, bx_n, vf_yw),
-            wave_sum(&st_ye, pc1, bx_s, bx_n, vf_ye),
-        );
+        // the metric and moving-interface speed belong to each face.
+        // combine the two wave sums only after both fans are resolved.
+        let mut pair = |faces: [EmfFace; 2]| {
+            let fans = faces.map(|face| {
+                let speed = chart.face_vf(cx, face, half);
+                let [left, right] = states(face);
+                let fan = chart.face_states(cx, face, &eos, &left, &right);
+                (face, speed, fan)
+            });
+            let [first, second] = fans.map(|(face, speed, fan)| {
+                let [bl, br] = transverse(face);
+                wave_sum(&fan, face.normal(pc2, pc1), bl, br, speed)
+            });
+            avg2(first, second)
+        };
+        let phi_x = pair([XNorth, XSouth]);
+        let phi_y = pair([YWest, YEast]);
         // advective velocities at the corner (2-cell averages straddling the edge). a curved chart
         // upgrades them to the transport velocity vtilde = alpha v - beta on each in-plane axis, and
         // densitizes the coordinate EMF to Etilde = sqrt(gamma)(corner) * E.

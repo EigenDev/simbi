@@ -259,8 +259,18 @@ impl EmfFace {
             EmfFace::YEast => (g2, 0),
         }
     }
-    /// the world component normal to the face.
-    fn normal(self, pc1: usize, pc2: usize) -> usize {
+    /// ordered cells on the low and high sides of a Riemann face.
+    fn cells<T: Copy>(self, [ne, nw, se, sw]: [T; 4]) -> [T; 2] {
+        match self {
+            Self::XNorth => [nw, ne],
+            Self::XSouth => [sw, se],
+            Self::YWest => [sw, nw],
+            Self::YEast => [se, ne],
+        }
+    }
+
+    /// select the plane component normal to the face.
+    fn normal<T>(self, pc1: T, pc2: T) -> T {
         match self {
             EmfFace::XNorth | EmfFace::XSouth => pc1,
             EmfFace::YWest | EmfFace::YEast => pc2,

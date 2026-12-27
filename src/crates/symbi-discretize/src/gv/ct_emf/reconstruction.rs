@@ -39,6 +39,19 @@ fn sample<'t>(
     center + Gv::from_f64(0.5 * sign) * jump
 }
 
+/// the high cell stores the face at its low boundary. both Riemann
+/// states use the same normal magnetic field from that staggered face.
+pub(super) fn normal_field<'t>(
+    cx: TraceCx<'t>,
+    corners: [&[i32]; 4],
+    [a, b]: [&str; 2],
+    face: EmfFace,
+) -> Gv<'t> {
+    let [_, high] = face.cells(corners);
+    let (key, side) = face.normal((a, Transverse::A), (b, Transverse::B));
+    gv_field_at(cx, key, CtFaceCt::BFace(side), high.len(), high)
+}
+
 /// extrapolate the staggered field transversely to the corner. each
 /// face selects its normal component, transverse axis and one-sided offset.
 pub(super) fn edge_field<'t>(
@@ -153,4 +166,27 @@ pub fn uct_master_emf_proof_kernel(swap: bool) -> KernelProgram {
             emf.node(),
         )]
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EmfFace::*, edge_corner_offsets};
+
+    #[test]
+    fn a_fan_straddles_its_face_in_every_sweep() {
+        for (ndim, g1, g2) in [(2, 0, 1), (3, 1, 2), (3, 2, 0), (3, 0, 1)] {
+            let corners = edge_corner_offsets(ndim, g1, g2);
+            for face in [XNorth, XSouth, YWest, YEast] {
+                let [low, high] = face.cells(corners.each_ref());
+                let (axis, offset) = face.grid(g1, g2);
+                let across = if axis == g1 { g2 } else { g1 };
+                let mut expected = vec![0; ndim];
+                expected[across] = offset as i32;
+                assert_eq!(high, &expected);
+                expected[axis] = -1;
+                assert_eq!(low, &expected);
+                assert_eq!(face.normal(g1, g2), axis);
+            }
+        }
+    }
 }

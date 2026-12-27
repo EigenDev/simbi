@@ -11,8 +11,11 @@ use crate::constrained_transport::emf::{uct_master_emf, weighted_average};
 use symbi_algebra::algebra::Numeric;
 
 use super::super::{Gv, PrimG, Tensor, gv_field_at, gv_register_field};
+use super::EmfFace;
 use super::EmfFace::{XNorth, XSouth, YEast, YWest};
-use super::reconstruction::{edge_bounds, edge_corner_offsets, edge_field, recon_cell_to_face};
+use super::reconstruction::{
+    edge_bounds, edge_corner_offsets, edge_field, normal_field, recon_cell_to_face,
+};
 use crate::constrained_transport::fan::{UctHlldFan, hlld_edge};
 use crate::reconstruction::limited_slope;
 use symbi_algebra::{FaceNormal, Normalized};
@@ -87,15 +90,6 @@ fn newtonian_edge_emf_uct_hlld_impl<E: UctHlldFan>(
         };
         let nhat_x = Normalized::axis(0);
         let nhat_y = Normalized::axis(1);
-        // per-face UCT-HLLD coefficients (a^L, d^L, d^R) from the reconstructed L/R states
-        // (eq:UCT_HLLD_ad via the regime's fan) — the EMF fan is identical to the gas flux's at
-        // the same reconstructed face state, which is the CT-consistency mignone & del zanna require.
-        // the coefficients pass through unclamped.
-        let hlld_face = |l: &[i32], r: &[i32], naxis: usize, nidx: usize, bn_face, nhat| {
-            let pl = face_prim(l, naxis, nidx, 1.0, bn_face);
-            let pr = face_prim(r, naxis, nidx, -1.0, bn_face);
-            E::coeffs(eos_scalar, &pl, &pr, nhat)
-        };
         // the transport velocity uses two-cell averages on opposite
         // faces. the dissipation uses reconstructed Riemann states.
         let vp1 = |o: &[i32]| gv_field_at(cx, "h_vp1", CtCellCt::Vel(PlaneComp::P1), ndim, o);
@@ -118,21 +112,21 @@ fn newtonian_edge_emf_uct_hlld_impl<E: UctHlldFan>(
             limited_slope(q, theta)
         });
         let [by_e, by_w, bx_n, bx_s] = [YEast, YWest, XNorth, XSouth].map(field);
-        // per-face coefficients at the 4 faces, combined to the edge: average on a (eq:dEW), max on d
-        // (paper-sanctioned "maximizing the diffusion terms"). the fan's normal B is the staggered face
-        // value (guideline 2, the un-reconstructed face field). x-faces (normal g1, prim comp 0).
-        let bn_n = gv_field_at(cx, "h_bface_a", CtFaceCt::BFace(Transverse::A), ndim, &ne);
-        let bn_s = gv_field_at(cx, "h_bface_a", CtFaceCt::BFace(Transverse::A), ndim, &se);
-        let fan_n = hlld_face(&nw, &ne, g1, 0, bn_n, &nhat_x);
-        let fan_s = hlld_face(&sw, &se, g1, 0, bn_s, &nhat_x);
-        let ux = hlld_edge(fan_n, fan_s);
-        // y-faces (normal g2, prim comp 1): West SW->NW, East SE->NE.
-        let bn_w = gv_field_at(cx, "h_bface_b", CtFaceCt::BFace(Transverse::B), ndim, &nw);
-        let bn_e = gv_field_at(cx, "h_bface_b", CtFaceCt::BFace(Transverse::B), ndim, &ne);
-        let fan_w = hlld_face(&sw, &nw, g2, 1, bn_w, &nhat_y);
-        let fan_e = hlld_face(&se, &ne, g2, 1, bn_e, &nhat_y);
-        let uy = hlld_edge(fan_w, fan_e);
-        // master composition (eq:emf2D), identical to UCT-HLL.
+        let corners = [ne.as_slice(), &nw, &se, &sw];
+        let normal = |face| normal_field(cx, corners, ["h_bface_a", "h_bface_b"], face);
+        let solve = |face: EmfFace, bn| {
+            let [l, r] = face.cells(corners);
+            let (axis, component, nhat) = face.normal((g1, 0, &nhat_x), (g2, 1, &nhat_y));
+            let pl = face_prim(l, axis, component, 1.0, bn);
+            let pr = face_prim(r, axis, component, -1.0, bn);
+            E::coeffs(eos_scalar, &pl, &pr, nhat)
+        };
+        let pair = |[a, b]: [EmfFace; 2]| {
+            let [ba, bb] = [a, b].map(normal);
+            hlld_edge(solve(a, ba), solve(b, bb))
+        };
+        let ux = pair([XNorth, XSouth]);
+        let uy = pair([YWest, YEast]);
         let emf = uct_master_emf([ux, uy], [vbar_x, vbar_y], [bx_s, bx_n], [by_w, by_e]);
         vec![KernelWrite::new(
             CtWireName::Emf.render(),
