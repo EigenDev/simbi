@@ -189,6 +189,9 @@ pub(crate) struct FusedCpuKernel {
 }
 
 impl RuntimeSource {
+    /// scalar inputs per target in the host interpreter's stack buffer.
+    pub const MAX_INPUTS: usize = 32;
+
     /// build from admitted user contributions, the witness the checked contribution door
     /// returns. `has_energy` comes from the attaching kernel-set's `RegimeSpec` (e.g.,
     /// `NEWTONIAN_SPEC.has_energy` / `ISO_NEWTONIAN_SPEC.has_energy`) — the set is the regime.
@@ -255,6 +258,11 @@ impl RuntimeSource {
     /// pass vacuously.
     pub fn fused_cpu_state(&self) -> Option<bool> {
         self.fused_cpu.get().map(|o| o.is_some())
+    }
+
+    /// standalone host kernel selection. an empty cache records no attempt.
+    pub fn standalone_cpu_state(&self) -> Option<bool> {
+        self.source_cpu.get().map(Option::is_some)
     }
 
     /// withhold the compiled standalone source kernel, so the host pass runs the per-cell

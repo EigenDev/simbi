@@ -14,9 +14,8 @@ use super::{
     policy_for, resolve_path, resolve_runtime_param, source_only_cpu_kernel,
 };
 
-/// route a runtime source for one SSP stage: host -> the per-cell IR interpreter, device -> the
-/// nvrtc-jit substrate kernel (a per-cell host scan on unified gpu memory thrashes via page faults
-/// — forbidden, so the device path runs the same DAG as a real on-device kernel). regime-generic.
+/// select the device kernel, standalone host kernel or per-cell host
+/// evaluator for one SSP stage. every route reads the stage input.
 pub fn dispatch_runtime_source<const D: usize, const DOF: usize, Mem, Sc>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
     rs: &RuntimeSource,
@@ -57,12 +56,13 @@ fn apply_runtime_source<const D: usize, const DOF: usize, Mem, Sc>(
     // still the stage input, consistent with rho/vel from `u_stage`. `None` on iso (no pressure slot);
     // an iso source can't reference `pre` (the carrier only binds it when has_energy).
     let pre_field = sim.fields.prim.pre_field();
-    let fields: Vec<String> = rs.eval.fields().map(|s| s.to_string()).collect();
-    // capture only the `Sync` sub-fields; `&rs` cannot be captured because `RuntimeSource` is
-    // `!Sync` (it transitively holds the IR `Graph`, which carries `proc_macro2::Span`/`Rc`
-    // provenance). the `SourceEvaluator`
-    // is graph-free (scalarized `LoweredFn`s only) and thread-safe, so the per-cell eval is sound.
-    let eval = &rs.eval;
+    // resolve each target once. parallel cells borrow the scalar kernels
+    // and parameters while the traced graphs stay with the driver.
+    let fields: Vec<_> = rs
+        .eval
+        .fields()
+        .map(|field| (field, rs.eval.kernel(field).expect("listed source target")))
+        .collect();
     let rs_params = &rs.params;
 
     // the pure-op + single-writer model (op/executor separation). each cell's op reads the
@@ -78,43 +78,15 @@ fn apply_runtime_source<const D: usize, const DOF: usize, Mem, Sc>(
         let vel: [f64; DOF] = std::array::from_fn(|k| (*u.mom[k].at(c)).to_f64() / rho);
         let pre = pre_field.map_or(0.0, |f| (*f.at(c)).to_f64());
         let x = sim.geom.expression_point(c);
-        for field in &fields {
-            let params = eval.params_for(field).expect("runtime source: params_for");
-            // build the param inputs by index into a stack buffer — no per-cell heap alloc on the
-            // JIT path. sources have a handful of params (rho, vel_k, pre, x_k, t, p_i); 32 is ample.
-            const MAX_PARAMS: usize = 32;
-            const MAX_OUT: usize = 8;
-            assert!(
-                params.len() <= MAX_PARAMS,
-                "runtime source: > {MAX_PARAMS} params"
-            );
-            let mut inbuf = [0.0f64; MAX_PARAMS];
-            for (i, p) in params.iter().enumerate() {
-                inbuf[i] = resolve_runtime_param::<D, DOF>(p, rho, &vel, pre, &x, t, rs_params);
+        for &(field, kernel) in &fields {
+            let mut input = [0.0; RuntimeSource::MAX_INPUTS];
+            let inputs = &mut input[..kernel.params().len()];
+            for (slot, param) in inputs.iter_mut().zip(kernel.params()) {
+                *slot = resolve_runtime_param::<D, DOF>(param, rho, &vel, pre, &x, t, rs_params);
             }
-            let inputs = &inbuf[..params.len()];
-
-            // compute the source contribution `out[0..n_out]`: the native JIT path when the field
-            // compiled (allocation-free), else the interpreter fallback (allocates; only when
-            // a node fell outside the JIT subset).
-            let mut out = [0.0f64; MAX_OUT];
-            let n_out = if let Some(jit) = eval.jit_components(field) {
-                for (k, cf) in jit.iter().enumerate() {
-                    cf.call(inputs, &mut out[k..k + 1]);
-                }
-                jit.len()
-            } else {
-                let values: Vec<(&str, f64)> = params
-                    .iter()
-                    .zip(inputs)
-                    .map(|(n, v)| (n.as_str(), *v))
-                    .collect();
-                let s = eval.eval(field, &values).expect("runtime source: eval");
-                out[..s.len()].copy_from_slice(&s);
-                s.len()
-            };
-
-            match field.as_str() {
+            let mut out = [0.0; 8];
+            let n_out = kernel.evaluate(inputs, &mut out);
+            match field {
                 "mom" => {
                     // the structural gate: a `mom` overlay emits either the spatial dim D
                     // components (an in-plane force on a 2.5D MHD grid where DOF=3 > D — the

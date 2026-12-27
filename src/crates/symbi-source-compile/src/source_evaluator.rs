@@ -1,41 +1,14 @@
 // =============================================================================
 // source_evaluator.rs
 //
-// `SourceEvaluator` — the runtime-usable artifact. takes a `SimulationLaws`
-// + dimension, pre-scalarizes each field's source kernel into one
-// `LoweredFn` per output component, and provides per-cell evaluation via
-// the Cpu interpreter (the same path the unit tests in `regime_spec` /
-// `source_spec` use).
-//
-// **what this layer is and isn't:**
-//   - is: the runtime evaluation hook an evolve loop calls per cell to get
-//     the source-term contribution at that cell. one cache-hit per cell;
-//     scalarize runs once per field at construction.
-//   - is: the symmetry between the data layer and the runtime layer
-//     made explicit — every component of every law / overlay produces
-//     an evaluatable `LoweredFn`, and there is exactly one path from spec
-//     data to runtime numbers.
-//   - isn'T: the GPU path. CUDA NVRTC compilation needs hardware (covered
-//     structurally by the emit tests). the CPU interpreter path
-//     here is the analogous workflow at `S = f64` — same `SourceProgram`
-//     graph, different lowering target.
-//   - isn'T: the substrate codegen-driver. AOT-baking spec compositions
-//     into the binary (extending `symbi-aot/build.rs`) is a separate
-//     layer that needs compile-time spec definitions.
+// scalarize each component once. named evaluation uses the CPU
+// interpreter. a positional call borrows the compiled field for a sweep
+// and uses the same input order with either native or interpreted code.
 //
 // usage:
-//   use symbi_hydro::{NEWTONIAN_SPEC, spherical_geometric_sources,
-//                     point_mass_gravity_sources, SimulationLaws,
-//                     SourceEvaluator};
-//
-//   let sim = SimulationLaws::new(&NEWTONIAN_SPEC)
-//       .with_geometric(spherical_geometric_sources(3))
-//       .with_gravity(point_mass_gravity_sources(3, true));
-//   let evaluator = SourceEvaluator::new(&sim, 3)?;
-//
-//   // in the evolve loop, per cell:
-//   let s_mom = evaluator.eval("mom", &cell_values)?;
-//   // s_mom is Vec<f64> of length 3, the total momentum-source contribution.
+//   let evaluator = SourceEvaluator::from_built(&admitted);
+//   let power = evaluator.kernel("nrg").unwrap();
+//   power.evaluate(&values, &mut out);
 // =============================================================================
 
 use std::collections::HashMap;
@@ -49,7 +22,7 @@ use crate::simulation_laws::SimulationLaws;
 /// scalar-field laws like `den`/`nrg`; D for `mom`; 3 for `mag`). param
 /// ordering is stable across components — the runtime fills the same
 /// `inputs` vec for every component evaluation.
-struct FieldKernel {
+pub struct FieldKernel {
     /// declared param names in the order `LoweredFn` expects them.
     /// callers pass values by name; the evaluator routes by position.
     params: Vec<String>,
@@ -66,6 +39,42 @@ struct FieldKernel {
 }
 
 impl FieldKernel {
+    /// input order shared by the native compiler and the scalar interpreter.
+    pub fn params(&self) -> &[String] {
+        &self.params
+    }
+
+    /// write one cell's components to the prefix of the output buffer.
+    /// inputs follow [Self::params]. the return value is the number written.
+    #[inline]
+    pub fn evaluate(&self, inputs: &[f64], output: &mut [f64]) -> usize {
+        assert_eq!(inputs.len(), self.params.len(), "source input count");
+        let out = &mut output[..self.components.len()];
+        match &self.jit {
+            Some(native) => {
+                for (component, slot) in native.iter().zip(out.iter_mut()) {
+                    component.call(inputs, std::slice::from_mut(slot));
+                }
+            }
+            None => {
+                for (component, slot) in self.components.iter().zip(out.iter_mut()) {
+                    *slot = Cpu.eval_elemental(component, inputs)[0];
+                }
+            }
+        }
+        out.len()
+    }
+
+    fn lower(field: &str, built: &crate::source_spec::SourceProgram) -> Self {
+        let components = built
+            .outputs()
+            .iter()
+            .enumerate()
+            .map(|(kk, &out)| scalarize(built.graph(), out, &format!("{field}_source_{kk}")))
+            .collect();
+        Self::build(built.params().to_vec(), components)
+    }
+
     /// build a field kernel from its per-component lowered fns, JIT-compiling each
     /// (the interpreter `components` stay as oracle/fallback). compilation happens
     /// once here at construction; the string->register resolution it does is what
@@ -122,19 +131,7 @@ impl SourceEvaluator {
         // entry means "no source-term computation for this field."
         for field_name in laws.fields_with_overlays() {
             if let Some(built) = laws.compose_source(field_name, d)? {
-                let components: Vec<LoweredFn> = built
-                    .outputs()
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &out)| {
-                        let name = format!("{}_source_{k}", field_name);
-                        scalarize(&built.graph(), out, &name)
-                    })
-                    .collect();
-                field_kernels.insert(
-                    field_name.to_string(),
-                    FieldKernel::build(built.params().to_vec(), components),
-                );
+                field_kernels.insert(field_name.to_string(), FieldKernel::lower(field_name, &built));
             }
         }
 
@@ -177,17 +174,8 @@ impl SourceEvaluator {
     fn lower(sources: &[(String, crate::source_spec::SourceProgram)]) -> Self {
         let mut field_kernels: HashMap<String, FieldKernel> = HashMap::new();
         for (field, built) in sources {
-            let components: Vec<LoweredFn> = built
-                .outputs()
-                .iter()
-                .enumerate()
-                .map(|(k, &out)| scalarize(&built.graph(), out, &format!("{field}_source_{k}")))
-                .collect();
             if field_kernels
-                .insert(
-                    field.clone(),
-                    FieldKernel::build(built.params().to_vec(), components),
-                )
+                .insert(field.clone(), FieldKernel::lower(field, built))
                 .is_some()
             {
                 panic!("SourceEvaluator: duplicate target field '{field}'");
@@ -227,11 +215,16 @@ impl SourceEvaluator {
         Some(out)
     }
 
+    /// resolve a target once before traversing its cells.
+    pub fn kernel(&self, field: &str) -> Option<&FieldKernel> {
+        self.field_kernels.get(field)
+    }
+
     /// the ordered list of param names this evaluator expects for `field`.
     /// callers use it to build the `values` slice. returns `None` for
     /// fields with no overlays.
     pub fn params_for(&self, field: &str) -> Option<&[String]> {
-        self.field_kernels.get(field).map(|k| k.params.as_slice())
+        self.kernel(field).map(FieldKernel::params)
     }
 
     /// the native-compiled per-component kernels for `field`, in `params_for` input order.
@@ -268,6 +261,26 @@ mod tests {
         rigid_body_penalty_sources, source_params,
     };
     use symbi_hydro::regime_spec::{ISO_NEWTONIAN_SPEC, NEWTONIAN_SPEC, law_params};
+
+    #[test]
+    fn positional_evaluation_preserves_input_and_component_order_on_both_paths() {
+        let source = crate::SourceProgram::trace(|cx| {
+            let velocity = cx.scalar("vel_0");
+            let density = cx.scalar("rho");
+            vec![density * velocity, density - velocity, velocity]
+        });
+        let mut field = FieldKernel::lower("mom", &source);
+        assert_eq!(field.params(), ["vel_0", "rho"]);
+        assert!(field.jit.is_some(), "the three components must compile");
+        let check = |field: &FieldKernel| {
+            let mut out = [13.0; 4];
+            assert_eq!(field.evaluate(&[-3.0, 2.0], &mut out), 3);
+            assert_eq!(out, [-6.0, 5.0, -3.0, 13.0]);
+        };
+        check(&field);
+        field.jit = None;
+        check(&field);
+    }
 
     #[test]
     fn evaluator_for_empty_overlays_has_no_fields() {
