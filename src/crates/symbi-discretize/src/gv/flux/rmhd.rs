@@ -16,7 +16,7 @@ use super::{
     KerrKS, Matrix, Metric, MhdPrim, Normalized, Pressure, Prim, Rmhd, RmhdGr, Spacetime,
     Spacing, SpatialMetric, Tensor, TileSpec, Valencia, cell_geometry_gv, gv_axis_face_at,
     gv_ungridded_slot, hlld_rmhd_gr_ortho, hlle_state_with_speeds, hlle_with_speeds,
-    plm_theta_from_stencil, plm_theta_gv, trace, with_ks_metric, write_face_field,
+    plm_theta_gv, trace, with_ks_metric, write_face_field,
 };
 
 /// trace the RMHD (relativistic MHD) face flux along sweep `dir` on an `ndim`-grid — the
@@ -327,7 +327,7 @@ pub fn rmhd_flux_gr_gv(
                 vp + q_at(off) * vr
             };
             let (w_l, w_r) =
-                plm_theta_from_stencil(stencil(-2), stencil(-1), stencil(0), stencil(1), theta_lim);
+                crate::reconstruction::plm([stencil(-2), stencil(-1), stencil(0), stencil(1)], theta_lim);
             let q_face = gamma[(0, 2)] / gamma[(2, 2)];
             let mut lv = left;
             let mut rv = right;

@@ -14,9 +14,11 @@ use super::super::{
     Gv, HlldStates, IdealGas, MhdPrim, Prim, Rmhd, SpatialMetric, Tensor, gv_field_at,
     gv_register_field, hlld_rmhd,
 };
-use super::reconstruction::{edge_corner_offsets, recon_cell_to_face, recon_face_to_edge};
+use super::EmfFace::{XNorth, XSouth, YEast, YWest};
+use super::reconstruction::{edge_corner_offsets, edge_field, recon_cell_to_face};
 use super::{EmfFace, WaveSumChart, corner_advection};
 use crate::constrained_transport::emf::{hlld_wave_sum_terms, uct_hll_coeffs};
+use crate::reconstruction::limited_slope;
 use symbi_algebra::{FaceNormal, Normalized};
 use symbi_hydro::quantity::{Density, Pressure};
 use symbi_ir::{
@@ -68,7 +70,7 @@ pub(super) fn rmhd_edge_emf_uct_hlld_impl(
         let prim_face =
             |base: &[i32], naxis: usize, sign: f64, n_phys: usize, bn, t_phys: usize, bt| {
                 let r = |key: &str, rt: CtCellCt| {
-                    recon_cell_to_face(cx, ndim, theta, key, rt, base, naxis, sign)
+                    recon_cell_to_face(cx, theta, key, rt, base, naxis, sign)
                 };
                 let rho = r("e_rho", CtCellCt::Rho);
                 let pre = r("e_pre", CtCellCt::Pre);
@@ -88,46 +90,10 @@ pub(super) fn rmhd_edge_emf_uct_hlld_impl(
                 )
             };
         // staggered face B reconstructed to the edge — the dissipated transverse fields in the wave-sum.
-        let bx_n = recon_face_to_edge(
-            cx,
-            ndim,
-            theta,
-            "e_bface_a",
-            CtFaceCt::BFace(Transverse::A),
-            &ne,
-            g2,
-            -1.0,
-        );
-        let bx_s = recon_face_to_edge(
-            cx,
-            ndim,
-            theta,
-            "e_bface_a",
-            CtFaceCt::BFace(Transverse::A),
-            &se,
-            g2,
-            1.0,
-        );
-        let by_w = recon_face_to_edge(
-            cx,
-            ndim,
-            theta,
-            "e_bface_b",
-            CtFaceCt::BFace(Transverse::B),
-            &nw,
-            g1,
-            1.0,
-        );
-        let by_e = recon_face_to_edge(
-            cx,
-            ndim,
-            theta,
-            "e_bface_b",
-            CtFaceCt::BFace(Transverse::B),
-            &ne,
-            g1,
-            -1.0,
-        );
+        let field = edge_field(cx, ndim, [g1, g2], ["e_bface_a", "e_bface_b"], |q| {
+            limited_slope(q, theta)
+        });
+        let [bx_n, bx_s, by_w, by_e] = [XNorth, XSouth, YWest, YEast].map(field);
         // the single div-free normal B at each face (the un-reconstructed staggered face value).
         let bx_n_face = gv_field_at(cx, "e_bface_a", CtFaceCt::BFace(Transverse::A), ndim, &ne);
         let bx_s_face = gv_field_at(cx, "e_bface_a", CtFaceCt::BFace(Transverse::A), ndim, &se);

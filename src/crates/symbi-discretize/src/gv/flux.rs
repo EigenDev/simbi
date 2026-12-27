@@ -201,8 +201,8 @@ fn balanced_pressure_pair<'t>(
             anchor, &pre, &rho, &phi_c, &phi_f, weight,
         );
         let limit = |d: &[_]| match recon {
-            Recon::Plm => crate::gv::plm_theta_from_stencil(d[0], d[1], d[2], d[3], theta),
-            Recon::Ppm => crate::gv::ppm_from_stencil(d[0], d[1], d[2], d[3], d[4], d[5]),
+            Recon::Plm => crate::reconstruction::plm([d[0], d[1], d[2], d[3]], theta),
+            Recon::Ppm => crate::reconstruction::ppm([d[0], d[1], d[2], d[3], d[4], d[5]]),
         };
         let eq = LocalEquilibrium::faded(rho[anchor], pre[anchor], phi_c[anchor], rise);
         let pair = limit(&d);

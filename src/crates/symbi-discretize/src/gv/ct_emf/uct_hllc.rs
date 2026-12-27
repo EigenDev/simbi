@@ -12,8 +12,10 @@ use symbi_algebra::algebra::Numeric;
 use symbi_carrier::Scalar;
 
 use super::super::{Gv, gv_field_at, gv_register_field};
-use super::reconstruction::recon_face_to_edge;
+use super::EmfFace::{XNorth, XSouth, YEast, YWest};
+use super::reconstruction::edge_field;
 use super::uct_hllc_coeffs;
+use crate::reconstruction::limited_slope;
 use symbi_ir::{
     CtCellCt, CtEdgeCt, CtFaceCt, CtWireName, KernelProgram, KernelWrite, PlaneComp, Transverse,
     trace_kernel,
@@ -203,46 +205,10 @@ pub fn nmhd_edge_emf_uct_hllc_gv(ndim: usize, g1: usize, g2: usize) -> KernelPro
         let vbar_y = weighted_average(apy, vy_s, amy, vy_n);
         // staggered face B PLM-reconstructed a half-cell to the edge (M&DZ transverse reconstruction).
         let theta = cx.scalar("theta");
-        let by_e = recon_face_to_edge(
-            cx,
-            ndim,
-            theta,
-            "e_bface_b",
-            CtFaceCt::BFace(Transverse::B),
-            &zero,
-            g1,
-            -1.0,
-        );
-        let by_w = recon_face_to_edge(
-            cx,
-            ndim,
-            theta,
-            "e_bface_b",
-            CtFaceCt::BFace(Transverse::B),
-            &nw,
-            g1,
-            1.0,
-        );
-        let bx_n = recon_face_to_edge(
-            cx,
-            ndim,
-            theta,
-            "e_bface_a",
-            CtFaceCt::BFace(Transverse::A),
-            &zero,
-            g2,
-            -1.0,
-        );
-        let bx_s = recon_face_to_edge(
-            cx,
-            ndim,
-            theta,
-            "e_bface_a",
-            CtFaceCt::BFace(Transverse::A),
-            &se,
-            g2,
-            1.0,
-        );
+        let field = edge_field(cx, ndim, [g1, g2], ["e_bface_a", "e_bface_b"], |q| {
+            limited_slope(q, theta)
+        });
+        let [by_e, by_w, bx_n, bx_s] = [YEast, YWest, XNorth, XSouth].map(field);
         let emf = uct_master_emf([ux, uy], [vbar_x, vbar_y], [bx_s, bx_n], [by_w, by_e]);
         vec![KernelWrite::new(
             CtWireName::Emf.render(),

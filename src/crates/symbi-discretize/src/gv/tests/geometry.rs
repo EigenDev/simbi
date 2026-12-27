@@ -208,7 +208,7 @@ fn ppm_ep_interfaces_are_fourth_order_on_smooth_averages() {
         for kk in 0..n {
             let xc = (kk as f64 + 0.5) * h;
             let v: Vec<f64> = (-2..=2).map(|o| avg(xc + o as f64 * h, h)).collect();
-            let (a_l, a_r) = super::super::ppm_cell_interfaces_ep(v[0], v[1], v[2], v[3], v[4]);
+            let (a_l, a_r) = crate::reconstruction::ppm_cell_interfaces_ep(v[0], v[1], v[2], v[3], v[4]);
             worst = worst
                 .max((a_l - (tau * (xc - h / 2.0)).sin()).abs())
                 .max((a_r - (tau * (xc + h / 2.0)).sin()).abs());

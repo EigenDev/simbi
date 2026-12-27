@@ -7,77 +7,72 @@
 //   use crate::gv::uct_master_emf_proof_kernel;
 // =============================================================================
 
-use symbi_algebra::algebra::Numeric;
-use symbi_carrier::Scalar;
-
-use super::super::{Gv, TraceCx, gv_field_at, minmod3, van_leer};
+use super::super::{Gv, TraceCx, gv_field_at};
+use super::EmfFace;
 use crate::constrained_transport::emf::{UctDir, uct_master_emf};
+use crate::reconstruction::limited_slope;
+use symbi_algebra::Numeric;
 use symbi_ir::{
-    CtCellCt, CtEdgeCt, CtFaceCt, CtWireName, KernelProgram, KernelWrite, trace_kernel,
+    CtCellCt, CtEdgeCt, CtFaceCt, CtWireName, FieldBind, KernelProgram, KernelWrite, Transverse,
+    trace_kernel,
 };
 
-/// PLM-reconstruct a staggered face field a half-cell to the edge (M&DZ: the staggered transverse
-/// field reconstructed from the adjacent interface — the 2nd-order piece that preserves smooth fields,
-/// verified on the field-loop test). `base` the face offset; `axis` the reconstruction direction (the
-/// face's transverse: x for B_y on y-faces, y for B_x on x-faces); `sign` = +1 reconstructs +1/2
-/// toward the edge from the lower face, -1 reconstructs -1/2 from the upper. minmod-theta slope;
-/// needs the 2nd transverse neighbor, hence bface's +-2 transverse halo.
-pub(super) fn recon_face_to_edge<'t>(
+/// gather a three-point stencil in center-first trace order. both cell
+/// and staggered face samples extrapolate one half-width toward the target.
+fn sample<'t>(
+    cx: TraceCx<'t>,
+    key: &str,
+    role: impl Copy + Into<FieldBind>,
+    base: &[i32],
+    axis: usize,
+    sign: f64,
+    slope: impl FnOnce([Gv<'t>; 3]) -> Gv<'t>,
+) -> Gv<'t> {
+    let at = |offset: &[i32]| gv_field_at(cx, key, role, base.len(), offset);
+    let center = at(base);
+    let mut neighbor = base.to_vec();
+    neighbor[axis] -= 1;
+    let left = at(&neighbor);
+    neighbor[axis] += 2;
+    let right = at(&neighbor);
+    let jump = slope([left, center, right]);
+    center + Gv::from_f64(0.5 * sign) * jump
+}
+
+/// extrapolate the staggered field transversely to the corner. each
+/// face selects its normal component, transverse axis and one-sided offset.
+pub(super) fn edge_field<'t>(
     cx: TraceCx<'t>,
     ndim: usize,
+    [g1, g2]: [usize; 2],
+    [a, b]: [&'static str; 2],
+    slope: impl Fn([Gv<'t>; 3]) -> Gv<'t>,
+) -> impl Fn(EmfFace) -> Gv<'t> {
+    move |face| {
+        let (normal, offset) = face.grid(g1, g2);
+        let (name, side, across) = if normal == g1 {
+            (a, Transverse::A, g2)
+        } else {
+            (b, Transverse::B, g1)
+        };
+        let mut base = vec![0; ndim];
+        base[across] = offset as i32;
+        let sign = if offset == 0 { -1. } else { 1. };
+        sample(cx, name, CtFaceCt::BFace(side), &base, across, sign, &slope)
+    }
+}
+
+/// reconstruct one cell toward a face with the gas PLM limiter.
+pub(super) fn recon_cell_to_face<'t>(
+    cx: TraceCx<'t>,
     theta: Gv<'t>,
     key: &str,
-    rt: CtFaceCt,
+    role: CtCellCt,
     base: &[i32],
     axis: usize,
     sign: f64,
 ) -> Gv<'t> {
-    let half = Gv::from_f64(0.5);
-    let off = |d: i32| -> Vec<i32> {
-        let mut o = base.to_vec();
-        o[axis] += d;
-        o
-    };
-    let q0 = gv_field_at(cx, key, rt, ndim, base);
-    let qm = gv_field_at(cx, key, rt, ndim, &off(-1));
-    let qp = gv_field_at(cx, key, rt, ndim, &off(1));
-    let a = q0 - qm;
-    let b = qp - q0;
-    let mm = minmod3(a * theta, half * (a + b), b * theta);
-    let slope = Gv::select(theta.cmp_lt(Gv::ZERO), van_leer(a, b), mm);
-    q0 + Gv::from_f64(0.5 * sign) * slope
-}
-
-/// PLM reconstruction of a cell field to one side of a face along `naxis` — identical to the gas
-/// flux's plm_theta_gv (same theta, same limiter: theta<0 selects van leer). the edge-EMF fan is
-/// fed the same reconstructed L/R face states the 1D gas riemann solves (Eq. 29 + the per-face
-/// riemann input); feeding it cell-centered values instead makes the EMF fan inconsistent with the
-/// flux at sharp reconstruction, which is the OT/field-loop checkerboard. L uses sign +1
-/// (reconstruct toward the +naxis face), R uses -1.
-pub(super) fn recon_cell_to_face<'t>(
-    cx: TraceCx<'t>,
-    ndim: usize,
-    theta: Gv<'t>,
-    key: &str,
-    rt: CtCellCt,
-    base: &[i32],
-    naxis: usize,
-    sign: f64,
-) -> Gv<'t> {
-    let half = Gv::from_f64(0.5);
-    let off = |d: i32| -> Vec<i32> {
-        let mut o = base.to_vec();
-        o[naxis] += d;
-        o
-    };
-    let q0 = gv_field_at(cx, key, rt, ndim, base);
-    let qm = gv_field_at(cx, key, rt, ndim, &off(-1));
-    let qp = gv_field_at(cx, key, rt, ndim, &off(1));
-    let a = q0 - qm;
-    let b = qp - q0;
-    let mm = minmod3(a * theta, half * (a + b), b * theta);
-    let slope = Gv::select(theta.cmp_lt(Gv::ZERO), van_leer(a, b), mm);
-    q0 + Gv::from_f64(0.5 * sign) * slope
+    sample(cx, key, role, base, axis, sign, |q| limited_slope(q, theta))
 }
 
 /// the four cell offsets around a (g1, g2) edge corner, in [NE, NW, SE, SW] order: NE is the home

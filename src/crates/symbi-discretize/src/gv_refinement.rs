@@ -101,17 +101,7 @@ impl ProlongOrder {
 // branches rewritten as cmp/select — same value at f64, traceable at Gv)
 // =============================================================================
 
-/// van leer (harmonic) limited slope: `2*dl*dr/(dl+dr)` when the one-sided
-/// differences share a strict sign, zero otherwise. the denominator is guarded
-/// before the select (Gv evaluates both arms; a same-signed pair has a nonzero
-/// sum, so the guard only replaces the discarded arm).
-fn van_leer<S: Scalar>(dl: S, dr: S) -> S {
-    let prod = dl * dr;
-    let pos = prod.cmp_gt(S::ZERO);
-    let denom = S::select(pos, dl + dr, S::ONE);
-    let two = S::ONE + S::ONE;
-    S::select(pos, two * prod / denom, S::ZERO)
-}
+use crate::reconstruction::van_leer;
 
 /// the 1d plm prolongation sample: the parent's limited linear profile
 /// evaluated at the sub-cell position `frac` in [-1/2, 1/2).
@@ -126,7 +116,7 @@ fn plm_interp<S: Scalar>(vm: S, vc: S, vp: S, frac: S) -> S {
 /// antiderivative difference times `ratio` — so the children average back to
 /// the parent exactly (conservation by construction).
 fn ppm_interp<S: Scalar>(vm2: S, vm1: S, vc: S, vp1: S, vp2: S, xi_lo: S, xi_hi: S, ratio: S) -> S {
-    let (a_l, a_r) = super::gv::ppm_cell_interfaces(vm2, vm1, vc, vp1, vp2);
+    let (a_l, a_r) = crate::reconstruction::ppm_cell_interfaces(vm2, vm1, vc, vp1, vp2);
     let two = S::ONE + S::ONE;
     let half = S::ONE / two;
     let three = S::THREE;

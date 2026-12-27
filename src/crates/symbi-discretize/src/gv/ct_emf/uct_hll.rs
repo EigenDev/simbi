@@ -12,10 +12,11 @@ use symbi_algebra::algebra::Numeric;
 
 use super::super::{
     Coords, Gv, Spacetime, Spacing, Tensor, gv_axis_face_at, gv_field_at, gv_register_field,
-    minmod3,
 };
-use super::reconstruction::recon_face_to_edge;
+use super::EmfFace::{XNorth, XSouth, YEast, YWest};
+use super::reconstruction::edge_field;
 use super::{corner_advection, gr_adm_at, gr_ct_plane, gr_plane_pos};
+use crate::reconstruction::{hll_slope, limited_slope};
 use symbi_ir::{
     CtCellCt, CtEdgeCt, CtFaceCt, CtWireName, KernelProgram, KernelWrite, PlaneComp, Transverse,
     trace_kernel,
@@ -40,7 +41,6 @@ pub fn rmhd_edge_emf_uct_gv(ndim: usize, g1: usize, g2: usize) -> KernelProgram 
             o
         };
         let zero = vec![0i32; ndim];
-        let half = Gv::from_f64(0.5);
         let zero_g = Gv::ZERO;
         // edge signal speeds: max over the 4 surrounding cells (maximal-diffusion edge reconstruction).
         let max4 = |key: &str, path: CtFaceCt| {
@@ -71,46 +71,10 @@ pub fn rmhd_edge_emf_uct_gv(ndim: usize, g1: usize, g2: usize) -> KernelProgram 
         // one-sided minmod-theta extrapolation: +1/2 toward the edge from the lower face, -1/2 from the
         // upper. needs the 2nd transverse neighbor -> bface allocated with +-2 transverse halo.
         let theta = cx.scalar("theta");
-        let recon = |key: &str, rt: CtFaceCt, base: &[i32], axis: usize, sign: f64| {
-            let off = |d: i32| -> Vec<i32> {
-                let mut o = base.to_vec();
-                o[axis] += d;
-                o
-            };
-            let q0 = gv_field_at(cx, key, rt, ndim, base);
-            let qm = gv_field_at(cx, key, rt, ndim, &off(-1));
-            let qp = gv_field_at(cx, key, rt, ndim, &off(1));
-            let slope = minmod3((q0 - qm) * theta, half * (qp - qm), (qp - q0) * theta);
-            q0 + Gv::from_f64(0.5 * sign) * slope
-        };
-        let by_e = recon(
-            "edge_bface_b",
-            CtFaceCt::BFace(Transverse::B),
-            &zero,
-            g1,
-            -1.0,
-        ); // B_y[i,j],   recon -1/2 in x
-        let by_w = recon(
-            "edge_bface_b",
-            CtFaceCt::BFace(Transverse::B),
-            &cm(&[g1]),
-            g1,
-            1.0,
-        ); // B_y[i-1,j], recon +1/2 in x
-        let bx_n = recon(
-            "edge_bface_a",
-            CtFaceCt::BFace(Transverse::A),
-            &zero,
-            g2,
-            -1.0,
-        ); // B_x[i,j],   recon -1/2 in y
-        let bx_s = recon(
-            "edge_bface_a",
-            CtFaceCt::BFace(Transverse::A),
-            &cm(&[g2]),
-            g2,
-            1.0,
-        ); // B_x[i,j-1], recon +1/2 in y
+        let field = edge_field(cx, ndim, [g1, g2], ["edge_bface_a", "edge_bface_b"], |q| {
+            hll_slope(q, theta)
+        });
+        let [by_e, by_w, bx_n, bx_s] = [YEast, YWest, XNorth, XSouth].map(field);
         let adv = corner_advection(
             cx,
             ndim,
@@ -212,46 +176,10 @@ pub fn rmhd_edge_emf_uct_gr_gv(
         let vtilde_r = alpha_c * vbar_x - beta_c[pc1];
         let vtilde_th = alpha_c * vbar_y - beta_c[pc2];
         let theta = cx.scalar("theta");
-        let recon = |key: &str, rt: CtFaceCt, base: &[i32], axis: usize, sign: f64| {
-            let off = |d: i32| -> Vec<i32> {
-                let mut o = base.to_vec();
-                o[axis] += d;
-                o
-            };
-            let q0 = gv_field_at(cx, key, rt, ndim, base);
-            let qm = gv_field_at(cx, key, rt, ndim, &off(-1));
-            let qp = gv_field_at(cx, key, rt, ndim, &off(1));
-            let slope = minmod3((q0 - qm) * theta, half * (qp - qm), (qp - q0) * theta);
-            q0 + Gv::from_f64(0.5 * sign) * slope
-        };
-        let by_e = recon(
-            "edge_bface_b",
-            CtFaceCt::BFace(Transverse::B),
-            &zero,
-            g1,
-            -1.0,
-        );
-        let by_w = recon(
-            "edge_bface_b",
-            CtFaceCt::BFace(Transverse::B),
-            &cm(&[g1]),
-            g1,
-            1.0,
-        );
-        let bx_n = recon(
-            "edge_bface_a",
-            CtFaceCt::BFace(Transverse::A),
-            &zero,
-            g2,
-            -1.0,
-        );
-        let bx_s = recon(
-            "edge_bface_a",
-            CtFaceCt::BFace(Transverse::A),
-            &cm(&[g2]),
-            g2,
-            1.0,
-        );
+        let field = edge_field(cx, ndim, [g1, g2], ["edge_bface_a", "edge_bface_b"], |q| {
+            hll_slope(q, theta)
+        });
+        let [by_e, by_w, bx_n, bx_s] = [YEast, YWest, XNorth, XSouth].map(field);
         // the physical master EMF with transport velocities, densitized at the corner -> Etilde_phi.
         let emf_phys = uct_master_emf([ux, uy], [vtilde_r, vtilde_th], [bx_s, bx_n], [by_w, by_e]);
         let emf = sqrtg_c * emf_phys;
@@ -343,46 +271,10 @@ pub fn rmhd_edge_emf_uct_gr_3d_gv(
         let vtilde_r = alpha_c * vbar_x - beta_c[g1];
         let vtilde_th = alpha_c * vbar_y - beta_c[g2];
         let theta = cx.scalar("theta");
-        let by_e = recon_face_to_edge(
-            cx,
-            ndim,
-            theta,
-            "edge_bface_b",
-            CtFaceCt::BFace(Transverse::B),
-            &zero,
-            g1,
-            -1.0,
-        );
-        let by_w = recon_face_to_edge(
-            cx,
-            ndim,
-            theta,
-            "edge_bface_b",
-            CtFaceCt::BFace(Transverse::B),
-            &cm(&[g1]),
-            g1,
-            1.0,
-        );
-        let bx_n = recon_face_to_edge(
-            cx,
-            ndim,
-            theta,
-            "edge_bface_a",
-            CtFaceCt::BFace(Transverse::A),
-            &zero,
-            g2,
-            -1.0,
-        );
-        let bx_s = recon_face_to_edge(
-            cx,
-            ndim,
-            theta,
-            "edge_bface_a",
-            CtFaceCt::BFace(Transverse::A),
-            &cm(&[g2]),
-            g2,
-            1.0,
-        );
+        let field = edge_field(cx, ndim, [g1, g2], ["edge_bface_a", "edge_bface_b"], |q| {
+            limited_slope(q, theta)
+        });
+        let [by_e, by_w, bx_n, bx_s] = [YEast, YWest, XNorth, XSouth].map(field);
         let emf_phys = uct_master_emf([ux, uy], [vtilde_r, vtilde_th], [bx_s, bx_n], [by_w, by_e]);
         let emf = sqrtg_c * emf_phys;
         vec![KernelWrite::new(

@@ -20,13 +20,9 @@ mod fields;
 pub(crate) use fields::{gv_load_at, ct_field, ct_field_at, gv_field_at};
 
 mod reconstruction;
-pub(crate) use reconstruction::{
-    iso_cs2_gv, plm_theta_from_stencil, ppm_cell_interfaces, ppm_from_stencil, gv_eos, recon_gv,
-};
+pub(crate) use reconstruction::{iso_cs2_gv, gv_eos, recon_gv};
 use fields::{gv_lattice_source, gv_register_field, guard_denominator};
-use reconstruction::{minmod3, van_leer, plm_theta_gv};
-#[cfg(test)]
-use reconstruction::ppm_cell_interfaces_ep;
+use reconstruction::plm_theta_gv;
 
 use symbi_algebra::Tensor;
 

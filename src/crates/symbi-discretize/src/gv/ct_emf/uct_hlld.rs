@@ -11,8 +11,10 @@ use crate::constrained_transport::emf::{UctDir, uct_master_emf, weighted_average
 use symbi_algebra::algebra::Numeric;
 
 use super::super::{Gv, PrimG, Tensor, gv_field_at, gv_register_field};
+use super::EmfFace::{XNorth, XSouth, YEast, YWest};
 use super::UctHlldFan;
-use super::reconstruction::{edge_corner_offsets, recon_cell_to_face, recon_face_to_edge};
+use super::reconstruction::{edge_corner_offsets, edge_field, recon_cell_to_face};
+use crate::reconstruction::limited_slope;
 use symbi_algebra::{FaceNormal, Normalized};
 use symbi_hydro::energy::{Adiabatic, IsoModel};
 use symbi_hydro::mhd_state::MhdPrimG;
@@ -57,7 +59,7 @@ fn newtonian_edge_emf_uct_hlld_impl<E: UctHlldFan>(
         // checkerboard).
         let theta = cx.scalar("theta");
         let recon_cell = |key: &str, rt: CtCellCt, base: &[i32], naxis: usize, sign: f64| {
-            recon_cell_to_face(cx, ndim, theta, key, rt, base, naxis, sign)
+            recon_cell_to_face(cx, theta, key, rt, base, naxis, sign)
         };
         // reconstruct the 8-component MHD prim to one side of a face; override the normal B with the
         // staggered face value (M&DZ guideline 2, identical to nmhd_reconstruct). the coefficients read
@@ -130,46 +132,10 @@ fn newtonian_edge_emf_uct_hlld_impl<E: UctHlldFan>(
         let vbar_y = weighted_average(apy, vy_s, amy, vy_n);
         // staggered face B reconstructed to the edge (R+/-; theta=0 => identity = zeroth order). these are the
         // dissipated transverse fields in the master composition (Eq. 16).
-        let by_e = recon_face_to_edge(
-            cx,
-            ndim,
-            theta,
-            "h_bface_b",
-            CtFaceCt::BFace(Transverse::B),
-            &ne,
-            g1,
-            -1.0,
-        );
-        let by_w = recon_face_to_edge(
-            cx,
-            ndim,
-            theta,
-            "h_bface_b",
-            CtFaceCt::BFace(Transverse::B),
-            &nw,
-            g1,
-            1.0,
-        );
-        let bx_n = recon_face_to_edge(
-            cx,
-            ndim,
-            theta,
-            "h_bface_a",
-            CtFaceCt::BFace(Transverse::A),
-            &ne,
-            g2,
-            -1.0,
-        );
-        let bx_s = recon_face_to_edge(
-            cx,
-            ndim,
-            theta,
-            "h_bface_a",
-            CtFaceCt::BFace(Transverse::A),
-            &se,
-            g2,
-            1.0,
-        );
+        let field = edge_field(cx, ndim, [g1, g2], ["h_bface_a", "h_bface_b"], |q| {
+            limited_slope(q, theta)
+        });
+        let [by_e, by_w, bx_n, bx_s] = [YEast, YWest, XNorth, XSouth].map(field);
         // per-face coefficients at the 4 faces, combined to the edge: average on a (eq:dEW), max on d
         // (paper-sanctioned "maximizing the diffusion terms"). the fan's normal B is the staggered face
         // value (guideline 2, the un-reconstructed face field). x-faces (normal g1, prim comp 0).

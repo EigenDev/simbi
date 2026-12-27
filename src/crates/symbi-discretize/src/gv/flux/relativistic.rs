@@ -16,7 +16,7 @@ use super::{
     SchwarzschildKS, SchwarzschildKSCartesian, SchwarzschildKSCylindrical, Spacetime, Spacing,
     SpatialMetric, Tensor, Valencia, euler_flux_writes, euler_hlle_flux_gv, euler_reconstruct,
     gv_axis_face_at, gv_cell_midpoints, gv_ungridded_slot, hlle_with_speeds,
-    plm_theta_from_stencil, trace_kernel, with_ks_metric,
+    trace_kernel, with_ks_metric,
 };
 
 /// the RHD (special-relativistic euler) face flux — `euler_hlle_flux_gv` at the `Rhd`
@@ -160,7 +160,7 @@ where
                 vp + q_at(off) * vr
             };
             let (w_l, w_r) =
-                plm_theta_from_stencil(stencil(-2), stencil(-1), stencil(0), stencil(1), theta_lim);
+                crate::reconstruction::plm([stencil(-2), stencil(-1), stencil(0), stencil(1)], theta_lim);
             // back to v^phi with the face coefficient — the same matrices the riemann states lower
             // with, so the face cancellation is exact to roundoff.
             let q_face = gamma[(0, 2)] / gamma[(2, 2)];

@@ -36,6 +36,7 @@ pub mod ibm;
 pub mod kernel_slug;
 pub mod lattice;
 pub mod magnetic_slip_ct;
+pub mod reconstruction;
 pub mod velocity_layout;
 
 pub use coords::{Coords, EosArm, Recon, Spacetime, Spacing};

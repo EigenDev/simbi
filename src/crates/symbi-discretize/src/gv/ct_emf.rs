@@ -231,7 +231,7 @@ fn corner_advection<'t>(
             let center = gv_field_at(cx, key, role, ndim, base);
             let face = |axis, side| {
                 let sign = if side == 0 { 1.0 } else { -1.0 };
-                recon_cell_to_face(cx, ndim, theta, key, role, base, axis, sign)
+                recon_cell_to_face(cx, theta, key, role, base, axis, sign)
             };
             center + ((face(g1, ii) - center) + (face(g2, jj) - center))
         };
