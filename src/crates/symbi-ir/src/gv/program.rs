@@ -293,6 +293,10 @@ pub enum FusionError {
     /// fused launch over shared storage leaves the version that read sees to the schedule, so
     /// the pair runs as two launches or reads a separate copy.
     InPlaceNeighborRead { field: String },
+    /// a shared parameter has different roles or tensor types.
+    ParameterConflict { key: String },
+    /// independent destinations need distinct output keys in the merged manifest.
+    OutputKeyConflict { key: String },
     /// the splice pass returned an error. carries the inner reason.
     Splice(String),
 }
@@ -325,6 +329,12 @@ impl std::fmt::Display for FusionError {
             }
             FusionError::InPlaceNeighborRead { field } => {
                 write!(f, "fuse: one kernel updates `{field}` in place and the other reads a neighboring cell of it")
+            }
+            FusionError::ParameterConflict { key } => {
+                write!(f, "fuse: incompatible parameter roles or types for `{key}`")
+            }
+            FusionError::OutputKeyConflict { key } => {
+                write!(f, "fuse: two outputs use the manifest key `{key}`")
             }
             FusionError::Splice(e) => write!(f, "fuse: splice failed: {e}"),
         }

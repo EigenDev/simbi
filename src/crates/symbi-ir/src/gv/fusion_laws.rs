@@ -562,3 +562,34 @@ fn in_place_flux_fusion_checks_the_active_sweeps_neighbor_reads() {
         }
     }
 }
+
+#[test]
+fn independent_writes_with_a_shared_output_key_decline_fusion() {
+    let g = interior_grade();
+    let (ka, wa) = doubler("u", "p.density", "out", "p.mass", g.clone());
+    let (kb, wb) = doubler("v", "p.pressure", "out", "p.energy", g);
+    let result = try_fuse(KernelProgram::new(ka, wa), KernelProgram::new(kb, wb));
+    assert!(matches!(result, Err(FusionError::OutputKeyConflict { key }) if key == "out"));
+}
+
+#[test]
+fn a_shared_name_cannot_be_a_field_and_a_scalar_in_one_launch() {
+    let g = interior_grade();
+    let (ka, wa) = doubler("shared", "p.density", "mass", "p.mass", g.clone());
+    let (kb, root) = trace_with(g, |cx: TraceCx| cx.scalar("shared").node());
+    let field = KernelProgram::new(ka, wa);
+    let scalar = KernelProgram::new(kb, vec![KernelWrite::new("work", "p.work", root)]);
+    for result in [try_fuse(field.clone(), scalar.clone()), try_fuse(scalar, field)] {
+        assert!(matches!(result, Err(FusionError::ParameterConflict { key }) if key == "shared"));
+    }
+}
+
+#[test]
+fn shared_scalar_parameters_keep_their_element_type() {
+    let g = interior_grade();
+    let (ka, root_a) = trace_with(g.clone(), |cx: TraceCx| cx.scalar("rate").node());
+    let (kb, root_b) = trace_with(g, |cx: TraceCx| cx.with_trace(|trace| trace.scalar_int("rate")));
+    let a = KernelProgram::new(ka, vec![KernelWrite::new("a", "p.a", root_a)]);
+    let b = KernelProgram::new(kb, vec![KernelWrite::new("b", "p.b", root_b)]);
+    assert!(matches!(try_fuse(a, b), Err(FusionError::ParameterConflict { key }) if key == "rate"));
+}

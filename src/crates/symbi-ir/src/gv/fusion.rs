@@ -190,62 +190,18 @@ fn collect_support_params(e: &crate::support::ParamExpr, f: &mut impl FnMut(&str
     }
 }
 
-/// the fusion primitive. attempts to merge two gv-kernels into one launched
-/// over the same grade, returning the merged kernel + the concatenated writes
-/// manifest. fails if any of the three structural preconditions are violated:
-///
-/// - grade equality: both `index_space` match, and both are tagged. fusing
-///   different domains would launch at least one half over the wrong index
-///   set.
-///
-/// - disjoint writes: each runtime_path appears in at most one writes list.
-///   shared writes would race.
-///
-/// - independence: each runtime_path one kernel writes is absent from the
-///   other's reads. (a kernel reading its own writes is intra-kernel and
-///   stays fine.) inter-dep violates the sequential
-///    semantics: in the two-launch baseline the second launch sees the first
-///    launch's updates globally; in a fused launch a stencil read in the
-///    second body would see the first body's writes at one thread index
-///    alone.
-///
-/// returns `Ok((fused_kernel, fused_writes))` on success. the fused writes
-/// preserve the original ordering: all of a's writes (with NodeIds unchanged,
-/// since the fused graph starts as a clone of a's graph), then all of b's
-/// writes with NodeIds remapped through the splice.
-pub fn try_fuse(a: KernelProgram, b: KernelProgram) -> Result<KernelProgram, FusionError> {
-    use crate::passes::splice::splice_graph;
-
-    // project the read/write conflict queries from each program's authoritative
-    // effect set, then open each owner's private fields for the structural merge;
-    // the fused pair is re-sealed into one program at the end.
-    let a_fx = a.effects();
-    let b_fx = b.effects();
-    // a field one kernel holds in place and the other reads: the reader's measured reach
-    // decides the pair, so both programs are kept for that measurement
-    let shares_in_place = a_fx.dependences_into(&b_fx).iter().any(|dep| match dep {
-        crate::effects::Dependence::Raw { resource } => a_fx.in_place().any(|held| held == resource),
-        crate::effects::Dependence::War { resource } => b_fx.in_place().any(|held| held == resource),
-        crate::effects::Dependence::Waw { .. } => false,
-    });
-    let measured = shares_in_place.then(|| (a.clone(), b.clone()));
-    let KernelProgram {
-        kernel: a,
-        writes: a_writes,
-    } = a;
-    let KernelProgram {
-        kernel: b,
-        writes: b_writes,
-    } = b;
-
+/// check launch, binding and dependence requirements before graph splicing.
+/// planning and execution share this decision.
+pub(crate) fn check_fusion(left: &KernelProgram, right: &KernelProgram) -> Result<(), FusionError> {
+    let (a, b) = (left.kernel(), right.kernel());
     // law: grade-equality + tagged-only.
     if !a.grade.is_tagged() || !b.grade.is_tagged() {
         return Err(FusionError::UntaggedKernel);
     }
     if a.grade != b.grade {
         return Err(FusionError::GradeMismatch {
-            a: a.grade,
-            b: b.grade,
+            a: a.grade.clone(),
+            b: b.grade.clone(),
         });
     }
     if a.numerical_policy != b.numerical_policy {
@@ -280,7 +236,25 @@ pub fn try_fuse(a: KernelProgram, b: KernelProgram) -> Result<KernelProgram, Fus
         }
     }
 
-    // the data dependences from a into b, named per shared resource.
+    // the splice interns parameters by name. a shared name carries one
+    // tensor type and one role across the complete launch interface.
+    for (left, right) in [(a, b), (b, a)] {
+        for key in &left.scalar_params {
+            if right.field_inputs.iter().any(|(field, _)| field.as_str() == key.as_str()) {
+                return Err(FusionError::ParameterConflict { key: key.as_str().to_owned() });
+            }
+        }
+    }
+    for (name, id) in a.graph.params() {
+        if let Some(other) = b.graph.param(name)
+            && a.graph.ty(*id) != b.graph.ty(other)
+        {
+            return Err(FusionError::ParameterConflict { key: name.as_str().to_owned() });
+        }
+    }
+
+    let a_fx = left.effects();
+    let b_fx = right.effects();
     let deps = a_fx.dependences_into(&b_fx);
 
     // law: disjoint writes. a resource both kernels write (a write-write hazard)
@@ -294,17 +268,14 @@ pub fn try_fuse(a: KernelProgram, b: KernelProgram) -> Result<KernelProgram, Fus
         });
     }
 
-    // independence: a field one kernel writes and the other reads is a pipeline hazard, where the
-    // reader wants the writer's fresh output. the exception is a field the writer holds in place
-    // (it both reads and writes it): that field is a shared pre-state — both kernels read the same
-    // old value as a leaf, and the fused dataflow writes the new value as a root (the read is
-    // pointwise, so the in-place write is hazard-free). the curvilinear gas geometric source reads
-    // cell-B (bc_k) for the magnetic pressure while the cell-B predictor flux-evolves that same
-    // bc_k in place, both off the timestep's pre-state; excluding the writer's in-place fields
-    // lets that pair fuse safely. fusion joins same-stage kernels, so the reader always wants the
-    // pre-state. the disjoint-writes law above still holds, keeping every fused output
-    // single-writer. resource identity is the born-typed `FieldBind`, so aliases classified to the
-    // same `FieldRef` cannot evade dependency detection.
+    for output in left.writes() {
+        if right.writes().iter().any(|other| other.key == output.key) {
+            return Err(FusionError::OutputKeyConflict { key: output.key.as_str().to_owned() });
+        }
+    }
+
+    // an in-place update shares its pre-state with another pointwise
+    // reader. a neighboring read would race a different cell's write.
     let a_inplace: HashSet<&crate::effects::Resource> = a_fx.in_place().collect();
     let b_inplace: HashSet<&crate::effects::Resource> = b_fx.in_place().collect();
     // the shared pre-state holds for a reader at the cell center: the fused cell reads its own
@@ -321,8 +292,13 @@ pub fn try_fuse(a: KernelProgram, b: KernelProgram) -> Result<KernelProgram, Fus
             ReadFootprint::Unbounded => false,
         })
     };
-    // each program's reads with their measured reach; the manifest's own effects, whose reads
-    // are all unbounded, where no in-place field is shared and the reach decides nothing
+    // measure reach only where an in-place field is shared.
+    let shares_in_place = deps.iter().any(|dep| match dep {
+        crate::effects::Dependence::Raw { resource } => a_inplace.contains(resource),
+        crate::effects::Dependence::War { resource } => b_inplace.contains(resource),
+        crate::effects::Dependence::Waw { .. } => false,
+    });
+    let measured = shares_in_place.then(|| (left.clone(), right.clone()));
     let (a_reach, b_reach) = match measured {
         Some((a, b)) => (
             crate::effects::AnalyzedKernelProgram::analyze(a).effects().clone(),
@@ -358,6 +334,18 @@ pub fn try_fuse(a: KernelProgram, b: KernelProgram) -> Result<KernelProgram, Fus
             }
         }
     }
+
+    Ok(())
+}
+
+/// splice compatible kernels over a shared launch domain. outputs retain
+/// their manifest order, with the second program's roots remapped.
+pub fn try_fuse(a: KernelProgram, b: KernelProgram) -> Result<KernelProgram, FusionError> {
+    use crate::passes::splice::splice_graph;
+
+    check_fusion(&a, &b)?;
+    let KernelProgram { kernel: a, writes: a_writes } = a;
+    let KernelProgram { kernel: b, writes: b_writes } = b;
 
     // structural merge: clone a's graph as the target. a's writes carry
     // their NodeIds verbatim (clone preserves node order). splice b in,
