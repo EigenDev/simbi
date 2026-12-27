@@ -7,11 +7,12 @@
 //   cargo check -p symbi-discretize
 // =============================================================================
 
+use crate::gv::ports::gas_writes;
 use symbi_algebra::FaceNormal;
 use symbi_algebra::Numeric;
 use symbi_carrier::Scalar;
 use super::{
-    Balanced, Cons, Density, EosArm, FaceMotion, FieldRef, Gv, KernelProgram, KernelWrite,
+    Balanced, Cons, Density, EosArm, FaceMotion, FieldRef, Gv, KernelProgram,
     KernelWrites, Newtonian, Normalized, Physical, Pressure, Prim, Recon, Regime, Spacing,
     Tensor, TraceCx, balanced_pressure_pair, hlle, mesh_face_velocity_gv, plm_theta_gv,
     recon_gv, trace_kernel,
@@ -197,24 +198,7 @@ pub(super) fn euler_reconstruct<'t, const D: usize>(
 
 // the D+2 conserved face-flux writes (D, S_{0..D}, nrg) for an euler-shaped Cons.
 pub(super) fn euler_flux_writes<'t, const D: usize>(flux: &Cons<Gv<'t>, D>) -> KernelWrites {
-    let mut writes = vec![KernelWrite::new(
-        "flux_den",
-        FieldRef::flux_den(),
-        flux.den().node(),
-    )];
-    for k in 0..D {
-        writes.push(KernelWrite::new(
-            format!("flux_mom_{k}"),
-            FieldRef::flux_mom(k as u8),
-            flux.mom()[k].node(),
-        ));
-    }
-    writes.push(KernelWrite::new(
-        "flux_nrg",
-        FieldRef::flux_nrg(),
-        flux.nrg().node(),
-    ));
-    writes
+    gas_writes(flux.den(), &flux.mom().data, Some(flux.nrg()))
 }
 
 /// trace an ideal-gas euler face flux (newtonian or relativistic) along sweep `dir` —
@@ -409,18 +393,6 @@ fn iso_hlle_flux_gv<const D: usize>(ndim: u8, dir: u8, coord_n: usize) -> Kernel
             mom_flux.push(mk);
         }
 
-        let mut writes = vec![KernelWrite::new(
-            "flux_den",
-            FieldRef::flux_den(),
-            den_flux.node(),
-        )];
-        for k in 0..D {
-            writes.push(KernelWrite::new(
-                format!("flux_mom_{k}"),
-                FieldRef::flux_mom(k as u8),
-                mom_flux[k].node(),
-            ));
-        }
-        writes
+        gas_writes(den_flux, &mom_flux, None)
     })
 }

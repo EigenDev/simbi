@@ -9,8 +9,9 @@
 
 use super::{
     CellGeometryGv, Coords, GeoSource, Gv, Spacetime, Spacing, TraceCx, gv_axis_width, gv_faces,
-    gv_field_at,
 };
+use crate::gv::ports::{GasFlux, Magnetic};
+use symbi_ir::{PhysComp, SweepAxis};
 use crate::finite_volume::{FacePair, WeightedFaces};
 use symbi_algebra::Numeric;
 use symbi_carrier::Scalar;
@@ -23,34 +24,28 @@ fn axis_sum<'t>(ndim: usize, term: impl Fn(usize) -> Gv<'t>) -> Gv<'t> {
         .expect("a divergence needs at least one grid axis")
 }
 
-fn gas_faces<'t>(cx: TraceCx<'t>, base: &str, ndim: usize, axis: usize) -> [Gv<'t>; 2] {
-    let key = format!("{base}_{axis}");
-    let field = format!("{base}[{axis}]");
-    let read = |shift| cx.field_shifted(&key, &field, ndim as u8, axis as u8, shift);
-    [read(0), read(1)]
-}
-
 /// gas buffers use a field per axis. the induction tensor also indexes
 /// the magnetic component and binds both faces as staggered loads.
 #[derive(Clone, Copy)]
-pub(crate) enum FaceFlux<'a> {
-    Gas(&'a str),
-    Induction(usize),
+pub(in crate::gv) enum FaceFlux {
+    Gas(GasFlux),
+    Induction(Magnetic),
 }
 
-impl FaceFlux<'_> {
+impl FaceFlux {
     fn read<'t>(self, cx: TraceCx<'t>, ndim: usize, axis: usize) -> FacePair<Gv<'t>> {
+        let sweep = SweepAxis::new(axis, ndim);
         match self {
-            Self::Gas(base) => {
-                let [low, high] = gas_faces(cx, base, ndim, axis);
+            Self::Gas(flux) => {
+                let [low, high] = flux.faces(cx, ndim, sweep);
                 FacePair { low, high }
             }
             Self::Induction(component) => {
-                let key = format!("bf_{axis}_{component}");
+                let port = component.flux_on(sweep);
                 let mut offset = [0; 3];
-                let low = gv_field_at(cx, &key, &key, ndim, &offset[..ndim]);
+                let low = port.at(cx, &offset[..ndim]);
                 offset[axis] = 1;
-                let high = gv_field_at(cx, &key, &key, ndim, &offset[..ndim]);
+                let high = port.at(cx, &offset[..ndim]);
                 FacePair { low, high }
             }
         }
@@ -121,10 +116,10 @@ impl<'a, 't> GasFluxes<'a, 't> {
         }
     }
 
-    pub(crate) fn divergence(
+    pub(in crate::gv) fn divergence(
         self,
         cx: TraceCx<'t>,
-        base: &str,
+        flux: GasFlux,
         ndim: u8,
         spacing: &[Spacing],
     ) -> Gv<'t> {
@@ -133,14 +128,14 @@ impl<'a, 't> GasFluxes<'a, 't> {
             Self::Densitized => {
                 let (_, _, width) = gv_faces(cx, spacing, ndim);
                 axis_sum(ndim, |dd| {
-                    let [low, high] = gas_faces(cx, base, ndim, dd);
+                    let [low, high] = flux.faces(cx, ndim, SweepAxis::new(dd, ndim));
                     let flux = WeightedFaces::new(low, high);
                     flux.difference() / width[dd]
                 })
             }
-            Self::PerArea(Some(cell)) => FaceFlux::Gas(base).weighted(cx, ndim, cell),
+            Self::PerArea(Some(cell)) => FaceFlux::Gas(flux).weighted(cx, ndim, cell),
             Self::PerArea(None) => {
-                FaceFlux::Gas(base).per_width(cx, ndim, |dd| gv_axis_width(cx, dd, spacing[dd]))
+                FaceFlux::Gas(flux).per_width(cx, ndim, |dd| gv_axis_width(cx, dd, spacing[dd]))
             }
         }
     }
@@ -153,7 +148,7 @@ impl<'a, 't> GasFluxes<'a, 't> {
 /// source. the planes are spherical (r, theta) and cylindrical (R, z).
 pub(crate) fn gv_divergence_axisymmetric_torque<'t>(
     cx: TraceCx<'t>,
-    base: &str,
+    component: PhysComp,
     coords: Coords,
     spacing: &[Spacing],
     geo: &CellGeometryGv<'t>,
@@ -174,7 +169,7 @@ pub(crate) fn gv_divergence_axisymmetric_torque<'t>(
     };
     let mut acc = Gv::ZERO;
     for dd in 0..2 {
-        let flux = FaceFlux::Gas(base).read(cx, 2, dd);
+        let flux = FaceFlux::Gas(GasFlux::Momentum(component)).read(cx, 2, dd);
         acc = acc + flux.high * geo.area_hi[dd] * lever_hi[dd]
             - flux.low * geo.area_lo[dd] * lever_lo[dd];
     }

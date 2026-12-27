@@ -10,9 +10,11 @@
 use symbi_algebra::Numeric;
 use symbi_carrier::Scalar;
 use super::magnetic::{adiabatic_face, magnetic_flux_writes};
+use crate::gv::ports::Magnetic;
+use symbi_ir::PhysComp;
 use super::{
     Balance, Balanced, Coords, EosArm, FaceMotion, FieldRef, Gv, IdealGas, KernelProgram,
-    KernelWrite, KernelWrites, Newtonian, Recon, Rmhd, ShockwaveLimiter, SpatialMetric, Tensor,
+    KernelWrites, Newtonian, Recon, Rmhd, ShockwaveLimiter, SpatialMetric, Tensor,
     TraceCx, euler_flux_writes, euler_hlle_flux_gv, euler_reconstruct, hllc, hllc_rhd,
     hllc_rmhd, hlld_rmhd, trace_kernel,
 };
@@ -381,11 +383,7 @@ pub fn rmhd_hlld_flux_gv(ndim: u8, dir: u8, coord_n: usize) -> KernelProgram {
 
 pub(super) fn write_face_field(writes: &mut KernelWrites, field: &Tensor<Gv<'_>, 3>) {
     for kk in 0..3 {
-        writes.push(KernelWrite::new(
-            format!("face_mag_{kk}"),
-            FieldRef::FaceMag(kk as u8),
-            field[kk].node(),
-        ));
+        writes.push(Magnetic(PhysComp::new(kk)).resolved().write(field[kk]));
     }
 }
 

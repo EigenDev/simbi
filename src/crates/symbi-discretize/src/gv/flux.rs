@@ -50,7 +50,7 @@ use symbi_hydro::spatial_metric::{Gamma, GammaInv, SpatialMetric};
 
 use symbi_hydro::state::Valencia;
 
-use symbi_ir::{KernelProgram, KernelWrite, KernelWrites, trace_kernel};
+use symbi_ir::{KernelProgram, KernelWrites, trace_kernel};
 
 /// the moving-mesh grid velocity at the face this thread owns:
 /// `vface = mesh_adot_{dir} * x_face + mesh_vtrans_{dir}`, with the face coordinate taken

@@ -7,8 +7,10 @@
 //   cargo check -p symbi-discretize
 // =============================================================================
 
+use crate::gv::ports::{Magnetic, gas_writes};
+use symbi_ir::PhysComp;
 use super::{
-    FieldRef, Gv, IdealGas, IsoMhdPrim, Isothermal, IsothermalMhd, KernelProgram, KernelWrite,
+    FieldRef, Gv, IdealGas, IsoMhdPrim, Isothermal, IsothermalMhd, KernelProgram,
     KernelWrites, MhdPrim, NewtonianMhd, Normalized, Physical, PrimG, ShockwaveLimiter, Tensor,
     TraceCx, hllc_newtonian, hlld_isothermal, hlld_newtonian, hlle, plm_theta_gv, trace_kernel,
 };
@@ -100,31 +102,10 @@ pub(super) fn adiabatic_face<'t>(
 
 /// emit mass, momentum, optional energy and induction in manifest order.
 pub(super) fn magnetic_flux_writes<E: EnergyModel>(flux: &MhdConsG<Gv<'_>, 3, E>) -> KernelWrites {
-    let mut writes = vec![KernelWrite::new(
-        "flux_den",
-        FieldRef::flux_den(),
-        flux.den().node(),
-    )];
-    for kk in 0..3 {
-        writes.push(KernelWrite::new(
-            format!("flux_mom_{kk}"),
-            FieldRef::flux_mom(kk as u8),
-            flux.mom()[kk].node(),
-        ));
-    }
-    if E::HAS_ENERGY {
-        writes.push(KernelWrite::new(
-            "flux_nrg",
-            FieldRef::flux_nrg(),
-            flux.nrg().value().node(),
-        ));
-    }
-    for kk in 0..3 {
-        writes.push(KernelWrite::new(
-            format!("flux_mag_{kk}"),
-            format!("flux.mag_{kk}"),
-            flux.mag()[kk].node(),
-        ));
+    let energy = E::HAS_ENERGY.then(|| flux.nrg().value());
+    let mut writes = gas_writes(flux.den(), &flux.mom().data, energy);
+    for (cc, &value) in flux.mag().data.iter().enumerate() {
+        writes.push(Magnetic(PhysComp::new(cc)).flux().write(value));
     }
     writes
 }

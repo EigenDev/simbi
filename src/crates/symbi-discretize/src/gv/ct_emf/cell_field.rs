@@ -10,6 +10,7 @@
 use crate::constrained_transport::{Face, Induction};
 use symbi_algebra::algebra::Numeric;
 
+use crate::gv::ports::{GasFlux, Magnetic};
 use super::super::{Coords, FieldRef, Gv, Spacetime, Spacing, ct_field, ct_field_at, gv_field_at};
 use symbi_ir::{
     CtFaceCt, KernelProgram, KernelWrite, KernelWrites, PhysComp, SweepAxis, trace_kernel,
@@ -21,7 +22,8 @@ use symbi_ir::{
 pub fn rmhd_poynting_transfer_gv(ndim: usize, dir: SweepAxis) -> KernelProgram {
     let face = Face::at_origin(dir.index());
     trace_kernel(|cx| {
-        let riemann = cx.field("flux_nrg", FieldRef::flux_nrg());
+        let energy_flux = GasFlux::Energy.active();
+        let riemann = energy_flux.read(cx);
         let energy = face.compatible_energy_flux(
             ndim,
             riemann,
@@ -34,16 +36,16 @@ pub fn rmhd_poynting_transfer_gv(ndim: usize, dir: SweepAxis) -> KernelProgram {
                 }
             },
             |axis| {
-                let tt = axis.index();
+                let field = Magnetic(PhysComp::new(axis.index()));
                 Induction {
-                    flux: cx.field(&format!("flux_mag_{tt}"), FieldRef::FluxMag(tt as u8)),
-                    resolved: cx.field(&format!("face_mag_{tt}"), FieldRef::FaceMag(tt as u8)),
+                    flux: field.flux().read(cx),
+                    resolved: field.resolved().read(cx),
                 }
             },
         );
         vec![
             KernelWrite::new("face_nrg", FieldRef::FaceNrg, riemann.node()),
-            KernelWrite::new("flux_nrg_new", FieldRef::flux_nrg(), energy.node()),
+            energy_flux.replace(energy),
         ]
     })
 }

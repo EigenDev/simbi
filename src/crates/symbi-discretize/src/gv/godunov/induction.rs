@@ -7,9 +7,11 @@
 //   cargo check -p symbi-discretize
 // =============================================================================
 
+use crate::gv::ports::Magnetic;
+use symbi_ir::{PhysComp, SweepAxis};
 use super::{
-    CellGeometryGv, Coords, FieldRef, Gv, InductionFlux, KernelProgram, KernelWrite, Spacetime, Spacing,
-    TraceCx, coordinate_slots, gv_axis_face_at, gv_axis_width, gv_lapse_weight, gv_register_field,
+    CellGeometryGv, Coords, Gv, InductionFlux, KernelProgram, Spacetime, Spacing,
+    TraceCx, coordinate_slots, gv_axis_face_at, gv_axis_width, gv_lapse_weight,
     oop_curl_geometry_sph_r_gv, oop_curl_geometry_sph_rtheta_gv, trace_kernel,
 };
 use symbi_algebra::Numeric;
@@ -28,10 +30,10 @@ fn induction_measure<'t>(
     spacetime: Spacetime,
     spacing: &[Spacing],
     axes: &[usize],
-    component: usize,
+    Magnetic(component): Magnetic,
 ) -> InductionMeasure<'t> {
     use InductionMeasure::*;
-    match (spacetime, coords, axes, component) {
+    match (spacetime, coords, axes, component.index()) {
         // B_phi integrates over dR dz. B_z on the same radial line
         // carries the cell's R dR measure.
         (Spacetime::Minkowski, Coords::Cylindrical, [0, 2] | [0], 1) => Coordinate,
@@ -55,7 +57,7 @@ fn bcell_flux_divs_gv<'t>(
     spacetime: Spacetime,
     spacing: &[Spacing],
     axes: &[usize],
-    components: &[usize],
+    components: &[Magnetic],
 ) -> Vec<Gv<'t>> {
     let ndim = axes.len();
     if coords == Coords::Cartesian && spacetime == Spacetime::Minkowski {
@@ -100,8 +102,11 @@ fn bcell_flux_divs_gv<'t>(
 /// complement — the out-of-plane components — live purely at cell centers and are evolved here as
 /// conserved variables. cartesian `[0..ndim)` grid -> `[ndim..ncomp)`; cyl r-z (axes [0,2])
 /// -> {phi=1}; sph r-theta (axes [0,1]) -> {phi=2}; a fully-gridded 3D chart -> empty.
-fn oop_components(ncomp: usize, axes: &[usize]) -> Vec<usize> {
-    (0..ncomp).filter(|c| !axes.contains(c)).collect()
+fn oop_components(ncomp: usize, axes: &[usize]) -> Vec<Magnetic> {
+    (0..ncomp)
+        .filter(|cc| !axes.contains(cc))
+        .map(|cc| Magnetic(PhysComp::new(cc)))
+        .collect()
 }
 
 /// the induction update for magnetic components perpendicular to the
@@ -140,19 +145,18 @@ impl CellFieldStage {
                 Self::Euler => None,
                 Self::Rk2 => Some(
                     oop.iter()
-                        .map(|&cc| cx.field(&format!("bcn_{cc}"), FieldRef::BCellN(cc as u8)))
+                        .map(|&cc| cc.snapshot().read(cx))
                         .collect::<Vec<_>>(),
                 ),
             };
             let bc: Vec<_> = oop
                 .iter()
-                .map(|&cc| cx.field(&format!("bc_{cc}"), FieldRef::BCell(cc as u8)))
+                .map(|&cc| cc.cell().read(cx))
                 .collect();
             // the positional flux bindings run in axis-major order.
             for dd in 0..ndim {
                 for &cc in &oop {
-                    let field = format!("bf_{dd}_{cc}");
-                    gv_register_field(cx, &field, &field);
+                    cc.flux_on(SweepAxis::new(dd, ndim)).register(cx);
                 }
             }
             let dt = cx.scalar("dt");
@@ -166,7 +170,7 @@ impl CellFieldStage {
                         None => euler,
                         Some((start, half)) => *half * (start[ii] + euler),
                     };
-                    KernelWrite::new(format!("bc_{cc}_new"), format!("bc_{cc}"), field.node())
+                    cc.cell().replace(field)
                 })
                 .collect()
         })

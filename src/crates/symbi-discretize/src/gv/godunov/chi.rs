@@ -7,6 +7,8 @@
 //   cargo check -p symbi-discretize
 // =============================================================================
 
+use crate::gv::ports::{GasFlux, dye_flux};
+use symbi_ir::SweepAxis;
 use symbi_algebra::Numeric;
 use symbi_carrier::Scalar;
 use super::{
@@ -33,14 +35,13 @@ use super::{
 fn chi_flux_div_gv<'t>(cx: TraceCx<'t>, ndim: usize, spacing: &[Spacing]) -> Gv<'t> {
     let zero_off = vec![0i32; ndim];
     let mut div: Option<Gv> = None;
-    for d in 0..ndim {
+    for dd in 0..ndim {
         let mut plus = zero_off.clone();
-        plus[d] = 1;
-        let key = format!("chi_flux_{d}");
-        let path = FieldRef::ChiFlux(d as u8).name();
-        let f_lo = gv_field_at(cx, &key, &path, ndim, &zero_off);
-        let f_hi = gv_field_at(cx, &key, &path, ndim, &plus);
-        let term = (f_hi - f_lo) / gv_axis_width(cx, d, spacing[d]);
+        plus[dd] = 1;
+        let flux = dye_flux(SweepAxis::new(dd, ndim));
+        let f_lo = flux.at(cx, &zero_off);
+        let f_hi = flux.at(cx, &plus);
+        let term = (f_hi - f_lo) / gv_axis_width(cx, dd, spacing[dd]);
         div = Some(match div {
             None => term,
             Some(a) => a + term,
@@ -64,19 +65,12 @@ pub fn chi_flux_gv(ndim: usize, dir: usize) -> KernelProgram {
         let mut minus = zero_off.clone();
         minus[dir] = -1;
         let zero = Gv::from_f64(0.0);
-        let mf_key = format!("mass_flux_{dir}");
-        let mf_path = FieldRef::MassFlux(dir as u8).name();
-        let chi_path = FieldRef::PrimChi.name();
-        let f = gv_field_at(cx, &mf_key, &mf_path, ndim, &zero_off);
-        let chi_m = gv_field_at(cx, "prim_chi", &chi_path, ndim, &minus);
-        let chi_0 = gv_field_at(cx, "prim_chi", &chi_path, ndim, &zero_off);
+        let sweep = SweepAxis::new(dir, ndim);
+        let f = GasFlux::Mass.on(sweep).at(cx, &zero_off);
+        let chi_m = gv_field_at(cx, "prim_chi", FieldRef::PrimChi, ndim, &minus);
+        let chi_0 = gv_field_at(cx, "prim_chi", FieldRef::PrimChi, ndim, &zero_off);
         let upwind = Gv::select(f.cmp_ge(zero), chi_m, chi_0);
-        let writes = vec![KernelWrite::new(
-            format!("chi_flux_{dir}_new"),
-            FieldRef::ChiFlux(dir as u8),
-            (f * upwind).node(),
-        )];
-        writes
+        vec![dye_flux(sweep).replace(f * upwind)]
     })
 }
 

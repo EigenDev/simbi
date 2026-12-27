@@ -7,6 +7,8 @@
 //   let program = stage.trace(&sources);
 // =============================================================================
 
+use crate::gv::ports::GasFlux;
+use symbi_ir::PhysComp;
 use symbi_algebra::Numeric;
 use super::{
     AdmittedSources, Coords, Dual, FieldRef, GeoSource, Gv, KernelProgram, KernelWrite, KerrKS,
@@ -260,7 +262,7 @@ impl GodunovStage<'_> {
                 }
                 r
             };
-            let divergence = |base: &str| fluxes.divergence(cx, base, ndim, spacing);
+            let divergence = |flux| fluxes.divergence(cx, flux, ndim, spacing);
             let combine = |un, fe| a0 * un + ac * fe;
             // the user sources ride as a separate additive term after the combine: `+ \sum ac*dt*contrib`,
             // accumulated exactly as `source_apply_gv` accumulates it (start from the combine result,
@@ -276,7 +278,7 @@ impl GodunovStage<'_> {
 
             let u_n_rho = cx.field("u_n_rho", FieldRef::un_den());
             let rho_g = with_sources(
-                combine(u_n_rho, fe(rho, divergence("mass_flux"), None)),
+                combine(u_n_rho, fe(rho, divergence(GasFlux::Mass), None)),
                 &contribs.den,
             );
             let mut mom_g: Vec<Gv> = Vec::with_capacity(ncomp);
@@ -296,12 +298,13 @@ impl GodunovStage<'_> {
             let planar_vertical = planar_vertical_slot(spacetime, coords, axes);
             for k in 0..ncomp {
                 let u_n_mom = cx.field(&format!("u_n_mom_{k}"), FieldRef::un_mom(k as u8));
+                let component = PhysComp::new(k);
                 let azimuthal = azimuthal_slot == Some(k);
                 let div = if azimuthal {
                     let g = geo.as_ref().expect("an axisymmetric plane carries its cell geometry");
-                    gv_divergence_axisymmetric_torque(cx, &format!("mom_flux_{k}"), coords, spacing, g)
+                    gv_divergence_axisymmetric_torque(cx, component, coords, spacing, g)
                 } else {
-                    divergence(&format!("mom_flux_{k}"))
+                    divergence(GasFlux::Momentum(component))
                 };
                 let geo_src = if azimuthal { None } else { src.as_ref().map(|s| s[k]) };
                 // every momentum slot carries its covariant geodesic block (gravity + covariant
@@ -339,7 +342,7 @@ impl GodunovStage<'_> {
             let nrg_g = has_energy.then(|| {
                 let nrg = cx.field("nrg", FieldRef::cons_nrg());
                 let u_n_nrg = cx.field("u_n_nrg", FieldRef::un_nrg());
-                let div = divergence("nrg_flux");
+                let div = divergence(GasFlux::Energy);
                 let stage = if is_covariant_energy {
                     // conservation of the killing energy, d_t(sqrt(gm) ehat) + d_n(sqrt(gm) f_ehat) = 0,
                     // reduced to the code's flat coordinate measure (sqrt(gm) = sqrt(gm_flat)/alpha, static):

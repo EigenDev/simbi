@@ -63,7 +63,7 @@ pub fn godunov_mass_gv(
             .then(|| cell_geometry_gv(cx, coords, spacing, axes, ndim as usize));
         let rho = cx.field("rho", FieldRef::cons_den());
         let fluxes = GasFluxes::PerArea(geo.as_ref());
-        let rho_new = rho - dt * fluxes.divergence(cx, "mass_flux", ndim, spacing);
+        let rho_new = rho - dt * fluxes.divergence(cx, ports::GasFlux::Mass, ndim, spacing);
         let writes = vec![KernelWrite::new("rho_new", "cons.den_new", rho_new.node())];
         writes
     })

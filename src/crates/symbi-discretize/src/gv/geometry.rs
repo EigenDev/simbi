@@ -288,9 +288,8 @@ pub(crate) use cell::{
 };
 
 mod divergence;
-pub(crate) use divergence::{
-    FaceFlux::Induction as InductionFlux, GasFluxes, gv_divergence_axisymmetric_torque,
-};
+pub(in crate::gv) use divergence::FaceFlux::Induction as InductionFlux;
+pub(crate) use divergence::{GasFluxes, gv_divergence_axisymmetric_torque};
 
 mod metric;
 pub(crate) use metric::{
