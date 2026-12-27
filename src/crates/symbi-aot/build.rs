@@ -289,13 +289,14 @@ fn emit_gv(out_dir: &str, kernel_name: &str, ndim: u8, program: &symbi_ir::Kerne
     );
 }
 
-#[cfg(feature = "recovery-fusion")]
+#[cfg(any(feature = "recovery-fusion", feature = "snapshot-fusion"))]
 fn emit_fusion_candidates(out_dir: &str) {
     use symbi_algebra::{Space, domain};
+    #[cfg(feature = "recovery-fusion")]
     use symbi_discretize::gv::{adiabatic_recovery, dye_recovery};
     use symbi_ir::trace_kernel_for_domain;
 
-    // both operators in each pair cover the same interior. the emitted loop
+    // both operators in each pair cover the same domain. the emitted loop
     // takes its common extent and lower corner from the launch.
     let cells = domain([
         Space { name: "x", lo: 0, hi: 256 },
@@ -307,9 +308,21 @@ fn emit_fusion_candidates(out_dir: &str) {
         let [pair] = windows.as_slice() else {
             panic!("expected one gas and dye window");
         };
-        let fused = pair.fuse().expect("one shared launch over the interior");
+        let fused = pair.fuse().expect("one shared launch over the common domain");
         emit_gv(out_dir, name, 2, &fused);
     };
+    #[cfg(feature = "snapshot-fusion")]
+    {
+        use symbi_discretize::gv::{dye_snapshot, gas_snapshot};
+        for (name, energy) in [("adiabatic_dye_snapshot_2d", true), ("iso_dye_snapshot_2d", false)] {
+            emit_pair(
+                name,
+                trace_kernel_for_domain(&cells, gas_snapshot(2, energy)),
+                trace_kernel_for_domain(&cells, dye_snapshot),
+            );
+        }
+    }
+    #[cfg(feature = "recovery-fusion")]
     emit_pair(
         "adiabatic_dye_c2p_2d",
         trace_kernel_for_domain(&cells, adiabatic_recovery::<2>),
@@ -336,7 +349,7 @@ fn main() {
     hydro_kernels::emit(&out_dir);
     magnetic_kernels::emit(&out_dir);
     chart_kernels::emit(&out_dir);
-    #[cfg(feature = "recovery-fusion")]
+    #[cfg(any(feature = "recovery-fusion", feature = "snapshot-fusion"))]
     emit_fusion_candidates(&out_dir);
 
     // log-radial curvilinear MHD needs no separate bake: the uniform curvilinear MHD kernels above

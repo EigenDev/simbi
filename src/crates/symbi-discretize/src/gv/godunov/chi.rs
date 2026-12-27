@@ -128,13 +128,11 @@ pub fn dye_recovery(cx: TraceCx<'_>) -> symbi_ir::KernelWrites {
 
 /// the dye step snapshot: `u_n.chi <- cons.chi`, the rk2 combine's step-start state.
 pub fn chi_snapshot_gv() -> KernelProgram {
-    trace_kernel(|cx| {
-        let dchi = cx.field("cons_chi", FieldRef::cons_chi());
-        let writes = vec![KernelWrite::new(
-            "un_chi_new",
-            FieldRef::un_chi(),
-            dchi.node(),
-        )];
-        writes
-    })
+    trace_kernel(dye_snapshot)
+}
+
+/// hold the conserved dye on the same cells as the step-start gas.
+pub fn dye_snapshot(cx: TraceCx<'_>) -> symbi_ir::KernelWrites {
+    let dchi = cx.field("cons_chi", FieldRef::cons_chi());
+    vec![KernelWrite::new("un_chi_new", FieldRef::un_chi(), dchi.node())]
 }

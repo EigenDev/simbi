@@ -18,10 +18,18 @@ use super::{
 /// (works for every coord system). copies the energy too when `has_energy`. write root == the
 /// read field node (a direct buffer copy).
 pub fn snapshot_gv(ncomp: usize, has_energy: bool) -> KernelProgram {
-    trace_kernel(|cx| {
+    trace_kernel(gas_snapshot(ncomp, has_energy))
+}
+
+/// copy each gas component into the step-start state on the launch domain.
+pub fn gas_snapshot(
+    ncomp: usize,
+    has_energy: bool,
+) -> impl for<'t> FnOnce(symbi_ir::TraceCx<'t>) -> KernelWrites {
+    move |cx| {
         let den = cx.field("cons_den", FieldRef::cons_den());
         let mom: Vec<Gv> = (0..ncomp)
-            .map(|k| cx.field(&format!("cons_mom_{k}"), FieldRef::cons_mom(k as u8)))
+            .map(|kk| cx.field(&format!("cons_mom_{kk}"), FieldRef::cons_mom(kk as u8)))
             .collect();
         let nrg = has_energy.then(|| cx.field("cons_nrg", FieldRef::cons_nrg()));
         let mut writes = vec![KernelWrite::new("u_n_den", FieldRef::un_den(), den.node())];
@@ -36,7 +44,7 @@ pub fn snapshot_gv(ncomp: usize, has_energy: bool) -> KernelProgram {
             writes.push(KernelWrite::new("u_n_nrg", FieldRef::un_nrg(), n.node()));
         }
         writes
-    })
+    }
 }
 
 /// a componentwise conserved-field copy `dst = src` over the gas conserved (den, `mom[k]`, nrg?).

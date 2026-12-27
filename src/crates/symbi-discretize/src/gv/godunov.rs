@@ -5,11 +5,11 @@
 // =============================================================================
 
 mod chi;
-pub use chi::{dye_recovery, dye_update, chi_flux_gv, chi_godunov_gv, chi_c2p_gv, chi_snapshot_gv};
+pub use chi::{dye_snapshot, dye_recovery, dye_update, chi_flux_gv, chi_godunov_gv, chi_c2p_gv, chi_snapshot_gv};
 
 mod correction;
 pub use correction::{
-    snapshot_gv, fofc_copy_gv, fofc_flag_from_status_gv, fofc_exterior_flag_gv,
+    gas_snapshot, snapshot_gv, fofc_copy_gv, fofc_flag_from_status_gv, fofc_exterior_flag_gv,
     fofc_evidence_outside_sphere_gv, state_finite_probe_gv, fofc_select_gv,
     fofc_select_with_body_gv, fofc_splice_gv, fofc_bflux_splice_gv,
 };
