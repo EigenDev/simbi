@@ -66,6 +66,10 @@ name = "disk"
 test = true
 
 [[example]]
+name = "self_gravity"
+test = true
+
+[[example]]
 name = "poisson"
 test = true
 

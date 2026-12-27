@@ -25,6 +25,7 @@ pub mod disk;
 mod integration;
 pub mod poisson;
 pub mod reaction;
+pub mod self_gravity;
 pub mod stencil;
 
 // the substrate (KernelSets + regime->KernelSet map + dispatch) and the kernel

@@ -276,6 +276,59 @@ Run `cargo run -p symbi --example poisson` from `src/` to compare
 both methods against the discrete and continuum solutions of a
 cosine on a ring.
 
+## Moving mass under its own gravity
+
+Four cells each contain two units of mass. Move one unit across the
+periodic join from the last cell into the first. How much work did
+gravity do? The initial field gives zero. The final field gives 3/4.
+The change in binding energy calls for 3/8.
+
+```rust
+use symbi::poisson::Method;
+use symbi::self_gravity::{CrossedMass, PeriodicGravity};
+
+let gravity = PeriodicGravity {
+    dx: 1.0,
+    four_pi_g: 1.0,
+    method: Method::TwoScans,
+    rtol: 1e-10,
+};
+
+let density = [2.0; 4];
+let crossed = [0.0, 0.0, 0.0, 1.0].map(CrossedMass);
+let trial = gravity.couple(&density, &crossed, 1.0)?;
+
+assert_eq!(trial.density, [3.0, 2.0, 2.0, 1.0]);
+assert_eq!(trial.midpoint.right[3], 3.0 / 8.0);
+assert_eq!(trial.deposits[3].work, 3.0 / 16.0);
+assert_eq!(trial.deposits[0].work, 3.0 / 16.0);
+```
+
+Each cell owns its right face. Give it the signed mass per area that
+actually crossed that face during the step. Positive means toward
+increasing x. For a constant flux, write `CrossedMass(dt * flux)`.
+For several stages, supply the weighted integral of the accepted fluxes.
+
+That one crossing changes density and pays for gravitational work.
+The [coupling](src/self_gravity.rs) solves Poisson's equation once for
+the density contrast averaged over the two endpoints. Linearity gives
+the average of the endpoint fields. Each cell receives half the work
+on each adjacent face. The impulse uses the interval length, and the
+work already includes it through the crossing.
+
+On a partitioned line, pass matching slices in spatial order to
+`gravity.couple_parts(&densities, &crossings, dt)`. One global mean and
+one residual check cover all parts. A failure leaves the inputs intact.
+Keep the trial density, impulse and work together when accepting a step.
+
+Run `cargo run -p symbi --example self_gravity` from `src/`. The
+[example](examples/self_gravity.rs) checks the force on a cosine and
+lets gravity drive a linear pressureless perturbation from rest.
+The work balances the change in binding energy to roundoff. The
+kinetic gain approaches that work at second order in time. This is a
+standalone periodic line on the CPU. The gas solver still supplies
+its own transport and time integration.
+
 ## What crosses a face?
 
 Put a stationary gas on either side of a face. Give both sides the
