@@ -10,6 +10,7 @@
 // =============================================================================
 
 pub mod dual_energy;
+mod dye;
 pub mod fofc;
 mod gas_dye;
 pub mod mhd_substrate;

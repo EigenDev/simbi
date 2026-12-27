@@ -36,7 +36,7 @@ use crate::regimes::substrate_kernels::{
     dispatch_driven_boundaries, dispatch_fields, dispatch_flux, dispatch_fused_runtime_cpu,
     dispatch_godunov_maybe_fused, dispatch_godunov_with_body_source, dispatch_gradient_boundaries,
     dispatch_named, dispatch_runtime_source, dispatch_source_apply, fused_runtime_cpu_kernel,
-    geom_scalar, motion_scalar, resolve_params, resolve_path, resolve_snapshot_into, scalars_for,
+    resolve_params, resolve_path, resolve_snapshot_into,
 };
 use symbi_discretize::gv::GeoSource;
 use symbi_geometry::Geometry;
@@ -574,67 +574,11 @@ impl<Mem: MemorySpace + Sync, Sc: Scalar + OrderedNumeric, const D: usize, const
     /// alongside the gas fluxes. the dye kernels read only the mass flux and `prim.chi`, so the same
     /// baked instances serve every regime.
     fn chi_flux(&self, sim: &FieldStore<D, DOF, Mem, Sc>) {
-        if !sim.has_passive_scalar() {
-            return;
-        }
-        for dir in 0..D {
-            let mut band = sim.geom.interior.clone();
-            band.spaces[dir].hi += 1;
-            let fname = format!("chi_flux_{dir}_{D}d");
-            dispatch_named(sim, &self.pre, None, dir, &fname, &band, &[], &[]);
-        }
+        crate::regimes::dye::flux(sim, &self.pre);
     }
 
     fn chi_update(&self, sim: &FieldStore<D, DOF, Mem, Sc>, dt: f64, a0: f64, ac: f64) {
-        if !sim.has_passive_scalar() {
-            return;
-        }
-        // the dye divergence divides by the physical cell width, so its geom scalars resolve
-        // through the same motion-aware path the gas godunov uses: on a homologously expanding
-        // mesh `dx` carries a(t) on the expanding axes, and the comoving width would be short by
-        // exactly that factor. reproduces the raw linear (x_lo, dx) bit-identically on a static grid.
-        let (x_lo_k, dx_k) = crate::regimes::substrate_kernels::kernel_geom(
-            &sim.geom.x_lo,
-            &sim.geom.dx,
-            &sim.geom.maps,
-            sim.geom.coords,
-            sim.motion.a,
-        );
-        let name = format!("chi_godunov_{D}d");
-        let scalars = scalars_for(&name, |bind| {
-            let ScalarBind::Ref(sref) = bind else {
-                panic!("chi_godunov: unexpected spec scalar {bind:?}");
-            };
-            Sc::from_f64(match *sref {
-                ScalarRef::Dt => dt,
-                ScalarRef::A0 => a0,
-                ScalarRef::Ac => ac,
-                other => motion_scalar(&sim.motion, sim.geom.coords, D, other)
-                    .or_else(|| geom_scalar(&x_lo_k, &dx_k, &sim.geom.maps, &sim.geom.index_offset, other))
-                    .unwrap_or_else(|| panic!("chi_godunov: unexpected scalar {other:?}")),
-            })
-        });
-        dispatch_named(
-            sim,
-            &self.pre,
-            None,
-            0,
-            &name,
-            &sim.geom.interior,
-            &[],
-            &scalars,
-        );
-        let cname = format!("chi_c2p_{D}d");
-        dispatch_named(
-            sim,
-            &self.pre,
-            None,
-            0,
-            &cname,
-            &sim.geom.interior,
-            &[],
-            &[],
-        );
+        crate::regimes::dye::update(sim, &self.pre, dt, a0, ac);
     }
 
     fn snapshot(&self, sim: &FieldStore<D, DOF, Mem, Sc>) {

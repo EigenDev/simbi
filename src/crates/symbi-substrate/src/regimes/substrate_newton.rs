@@ -51,8 +51,8 @@ use crate::regimes::substrate_kernels::{
     dispatch_body_source_face_work, dispatch_body_source_wb, dispatch_driven_boundaries, dispatch_fields, dispatch_flux,
     dispatch_fused_runtime_cpu, dispatch_godunov_maybe_fused, dispatch_gradient_boundaries,
     dispatch_named, dispatch_penalize, dispatch_runtime_source, dispatch_source_apply,
-    fused_runtime_cpu_kernel, geom_scalar, motion_scalar, resolve_body_only_fused,
-    resolve_params, resolve_snapshot_into, scalars_for,
+    fused_runtime_cpu_kernel, geom_scalar, resolve_body_only_fused,
+    resolve_params, resolve_snapshot_into,
 };
 
 use symbi_discretize::gv::GeoSource;

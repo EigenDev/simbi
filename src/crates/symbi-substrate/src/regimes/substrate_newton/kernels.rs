@@ -14,8 +14,8 @@ use super::{
     dispatch_body_source_face_work, dispatch_body_source_wb, dispatch_driven_boundaries,
     dispatch_fields, dispatch_flux, dispatch_fused_runtime_cpu, dispatch_gradient_boundaries,
     dispatch_named, dispatch_penalize, dispatch_runtime_source, dispatch_source_apply,
-    fofc_baked, fused_runtime_cpu_kernel, geom_scalar, motion_scalar, resolve_body_only_fused,
-    resolve_params, resolve_snapshot_into, scalars_for, to_bc_array,
+    fofc_baked, fused_runtime_cpu_kernel, geom_scalar, resolve_body_only_fused,
+    resolve_params, resolve_snapshot_into, to_bc_array,
 };
 
 impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, const DOF: usize>
@@ -432,63 +432,11 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
     }
 
     fn chi_flux(&self, sim: &FieldStore<D, DOF, Mem, Sc>) {
-        if !sim.has_passive_scalar() {
-            return;
-        }
-        let pre = sim
-            .fields
-            .prim
-            .pre_field()
-            .expect("Newtonian requires prim.pre");
-        // the divergence at an interior cell reads the flux at offset +1, so each axis is swept
-        // over the interior grown by one cell on its own hi side.
-        for dir in 0..D {
-            let mut band = sim.geom.interior.clone();
-            band.spaces[dir].hi += 1;
-            let fname = format!("chi_flux_{dir}_{D}d");
-            dispatch_named(sim, pre, None, dir, &fname, &band, &[], &[]);
-        }
+        crate::regimes::dye::flux(sim, sim.fields.prim.pre_field().expect("Newtonian requires prim.pre"));
     }
 
     fn chi_update(&self, sim: &FieldStore<D, DOF, Mem, Sc>, dt: f64, a0: f64, ac: f64) {
-        if !sim.has_passive_scalar() {
-            return;
-        }
-        let pre = sim
-            .fields
-            .prim
-            .pre_field()
-            .expect("Newtonian requires prim.pre");
-        // the dye divergence divides by the physical cell width, so its geom scalars resolve
-        // through the same motion-aware path the gas godunov uses: on a homologously expanding
-        // mesh `dx` carries a(t) on the expanding axes, and the comoving width would be short by
-        // exactly that factor. reproduces the raw linear (x_lo, dx) bit-identically on a static grid.
-        let (x_lo_k, dx_k) = crate::regimes::substrate_kernels::kernel_geom(
-            &sim.geom.x_lo,
-            &sim.geom.dx,
-            &sim.geom.maps,
-            sim.geom.coords,
-            sim.motion.a,
-        );
-        let name = format!("chi_godunov_{D}d");
-        let scalars = scalars_for(&name, |bind| {
-            let ScalarBind::Ref(sref) = bind else {
-                panic!("chi_godunov: unexpected spec scalar {bind:?}");
-            };
-            Sc::from_f64(match *sref {
-                ScalarRef::Dt => dt,
-                ScalarRef::A0 => a0,
-                ScalarRef::Ac => ac,
-                other => motion_scalar(&sim.motion, sim.geom.coords, D, other)
-                    .or_else(|| geom_scalar(&x_lo_k, &dx_k, &sim.geom.maps, &sim.geom.index_offset, other))
-                    .unwrap_or_else(|| panic!("chi_godunov: unexpected scalar {other:?}")),
-            })
-        });
-        dispatch_named(sim, pre, None, 0, &name, &sim.geom.interior, &[], &scalars);
-        // the dye concentration recovery: prim.chi = cons.chi / den, against the
-        // stage-final density (fofc has already spliced by this phase).
-        let cname = format!("chi_c2p_{D}d");
-        dispatch_named(sim, pre, None, 0, &cname, &sim.geom.interior, &[], &[]);
+        crate::regimes::dye::update(sim, sim.fields.prim.pre_field().expect("Newtonian requires prim.pre"), dt, a0, ac);
     }
 
     fn has_additive_source(&self) -> bool {
