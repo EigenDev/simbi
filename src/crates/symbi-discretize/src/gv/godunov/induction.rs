@@ -7,122 +7,89 @@
 //   cargo check -p symbi-discretize
 // =============================================================================
 
-use symbi_algebra::Numeric;
 use super::{
     CellGeometryGv, Coords, FaceFlux, FieldRef, Gv, KernelProgram, KernelWrite, Spacetime, Spacing,
-    TraceCx, cell_geometry_covariant_gv, cell_geometry_gv, gv_axis_face_at, gv_axis_width,
-    gv_lapse_weight, gv_register_field, oop_curl_geometry_sph_r_gv,
-    oop_curl_geometry_sph_rtheta_gv, trace_kernel,
+    TraceCx, coordinate_slots, gv_axis_face_at, gv_axis_width, gv_lapse_weight, gv_register_field,
+    oop_curl_geometry_sph_r_gv, oop_curl_geometry_sph_rtheta_gv, trace_kernel,
 };
+use symbi_algebra::Numeric;
 
-/// the divergence operator for an out-of-plane B component (one whose coordinate lies outside
-/// `axes`) on a flat background, where the stored component is physical (orthonormal) and its
-/// induction curl is `d_t B_c = -(1/(h1 h2))[d_1(h2 F^1) + d_2(h1 F^2)]` over the lame factors
-/// of the two other coordinates — which only sometimes coincides with the gas area-weighted
-/// divergence.
-enum OopDiv<'t> {
-    /// the other two lame factors are both 1 (cylindrical B_phi: (curl E)_phi = d_z E_r -
-    /// d_r E_z), so the operator is the plain unweighted divergence; the gas h_phi = r cell
-    /// volume would inject a spurious F_r/r source.
-    Plain,
-    /// a non-unit lame factor rides the curl as a face weight (spherical: h_theta = r, so
-    /// `d_t B_phi = -(1/r)[d_r(r F^r) + d_theta F^theta]`, and the radial part of
-    /// `d_t B_theta` is the same `-(1/r) d_r(r F^r)`); the gas r^2 sin(theta) measure would
-    /// inject spurious `-F^r/r - cot(theta) F^theta/r` sources.
+/// a physical magnetic component carries the two transverse scale
+/// factors of its curl. contravariant components use the cell measure.
+enum InductionMeasure<'t> {
+    Cell,
+    Coordinate,
     Curl(CellGeometryGv<'t>),
 }
 
-/// the out-of-plane B components whose curl divergence differs from the gas divergence on a
-/// flat (physical-component) chart, each with its operator:
-/// - cyl r-z (axes [0,2]) -> B_phi (comp 1), metric-free (Plain).
-/// - sph r-theta (axes [0,1]) -> B_phi (comp 2), the (r, 1)-weighted curl on the r dr dtheta
-///   measure (Curl).
-/// - cyl radial line (axes [0]) -> B_phi (comp 1), metric-free (Plain); B_z keeps the gas
-///   divergence, its z-curl `(1/r) d_r(r F^r)` being the r-measure divergence.
-/// - sph radial line (axes [0]) -> B_theta and B_phi (comps 1, 2), the r-weighted curl
-///   `(1/r) d_r(r F^r)` on the r dr measure (Curl).
-/// - cyl r-phi (axes [0,1]) -> B_z: the z-curl `(1/R)[d_R(R F^R) + d_phi F^phi]` is the gas
-///   R-measure divergence -> empty (the gas path is already the curl).
-/// - cartesian / fully-gridded (3D): empty (plain == gas, or the out-of-plane set is empty).
-/// on a curved spacetime every component takes the covariant law: B is stored
-/// contravariant and obeys the densitized conservation `d_t(sqrt(gamma) B^i) + d_j(alpha
-/// sqrt(gamma) G^j) = 0` — the covariant area-weighted divergence with the lapse weight.
-fn flat_oop_divergence<'t>(
+fn induction_measure<'t>(
     cx: TraceCx<'t>,
     coords: Coords,
+    spacetime: Spacetime,
     spacing: &[Spacing],
     axes: &[usize],
-    ncomp: usize,
-) -> Vec<(usize, OopDiv<'t>)> {
-    match (coords, axes) {
-        (Coords::Cylindrical, [0, 2] | [0]) if ncomp > 1 => vec![(1, OopDiv::Plain)],
-        (Coords::Spherical, [0, 1]) if ncomp > 2 => vec![(
-            2,
-            OopDiv::Curl(oop_curl_geometry_sph_rtheta_gv(cx, spacing)),
-        )],
-        (Coords::Spherical, [0]) => (1..ncomp)
-            .map(|c| (c, OopDiv::Curl(oop_curl_geometry_sph_r_gv(cx, spacing))))
-            .collect(),
-        _ => Vec::new(),
+    component: usize,
+) -> InductionMeasure<'t> {
+    use InductionMeasure::*;
+    match (spacetime, coords, axes, component) {
+        // B_phi integrates over dR dz. B_z on the same radial line
+        // carries the cell's R dR measure.
+        (Spacetime::Minkowski, Coords::Cylindrical, [0, 2] | [0], 1) => Coordinate,
+        // the spherical transverse curl carries one power of radius.
+        (Spacetime::Minkowski, Coords::Spherical, [0, 1], 2) => {
+            Curl(oop_curl_geometry_sph_rtheta_gv(cx, spacing))
+        }
+        (Spacetime::Minkowski, Coords::Spherical, [0], _) => {
+            Curl(oop_curl_geometry_sph_r_gv(cx, spacing))
+        }
+        _ => Cell,
     }
 }
 
-/// the per-component induction-flux divergences for the cell-B predictor, GR-lapse-weighted.
-/// flat: the gas area-weighted divergence, except the out-of-plane components' curl operators
-/// (`flat_oop_divergence`). curved: the covariant `alpha sqrt(gamma)` measure for every
-/// component, times the lapse `alpha(centroid)` — the same densitization contract as the gas
-/// godunov (the face kernel writes `G = F - (beta^n/alpha) U`, deferring one alpha to the
-/// divergence; see `gv_lapse_weight`). flat spacetime elides the weight (bit-identical).
+/// trace geometry before loading any flux. flat cartesian components
+/// share the local widths. the covariant law multiplies the divergence
+/// by the lapse at the cell centroid.
 fn bcell_flux_divs_gv<'t>(
     cx: TraceCx<'t>,
     coords: Coords,
     spacetime: Spacetime,
     spacing: &[Spacing],
-    ndim: usize,
-    comps: &[usize],
-    ncomp: usize,
     axes: &[usize],
+    components: &[usize],
 ) -> Vec<Gv<'t>> {
-    let (geo, dx) = bcell_godunov_geom(cx, coords, spacetime, spacing, ndim, axes);
-    let oop = match spacetime {
-        Spacetime::Minkowski => flat_oop_divergence(cx, coords, spacing, axes, ncomp),
-        _ => Vec::new(),
-    };
-    // coordinate-indexed cell centroid for the lapse alpha(x) (matching the gas godunov's
-    // convention: gridded axes at their centroids, ungridded slots zero). the curved path
-    // always carries a geometry (bcell_godunov_geom), so the centroid exists whenever the
-    // lapse is non-unit.
-    let coord_centroid: Vec<Gv> = match &geo {
-        Some(g) => {
-            let mut c = vec![Gv::ZERO; 3];
-            for d in 0..ndim {
-                c[axes[d]] = g.centroid[d];
-            }
-            c
-        }
-        None => Vec::new(),
-    };
-    let lapse = gv_lapse_weight(cx, coords, spacetime, &coord_centroid);
-    // one divergence per requested component (the predictor evaluates only the out-of-plane set),
-    // returned in `comps` order.
-    comps
+    let ndim = axes.len();
+    if coords == Coords::Cartesian && spacetime == Spacetime::Minkowski {
+        let widths: Vec<_> = (0..ndim)
+            .map(|dd| gv_axis_width(cx, dd, spacing[dd]))
+            .collect();
+        return components
+            .iter()
+            .map(|&cc| FaceFlux::Induction(cc).per_width(cx, ndim, |dd| widths[dd]))
+            .collect();
+    }
+
+    let cell = CellGeometryGv::for_spacetime(cx, coords, spacetime, spacing, axes, ndim);
+    let measures: Vec<_> = components
         .iter()
-        .map(|&c| {
-            let flux = FaceFlux::Induction(c);
-            let div = match oop.iter().find(|(component, _)| *component == c) {
-                Some((_, OopDiv::Plain)) => flux.per_width(cx, ndim, |dd| {
-                    gv_axis_face_at(cx, dd, spacing[dd], 1) - gv_axis_face_at(cx, dd, spacing[dd], 0)
+        .map(|&cc| {
+            let measure = induction_measure(cx, coords, spacetime, spacing, axes, cc);
+            (FaceFlux::Induction(cc), measure)
+        })
+        .collect();
+    let position = coordinate_slots(axes, &cell.centroid);
+    let lapse = gv_lapse_weight(cx, coords, spacetime, &position);
+    measures
+        .into_iter()
+        .map(|(flux, measure)| {
+            let div = match measure {
+                InductionMeasure::Cell => flux.weighted(cx, ndim, &cell),
+                InductionMeasure::Coordinate => flux.per_width(cx, ndim, |dd| {
+                    gv_axis_face_at(cx, dd, spacing[dd], 1)
+                        - gv_axis_face_at(cx, dd, spacing[dd], 0)
                 }),
-                Some((_, OopDiv::Curl(cell))) => flux.weighted(cx, ndim, cell),
-                None => match &geo {
-                    Some(cell) => flux.weighted(cx, ndim, cell),
-                    None => flux.per_width(cx, ndim, |dd| dx[dd]),
-                },
+                InductionMeasure::Curl(curl) => flux.weighted(cx, ndim, &curl),
             };
-            match lapse {
-                Some(a) => a * div,
-                None => div,
-            }
+            lapse.map_or(div, |alpha| alpha * div)
         })
         .collect()
 }
@@ -190,7 +157,7 @@ impl CellFieldStage {
             }
             let dt = cx.scalar("dt");
             let corrector = snapshot.map(|start| (start, Gv::from_f64(0.5)));
-            let divs = bcell_flux_divs_gv(cx, coords, spacetime, spacing, ndim, &oop, ncomp, axes);
+            let divs = bcell_flux_divs_gv(cx, coords, spacetime, spacing, axes, &oop);
             oop.iter()
                 .enumerate()
                 .map(|(ii, &cc)| {
@@ -203,48 +170,5 @@ impl CellFieldStage {
                 })
                 .collect()
         })
-    }
-}
-
-/// the cell-B godunov geometry: curvilinear or curved -> the gv cell geometry (area-weighted
-/// div); flat cartesian -> the uniform `dx_d` scalars. a curved cartesian chart (kerr-schild)
-/// still carries the (flat-equal) cartesian geometry so the lapse weight has a centroid to
-/// evaluate at — its covariant measure `alpha sqrt(gamma) = 1` equals the coordinate volume.
-fn bcell_godunov_geom<'t>(
-    cx: TraceCx<'t>,
-    coords: Coords,
-    spacetime: Spacetime,
-    spacing: &[Spacing],
-    ndim: usize,
-    axes: &[usize],
-) -> (Option<CellGeometryGv<'t>>, Vec<Gv<'t>>) {
-    if coords == Coords::Cartesian && spacetime == Spacetime::Minkowski {
-        (
-            None,
-            // per-cell widths: an unmapped axis reduces to its `dx_d` scalar, a graded one
-            // differences its own faces.
-            (0..ndim)
-                .map(|d| gv_axis_width(cx, d, spacing[d]))
-                .collect(),
-        )
-    } else {
-        // axes maps grid axis -> coordinate (identity for sph/3d-cyl; [0,2] for cyl r-z) so the
-        // area-weighted divergence uses the right radial axis for the cylindrical metric. a
-        // curved spacetime takes the covariant (alpha sqrt(gamma)) measure — the mag rows are
-        // densitized conserved laws of the same form as the gas (d_t(sqrt(g) B) + coordinate
-        // divergence), exactly like the gas godunov's geometry selection.
-        let g = match spacetime {
-            Spacetime::Minkowski => cell_geometry_gv(cx, coords, spacing, axes, ndim),
-            Spacetime::KerrKS => cell_geometry_covariant_gv(
-                cx,
-                coords,
-                spacing,
-                axes,
-                ndim,
-                Some(cx.scalar("kerr_spin")),
-            ),
-            _ => cell_geometry_covariant_gv(cx, coords, spacing, axes, ndim, None),
-        };
-        (Some(g), Vec::new())
     }
 }

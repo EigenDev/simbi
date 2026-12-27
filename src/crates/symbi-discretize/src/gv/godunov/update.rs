@@ -11,8 +11,8 @@ use symbi_algebra::Numeric;
 use super::{
     AdmittedSources, Coords, Dual, FieldRef, GeoSource, Gv, KernelProgram, KernelWrite, KerrKS,
     KerrKSCartesian, KerrKSCylindrical, NodeId, SchwarzschildKS, SchwarzschildKSCartesian,
-    SchwarzschildKSCylindrical, Spacetime, Spacing, Tensor, cell_geometry_covariant_gv,
-    cell_geometry_gv, grhd_covariant_source, grmhd_covariant_source, gv_axis_face_at,
+    SchwarzschildKSCylindrical, Spacetime, Spacing, Tensor, CellGeometryGv,
+    coordinate_slots, grhd_covariant_source, grmhd_covariant_source, gv_axis_face_at,
     gv_cell_midpoints, gv_divergence, gv_divergence_axisymmetric_torque, gv_divergence_coord,
     gv_geometric_source, gv_lapse_weight, gv_metric_volume_factor_at, gv_ungridded_slot,
     is_cartesian_uniform, planar_vertical_slot, splice_fused_sources_to_contribs, trace_kernel,
@@ -61,31 +61,10 @@ impl GodunovStage<'_> {
             // user source rides as a separate post-combine term at this weight; folding it into the
             // `ac*fe` multiply would distribute the rounding differently.
             let ac_dt = ac * dt;
-            // flat spacetime: the physical (orthonormal) finite-volume geometry. curved (GR): the
-            // covariant geometry — coordinate-form angular face weights (the alpha sqrt(gamma) measure),
-            // matching the covariant momentum S_i and the contravariant fluxes v^i; the orthonormal
-            // angular weights would leave every theta-direction force on S_theta short by a factor r.
-            // radial faces and the volume coincide, so 1D radial GR is bit-identical.
-            // a curved spacetime always needs the geometry (the metric position + the alpha sqrt(gamma)
-            // densitization measure), even on a cartesian-uniform grid where flat hydro skips it.
+            // the curved metric also needs a position on cartesian grids.
             let geo = (!is_cartesian_uniform(coords, spacing) || spacetime != Spacetime::Minkowski)
                 .then(|| {
-                    match spacetime {
-                        Spacetime::Minkowski => {
-                            cell_geometry_gv(cx, coords, spacing, axes, ndim as usize)
-                        }
-                        // spinning kerr: the densitized measure is Sigma sin(theta) — the spin rides the
-                        // `kerr_spin` kernel scalar into the face/volume moments.
-                        Spacetime::KerrKS => cell_geometry_covariant_gv(
-                            cx,
-                            coords,
-                            spacing,
-                            axes,
-                            ndim as usize,
-                            Some(cx.scalar("kerr_spin")),
-                        ),
-                        _ => cell_geometry_covariant_gv(cx, coords, spacing, axes, ndim as usize, None),
-                    }
+                    CellGeometryGv::for_spacetime(cx, coords, spacetime, spacing, axes, ndim as usize)
                 });
             // GR hydro evolves the fully densitized state (gammie et al. 2003; stone et al. 2024 eq. 20):
             // U = sqrt(-g)[rho u^t, T^t_i, -(T^t_t + rho u^t)] with the flux carrying the same measure, so
@@ -160,24 +139,14 @@ impl GodunovStage<'_> {
             // divergence + the geometric momentum source — is weighted by the lapse `alpha(x)`. the `u`
             // snapshot and the mesh-dilution term stay unweighted: they are the time / comoving parts.
             // flat spacetime -> `None` -> untouched, bit-identical (see `gv_lapse_weight`).
-            // the coordinate-indexed cell centroid (r at slot 0) for the lapse alpha(x); only the
-            // curvilinear path carries one (cartesian-uniform geo = None is always minkowski -> unused).
-            let coord_centroid: Vec<Gv> = match &geo {
-                Some(g) => {
-                    // the densitized law's cell average is over the plain coordinate volume, so its metric
-                    // sampling point is the arithmetic midpoint; the area-weighted law's average carries
-                    // the chart's volume element and reads the volume-weighted centroid.
-                    let mid = densitized.then(|| gv_cell_midpoints(cx, spacing, ndim as usize));
-                    let mut c = vec![Gv::ZERO; 3];
-                    for d in 0..(ndim as usize) {
-                        c[axes[d]] = match &mid {
-                            Some(m) => m[d],
-                            None => g.centroid[d],
-                        };
-                    }
-                    c
+            // the densitized state is averaged over coordinate volume.
+            // the area-weighted state samples the metric at its centroid.
+            let coord_centroid = match &geo {
+                Some(_) if densitized => {
+                    coordinate_slots(axes, &gv_cell_midpoints(cx, spacing, ndim as usize))
                 }
-                None => Vec::new(),
+                Some(cell) => coordinate_slots(axes, &cell.centroid),
+                None => [Gv::ZERO; 3],
             };
             assert!(
                 spacetime == Spacetime::Minkowski

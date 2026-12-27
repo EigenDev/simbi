@@ -10,7 +10,7 @@
 use symbi_algebra::Numeric;
 use symbi_carrier::Scalar;
 use super::{
-    Coords, Geometry, Gv, KernelProgram, KernelWrite, Spacing, TraceCx, gv_axis_face_at,
+    Coords, Geometry, Gv, KernelProgram, KernelWrite, Spacetime, Spacing, TraceCx, gv_axis_face_at,
     trace_kernel, volume_weighted_centroid,
 };
 
@@ -31,6 +31,38 @@ pub struct CellGeometryGv<'t> {
     /// volume average of 1 / r over the shell, int r dr / int r^2 dr. every other slot is the
     /// centroid
     pub connection: Vec<Gv<'t>>,
+}
+
+impl<'t> CellGeometryGv<'t> {
+    /// flat charts carry physical face areas. coordinate fluxes in
+    /// Kerr-Schild charts use the covariant face measure, including
+    /// the spin contribution to spherical moments.
+    pub(crate) fn for_spacetime(
+        cx: TraceCx<'t>,
+        coords: Coords,
+        spacetime: Spacetime,
+        spacing: &[Spacing],
+        axes: &[usize],
+        ndim: usize,
+    ) -> Self {
+        match spacetime {
+            Spacetime::Minkowski => cell_geometry_gv(cx, coords, spacing, axes, ndim),
+            Spacetime::SchwarzschildKS | Spacetime::KerrKS => {
+                let spin = (spacetime == Spacetime::KerrKS).then(|| cx.scalar("kerr_spin"));
+                cell_geometry_covariant_gv(cx, coords, spacing, axes, ndim, spin)
+            }
+        }
+    }
+}
+
+/// place gridded samples in coordinate slots for the metric. on an
+/// R-z plane the second sample occupies slot two, leaving phi zero.
+pub(crate) fn coordinate_slots<'t>(axes: &[usize], samples: &[Gv<'t>]) -> [Gv<'t>; 3] {
+    let mut slots = [Gv::ZERO; 3];
+    for (dd, &sample) in samples.iter().enumerate() {
+        slots[axes[dd]] = sample;
+    }
+    slots
 }
 
 /// `a^n` for a small literal power `n >= 1` as repeated multiply — exact, and the graph carries
