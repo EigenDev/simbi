@@ -1,15 +1,17 @@
 // =============================================================================
 // reaction.rs
 //
-// local scalar evolution from a rate and a prescribed timestep.
+// local evolution of a scalar or parcel from a rate and a prescribed timestep.
 //
 // usage:
 //   let step = rk2(|y| 2.0 * y * (1.0 - y / 8.0));
 //   let next = step(2.0, 0.5);
 // =============================================================================
 
-//! local scalar rates. the caller supplies the initial value and timestep.
+//! local rates on scalars and parcels. the caller supplies the initial state and timestep.
 
+pub mod two_temperature;
+pub use crate::integration::LocalState;
 pub use symbi_carrier::{Dual, Scalar};
 use symbi_ir::{Gv, SourceProgram, scalarize};
 pub use symbi_jit::JitError;
@@ -34,6 +36,7 @@ pub fn logistic<S: Scalar>(r: S, k: S) -> impl Fn(S) -> S {
 
 /// build a two-stage update for dy/dt = rate(y). both evaluations use the
 /// complete rate, so simultaneous processes add inside the closure.
+/// the rate must be defined at both states. use [try_rk2] to check them.
 ///
 /// ```
 /// use symbi::reaction::rk2;
@@ -42,11 +45,49 @@ pub fn logistic<S: Scalar>(r: S, k: S) -> impl Fn(S) -> S {
 /// let step = rk2(growth);
 /// assert_eq!(step(2.0, 0.5), 3.734375);
 /// ```
-pub fn rk2<S: Scalar>(rate: impl Fn(S) -> S) -> impl Fn(S, S) -> S {
+pub fn rk2<Y: LocalState>(rate: impl Fn(Y) -> Y::Rate) -> impl Fn(Y, Y::Scalar) -> Y {
     move |initial, dt| {
-        let predicted = predict(initial, dt, rate(initial));
-        correct(initial, predicted, dt, rate(predicted))
+        let accept = |_, _| Ok::<_, std::convert::Infallible>(());
+        trial(initial, dt, &rate, accept).unwrap_or_else(|never| match never {})
     }
+}
+
+/// where a host trial first left the law's domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Entry,
+    Predictor,
+    Endpoint,
+}
+
+/// check a positive finite interval and each state before evaluating
+/// its rate or returning the endpoint. the caller commits the result.
+pub fn try_rk2<Y: LocalState<Scalar = f64>>(
+    rate: impl Fn(Y) -> Y::Rate,
+    admissible: impl Fn(Y) -> bool,
+) -> impl Fn(Y, f64) -> Result<Y, Stage> {
+    move |initial, dt| {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(Stage::Entry);
+        }
+        trial(initial, dt, &rate, |stage, state| {
+            admissible(state).then_some(()).ok_or(stage)
+        })
+    }
+}
+
+fn trial<Y: LocalState, E>(
+    initial: Y,
+    dt: Y::Scalar,
+    rate: impl Fn(Y) -> Y::Rate,
+    check: impl Fn(Stage, Y) -> Result<(), E>,
+) -> Result<Y, E> {
+    check(Stage::Entry, initial)?;
+    let predicted = predict(initial, dt, rate(initial));
+    check(Stage::Predictor, predicted)?;
+    let next = correct(initial, predicted, dt, rate(predicted));
+    check(Stage::Endpoint, next)?;
+    Ok(next)
 }
 
 /// trace a scalar formula once and compile it for the host CPU. array slots
@@ -92,6 +133,20 @@ mod tests {
         let split = rk2(loss)(rk2(gain)(2.0, 0.25), 0.25);
         assert_eq!(split, 2.03125);
         assert_eq!(together(2.0, 0.25), 2.0);
+    }
+
+    #[test]
+    fn checked_decay_stops_before_sampling_a_negative_prediction() {
+        let step = try_rk2(
+            |x: f64| {
+                assert!(x >= 0.0);
+                -x
+            },
+            |x| x >= 0.0,
+        );
+        assert_eq!(step(1.0, 1.0), Ok(0.5));
+        assert_eq!(step(1.0, 1.0_f64.next_up()), Err(Stage::Predictor));
+        assert_eq!(step(-1.0, 0.5), Err(Stage::Entry));
     }
 
     #[test]

@@ -178,6 +178,57 @@ smooth fields where that limitation is acceptable. The
 beside a hot spot and compares the decay of two oblique waves.
 Run `cargo run -p symbi --example conduction` from `src/`.
 
+## Exchanging heat between ions and electrons
+
+An electron gains energy from the ions and loses some to radiation.
+How much energy leaves the gas?
+
+Take a parcel at rest and hold its volume fixed. The thermal energy
+density already includes the electrons, so the ions get the difference
+`total - electrons`. Track the energy that escapes in a separate field.
+
+```rust
+use symbi::reaction::try_rk2;
+use symbi::reaction::two_temperature::{Budget, Thermal, rates};
+
+let entry = Budget {
+    gas: Thermal { total: 12.0, electrons: 1.0 },
+    escaped: 0.0,
+};
+
+let (ce, ci, conductance) = (1.0, 3.0, 0.75);
+let cooling_time = 1.0;
+let loss = |electrons| electrons / cooling_time;
+let step = try_rk2(rates(ce, ci, conductance, loss), Budget::admissible);
+let next = step(entry, 0.5).unwrap();
+
+assert_eq!(next.gas.electrons, 1.21875);
+assert_eq!(next.gas.ions(), 10.15625);
+assert_eq!(next.escaped, 0.625);
+assert_eq!(next.gas.total + next.escaped, entry.gas.total);
+```
+
+The ions gave up 0.84375. The electrons kept 0.21875 and radiated
+0.625. Only the radiation reduced the gas total. The [law](src/reaction/two_temperature.rs)
+computes the two powers once per stage. The parcel specifies which
+fields each transfer changes. The same RK2 integrator advances a
+single population or the whole parcel.
+
+Supply positive heat capacities per volume, nonnegative conductance
+and a nonnegative loss law. The host function `try_rk2` checks the
+timestep and applies the supplied state predicate at entry, after
+prediction and at the endpoint. If the predictor fails, the trial
+ends before the loss law sees that state. Keep the rate free of side
+effects. Commit the returned budgets only after all cells accept the
+interval.
+
+Run `cargo run -p symbi --example two_temperature` from `src/`. The
+[example](examples/two_temperature.rs) compares the solution with an
+exact cooling curve, retries a rejected step and restores the three
+columns from memory with a different partition boundary. It covers
+local energy exchange at fixed volume. Transport and compression are
+separate problems.
+
 ## What crosses a face?
 
 Put a stationary gas on either side of a face. Give both sides the

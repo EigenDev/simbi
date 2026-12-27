@@ -66,6 +66,10 @@ name = "disk"
 test = true
 
 [[example]]
+name = "two_temperature"
+test = true
+
+[[example]]
 name = "reaction_diffusion"
 test = true
 

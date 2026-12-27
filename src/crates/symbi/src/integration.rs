@@ -1,8 +1,8 @@
 // =============================================================================
 // integration.rs
 //
-// scalar RK2 updates for local and spatial rates. the caller supplies
-// the rate evaluated on the matching stage.
+// shared RK2 arithmetic for scalar stencils and local parcels. a state
+// determines how its rates change the fields. the stage table sets the weights.
 //
 // usage:
 //   let predicted = predict(initial, dt, first);
@@ -10,22 +10,55 @@
 // =============================================================================
 
 use crate::sim::state::Timestepping;
+use symbi_algebra::Numeric;
 use symbi_carrier::Scalar;
 
-#[inline]
-pub(crate) fn predict<S: Scalar>(initial: S, dt: S, rate: S) -> S {
-    initial + dt * rate
+/// a local state and its instantaneous rates. the rate can describe
+/// transfers between fields, so its type can differ from the state.
+pub trait LocalState: Copy {
+    type Scalar: Scalar;
+    type Rate;
+
+    /// apply a constant rate for the supplied interval.
+    fn advance(self, dt: Self::Scalar, rate: Self::Rate) -> Self;
+
+    /// combine corresponding fields using the integrator's weights.
+    fn blend(
+        self,
+        other: Self,
+        combine: impl Fn(Self::Scalar, Self::Scalar) -> Self::Scalar,
+    ) -> Self;
+}
+
+impl<S: Scalar> LocalState for S {
+    type Scalar = S;
+    type Rate = S;
+
+    fn advance(self, dt: S, rate: S) -> Self {
+        self + dt * rate
+    }
+
+    fn blend(self, other: Self, combine: impl Fn(S, S) -> S) -> Self {
+        combine(self, other)
+    }
 }
 
 #[inline]
-pub(crate) fn correct<S: Scalar>(initial: S, predicted: S, dt: S, rate: S) -> S {
+pub(crate) fn predict<Y: LocalState>(initial: Y, dt: Y::Scalar, rate: Y::Rate) -> Y {
+    initial.advance(dt, rate)
+}
+
+#[inline]
+pub(crate) fn correct<Y: LocalState>(initial: Y, predicted: Y, dt: Y::Scalar, rate: Y::Rate) -> Y {
     let (initial_weight, stage_weight) = const {
         match Timestepping::Rk2.stages() {
             &[(0.0, 1.0), weights] => weights,
             _ => panic!("RK2 requires an Euler predictor and one corrector"),
         }
     };
-    let initial_weight = S::from_f64(initial_weight);
-    let stage_weight = S::from_f64(stage_weight);
-    initial_weight * initial + stage_weight * (predicted + dt * rate)
+    let initial_weight = Y::Scalar::from_f64(initial_weight);
+    let stage_weight = Y::Scalar::from_f64(stage_weight);
+    initial.blend(predicted.advance(dt, rate), |entry, stage| {
+        initial_weight * entry + stage_weight * stage
+    })
 }
