@@ -32,6 +32,7 @@ mod exec;
 mod layout;
 mod params;
 mod runtime_source;
+pub(crate) mod stage_inputs;
 mod types;
 
 pub use exec::*;

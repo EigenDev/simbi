@@ -8,9 +8,9 @@
 // =============================================================================
 
 use super::{
-    CtMethod, FieldRef, FieldStore, KernelSet, MemorySpace, MhdSubstrateKernelSet,
+    CtMethod, FieldStore, KernelSet, MemorySpace, MhdSubstrateKernelSet,
     OrderedNumeric, Regime, Scalar, ScalarBind, ScalarRef, dispatch_driven_boundaries,
-    dispatch_named, dispatch_runtime_source, kernel_bindings, kernel_geom, mhd_geom_suffix,
+    dispatch_named, dispatch_runtime_source, kernel_geom, mhd_geom_suffix,
     refuse_gradient_faces, scalars_for, spacetime_slug,
 };
 
@@ -586,53 +586,17 @@ where
     }
 
     fn godunov_inputs(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> Option<Vec<symbi_sim::stage_readiness::StageInput>> {
-        use symbi_sim::stage::{FieldSet, PhaseKind};
-        use symbi_sim::stage_readiness::{Part, StageInput, Version};
         if !self.transfers_energy(sim) {
             return None;
         }
-        let own = |field, version| StageInput { field, part: Part::Interior, version, reach: 0 };
-        Some(vec![
-            own(FieldSet::CONS, Version::StageEntry),
-            own(FieldSet::UN, Version::StepEntry),
-            own(FieldSet::FLUX, Version::After(PhaseKind::Efield)),
-        ])
+        crate::regimes::mhd_substrate::transferred_gas_inputs(sim, Self::kernel_prefix())
     }
 
     fn flux_inputs(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> Option<Vec<symbi_sim::stage_readiness::StageInput>> {
-        use symbi_sim::stage::{FieldSet, PhaseKind};
-        use symbi_sim::stage_readiness::{Part, StageInput, Version};
-        // by the baked bindings of each sweep direction's kernel: the primitives and the
-        // magnetic field the stage opens with, each cell's own and its neighbors' as far as the
-        // reconstruction reaches, and the wave speeds the speed pass leaves where the fan reads
-        // them
+        use crate::regimes::substrate_kernels::stage_inputs;
+        let names = (0..D).map(|dd| self.face_flux_kernel(sim, dd));
         let reach = <Self as KernelSet<D, 3, Mem, Sc>>::reconstruction_reach(self);
-        let opening = |field| [
-            StageInput { field, part: Part::Interior, version: Version::StageEntry, reach: 0 },
-            StageInput { field, part: Part::Halo, version: Version::StageEntry, reach },
-        ];
-        let mut inputs: Vec<StageInput> = Vec::new();
-        for dir in 0..D {
-            for (bound, written) in kernel_bindings(&self.face_flux_kernel(sim, dir)).iter() {
-                if *written {
-                    continue;
-                }
-                let read: Vec<StageInput> = match bound {
-                    FieldRef::PrimRho | FieldRef::PrimPre | FieldRef::PrimVel(_) => opening(FieldSet::PRIM).to_vec(),
-                    FieldRef::PrimMag(_) | FieldRef::BCell(_) | FieldRef::ConsMag(_) | FieldRef::BFaceNormal => opening(FieldSet::MAG).to_vec(),
-                    FieldRef::WaveSpeedL(_) | FieldRef::WaveSpeedR(_) => {
-                        vec![StageInput { field: FieldSet::WAVE_SPEEDS, part: Part::Interior, version: Version::After(PhaseKind::WaveSpeeds), reach: 0 }]
-                    }
-                    _ => return None,
-                };
-                for input in read {
-                    if !inputs.contains(&input) {
-                        inputs.push(input);
-                    }
-                }
-            }
-        }
-        Some(inputs)
+        stage_inputs::face_sweeps(names, reach)
     }
 
     fn efield_inputs(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> Option<Vec<symbi_sim::stage_readiness::StageInput>> {

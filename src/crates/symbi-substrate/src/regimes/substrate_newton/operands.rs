@@ -71,31 +71,13 @@ impl AdiabaticStageRead {
         Mem: MemoryStorage + Sync,
         Sc: Scalar + OrderedNumeric,
     {
-        use crate::regimes::substrate_kernels::{godunov_kernel_name, godunov_with_sources_kernel_name, kernel_bindings};
-        use symbi_ir::{FieldRef, StateSlot};
-        use symbi_sim::stage::{FieldSet, PhaseKind};
-        use symbi_sim::stage_readiness::{Part, StageInput, Version};
+        use crate::regimes::substrate_kernels::{godunov_kernel_name, godunov_with_sources_kernel_name, stage_inputs};
+        use symbi_sim::stage::PhaseKind;
         let name = match fused_source {
             None => godunov_kernel_name(sim, self.godunov_prefix()),
             Some(bound) => godunov_with_sources_kernel_name(sim, self.godunov_prefix(), &bound.source_id),
         };
-        let mut inputs: Vec<StageInput> = Vec::new();
-        for (bound, _) in kernel_bindings(&name).iter() {
-            let (field, version) = match bound {
-                FieldRef::State { slot: StateSlot::Cons, .. } => (FieldSet::CONS, Version::StageEntry),
-                FieldRef::State { slot: StateSlot::UN, .. } => (FieldSet::UN, Version::StepEntry),
-                FieldRef::State { slot: StateSlot::Flux, .. } | FieldRef::MassFlux(_) | FieldRef::NrgFlux(_) | FieldRef::MomFlux { .. } => {
-                    (FieldSet::FLUX, Version::After(PhaseKind::Flux))
-                }
-                FieldRef::PrimRho | FieldRef::PrimPre | FieldRef::PrimVel(_) => (FieldSet::PRIM, Version::StageEntry),
-                _ => return None,
-            };
-            let input = StageInput { field, part: Part::Interior, version, reach: 0 };
-            if !inputs.contains(&input) {
-                inputs.push(input);
-            }
-        }
-        Some(inputs)
+        stage_inputs::gas_update(&name, PhaseKind::Flux)
     }
 
     /// the conserved update from the face fluxes, with the baked source `fused_source` names

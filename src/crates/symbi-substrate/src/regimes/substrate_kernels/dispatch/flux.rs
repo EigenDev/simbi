@@ -96,12 +96,26 @@ pub fn dispatch_flux<const D: usize, const DOF: usize, Mem, Sc>(
     Mem: MemoryStorage + Sync,
     Sc: Scalar + OrderedNumeric,
 {
-    let motion = if stationary_flux_applies(sim, prefix, dir, spec) {
-        symbi_discretize::coords::FaceMotion::Stationary
-    } else {
-        symbi_discretize::coords::FaceMotion::Moving
-    };
+    let motion = face_motion(sim, prefix, dir, spec);
     dispatch_flux_with_motion(sim, pre, prefix, dir, primary, spec, motion);
+}
+
+pub(crate) fn face_motion<const D: usize, const DOF: usize, Mem, Sc>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
+    prefix: &str,
+    dir: usize,
+    spec: FluxSpec,
+) -> symbi_discretize::coords::FaceMotion
+where
+    Mem: MemoryStorage,
+    Sc: Scalar + OrderedNumeric,
+{
+    use symbi_discretize::coords::FaceMotion;
+    if stationary_flux_applies(sim, prefix, dir, spec) {
+        FaceMotion::Stationary
+    } else {
+        FaceMotion::Moving
+    }
 }
 
 /// the face-flux kernel the dispatch along `dir` runs for scheme `spec` and face motion `motion`:

@@ -199,6 +199,37 @@ pub(crate) fn fill_cell_field<const D: usize, const DOF: usize, Mem, Sc>(
     );
 }
 
+fn stage_suffix<const D: usize, const DOF: usize, Mem, Sc>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
+) -> String
+where
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+{
+    let chart = mhd_geom_suffix(sim.geom.coords, &sim.geom.axes);
+    let spacetime = crate::regimes::substrate_kernels::spacetime_slug(sim.geom.spacetime);
+    format!("{chart}{spacetime}")
+}
+
+fn gas_kernel_name<const D: usize>(prefix: &str, suffix: &str, weighted: bool) -> String {
+    let replay = if weighted { "_pcp" } else { "" };
+    format!("{prefix}_godunov_stage{replay}{suffix}_{D}d")
+}
+
+/// the CT energy transfer supplies the final face fluxes to the gas update.
+pub(crate) fn transferred_gas_inputs<const D: usize, Mem, Sc>(
+    sim: &FieldStore<D, 3, Mem, Sc>,
+    prefix: &str,
+) -> Option<Vec<symbi_sim::stage_readiness::StageInput>>
+where
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+{
+    use crate::regimes::substrate_kernels::stage_inputs;
+    let name = gas_kernel_name::<D>(prefix, &stage_suffix(sim), false);
+    stage_inputs::gas_update(&name, symbi_sim::stage::PhaseKind::Efield)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn godunov_stage_impl<const D: usize, const DOF: usize, Mem, Sc>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
@@ -213,17 +244,7 @@ fn godunov_stage_impl<const D: usize, const DOF: usize, Mem, Sc>(
     Mem: MemorySpace + Sync,
     Sc: Scalar + OrderedNumeric,
 {
-    // mhd_geom_suffix keys on the grid-axis set (sim.geom.axes): cyl r-z [0,2] -> "_cyl_rz",
-    // r-phi disk [0,1] -> "_cyl_rphi", identity geometries -> "" / "_sph" / "_cyl". a curved
-    // spacetime appends the spacing + spacetime slugs on both the gas stage and the bcell
-    // predictor (each carries the covariant measure).
-    let base_sfx = mhd_geom_suffix(sim.geom.coords, &sim.geom.axes);
-    let st = crate::regimes::substrate_kernels::spacetime_slug(sim.geom.spacetime);
-    // the geometry / spacing / spacetime slugs all ride the name — a log-radial grid selects the
-    // geometric-mean cell geometry (`_logr`), exactly like the GR and hydro stages. uniform grids
-    // get sp = "" so the name is unchanged; a log-radial flat MHD run selects the `_logr` kernel
-    // (baked for the curvilinear charts); silently reusing the uniform-geometry one would mis-weight it.
-    let sfx = format!("{base_sfx}{st}");
+    let suffix = stage_suffix(sim);
 
     // the gas + bcell stages all bind by manifest (dispatch_named) — no hand-built buffer list.
     // `kernel_geom` gives the log-aware per-axis scalars (face-0 start + linear width / log decade-
@@ -311,11 +332,7 @@ fn godunov_stage_impl<const D: usize, const DOF: usize, Mem, Sc>(
         !weighted || sim.geom.spacetime != symbi_geometry::Spacetime::Minkowski,
         "the geometric-source-weighted stage requires a curved spacetime"
     );
-    let gname = if weighted {
-        format!("{gas_prefix}_godunov_stage_pcp{sfx}_{D}d")
-    } else {
-        format!("{gas_prefix}_godunov_stage{sfx}_{D}d")
-    };
+    let gname = gas_kernel_name::<D>(gas_prefix, &suffix, weighted);
     let gscalars = scalars_for(&gname, &scalar);
     let pre_bind = if has_energy {
         sim.fields.prim.pre_field().expect("prim.pre")
@@ -342,7 +359,7 @@ fn godunov_stage_impl<const D: usize, const DOF: usize, Mem, Sc>(
         } else {
             CellFieldStage::Rk2
         };
-        let bname = stage.kernel_name(&sfx, D);
+        let bname = stage.kernel_name(&suffix, D);
         let bscalars = scalars_for(&bname, &scalar);
         dispatch_named(
             sim,

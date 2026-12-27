@@ -43,16 +43,15 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
         Some(Box::new(move |sim, dir| read.flux(sim, dir)))
     }
 
-    fn flux_inputs(&self, _store: &FieldStore<D, DOF, Mem, Sc>) -> Option<Vec<symbi_sim::stage_readiness::StageInput>> {
-        use symbi_sim::stage::FieldSet;
-        use symbi_sim::stage_readiness::{Part, StageInput, Version};
-        // the primitives the stage opens with: each cell's own, and its neighbors' as far as the
-        // face reconstruction reaches, into the halo beside a tile's edge
+    fn flux_inputs(&self, sim: &FieldStore<D, DOF, Mem, Sc>) -> Option<Vec<symbi_sim::stage_readiness::StageInput>> {
+        use crate::regimes::substrate_kernels::{face_flux_kernel_name, face_motion, stage_inputs};
+        let spec = self.flux_spec();
+        let names = (0..D).map(|dd| {
+            let motion = face_motion(sim, "adiabatic", dd, spec);
+            face_flux_kernel_name(sim, "adiabatic", dd, spec, motion)
+        });
         let reach = <Self as KernelSet<D, DOF, Mem, Sc>>::reconstruction_reach(self);
-        Some(vec![
-            StageInput { field: FieldSet::PRIM, part: Part::Interior, version: Version::StageEntry, reach: 0 },
-            StageInput { field: FieldSet::PRIM, part: Part::Halo, version: Version::StageEntry, reach },
-        ])
+        stage_inputs::face_sweeps(names, reach)
     }
 
     fn godunov_inputs(&self, sim: &FieldStore<D, DOF, Mem, Sc>) -> Option<Vec<symbi_sim::stage_readiness::StageInput>> {

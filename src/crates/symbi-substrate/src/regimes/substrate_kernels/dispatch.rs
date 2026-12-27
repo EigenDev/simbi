@@ -39,6 +39,7 @@ pub use excision::{
     dispatch_fofc_evidence_outside_sphere, dispatch_fofc_flag_unexcised, excise_pass_count_for,
 };
 pub use feedback::{dispatch_body_feedback, dispatch_body_feedback_iso};
+pub(crate) use flux::face_motion;
 pub use flux::{
     FluxSpec, dispatch_flux, dispatch_flux_with_motion, face_flux_kernel_name,
     stationary_flux_applies,

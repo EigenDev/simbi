@@ -59,7 +59,7 @@ pub(crate) use snapshot::{
     fofc_copy_fields, restore_step, snapshot, snapshot_retry, snapshot_stage,
 };
 pub use stage::alfven_stiffness_max;
-pub(crate) use stage::{fill_cell_field, godunov_stage, godunov_stage_pcp, shift_magnetic_energy};
+pub(crate) use stage::{fill_cell_field, godunov_stage, godunov_stage_pcp, shift_magnetic_energy, transferred_gas_inputs};
 
 use crate::regimes::substrate_kernels::dispatch_fields_each;
 use face_algebra::field_fill_over;
