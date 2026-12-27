@@ -44,7 +44,7 @@ pub use types::*;
 // a resolver reads a bind by its typed family: `ct_role` for the reserved CT scratch,
 // `free_payload` for the spelling of a free scratch slot.
 pub(crate) use binding::{
-    bind_by_manifest, ct_role, free_payload, resolve_path, resolve_snapshot_into,
+    bind_by_manifest, bind_manifest, ct_role, free_payload, resolve_path, resolve_snapshot_into,
 };
 // the typed (field, is_output) manifest: what a kernel actually reads and writes. public so a
 // caller deciding whether to run a producer can ask the consumer instead of re-deriving which

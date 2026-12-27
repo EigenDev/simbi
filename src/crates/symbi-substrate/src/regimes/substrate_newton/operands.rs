@@ -8,8 +8,8 @@
 // =============================================================================
 
 use super::{
-    FieldStore, FluxSpec, FusedSourceBinding, MemoryStorage, OrderedNumeric, Scalar, ScalarBind,
-    ScalarRef, dispatch_flux, dispatch_godunov_maybe_fused, dispatch_named, scalars_for,
+    FieldStore, FluxSpec, FusedSourceBinding, MemoryStorage, OrderedNumeric, Scalar,
+    dispatch_flux, dispatch_godunov_maybe_fused,
 };
 
 /// what the adiabatic flux, conserved update and recovery read besides the store they run on:
@@ -109,16 +109,6 @@ impl AdiabaticStageRead {
         );
     }
 
-    /// the baked kernel `c2p` launches on `sim`
-    fn c2p_kernel<Mem, Sc, const D: usize, const DOF: usize>(sim: &FieldStore<D, DOF, Mem, Sc>) -> String
-    where
-        Mem: MemoryStorage + Sync,
-        Sc: Scalar + OrderedNumeric,
-    {
-        let sfx = symbi_discretize::kernel_slug::newtonian_lift_suffix(sim.geom.coords, DOF, D);
-        format!("adiabatic_c2p{sfx}_{D}d")
-    }
-
     /// what `c2p` consumes of `sim`, read off the inputs the baked kernel binds: the conserved
     /// state as the stage hook leaves it ahead of the recovery, at the cell alone. `None` where
     /// the kernel reads a field outside the conserved state
@@ -127,12 +117,7 @@ impl AdiabaticStageRead {
         Mem: MemoryStorage + Sync,
         Sc: Scalar + OrderedNumeric,
     {
-        use symbi_ir::{FieldRef, StateSlot};
-        use symbi_sim::stage::{FieldSet, PhaseKind};
-        use symbi_sim::stage_readiness::{Part, StageInput, Version};
-        let bound = crate::regimes::substrate_kernels::kernel_bindings(&Self::c2p_kernel(sim));
-        let reads_cons_alone = bound.iter().filter(|(_, written)| !written).all(|(read, _)| matches!(read, FieldRef::State { slot: StateSlot::Cons, .. }));
-        reads_cons_alone.then(|| vec![StageInput { field: FieldSet::CONS, part: Part::Interior, version: Version::AfterHook(PhaseKind::C2p), reach: 0 }])
+        super::recovery::Recovery::for_store(sim, None).inputs()
     }
 
     /// the primitives recovered from the conserved fields, with the recovery status of each cell
@@ -141,38 +126,6 @@ impl AdiabaticStageRead {
         Mem: MemoryStorage + Sync,
         Sc: Scalar + OrderedNumeric,
     {
-        // the primitives now hold a state recovered from the conserved fields; anything
-        // reading prim.* outside the evolve loop checks this before trusting it.
-        sim.mark_primitives_recovered();
-        // cons -> prim, all DOF velocities; the manifest binds cons.* -> prim.* (the cyl
-        // c2p writes prim.vel_0..2, automatic). "prim.pre" resolves to the prim pressure.
-        let pre = sim
-            .fields
-            .prim
-            .pre_field()
-            .expect("Newtonian requires prim.pre");
-        let name = Self::c2p_kernel(sim);
-        let scalars = scalars_for(&name, |bind| match bind {
-            ScalarBind::Ref(ScalarRef::Gamma) => Sc::from_f64(self.gamma),
-            o => panic!("adiabatic c2p: unexpected scalar {o:?}"),
-        });
-        // the c2p status channel binds as the kernel's scratch output: the
-        // recovery writes its accept/reject fact alongside the candidate.
-        dispatch_named(
-            sim,
-            pre,
-            Some(&sim.fields.c2p_error),
-            0,
-            &name,
-            &sim.geom.interior,
-            &[],
-            &scalars,
-        );
-        // the dye concentration is part of the recovered primitive state: prim.chi =
-        // cons.chi / den, so a restored conserved state carries its concentration with it
-        if sim.has_passive_scalar() {
-            let cname = format!("chi_c2p_{D}d");
-            dispatch_named(sim, pre, None, 0, &cname, &sim.geom.interior, &[], &[]);
-        }
+        super::recovery::Recovery::for_store(sim, None).run(sim, self.gamma);
     }
 }

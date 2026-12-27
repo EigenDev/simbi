@@ -31,6 +31,33 @@ The dispatch functions bind the recorded inputs and outputs. For magnetic update
 | Rebuild a corrected stage from its snapshots | [snapshot.rs](src/regimes/mhd_substrate/snapshot.rs), [correction.rs](src/regimes/mhd_substrate/correction.rs) |
 | Apply the magnetic slip operator and solve the coupled system | [slip_operator.rs](src/regimes/mhd_substrate/slip_operator.rs), [slip_solve.rs](src/regimes/mhd_substrate/slip_solve.rs) |
 
+## Reusing a recovery plan
+
+For a 2D Cartesian ideal gas with two momentum components and passive dye, the
+CPU can recover pressure, velocity, density, dye concentration, and the cell
+status in one pass. Enable the `recovery-fusion` feature on `symbi-substrate`.
+After seeding a simulation, prepare its kernel set in the same Rayon pool that
+will run it.
+
+```rust
+use std::num::NonZeroUsize;
+use symbi::symbi_exec::plan::HostPlans;
+
+let mut plans = HostPlans::default();
+let rounds = NonZeroUsize::new(9).unwrap();
+let choice = kernels.prepare_recovery(&sim, &mut plans, rounds)?;
+evolve(&mut sim, &kernels, end_time)?;
+```
+
+Keep `plans` across simulations and call `prepare_recovery` for each kernel
+set. The first call times both launch orders on disposable outputs. The cache
+remembers either decision for the kernel, precision, allocation, interior,
+pool width, caller context, and blocking policy. The plan binds the current
+simulation's fields and gamma at each launch. Drop the cache to recalibrate.
+
+Without preparation or a matching candidate, the driver launches the ordinary
+kernels. Dye transport still runs after the mass flux is corrected.
+
 ## Notes
 
 Pointwise sources run inside the Godunov kernel. Tests check that this gives

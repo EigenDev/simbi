@@ -71,12 +71,14 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
     }
 
     fn c2p_inputs(&self, sim: &FieldStore<D, DOF, Mem, Sc>) -> Option<Vec<symbi_sim::stage_readiness::StageInput>> {
-        self.stage_read().c2p_inputs(sim)
+        super::recovery::Recovery::for_store(sim, self.recovery_plan.as_ref()).inputs()
     }
 
     fn c2p_apart(&self) -> Option<symbi_sim::substrate_seam::RecoveryApart<D, DOF, Mem, Sc>> {
-        let read = self.stage_read();
-        Some(Box::new(move |sim| read.c2p(sim)))
+        let (plan, gamma) = (self.recovery_plan, self.gamma);
+        Some(Box::new(move |sim| {
+            super::recovery::Recovery::for_store(sim, plan.as_ref()).run(sim, gamma);
+        }))
     }
 
     fn hydrostatic_balance(&self) -> bool {
@@ -101,7 +103,7 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
     }
 
     fn c2p(&self, sim: &FieldStore<D, DOF, Mem, Sc>) {
-        self.stage_read().c2p(sim);
+        super::recovery::Recovery::for_store(sim, self.recovery_plan.as_ref()).run(sim, self.gamma);
     }
 
     fn godunov_stage(&self, sim: &FieldStore<D, DOF, Mem, Sc>, dt: f64, a0: f64, ac: f64) {

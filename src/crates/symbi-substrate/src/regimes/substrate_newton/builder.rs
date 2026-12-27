@@ -25,6 +25,7 @@ impl<Mem: MemoryStorage, Sc: Scalar + OrderedNumeric, const D: usize>
             cfl_number,
             theta: 1.0,
             cfl_scratch,
+            recovery_plan: None,
             fused_source: None,
             additive_source: None,
             runtime_source: None,
