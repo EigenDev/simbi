@@ -109,6 +109,7 @@ pub struct AdiabaticSubstrateKernelSet<
 > {
     pub gamma: f64,
     pub cfl_number: f64,
+    snapshot_plan: Option<symbi_exec::plan::HostPlan<D>>,
     recovery_plan: Option<symbi_exec::plan::HostPlan<D>>,
     /// a diagnostic control the replay tests alone set: the axisymmetric godunov stage with the
     /// azimuthal momentum in source form, against the torque form

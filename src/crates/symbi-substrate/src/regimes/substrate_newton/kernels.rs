@@ -71,14 +71,13 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
     }
 
     fn c2p_inputs(&self, sim: &FieldStore<D, DOF, Mem, Sc>) -> Option<Vec<symbi_sim::stage_readiness::StageInput>> {
-        super::recovery::Recovery::for_store(sim, self.recovery_plan.as_ref()).inputs()
+        super::recovery::inputs(sim, self.gamma, self.recovery_plan.as_ref())
     }
 
     fn c2p_apart(&self) -> Option<symbi_sim::substrate_seam::RecoveryApart<D, DOF, Mem, Sc>> {
-        let (plan, gamma) = (self.recovery_plan, self.gamma);
-        Some(Box::new(move |sim| {
-            super::recovery::Recovery::for_store(sim, plan.as_ref()).run(sim, gamma);
-        }))
+        let plan = self.recovery_plan;
+        let gamma = self.gamma;
+        Some(Box::new(move |sim| super::recovery::run(sim, gamma, plan.as_ref())))
     }
 
     fn hydrostatic_balance(&self) -> bool {
@@ -103,7 +102,7 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
     }
 
     fn c2p(&self, sim: &FieldStore<D, DOF, Mem, Sc>) {
-        super::recovery::Recovery::for_store(sim, self.recovery_plan.as_ref()).run(sim, self.gamma);
+        super::recovery::run(sim, self.gamma, self.recovery_plan.as_ref());
     }
 
     fn godunov_stage(&self, sim: &FieldStore<D, DOF, Mem, Sc>, dt: f64, a0: f64, ac: f64) {
@@ -427,21 +426,9 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
     }
 
     fn snapshot(&self, sim: &FieldStore<D, DOF, Mem, Sc>) {
-        // u_n = cons (all DOF components), bound by manifest over the full allocated domain.
-        let pre = sim
-            .fields
-            .prim
-            .pre_field()
-            .expect("Newtonian requires prim.pre");
-        let sfx = symbi_discretize::kernel_slug::newtonian_lift_suffix(sim.geom.coords, DOF, D);
-        let name = format!("adiabatic_snapshot{sfx}_{D}d");
-        dispatch_named(sim, pre, None, 0, &name, &sim.geom.allocated, &[], &[]);
-        // the dye snapshot rides alongside: u_n.chi = cons.chi, the rk combine's
-        // step-start state.
-        if sim.has_passive_scalar() {
-            let cname = format!("chi_snapshot_{D}d");
-            dispatch_named(sim, pre, None, 0, &cname, &sim.geom.allocated, &[], &[]);
-        }
+        crate::regimes::gas_dye::Operation::HoldAdiabatic
+            .launches(sim, self.snapshot_plan.as_ref())
+            .run(sim, sim.fields.prim.pre_field().expect("Newtonian requires prim.pre"));
     }
 
     fn chi_flux(&self, sim: &FieldStore<D, DOF, Mem, Sc>) {

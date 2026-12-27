@@ -400,3 +400,34 @@ fn a_refused_step_restores_the_dye_in_each_precision() {
     double::a_refused_step_restores_the_dye("dyed-refused-double");
     single::a_refused_step_restores_the_dye("dyed-refused-single");
 }
+
+#[test]
+fn single_precision_plans_preserve_the_dyed_march() {
+    use std::num::NonZeroUsize;
+    use symbi_exec::plan::{Choice, HostPlans};
+
+    let mut sim = single::dyed_seed();
+    let mut kernels = sim.substrate();
+    let mut plans = HostPlans::default();
+    let rounds = NonZeroUsize::new(1).unwrap();
+    let copy = "adiabatic_dye_snapshot_2d";
+    let recovery = "adiabatic_dye_c2p_2d";
+    for (name, window) in [(copy, &sim.geom.allocated), (recovery, &sim.geom.interior)] {
+        plans.prepare::<f32, ()>(name, &sim.geom.allocated, window, || Ok(Choice::Fused)).unwrap();
+    }
+    for (name, picked) in [
+        (copy, kernels.prepare_snapshot(&sim, &mut plans, rounds).unwrap()),
+        (recovery, kernels.prepare_recovery(&sim, &mut plans, rounds).unwrap()),
+    ] {
+        let available = symbi_aot::kernel_exists(name);
+        assert_eq!(picked, if available { Choice::Fused } else { Choice::Separate });
+    }
+    let initial = single::dye(&sim).0;
+    prime(&mut sim, &kernels).unwrap();
+    assert!(march(&mut sim, &kernels, T_END, 1, |_| ControlFlow::Continue(())).halt.is_none());
+    assert_eq!(sim.time, T_END);
+    assert_ne!(single::dye(&sim).0, initial);
+    let control = single::dyed(None);
+    assert_eq!(single::bits(&sim), single::bits(&control));
+    assert_eq!(single::dye_bits(&sim), single::dye_bits(&control));
+}

@@ -25,6 +25,7 @@ impl<Mem: MemoryStorage, Sc: Scalar + OrderedNumeric, const D: usize>
             cfl_number,
             theta: 1.0,
             cfl_scratch,
+            snapshot_plan: None,
             recovery_plan: None,
             fused_source: None,
             additive_source: None,
@@ -274,5 +275,18 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize>
             balance: self.balance,
             rusanov: false,
         }
+    }
+}
+
+impl<Sc: Scalar + OrderedNumeric> AdiabaticSubstrateKernelSet<symbi_xpu::HostMemory, Sc, 2> {
+    /// prepare the gas and dye step-start copy over the full allocation.
+    pub fn prepare_snapshot(
+        &mut self,
+        sim: &FieldStore<2, 2, symbi_xpu::HostMemory, Sc>,
+        plans: &mut symbi_exec::plan::HostPlans<2>,
+        rounds: std::num::NonZeroUsize,
+    ) -> symbi_xpu::Result<symbi_exec::plan::Choice> {
+        crate::regimes::gas_dye::Operation::HoldAdiabatic
+            .prepare(&mut self.snapshot_plan, sim, plans, rounds)
     }
 }

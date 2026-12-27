@@ -50,6 +50,7 @@ const ISO_GAMMA: f64 = 1.0;
 
 /// a D-generic isothermal `KernelSet`, every method substrate-generated.
 pub struct IsoSubstrateKernelSet<Mem: MemorySpace, Sc: Scalar + OrderedNumeric, const D: usize> {
+    snapshot_plan: Option<symbi_exec::plan::HostPlan<D>>,
     pub cs: f64,
     /// dimensionless acoustic crossing factor: tau = c_drain dx / signal_speed.
     pub c_drain: f64,
@@ -128,6 +129,7 @@ impl<Mem: MemorySpace, Sc: Scalar + OrderedNumeric, const D: usize>
         let cfl_scratch = Field::<Sc, D, Mem>::zeros(alloc_domain)
             .expect("failed to allocate iso CFL scratch field");
         Self {
+            snapshot_plan: None,
             cs,
             c_drain: 1.0,
             viscosity: 0.0,
@@ -636,23 +638,9 @@ impl<Mem: MemorySpace + Sync, Sc: Scalar + OrderedNumeric, const D: usize, const
     }
 
     fn snapshot(&self, sim: &FieldStore<D, DOF, Mem, Sc>) {
-        // u_n = cons (pure copy), no energy law, over the full allocated domain.
-        let name = format!("iso_snapshot{}_{D}d", symbi_discretize::kernel_slug::newtonian_lift_suffix(sim.geom.coords, DOF, D));
-        let (inputs, outputs) =
-            bind_by_manifest(&name, |b| resolve_snapshot_into(sim, &sim.workspace.u_n, b));
-        dispatch_fields::<Sc, Mem, D>(
-            &name,
-            &sim.geom.allocated,
-            &sim.geom.allocated,
-            &inputs,
-            &outputs,
-            &[],
-            &[],
-        );
-        if sim.has_passive_scalar() {
-            let name = format!("chi_snapshot_{D}d");
-            dispatch_named(sim, &self.pre, None, 0, &name, &sim.geom.allocated, &[], &[]);
-        }
+        crate::regimes::gas_dye::Operation::HoldIsothermal
+            .launches(sim, self.snapshot_plan.as_ref())
+            .run(sim, &self.pre);
     }
 
     fn has_additive_source(&self) -> bool {
@@ -892,4 +880,17 @@ impl<Mem: MemorySpace, Sc: Scalar + OrderedNumeric, const D: usize>
 impl<Mem: MemorySpace, Sc: Scalar + OrderedNumeric, const D: usize>
     symbi_sim::substrate_seam::WithResistivity for IsoSubstrateKernelSet<Mem, Sc, D>
 {
+}
+
+impl<Sc: Scalar + OrderedNumeric> IsoSubstrateKernelSet<symbi_xpu::HostMemory, Sc, 2> {
+    /// prepare the gas and dye step-start copy over the full allocation.
+    pub fn prepare_snapshot(
+        &mut self,
+        sim: &FieldStore<2, 2, symbi_xpu::HostMemory, Sc>,
+        plans: &mut symbi_exec::plan::HostPlans<2>,
+        rounds: std::num::NonZeroUsize,
+    ) -> symbi_xpu::Result<symbi_exec::plan::Choice> {
+        crate::regimes::gas_dye::Operation::HoldIsothermal
+            .prepare(&mut self.snapshot_plan, sim, plans, rounds)
+    }
 }

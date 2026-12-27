@@ -11,6 +11,7 @@
 
 pub mod dual_energy;
 pub mod fofc;
+mod gas_dye;
 pub mod mhd_substrate;
 pub mod regime_substrate;
 pub mod source_config;

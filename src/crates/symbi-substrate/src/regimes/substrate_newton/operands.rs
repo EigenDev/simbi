@@ -117,7 +117,7 @@ impl AdiabaticStageRead {
         Mem: MemoryStorage + Sync,
         Sc: Scalar + OrderedNumeric,
     {
-        super::recovery::Recovery::for_store(sim, None).inputs()
+        super::recovery::inputs(sim, self.gamma, None)
     }
 
     /// the primitives recovered from the conserved fields, with the recovery status of each cell
@@ -126,6 +126,6 @@ impl AdiabaticStageRead {
         Mem: MemoryStorage + Sync,
         Sc: Scalar + OrderedNumeric,
     {
-        super::recovery::Recovery::for_store(sim, None).run(sim, self.gamma);
+        super::recovery::run(sim, self.gamma, None);
     }
 }
