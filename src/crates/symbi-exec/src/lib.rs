@@ -18,4 +18,5 @@ pub mod engine;
 pub mod fusion;
 pub use symbi_algebra::exact_sum;
 pub mod layout;
+pub mod plan;
 pub mod policy;
