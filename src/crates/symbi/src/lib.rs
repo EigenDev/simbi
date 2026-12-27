@@ -20,6 +20,8 @@ pub mod prelude;
 // realized on the engine through the source admission door.
 pub mod problem;
 
+pub mod constrained_transport;
+
 // the substrate (KernelSets + regime->KernelSet map + dispatch) and the kernel
 // support utilities live in the `symbi-substrate` crate; re-exported at the
 // `crate::regimes` / `crate::kernels` paths, which is where evolve, refinement,

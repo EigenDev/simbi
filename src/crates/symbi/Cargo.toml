@@ -58,6 +58,10 @@ serde = { version = "1", features = ["alloc"] }
 # thread counts reported by the benches, a worker pool in one example and one test
 rayon = "1"
 
+[[example]]
+name = "constrained_transport"
+test = true
+
 # zone-cycle throughput benches (Mzcps). custom main(), so harness = false.
 # mhd_2p5d_bench runs on device under --features cuda, host cpu otherwise.
 [[bench]]
