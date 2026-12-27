@@ -313,7 +313,9 @@ pub fn try_fuse(a: KernelProgram, b: KernelProgram) -> Result<KernelProgram, Fus
     let reads_center_alone = |reader: &crate::effects::Effects, resource: &crate::effects::Resource| {
         use crate::effects::ReadFootprint;
         use crate::passes::stencil_reach::AxisReach;
-        reader.reads().filter(|(read, _)| *read == resource).all(|(_, footprint)| match footprint {
+        reader.reads().filter(|(read, _)| {
+            crate::effects::shared_resource(read, resource).is_some()
+        }).all(|(_, footprint)| match footprint {
             ReadFootprint::Point => true,
             ReadFootprint::Bounded(reach) => reach.0.iter().all(|axis| *axis == AxisReach::Bounded(0)),
             ReadFootprint::Unbounded => false,

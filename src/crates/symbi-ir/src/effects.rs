@@ -19,7 +19,7 @@
 //  for dep in earlier.dependences_into(&later) { /* Raw/War/Waw evidence */ }
 // =============================================================================
 
-use symbi_abi::FieldBind;
+use symbi_abi::{FieldBind, SweepAxis};
 
 use crate::gv::KernelProgram;
 use crate::passes::scalarize::scalarize_kernel;
@@ -82,6 +82,18 @@ pub enum Dependence {
     War { resource: Resource },
     /// both kernels write the same resource.
     Waw { resource: Resource },
+}
+
+/// exact identities include scratch and external namespaces. a sweep-relative
+/// flux also overlaps its explicitly indexed buffer until the sweep is known.
+pub(crate) fn shared_resource(a: &Resource, b: &Resource) -> Option<Resource> {
+    if a == b {
+        return Some(a.clone());
+    }
+    match (a, b) {
+        (FieldBind::Ref(left), FieldBind::Ref(right)) => left.shared_flux(*right).map(FieldBind::Ref),
+        _ => None,
+    }
 }
 
 impl Effects {
@@ -158,38 +170,45 @@ impl Effects {
         })
     }
 
+    /// specialize the flux resources for a launch. normalization joins the
+    /// footprints when an active and an indexed access land on one buffer.
+    pub fn bind_fluxes(&self, sweep: SweepAxis) -> Self {
+        let bind = |res: &Resource| match res {
+            FieldBind::Ref(field) => FieldBind::Ref(field.bind_flux(sweep)),
+            other => other.clone(),
+        };
+        Self::normalized(
+            self.reads().map(|(res, reach)| (bind(res), reach.clone())),
+            self.writes().map(bind),
+        )
+    }
+
     /// the data dependences a scheduler must honor when this kernel runs before
     /// `later`. each shared resource yields one entry per hazard present; the
     /// list is canonical (resource spelling, then hazard kind).
     pub fn dependences_into(&self, later: &Effects) -> Vec<Dependence> {
-        let a_reads: Vec<&Resource> = self.reads().map(|(r, _)| r).collect();
-        let a_writes: Vec<&Resource> = self.writes().collect();
-        let b_reads: Vec<&Resource> = later.reads().map(|(r, _)| r).collect();
-        let b_writes: Vec<&Resource> = later.writes().collect();
-
-        let mut deps: Vec<Dependence> = Vec::new();
-        for w in &a_writes {
-            if b_reads.contains(w) {
-                deps.push(Dependence::Raw {
-                    resource: (*w).clone(),
-                });
+        let mut deps = Vec::new();
+        for written in self.writes() {
+            for (read, _) in later.reads() {
+                if let Some(resource) = shared_resource(written, read) {
+                    deps.push(Dependence::Raw { resource });
+                }
+            }
+            for next in later.writes() {
+                if let Some(resource) = shared_resource(written, next) {
+                    deps.push(Dependence::Waw { resource });
+                }
             }
         }
-        for r in &a_reads {
-            if b_writes.contains(r) {
-                deps.push(Dependence::War {
-                    resource: (*r).clone(),
-                });
-            }
-        }
-        for w in &a_writes {
-            if b_writes.contains(w) {
-                deps.push(Dependence::Waw {
-                    resource: (*w).clone(),
-                });
+        for (read, _) in self.reads() {
+            for written in later.writes() {
+                if let Some(resource) = shared_resource(read, written) {
+                    deps.push(Dependence::War { resource });
+                }
             }
         }
         deps.sort_by(|x, y| dependence_order(x).cmp(&dependence_order(y)));
+        deps.dedup();
         deps
     }
 }
@@ -560,5 +579,31 @@ mod effects_laws {
         assert_eq!(forward, reversed, "equal semantic sets must compare equal");
         // both variants survive — the spelling collision did not dedup them.
         assert_eq!(forward.reads().count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod swept_flux_tests {
+    use super::*;
+    use symbi_abi::FieldRef;
+
+    #[test]
+    fn flux_aliases_join_reach_and_preserve_all_three_hazards() {
+        let active = FieldBind::Ref(FieldRef::flux_den());
+        let fixed = FieldBind::Ref(FieldRef::MassFlux(1));
+        let effects = Effects::normalized(
+            [(active.clone(), ReadFootprint::Point), (fixed.clone(), ReadFootprint::Unbounded)],
+            [active.clone()],
+        );
+        let bound = effects.bind_fluxes(SweepAxis::new(1, 2));
+        assert_eq!(bound.accesses(), [Access::ReadWrite(fixed.clone(), ReadFootprint::Unbounded)]);
+        let deps = effects.dependences_into(&bound);
+        assert_eq!(deps.len(), 3);
+        assert!(deps.contains(&Dependence::Raw { resource: fixed.clone() }));
+        assert!(deps.contains(&Dependence::War { resource: fixed.clone() }));
+        assert!(deps.contains(&Dependence::Waw { resource: fixed }));
+        let user = FieldBind::user("mass_flux[1]");
+        let external = Effects::normalized([(user, ReadFootprint::Point)], []);
+        assert!(effects.dependences_into(&external).is_empty());
     }
 }

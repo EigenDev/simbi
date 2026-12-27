@@ -3,28 +3,15 @@
 //
 // typed names for the kernel field buffers that cross the trace -> dispatch ABI.
 //
-// a kernel field is the link between the traced graph (which declares it via
-// `cx.field(key, runtime_path)`) and the host dispatch (which binds the backing
-// buffer by that runtime path). that link is a bare dotted string — and the same
-// buffer is spelled three ways across five layers (`ir_key` `cons_mom_k`,
-// `runtime_path` `cons.mom_k`, source short name `mom`) with nothing forcing them
-// to agree. aliases make it worse: `flux.den` and `mass_flux[d]` name the same
-// buffer under two spellings. a string minted on one side and matched on the
-// other drifts silently — the exact failure mode `MeshScalar` was built to kill.
-//
-// `FieldRef` mints each field's canonical wire name in exactly one place
-// (`name()`), and `parse()` recovers the typed ref from a runtime path. the
-// consumer (`resolve_path`) parses once at the decode boundary and matches
-// exhaustively — adding a field is then a compile error until every match covers
-// it. the `GvKernel` manifest stays string-typed; only the decode chokepoint
-// goes typed.
+// a fan writes into the active sweep. a divergence names each direction
+// explicitly. binding the sweep gives both operators the same storage identity.
+// the manifest carries the typed field. name and parse serve the wire boundary.
 //
 // usage:
-//  // consumer (dispatch): match FieldRef::parse(path)? {
-//  //     FieldRef::State { slot: StateSlot::Cons, comp: StateComp::Den } => ..,
-//  //     FieldRef::MassFlux(ax) => ..,  // alias of flux[ax].den
-//  // }
+//   let mass = FieldRef::flux_den().bind_flux(sweep);
 // =============================================================================
+
+use crate::SweepAxis;
 
 /// selects the allocated state-buffer family (`Cons`, `UN`, `UStage`, `Flux`),
 /// which all share the component shape `{den, nrg, mom_k}`. `Cons` is the live
@@ -166,6 +153,45 @@ pub enum FieldRef {
 }
 
 impl FieldRef {
+    /// bind a fan's active flux to the same buffer its cell update reads.
+    /// fixed directions and fields outside the flux family retain their identity.
+    pub fn bind_flux(self, sweep: SweepAxis) -> Self {
+        self.on_axis(sweep.index() as u8)
+    }
+
+    fn on_axis(self, axis: u8) -> Self {
+        match self {
+            Self::State { slot: StateSlot::Flux, comp } => match comp {
+                StateComp::Den => Self::MassFlux(axis),
+                StateComp::Mom(comp) => Self::MomFlux { comp, axis },
+                StateComp::Nrg => Self::NrgFlux(axis),
+                StateComp::Chi => Self::ChiFlux(axis),
+            },
+            Self::FluxMag(comp) => Self::BFlux { dir: axis, comp },
+            other => other,
+        }
+    }
+
+    /// the grid direction carried by an explicitly indexed flux.
+    pub fn flux_axis(self) -> Option<u8> {
+        match self {
+            Self::MassFlux(axis) | Self::NrgFlux(axis) | Self::ChiFlux(axis)
+            | Self::MomFlux { axis, .. } | Self::BFlux { dir: axis, .. } => Some(axis),
+            _ => None,
+        }
+    }
+
+    /// an active sweep can select any direction of the same flux.
+    /// identify the shared buffer by its more specific spelling.
+    pub fn shared_flux(self, other: Self) -> Option<Self> {
+        if let Some(axis) = self.flux_axis() {
+            (other.on_axis(axis) == self).then_some(self)
+        } else {
+            let axis = other.flux_axis()?;
+            (self.on_axis(axis) == other).then_some(other)
+        }
+    }
+
     /// true for a field derived from the current primitives within a stage, whose meaning is
     /// confined to that stage: the intercell fluxes (gas, induction, passive scalar) and the
     /// per-cell Riemann wave speeds. every such field is produced by an earlier pass of the same
@@ -702,5 +728,30 @@ mod tests {
             let back: FieldBind = serde_json::from_str(&json).unwrap();
             assert_eq!(back, bind, "round-trip of '{name}'");
         }
+    }
+}
+
+#[cfg(test)]
+mod flux_tests {
+    use super::*;
+
+    #[test]
+    fn selecting_a_sweep_preserves_the_physical_component() {
+        let sweep = SweepAxis::new(1, 2);
+        for (active, stored) in [
+            (FieldRef::flux_den(), FieldRef::MassFlux(1)),
+            (FieldRef::flux_nrg(), FieldRef::NrgFlux(1)),
+            (FieldRef::flux_mom(2), FieldRef::MomFlux { comp: 2, axis: 1 }),
+            (FieldRef::State { slot: StateSlot::Flux, comp: StateComp::Chi }, FieldRef::ChiFlux(1)),
+            (FieldRef::FluxMag(2), FieldRef::BFlux { dir: 1, comp: 2 }),
+        ] {
+            assert_eq!(active.bind_flux(sweep), stored);
+            assert_eq!(stored.bind_flux(SweepAxis::new(0, 2)), stored);
+            assert_eq!(stored.shared_flux(active), Some(stored));
+            assert_eq!(active.shared_flux(stored), Some(stored));
+            assert_eq!(stored.shared_flux(active.bind_flux(SweepAxis::new(0, 2))), None);
+        }
+        assert_eq!(FieldRef::cons_den().bind_flux(sweep), FieldRef::cons_den());
+        assert_eq!(FieldRef::PrimMag(2).shared_flux(FieldRef::BFlux { dir: 1, comp: 2 }), None);
     }
 }

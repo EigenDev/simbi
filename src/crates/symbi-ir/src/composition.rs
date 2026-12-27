@@ -155,6 +155,15 @@ impl Composition {
         }
     }
 
+    /// a leaf with the flux bindings of one sweep. keep the program's
+    /// positional ABI intact while comparing the selected storage fields.
+    pub fn sweep(program: KernelProgram, axis: symbi_abi::SweepAxis) -> Self {
+        let effects = program.effects().bind_fluxes(axis);
+        Self {
+            form: Form::Leaf { program, effects },
+        }
+    }
+
     /// the structure of this composition.
     pub fn view(&self) -> CompositionView<'_> {
         match &self.form {

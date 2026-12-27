@@ -537,3 +537,28 @@ fn untiled_kernels_still_fuse_as_before() {
         "untiled+untiled -> untiled"
     );
 }
+
+#[test]
+fn in_place_flux_fusion_checks_the_active_sweeps_neighbor_reads() {
+    use symbi_abi::FieldRef;
+    let indexed = FieldRef::MassFlux(0);
+    let active = FieldRef::flux_den();
+    let writer = || {
+        let (kernel, root) = trace_with(interior_grade(), |cx: TraceCx| {
+            (cx.field("stored", indexed) + cx.lit(1.0)).node()
+        });
+        KernelProgram::new(kernel, vec![KernelWrite::new("new", indexed, root)])
+    };
+    let reader = |offset| {
+        let (kernel, root) = trace_with(interior_grade(), |cx: TraceCx| {
+            cx.field_shifted("active", active, 1, 0, offset).node()
+        });
+        KernelProgram::new(kernel, vec![KernelWrite::new("density", FieldRef::cons_den(), root)])
+    };
+    assert_eq!(writer().effects().in_place().count(), 1);
+    for offset in [-1, 1] {
+        for result in [try_fuse(writer(), reader(offset)), try_fuse(reader(offset), writer())] {
+            assert!(matches!(result, Err(FusionError::InPlaceNeighborRead { field }) if field == indexed.name()));
+        }
+    }
+}
