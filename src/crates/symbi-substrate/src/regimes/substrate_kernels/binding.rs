@@ -335,15 +335,9 @@ pub(crate) fn kernel_scalar_names(name: &str) -> Arc<[(String, ScalarBind)]> {
     named
 }
 
-/// resolve a kernel's recorded runtime path to the sim field that backs it. the path is
-/// parsed once into a typed `FieldRef` (the trace <-> dispatch ABI vocabulary, minted in
-/// `symbi_ir`) and matched exhaustively — adding a field variant is then a compile error
-/// here until it is bound, and the wire name can no longer drift from the producer.
-///
-/// `pre` overrides `prim.pre` (iso's substrate-owned pressure vs the Newtonian prim.pre —
-/// same field for the energy regimes); `dir` resolves the per-dir flux kernel's `flux.*`
-/// writes; `scratch` backs the cfl `scratch`/`c` output. mom/vel/flux indices ride in the
-/// `FieldRef`, so DOF != NDIM and the axis-role velocity gather need no special-casing.
+/// bind a manifest field to storage. a fan's active flux and the update's
+/// indexed flux select the same buffer through the sweep binding.
+/// `pre` supplies the closure's pressure and `scratch` the caller's workspace.
 pub(crate) fn resolve_path<'a, const D: usize, const DOF: usize, Mem, Sc>(
     sim: &'a FieldStore<D, DOF, Mem, Sc>,
     pre: Option<&'a Field<Sc, D, Mem>>,
@@ -367,7 +361,7 @@ where
             // the stage input — `u_n` at the first stage of a multi-stage scheme (the driver elides
             // the redundant copy there), else the `u_stage` snapshot. resolved by the one accessor.
             StateSlot::UStage => sim.stage_input(),
-            StateSlot::Flux => &f.flux[dir],
+            StateSlot::Flux => unreachable!("sweep binding indexes each gas flux"),
         };
         match comp {
             StateComp::Den => &group.den,
@@ -380,10 +374,8 @@ where
     };
     let mhd = || f.mhd.as_ref().expect("mhd path requires MHD fields");
 
-    // the path was parsed to a typed `FieldRef` once at manifest load (kernel_bindings /
-    // dispatch_runtime_ir); the dispatch hot path is string-free. this is an
-    // exhaustive match: adding a `FieldRef` variant is a compile error until bound.
-    match fref {
+    let sweep = symbi_ir::SweepAxis::new(dir, D);
+    match fref.bind_flux(sweep) {
         FieldRef::PrimRho => &f.prim.rho,
         FieldRef::IsoCs2 => f
             .cs2
@@ -431,7 +423,7 @@ where
         // the conserved magnetic field is the cell B (ideal MHD); the induction flux is bflux
         // in the dispatch's sweep direction.
         FieldRef::ConsMag(c) => &mhd().bcell[c as usize],
-        FieldRef::FluxMag(c) => &mhd().bflux[dir][c as usize],
+        FieldRef::FluxMag(_) => unreachable!("sweep binding indexes each induction flux"),
         // the resolved face field of the sweep direction, present on a run with the poynting
         // energy-flux transfer
         FieldRef::FaceMag(c) => &mhd()

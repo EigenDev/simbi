@@ -8,7 +8,7 @@
 // =============================================================================
 
 use super::{ct_edges, ct_face_curl, fofc_copy_fields};
-use crate::regimes::substrate_kernels::{bind_by_manifest, ct_role, dispatch_fields_each};
+use crate::regimes::substrate_kernels::{bind_by_manifest, ct_role, dispatch_fields_each, resolve_path};
 use symbi_algebra::OrderedNumeric;
 use symbi_carrier::Scalar;
 use symbi_grid::Field;
@@ -63,20 +63,14 @@ pub(crate) fn poynting_transfer<const D: usize, const DOF: usize, Mem, Sc>(
     Sc: Scalar + OrderedNumeric,
 {
     let mhd = sim.fields.mhd.as_ref().expect("MHD requires mhd fields");
-    let poynting = poynting_fields(sim);
     for dir in 0..D {
         let (incident, _) = ct_face_curl::<D>(dir, &sim.geom.axes);
         let incident = incident.expect("CT energy transport requires incident edges");
         let name = format!("rmhd_poynting_transfer_{D}d_{dir}");
-        let energy_flux = sim.fields.flux[dir]
-            .nrg_field()
-            .expect("the poynting transfer moves the energy flux");
         let slot = |b: &FieldBind| -> &Field<Sc, D, Mem> {
             match b {
-                FieldBind::Ref(FieldRef::FluxMag(c)) => &mhd.bflux[dir][*c as usize],
-                FieldBind::Ref(FieldRef::FaceMag(c)) => &poynting.face_mag[dir][*c as usize],
-                FieldBind::Ref(FieldRef::FaceNrg) => &poynting.face_nrg[dir],
-                FieldBind::Ref(r) if *r == FieldRef::flux_nrg() => energy_flux,
+                FieldBind::Ref(r) if matches!(r, FieldRef::FluxMag(_) | FieldRef::FaceMag(_) | FieldRef::FaceNrg)
+                    || *r == FieldRef::flux_nrg() => resolve_path(sim, None, None, dir, *r),
                 _ => match ct_role(b) {
                     Some(CtScratch::Edge(CtEdgeCt::Emf)) => &mhd.efield[incident.a],
                     Some(CtScratch::Edge(CtEdgeCt::EmfIncident(t))) => &mhd.efield[incident.of(t)],
