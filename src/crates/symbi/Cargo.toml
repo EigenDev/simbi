@@ -19,6 +19,8 @@ hip = ["gpu", "symbi-xpu/hip", "symbi-grid/hip", "symbi-exec/hip", "symbi-sim/hi
 hdf5 = []  # placeholder for symbi-py compat
 
 [dependencies]
+# fork-join scans and reductions on host partitions
+rayon = "1"
 symbi-algebra = { path = "../symbi-algebra" }
 symbi-geometry = { path = "../symbi-geometry" }
 symbi-hydro = { path = "../symbi-hydro" }
@@ -54,8 +56,6 @@ bitflags = { version = "2", features = ["std"] }
 either = { version = "1", default-features = false, features = ["use_std"] }
 hashbrown = "0.16"
 serde = { version = "1", features = ["alloc"] }
-# thread counts reported by the benches, a worker pool in one example and one test
-rayon = "1"
 
 [[example]]
 name = "constrained_transport"
@@ -63,6 +63,10 @@ test = true
 
 [[example]]
 name = "disk"
+test = true
+
+[[example]]
+name = "poisson"
 test = true
 
 [[example]]

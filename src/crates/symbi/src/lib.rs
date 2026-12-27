@@ -23,6 +23,7 @@ pub mod problem;
 pub mod constrained_transport;
 pub mod disk;
 mod integration;
+pub mod poisson;
 pub mod reaction;
 pub mod stencil;
 

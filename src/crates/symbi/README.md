@@ -229,6 +229,53 @@ columns from memory with a different partition boundary. It covers
 local energy exchange at fixed volume. Transport and compression are
 separate problems.
 
+## Solving Poisson's equation on a periodic line
+
+Suppose you own five cells. The source is zero in all five. Can you
+set the field to zero and go home?
+
+```rust
+use symbi::poisson::{Method, periodic_parts};
+
+let left = [0.0; 5];
+let mut right = [0.0; 11];
+right[0] = 1.0;
+right[8] = -1.0;
+
+let result = periodic_parts(&[&left, &right], 1.0, 1e-10, Method::TwoScans)?;
+assert_eq!(result.field[0], [0.5, 0.0, -0.5, -1.0, -1.5]);
+assert_eq!(result.residual, 0.0);
+```
+
+Zero source gives you a constant slope. The rest of the line sets
+that slope to `-0.5`. Applying the Laplacian reads one neighbor on
+either side. Solving for the field takes information from every part.
+
+Use `periodic(&rhs, dx, rtol, method)` for a single slice or pass
+nonempty slices in spatial order to `periodic_parts`. Both solve
+`laplacian(u) = rhs` on at least three uniformly spaced cells.
+The source must average to zero for a periodic solution to exist.
+The solver checks this across the full line, then fixes the additive
+constant by setting the mean potential to zero.
+
+* `Method::TwoScans` integrates the source to face slopes and the
+  slopes to cell values. A tree of partial sums supplies each
+  partition with the contribution from all preceding cells.
+* `Method::DampedJacobi { max_sweeps }` relaxes from zero. Each
+  sweep reads the neighboring endpoints of the same iterate.
+  The slowest waves take more sweeps as the grid gets finer.
+
+Both methods return a field only when the largest absolute residual
+is at most `rtol` times the largest absolute source. A failed solve
+returns a reason, including the achieved residual if the budget ran
+out. The [host implementation](src/poisson/host.rs) uses the Rayon
+pool and keeps the field partitioned. The [cell residual](src/poisson.rs)
+uses the same scalar arithmetic as diffusion.
+
+Run `cargo run -p symbi --example poisson` from `src/` to compare
+both methods against the discrete and continuum solutions of a
+cosine on a ring.
+
 ## What crosses a face?
 
 Put a stationary gas on either side of a face. Give both sides the
