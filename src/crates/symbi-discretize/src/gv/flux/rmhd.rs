@@ -9,7 +9,7 @@
 
 use super::{
     Coords, FieldRef, Gamma, GammaInv, Gv, IdealGas, KernelProgram, KernelWrites, KerrKS, Matrix,
-    Metric, Normalized, Rmhd, RmhdGr, Spacetime, Spacing, SpatialMetric, Tensor, TileSpec, TraceCx,
+    Metric, Normalized, Rmhd, RmhdGr, Spacetime, SpatialMetric, Tensor, TileSpec, TraceCx,
     Valencia, cell_geometry_gv, gv_axis_face_at, gv_ungridded_slot, hlld_rmhd_gr_ortho,
     hlle_state_with_speeds, hlle_with_speeds,
     magnetic::{adiabatic_face, magnetic_flux_writes, magnetic_states},
@@ -96,6 +96,14 @@ fn rmhd_flux_with_states_gv(ndim: u8, dir: u8, coord_n: usize, face_states: bool
     tiled_face(k, writes, ndim as usize, dir)
 }
 
+/// the light-cone Rusanov fan supplies the first-order correction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrMhdFan {
+    Hlle,
+    Hlld,
+    Rusanov,
+}
+
 /// the RMHD face flux on a curved spatial metric — the GRMHD path (valencia covariant U/F via
 /// `RmhdGr` + the per-cell exact-quartic coordinate wave speeds). PLM-reconstruct the 8 MHD
 /// primitives (the normal B from the staggered face field, gardiner-stone), build the in-kernel
@@ -108,18 +116,14 @@ fn rmhd_flux_with_states_gv(ndim: u8, dir: u8, coord_n: usize, face_states: bool
 /// is `(alpha v^n - beta^n) B^i - (alpha v^i - beta^i) B^n`, so beyond the uniform
 /// `-(beta^n/alpha) U` subtraction every mag row i gains `+(beta^i/alpha) B^n` (the radial row of
 /// a transverse sweep included; B^n is the shared face field, so the term is side-symmetric).
-/// spinning kerr is excluded until the dragging-consistent reconstruction extends to B (design
-/// 44 phase C). the metric's ungridded polar slot takes the equatorial pi/2 (exact for the
+/// the metric's ungridded polar slot takes the equatorial pi/2 (exact for the
 /// theta-symmetric 1D radial problem), the azimuthal slot zero.
 pub fn rmhd_flux_gr_gv(
+    stage: &super::GrMhdStage<'_>,
     dir: u8,
-    spacetime: Spacetime,
-    coords: Coords,
-    spacing: &[Spacing],
-    axes: &[usize],
-    hlld: bool,
-    rusanov: bool,
+    fan: GrMhdFan,
 ) -> KernelProgram {
+    let super::GodunovStage { spacetime, coords, spacing, axes, .. } = *stage.layout();
     let ndim = axes.len();
     let (k, writes) = trace(|cx| {
         let coord_n = axes[dir as usize];
@@ -263,7 +267,7 @@ pub fn rmhd_flux_gr_gv(
         let covariant_nrg = |f: &symbi_hydro::MhdCons<_, 3>| {
             alpha * f.nrg() + (alpha - Gv::ONE) * f.den() - beta.dot(f.mom())
         };
-        if hlld && !rusanov {
+        if fan == GrMhdFan::Hlld {
             let w = if has_shift {
                 beta[coord_n] / alpha
             } else {
@@ -279,7 +283,7 @@ pub fn rmhd_flux_gr_gv(
             return magnetic_flux_writes(&flux);
         }
         // the first-order Rusanov correction uses the light cone.
-        let (s_l, s_r) = if rusanov {
+        let (s_l, s_r) = if fan == GrMhdFan::Rusanov {
             let lam = alpha * regime.metric.gamma_inv.diag(coord_n).sqrt();
             (Gv::ZERO - lam, lam)
         } else {

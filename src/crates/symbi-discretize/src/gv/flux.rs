@@ -25,7 +25,7 @@ mod relativistic;
 pub use relativistic::{rhd_flux_gv, rhd_flux_gr_gv};
 
 mod rmhd;
-pub use rmhd::{rmhd_flux_gv, rmhd_flux_poynting_gv, rmhd_flux_gr_gv};
+pub use rmhd::{GrMhdFan, rmhd_flux_gv, rmhd_flux_poynting_gv, rmhd_flux_gr_gv};
 
 use super::*;
 

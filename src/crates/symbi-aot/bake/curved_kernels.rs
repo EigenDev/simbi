@@ -10,11 +10,9 @@
 use super::{
     Geom, gen_curvilinear_hydro, gen_inertial_momentum_probe_sph_2d, gen_iso_ghost_fill,
     gen_iso_wave_speed_map_sph_log_1d, gen_neumann_ghost_fill, gen_rhd_gr_family,
-    gen_rhd_kerr_ghost_fill, gen_rmhd_bcell_from_bface_gr, gen_rmhd_bcell_godunov, gen_rmhd_c2p_gr, gen_rmhd_ct_gr, gen_rmhd_ct_gr_3d,
-    gen_rmhd_face_flux_gr, gen_rmhd_face_flux_gr_mode, gen_rmhd_geometric_source,
-    gen_rmhd_godunov_gr, gen_rmhd_gr_gas_family, gen_rmhd_gr_uct, gen_rmhd_gr_uct_3d,
-    gen_rmhd_gr_uct_hlld, gen_rmhd_gr_wave_speeds_cell, gen_rmhd_kerr_ghost_fill,
-    gen_rmhd_wave_speed_map, gen_robin_ghost_fill, gen_snapshot,
+    gen_rhd_kerr_ghost_fill, gen_rmhd_bcell_from_bface_gr, gen_rmhd_ct_gr, gen_rmhd_ct_gr_3d,
+    gen_rmhd_geometric_source, gen_rmhd_gr_gas_family, gen_rmhd_gr_uct, gen_rmhd_gr_uct_3d,
+    gen_rmhd_gr_uct_hlld, gen_rmhd_kerr_ghost_fill, gen_robin_ghost_fill, gen_snapshot,
 };
 
 pub(super) fn emit(out_dir: &str) {
@@ -39,7 +37,7 @@ pub(super) fn emit(out_dir: &str) {
     // tagged `_sph_ks`: the radial spacing is a runtime `map_kind` scalar, and encoding it as a
     // kernel-name axis would bake a separate kernel per map.
     for ndim in 1u8..=2 {
-        gen_rhd_gr_family(out_dir, ndim, Geom::sph(ndim).schwarzschild_ks());
+        gen_rhd_gr_family(out_dir, Geom::sph(ndim).schwarzschild_ks());
     }
     // GR cartesian kerr-schild: the (x, y) equatorial slice of the horizon-penetrating
     // chart — non-diagonal gamma_ij = delta_ij + 2M x_i x_j / r^3, a shift beta^i on every axis, and
@@ -49,11 +47,8 @@ pub(super) fn emit(out_dir: &str) {
     // only), and the
     // metric-aware c2p / per-sweep flux (the shift rides every sweep's fan). tagged `_ks` (cartesian
     // suffix is empty). baked for the 2D equatorial slice and the full 3D box.
-    for (ks, ndim) in [
-        (Geom::cart(2).schwarzschild_ks(), 2u8),
-        (Geom::cart(3).schwarzschild_ks(), 3u8),
-    ] {
-        gen_rhd_gr_family(out_dir, ndim, ks);
+    for ks in [Geom::cart(2).schwarzschild_ks(), Geom::cart(3).schwarzschild_ks()] {
+        gen_rhd_gr_family(out_dir, ks);
     }
     // spinning kerr on the cartesian chart (`_kerr`, cartesian suffix empty): the rank-1
     // kerr-schild metric gamma_ij = delta_ij + 2H l_i l_j with the oblate-spheroidal radius,
@@ -63,8 +58,8 @@ pub(super) fn emit(out_dir: &str) {
     // through the swirl components of l (no extra momentum DOF: DOF == D on this chart). the
     // 2D instance is the exact equatorial slice (l_z = 0 at z = 0). same kernel family as the
     // a = 0 cartesian loop; the covariant geodesic source rides the autodiff Dual pass.
-    for (kg, ndim) in [(Geom::cart(2).kerr(), 2u8), (Geom::cart(3).kerr(), 3u8)] {
-        gen_rhd_gr_family(out_dir, ndim, kg);
+    for kg in [Geom::cart(2).kerr(), Geom::cart(3).kerr()] {
+        gen_rhd_gr_family(out_dir, kg);
     }
     // GR cylindrical kerr-schild: the natural chart for axisymmetric relativistic
     // jets / disks around a hole. r = sqrt(R^2 + z^2) (the spherical radius) drives the KS block +
@@ -73,11 +68,8 @@ pub(super) fn emit(out_dir: &str) {
     // the shift rides the R and z sweeps but not the azimuth. the state-independent light-cone CFL; a =
     // 0 -> the generic ghost (no frame dragging). 2.5D axisymmetric-swirl (R, z gridded + the v_phi
     // out-of-plane DOF, `_cyl_rz`) + full 3D (R, phi, z, `_cyl`).
-    for (geom, ndim) in [
-        (Geom::cyl_rz().schwarzschild_ks(), 2u8),
-        (Geom::cyl_3d().schwarzschild_ks(), 3u8),
-    ] {
-        gen_rhd_gr_family(out_dir, ndim, geom);
+    for geom in [Geom::cyl_rz().schwarzschild_ks(), Geom::cyl_3d().schwarzschild_ks()] {
+        gen_rhd_gr_family(out_dir, geom);
     }
     // spinning kerr on the cylindrical chart (`_cyl` + `_kerr`, full 3D only): the rank-1
     // kerr-schild update on the diag(1, R^2, 1) base with the frame dragging in the
@@ -85,7 +77,7 @@ pub(super) fn emit(out_dir: &str) {
     // (beta^phi != 0 at spin), alpha sqrt(gamma) = R (the null l preserves the base
     // determinant). the 2.5D (R, z) swirl at spin needs the dragging-consistent
     // azimuthal reconstruction and stays unbaked (fail-loud by name).
-    gen_rhd_gr_family(out_dir, 3, Geom::cyl_3d().kerr());
+    gen_rhd_gr_family(out_dir, Geom::cyl_3d().kerr());
     // the cyl_rz swirl snapshot (DOF = 3 cons -> u_n copy; geometry- and spacetime-independent) —
     // the flat cylindrical hydro is DOF = 2, so this swirl instance is otherwise unbaked. cyl_3d
     // (DOF == NDIM) reuses the unsuffixed rhd_snapshot_3d.
@@ -94,21 +86,21 @@ pub(super) fn emit(out_dir: &str) {
     // z = 0 slice where r = R so the metric is diagonal gamma = diag(1 + 2M/R, R^2). DOF == NDIM = 2
     // (v_R, v_phi), axes [0, 1]; the shift rides the R sweep (beta^phi = 0); light-cone CFL. reuses
     // the unsuffixed rhd_snapshot_2d (DOF == NDIM copy).
-    gen_rhd_gr_family(out_dir, 2, Geom::cyl_rphi().schwarzschild_ks());
+    gen_rhd_gr_family(out_dir, Geom::cyl_rphi().schwarzschild_ks());
     // GR spherical swirl (the azimuthal momentum DOF on the 2D (r, theta) grid, ncomp = 3 >
     // ndim = 2, `_sph_swirl`): rotating flows on a curved background (tori, spinning-hole
     // accretion). the covariant angular momentum S_phi is a conserved law with a zero
     // axisymmetric source; the covariant stress-energy contraction carries the centrifugal
     // blocks. per (spacetime, spacing): godunov + wave-speed + c2p + per-sweep flux + snapshot
     // + ghost fill.
-    gen_rhd_gr_family(out_dir, 2, Geom::sph_swirl().schwarzschild_ks());
+    gen_rhd_gr_family(out_dir, Geom::sph_swirl().schwarzschild_ks());
     // spinning kerr (ingoing kerr-schild, `_kerr`): swirl-only — the frame-dragging
     // gamma_{r phi} needs the azimuthal momentum DOF. godunov (covariant Sigma-measure
     // geometry + the kerr covariant source) + the light-cone wave-speed map + the
     // metric-aware c2p/flux (the radial shift rides the flux fan).
     {
         let kerr_swirl = Geom::sph_swirl().kerr();
-        gen_rhd_gr_family(out_dir, 2, kerr_swirl.clone());
+        gen_rhd_gr_family(out_dir, kerr_swirl.clone());
         gen_rhd_kerr_ghost_fill(out_dir, kerr_swirl);
     }
     // the snapshot + ghost fill are spacetime- and spacing-independent (pure copies /
@@ -124,24 +116,9 @@ pub(super) fn emit(out_dir: &str) {
     // contraction), the light-cone CFL map, the metric-aware KKC c2p, the RmhdGr face flux,
     // and the 1D bcell flux-divergence predictor (the radial B row's flux is identically
     // zero — the transverse-B curved measures ride the densitized CT).
-    for geom in [Geom::sph(1).schwarzschild_ks()] {
-        gen_rmhd_godunov_gr(out_dir, &geom);
-        gen_rmhd_wave_speed_map(out_dir, 1, geom.clone());
-        gen_rmhd_gr_wave_speeds_cell(out_dir, 1, &geom);
-        gen_rmhd_c2p_gr(
-            out_dir,
-            1,
-            symbi_hydro::c2p_result::C2P_MAX_ITER,
-            geom.clone(),
-        );
-        gen_rmhd_face_flux_gr(out_dir, 1, 0, geom.clone(), false);
-        gen_rmhd_face_flux_gr_mode(out_dir, 1, 0, geom.clone(), false, true); // FOFC rusanov fallback
-        // the orthonormal-frame MUB09 HLLD gas flux: schwarzschild (zero shift) and kerr-schild
-        // (the shift rides the fan as the moving-interface speed beta^r/alpha). spinning kerr is
-        // rejected in the flux match itself: frame dragging demands a dragging-consistent
-        // reconstruction that lies outside the wrapper's scope.
-        gen_rmhd_face_flux_gr(out_dir, 1, 0, geom.clone(), true);
-        gen_rmhd_bcell_godunov(out_dir, &geom);
+    {
+        let geom = Geom::sph(1).schwarzschild_ks();
+        gen_rmhd_gr_gas_family(out_dir, &geom);
         gen_rmhd_bcell_from_bface_gr(out_dir, 1, &geom);
     }
     // GRMHD in the cartesian kerr-schild (x, y) plane: the spatial metric is non-diagonal
@@ -151,17 +128,14 @@ pub(super) fn emit(out_dir: &str) {
     // densitized corner EMF. div(B) is preserved by the coordinate curl of the densitized EMF
     // Etilde = sqrt(gamma) E divided by the per-face sqrt(gamma) weight (Font eq. 101), which
     // telescopes for any weight. the covariant geodesic + EM-stress source carries the gravity.
-    for (geom, ndim) in [
-        (Geom::cart(2).schwarzschild_ks(), 2u8),
-        (Geom::cart(3).schwarzschild_ks(), 3u8),
-    ] {
+    for geom in [Geom::cart(2).schwarzschild_ks(), Geom::cart(3).schwarzschild_ks()] {
         // the tetrad-frame MUB09 HLLD gas flux inside the family: orthonormal_basis(dir) is the
         // full Gram-Schmidt triad of the non-diagonal cartesian gamma, so the validated flat
         // solver runs in the frame and the intercell flux maps back with the single normal factor
         // E_dd (+ the kerr-schild shift as the moving-interface speed beta^n/alpha + the
         // induction transpose).
-        gen_rmhd_gr_gas_family(out_dir, ndim, &geom);
-        if ndim == 2 {
+        gen_rmhd_gr_gas_family(out_dir, &geom);
+        if geom.axes.len() == 2 {
             gen_rmhd_ct_gr(out_dir, &geom);
             gen_rmhd_gr_uct(out_dir, &geom);
             // the sharp Alfven-resolving UCT-HLLD wave-sum edge EMF, via the tetrad states fan: the
@@ -182,9 +156,9 @@ pub(super) fn emit(out_dir: &str) {
     // HLLD (the Gram-Schmidt triad is metric-generic); the CT runs the densitized contact
     // corner EMF, whose curl telescopes for any face weight; the 2d plane also bakes the UCT-HLL
     // and UCT-HLLD corner EMFs.
-    for (geom, ndim) in [(Geom::cart(2).kerr(), 2u8), (Geom::cart(3).kerr(), 3u8)] {
-        gen_rmhd_gr_gas_family(out_dir, ndim, &geom);
-        if ndim == 2 {
+    for geom in [Geom::cart(2).kerr(), Geom::cart(3).kerr()] {
+        gen_rmhd_gr_gas_family(out_dir, &geom);
+        if geom.axes.len() == 2 {
             gen_rmhd_ct_gr(out_dir, &geom);
             // the 2d spinning-kerr UCT-HLL corner EMF (the sharp non-checkerboard CT).
             gen_rmhd_gr_uct(out_dir, &geom);
@@ -212,7 +186,7 @@ pub(super) fn emit(out_dir: &str) {
         // orthonormalizes the disk's diagonal gamma and the (R, z) plane's non-diagonal gamma_Rz
         // alike; the flux maps back with the normal factor E_dd (+ the kerr-schild shift +
         // induction transpose).
-        gen_rmhd_gr_gas_family(out_dir, 2, &geom);
+        gen_rmhd_gr_gas_family(out_dir, &geom);
         gen_rmhd_ct_gr(out_dir, &geom);
         gen_rmhd_gr_uct(out_dir, &geom);
         // the sharp UCT-HLLD edge EMF on both cylindrical charts: the disk (R, phi) = [0,1] and the
@@ -226,7 +200,7 @@ pub(super) fn emit(out_dir: &str) {
     // kerr-wired.
     {
         let geom = Geom::sph_swirl().kerr();
-        gen_rmhd_gr_gas_family(out_dir, 2, &geom);
+        gen_rmhd_gr_gas_family(out_dir, &geom);
         gen_rmhd_ct_gr(out_dir, &geom);
         gen_rmhd_gr_uct(out_dir, &geom);
         // the sharp Alfven-resolving UCT-HLLD wave-sum EMF (kerr: the tetrad states + the shifted

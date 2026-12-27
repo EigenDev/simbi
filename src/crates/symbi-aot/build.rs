@@ -367,7 +367,6 @@ mod curved_kernels;
 mod curved_mhd;
 use curved_mhd::{
     gen_rmhd_fofc_project_gr, gen_rmhd_constraint_projection, gen_rmhd_source_cfl_gr,
-    gen_rmhd_godunov_gr, gen_rmhd_c2p_gr, gen_rmhd_face_flux_gr, gen_rmhd_face_flux_gr_mode,
     gen_rmhd_gr_gas_family,
 };
 

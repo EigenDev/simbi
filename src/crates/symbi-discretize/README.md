@@ -51,6 +51,32 @@ For GRMHD replay, `weighted_geo_source` binds a per-cell weight for the
 metric source alone. Independently, `mag_from_bcell` selects the cell
 field for the stress when sharing inputs with the magnetic predictor.
 
+## Connecting curved face and cell kernels
+
+Build one [curved stage](src/gv/godunov/curved.rs) per chart. Its type
+selects the flux convention and its axis map sets the sweep directions.
+
+```rust
+use symbi_discretize::{Coords, GrMhdFan, GrMhdStage, Spacetime, Spacing, rmhd_flux_gr_gv};
+
+let disk = GrMhdStage::new(
+    Coords::Cylindrical, Spacetime::SchwarzschildKS,
+    &[Spacing::Uniform; 2], &[0, 1],
+);
+let radial = rmhd_flux_gr_gv(&disk, 0, GrMhdFan::Hlle);
+let azimuthal = rmhd_flux_gr_gv(&disk, 1, GrMhdFan::Hlle);
+let update = disk.trace();
+let replay = disk.replay();
+```
+
+For hydro, construct `GrHydroStage` with the momentum count after the
+axes. Pass it to `rhd_flux_gr_gv(&stage, direction, rusanov)`. The face
+builder takes its momentum count from the stage, including any swirl
+component. Swapping the hydro and MHD stages fails at compile time.
+Once lowered, each program uses the existing named buffers. The
+[flux test](tests/finite_volume.rs) checks their values on both sides
+of that boundary.
+
 ## Following a face flux into a cell
 
 [`FacePair`](src/finite_volume.rs) holds the low and high samples along

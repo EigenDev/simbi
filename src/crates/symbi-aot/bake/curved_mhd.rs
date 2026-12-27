@@ -7,7 +7,8 @@
 //   cargo build -p symbi-aot
 // =============================================================================
 
-use super::godunov::{RMHD, StageKernel::{Plain, Replay}};
+use super::godunov::emit_gr_mhd;
+use symbi_discretize::{GrMhdFan, rmhd_flux_gr_gv};
 use super::{
     Geom, Spacetime, emit_gv, fofc_exterior_flag_gv, gen_rmhd_bcell_godunov, gen_rmhd_wave_speed_map, mhd_geom_slug,
 };
@@ -78,12 +79,8 @@ pub(super) fn gen_rmhd_source_cfl_gr(out_dir: &str, ndim: u8, geom: Geom) {
 
 // the replay scales the metric source alone. the limiter computes the
 // local fraction from the anchor and the full stage.
-pub(super) fn gen_rmhd_godunov_gr(out_dir: &str, geom: &Geom) {
+fn gen_replay_weights(out_dir: &str, geom: &Geom) {
     let ndim = geom.axes.len() as u8;
-    assert!(geom.spacetime != Spacetime::Minkowski);
-    RMHD.emit_stage(out_dir, geom, Plain);
-    RMHD.emit_stage(out_dir, geom, Replay);
-
     let theta_name = format!(
         "rmhd_fofc_source_theta{}{}_{ndim}d",
         mhd_geom_slug(geom),
@@ -109,10 +106,10 @@ pub(super) fn gen_rmhd_godunov_gr(out_dir: &str, geom: &Geom) {
 
 // the GRMHD cons->prim: the metric-aware KKC recovery at the volume-weighted centroid.
 // name mirrors the rhd GR c2p (`rmhd_c2p{_schw|_ks}_{ndim}d`).
-pub(super) fn gen_rmhd_c2p_gr(out_dir: &str, ndim: u8, max_iters: usize, geom: Geom) {
+fn gen_rmhd_c2p_gr(out_dir: &str, ndim: u8, max_iters: usize, geom: &Geom) {
     let name = format!(
         "rmhd_c2p{}{}_{ndim}d",
-        mhd_geom_slug(&geom),
+        mhd_geom_slug(geom),
         geom.spacetime_suffix()
     );
     let program = symbi_discretize::gv::rmhd_c2p_gr_gv(
@@ -125,67 +122,30 @@ pub(super) fn gen_rmhd_c2p_gr(out_dir: &str, ndim: u8, max_iters: usize, geom: G
     emit_gv(out_dir, &name, ndim, &program);
 }
 
-// the GRMHD face flux: RmhdGr valencia U/F. `hlld` selects the metric-generalized MUB09
-// five-wave fan (Schwarzschild only — zero shift); false is the fast-magnetosonic-bound HLLE
-// fan (+ the kerr-schild shifted fan with the induction transpose). solver slug after face_flux.
-pub(super) fn gen_rmhd_face_flux_gr(out_dir: &str, ndim: u8, dir: u8, geom: Geom, hlld: bool) {
-    gen_rmhd_face_flux_gr_mode(out_dir, ndim, dir, geom, hlld, false);
-}
-
-// the GRMHD face flux (`hlld` / HLLE / `rusanov`). rusanov = the light-cone Lax-Friedrichs fan, the
-// FOFC first-order fallback (state-independent maximal speed -> admissibility-preserving).
-pub(super) fn gen_rmhd_face_flux_gr_mode(
-    out_dir: &str,
-    ndim: u8,
-    dir: u8,
-    geom: Geom,
-    hlld: bool,
-    rusanov: bool,
-) {
-    let solver = if rusanov {
-        "_rusanov"
-    } else if hlld {
-        "_hlld"
-    } else {
-        ""
-    };
-    let name = format!(
-        "rmhd_face_flux{solver}{}{}_{ndim}d_{dir}",
-        mhd_geom_slug(&geom),
-        geom.spacetime_suffix()
-    );
-    let program = symbi_discretize::gv::rmhd_flux_gr_gv(
-        dir,
-        geom.spacetime,
-        geom.coords,
-        &geom.spacing,
-        &geom.axes,
-        hlld,
-        rusanov,
-    );
-    emit_gv(out_dir, &name, ndim, &program);
-}
-
-// the GRMHD gas-kernel core for one curved-background chart: the covariant gas godunov
-// (plus its pcp source-weighted replay, source-theta, and exterior-flag companions), the
-// magnetosonic CFL map (plus the source-admissibility rate, the fofc projection, and the
-// constraint projection on any curved spacetime), the metric-aware KKC c2p, the per-sweep
-// flux trio (fast-magnetosonic HLLE fan, light-cone rusanov FOFC fallback, tetrad-frame
-// MUB09 HLLD), and the out-of-plane cell-B flux predictor (euler + rk2). the CT family
-// stays per-chart — which edge EMFs exist depends on the chart's staggered complex.
-pub(super) fn gen_rmhd_gr_gas_family(out_dir: &str, ndim: u8, geom: &Geom) {
-    gen_rmhd_godunov_gr(out_dir, geom);
+/// all fans feed both the ordinary stage and the weighted source replay.
+/// the one-dimensional row also supplies wave speeds for the HLLE fan.
+/// higher dimensions share that pass with UCT.
+pub(super) fn gen_rmhd_gr_gas_family(out_dir: &str, geom: &Geom) {
+    let ndim = geom.axes.len() as u8;
+    let stage = emit_gr_mhd(out_dir, geom);
+    gen_replay_weights(out_dir, geom);
     gen_rmhd_wave_speed_map(out_dir, ndim, geom.clone());
-    gen_rmhd_c2p_gr(
-        out_dir,
-        ndim,
-        symbi_hydro::c2p_result::C2P_MAX_ITER,
-        geom.clone(),
-    );
+    if ndim == 1 {
+        super::gen_rmhd_gr_wave_speeds_cell(out_dir, ndim, geom);
+    }
+    gen_rmhd_c2p_gr(out_dir, ndim, symbi_hydro::c2p_result::C2P_MAX_ITER, geom);
+    let chart = mhd_geom_slug(geom);
+    let st = geom.spacetime_suffix();
     for dir in 0..ndim {
-        gen_rmhd_face_flux_gr(out_dir, ndim, dir, geom.clone(), false);
-        gen_rmhd_face_flux_gr_mode(out_dir, ndim, dir, geom.clone(), false, true);
-        gen_rmhd_face_flux_gr(out_dir, ndim, dir, geom.clone(), true);
+        for fan in [GrMhdFan::Hlle, GrMhdFan::Rusanov, GrMhdFan::Hlld] {
+            let solver = match fan {
+                GrMhdFan::Hlle => "",
+                GrMhdFan::Rusanov => "_rusanov",
+                GrMhdFan::Hlld => "_hlld",
+            };
+            let name = format!("rmhd_face_flux{solver}{chart}{st}_{ndim}d_{dir}");
+            emit_gv(out_dir, &name, ndim, &rmhd_flux_gr_gv(&stage, dir, fan));
+        }
     }
     gen_rmhd_bcell_godunov(out_dir, geom);
 }

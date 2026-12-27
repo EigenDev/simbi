@@ -10,9 +10,14 @@
 use super::*;
 
 fn rmhd_stage(weighted_geo_source: bool) -> symbi_ir::GvKernel {
-    stage(weighted_geo_source, false)
-        .trace(&AdmittedSources::none())
-        .into_kernel()
+    let stage = GrMhdStage::new(
+        Coords::Cartesian,
+        Spacetime::SchwarzschildKS,
+        &[Spacing::Uniform; 3],
+        &[0, 1, 2],
+    );
+    let program = if weighted_geo_source { stage.replay() } else { stage.trace() };
+    program.into_kernel()
 }
 
 fn stage(weighted_geo_source: bool, mag_from_bcell: bool) -> GodunovStage<'static> {

@@ -11,7 +11,8 @@ mod harness;
 use harness::{KernelRun, Out};
 use symbi_discretize::{CellFieldStage, Coords, Spacetime, Spacing, godunov_mass_gv};
 use symbi_discretize::{GeoSource, godunov_stage_gv, rhd_flux_gr_gv, rmhd_flux_gr_gv};
-use symbi_ir::MeshScalar;
+use symbi_discretize::{GrHydroStage, GrMhdFan, GrMhdStage};
+use symbi_ir::{KernelProgram, MeshScalar};
 
 // the four cells have widths 1, 2, 4, 8 and share every interior face.
 // the slopes change sign in both directions.
@@ -84,8 +85,8 @@ fn graded_cylinder_distinguishes_radial_area_from_azimuthal_curl() {
 
 // three annuli on the zero-mass Kerr-Schild chart, with the
 // density and radial flux in the storage convention of each solver.
-fn curved_update(source: GeoSource, density: [f64; 4], radial: [f64; 4]) -> Out {
-    let program = godunov_stage_gv(
+fn prescribed_stage(source: GeoSource) -> KernelProgram {
+    godunov_stage_gv(
         Coords::Cylindrical,
         Spacetime::SchwarzschildKS,
         &[Spacing::Uniform; 2],
@@ -94,7 +95,10 @@ fn curved_update(source: GeoSource, density: [f64; 4], radial: [f64; 4]) -> Out 
         3,
         true,
         source,
-    );
+    )
+}
+
+fn curved_update(program: KernelProgram, density: [f64; 4], radial: [f64; 4]) -> Out {
     let keys: Vec<_> = program
         .kernel()
         .field_inputs()
@@ -131,11 +135,11 @@ fn curved_update(source: GeoSource, density: [f64; 4], radial: [f64; 4]) -> Out 
 #[test]
 fn curved_mass_flux_counts_the_radial_measure_once() {
     let gas = curved_update(
-        GeoSource::Hydro { inertial: true },
+        prescribed_stage(GeoSource::Hydro { inertial: true }),
         [40., 56., 72., 88.],
         [8., 36., 8., 40.],
     );
-    let magnetic = curved_update(GeoSource::Rmhd, [8.; 4], [2., 6., 1., 4.]);
+    let magnetic = curved_update(prescribed_stage(GeoSource::Rmhd), [8.; 4], [2., 6., 1., 4.]);
     // face currents R F^R are 8, 36, 8, 40. annular areas per radian
     // are 10, 14, 18. both stages have a nonzero change in every cell.
     for (ii, (outflow, area)) in [(28., 10.), (-28., 14.), (32., 18.)]
@@ -157,6 +161,8 @@ fn curved_fans_supply_the_measure_their_cell_update_expects() {
     let coords = Coords::Cylindrical;
     let spacing = &[Spacing::Uniform; 2];
     let axes = &[0, 1];
+    let hydro = GrHydroStage::new(coords, spacetime, spacing, axes, 3);
+    let mhd = GrMhdStage::new(coords, spacetime, spacing, axes);
     let faces = |program| -> [f64; 4] {
         let result = KernelRun::new(program)
             .grid([7, 2])
@@ -192,30 +198,22 @@ fn curved_fans_supply_the_measure_their_cell_update_expects() {
     // the gas fan includes the face radius. the magnetic fan leaves
     // that factor to the area integral in the update.
     for rusanov in [false, true] {
-        let gas = faces(rhd_flux_gr_gv::<3>(
-            0, spacetime, coords, spacing, axes, rusanov,
-        ));
+        let gas = faces(rhd_flux_gr_gv(&hydro, 0, rusanov));
         for (ii, radius) in [4., 6., 8., 10.].into_iter().enumerate() {
             assert!((gas[ii] / radius - 4.8).abs() < 1e-14);
         }
-        let gas = curved_update(
-            GeoSource::Hydro { inertial: true },
-            [40., 56., 72., 88.],
-            gas,
-        );
+        let gas = curved_update(hydro.trace(), [40., 56., 72., 88.], gas);
         for (ii, midpoint) in [5., 7., 9.].into_iter().enumerate() {
             let expected = 8. - DT * 4.8 / midpoint;
             assert!((gas.get([ii, 0], "rho") / midpoint - expected).abs() < 2e-15);
         }
     }
-    for (hlld, rusanov) in [(false, false), (true, false), (false, true)] {
-        let magnetic = faces(rmhd_flux_gr_gv(
-            0, spacetime, coords, spacing, axes, hlld, rusanov,
-        ));
+    for fan in [GrMhdFan::Hlle, GrMhdFan::Hlld, GrMhdFan::Rusanov] {
+        let magnetic = faces(rmhd_flux_gr_gv(&mhd, 0, fan));
         for current in magnetic {
             assert!((current - 4.8).abs() < 1e-14);
         }
-        let magnetic = curved_update(GeoSource::Rmhd, [8.; 4], magnetic);
+        let magnetic = curved_update(mhd.trace(), [8.; 4], magnetic);
         for (ii, midpoint) in [5., 7., 9.].into_iter().enumerate() {
             let expected = 8. - DT * 4.8 / midpoint;
             assert!((magnetic.get([ii, 0], "rho") - expected).abs() < 2e-15);

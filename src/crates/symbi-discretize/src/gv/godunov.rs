@@ -17,6 +17,9 @@ pub use correction::{
 mod fusion;
 use fusion::splice_fused_sources_to_contribs;
 
+mod curved;
+pub use curved::{GrHydroStage, GrMhdStage};
+
 mod induction;
 pub use induction::CellFieldStage;
 

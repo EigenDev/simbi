@@ -13,7 +13,7 @@ use symbi_hydro::Regime;
 use super::{
     Coords, EosArm, FaceMotion, FieldRef, Gamma, GammaInv, Gv, IdealGas, KernelProgram, KerrKS,
     KerrKSCartesian, KerrKSCylindrical, Matrix, Metric, Normalized, Recon, Rhd, RhdGr,
-    SchwarzschildKS, SchwarzschildKSCartesian, SchwarzschildKSCylindrical, Spacetime, Spacing,
+    SchwarzschildKS, SchwarzschildKSCartesian, SchwarzschildKSCylindrical, Spacetime,
     SpatialMetric, Tensor, Valencia, euler_flux_writes, euler_hlle_flux_gv, euler_reconstruct,
     gv_axis_face_at, gv_cell_midpoints, gv_ungridded_slot, hlle_with_speeds,
     trace_kernel, with_ks_metric,
@@ -35,12 +35,19 @@ pub fn rhd_flux_gv<const D: usize>(dir: u8, eos_arm: EosArm) -> KernelProgram {
 /// coordinates, the measure already carried inside. `RhdGr` reduces to `Rhd` at identity gamma,
 /// unit lapse, zero shift and unit measure. D-generic over the sweep (metric at the swept-axis
 /// face, transverse coords at the centroid); baked only for a curved spacetime.
-pub fn rhd_flux_gr_gv<const D: usize>(
+pub fn rhd_flux_gr_gv(stage: &super::GrHydroStage<'_>, dir: u8, rusanov: bool) -> KernelProgram {
+    let layout = stage.layout();
+    match layout.ncomp {
+        1 => hydro_face::<1>(layout, dir, rusanov),
+        2 => hydro_face::<2>(layout, dir, rusanov),
+        3 => hydro_face::<3>(layout, dir, rusanov),
+        _ => unreachable!("the stage admits one to three momentum components"),
+    }
+}
+
+fn hydro_face<const D: usize>(
+    layout: &super::GodunovStage<'_>,
     dir: u8,
-    spacetime: Spacetime,
-    coords: Coords,
-    spacing: &[Spacing],
-    axes: &[usize],
     rusanov: bool,
 ) -> KernelProgram
 where
@@ -51,6 +58,7 @@ where
     for<'t> SchwarzschildKSCylindrical<Gv<'t>>: Metric<Gv<'t>, D>,
     for<'t> KerrKS<Gv<'t>>: Metric<Gv<'t>, D>,
 {
+    let super::GodunovStage { spacetime, coords, spacing, axes, .. } = *layout;
     trace_kernel(|cx| {
         // `D` is the momentum/velocity DOF; the reconstruction grid is `axes.len()` — they differ for
         // the spherical swirl (DOF = 3 on a 2D (r, theta) grid, out-of-plane v_phi reconstructed along
