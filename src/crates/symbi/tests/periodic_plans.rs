@@ -213,6 +213,7 @@ fn each_published_iterate_owns_one_halo_until_its_last_reader() {
         assert_eq!(run.halo_exchanges(), 0);
         run.diffuse(&mut buffers, 1., 1., 0.25).unwrap();
         assert_eq!(run.halo_exchanges(), passes);
+        assert_eq!(run.collectives().checks, passes + 1);
         run.react_diffuse(&mut buffers, 1., 4., 1., 1., 0.125)
             .unwrap();
         assert_eq!(run.halo_exchanges(), 2 * passes);

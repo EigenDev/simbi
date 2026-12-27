@@ -83,6 +83,17 @@ fn line(launch: &WorkerLaunch, schedule: Schedule) {
     ));
     check(&indices, &tiles, &initial);
     assert_eq!(run.halo_exchanges(), 0);
+    assert_eq!(run.collectives().checks, 0);
+    let mut invalid = tiles.clone();
+    if launch.worker == 2 {
+        invalid[0][0] = f64::NAN;
+    }
+    assert!(matches!(
+        run.diffuse(&mut buffers(&mut invalid), 1., 1., 0.125),
+        Err(Error::NonFinite)
+    ));
+    assert_eq!(run.halo_exchanges(), 0);
+    assert_eq!(run.collectives().checks, 1);
     let mut extremes = [0.; 12];
     extremes[8] = f64::MAX;
     extremes[9] = -f64::MAX;
@@ -92,8 +103,11 @@ fn line(launch: &WorkerLaunch, schedule: Schedule) {
         Err(Error::NonFinite)
     ));
     check(&indices, &overflow, &extremes);
+    assert_eq!(run.collectives().checks, 3);
+    assert_eq!(run.halo_exchanges(), 1);
     for _ in 0..3 {
         let before = run.halo_exchanges();
+        let checks = run.collectives().checks;
         run.react_diffuse(&mut buffers(&mut tiles), 1., 2., 1., 1., 0.125)
             .unwrap();
         let rounds = match schedule {
@@ -101,6 +115,7 @@ fn line(launch: &WorkerLaunch, schedule: Schedule) {
             Schedule::Fused => 1,
         };
         assert_eq!(run.halo_exchanges() - before, rounds);
+        assert_eq!(run.collectives().checks - checks, 1 + rounds);
         whole
             .step(
                 checked_fisher(1., 2., 1., 1., 0.125).unwrap(),
@@ -425,9 +440,11 @@ fn plane(launch: &WorkerLaunch) {
     let mut values = samples(&indices, &initial);
     for _ in 0..3 {
         let before = run.halo_exchanges();
+        let checks = run.collectives().checks;
         run.conduct(&mut buffers(&mut values), heat, [1., 1.], 0.03125)
             .unwrap();
         assert_eq!(run.halo_exchanges() - before, 2);
+        assert_eq!(run.collectives().checks - checks, 3);
         whole.conduct(heat, [1., 1.], 0.03125).unwrap();
         assert_ne!(whole.values()[62], 0.);
         assert_ne!(whole.values()[22], 0.);

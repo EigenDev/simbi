@@ -26,7 +26,7 @@ pub struct Collectives {
     pub maxima: u64,
     pub inclusive: u64,
     pub exclusive: u64,
-    /// shared finite-value decisions on scan outputs.
+    /// shared finite-value decisions on scans, stencil inputs and stages.
     pub checks: u64,
 }
 

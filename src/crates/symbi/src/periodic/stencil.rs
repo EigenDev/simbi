@@ -8,6 +8,7 @@
 //   run.conduct(&mut temperature, heat, spacing, dt)?;
 // =============================================================================
 
+use super::collectives::Pending;
 use super::dependencies::Pass;
 use super::exchange::Grid;
 use super::operators::{Advance, FIVE, Staged, TRIPLE};
@@ -62,16 +63,17 @@ impl<L: Link> Session<'_, 1, L> {
         dt: f64,
         advance: Advance,
     ) -> Result<(), Error> {
-        self.load(values)?;
         match advance {
             Advance::Staged(stages) => self.staged(values, dt, stages, |field, [ii]| {
                 rate(TRIPLE.map(|dd| *field.at([ii + dd as isize])))
             }),
             Advance::Fused(pass) => {
                 let step = rk2_stencil(rate, dt);
-                self.sweep(values, pass, |_, field, [ii]| {
+                let input = self.load(values);
+                let output = self.sweep(input, values, pass, |_, field, [ii]| {
                     step(FIVE.map(|dd| *field.at([ii + dd as isize])))
                 })?;
+                output.require(self, Error::NonFinite)?;
                 self.publish(values);
                 Ok(())
             }
@@ -99,7 +101,6 @@ impl<L: Link> Session<'_, 2, L> {
             return Ok(());
         }
         let rate = transport_2d(spacing, |g| heat.flux(g));
-        self.load(values)?;
         self.staged(values, dt, self.plan.plane_ops(), |field, [ii, jj]| {
             rate(TRIPLE.map(|dy| TRIPLE.map(|dx| *field.at([ii + dx as isize, jj + dy as isize]))))
         })
@@ -107,7 +108,7 @@ impl<L: Link> Session<'_, 2, L> {
 }
 
 impl<const D: usize, L: Link> Session<'_, D, L> {
-    fn load(&mut self, values: &[&mut [f64]]) -> Result<(), Error> {
+    fn load(&mut self, values: &[&mut [f64]]) -> Pending {
         let bad = self
             .overwrite()
             .par_iter_mut()
@@ -121,10 +122,7 @@ impl<const D: usize, L: Link> Session<'_, D, L> {
                 }
                 false
             });
-        if self.any(bad)? {
-            return Err(Error::NonFinite);
-        }
-        Ok(())
+        Pending::new(bad)
     }
 
     fn staged(
@@ -134,22 +132,26 @@ impl<const D: usize, L: Link> Session<'_, D, L> {
         stages: Staged,
         rate: impl Fn(&Grid<D>, [isize; D]) -> f64 + Sync,
     ) -> Result<(), Error> {
-        self.sweep(values, stages.predict, |u, field, p| {
+        let input = self.load(values);
+        let predictor = self.sweep(input, values, stages.predict, |u, field, p| {
             predict(u, dt, rate(field, p))
         })?;
-        self.sweep(values, stages.correct, |u, field, p| {
+        let output = self.sweep(predictor, values, stages.correct, |u, field, p| {
             correct(u, *field.at(p), dt, rate(field, p))
         })?;
+        output.require(self, Error::NonFinite)?;
         self.publish(values);
         Ok(())
     }
 
     fn sweep(
         &mut self,
+        input: Pending,
         entry: &[&mut [f64]],
         pass: Pass,
         update: impl Fn(f64, &Grid<D>, [isize; D]) -> f64 + Sync,
-    ) -> Result<(), Error> {
+    ) -> Result<Pending, Error> {
+        input.require(self, Error::NonFinite)?;
         let bad = self
             .begin(pass)?
             .par_iter_mut()
@@ -166,9 +168,6 @@ impl<const D: usize, L: Link> Session<'_, D, L> {
                 tile.swap();
                 false
             });
-        if self.any(bad)? {
-            return Err(Error::NonFinite);
-        }
-        Ok(())
+        Ok(Pending::new(bad))
     }
 }
