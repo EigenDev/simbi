@@ -96,7 +96,8 @@ pub(super) fn gen_rhd_gr_family(out_dir: &str, geom: Geom) {
         for rusanov in [false, true] {
             let solver = if rusanov { "_rusanov" } else { "" };
             let name = format!("rhd_face_flux{solver}{lift}{st}_{ndim}d_{dir}");
-            emit_gv(out_dir, &name, ndim, &rhd_flux_gr_gv(&stage, dir, rusanov));
+            let face = rhd_flux_gr_gv(&stage.layout, dir, rusanov);
+            stage.emit_face(out_dir, &name, dir, face);
         }
     }
 }

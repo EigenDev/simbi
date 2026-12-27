@@ -87,30 +87,31 @@ pub(super) enum GasFlux {
 }
 
 impl GasFlux {
-    pub(super) fn active(self) -> Port {
+    fn field(self) -> FieldRef {
         match self {
-            Self::Mass => Port::new("flux_den", FieldRef::flux_den()),
-            Self::Momentum(component) => {
-                let cc = component.index() as u8;
-                Port::new(format!("flux_mom_{cc}"), FieldRef::flux_mom(cc))
-            }
-            Self::Energy => Port::new("flux_nrg", FieldRef::flux_nrg()),
+            Self::Mass => FieldRef::flux_den(),
+            Self::Momentum(component) => FieldRef::flux_mom(component.index() as u8),
+            Self::Energy => FieldRef::flux_nrg(),
         }
     }
 
+    pub(super) fn active(self) -> Port {
+        let key = match self {
+            Self::Mass => "flux_den".into(),
+            Self::Momentum(component) => format!("flux_mom_{}", component.index()),
+            Self::Energy => "flux_nrg".into(),
+        };
+        Port::new(key, self.field())
+    }
+
     pub(super) fn on(self, sweep: SweepAxis) -> Port {
-        let axis = sweep.index() as u8;
-        match self {
-            Self::Mass => Port::new(format!("mass_flux_{axis}"), FieldRef::MassFlux(axis)),
-            Self::Momentum(component) => {
-                let comp = component.index() as u8;
-                Port::new(
-                    format!("mom_flux_{comp}_{axis}"),
-                    FieldRef::MomFlux { comp, axis },
-                )
-            }
-            Self::Energy => Port::new(format!("nrg_flux_{axis}"), FieldRef::NrgFlux(axis)),
-        }
+        let axis = sweep.index();
+        let key = match self {
+            Self::Mass => format!("mass_flux_{axis}"),
+            Self::Momentum(component) => format!("mom_flux_{}_{axis}", component.index()),
+            Self::Energy => format!("nrg_flux_{axis}"),
+        };
+        Port::new(key, self.field().bind_flux(sweep))
     }
 
     pub(super) fn faces<'t>(self, cx: TraceCx<'t>, ndim: usize, sweep: SweepAxis) -> [Gv<'t>; 2] {
@@ -152,10 +153,7 @@ impl Magnetic {
     }
 
     pub(super) fn flux_on(self, sweep: SweepAxis) -> Port {
-        Port::canonical(FieldRef::BFlux {
-            dir: sweep.index() as u8,
-            comp: self.0.index() as u8,
-        })
+        Port::canonical(FieldRef::FluxMag(self.0.index() as u8).bind_flux(sweep))
     }
 
     pub(super) fn cell(self) -> Port {

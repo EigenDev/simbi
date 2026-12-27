@@ -11,6 +11,7 @@
 use super::{GeoSource, Geom, MAX_SOURCE_BODIES, Spacetime, emit_gv, mhd_geom_slug};
 use symbi_discretize::gv::{GodunovStage, GrHydroStage, GrMhdStage};
 use symbi_hydro::RegimeSpec;
+use symbi_ir::{FieldBind, FieldRef, KernelProgram, SweepAxis};
 use symbi_source_compile::{AdmittedSources, simulation_laws::FusedSourceKind};
 
 #[derive(Clone, Copy)]
@@ -105,7 +106,7 @@ impl RegimeBuild {
                 "_with_body_source".into()
             }
         };
-        self.emit_update(out_dir, geom, &suffix, stage.trace(&sources));
+        self.emit_update(out_dir, geom, &suffix, &stage.trace(&sources));
 
         // the separate pass reads the same rates at the same stage input.
         // the driver binds its timestep to the SSP weight times dt.
@@ -138,7 +139,7 @@ impl RegimeBuild {
         out_dir: &str,
         geom: &Geom,
         suffix: &str,
-        program: symbi_ir::KernelProgram,
+        program: &KernelProgram,
     ) {
         let ndim = geom.axes.len() as u8;
         let name = format!(
@@ -147,29 +148,77 @@ impl RegimeBuild {
             self.chart(geom),
             geom.spacetime_suffix()
         );
-        emit_gv(out_dir, &name, ndim, &program);
+        emit_gv(out_dir, &name, ndim, program);
+    }
+}
+
+/// the actual directional flux reads of a traced gas update, grouped by sweep.
+/// the same stage supplies the chart to its fans and checks their output fields.
+pub(super) struct CurvedStage<T> {
+    pub(super) layout: T,
+    inputs: Vec<Vec<FieldRef>>,
+}
+
+fn flux_inputs(program: &KernelProgram, ndim: usize) -> Vec<Vec<FieldRef>> {
+    let mut inputs = vec![Vec::new(); ndim];
+    for (_, binding) in program.kernel().field_inputs() {
+        if let FieldBind::Ref(field) = binding
+            && let Some(axis) = field.flux_axis()
+        {
+            inputs[axis as usize].push(*field);
+        }
+    }
+    for fields in &mut inputs {
+        fields.sort_unstable();
+    }
+    inputs
+}
+
+impl<T> CurvedStage<T> {
+    pub(super) fn emit_face(&self, out_dir: &str, name: &str, dir: u8, face: KernelProgram) {
+        let ndim = self.inputs.len();
+        let sweep = SweepAxis::new(dir as usize, ndim);
+        let mut gas = Vec::new();
+        for write in face.writes() {
+            if let FieldBind::Ref(field) = write.destination {
+                let bound = field.bind_flux(sweep);
+                if matches!(bound, FieldRef::MassFlux(_) | FieldRef::NrgFlux(_) | FieldRef::MomFlux { .. }) {
+                    gas.push(bound);
+                }
+            }
+        }
+        gas.sort_unstable();
+        assert!(!gas.is_empty(), "{name}: fan has no gas outputs");
+        assert_eq!(gas, self.inputs[sweep.index()], "{name}: fan and update fluxes differ");
+        emit_gv(out_dir, name, ndim as u8, &face);
     }
 }
 
 /// register the update and return the same chart binding to its face builders.
-pub(super) fn emit_gr_hydro<'a>(out_dir: &str, geom: &'a Geom) -> GrHydroStage<'a> {
-    let stage = GrHydroStage::new(
+pub(super) fn emit_gr_hydro<'a>(out_dir: &str, geom: &'a Geom) -> CurvedStage<GrHydroStage<'a>> {
+    let layout = GrHydroStage::new(
         geom.coords,
         geom.spacetime,
         &geom.spacing,
         &geom.axes,
         geom.ncomp as usize,
     );
-    RHD.emit_update(out_dir, geom, "", stage.trace());
-    stage
+    let update = layout.trace();
+    let inputs = flux_inputs(&update, geom.axes.len());
+    RHD.emit_update(out_dir, geom, "", &update);
+    CurvedStage { layout, inputs }
 }
 
 /// the ordinary update and the source replay share the magnetic flux buffers.
-pub(super) fn emit_gr_mhd<'a>(out_dir: &str, geom: &'a Geom) -> GrMhdStage<'a> {
-    let stage = GrMhdStage::new(geom.coords, geom.spacetime, &geom.spacing, &geom.axes);
-    RMHD.emit_update(out_dir, geom, "", stage.trace());
-    RMHD.emit_update(out_dir, geom, "_pcp", stage.replay());
-    stage
+pub(super) fn emit_gr_mhd<'a>(out_dir: &str, geom: &'a Geom) -> CurvedStage<GrMhdStage<'a>> {
+    let layout = GrMhdStage::new(geom.coords, geom.spacetime, &geom.spacing, &geom.axes);
+    let update = layout.trace();
+    let inputs = flux_inputs(&update, geom.axes.len());
+    RMHD.emit_update(out_dir, geom, "", &update);
+    let replay = layout.replay();
+    assert_eq!(inputs, flux_inputs(&replay, geom.axes.len()), "GRMHD replay fluxes differ");
+    RMHD.emit_update(out_dir, geom, "_pcp", &replay);
+    CurvedStage { layout, inputs }
 }
 
 /// the scalar mass update writes the new density to a separate buffer.

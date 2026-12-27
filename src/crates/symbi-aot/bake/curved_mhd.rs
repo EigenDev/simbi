@@ -144,7 +144,8 @@ pub(super) fn gen_rmhd_gr_gas_family(out_dir: &str, geom: &Geom) {
                 GrMhdFan::Hlld => "_hlld",
             };
             let name = format!("rmhd_face_flux{solver}{chart}{st}_{ndim}d_{dir}");
-            emit_gv(out_dir, &name, ndim, &rmhd_flux_gr_gv(&stage, dir, fan));
+            let face = rmhd_flux_gr_gv(&stage.layout, dir, fan);
+            stage.emit_face(out_dir, &name, dir, face);
         }
     }
     gen_rmhd_bcell_godunov(out_dir, geom);
