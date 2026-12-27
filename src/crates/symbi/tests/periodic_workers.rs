@@ -226,6 +226,83 @@ fn line(launch: &WorkerLaunch, schedule: Schedule) {
             }
         }
     }
+    use symbi::periodic::ParcelPlan;
+    use symbi::reaction::{
+        Stage, logistic,
+        two_temperature::{Budget, Thermal, rates},
+    };
+    let mut population = ParcelPlan::new(
+        "logistic",
+        [2., 8.],
+        |[rate, capacity], y| logistic(rate, capacity)(y),
+        |y| y.is_finite() && y >= 0.,
+    );
+    let mut group = samples(&indices, &[2.; 12]);
+    population
+        .advance(&mut run, &mut buffers(&mut group), 0.5)
+        .unwrap();
+    check(&indices, &group, &[3.734375; 12]);
+    let mut plasma = ParcelPlan::new(
+        "exchange and radiation",
+        [1., 3., 0.75, 1.],
+        |[ce, ci, conductance, loss], cell| rates(ce, ci, conductance, |e| loss * e)(cell),
+        Budget::admissible,
+    );
+    let mut cells = indices
+        .iter()
+        .map(|part| {
+            part.iter()
+                .map(|&ii| Budget {
+                    gas: Thermal {
+                        total: 12.,
+                        electrons: if ii == 9 { 10. } else { 1. },
+                    },
+                    escaped: 0.,
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let bits = |cells: &[Vec<Budget<f64>>]| {
+        cells
+            .iter()
+            .flatten()
+            .map(|c| [c.gas.total, c.gas.electrons, c.escaped].map(f64::to_bits))
+            .collect::<Vec<_>>()
+    };
+    let original = bits(&cells);
+    let mut apply = |cells: &mut [Vec<Budget<f64>>], dt| {
+        plasma.advance(
+            &mut run,
+            &mut cells.iter_mut().map(Vec::as_mut_slice).collect::<Vec<_>>(),
+            dt,
+        )
+    };
+    let mut malformed = cells.clone();
+    if launch.worker == 1 {
+        malformed[0][0].escaped = -1.;
+    }
+    let rejected = bits(&malformed);
+    assert!(matches!(
+        apply(&mut malformed, 1.),
+        Err(Error::Parcel(Stage::Entry))
+    ));
+    assert_eq!(bits(&malformed), rejected);
+    assert!(matches!(
+        apply(&mut cells, 1.),
+        Err(Error::Parcel(Stage::Predictor))
+    ));
+    assert_eq!(bits(&cells), original);
+    apply(&mut cells, 0.5).unwrap();
+    for (part, row) in indices.iter().zip(cells.iter()) {
+        for (&ii, c) in part.iter().zip(row) {
+            assert!(c.admissible());
+            assert_eq!(c.escaped + c.gas.total, 12.);
+            if ii != 9 {
+                assert_eq!(c.gas.electrons, 1.21875);
+                assert_eq!(c.escaped, 0.625);
+            }
+        }
+    }
     run.finish().unwrap();
 }
 

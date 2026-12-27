@@ -153,3 +153,34 @@ fn oblique_conduction_reads_the_corner_on_cut_and_uncut_axes() {
         }
     }
 }
+
+#[test]
+fn local_failure_reports_the_earliest_stage_across_tiles_and_accepts_a_clean_replay() {
+    use symbi::periodic::ParcelPlan;
+    use symbi::reaction::Stage;
+    let mut cells = [1., 1., 1., -1.];
+    let mut rate = ParcelPlan::new("linear decay", [2.], |[k], y| -k * y, |y| y >= 0.);
+    let parts = Partition::explicit([4], [vec![2]]).unwrap();
+    let plan = Plan::line(&parts, here(2), Schedule::Staged).unwrap();
+    let mut run = plan.local().unwrap();
+    let apply = |step,
+                 values: &mut [f64; 4],
+                 f: &mut ParcelPlan<f64, 1>,
+                 s: &mut symbi::periodic::Session<'_, 1, _>| {
+        let (aa, bb) = values.split_at_mut(2);
+        f.advance(s, &mut [aa, bb], step)
+    };
+    assert!(matches!(
+        apply(1., &mut cells, &mut rate, &mut run),
+        Err(Error::Parcel(Stage::Entry))
+    ));
+    assert_eq!(cells, [1., 1., 1., -1.]);
+    cells[3] = 1.;
+    assert!(matches!(
+        apply(1., &mut cells, &mut rate, &mut run),
+        Err(Error::Parcel(Stage::Predictor))
+    ));
+    assert_eq!(cells, [1.; 4]);
+    apply(0.25, &mut cells, &mut rate, &mut run).unwrap();
+    assert_eq!(cells, [0.625; 4]);
+}

@@ -53,7 +53,7 @@ pub fn rk2<Y: LocalState>(rate: impl Fn(Y) -> Y::Rate) -> impl Fn(Y, Y::Scalar) 
 }
 
 /// where a host trial first left the law's domain.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Stage {
     Entry,
     Predictor,

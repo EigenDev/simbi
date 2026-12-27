@@ -37,12 +37,14 @@
 
 mod exchange;
 mod gravity;
+mod parcels;
 mod solve;
 mod stencil;
 
 use crate::poisson::Failure;
 use crate::stencil::{Schedule, StencilError};
 pub use exchange::Session;
+pub use parcels::ParcelPlan;
 use std::time::Duration;
 pub use symbi_fabric::WorkerId;
 use symbi_fabric::{Element, Loopback, SessionId, TcpLink};
@@ -58,6 +60,7 @@ pub enum Error {
     Launch(String),
     InputShape,
     Disagreement,
+    Parcel(crate::reaction::Stage),
     NonFinite,
     Stencil(StencilError),
     Reaction(&'static str),
@@ -72,6 +75,7 @@ impl std::fmt::Display for Error {
             Self::Launch(why) => write!(f, "periodic launch: {why}"),
             Self::Layout(why) => write!(f, "periodic layout: {why}"),
             Self::InputShape => f.write_str("each owned tile requires one value per interior cell"),
+            Self::Parcel(stage) => write!(f, "parcel rejected at {stage:?}"),
             Self::Disagreement => f.write_str("periodic workers disagree on the plan or operation"),
             Self::NonFinite => f.write_str("nonfinite periodic stencil input or stage"),
             Self::Stencil(err) => err.fmt(f),
