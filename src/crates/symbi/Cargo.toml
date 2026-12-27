@@ -27,6 +27,7 @@ symbi-xpu = { path = "../symbi-xpu" }
 symbi-grid = { path = "../symbi-grid" }
 symbi-carrier = { path = "../symbi-carrier" }
 symbi-ir = { path = "../symbi-ir" }
+symbi-jit = { path = "../symbi-jit" }
 symbi-exec = { path = "../symbi-exec" }
 symbi-sim = { path = "../symbi-sim" }
 symbi-substrate = { path = "../symbi-substrate" }
@@ -45,8 +46,6 @@ symbi-aot = { path = "../symbi-aot" }
 symbi-fabric = { path = "../symbi-fabric" }
 symbi-ib = { path = "../symbi-ib" }
 symbi-io = { path = "../symbi-io" }
-# host compilation of a traced kernel: the problem surface's unit test and one oracle test
-symbi-jit = { path = "../symbi-jit" }
 # checkpoint files opened directly by two tests
 hdf5-metno = { version = "0.12", features = ["static"] }
 # match the binding's features on shared dependencies so solver tests can
@@ -64,6 +63,10 @@ test = true
 
 [[example]]
 name = "disk"
+test = true
+
+[[example]]
+name = "logistic"
 test = true
 
 # zone-cycle throughput benches (Mzcps). custom main(), so harness = false.

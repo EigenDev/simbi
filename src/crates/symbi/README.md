@@ -10,6 +10,41 @@ roughly like this:
     let sub = sim.substrate();
     evolve(&mut sim, &sub, t_final)?;
 
+## Growing a population
+
+Suppose a population grows at rate `r` until it approaches the carrying
+capacity `k`. Write its rate as a function of the population `y`.
+
+```rust
+use symbi::reaction::rk2;
+
+let (r, k) = (2.0_f64, 8.0);
+let growth = |y| r * y * (1.0 - y / k);
+let step = rk2(growth);
+
+assert_eq!(step(2.0, 0.5), 3.734375);
+```
+
+`step(y, dt)` advances one scalar by the timestep you supply. For this
+law, positive `k` and `0 <= r * dt <= 1` keep a population between zero
+and capacity in that interval. Each law has its own timestep requirements.
+To apply two simultaneous rates, use `rk2(|y| gain(y) - loss(y))`. Both
+terms see the same population at each stage.
+
+The [logistic example](examples/logistic.rs) writes the formula once
+using `Scalar`. It evaluates the population, differentiates the step
+with respect to its initial value, and compiles the step for the CPU.
+`compile_cpu` traces once. Pass a new population, growth rate, capacity
+and timestep on each call to the resulting function. The compiled path
+uses `f64`.
+
+Run the convergence study and its tests from `src/`.
+
+```sh
+cargo run -p symbi --example logistic
+cargo test -p symbi --example logistic
+```
+
 ## What crosses a face?
 
 Put a stationary gas on either side of a face. Give both sides the

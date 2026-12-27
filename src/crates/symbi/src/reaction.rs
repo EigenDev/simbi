@@ -1,0 +1,96 @@
+// =============================================================================
+// reaction.rs
+//
+// local scalar evolution from a rate and a prescribed timestep.
+//
+// usage:
+//   let step = rk2(|y| 2.0 * y * (1.0 - y / 8.0));
+//   let next = step(2.0, 0.5);
+// =============================================================================
+
+//! local scalar rates. the caller supplies the initial value and timestep.
+
+pub use symbi_carrier::{Dual, Scalar};
+use symbi_ir::{Gv, SourceProgram, scalarize};
+pub use symbi_jit::JitError;
+
+use crate::sim::state::Timestepping;
+
+/// build a two-stage update for dy/dt = rate(y). both evaluations use the
+/// complete rate, so simultaneous processes add inside the closure.
+///
+/// ```
+/// use symbi::reaction::rk2;
+/// let (r, k) = (2.0_f64, 8.0);
+/// let growth = |y| r * y * (1.0 - y / k);
+/// let step = rk2(growth);
+/// assert_eq!(step(2.0, 0.5), 3.734375);
+/// ```
+pub fn rk2<S: Scalar>(rate: impl Fn(S) -> S) -> impl Fn(S, S) -> S {
+    let (initial_weight, stage_weight) = const {
+        match Timestepping::Rk2.stages() {
+            &[(0.0, 1.0), weights] => weights,
+            _ => panic!("RK2 requires an Euler predictor and one corrector"),
+        }
+    };
+    let initial_weight = S::from_f64(initial_weight);
+    let stage_weight = S::from_f64(stage_weight);
+    move |initial, dt| {
+        let predicted = initial + dt * rate(initial);
+        let corrected = predicted + dt * rate(predicted);
+        initial_weight * initial + stage_weight * corrected
+    }
+}
+
+/// trace a scalar formula once and compile it for the host CPU. array slots
+/// give the runtime arguments in order. the result owns the generated code.
+///
+/// ```
+/// use symbi::reaction::{compile_cpu, rk2};
+/// let decay = compile_cpu(|[y, k, dt]| rk2(|x| -k * x)(y, dt))?;
+/// assert_eq!(decay([2.0, 1.0, 0.5]), 1.25);
+/// # Ok::<(), symbi::reaction::JitError>(())
+/// ```
+///
+/// ```compile_fail,E0308
+/// use symbi::reaction::compile_cpu;
+/// let rate = compile_cpu(|[y, k]| -k * y).unwrap();
+/// rate([2.0]);
+/// ```
+pub fn compile_cpu<const N: usize>(
+    formula: impl for<'t> FnOnce([Gv<'t>; N]) -> Gv<'t>,
+) -> Result<impl Fn([f64; N]) -> f64, JitError> {
+    let program = SourceProgram::trace(|cx| {
+        let inputs = std::array::from_fn(|ii| cx.scalar(&format!("arg_{ii}")));
+        vec![formula(inputs)]
+    });
+    let lowered = scalarize(program.graph(), program.outputs()[0], "reaction");
+    let native = symbi_jit::compile(&lowered)?;
+    Ok(move |inputs: [f64; N]| {
+        let mut output = [0.0];
+        native.call(&inputs, &mut output);
+        output[0]
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opposing_rates_cancel_at_each_stage() {
+        let gain = |y: f32| 2.0 * y;
+        let loss = |y: f32| -2.0 * y;
+        let together = rk2(|y| gain(y) + loss(y));
+        let split = rk2(loss)(rk2(gain)(2.0, 0.25), 0.25);
+        assert_eq!(split, 2.03125);
+        assert_eq!(together(2.0, 0.25), 2.0);
+    }
+
+    #[test]
+    fn unused_arguments_keep_their_positions_in_the_compiled_formula() {
+        let difference = compile_cpu(|[first, _, last]| last - first).unwrap();
+        assert_eq!(difference([3.0, f64::NAN, 11.0]), 8.0);
+        assert_eq!(difference([9.0, 1.0, 2.0]), -7.0);
+    }
+}

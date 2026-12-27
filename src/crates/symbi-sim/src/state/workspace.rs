@@ -32,7 +32,7 @@ impl Timestepping {
     /// `a0 + ac == 1` for every row (SSP consistency). this table is the integrator — the one
     /// `godunov_stage` kernel reads `(a0, ac)` as runtime scalars, so adding a scheme is a row
     /// in this table.
-    pub fn stages(self) -> &'static [(f64, f64)] {
+    pub const fn stages(self) -> &'static [(f64, f64)] {
         match self {
             Self::Euler => &[(0.0, 1.0)],
             Self::Rk2 => &[(0.0, 1.0), (0.5, 0.5)],
