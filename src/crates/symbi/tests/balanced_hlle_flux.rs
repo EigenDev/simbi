@@ -220,113 +220,114 @@ fn surface_jurisdiction(width: f64) -> f64 {
 /// mass's surface.
 /// returns the kernel names that ran, the number of faces whose density jump is resolved, and
 /// per sweep the largest pressure the potential adds at a face.
-macro_rules! at_rest_flux_gate {
-    ($chart:expr, $ndim:literal, $origin:expr, $extent:expr, $gm:expr, $first_centroid:expr, $radius:expr) => {{
-        const D: usize = $ndim;
-        const CELLS: usize = 6;
-        type Grid<C> = SimState<Newtonian, D, C, IdealGas<f64>, CpuSpace, HostMemory>;
-        let origin: [f64; D] = $origin;
-        let extent: [f64; D] = $extent;
-        let gm: f64 = $gm;
-        let first_centroid: fn(f64, f64) -> f64 = $first_centroid;
-        let radius: fn([f64; D]) -> f64 = $radius;
-        let spacing: [f64; D] = std::array::from_fn(|ax| extent[ax] / CELLS as f64);
-        let jurisdiction = surface_jurisdiction(spacing.iter().copied().fold(f64::INFINITY, f64::min));
-        let sim = Grid::build(Newtonian, IdealGas { gamma: GAMMA }, $chart)
-            .cells([CELLS; D])
-            .origin(origin)
-            .spacing(spacing)
-            .boundaries(Boundaries::uniform(BoundaryType::Outflow))
-            .allocate()
-            .expect("the grid")
-            .set_initial(move |x: [f64; D]| {
-                let rise: f64 = (0..D).map(|ax| (1.0 + 0.3 * ax as f64) * (x[ax] - origin[ax]) / extent[ax]).sum();
-                Prim::adiabatic(Density((0.9 * rise).exp()), Tensor::new([0.0; D]), Pressure(1.0 + 0.5 * (7.0 * rise).sin()))
-            })
-            .build();
-        let kernels = AdiabaticSubstrateKernelSet::<HostMemory, f64, D>::new(GAMMA, 0.4, &sim.geom.allocated)
-            .with_solver(Solver::Hlle)
-            .expect("a gas solver")
-            .well_balanced_reconstruction(true)
-            .theta(0.0);
-        let mut hier = Hierarchy::single(sim, kernels);
-        if gm > 0.0 {
-            hier = hier.with_bodies(symbi_ib::BodyCollection::new().add(symbi_ib::Body::gravitational(
-                0,
-                Tensor::new([0.0; D]),
-                Tensor::zeros(),
-                gm,
-                MASS_RADIUS,
-                SOFT,
-            )));
-        }
-        hier.prime();
-        let store: &FieldStore<D, D, HostMemory> = &hier.levels[0].state;
-        let pre = store.fields.prim.pre_field().expect("pressure");
-        let lo: [isize; D] = std::array::from_fn(|ax| store.geom.interior.spaces[ax].lo);
-        // the position of a cell on the ladder of a sweep along `dir`, with the sweep coordinate
-        // at `along`
-        let on_ladder = |cell: [isize; D], dir: usize, along: f64| -> [f64; D] {
-            std::array::from_fn(|ax| {
-                let lower = origin[ax] + (cell[ax] - lo[ax]) as f64 * spacing[ax];
-                if ax == dir {
-                    along
-                } else if ax == 0 {
-                    first_centroid(lower, lower + spacing[ax])
-                } else {
-                    lower + 0.5 * spacing[ax]
-                }
-            })
-        };
-        let potential = |x: [f64; D]| -gm / (radius(x).powi(2) + SOFT * SOFT).sqrt();
-        let spec = balanced_hlle(0.0);
-        let mut names = Vec::new();
-        let mut resolved = 0usize;
-        let mut largest_added = Vec::new();
-        for dir in 0..D {
-            let name = face_flux_kernel_name(store, "adiabatic", dir, spec, FaceMotion::Moving);
-            dispatch_flux_with_motion(store, pre, "adiabatic", dir, GAMMA, spec, FaceMotion::Moving);
-            let flux = &store.fields.flux[dir];
-            let (rho, pressure) = (store.fields.prim.rho.view(), pre.view());
-            let (den, nrg) = (flux.den.view(), flux.nrg_field().expect("energy flux").view());
-            let mut added_here = 0.0_f64;
-            for face in store.geom.interior.face_domain(dir).iter() {
-                let mut below = face;
-                below[dir] -= 1;
-                let face_along = origin[dir] + (face[dir] - lo[dir]) as f64 * spacing[dir];
-                // a cell's state at the face: its density, and its pressure carried along the
-                // equilibrium segment through it. the premises are a cell outside the
-                // jurisdiction of the mass's surface and the full balancing weight, which holds
-                // while the potential rise over two cells either side stays small
-                let mut carried = |cell: [isize; D]| -> (f64, f64) {
-                    let middle = origin[dir] + ((cell[dir] - lo[dir]) as f64 + 0.5) * spacing[dir];
-                    let at = on_ladder(cell, dir, middle);
-                    assert!(gm == 0.0 || radius(at) > jurisdiction, "{name} cell {cell:?}: {:e} from the mass, inside the {jurisdiction:e} its surface governs", radius(at));
-                    let (inward, outward) = (on_ladder(cell, dir, middle - 2.0 * spacing[dir]), on_ladder(cell, dir, middle + 2.0 * spacing[dir]));
-                    let (rho_cell, pre_cell) = (*rho.at(cell), *pressure.at(cell));
-                    let rise = potential_rise(potential(at), potential(inward), potential(outward));
-                    assert_eq!(balance_weight(rho_cell, pre_cell, rise), 1.0, "{name} cell {cell:?}: the balancing is faded; the gate is outside the fully balanced regime");
-                    let added = rho_cell * (potential(at) - potential(on_ladder(cell, dir, face_along)));
-                    added_here = added_here.max(added.abs());
-                    (rho_cell, pre_cell + added)
-                };
-                let expected = hlle_flux_at_rest(carried(below), carried(face));
-                assert!((*den.at(face) - expected[0]).abs() <= ROUNDING, "{name} face {face:?}: mass flux {:e}, two-wave {:e}", den.at(face), expected[0]);
-                assert!((*nrg.at(face) - expected[2]).abs() <= ROUNDING, "{name} face {face:?}: energy flux {:e}, two-wave {:e}", nrg.at(face), expected[2]);
-                for kk in 0..D {
-                    let momentum = *flux.mom[kk].view().at(face);
-                    let two_wave = if kk == dir { expected[1] } else { 0.0 };
-                    assert!((momentum - two_wave).abs() <= ROUNDING, "{name} face {face:?}: momentum {kk} flux {momentum:e}, two-wave {two_wave:e}");
-                }
-                if expected[0].abs() > RESOLVED {
-                    resolved += 1;
-                }
+fn at_rest_flux_gate<const D: usize, C>(
+    chart: C,
+    origin: [f64; D],
+    extent: [f64; D],
+    gm: f64,
+    first_centroid: fn(f64, f64) -> f64,
+    radius: fn([f64; D]) -> f64,
+) -> (Vec<String>, usize, Vec<f64>)
+where
+    C: symbi_geometry::Metric<f64, D> + Copy + Send + Sync,
+{
+    const CELLS: usize = 6;
+    let spacing: [f64; D] = std::array::from_fn(|ax| extent[ax] / CELLS as f64);
+    let jurisdiction = surface_jurisdiction(spacing.iter().copied().fold(f64::INFINITY, f64::min));
+    let sim = SimState::<Newtonian, D, C, IdealGas<f64>, CpuSpace, HostMemory>::build(Newtonian, IdealGas { gamma: GAMMA }, chart)
+        .cells([CELLS; D])
+        .origin(origin)
+        .spacing(spacing)
+        .boundaries(Boundaries::uniform(BoundaryType::Outflow))
+        .allocate()
+        .expect("the grid")
+        .set_initial(move |x: [f64; D]| {
+            let rise: f64 = (0..D).map(|ax| (1.0 + 0.3 * ax as f64) * (x[ax] - origin[ax]) / extent[ax]).sum();
+            Prim::adiabatic(Density((0.9 * rise).exp()), Tensor::new([0.0; D]), Pressure(1.0 + 0.5 * (7.0 * rise).sin()))
+        })
+        .build();
+    let kernels = AdiabaticSubstrateKernelSet::<HostMemory, f64, D>::new(GAMMA, 0.4, &sim.geom.allocated)
+        .with_solver(Solver::Hlle)
+        .expect("a gas solver")
+        .well_balanced_reconstruction(true)
+        .theta(0.0);
+    let mut hier = Hierarchy::single(sim, kernels);
+    if gm > 0.0 {
+        hier = hier.with_bodies(symbi_ib::BodyCollection::new().add(symbi_ib::Body::gravitational(
+            0,
+            Tensor::new([0.0; D]),
+            Tensor::zeros(),
+            gm,
+            MASS_RADIUS,
+            SOFT,
+        )));
+    }
+    hier.prime();
+    let store: &FieldStore<D, D, HostMemory> = &hier.levels[0].state;
+    let pre = store.fields.prim.pre_field().expect("pressure");
+    let lo: [isize; D] = std::array::from_fn(|ax| store.geom.interior.spaces[ax].lo);
+    // the position of a cell on the ladder of a sweep along `dir`, with the sweep coordinate
+    // at `along`
+    let on_ladder = |cell: [isize; D], dir: usize, along: f64| -> [f64; D] {
+        std::array::from_fn(|ax| {
+            let lower = origin[ax] + (cell[ax] - lo[ax]) as f64 * spacing[ax];
+            if ax == dir {
+                along
+            } else if ax == 0 {
+                first_centroid(lower, lower + spacing[ax])
+            } else {
+                lower + 0.5 * spacing[ax]
             }
-            names.push(name);
-            largest_added.push(added_here);
+        })
+    };
+    let potential = |x: [f64; D]| -gm / (radius(x).powi(2) + SOFT * SOFT).sqrt();
+    let spec = balanced_hlle(0.0);
+    let mut names = Vec::new();
+    let mut resolved = 0usize;
+    let mut largest_added = Vec::new();
+    for dir in 0..D {
+        let name = face_flux_kernel_name(store, "adiabatic", dir, spec, FaceMotion::Moving);
+        dispatch_flux_with_motion(store, pre, "adiabatic", dir, GAMMA, spec, FaceMotion::Moving);
+        let flux = &store.fields.flux[dir];
+        let (rho, pressure) = (store.fields.prim.rho.view(), pre.view());
+        let (den, nrg) = (flux.den.view(), flux.nrg_field().expect("energy flux").view());
+        let mut added_here = 0.0_f64;
+        for face in store.geom.interior.face_domain(dir).iter() {
+            let mut below = face;
+            below[dir] -= 1;
+            let face_along = origin[dir] + (face[dir] - lo[dir]) as f64 * spacing[dir];
+            // a cell's state at the face: its density, and its pressure carried along the
+            // equilibrium segment through it. the premises are a cell outside the
+            // jurisdiction of the mass's surface and the full balancing weight, which holds
+            // while the potential rise over two cells either side stays small
+            let mut carried = |cell: [isize; D]| -> (f64, f64) {
+                let middle = origin[dir] + ((cell[dir] - lo[dir]) as f64 + 0.5) * spacing[dir];
+                let at = on_ladder(cell, dir, middle);
+                assert!(gm == 0.0 || radius(at) > jurisdiction, "{name} cell {cell:?}: {:e} from the mass, inside the {jurisdiction:e} its surface governs", radius(at));
+                let (inward, outward) = (on_ladder(cell, dir, middle - 2.0 * spacing[dir]), on_ladder(cell, dir, middle + 2.0 * spacing[dir]));
+                let (rho_cell, pre_cell) = (*rho.at(cell), *pressure.at(cell));
+                let rise = potential_rise(potential(at), potential(inward), potential(outward));
+                assert_eq!(balance_weight(rho_cell, pre_cell, rise), 1.0, "{name} cell {cell:?}: the balancing is faded; the gate is outside the fully balanced regime");
+                let added = rho_cell * (potential(at) - potential(on_ladder(cell, dir, face_along)));
+                added_here = added_here.max(added.abs());
+                (rho_cell, pre_cell + added)
+            };
+            let expected = hlle_flux_at_rest(carried(below), carried(face));
+            assert!((*den.at(face) - expected[0]).abs() <= ROUNDING, "{name} face {face:?}: mass flux {:e}, two-wave {:e}", den.at(face), expected[0]);
+            assert!((*nrg.at(face) - expected[2]).abs() <= ROUNDING, "{name} face {face:?}: energy flux {:e}, two-wave {:e}", nrg.at(face), expected[2]);
+            for kk in 0..D {
+                let momentum = *flux.mom[kk].view().at(face);
+                let two_wave = if kk == dir { expected[1] } else { 0.0 };
+                assert!((momentum - two_wave).abs() <= ROUNDING, "{name} face {face:?}: momentum {kk} flux {momentum:e}, two-wave {two_wave:e}");
+            }
+            if expected[0].abs() > RESOLVED {
+                resolved += 1;
+            }
         }
-        (names, resolved, largest_added)
-    }};
+        names.push(name);
+        largest_added.push(added_here);
+    }
+    (names, resolved, largest_added)
 }
 
 /// the volume-weighted centroid of the first coordinate between two faces: x under dx, the
@@ -344,20 +345,18 @@ fn spherical_centroid(lo: f64, hi: f64) -> f64 {
 /// the gate on every chart and dimension the balanced HLLE flux is baked for, with the point
 /// mass `gm` at the chart origin: cartesian positions, cylindrical (R, phi, z), spherical
 /// (r, theta, phi)
-macro_rules! every_chart_and_dimension {
-    ($gm:expr) => {
-        [
-            at_rest_flux_gate!(Cartesian, 1, [4.1], [1.0], $gm, cartesian_centroid, |x| x[0].abs()),
-            at_rest_flux_gate!(Cartesian, 2, [4.1, 0.2], [1.0, 1.0], $gm, cartesian_centroid, |x| x[0].hypot(x[1])),
-            at_rest_flux_gate!(Cartesian, 3, [4.1, 0.2, 0.3], [1.0, 1.0, 1.0], $gm, cartesian_centroid, |x| (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt()),
-            at_rest_flux_gate!(Cylindrical, 1, [4.0], [1.0], $gm, cylindrical_centroid, |x| x[0]),
-            at_rest_flux_gate!(Cylindrical, 2, [4.0, 0.2], [1.0, 1.0], $gm, cylindrical_centroid, |x| x[0]),
-            at_rest_flux_gate!(Cylindrical, 3, [4.0, 0.2, 0.3], [1.0, 1.0, 1.0], $gm, cylindrical_centroid, |x| x[0].hypot(x[2])),
-            at_rest_flux_gate!(Spherical, 1, [4.0], [1.0], $gm, spherical_centroid, |x| x[0]),
-            at_rest_flux_gate!(Spherical, 2, [4.0, 1.0], [1.0, 1.0], $gm, spherical_centroid, |x| x[0]),
-            at_rest_flux_gate!(Spherical, 3, [4.0, 1.0, 0.2], [1.0, 1.0, 1.0], $gm, spherical_centroid, |x| x[0]),
-        ]
-    };
+fn every_chart_and_dimension(gm: f64) -> [(Vec<String>, usize, Vec<f64>); 9] {
+    [
+        at_rest_flux_gate(Cartesian, [4.1], [1.0], gm, cartesian_centroid, |x| x[0].abs()),
+        at_rest_flux_gate(Cartesian, [4.1, 0.2], [1.0, 1.0], gm, cartesian_centroid, |x| x[0].hypot(x[1])),
+        at_rest_flux_gate(Cartesian, [4.1, 0.2, 0.3], [1.0, 1.0, 1.0], gm, cartesian_centroid, |x| (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt()),
+        at_rest_flux_gate(Cylindrical, [4.0], [1.0], gm, cylindrical_centroid, |x| x[0]),
+        at_rest_flux_gate(Cylindrical, [4.0, 0.2], [1.0, 1.0], gm, cylindrical_centroid, |x| x[0]),
+        at_rest_flux_gate(Cylindrical, [4.0, 0.2, 0.3], [1.0, 1.0, 1.0], gm, cylindrical_centroid, |x| x[0].hypot(x[2])),
+        at_rest_flux_gate(Spherical, [4.0], [1.0], gm, spherical_centroid, |x| x[0]),
+        at_rest_flux_gate(Spherical, [4.0, 1.0], [1.0, 1.0], gm, spherical_centroid, |x| x[0]),
+        at_rest_flux_gate(Spherical, [4.0, 1.0, 0.2], [1.0, 1.0, 1.0], gm, spherical_centroid, |x| x[0]),
+    ]
 }
 
 /// the eighteen balanced HLLE flux kernels, sorted
@@ -372,7 +371,7 @@ fn balanced_hlle_kernel_names() -> Vec<String> {
 
 #[test]
 fn every_baked_balanced_hlle_kernel_returns_the_two_wave_flux_of_a_gas_at_rest() {
-    let runs = every_chart_and_dimension!(0.0);
+    let runs = every_chart_and_dimension(0.0);
     let mut names: Vec<String> = runs.iter().flat_map(|(names, _, _)| names.clone()).collect();
     names.sort();
     assert_eq!(names, balanced_hlle_kernel_names(), "the sweeps ran other kernels than the eighteen balanced hlle fluxes");
@@ -386,7 +385,7 @@ fn every_baked_balanced_hlle_kernel_returns_the_two_wave_flux_of_a_gas_at_rest()
 
 #[test]
 fn every_baked_balanced_hlle_kernel_carries_each_pressure_to_the_face_along_the_potential() {
-    let runs = every_chart_and_dimension!(GATE_GM);
+    let runs = every_chart_and_dimension(GATE_GM);
     let mut names: Vec<String> = runs.iter().flat_map(|(names, _, _)| names.clone()).collect();
     names.sort();
     assert_eq!(names, balanced_hlle_kernel_names(), "the sweeps ran other kernels than the eighteen balanced hlle fluxes");
