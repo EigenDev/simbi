@@ -10,11 +10,11 @@
 // =============================================================================
 
 use symbi_hydro::NEWTONIAN_SPEC;
+use symbi_source_compile::AdmittedSources;
 use symbi_source_compile::source_spec::source_params::ReadFamily;
-use symbi_source_compile::{AdmittedSources, SourceSpec};
 
 use super::cooling::{CoolingLaw, pressure_squared_cooling};
-use super::gravity::uniform_gravity_specs;
+use super::gravity;
 use super::{Kernels, ProblemError, Source, ThermalDrains};
 use crate::regimes::substrate_kernels::RuntimeSource;
 
@@ -24,20 +24,17 @@ struct Contribution {
     cooling: Option<CoolingLaw>,
 }
 
-fn admit(specs: &[SourceSpec]) -> Result<AdmittedSources, ProblemError> {
-    let refs: Vec<_> = specs.iter().collect();
-    AdmittedSources::admit_specs(&refs, &NEWTONIAN_SPEC, 1)
-        .map_err(|verdict| ProblemError::SourceRejected(format!("{verdict:?}")))
-}
-
 impl Contribution {
     fn lower(source: Source, gamma: f64) -> Result<Self, ProblemError> {
         match source {
-            Source::UniformGravity { acceleration } => Ok(Self {
-                programs: admit(&uniform_gravity_specs())?,
-                parameters: vec![acceleration],
-                cooling: None,
-            }),
+            Source::UniformGravity { acceleration } => {
+                Self::force("uniform gravity", acceleration, gravity::uniform_gravity)
+            }
+            Source::Acceleration {
+                name,
+                coefficient,
+                law,
+            } => Self::force(name, coefficient, || gravity::acceleration(law)),
             Source::LinearCooling { rate } => Self::cooling(CoolingLaw::Linear { rate }, gamma),
             Source::PressureSquaredCooling { coefficient } => {
                 Self::cooling(pressure_squared_cooling(coefficient), gamma)
@@ -56,6 +53,23 @@ impl Contribution {
                 gamma,
             ),
         }
+    }
+
+    fn force(
+        name: &str,
+        coefficient: f64,
+        admit: impl FnOnce() -> Result<AdmittedSources, ProblemError>,
+    ) -> Result<Self, ProblemError> {
+        if !coefficient.is_finite() {
+            return Err(ProblemError::SourceParameter(format!(
+                "the {name} acceleration coefficient must be finite, got {coefficient}"
+            )));
+        }
+        Ok(Self {
+            programs: admit()?,
+            parameters: vec![coefficient],
+            cooling: None,
+        })
     }
 
     fn cooling(law: CoolingLaw, gamma: f64) -> Result<Self, ProblemError> {

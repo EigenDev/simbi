@@ -190,7 +190,7 @@ impl Problem for Line {
 fn main() {
     let linear = Source::LinearCooling { rate: 16.0 };
     let squared = Source::PressureSquaredCooling { coefficient: 64.0 };
-    let gravity = Source::UniformGravity { acceleration: -8.0 };
+    let gravity = Source::acceleration("gravity", -8.0, |_, g| g);
 
     let two_body = Source::cooling("two-body", 64.0, |gas, c| c * gas.density() * gas.pressure());
     for line in [
@@ -218,9 +218,38 @@ Try `GasState::at_rest(2.0, 1.0)` in the initial state. The two-body
 rate doubles and its bound drops to `0.03125`. Both pressure laws keep
 their original bounds.
 
+## One acceleration, two conserved quantities
+
+Write the acceleration once. SYMBI traces the formula at realization and
+uses it for both momentum and mechanical work. For example, a restoring
+force pulls gas toward the origin, while drag opposes its motion.
+
+```rust
+use symbi::problem::Source;
+
+fn forces(omega_squared: f64, drag_rate: f64) -> Vec<Source> {
+    vec![
+        Source::acceleration("harmonic", omega_squared, |flow, k| -k * flow.position()),
+        Source::acceleration("drag", drag_rate, |flow, k| -k * flow.velocity()),
+    ]
+}
+```
+
+Return `forces(4.0, 0.5)` from `Problem::sources`. Each formula gets its
+own finite, signed coefficient. The [local inputs](src/problem/law/force.rs)
+are the physical cell center, velocity, density and pressure. The author
+chooses the coefficient's units.
+
+At each stage the solver adds `rho * a` to the momentum rate and
+`rho * (a * v)` to the total energy rate. The corrector uses the predicted
+velocity for both drag and work. This drag law transfers mechanical energy
+out of the gas. A model that deposits the lost energy as heat would need
+a different energy law.
+
 ## Combining gravity and cooling
 
-The last line falls and radiates. Its velocity reaches `-0.015625`.
+The last run in the [line example](#cooling-a-gas-on-a-line) falls and
+radiates. Its velocity reaches `-0.015625`.
 Both cooling laws draw on the same thermal energy, so the initial loss
 rate doubles and the step condition becomes `Below(0.03125)`.
 

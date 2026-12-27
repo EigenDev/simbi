@@ -224,10 +224,19 @@ fn uniform_gravity_is_admitted_and_accelerates_the_gas() {
 }
 
 struct CoolingLine {
-    rate: f64,
+    source: Source,
+    pressure: f64,
 }
 
 impl CoolingLine {
+    fn linear(rate: f64) -> Self {
+        Self { source: Source::LinearCooling { rate }, pressure: Self::SEED.pressure }
+    }
+
+    fn squared(coefficient: f64, pressure: f64) -> Self {
+        Self { source: Source::PressureSquaredCooling { coefficient }, pressure }
+    }
+
     /// the state of every cell at t = 0
     const SEED: GasState = GasState {
         density: 1.0,
@@ -247,10 +256,10 @@ impl Problem for CoolingLine {
         Boundaries::uniform(Boundary::Periodic)
     }
     fn initial_state(&self, _cell: Cell) -> GasState {
-        Self::SEED
+        GasState { pressure: self.pressure, ..Self::SEED }
     }
     fn sources(&self) -> Vec<Source> {
-        vec![Source::LinearCooling { rate: self.rate }]
+        vec![self.source]
     }
 }
 
@@ -270,7 +279,7 @@ fn linear_cooling_decays_the_pressure_of_a_translating_line_at_second_order() {
     let (rate, t_final) = (50.0, 0.003);
     let mut errors = Vec::new();
     for steps in [1_u32, 2, 4, 8] {
-        let mut run = realize(&CoolingLine { rate }).expect("the cooling passes admission");
+        let mut run = realize(&CoolingLine::linear(rate)).expect("the cooling passes admission");
         let seed = CoolingLine::SEED;
         let (mass, momentum) = (run.mass(), run.momentum());
         assert_eq!((mass, momentum), (1.0, 0.5), "the seeded line carries its mass and momentum");
@@ -327,7 +336,7 @@ fn linear_cooling_decays_the_pressure_of_a_translating_line_at_second_order() {
 #[test]
 fn the_record_shows_each_stage_an_overdrawing_step_froze() {
     for (rate, frozen, factor) in [(700.0, [16, 16, 0], 1.0), (400.0, [16, 0, 0], 0.4), (100.0, [0, 0, 0], 0.745)] {
-        let mut run = realize(&CoolingLine { rate }).expect("the cooling passes admission");
+        let mut run = realize(&CoolingLine::linear(rate)).expect("the cooling passes admission");
         let entry = run.state()[0].pressure;
         run.advance_to(0.003).expect("the march reports success");
         let record = run.timesteps();
@@ -363,8 +372,8 @@ fn the_record_shows_each_stage_an_overdrawing_step_froze() {
 // the corrector 1/2 + (1 - 1.05)/2 stays positive; at k = 100, k dt = 0.15 freezes nothing
 #[test]
 fn two_runs_on_one_thread_keep_their_own_records() {
-    let mut overdrawn = realize(&CoolingLine { rate: 700.0 }).expect("the cooling passes admission");
-    let mut gentle = realize(&CoolingLine { rate: 100.0 }).expect("the cooling passes admission");
+    let mut overdrawn = realize(&CoolingLine::linear(700.0)).expect("the cooling passes admission");
+    let mut gentle = realize(&CoolingLine::linear(100.0)).expect("the cooling passes admission");
     for target in [0.0015, 0.003] {
         overdrawn.advance_to(target).expect("the march reports success");
         gentle.advance_to(target).expect("the march reports success");
@@ -381,7 +390,7 @@ fn two_runs_on_one_thread_keep_their_own_records() {
 #[test]
 fn the_step_history_keeps_the_first_steps_up_to_its_capacity() {
     let h = 2.0_f64.powi(-11);
-    let mut run = realize(&CoolingLine { rate: 50.0 }).expect("the cooling passes admission");
+    let mut run = realize(&CoolingLine::linear(50.0)).expect("the cooling passes admission");
     run.advance_to(h).expect("the line advances");
     assert!(run.timesteps().history().is_none(), "a run keeps no history unasked");
     run.keep_step_history(2);
@@ -536,28 +545,6 @@ fn a_seed_pressure_the_recovery_refuses_is_refused_at_realization() {
     }
 }
 
-struct PressureSquaredLine {
-    coefficient: f64,
-}
-
-impl Problem for PressureSquaredLine {
-    fn regime(&self) -> Regime {
-        Regime::newtonian(1.4)
-    }
-    fn geometry(&self) -> Geometry {
-        Geometry::cartesian_line(0.0, 1.0, 16)
-    }
-    fn boundaries(&self) -> Boundaries {
-        Boundaries::uniform(Boundary::Periodic)
-    }
-    fn initial_state(&self, _cell: Cell) -> GasState {
-        CoolingLine::SEED
-    }
-    fn sources(&self) -> Vec<Source> {
-        vec![Source::PressureSquaredCooling { coefficient: self.coefficient }]
-    }
-}
-
 // identical cells exchange no net flux, so the cooling alone acts: de/dt = -c p^2 for
 // e = p / (gamma - 1), and the pressure obeys p' = -a p^2 with a = (gamma - 1) c, falling as
 // p0 / (1 + a p0 t). one two-stage step of h from p multiplies it by 1 - z + z^2 - z^3 / 2 at
@@ -576,7 +563,7 @@ fn pressure_squared_cooling_decays_the_pressure_of_a_translating_line_at_second_
     let a = gamma_minus_one * coefficient;
     let mut errors = Vec::new();
     for steps in [1_u32, 2, 4, 8] {
-        let mut run = realize(&PressureSquaredLine { coefficient }).expect("the cooling passes admission");
+        let mut run = realize(&CoolingLine::squared(coefficient, 1.0)).expect("the cooling passes admission");
         run.keep_step_history(8);
         let (mass, momentum) = (run.mass(), run.momentum());
         let p0 = run.state()[0].pressure;
@@ -636,7 +623,7 @@ fn pressure_squared_cooling_decays_the_pressure_of_a_translating_line_at_second_
 #[test]
 fn an_overdrawing_pressure_squared_step_freezes_its_predictor_in_the_record() {
     let coefficient = 400.0 / (1.4_f64 - 1.0);
-    let mut run = realize(&PressureSquaredLine { coefficient }).expect("the cooling passes admission");
+    let mut run = realize(&CoolingLine::squared(coefficient, 1.0)).expect("the cooling passes admission");
     let entry = run.state()[0].pressure;
     run.advance_to(0.003).expect("the march reports success");
     let record = run.timesteps();
@@ -649,60 +636,16 @@ fn an_overdrawing_pressure_squared_step_freezes_its_predictor_in_the_record() {
     assert!((pressure / (0.4 * entry) - 1.0).abs() < 1.0e-13, "pressure {pressure}");
 }
 
-/// a translating line at zero pressure under pressure-squared cooling: its rate and its thermal
-/// energy are both zero, so its depletion rate is 0 / 0
-struct ColdPressureSquaredLine;
-
-impl Problem for ColdPressureSquaredLine {
-    fn regime(&self) -> Regime {
-        Regime::newtonian(1.4)
-    }
-    fn geometry(&self) -> Geometry {
-        Geometry::cartesian_line(0.0, 1.0, 16)
-    }
-    fn boundaries(&self) -> Boundaries {
-        Boundaries::uniform(Boundary::Periodic)
-    }
-    fn initial_state(&self, _cell: Cell) -> GasState {
-        GasState { density: 1.0, velocity: 0.5, pressure: 0.0 }
-    }
-    fn sources(&self) -> Vec<Source> {
-        vec![Source::PressureSquaredCooling { coefficient: 2.5 }]
-    }
-}
-
 // the thermal depletion reads recovered states alone: the recovery admits positive finite
 // pressure, refuses any other seed at realization, and freezes a stage it refuses. a line seeded
 // at zero pressure, whose pressure-squared depletion rate would be 0 / 0, is refused at
 // realization with the recovery's verdict, before its law draws on any state
 #[test]
 fn a_zero_pressure_line_is_refused_at_realization() {
-    match realize(&ColdPressureSquaredLine) {
+    match realize(&CoolingLine::squared(2.5, 0.0)) {
         Err(ProblemError::InitialState(verdict)) => assert_eq!(verdict, "invalid_primitive"),
         Err(other) => panic!("the zero-pressure line refused as {other}"),
         Ok(_) => panic!("the zero-pressure line realized"),
-    }
-}
-
-/// a translating line at p = 2 under pressure-squared cooling at the largest finite coefficient:
-/// its rate c p^2 overflows to infinity at every cell
-struct OverflowingPressureSquaredLine;
-
-impl Problem for OverflowingPressureSquaredLine {
-    fn regime(&self) -> Regime {
-        Regime::newtonian(1.4)
-    }
-    fn geometry(&self) -> Geometry {
-        Geometry::cartesian_line(0.0, 1.0, 16)
-    }
-    fn boundaries(&self) -> Boundaries {
-        Boundaries::uniform(Boundary::Periodic)
-    }
-    fn initial_state(&self, _cell: Cell) -> GasState {
-        GasState { density: 1.0, velocity: 0.5, pressure: 2.0 }
-    }
-    fn sources(&self) -> Vec<Source> {
-        vec![Source::PressureSquaredCooling { coefficient: f64::MAX }]
     }
 }
 
@@ -713,7 +656,7 @@ impl Problem for OverflowingPressureSquaredLine {
 // the gas keeps its entry state
 #[test]
 fn an_overflowing_rate_is_recorded_as_an_invalid_thermal_rate() {
-    let mut run = realize(&OverflowingPressureSquaredLine).expect("the line realizes");
+    let mut run = realize(&CoolingLine::squared(f64::MAX, 2.0)).expect("the line realizes");
     let entry = run.state()[0].pressure;
     run.advance_to(0.002).expect("the record-only march takes the step the cfl limits allow");
     let record = run.timesteps();
@@ -752,8 +695,8 @@ const STRONGLY_COOLED: [(&str, f64); 5] = [("linear", 400.0), ("linear", 700.0),
 /// march the strongly cooled line of `law` at the seed depletion rate `rate` under the limit
 fn strongly_cooled(law: &str, rate: f64) -> (Result<(), ProblemError>, symbi::problem::Realized, f64) {
     match law {
-        "linear" => limited(&CoolingLine { rate }, 4096),
-        _ => limited(&PressureSquaredLine { coefficient: rate / (1.4 - 1.0) }, 4096),
+        "linear" => limited(&CoolingLine::linear(rate), 4096),
+        _ => limited(&CoolingLine::squared(rate / (1.4 - 1.0), 1.0), 4096),
     }
 }
 
@@ -840,7 +783,7 @@ fn the_limited_error_of_each_law_stays_inside_its_closed_form() {
 // limit stands among the candidates beside the wave speed
 #[test]
 fn the_thermal_limit_leaves_a_line_inside_it_unchanged() {
-    let (result, run, _) = limited(&CoolingLine { rate: 50.0 }, 4096);
+    let (result, run, _) = limited(&CoolingLine::linear(50.0), 4096);
     result.expect("the line advances");
     let step = run.timesteps().last().expect("one accepted step");
     assert_eq!((run.steps(), step.dt, step.limit), (1, 0.003, StepLimit::FinalTime));
@@ -853,7 +796,7 @@ fn the_thermal_limit_leaves_a_line_inside_it_unchanged() {
 // rate named: the overflowing line's rate c p^2 is infinite
 #[test]
 fn an_invalid_thermal_rate_ends_the_limited_march_with_the_reservoir_named() {
-    let mut run = realize(&OverflowingPressureSquaredLine).expect("the line realizes");
+    let mut run = realize(&CoolingLine::squared(f64::MAX, 2.0)).expect("the line realizes");
     run.limit_thermal_steps(FRACTION, 4096);
     let error = run.advance_to(0.002).expect_err("an invalid rate admits no step").to_string();
     assert!(error.contains("the thermal energy depletion rate inf at iter 0"), "{error}");
@@ -865,10 +808,10 @@ fn an_invalid_thermal_rate_ends_the_limited_march_with_the_reservoir_named() {
 // the budget named, the run at that step's end time and nothing frozen
 #[test]
 fn a_limited_march_needing_more_steps_than_its_budget_ends_at_the_budget() {
-    let (result, run, _) = limited(&CoolingLine { rate: 5000.0 }, 75);
+    let (result, run, _) = limited(&CoolingLine::linear(5000.0), 75);
     result.expect("a budget of 75 steps reaches the final time");
     assert_eq!((run.steps(), run.time()), (75, 0.003));
-    let (result, run, _) = limited(&CoolingLine { rate: 5000.0 }, 74);
+    let (result, run, _) = limited(&CoolingLine::linear(5000.0), 74);
     let error = result.expect_err("a budget of 74 steps ends the march").to_string();
     assert!(error.contains("spent its budget of 74 steps at iter 74"), "{error}");
     let record = run.timesteps();
@@ -877,3 +820,6 @@ fn a_limited_march_needing_more_steps_than_its_budget_ends_at_the_budget() {
     assert_eq!(run.time(), last.time + last.dt, "the run stands at the end of its last accepted step");
     assert!(run.time() < 0.003);
 }
+
+#[path = "problem_slice/acceleration.rs"]
+mod acceleration;

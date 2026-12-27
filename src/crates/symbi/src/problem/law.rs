@@ -1,8 +1,8 @@
 // =============================================================================
 // law.rs
 //
-// symbolic inputs for a local radiative loss. a coefficient times a gas
-// factor gives a power per volume. the energy equation owns its sign.
+// symbolic inputs for local rates. cooling receives thermodynamic
+// factors. mechanical acceleration also has position and velocity.
 //
 // usage:
 //   Source::cooling("two-body", 8.0, |gas, c| c * gas.density() * gas.pressure())
@@ -14,6 +14,9 @@ use symbi_algebra::algebra::Numeric;
 use symbi_ir::{Gv, TraceCx};
 
 use super::{Source, inputs};
+
+mod force;
+pub use force::{Acceleration, AccelerationLaw, Component, Motion};
 
 /// the gas at one stage. accessing a field records that read in the formula.
 #[derive(Clone, Copy)]

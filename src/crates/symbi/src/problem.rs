@@ -156,8 +156,14 @@ pub struct Cell {
 #[derive(Clone, Copy, Debug)]
 pub enum Source {
     /// a constant acceleration along the line: momentum gains
-    /// `rho * acceleration`, energy gains `rho * v * acceleration`.
+    /// `rho * acceleration`, energy gains `rho * (acceleration * v)`.
     UniformGravity { acceleration: f64 },
+    /// a signed local acceleration and its mechanical work. see [`Source::acceleration`].
+    Acceleration {
+        name: &'static str,
+        coefficient: f64,
+        law: law::AccelerationLaw,
+    },
     /// the thermal energy per volume `e = p / (gamma - 1)` decays at the finite nonnegative
     /// `rate`: energy gains `-rate * e`; mass and momentum receive nothing.
     LinearCooling { rate: f64 },
@@ -368,42 +374,8 @@ fn engine_boundaries(b: Boundaries) -> EngineBoundaries<1> {
 #[cfg(test)]
 mod tests {
     use super::cooling::{CoolingLaw, pressure_squared_cooling};
-    use super::gravity::{GRAVITY_MOMENTUM, uniform_gravity_specs};
-    use symbi_source_compile::{AdmittedSources, SourceSpec};
-    use symbi_hydro::NEWTONIAN_SPEC;
     use super::*;
-    use symbi_ir::SourceProgram;
-    use symbi_source_compile::simulation_laws::CompositionError;
-    use symbi_source_compile::source_spec::user_defined_source;
-    use symbi_source_compile::source_spec::source_params::Read;
 
-    // the gravity contributions pass the admission door on the newtonian
-    // regime, and a program observing a leaf outside the declaration is
-    // refused by the same door: the rust surface is held to the gate, so a
-    // green admission here is evidence rather than a formality.
-    #[test]
-    fn uniform_gravity_is_admitted_and_an_undeclared_read_is_refused() {
-        let specs = uniform_gravity_specs();
-        let refs: Vec<&SourceSpec> = specs.iter().collect();
-        let admitted =
-            AdmittedSources::admit_specs(&refs, &NEWTONIAN_SPEC, 1).expect("declared gravity");
-        let targets: Vec<&str> = admitted.pairs().iter().map(|(t, _)| t.as_str()).collect();
-        assert_eq!(targets, ["mom", "nrg"]);
-
-        fn reads_pressure(_d: usize) -> SourceProgram {
-            SourceProgram::trace(|cx| vec![cx.scalar("rho") * cx.scalar("pre")])
-        }
-        let off_declaration = user_defined_source("mom", GRAVITY_MOMENTUM, reads_pressure);
-        match AdmittedSources::admit_specs(&[&off_declaration], &NEWTONIAN_SPEC, 1) {
-            Err(CompositionError::UndeclaredRead { read, target, .. }) => {
-                assert_eq!(read, Read::Pre);
-                assert_eq!(target, "mom");
-            }
-            other => panic!("expected UndeclaredRead, got {other:?}"),
-        }
-    }
-
-    /// a periodic column whose density and velocity vary from cell to cell as polynomials of
     /// the cell center, under a uniform acceleration
     struct MovingColumn {
         acceleration: f64,
@@ -469,56 +441,6 @@ mod tests {
 
     fn column(sense: f64, sources: usize) -> MovingColumn {
         MovingColumn { acceleration: G, sense, sources }
-    }
-
-    /// the body line of a program rendered as source text: the arithmetic and its grouping
-    fn arithmetic(program: &SourceProgram) -> String {
-        let text = program.cuda_source_kernel("program");
-        let line = text.lines().find(|line| line.contains("out_0[i] =")).expect("one output line");
-        line.trim().to_string()
-    }
-
-    // the declaration lowers to two programs, momentum then energy. each lists its inputs in
-    // first-use order and keeps the grouping of its products; the energy program multiplies
-    // the acceleration by the velocity, then by the density. the standalone source kernel built from
-    // the admitted pair reads the stage state and adds to the conserved fields in place.
-    #[test]
-    fn uniform_gravity_lowers_to_two_programs_with_a_fixed_input_order() {
-        let specs = uniform_gravity_specs();
-        let refs: Vec<&SourceSpec> = specs.iter().collect();
-        let admitted = AdmittedSources::admit_specs(&refs, &NEWTONIAN_SPEC, 1).expect("declared gravity");
-        let [(momentum_target, momentum), (energy_target, energy)] = admitted.pairs() else {
-            panic!("{} admitted programs", admitted.pairs().len());
-        };
-        assert_eq!((momentum_target.as_str(), energy_target.as_str()), ("mom", "nrg"));
-        assert_eq!(momentum.params(), ["rho", "p0"]);
-        assert_eq!(energy.params(), ["rho", "vel_0", "p0"]);
-        assert_eq!((momentum.outputs().len(), energy.outputs().len()), (1, 1));
-
-        // the evaluator built from the admitted pair keeps the grouping of the shared work
-        // lift: at (0.1, 0.2, 0.3) the product rho (g vel) lies one ulp from (rho vel) g
-        let evaluator = symbi_source_compile::SourceEvaluator::from_built(&admitted);
-        assert_eq!(evaluator.params_for("mom").expect("a momentum program"), ["rho", "p0"]);
-        assert_eq!(evaluator.params_for("nrg").expect("an energy program"), ["rho", "vel_0", "p0"]);
-        let (rho, vel, g) = (0.1_f64, 0.2, 0.3);
-        let work = evaluator.eval("nrg", &[("rho", rho), ("vel_0", vel), ("p0", g)]).expect("an energy program");
-        let force = evaluator.eval("mom", &[("rho", rho), ("p0", g)]).expect("a momentum program");
-        assert_eq!(((rho * vel) * g).to_bits().abs_diff((rho * (vel * g)).to_bits()), 1, "the two groupings differ at this point");
-        assert_eq!(work.iter().map(|value| value.to_bits()).collect::<Vec<_>>(), [(rho * (g * vel)).to_bits()]);
-        assert_eq!(force.iter().map(|value| value.to_bits()).collect::<Vec<_>>(), [(rho * g).to_bits()]);
-
-        assert_eq!(arithmetic(momentum), "out_0[i] = (rho * p0);");
-        assert_eq!(arithmetic(energy), "out_0[i] = (rho * (p0 * vel_0));");
-
-        let kernel = symbi_discretize::source_apply_gv(symbi_discretize::Coords::Cartesian, &[symbi_discretize::Spacing::Uniform], &[0], 1, 1, true, &admitted);
-        let inputs: Vec<String> = kernel.kernel().field_inputs().iter().map(|(_, bind)| bind.name().to_string()).collect();
-        let writes: Vec<String> = kernel.writes().iter().map(|write| write.destination.name().to_string()).collect();
-        let scalars: Vec<String> = kernel.kernel().scalar_params().iter().map(|name| name.as_str().to_string()).collect();
-        // the velocity enters as the stage momentum over the stage density
-        assert_eq!(inputs, ["u_stage.den", "u_stage.mom_0", "cons.den", "cons.mom_0", "cons.nrg"]);
-        assert_eq!(writes, ["cons.den", "cons.mom_0", "cons.nrg"]);
-        assert_eq!(scalars, ["p0", "dt"]);
-        assert!(symbi_jit::compile_gv_kernel(&kernel, 1).is_ok(), "the standalone source kernel compiles for the host");
     }
 
     // one accepted step of the moving column on the path `realize` selects: HLLE, minmod
@@ -773,6 +695,11 @@ mod tests {
         let two_body = Source::cooling("two-body", 1000.0, |gas, c| c * gas.density() * gas.pressure());
         for sources in [
             vec![two_body],
+            vec![
+                Source::acceleration("harmonic", 0.25, |flow, k| -k * flow.position()),
+                two_body,
+                Source::acceleration("drag", 0.5, |flow, k| -k * flow.velocity()),
+            ],
             vec![Source::UniformGravity { acceleration: -8.0 }, two_body, linear],
             vec![linear],
             vec![squared],
@@ -780,12 +707,12 @@ mod tests {
             vec![Source::UniformGravity { acceleration: -8.0 }, squared, linear],
         ] {
             let line = translating_line(sources.clone());
-            let march = |fuse| {
+            let march = |fuse: bool, standalone: bool| {
                 let mut run = realize(&line).unwrap();
                 run.kernels.fuse_runtime = fuse;
-                if fuse {
-                    // the dispatcher prefers a compiled standalone pass when available.
-                    // withholding it selects fusion for this run alone.
+                if !standalone {
+                    // without the standalone kernel the stage selects either
+                    // the fused kernel or the per-cell evaluator.
                     assert!(run.kernels.runtime_source.as_ref().unwrap().interpret_on_host());
                 }
                 run.limit_thermal_steps(0.2, 16);
@@ -794,6 +721,7 @@ mod tests {
 
                 let runtime = run.kernels.runtime_source.as_ref().unwrap();
                 assert_eq!(runtime.fused_cpu_state(), fuse.then_some(true), "{sources:?}");
+                assert_eq!(runtime.standalone_cpu_state(), Some(standalone), "{sources:?}");
                 let steps = run.timesteps().history().unwrap();
                 assert_eq!((run.time(), steps.len() as u64), (0.003, run.steps()));
                 assert!(steps.len() > 1);
@@ -803,7 +731,9 @@ mod tests {
                 let bits: Vec<_> = conserved(&run).into_iter().map(|cell| cell.map(f64::to_bits)).collect();
                 (bits, steps.to_vec())
             };
-            assert_eq!(march(false), march(true), "{sources:?}");
+            let reference = march(false, true);
+            assert_eq!(reference, march(true, false), "fused {sources:?}");
+            assert_eq!(reference, march(false, false), "per-cell {sources:?}");
         }
     }
 

@@ -40,3 +40,7 @@ pub(super) struct Velocity<S>(pub(super) S);
 pub(super) fn velocity(cx: TraceCx<'_>) -> Velocity<Gv<'_>> {
     Velocity(cx.scalar(&Read::Vel(Axis(0)).name()))
 }
+
+pub(super) fn position(cx: TraceCx<'_>) -> Gv<'_> {
+    cx.scalar(&Read::X(Axis(0)).name())
+}
