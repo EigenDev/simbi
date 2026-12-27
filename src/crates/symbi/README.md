@@ -45,6 +45,52 @@ cargo run -p symbi --example logistic
 cargo test -p symbi --example logistic
 ```
 
+## Spreading a quantity across a line
+
+Put one unit of material in the first cell of a periodic line. After
+one diffusion step, some of it should appear at the other end.
+
+```rust
+use symbi::stencil::{PeriodicLine, Schedule};
+
+let mut line = PeriodicLine::new(&[1.0, 0.0, 0.0, 0.0, 0.0])?;
+let (k, dx, dt) = (1.0, 1.0, 0.25);
+line.diffuse(k, dx, dt, Schedule::Fused)?;
+assert_eq!(line.values(), [0.6875, 0.125, 0.03125, 0.03125, 0.125]);
+```
+
+The line holds at least two cells and reuses its storage on every
+step. For constant diffusion, `diffuse` checks that `k` is nonnegative,
+`dx` and `dt` are positive, all three are finite and
+`k dt / dx^2 <= 1/2`. Right at the limit, alternating high and low
+values survive a full RK2 step. Choose a smaller step to damp that wave.
+
+To write your own transport law, give the flux through one face.
+Positive flux moves material to the right. This is the law inside
+[`diffusion`](src/stencil.rs).
+
+```rust
+use symbi::stencil::flux_difference;
+
+let flux = |left, right| -k * ((right - left) / dx);
+let rate = flux_difference(dx, flux);
+line.step(rate, dt, Schedule::Staged)?;
+```
+
+`flux_difference` subtracts the outgoing flux from the incoming flux
+and divides by the cell width. For a custom rate you choose a stable
+timestep. Keep the rate pure, since the schedule determines how often
+each cell is evaluated.
+
+| RK2 schedule | Values needed on each side | Where predictions live |
+| --- | --- | --- |
+| `Staged` | One initial value, then one prediction | A shared scratch buffer |
+| `Fused` | Two initial values | Recomputed locally for each output |
+
+The [diffusion example](examples/diffusion.rs) checks both schedules
+at every step and compares a wave with the discrete and continuum
+solutions. Run `cargo run -p symbi --example diffusion` from `src/`.
+
 ## What crosses a face?
 
 Put a stationary gas on either side of a face. Give both sides the

@@ -22,7 +22,9 @@ pub mod problem;
 
 pub mod constrained_transport;
 pub mod disk;
+mod integration;
 pub mod reaction;
+pub mod stencil;
 
 // the substrate (KernelSets + regime->KernelSet map + dispatch) and the kernel
 // support utilities live in the `symbi-substrate` crate; re-exported at the

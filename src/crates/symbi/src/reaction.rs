@@ -14,7 +14,7 @@ pub use symbi_carrier::{Dual, Scalar};
 use symbi_ir::{Gv, SourceProgram, scalarize};
 pub use symbi_jit::JitError;
 
-use crate::sim::state::Timestepping;
+use crate::integration::{correct, predict};
 
 /// build a two-stage update for dy/dt = rate(y). both evaluations use the
 /// complete rate, so simultaneous processes add inside the closure.
@@ -27,18 +27,9 @@ use crate::sim::state::Timestepping;
 /// assert_eq!(step(2.0, 0.5), 3.734375);
 /// ```
 pub fn rk2<S: Scalar>(rate: impl Fn(S) -> S) -> impl Fn(S, S) -> S {
-    let (initial_weight, stage_weight) = const {
-        match Timestepping::Rk2.stages() {
-            &[(0.0, 1.0), weights] => weights,
-            _ => panic!("RK2 requires an Euler predictor and one corrector"),
-        }
-    };
-    let initial_weight = S::from_f64(initial_weight);
-    let stage_weight = S::from_f64(stage_weight);
     move |initial, dt| {
-        let predicted = initial + dt * rate(initial);
-        let corrected = predicted + dt * rate(predicted);
-        initial_weight * initial + stage_weight * corrected
+        let predicted = predict(initial, dt, rate(initial));
+        correct(initial, predicted, dt, rate(predicted))
     }
 }
 

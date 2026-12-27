@@ -66,6 +66,10 @@ name = "disk"
 test = true
 
 [[example]]
+name = "diffusion"
+test = true
+
+[[example]]
 name = "logistic"
 test = true
 
