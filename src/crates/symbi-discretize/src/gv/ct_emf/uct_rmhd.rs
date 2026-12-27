@@ -8,18 +8,13 @@
 // =============================================================================
 
 use symbi_algebra::algebra::Numeric;
-use symbi_carrier::Scalar;
 
-use super::super::{
-    Gv, HlldStates, IdealGas, MhdPrim, Prim, Rmhd, SpatialMetric, Tensor, gv_field_at,
-    gv_register_field, hlld_rmhd,
-};
+use super::super::{Gv, IdealGas, MhdPrim, Prim, Tensor, gv_field_at, gv_register_field};
 use super::EmfFace::{XNorth, XSouth, YEast, YWest};
 use super::reconstruction::{edge_corner_offsets, edge_field, recon_cell_to_face};
 use super::{EmfFace, WaveSumChart, corner_advection};
-use crate::constrained_transport::emf::{hlld_wave_sum_terms, uct_hll_coeffs};
+use crate::constrained_transport::fan::{residual, wave_sum};
 use crate::reconstruction::limited_slope;
-use symbi_algebra::{FaceNormal, Normalized};
 use symbi_hydro::quantity::{Density, Pressure};
 use symbi_ir::{
     CtCellCt, CtEdgeCt, CtFaceCt, CtWireName, KernelProgram, KernelWrite, PlaneComp, Transverse,
@@ -124,30 +119,6 @@ pub(super) fn rmhd_edge_emf_uct_hlld_impl(
             ]
         };
         let Some(chart) = chart else {
-            // the residual uses the selected induction flux, including both
-            // supersonic branches and the actual HLLE fallback of the fan.
-            fn residual<'t>(
-                eos: &IdealGas<Gv<'t>>,
-                left: &MhdPrim<Gv<'t>, 3>,
-                right: &MhdPrim<Gv<'t>, 3>,
-                normal: usize,
-                tangent: usize,
-            ) -> Gv<'t> {
-                let ideal = |side: &MhdPrim<Gv<'t>, 3>| {
-                    side.vel()[normal] * side.mag()[tangent]
-                        - side.vel()[tangent] * side.mag()[normal]
-                };
-                let flux = hlld_rmhd(
-                    &Rmhd,
-                    eos,
-                    left,
-                    right,
-                    &Normalized::axis(normal),
-                    Gv::ZERO,
-                    &SpatialMetric::flat(),
-                );
-                Gv::HALF * (ideal(left) + ideal(right)) - flux.mag()[tangent]
-            }
             let [xn_l, xn_r] = xn();
             let [xs_l, xs_r] = xs();
             let [yw_l, yw_r] = yw();
@@ -175,29 +146,6 @@ pub(super) fn rmhd_edge_emf_uct_hlld_impl(
                 emf.node(),
             )];
         };
-        // wave speeds relative to the shifted interface. a failed fan
-        // contributes the two-wave dissipation on the same staggered jump.
-        fn wave_sum<'t>(
-            st: &HlldStates<Gv<'t>, 3>,
-            t: usize,
-            bt_l: Gv<'t>,
-            bt_r: Gv<'t>,
-            vf: Gv<'t>,
-            half: Gv<'t>,
-            zero_g: Gv<'t>,
-        ) -> Gv<'t> {
-            let (l0, l1) = (st.lam[0] - vf, st.lam[1] - vf);
-            let (a0, a1) = (st.alf[0] - vf, st.alf[1] - vf);
-            let phi_hlld = half
-                * hlld_wave_sum_terms(
-                    [l0.abs(), a0.abs(), a1.abs(), l1.abs()],
-                    [bt_l, st.bstar[0][t], st.bc[t], st.bstar[1][t], bt_r],
-                );
-            let ap = zero_g.max(l1);
-            let am = zero_g.max(zero_g - l0);
-            let phi_hll = uct_hll_coeffs(ap, am).dl * (bt_r - bt_l);
-            Gv::select(st.success.cmp_gt(half), phi_hlld, phi_hll)
-        }
         // the grid-g1-face riemann (world normal pc1) dissipates the transverse pc2 field. per-face:
         // North (NW->NE) and South (SW->SE), each from reconstructed states (matching the gas flux);
         // Phi_x = 1/2(Phi_N + Phi_S) (M&DZ Eq. 34 edge average). normal B = the staggered face value;
@@ -209,8 +157,8 @@ pub(super) fn rmhd_edge_emf_uct_hlld_impl(
         let [xs_l, xs_r] = xs();
         let st_xs = chart.face_states(cx, EmfFace::XSouth, &eos, &xs_l, &xs_r);
         let phi_x = avg2(
-            wave_sum(&st_xn, pc2, by_w, by_e, vf_xn, half, zero_g),
-            wave_sum(&st_xs, pc2, by_w, by_e, vf_xs, half, zero_g),
+            wave_sum(&st_xn, pc2, by_w, by_e, vf_xn),
+            wave_sum(&st_xs, pc2, by_w, by_e, vf_xs),
         );
         // the grid-g2-face riemann (world normal pc2) dissipates the transverse pc1 field. per-face:
         // West (SW->NW) and East (SE->NE). normal B = the staggered face value; transverse B = bx_s / bx_n.
@@ -221,8 +169,8 @@ pub(super) fn rmhd_edge_emf_uct_hlld_impl(
         let [ye_l, ye_r] = ye();
         let st_ye = chart.face_states(cx, EmfFace::YEast, &eos, &ye_l, &ye_r);
         let phi_y = avg2(
-            wave_sum(&st_yw, pc1, bx_s, bx_n, vf_yw, half, zero_g),
-            wave_sum(&st_ye, pc1, bx_s, bx_n, vf_ye, half, zero_g),
+            wave_sum(&st_yw, pc1, bx_s, bx_n, vf_yw),
+            wave_sum(&st_ye, pc1, bx_s, bx_n, vf_ye),
         );
         // advective velocities at the corner (2-cell averages straddling the edge). a curved chart
         // upgrades them to the transport velocity vtilde = alpha v - beta on each in-plane axis, and

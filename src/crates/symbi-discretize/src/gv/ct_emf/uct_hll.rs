@@ -14,7 +14,7 @@ use super::super::{
     Coords, Gv, Spacetime, Spacing, Tensor, gv_axis_face_at, gv_field_at, gv_register_field,
 };
 use super::EmfFace::{XNorth, XSouth, YEast, YWest};
-use super::reconstruction::edge_field;
+use super::reconstruction::{edge_bounds, edge_corner_offsets, edge_field};
 use super::{corner_advection, gr_adm_at, gr_ct_plane, gr_plane_pos};
 use crate::reconstruction::{hll_slope, limited_slope};
 use symbi_ir::{
@@ -33,34 +33,13 @@ pub fn rmhd_edge_emf_uct_gv(ndim: usize, g1: usize, g2: usize) -> KernelProgram 
         gv_register_field(cx, "edge_wsl1", CtFaceCt::WaveL(Transverse::A));
         gv_register_field(cx, "edge_wsr2", CtFaceCt::WaveR(Transverse::B));
         gv_register_field(cx, "edge_wsl2", CtFaceCt::WaveL(Transverse::B));
-        let cm = |axes: &[usize]| -> Vec<i32> {
-            let mut o = vec![0i32; ndim];
-            for &ax in axes {
-                o[ax] = -1;
-            }
-            o
-        };
-        let zero = vec![0i32; ndim];
-        let zero_g = Gv::ZERO;
+        let [ne, nw, se, sw] = edge_corner_offsets(ndim, g1, g2);
         // edge signal speeds: max over the 4 surrounding cells (maximal-diffusion edge reconstruction).
-        let max4 = |key: &str, path: CtFaceCt| {
-            let v0 = gv_field_at(cx, key, path, ndim, &zero);
-            let v1 = gv_field_at(cx, key, path, ndim, &cm(&[g1]));
-            let v2 = gv_field_at(cx, key, path, ndim, &cm(&[g2]));
-            let v3 = gv_field_at(cx, key, path, ndim, &cm(&[g1, g2]));
-            v0.max(v1).max(v2).max(v3)
-        };
-        let neg_min4 = |key: &str, path: CtFaceCt| {
-            let v0 = zero_g - gv_field_at(cx, key, path, ndim, &zero);
-            let v1 = zero_g - gv_field_at(cx, key, path, ndim, &cm(&[g1]));
-            let v2 = zero_g - gv_field_at(cx, key, path, ndim, &cm(&[g2]));
-            let v3 = zero_g - gv_field_at(cx, key, path, ndim, &cm(&[g1, g2]));
-            v0.max(v1).max(v2).max(v3)
-        };
-        let apx = zero_g.max(max4("edge_wsr1", CtFaceCt::WaveR(Transverse::A)));
-        let amx = zero_g.max(neg_min4("edge_wsl1", CtFaceCt::WaveL(Transverse::A)));
-        let apy = zero_g.max(max4("edge_wsr2", CtFaceCt::WaveR(Transverse::B)));
-        let amy = zero_g.max(neg_min4("edge_wsl2", CtFaceCt::WaveL(Transverse::B)));
+        let [apx, amx, apy, amy] = edge_bounds(
+            cx,
+            [&ne, &nw, &se, &sw],
+            ["edge_wsr1", "edge_wsl1", "edge_wsr2", "edge_wsl2"],
+        );
         // the solver-specific coefficients; HLL here, and the only piece an hllc/hlld variant replaces.
         let ux = uct_hll_coeffs(apx, amx);
         let uy = uct_hll_coeffs(apy, amy);
@@ -124,40 +103,19 @@ pub fn rmhd_edge_emf_uct_gr_gv(
         gv_register_field(cx, "edge_wsl1", CtFaceCt::WaveL(Transverse::A));
         gv_register_field(cx, "edge_wsr2", CtFaceCt::WaveR(Transverse::B));
         gv_register_field(cx, "edge_wsl2", CtFaceCt::WaveL(Transverse::B));
-        let cm = |axes: &[usize]| -> Vec<i32> {
-            let mut o = vec![0i32; ndim];
-            for &ax in axes {
-                o[ax] = -1;
-            }
-            o
-        };
-        let zero = vec![0i32; ndim];
+        let [ne, nw, se, sw] = edge_corner_offsets(ndim, g1, g2);
         let half = Gv::from_f64(0.5);
-        let zero_g = Gv::ZERO;
         let vp1 = |o: &[i32]| gv_field_at(cx, "edge_vp1", CtCellCt::Vel(PlaneComp::P1), ndim, o);
         let vp2 = |o: &[i32]| gv_field_at(cx, "edge_vp2", CtCellCt::Vel(PlaneComp::P2), ndim, o);
-        let vx_e = (vp1(&zero) + vp1(&cm(&[g2]))) * half;
-        let vx_w = (vp1(&cm(&[g1])) + vp1(&cm(&[g1, g2]))) * half;
-        let vy_n = (vp2(&zero) + vp2(&cm(&[g1]))) * half;
-        let vy_s = (vp2(&cm(&[g2])) + vp2(&cm(&[g1, g2]))) * half;
-        let max4 = |key: &str, path: CtFaceCt| {
-            let v0 = gv_field_at(cx, key, path, ndim, &zero);
-            let v1 = gv_field_at(cx, key, path, ndim, &cm(&[g1]));
-            let v2 = gv_field_at(cx, key, path, ndim, &cm(&[g2]));
-            let v3 = gv_field_at(cx, key, path, ndim, &cm(&[g1, g2]));
-            v0.max(v1).max(v2).max(v3)
-        };
-        let neg_min4 = |key: &str, path: CtFaceCt| {
-            let v0 = zero_g - gv_field_at(cx, key, path, ndim, &zero);
-            let v1 = zero_g - gv_field_at(cx, key, path, ndim, &cm(&[g1]));
-            let v2 = zero_g - gv_field_at(cx, key, path, ndim, &cm(&[g2]));
-            let v3 = zero_g - gv_field_at(cx, key, path, ndim, &cm(&[g1, g2]));
-            v0.max(v1).max(v2).max(v3)
-        };
-        let apx = zero_g.max(max4("edge_wsr1", CtFaceCt::WaveR(Transverse::A)));
-        let amx = zero_g.max(neg_min4("edge_wsl1", CtFaceCt::WaveL(Transverse::A)));
-        let apy = zero_g.max(max4("edge_wsr2", CtFaceCt::WaveR(Transverse::B)));
-        let amy = zero_g.max(neg_min4("edge_wsl2", CtFaceCt::WaveL(Transverse::B)));
+        let vx_e = (vp1(&ne) + vp1(&se)) * half;
+        let vx_w = (vp1(&nw) + vp1(&sw)) * half;
+        let vy_n = (vp2(&ne) + vp2(&nw)) * half;
+        let vy_s = (vp2(&se) + vp2(&sw)) * half;
+        let [apx, amx, apy, amy] = edge_bounds(
+            cx,
+            [&ne, &nw, &se, &sw],
+            ["edge_wsr1", "edge_wsl1", "edge_wsr2", "edge_wsl2"],
+        );
         let ux = uct_hll_coeffs(apx, amx);
         let uy = uct_hll_coeffs(apy, amy);
         let vbar_x = weighted_average(apx, vx_w, amx, vx_e);
@@ -220,40 +178,19 @@ pub fn rmhd_edge_emf_uct_gr_3d_gv(
         gv_register_field(cx, "edge_wsl1", CtFaceCt::WaveL(Transverse::A));
         gv_register_field(cx, "edge_wsr2", CtFaceCt::WaveR(Transverse::B));
         gv_register_field(cx, "edge_wsl2", CtFaceCt::WaveL(Transverse::B));
-        let cm = |axes: &[usize]| -> Vec<i32> {
-            let mut o = vec![0i32; ndim];
-            for &ax in axes {
-                o[ax] = -1;
-            }
-            o
-        };
-        let zero = vec![0i32; ndim];
+        let [ne, nw, se, sw] = edge_corner_offsets(ndim, g1, g2);
         let half = Gv::from_f64(0.5);
-        let zero_g = Gv::ZERO;
         let vp1 = |o: &[i32]| gv_field_at(cx, "edge_vp1", CtCellCt::Vel(PlaneComp::P1), ndim, o);
         let vp2 = |o: &[i32]| gv_field_at(cx, "edge_vp2", CtCellCt::Vel(PlaneComp::P2), ndim, o);
-        let vx_e = (vp1(&zero) + vp1(&cm(&[g2]))) * half;
-        let vx_w = (vp1(&cm(&[g1])) + vp1(&cm(&[g1, g2]))) * half;
-        let vy_n = (vp2(&zero) + vp2(&cm(&[g1]))) * half;
-        let vy_s = (vp2(&cm(&[g2])) + vp2(&cm(&[g1, g2]))) * half;
-        let max4 = |key: &str, path: CtFaceCt| {
-            let v0 = gv_field_at(cx, key, path, ndim, &zero);
-            let v1 = gv_field_at(cx, key, path, ndim, &cm(&[g1]));
-            let v2 = gv_field_at(cx, key, path, ndim, &cm(&[g2]));
-            let v3 = gv_field_at(cx, key, path, ndim, &cm(&[g1, g2]));
-            v0.max(v1).max(v2).max(v3)
-        };
-        let neg_min4 = |key: &str, path: CtFaceCt| {
-            let v0 = zero_g - gv_field_at(cx, key, path, ndim, &zero);
-            let v1 = zero_g - gv_field_at(cx, key, path, ndim, &cm(&[g1]));
-            let v2 = zero_g - gv_field_at(cx, key, path, ndim, &cm(&[g2]));
-            let v3 = zero_g - gv_field_at(cx, key, path, ndim, &cm(&[g1, g2]));
-            v0.max(v1).max(v2).max(v3)
-        };
-        let apx = zero_g.max(max4("edge_wsr1", CtFaceCt::WaveR(Transverse::A)));
-        let amx = zero_g.max(neg_min4("edge_wsl1", CtFaceCt::WaveL(Transverse::A)));
-        let apy = zero_g.max(max4("edge_wsr2", CtFaceCt::WaveR(Transverse::B)));
-        let amy = zero_g.max(neg_min4("edge_wsl2", CtFaceCt::WaveL(Transverse::B)));
+        let vx_e = (vp1(&ne) + vp1(&se)) * half;
+        let vx_w = (vp1(&nw) + vp1(&sw)) * half;
+        let vy_n = (vp2(&ne) + vp2(&nw)) * half;
+        let vy_s = (vp2(&se) + vp2(&sw)) * half;
+        let [apx, amx, apy, amy] = edge_bounds(
+            cx,
+            [&ne, &nw, &se, &sw],
+            ["edge_wsr1", "edge_wsl1", "edge_wsr2", "edge_wsl2"],
+        );
         let ux = uct_hll_coeffs(apx, amx);
         let uy = uct_hll_coeffs(apy, amy);
         let vbar_x = weighted_average(apx, vx_w, amx, vx_e);

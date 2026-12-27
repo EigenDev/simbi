@@ -7,8 +7,6 @@
 //   cargo check -p symbi-discretize
 // =============================================================================
 
-use symbi_algebra::Numeric;
-use symbi_carrier::Scalar;
 use super::{ConstValue, ElementWiseOp, FieldBind, Gv, NodeId, Symbol, TraceCx};
 
 // =============================================================================
@@ -154,25 +152,4 @@ pub(crate) fn gv_field_at<'t>(
             .collect();
         t.graph().load_at(Symbol::intern(key), comps, None)
     }))
-}
-
-/// clamp a denominator's magnitude to at least `eps` while preserving its sign. the HLLC/HLLD
-/// coefficients divide by wave-speed differences that approach zero in a degenerate riemann fan (the
-/// fast speed meeting the contact speed requires both the sound and alfven speeds to vanish), and by
-/// an HLL-averaged density that approaches zero in vacuum.
-///
-/// clamping the magnitude is what makes the guard safe: every argument with `|x| >= eps` comes back
-/// bit-for-bit, and only the arguments that would otherwise be unsafe move. the tempting
-/// `x + eps * sgn(x)` fails on both counts — signum is zero at zero, so that form adds nothing
-/// exactly where the guard is needed and still divides by zero, and for a well-resolved denominator
-/// it perturbs a value that needed no help.
-/// an exact zero takes the positive branch — at zero either direction is equally valid, so the
-/// choice is arbitrary and only the magnitude matters.
-pub(super) fn guard_denominator<'t>(x: Gv<'t>, eps: Gv<'t>) -> Gv<'t> {
-    let threshold = Gv::select(eps.cmp_gt(Gv::ZERO), eps, Gv::ONE);
-    Gv::select(
-        x.abs().cmp_gt(eps),
-        x,
-        Gv::select(x.cmp_ge(Gv::ZERO), threshold, Gv::ZERO - threshold),
-    )
 }

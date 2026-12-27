@@ -21,7 +21,7 @@ mod uct_hllc;
 mod uct_hlld;
 mod uct_rmhd;
 
-use crate::constrained_transport::emf::{UctDir, hlld_wave_sum_terms, ideal_component};
+use crate::constrained_transport::emf::{hlld_wave_sum_terms, ideal_component};
 pub use cell_field::{
     imhd_bcell_from_bface_gv, rmhd_bcell_from_bface_gr_gv, rmhd_bcell_from_bface_gv,
     rmhd_poynting_transfer_gv,
@@ -47,14 +47,11 @@ pub use uct_hlld::{imhd_edge_emf_uct_hlld_gv, nmhd_edge_emf_uct_hlld_gv};
 pub use uct_rmhd::rmhd_edge_emf_uct_hlld_gv;
 
 use super::{
-    Coords, FieldRef, Gamma, GammaInv, Gv, HlldStates, IdealGas, Isothermal, MhdPrim, Spacetime,
-    SpatialMetric, Tensor, TraceCx, ct_field, guard_denominator, gv_field_at, gv_ungridded_slot,
-    hlld_isothermal_coeffs, hlld_newtonian_coeffs, with_ks_metric,
+    Coords, FieldRef, Gamma, GammaInv, Gv, HlldStates, IdealGas, MhdPrim, Spacetime, SpatialMetric,
+    Tensor, TraceCx, ct_field, gv_field_at, gv_ungridded_slot, with_ks_metric,
 };
 use reconstruction::{edge_corner_offsets, recon_cell_to_face};
-use symbi_algebra::{Normalized, Physical};
-use symbi_hydro::energy::{Adiabatic, EnergyModel, IsoModel};
-use symbi_hydro::mhd_state::MhdPrimG;
+use symbi_hydro::energy::EnergyModel;
 use symbi_ir::{
     CtCellCt, CtEdgeCt, CtScratchKey, CtWireName, KernelProgram, KernelWrite, PlaneComp,
     trace_kernel,
@@ -156,59 +153,6 @@ fn gr_plane_pos<'t>(coords: Coords, axes: &[usize], p0: Gv<'t>, p1: Gv<'t>) -> T
     }))
 }
 
-/// HLLC coefficients (Eq. 37-38). the three-wave fan (two fast `ll<=0<=lr` + the contact `lstar`)
-/// gives a^L = a^R = 1/2 and the contact-aware diffusion
-///   chi^s = -(vx^s - lambda^s)/(lambda^s - lstar),   d^s = ((|lstar|-|lambda^s|)/2) chi^s + |lambda^s|/2
-/// (s = L,R). less dissipative than HLL because the transverse-field jump is resolved across the
-/// contact wave. `vxl`/`vxr` are the L/R normal velocities. classical & relativistic
-/// share this algebra; only `lstar` (the contact speed) is regime-specific (computed upstream).
-fn uct_hllc_coeffs<'t>(
-    ll: Gv<'t>,
-    lr: Gv<'t>,
-    lstar: Gv<'t>,
-    vxl: Gv<'t>,
-    vxr: Gv<'t>,
-) -> UctDir<Gv<'t>> {
-    let half = Gv::from_f64(0.5);
-    let speed_scale = ll
-        .abs()
-        .max(lr.abs())
-        .max(lstar.abs())
-        .max(vxl.abs())
-        .max(vxr.abs());
-    let eps = Gv::from_f64(32.0 * f64::EPSILON) * speed_scale;
-    // guard the (lambda^s - lstar) denominators away from zero (preserve sign).
-    let den_l = ll - lstar;
-    let den_r = lr - lstar;
-    let den_l = guard_denominator(den_l, eps);
-    let den_r = guard_denominator(den_r, eps);
-    let chi_l = (Gv::ZERO - (vxl - ll)) / den_l;
-    let chi_r = (Gv::ZERO - (vxr - lr)) / den_r;
-    // Eq. 38: d^s = ((|lstar| - |lambda^s|)/2) chi^s + |lstar|/2  (the final term is |lstar|, the
-    // contact speed; a common transcription slip writes |lambda^s| here). this is the B_x = 0 degenerate case (for B_x != 0 HLLC == HLL);
-    // it is the building block for the HLLD singular limit (Eq. 46, v* = 0), used only within that composition.
-    let dl = ((lstar.abs() - ll.abs()) * half) * chi_l + lstar.abs() * half;
-    let dr = ((lstar.abs() - lr.abs()) * half) * chi_r + lstar.abs() * half;
-    // the stable range is [0, d_HLL]: the HLL diffusion is the upper bound, holding HLLC at or below
-    // HLL dissipation, and 0 is the lower bound that keeps the coefficient dissipative. bounding
-    // also tames the fan degeneracy lambda^s -> lstar where chi^s blows up (an approximate
-    // edge-level lstar can push d^s hugely negative -> anti-diffusion -> blow-up; a proper per-face
-    // lstar stays positive there, and the guard covers the approximate one regardless).
-    // floor (d >= 0): the diffusion coefficient stays dissipative. with the per-face lstar, d^s can
-    // still dip slightly negative where lstar approaches lambda^s (chi^s grows); left unfloored,
-    // that anti-diffusion yields an unphysically "sharp" result along the checkerboard-prone
-    // direction. flooring at 0 is the correct physical guard, and the coefficient runs uncapped
-    // above — HLLC's d legitimately differs from HLL's, and capping at d_HLL artificially
-    // over-diffuses.
-    let floor = |d| Gv::ZERO.max(d);
-    UctDir {
-        al: half,
-        ar: half,
-        dl: floor(dl),
-        dr: floor(dr),
-    }
-}
-
 /// reconstruct each quadrant's velocity at the corner and pair it with
 /// its own staggered fields before averaging. a plane-parallel stencil then
 /// retains the correlation between transverse field and normal velocity.
@@ -272,52 +216,15 @@ pub fn hlld_wave_sum_proof_kernel(swap: bool) -> KernelProgram {
     })
 }
 
-/// dispatch of the per-face UCT-HLLD edge coefficients on the energy model: the adiabatic fan is
-/// the classical miyoshi-kusano five-wave one (`hlld_newtonian_coeffs`, ideal-gas `gamma`); the
-/// isothermal fan is the M&DZ 2020 appendix-A form (`hlld_isothermal_coeffs`, constant `cs`: no
-/// contact mode -> chi~^s from the HLL central state, a/d/nu unchanged). the eos kernel scalar
-/// carries the regime's one thermodynamic parameter and is named for it.
-trait UctHlldFan: EnergyModel + Sized {
-    /// the regime's thermodynamic parameter at the edge: the adiabatic index scalar, or the
-    /// isothermal sound speed from the closure's cs^2 averaged over the four cells sharing the
-    /// edge (a uniform field gives the constant exactly).
-    fn eos_at<'t>(cx: TraceCx<'t>, ndim: usize, corners: &[Vec<i32>; 4]) -> Gv<'t>;
-    /// the per-face `(a^L, d^L, d^R)` coefficients (M&DZ 2020 Eq. 44-46) from reconstructed L/R prims.
-    fn coeffs<'t>(
-        eos_scalar: Gv<'t>,
-        prim_l: &MhdPrimG<Gv<'t>, 3, Self>,
-        prim_r: &MhdPrimG<Gv<'t>, 3, Self>,
-        nhat: &Normalized<Physical<Gv<'t>, 3>>,
-    ) -> (Gv<'t>, Gv<'t>, Gv<'t>);
-}
-
-impl UctHlldFan for Adiabatic {
-    fn eos_at<'t>(cx: TraceCx<'t>, _ndim: usize, _corners: &[Vec<i32>; 4]) -> Gv<'t> {
+/// the adiabatic index is uniform. an isothermal edge uses the
+/// square root of the four-cell mean of the squared sound speed.
+fn edge_eos<'t, E: EnergyModel>(cx: TraceCx<'t>, ndim: usize, corners: [&[i32]; 4]) -> Gv<'t> {
+    if E::HAS_ENERGY {
         cx.scalar("gamma")
-    }
-    fn coeffs<'t>(
-        eos_scalar: Gv<'t>,
-        prim_l: &MhdPrimG<Gv<'t>, 3, Self>,
-        prim_r: &MhdPrimG<Gv<'t>, 3, Self>,
-        nhat: &Normalized<Physical<Gv<'t>, 3>>,
-    ) -> (Gv<'t>, Gv<'t>, Gv<'t>) {
-        hlld_newtonian_coeffs(&IdealGas { gamma: eos_scalar }, prim_l, prim_r, nhat)
-    }
-}
-
-impl UctHlldFan for IsoModel {
-    fn eos_at<'t>(cx: TraceCx<'t>, ndim: usize, corners: &[Vec<i32>; 4]) -> Gv<'t> {
-        let at = |off: &Vec<i32>| gv_field_at(cx, "cs2", FieldRef::IsoCs2, ndim, off);
-        let sum = (at(&corners[0]) + at(&corners[1])) + (at(&corners[2]) + at(&corners[3]));
+    } else {
+        let at = |off: &[i32]| gv_field_at(cx, "cs2", FieldRef::IsoCs2, ndim, off);
+        let sum = (at(corners[0]) + at(corners[1])) + (at(corners[2]) + at(corners[3]));
         (sum * Gv::from_f64(0.25)).sqrt()
-    }
-    fn coeffs<'t>(
-        eos_scalar: Gv<'t>,
-        prim_l: &MhdPrimG<Gv<'t>, 3, Self>,
-        prim_r: &MhdPrimG<Gv<'t>, 3, Self>,
-        nhat: &Normalized<Physical<Gv<'t>, 3>>,
-    ) -> (Gv<'t>, Gv<'t>, Gv<'t>) {
-        hlld_isothermal_coeffs(&Isothermal { cs: eos_scalar }, prim_l, prim_r, nhat)
     }
 }
 

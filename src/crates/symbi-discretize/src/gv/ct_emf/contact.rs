@@ -10,10 +10,9 @@
 use symbi_algebra::algebra::Numeric;
 
 use super::super::{Gv, TraceCx, gv_field_at, gv_register_field};
-use super::UctHlldFan;
 use super::reconstruction::edge_corner_offsets;
 use crate::constrained_transport::emf::{contact_emf, ideal_component};
-use symbi_hydro::energy::{Adiabatic, IsoModel};
+use symbi_hydro::energy::{Adiabatic, EnergyModel, IsoModel};
 use symbi_ir::{
     CtCellCt, CtEdgeCt, CtFaceCt, CtWireName, KernelProgram, KernelWrite, PlaneComp, Transverse,
     trace_kernel,
@@ -158,7 +157,7 @@ const MASS_FLUX_ROUNDOFF_UNITS: f64 = 8.0;
 /// speed the larger of theirs, c_f^2 = c_s^2 + B^2 / rho. a flux within that band selects the
 /// centered derivative exactly; a flux outside it keeps the soft-sign blend. the band depends on
 /// the face's own two cells, so the two edges sharing a face decide alike.
-fn newtonian_edge_emf_contact_impl<E: UctHlldFan>(
+fn newtonian_edge_emf_contact_impl<E: EnergyModel>(
     ndim: usize,
     g1: usize,
     g2: usize,
@@ -171,7 +170,7 @@ fn newtonian_edge_emf_contact_impl<E: UctHlldFan>(
         }
         gv_register_field(cx, "edge_bout", CtCellCt::BCell(PlaneComp::Out));
         let [ne, nw, se, sw] = edge_corner_offsets(ndim, g1, g2);
-        let eos = E::eos_at(cx, ndim, &[ne.clone(), nw.clone(), se.clone(), sw.clone()]);
+        let eos = super::edge_eos::<E>(cx, ndim, [&ne, &nw, &se, &sw]);
         let unit = cx.scalar("roundoff_unit");
         // a cell's density and its signal speed along each in-plane direction
         let cell = |o: &[i32]| {

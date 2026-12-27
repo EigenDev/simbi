@@ -7,13 +7,13 @@
 //   use crate::gv::nmhd_edge_emf_uct_hlld_gv;
 // =============================================================================
 
-use crate::constrained_transport::emf::{UctDir, uct_master_emf, weighted_average};
+use crate::constrained_transport::emf::{uct_master_emf, weighted_average};
 use symbi_algebra::algebra::Numeric;
 
 use super::super::{Gv, PrimG, Tensor, gv_field_at, gv_register_field};
 use super::EmfFace::{XNorth, XSouth, YEast, YWest};
-use super::UctHlldFan;
-use super::reconstruction::{edge_corner_offsets, edge_field, recon_cell_to_face};
+use super::reconstruction::{edge_bounds, edge_corner_offsets, edge_field, recon_cell_to_face};
+use crate::constrained_transport::fan::{UctHlldFan, hlld_edge};
 use crate::reconstruction::limited_slope;
 use symbi_algebra::{FaceNormal, Normalized};
 use symbi_hydro::energy::{Adiabatic, IsoModel};
@@ -51,8 +51,6 @@ fn newtonian_edge_emf_uct_hlld_impl<E: UctHlldFan>(
         gv_register_field(cx, "h_wsr2", CtFaceCt::WaveR(Transverse::B));
         gv_register_field(cx, "h_wsl2", CtFaceCt::WaveL(Transverse::B));
         let half = Gv::from_f64(0.5);
-        let one = Gv::ONE;
-        let zero_g = Gv::ZERO;
         let [ne, nw, se, sw] = edge_corner_offsets(ndim, g1, g2);
         // the fan is fed PLM-reconstructed L/R face states (recon_cell_to_face); cell-centered values
         // make the EMF fan inconsistent with the flux at sharp reconstruction (the OT/field-loop
@@ -66,7 +64,7 @@ fn newtonian_edge_emf_uct_hlld_impl<E: UctHlldFan>(
         // the normal velocity + rho/p/|B| only, so the out-of-plane velocity stays zero.
         // the adiabatic prim reconstructs the pressure; the isothermal pressure slot is
         // zero-sized (pressure derives from the constant sound speed inside the fan).
-        let eos_scalar = E::eos_at(cx, ndim, &[ne.clone(), nw.clone(), se.clone(), sw.clone()]);
+        let eos_scalar = super::edge_eos::<E>(cx, ndim, [&ne, &nw, &se, &sw]);
         let face_prim = |base: &[i32], naxis: usize, nidx: usize, sign: f64, bn_face| {
             let mut mag = [
                 recon_cell("h_bp1", CtCellCt::BCell(PlaneComp::P1), base, naxis, sign),
@@ -98,35 +96,19 @@ fn newtonian_edge_emf_uct_hlld_impl<E: UctHlldFan>(
             let pr = face_prim(r, naxis, nidx, -1.0, bn_face);
             E::coeffs(eos_scalar, &pl, &pr, nhat)
         };
-        // advective velocity at each y/x-face: PLM-reconstruct the transverse velocity to the face (Eq. 29),
-        // then average the L/R — closes D2 (was a 2-cell PCM average). x-velocities reconstruct in g2 to the
-        // W/E y-faces; y-velocities in g1 to the N/S x-faces. matches the fan's recon_cell exactly.
-        // cell velocity gathers + 2-cell-average face velocities, then the upwind transverse vbar (eq:vt),
-        // shared with UCT-HLL. note: the literal W/E-distinct + PLM-reconstructed velocity form (Eq:UCT_HLL2
-        // + line 59) was implemented and made OT noisier — the single-vbar x-upwinding supplies smoothing
-        // the bare master form lacks. reverted to the validated form; the velocity stays a deviation (D2/D7).
+        // the transport velocity uses two-cell averages on opposite
+        // faces. the dissipation uses reconstructed Riemann states.
         let vp1 = |o: &[i32]| gv_field_at(cx, "h_vp1", CtCellCt::Vel(PlaneComp::P1), ndim, o);
         let vp2 = |o: &[i32]| gv_field_at(cx, "h_vp2", CtCellCt::Vel(PlaneComp::P2), ndim, o);
         let vx_e = (vp1(&ne) + vp1(&se)) * half;
         let vx_w = (vp1(&nw) + vp1(&sw)) * half;
         let vy_n = (vp2(&ne) + vp2(&nw)) * half;
         let vy_s = (vp2(&se) + vp2(&sw)) * half;
-        let max4 = |key: &str, path: CtFaceCt| {
-            gv_field_at(cx, key, path, ndim, &ne)
-                .max(gv_field_at(cx, key, path, ndim, &nw))
-                .max(gv_field_at(cx, key, path, ndim, &se))
-                .max(gv_field_at(cx, key, path, ndim, &sw))
-        };
-        let neg_min4 = |key: &str, path: CtFaceCt| {
-            (zero_g - gv_field_at(cx, key, path, ndim, &ne))
-                .max(zero_g - gv_field_at(cx, key, path, ndim, &nw))
-                .max(zero_g - gv_field_at(cx, key, path, ndim, &se))
-                .max(zero_g - gv_field_at(cx, key, path, ndim, &sw))
-        };
-        let apx = zero_g.max(max4("h_wsr1", CtFaceCt::WaveR(Transverse::A)));
-        let amx = zero_g.max(neg_min4("h_wsl1", CtFaceCt::WaveL(Transverse::A)));
-        let apy = zero_g.max(max4("h_wsr2", CtFaceCt::WaveR(Transverse::B)));
-        let amy = zero_g.max(neg_min4("h_wsl2", CtFaceCt::WaveL(Transverse::B)));
+        let [apx, amx, apy, amy] = edge_bounds(
+            cx,
+            [&ne, &nw, &se, &sw],
+            ["h_wsr1", "h_wsl1", "h_wsr2", "h_wsl2"],
+        );
         // upwind transverse velocity (eq:vt): alpha^+ carries the West/South state.
         let vbar_x = weighted_average(apx, vx_w, amx, vx_e);
         let vbar_y = weighted_average(apy, vy_s, amy, vy_n);
@@ -141,27 +123,15 @@ fn newtonian_edge_emf_uct_hlld_impl<E: UctHlldFan>(
         // value (guideline 2, the un-reconstructed face field). x-faces (normal g1, prim comp 0).
         let bn_n = gv_field_at(cx, "h_bface_a", CtFaceCt::BFace(Transverse::A), ndim, &ne);
         let bn_s = gv_field_at(cx, "h_bface_a", CtFaceCt::BFace(Transverse::A), ndim, &se);
-        let (aln, dln, drn) = hlld_face(&nw, &ne, g1, 0, bn_n, &nhat_x);
-        let (als, dls, drs) = hlld_face(&sw, &se, g1, 0, bn_s, &nhat_x);
-        let ax_l = (aln + als) * half;
-        let ux = UctDir {
-            al: ax_l,
-            ar: one - ax_l,
-            dl: dln.max(dls),
-            dr: drn.max(drs),
-        };
+        let fan_n = hlld_face(&nw, &ne, g1, 0, bn_n, &nhat_x);
+        let fan_s = hlld_face(&sw, &se, g1, 0, bn_s, &nhat_x);
+        let ux = hlld_edge(fan_n, fan_s);
         // y-faces (normal g2, prim comp 1): West SW->NW, East SE->NE.
         let bn_w = gv_field_at(cx, "h_bface_b", CtFaceCt::BFace(Transverse::B), ndim, &nw);
         let bn_e = gv_field_at(cx, "h_bface_b", CtFaceCt::BFace(Transverse::B), ndim, &ne);
-        let (alw, dlw, drw) = hlld_face(&sw, &nw, g2, 1, bn_w, &nhat_y);
-        let (ale, dle, dre) = hlld_face(&se, &ne, g2, 1, bn_e, &nhat_y);
-        let ay_l = (alw + ale) * half;
-        let uy = UctDir {
-            al: ay_l,
-            ar: one - ay_l,
-            dl: dlw.max(dle),
-            dr: drw.max(dre),
-        };
+        let fan_w = hlld_face(&sw, &nw, g2, 1, bn_w, &nhat_y);
+        let fan_e = hlld_face(&se, &ne, g2, 1, bn_e, &nhat_y);
+        let uy = hlld_edge(fan_w, fan_e);
         // master composition (eq:emf2D), identical to UCT-HLL.
         let emf = uct_master_emf([ux, uy], [vbar_x, vbar_y], [bx_s, bx_n], [by_w, by_e]);
         vec![KernelWrite::new(

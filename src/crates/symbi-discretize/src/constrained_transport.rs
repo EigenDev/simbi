@@ -9,6 +9,7 @@
 // =============================================================================
 
 pub(crate) mod emf;
+pub(crate) mod fan;
 
 use Axis::*;
 pub use symbi_algebra::domain::Axis;

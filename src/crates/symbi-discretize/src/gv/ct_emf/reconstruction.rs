@@ -88,6 +88,30 @@ pub(super) fn edge_corner_offsets(ndim: usize, g1: usize, g2: usize) -> [Vec<i32
     [vec![0i32; ndim], cm(&[g1]), cm(&[g2]), cm(&[g1, g2])]
 }
 
+/// the fan takes its outer speeds from the same four cells in each
+/// transverse direction. left-going signals enter with reversed signs.
+pub(super) fn edge_bounds<'t>(
+    cx: TraceCx<'t>,
+    corners: [&[i32]; 4],
+    [r1, l1, r2, l2]: [&str; 4],
+) -> [Gv<'t>; 4] {
+    use crate::constrained_transport::fan::outgoing;
+    let right = |key: &str, side| {
+        outgoing(corners.map(|at| gv_field_at(cx, key, CtFaceCt::WaveR(side), at.len(), at)))
+    };
+    let left = |key: &str, side| {
+        outgoing(
+            corners.map(|at| Gv::ZERO - gv_field_at(cx, key, CtFaceCt::WaveL(side), at.len(), at)),
+        )
+    };
+    [
+        right(r1, Transverse::A),
+        left(l1, Transverse::A),
+        right(r2, Transverse::B),
+        left(l2, Transverse::B),
+    ]
+}
+
 /// proof entry point for the upwind-pairing invariant. traces `uct_master_emf` in isolation with
 /// symbolic param leaves: the four staggered face reads {by_w, by_e, bx_n, bx_s} as the "fields"
 /// and the uct coefficients {vbar_x/y, al/ar/dl/dr per dir} as opaque scalars. because the master
