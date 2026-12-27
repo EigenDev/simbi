@@ -21,9 +21,8 @@ mod ports;
 pub(crate) use fields::{gv_load_at, ct_field, ct_field_at, gv_field_at};
 
 mod reconstruction;
-pub(crate) use reconstruction::{iso_cs2_gv, gv_eos, recon_gv};
+pub(crate) use reconstruction::{iso_cs2_gv, gv_eos};
 use fields::{gv_lattice_source, gv_register_field};
-use reconstruction::plm_theta_gv;
 
 use symbi_algebra::Tensor;
 

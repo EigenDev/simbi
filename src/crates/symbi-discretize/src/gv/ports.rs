@@ -32,6 +32,10 @@ impl Port {
         cx.field(&self.key, self.field)
     }
 
+    pub(super) fn shifted<'t>(&self, cx: TraceCx<'t>, ndim: u8, dir: u8, offset: i32) -> Gv<'t> {
+        cx.field_shifted(&self.key, self.field, ndim, dir, offset)
+    }
+
     pub(super) fn at<'t>(&self, cx: TraceCx<'t>, offsets: &[i32]) -> Gv<'t> {
         gv_field_at(cx, &self.key, self.field, offsets.len(), offsets)
     }
@@ -46,6 +50,32 @@ impl Port {
 
     pub(super) fn replace(self, value: Gv<'_>) -> KernelWrite {
         KernelWrite::new(format!("{}_new", self.key), self.field, value.node())
+    }
+}
+
+/// cell inputs to the face reconstruction, in physical component order.
+#[derive(Clone, Copy)]
+pub(super) enum Primitive {
+    Density,
+    Velocity(PhysComp),
+    Pressure,
+    Magnetic(PhysComp),
+}
+
+impl Primitive {
+    pub(super) fn port(self) -> Port {
+        match self {
+            Self::Density => Port::new("prim_rho", FieldRef::PrimRho),
+            Self::Pressure => Port::new("prim_pre", FieldRef::PrimPre),
+            Self::Velocity(component) => {
+                let cc = component.index() as u8;
+                Port::new(format!("prim_v{cc}"), FieldRef::PrimVel(cc))
+            }
+            Self::Magnetic(component) => {
+                let cc = component.index() as u8;
+                Port::new(format!("prim_b{cc}"), FieldRef::PrimMag(cc))
+            }
+        }
     }
 }
 
@@ -85,15 +115,7 @@ impl GasFlux {
 
     pub(super) fn faces<'t>(self, cx: TraceCx<'t>, ndim: usize, sweep: SweepAxis) -> [Gv<'t>; 2] {
         let port = self.on(sweep);
-        let read = |shift| {
-            cx.field_shifted(
-                &port.key,
-                port.field,
-                ndim as u8,
-                sweep.index() as u8,
-                shift,
-            )
-        };
+        let read = |shift| port.shifted(cx, ndim as u8, sweep.index() as u8, shift);
         [read(0), read(1)]
     }
 }

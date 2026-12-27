@@ -135,3 +135,22 @@ fn compatible_energy_reads_the_transverse_pair_from_each_fan() {
         }
     }
 }
+
+#[test]
+fn reconstruction_reads_each_primitive_in_physical_component_order() {
+    use FieldRef::{BFaceNormal, PrimMag, PrimPre, PrimRho, PrimVel};
+    use symbi_discretize::coords::FaceMotion;
+    use symbi_discretize::{Recon, adiabatic_flux_gv, nmhd_flux_gv};
+
+    let mut gas = vec![PrimRho, PrimVel(0), PrimVel(1), PrimVel(2), PrimPre];
+    for recon in [Recon::Plm, Recon::Ppm] {
+        let sweep = adiabatic_flux_gv::<3>(2, recon, FaceMotion::Stationary);
+        assert_eq!(inputs(&sweep, |_| true), gas);
+    }
+    assert_eq!(inputs(&iso_flux_gv::<3>(2), |_| true), gas);
+    gas.extend([PrimMag(0), PrimMag(1), PrimMag(2), BFaceNormal]);
+    assert_eq!(inputs(&nmhd_flux_gv(2, 1, 2), |_| true), gas);
+    gas.retain(|&field| field != PrimPre);
+    gas.insert(0, FieldRef::IsoCs2);
+    assert_eq!(inputs(&imhd_flux_gv(2, 1, 2), |_| true), gas);
+}

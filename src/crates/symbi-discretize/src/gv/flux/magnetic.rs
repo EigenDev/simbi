@@ -7,12 +7,13 @@
 //   cargo check -p symbi-discretize
 // =============================================================================
 
-use crate::gv::ports::{Magnetic, gas_writes};
+use crate::gv::ports::{Magnetic, Primitive, gas_writes};
+use crate::gv::reconstruction::reconstruction;
 use symbi_ir::PhysComp;
 use super::{
     FieldRef, Gv, IdealGas, IsoMhdPrim, Isothermal, IsothermalMhd, KernelProgram,
-    KernelWrites, MhdPrim, NewtonianMhd, Normalized, Physical, PrimG, ShockwaveLimiter, Tensor,
-    TraceCx, hllc_newtonian, hlld_isothermal, hlld_newtonian, hlle, plm_theta_gv, trace_kernel,
+    KernelWrites, MhdPrim, NewtonianMhd, Normalized, Physical, PrimG, Recon, ShockwaveLimiter, Tensor,
+    TraceCx, hllc_newtonian, hlld_isothermal, hlld_newtonian, hlle, trace_kernel,
 };
 use symbi_algebra::FaceNormal;
 use symbi_algebra::Numeric;
@@ -32,32 +33,16 @@ pub(super) fn magnetic_states<'t, E: EnergyModel>(
     coord_n: usize,
     theta: Gv<'t>,
 ) -> [MhdPrimG<Gv<'t>, 3, E>; 2] {
-    let rho = plm_theta_gv(cx, "prim_rho", "prim.rho", ndim, dir, theta);
-    let velocity = [0, 1, 2].map(|ii| {
-        plm_theta_gv(
-            cx,
-            &format!("prim_v{ii}"),
-            FieldRef::PrimVel(ii),
-            ndim,
-            dir,
-            theta,
-        )
-    });
+    let reconstruct = reconstruction(cx, ndim, dir, theta, Recon::Plm);
+    let rho = reconstruct(Primitive::Density);
+    let components = [0, 1, 2].map(PhysComp::new);
+    let velocity = components.map(|cc| reconstruct(Primitive::Velocity(cc)));
     let pressure = if E::HAS_ENERGY {
-        plm_theta_gv(cx, "prim_pre", "prim.pre", ndim, dir, theta)
+        reconstruct(Primitive::Pressure)
     } else {
         (Gv::ZERO, Gv::ZERO)
     };
-    let mut magnetic = [0, 1, 2].map(|ii| {
-        plm_theta_gv(
-            cx,
-            &format!("prim_b{ii}"),
-            &format!("prim.mag[{ii}]"),
-            ndim,
-            dir,
-            theta,
-        )
-    });
+    let mut magnetic = components.map(|cc| reconstruct(Primitive::Magnetic(cc)));
     let normal = cx.field_shifted("bface_n", FieldRef::BFaceNormal, ndim, dir, 0);
     magnetic[coord_n] = (normal, normal);
 

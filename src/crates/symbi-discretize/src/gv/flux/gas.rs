@@ -7,15 +7,16 @@
 //   cargo check -p symbi-discretize
 // =============================================================================
 
-use crate::gv::ports::gas_writes;
+use crate::gv::ports::{Primitive, gas_writes};
+use crate::gv::reconstruction::reconstruction;
+use symbi_ir::PhysComp;
 use symbi_algebra::FaceNormal;
 use symbi_algebra::Numeric;
 use symbi_carrier::Scalar;
 use super::{
-    Balanced, Cons, Density, EosArm, FaceMotion, FieldRef, Gv, KernelProgram,
+    Balanced, Cons, Density, EosArm, FaceMotion, Gv, KernelProgram,
     KernelWrites, Newtonian, Normalized, Physical, Pressure, Prim, Recon, Regime, Spacing,
-    Tensor, TraceCx, balanced_pressure_pair, hlle, mesh_face_velocity_gv, plm_theta_gv,
-    recon_gv, trace_kernel,
+    Tensor, TraceCx, balanced_pressure_pair, hlle, mesh_face_velocity_gv, trace_kernel,
 };
 
 pub(super) fn euler_reconstruct<'t, const D: usize>(
@@ -49,26 +50,19 @@ pub(super) fn euler_reconstruct<'t, const D: usize>(
     // order, and every flux kernel, plain or balanced, registers [rho, v.., pre]: the
     // balanced branch touches only the pressure slot, so the manifest is one order for
     // the whole family.
-    let (rho_l, rho_r) = recon_gv(cx, "prim_rho", "prim.rho", ndim, dir, theta, recon);
+    let reconstruct = reconstruction(cx, ndim, dir, theta, recon);
+    let (rho_l, rho_r) = reconstruct(Primitive::Density);
     let mut vl = Vec::with_capacity(D);
     let mut vr = Vec::with_capacity(D);
     for k in 0..D {
-        let (l, r) = recon_gv(
-            cx,
-            &format!("prim_v{k}"),
-            FieldRef::PrimVel(k as u8),
-            ndim,
-            dir,
-            theta,
-            recon,
-        );
+        let (l, r) = reconstruct(Primitive::Velocity(PhysComp::new(k)));
         vl.push(l);
         vr.push(r);
     }
     let (pre_l, pre_r) = match balanced {
         Some(b) => {
             let balanced_pair = balanced_pressure_pair(cx, ndim, dir, recon, theta, b);
-            let plain_pair = recon_gv(cx, "prim_pre", "prim.pre", ndim, dir, theta, recon);
+            let plain_pair = reconstruct(Primitive::Pressure);
             let spacing = vec![Spacing::Uniform; ndim as usize];
             let left_weight = crate::gv_immersed::surface_handover_weight_gv(
                 cx,
@@ -95,7 +89,7 @@ pub(super) fn euler_reconstruct<'t, const D: usize>(
                 balanced_pair.1 + right_weight * (plain_pair.1 - balanced_pair.1),
             )
         }
-        None => recon_gv(cx, "prim_pre", "prim.pre", ndim, dir, theta, recon),
+        None => reconstruct(Primitive::Pressure),
     };
     let mut rho_lr = (rho_l, rho_r);
     let mut pre_lr = (pre_l, pre_r);
@@ -139,12 +133,14 @@ pub(super) fn euler_reconstruct<'t, const D: usize>(
         let half = Gv::from_f64(0.5);
         let width = full - onset;
         let ramp = Gv::select(width.cmp_gt(Gv::ZERO), Gv::ONE / width, Gv::ZERO);
-        let vkey = format!("prim_v{coord_n}");
+        let velocity = Primitive::Velocity(PhysComp::new(coord_n)).port();
+        let pressure = Primitive::Pressure.port();
+        let density = Primitive::Density.port();
         let flatten = |cell: i32| {
-            let vm = cx.field_shifted(&vkey, FieldRef::PrimVel(coord_n as u8), ndim, dir, cell - 1);
-            let vp = cx.field_shifted(&vkey, FieldRef::PrimVel(coord_n as u8), ndim, dir, cell + 1);
-            let p0 = cx.field_shifted("prim_pre", "prim.pre", ndim, dir, cell);
-            let r0 = cx.field_shifted("prim_rho", "prim.rho", ndim, dir, cell);
+            let vm = velocity.shifted(cx, ndim, dir, cell - 1);
+            let vp = velocity.shifted(cx, ndim, dir, cell + 1);
+            let p0 = pressure.shifted(cx, ndim, dir, cell);
+            let r0 = density.shifted(cx, ndim, dir, cell);
             let conv = ((vm - vp) * half).max(Gv::ZERO);
             let c = conv / (p0 / r0).sqrt();
             ((c - onset) * ramp).max(Gv::ZERO).min(Gv::ONE)
@@ -162,25 +158,17 @@ pub(super) fn euler_reconstruct<'t, const D: usize>(
         let f_r = f_m1.max(f_0).max(f_p1);
         let blend = |face, avg, f| face + (avg - face) * f;
         rho_lr = (
-            blend(
-                rho_lr.0,
-                cx.field_shifted("prim_rho", "prim.rho", ndim, dir, -1),
-                f_l,
-            ),
-            blend(rho_lr.1, cx.field("prim_rho", "prim.rho"), f_r),
+            blend(rho_lr.0, density.shifted(cx, ndim, dir, -1), f_l),
+            blend(rho_lr.1, density.read(cx), f_r),
         );
         pre_lr = (
-            blend(
-                pre_lr.0,
-                cx.field_shifted("prim_pre", "prim.pre", ndim, dir, -1),
-                f_l,
-            ),
-            blend(pre_lr.1, cx.field("prim_pre", "prim.pre"), f_r),
+            blend(pre_lr.0, pressure.shifted(cx, ndim, dir, -1), f_l),
+            blend(pre_lr.1, pressure.read(cx), f_r),
         );
         for (k, lr) in vel_lr.iter_mut().enumerate() {
-            let key = format!("prim_v{k}");
-            let avg_l = cx.field_shifted(&key, FieldRef::PrimVel(k as u8), ndim, dir, -1);
-            let avg_r = cx.field(&key, FieldRef::PrimVel(k as u8));
+            let velocity = Primitive::Velocity(PhysComp::new(k)).port();
+            let avg_l = velocity.shifted(cx, ndim, dir, -1);
+            let avg_r = velocity.read(cx);
             *lr = (blend(lr.0, avg_l, f_l), blend(lr.1, avg_r, f_r));
         }
     }
@@ -307,22 +295,16 @@ fn iso_hlle_flux_gv<const D: usize>(ndim: u8, dir: u8, coord_n: usize) -> Kernel
         // primitives at the face: rho, each velocity component, and pre (= cs^2(x) * rho
         // via the substrate's locally-isothermal encoding; the per-cell cs(x) is whatever
         // c2p put into prim.pre).
-        let (rho_l, rho_r) = plm_theta_gv(cx, "prim_rho", "prim.rho", ndim, dir, theta);
+        let reconstruct = reconstruction(cx, ndim, dir, theta, Recon::Plm);
+        let (rho_l, rho_r) = reconstruct(Primitive::Density);
         let mut vl: Vec<Gv> = Vec::with_capacity(D);
         let mut vr: Vec<Gv> = Vec::with_capacity(D);
         for k in 0..D {
-            let (l, r) = plm_theta_gv(
-                cx,
-                &format!("prim_v{k}"),
-                FieldRef::PrimVel(k as u8),
-                ndim,
-                dir,
-                theta,
-            );
+            let (l, r) = reconstruct(Primitive::Velocity(PhysComp::new(k)));
             vl.push(l);
             vr.push(r);
         }
-        let (pre_l, pre_r) = plm_theta_gv(cx, "prim_pre", "prim.pre", ndim, dir, theta);
+        let (pre_l, pre_r) = reconstruct(Primitive::Pressure);
 
         // iso conserved + flux (the algebra IsoNewtonian writes at Rust level, traced here
         // as Gv ops — the state is (den, mom), so the graph holds that arithmetic alone).

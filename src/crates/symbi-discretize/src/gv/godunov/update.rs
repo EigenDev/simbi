@@ -7,7 +7,7 @@
 //   let program = stage.trace(&sources);
 // =============================================================================
 
-use crate::gv::ports::GasFlux;
+use crate::gv::ports::{GasFlux, Magnetic, Primitive};
 use symbi_ir::PhysComp;
 use symbi_algebra::Numeric;
 use super::{
@@ -498,9 +498,9 @@ impl GodunovStage<'_> {
                     let rho_h = prim_rho + gamma_eos / (gamma_eos - Gv::ONE) * p;
                     let b = Tensor::<Gv, 3>::new(std::array::from_fn(|k| {
                         if mag_from_bcell {
-                            cx.field(&format!("bc_{k}"), FieldRef::BCell(k as u8))
+                            Magnetic(PhysComp::new(k)).cell().read(cx)
                         } else {
-                            cx.field(&format!("prim_b{k}"), &format!("prim.mag[{k}]"))
+                            Primitive::Magnetic(PhysComp::new(k)).port().read(cx)
                         }
                     }));
                     let src_at = |pp| match spacetime {
