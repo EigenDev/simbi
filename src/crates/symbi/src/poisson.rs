@@ -15,20 +15,6 @@ use crate::periodic::{Error, Plan};
 use crate::stencil::diffusion;
 use symbi_carrier::Scalar;
 
-/// validate the global stencil domain while visiting each partition boundary.
-/// a part may own one cell on a line of at least three cells.
-pub(crate) fn partition_size(parts: &[&[f64]], mut start: impl FnMut(usize)) -> Option<usize> {
-    let mut cells = 0_usize;
-    for part in parts {
-        if part.is_empty() {
-            return None;
-        }
-        start(cells);
-        cells = cells.checked_add(part.len())?;
-    }
-    (cells >= 3).then_some(cells)
-}
-
 #[derive(Clone, Copy, Debug)]
 pub enum Method {
     /// integrate the source to right-face slopes, then the slopes to cell values.

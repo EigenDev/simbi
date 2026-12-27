@@ -161,6 +161,71 @@ fn line(launch: &WorkerLaunch, schedule: Schedule) {
             -0.25, 0.25, -0.25, 0.25, -0.25, 0.25, -0.25, 0.25, -0.25, 0.25, -0.25, 0.25,
         ],
     );
+    use symbi::self_gravity::{CrossedMass, Failure as GravityFailure, PeriodicGravity};
+    let rho = [2.; 12];
+    let mut flows = [CrossedMass(0.); 12];
+    flows[11] = CrossedMass(0.5);
+    flows[5] = CrossedMass(-0.25);
+    let cut = |all: &[CrossedMass<f64>]| {
+        indices
+            .iter()
+            .map(|part| part.iter().map(|&ii| all[ii]).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    };
+    let entry = samples(&indices, &rho);
+    let density = entry.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    for method in [exact, Method::DampedJacobi { max_sweeps: 800 }] {
+        let gravity = PeriodicGravity {
+            dx: 1.,
+            four_pi_g: 1.,
+            method,
+            rtol: 1e-9,
+        };
+        let mut bad = flows;
+        bad[10] = CrossedMass(3.);
+        let wrong = cut(&bad);
+        let rejected = run.gravity_trial(
+            gravity,
+            &density,
+            &wrong.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            0.25,
+        );
+        assert!(matches!(
+            rejected,
+            Err(Error::Gravity(GravityFailure::InvalidDensity(10)))
+        ));
+        let good = cut(&flows);
+        let trials = run
+            .gravity_trial(
+                gravity,
+                &density,
+                &good.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+                0.25,
+            )
+            .unwrap();
+        let reference = gravity.couple(&rho, &flows, 0.25).unwrap();
+        assert_eq!(reference.density[0], 2.5);
+        assert_eq!(reference.density[5], 2.25);
+        assert_ne!(reference.deposits[0].work, 0.);
+        assert_eq!(trials.len(), indices.len());
+        for (part, trial) in indices.iter().zip(trials) {
+            assert_eq!(
+                trial.midpoint.residual.to_bits(),
+                reference.midpoint.residual.to_bits()
+            );
+            for (jj, &ii) in part.iter().enumerate() {
+                assert_eq!(trial.density[jj].to_bits(), reference.density[ii].to_bits());
+                assert_eq!(
+                    trial.midpoint.right[jj].to_bits(),
+                    reference.midpoint.right[ii].to_bits()
+                );
+                let got = &trial.deposits[jj];
+                let expected = &reference.deposits[ii];
+                assert_eq!(got.work.to_bits(), expected.work.to_bits());
+                assert_eq!(got.impulse.to_bits(), expected.impulse.to_bits());
+            }
+        }
+    }
     run.finish().unwrap();
 }
 

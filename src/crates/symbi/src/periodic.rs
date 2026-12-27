@@ -36,6 +36,7 @@
 //! ```
 
 mod exchange;
+mod gravity;
 mod solve;
 mod stencil;
 
@@ -61,6 +62,7 @@ pub enum Error {
     Stencil(StencilError),
     Reaction(&'static str),
     Poisson(Failure),
+    Gravity(crate::self_gravity::Failure),
     Worker(WorkerError),
 }
 
@@ -74,6 +76,7 @@ impl std::fmt::Display for Error {
             Self::NonFinite => f.write_str("nonfinite periodic stencil input or stage"),
             Self::Stencil(err) => err.fmt(f),
             Self::Reaction(reason) => f.write_str(reason),
+            Self::Gravity(err) => write!(f, "periodic gravity: {err:?}"),
             Self::Poisson(err) => write!(f, "periodic Poisson: {err:?}"),
             Self::Worker(err) => err.fmt(f),
         }
