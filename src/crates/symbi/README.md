@@ -91,6 +91,61 @@ The [diffusion example](examples/diffusion.rs) checks both schedules
 at every step and compares a wave with the discrete and continuum
 solutions. Run `cargo run -p symbi --example diffusion` from `src/`.
 
+## Conducting heat along a field
+
+Can heat flow between two cells at the same temperature? Give the
+material a preferred direction and try a face with identical columns
+on either side. Temperature increases from south to north.
+
+```rust
+use symbi::stencil::{Conduction, face_gradient};
+
+let heat = Conduction::new(6.0, 1.0, [3.0, 4.0])?;
+let column = [1.0, 2.25, 3.5];
+let gradient = face_gradient([0.5, 0.25], column, column);
+
+assert_eq!(gradient, [0.0, 5.0]);
+assert_eq!(heat.flux(gradient), [-12.0, -21.0]);
+```
+
+The conductivities are 6 along the field and 1 across it. The field
+points northeast, so the northward gradient sends 12 units of heat
+per unit area per unit time to the left. Reversing the field gives
+the same flux.
+
+Advance a periodic temperature field with unit heat capacity per unit
+volume. Supply the shape and cell widths in x, y order. The x index
+varies fastest in memory.
+
+```rust
+use symbi::stencil::PeriodicPlane;
+
+let mut plane = PeriodicPlane::new([3, 2], &[1.0, 2.0, 3.0, 4.0, 3.0, 2.0])?;
+let spacing = [0.5, 0.25];
+let dt = 0.5 * heat.timestep_limit(spacing)?;
+plane.conduct(heat, spacing, dt)?;
+```
+
+To supply a different flux law, pass a function of the temperature
+gradient to [`transport_2d`](src/stencil.rs). Both its input and
+output use x, y order. The stencil handles face orientation and the
+signed difference. Choose a stable step for the new law.
+
+```rust
+use symbi::stencil::transport_2d;
+
+let flux = |[gx, gy]: [f64; 2]| [-2.0 * gx, -0.5 * gy];
+let rate = transport_2d(spacing, flux);
+plane.step(rate, dt)?;
+```
+
+The centered stencil conserves the periodic sum. Its stability limit
+allows **negative temperatures near sharp gradients**. Use it for
+smooth fields where that limitation is acceptable. The
+[conduction example](examples/conduction.rs) checks the undershoot
+beside a hot spot and compares the decay of two oblique waves.
+Run `cargo run -p symbi --example conduction` from `src/`.
+
 ## What crosses a face?
 
 Put a stationary gas on either side of a face. Give both sides the

@@ -66,6 +66,10 @@ name = "disk"
 test = true
 
 [[example]]
+name = "conduction"
+test = true
+
+[[example]]
 name = "diffusion"
 test = true
 
