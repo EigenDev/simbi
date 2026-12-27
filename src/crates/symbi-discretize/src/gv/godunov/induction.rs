@@ -9,78 +9,11 @@
 
 use symbi_algebra::Numeric;
 use super::{
-    CellGeometryGv, Coords, FieldRef, Gv, KernelProgram, KernelWrite, Spacetime, Spacing,
+    CellGeometryGv, Coords, FaceFlux, FieldRef, Gv, KernelProgram, KernelWrite, Spacetime, Spacing,
     TraceCx, cell_geometry_covariant_gv, cell_geometry_gv, gv_axis_face_at, gv_axis_width,
-    gv_field_at, gv_lapse_weight, gv_register_field, oop_curl_geometry_sph_r_gv,
+    gv_lapse_weight, gv_register_field, oop_curl_geometry_sph_r_gv,
     oop_curl_geometry_sph_rtheta_gv, trace_kernel,
 };
-
-/// the cell-B induction-flux divergence for component `c` (mirror of `rmhd::bcell_flux_div`):
-/// cartesian `sum_d (bf_d_c[+e_d] - bf_d_c)/dx_d`; curvilinear the area-weighted `inv_V sum_d
-/// (A_hi_d bf_d_c[+e_d] - A_lo_d bf_d_c)` from `geo` — the same divergence the gas godunov uses.
-fn bcell_flux_div_gv<'t>(
-    cx: TraceCx<'t>,
-    c: usize,
-    ndim: usize,
-    geo: &Option<CellGeometryGv<'t>>,
-    dx: &[Gv<'t>],
-) -> Gv<'t> {
-    let off = |d: usize| -> Vec<i32> {
-        let mut o = vec![0i32; ndim];
-        o[d] = 1;
-        o
-    };
-    let zero = vec![0i32; ndim];
-    let mut div: Option<Gv> = None;
-    for d in 0..ndim {
-        let key = format!("bf_{d}_{c}");
-        let here = gv_field_at(cx, &key, &key, ndim, &zero);
-        let plus = gv_field_at(cx, &key, &key, ndim, &off(d));
-        let term = match geo {
-            None => (plus - here) / dx[d],
-            Some(g) => g.area_hi[d] * plus - g.area_lo[d] * here,
-        };
-        div = Some(match div {
-            None => term,
-            Some(a) => a + term,
-        });
-    }
-    let div = div.unwrap();
-    match geo {
-        Some(g) => g.inv_volume * div,
-        None => div,
-    }
-}
-
-/// the plain (metric-free) cell-B induction-flux divergence `sum_d (bf_d_c[+e_d] - bf_d_c)/width_d`
-/// with the per-axis coordinate width read in-kernel (gv_axis_face_at). used for the out-of-plane
-/// B component whose curl carries unit lame factors — see `metric_free_oop_component`.
-fn bcell_flux_div_plain_gv<'t>(
-    cx: TraceCx<'t>,
-    c: usize,
-    ndim: usize,
-    spacing: &[Spacing],
-) -> Gv<'t> {
-    let off = |d: usize| -> Vec<i32> {
-        let mut o = vec![0i32; ndim];
-        o[d] = 1;
-        o
-    };
-    let zero = vec![0i32; ndim];
-    let mut div: Option<Gv> = None;
-    for d in 0..ndim {
-        let key = format!("bf_{d}_{c}");
-        let here = gv_field_at(cx, &key, &key, ndim, &zero);
-        let plus = gv_field_at(cx, &key, &key, ndim, &off(d));
-        let width = gv_axis_face_at(cx, d, spacing[d], 1) - gv_axis_face_at(cx, d, spacing[d], 0);
-        let term = (plus - here) / width;
-        div = Some(match div {
-            None => term,
-            Some(a) => a + term,
-        });
-    }
-    div.unwrap()
-}
 
 /// the divergence operator for an out-of-plane B component (one whose coordinate lies outside
 /// `axes`) on a flat background, where the stored component is physical (orthonormal) and its
@@ -175,12 +108,16 @@ fn bcell_flux_divs_gv<'t>(
     comps
         .iter()
         .map(|&c| {
-            let div = match oop.iter().find(|(co, _)| *co == c) {
-                Some((_, OopDiv::Plain)) => bcell_flux_div_plain_gv(cx, c, ndim, spacing),
-                Some((_, OopDiv::Curl(g))) => {
-                    bcell_flux_div_gv(cx, c, ndim, &Some(g.clone()), &dx)
-                }
-                None => bcell_flux_div_gv(cx, c, ndim, &geo, &dx),
+            let flux = FaceFlux::Induction(c);
+            let div = match oop.iter().find(|(component, _)| *component == c) {
+                Some((_, OopDiv::Plain)) => flux.per_width(cx, ndim, |dd| {
+                    gv_axis_face_at(cx, dd, spacing[dd], 1) - gv_axis_face_at(cx, dd, spacing[dd], 0)
+                }),
+                Some((_, OopDiv::Curl(cell))) => flux.weighted(cx, ndim, cell),
+                None => match &geo {
+                    Some(cell) => flux.weighted(cx, ndim, cell),
+                    None => flux.per_width(cx, ndim, |dd| dx[dd]),
+                },
             };
             match lapse {
                 Some(a) => a * div,

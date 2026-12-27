@@ -51,6 +51,27 @@ For GRMHD replay, `weighted_geo_source` binds a per-cell weight for the
 metric source alone. Independently, `mag_from_bcell` selects the cell
 field for the stress when sharing inputs with the magnetic predictor.
 
+## Following a face flux into a cell
+
+[`FacePair`](src/finite_volume.rs) holds the low and high samples along
+one axis. Both point in the direction of increasing coordinate. The
+high face of one cell is the low face of its neighbor.
+
+- For a flux per unit coordinate area, `flux.divergence(width)` gives
+  the directional divergence.
+- For a flux that needs a face measure, `flux.product_difference(area)`
+  gives the net outward transfer per unit time. Sum the transfers over
+  all axes and divide once by the cell volume.
+- For fluxes that already represent face integrals, `flux.difference()`
+  gives that transfer directly.
+
+The [trace](src/gv/geometry/divergence.rs) loads the two faces and
+accumulates the directions in grid order. The physical quantity determines
+which measure applies. On a cylindrical R-z grid, mass crosses the walls
+of a shell. The azimuthal magnetic field crosses the perimeter of a
+meridional rectangle. [The graded mesh test](tests/finite_volume.rs)
+checks both updates against the transport through the outer boundary.
+
 ## Following constrained transport
 
 [ct_emf.rs](src/gv/ct_emf.rs) exports the builders. The

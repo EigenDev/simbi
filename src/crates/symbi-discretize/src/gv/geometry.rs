@@ -286,7 +286,7 @@ pub use cell::{CellGeometryGv, cell_geometry_gv, cell_geometry_covariant_gv, geo
 pub(crate) use cell::{gv_faces, oop_curl_geometry_sph_rtheta_gv, oop_curl_geometry_sph_r_gv};
 
 mod divergence;
-pub(crate) use divergence::{gv_divergence_axisymmetric_torque, gv_divergence_coord, gv_divergence};
+pub(crate) use divergence::{FaceFlux, gv_divergence_axisymmetric_torque, gv_divergence_coord, gv_divergence};
 
 mod metric;
 pub(crate) use metric::{

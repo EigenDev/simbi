@@ -24,6 +24,7 @@
 
 pub mod constrained_transport;
 pub mod coords;
+pub mod finite_volume;
 pub mod gv;
 pub mod gv_excise;
 pub mod gv_immersed;
