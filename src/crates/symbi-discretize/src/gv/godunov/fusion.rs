@@ -9,14 +9,9 @@
 
 use super::{CellGeometryGv, Coords, FieldRef, Gv, NodeId, Spacing, TraceCx, cell_geometry_gv};
 
-/// per-field NodeId contributions from a list of spec sources, bucketed by
-/// `target_field`. consumed by `godunov_stage_gv_with_fused_sources` — the spec
-/// vocabulary is spliced once, then each conserved law adds its bucket inside the
-/// forward-euler stage.
-///
-/// **structural shape contract**: spliced outputs carry the expected per-target
-/// arity (1 for den/nrg, D for mom); a violating spec panics, which prevents
-/// a silent wrong-component write.
+/// per-field contributions in admission order. each conserved law adds
+/// its bucket after the SSP combination. the splice checks scalar and
+/// vector arity before distributing the nodes to component buckets.
 pub(super) struct FusedContribs {
     /// each entry is a `S_den` NodeId to add to `rho_new`.
     pub(super) den: Vec<NodeId>,

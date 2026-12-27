@@ -89,13 +89,10 @@ fn godunov_stage_gv_traces_the_ssp_combine() {
 }
 
 #[test]
-fn fused_built_core_matches_spec_adapter_trace() {
-    // the SourceSpec entry (`godunov_stage_gv_with_fused_sources`) and the SourceProgram core
-    // (`godunov_stage_gv_with_fused_bodies`) emit an identical godunov+source kernel — same
-    // ABI manifest, same writes, same lowered source. the AOT spec path and the runtime
-    // SourceProgram path share a single trace, so they stay in lockstep. a family depending on
-    // both position and energy (mom + nrg) exercises the centroid `x_k` binding and the energy
-    // overlay, the parts most likely to diverge under a bad split.
+fn point_mass_overlay_and_explicit_specs_lower_identically() {
+    // compare the point-mass family constructed through the simulation
+    // laws with its explicit momentum and work specifications.
+    use symbi_source_compile::{AdmittedSources, SimulationLaws, point_mass};
     use symbi_ir::emit::{Precision, Target, TargetConfig};
     use symbi_ir::{KernelEmitInputs, emit_kernel_from_lowering};
 
@@ -107,39 +104,30 @@ fn fused_built_core_matches_spec_adapter_trace() {
         2,
     )
     .expect("gravity on its signature");
-    let (coords, spacing, axes) = (Coords::Cartesian, [Spacing::Uniform; 2], [0usize, 1]);
-    let geo = GeoSource::Hydro { inertial: false };
-
-    // the body-free bake entry.
-    let program_spec = godunov_stage_gv_with_fused_sources(
-        coords,
-        Spacetime::Minkowski,
-        &spacing,
-        &axes,
-        2,
-        2,
-        true,
-        geo,
-        &admitted,
-        false,
-    );
+    let stage = GodunovStage {
+        coords: Coords::Cartesian,
+        spacetime: Spacetime::Minkowski,
+        spacing: &[Spacing::Uniform; 2],
+        axes: &[0, 1],
+        ndim: 2,
+        ncomp: 2,
+        has_energy: true,
+        source: GeoSource::Hydro { inertial: false },
+        mag_from_bcell: false,
+        n_bodies: 0,
+        weighted_geo_source: false,
+    };
+    let program_spec = stage.trace(&admitted);
     let k_spec = program_spec.kernel();
     let w_spec = program_spec.writes();
 
-    // the core (what `RuntimeSource` feeds), body-free.
-    let program_built = godunov_stage_gv_with_fused_bodies(
-        coords,
-        Spacetime::Minkowski,
-        &spacing,
-        &axes,
-        2,
-        2,
-        true,
-        geo,
-        &admitted,
-        false,
-        0,
-    );
+    let regime = &symbi_hydro::regime_spec::NEWTONIAN_SPEC;
+    let laws = SimulationLaws::new(regime).with(point_mass(1., vec![0., 0.], 0.125), 2);
+    let overlays: Vec<_> = laws.overlays().collect();
+    let built = AdmittedSources::admit_specs(&overlays, regime, 2).unwrap();
+    assert_eq!(built.len(), 2);
+    let program_built = stage.trace(&built);
+    assert!(k_spec.scalar_params().iter().any(|name| name == "gm"));
     let k_built = program_built.kernel();
     let w_built = program_built.writes();
 

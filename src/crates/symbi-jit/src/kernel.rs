@@ -259,10 +259,7 @@ pub fn compile_kernel_prec(
     })
 }
 
-/// JIT a traced `GvKernel` (e.g., the combined godunov+source stage) via `compile_kernel`, mapping
-/// the kernel's ABI manifest. `writes` are the trace's `(key, runtime, node)` outputs. the bridge
-/// for v2 fusion: build the godunov+source `GvKernel` (`splice_fused_sources_to_contribs` /
-/// `godunov_stage_gv_with_fused_sources`), JIT it here, dispatch the fused single-pass kernel.
+/// compile the traced graph and its ordered write manifest as an f64 kernel.
 pub fn compile_gv_kernel(
     program: &symbi_ir::KernelProgram,
     ndim: usize,

@@ -18,36 +18,11 @@ use super::{
     is_cartesian_uniform, planar_vertical_slot, splice_fused_sources_to_contribs, trace_kernel,
 };
 
-/// the ssp stage core with an optional per-cell geometric-source multiplier.
-///
-/// `weighted_geo_source` is reserved for the grmhd fofc replay: the flux divergence,
-/// mesh dilution, user sources, and immersed-body operators remain unchanged while the
-/// local metric source is multiplied by the typed scratch field. the ordinary stage
-/// delegates here with `false`, so its graph and abi are unchanged.
-#[allow(clippy::too_many_arguments)]
-pub fn godunov_stage_gv_with_fused_bodies_and_geo_weight(
-    coords: Coords,
-    spacetime: Spacetime,
-    spacing: &[Spacing],
-    axes: &[usize],
-    ndim: u8,
-    ncomp: usize,
-    has_energy: bool,
-    source: GeoSource,
-    sources: &AdmittedSources,
-    mag_from_bcell: bool,
-    n_bodies: usize,
-    weighted_geo_source: bool,
-) -> KernelProgram {
-    GodunovStage {
-        coords, spacetime, spacing, axes, ndim, ncomp, has_energy, source,
-        mag_from_bcell, n_bodies, weighted_geo_source,
-    }.trace(sources)
-}
-
-/// the spatial update and the local operators traced into a single SSP stage.
-/// the chart defines the flux divergence. the source splice consumes only
-/// programs admitted against the regime's state law.
+/// the spatial operator and local terms of one conservative SSP stage.
+/// the chart fixes the divergence and the stress supplies the geometric
+/// source. the stage reads primitives, conserved fields and face fluxes
+/// at the stage input and writes each updated conserved field in place.
+#[derive(Clone, Copy)]
 pub struct GodunovStage<'a> {
     pub coords: Coords,
     pub spacetime: Spacetime,
@@ -66,6 +41,11 @@ pub struct GodunovStage<'a> {
 }
 
 impl GodunovStage<'_> {
+    /// trace the update in the same order as separate kernel launches.
+    /// the geometric source participates in forward Euler. each admitted
+    /// rate adds `ac * dt * rate` after the convex combination. the body
+    /// operator applies its gravity kick and drain to that result using
+    /// rates evaluated on the stage input.
     pub fn trace(self, sources: &AdmittedSources) -> KernelProgram {
         let Self {
             coords, spacetime, spacing, axes, ndim, ncomp, has_energy, source,
@@ -428,7 +408,7 @@ impl GodunovStage<'_> {
             // exact, so the register-resident cons_g the body reads here equals the memory value the
             // two-pass body reads. gravity is additive and the accretion drain multiplicative, so the body
             // wraps the final nodes, outside the additive `contribs` accumulation.
-            // adiabatic (energy) only; the iso body (`body_source_iso_gv`, cs from prim.pre) is a follow-on.
+            // adiabatic bodies read stage energy and gamma. isothermal bodies read pressure.
             let (rho_final, mom_final, nrg_final) = if n_bodies > 0 {
                 if let Some(nrg_in) = nrg_g {
                     let gamma = cx.scalar("gamma");

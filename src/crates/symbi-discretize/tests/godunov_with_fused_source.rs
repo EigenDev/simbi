@@ -1,23 +1,9 @@
 // =============================================================================
 // godunov_with_fused_source.rs
 //
-// proves `godunov_euler_gv_with_fused_source` produces a
-// single kernel that combines the flux-divergence integrator + a spec-driven
-// user momentum source (e.g., `uniform_acceleration_sources`). validates:
-//
-//   - structural — with `user_source = None` the fused builder reproduces
-//     `godunov_euler_gv` exactly; same KernelWrites shape;
-//   - semantic — for a uniform state (zero flux divergence), running the
-//     fused kernel with `uniform_acceleration` as the user source produces
-//     `mom_k_new = mom_k + dt * rho * g_ext_k`, exactly the analytical
-//     newtonian response to a uniform external force, so the spliced spec
-//     contribution reads the register-resident state at the right point.
-//
-// performance motivation: a newtonian + external-acceleration
-// problem runs two kernels per RK stage (godunov + body_source). the spec
-// source rides inside godunov instead — one launch, one set of
-// register-resident `cons` reads, one fused CSE pass over the divergence +
-// source expressions. zero added kernel dispatch overhead.
+// trace a single SSP stage with admitted sources. compare field
+// bindings, the response to uniform forces and the separate additive
+// pass at the same stage weight.
 //
 // run: cargo test -p symbi-discretize --test godunov_with_fused_source
 // =============================================================================
@@ -26,9 +12,7 @@ mod harness;
 
 use harness::KernelRun;
 use symbi_discretize::coords::{Coords, Spacetime, Spacing};
-use symbi_discretize::gv::{
-    GeoSource, godunov_stage_gv, godunov_stage_gv_with_fused_sources, source_apply_gv,
-};
+use symbi_discretize::gv::{GeoSource, GodunovStage, godunov_stage_gv, source_apply_gv};
 use symbi_hydro::regime_spec::NEWTONIAN_SPEC;
 use symbi_source_compile::AdmittedSources;
 use symbi_source_compile::source_spec::SourceSpec;
@@ -37,6 +21,26 @@ use symbi_source_compile::source_spec::SourceSpec;
 /// dimension `d`, each held to the signature its kind derives.
 fn admitted(specs: &[&SourceSpec], d: usize) -> AdmittedSources {
     AdmittedSources::admit_specs(specs, &NEWTONIAN_SPEC, d).expect("specs on their signature")
+}
+
+fn gas_stage<'a>(
+    coords: Coords,
+    spacing: &'a [Spacing],
+    axes: &'a [usize],
+) -> GodunovStage<'a> {
+    GodunovStage {
+        coords,
+        spacetime: Spacetime::Minkowski,
+        spacing,
+        axes,
+        ndim: axes.len() as u8,
+        ncomp: axes.len(),
+        has_energy: true,
+        source: GeoSource::Hydro { inertial: false },
+        mag_from_bcell: false,
+        n_bodies: 0,
+        weighted_geo_source: false,
+    }
 }
 
 // the godunov-stage kernel reads the u_n snapshot + the (a0, ac) SSP coefficients. these tests
@@ -59,11 +63,7 @@ use symbi_source_compile::source_spec::uniform_acceleration_sources;
 
 #[test]
 fn user_source_none_matches_writes_of_plain_godunov() {
-    // structural equivalence: passing `None` for `user_source` produces a kernel with
-    // the same KernelWrites shape as the plain godunov builder, so a caller passing `None`
-    // binds exactly the same ABI. (the check is KernelWrites-shape equivalence, the contract
-    // the runtime binds against; NodeId identity differs between two `trace`
-    // sessions.)
+    // an empty admission and the plain operator have the same write manifest.
     let coords = Coords::Cartesian;
     let spacing = vec![Spacing::Uniform; 3];
     let axes = vec![0, 1, 2];
@@ -78,18 +78,8 @@ fn user_source_none_matches_writes_of_plain_godunov() {
         GeoSource::Hydro { inertial: false },
     );
     let w_plain = program_plain.writes();
-    let program_fused = godunov_stage_gv_with_fused_sources(
-        coords,
-        Spacetime::Minkowski,
-        &spacing,
-        &axes,
-        3,
-        3,
-        true,
-        GeoSource::Hydro { inertial: false },
-        &AdmittedSources::none(),
-        false,
-    );
+    let program_fused = gas_stage(coords, &spacing, &axes)
+        .trace(&AdmittedSources::none());
     let w_fused = program_fused.writes();
     let names_plain: Vec<&str> = w_plain.iter().map(|write| write.key.as_str()).collect();
     let names_fused: Vec<&str> = w_fused.iter().map(|write| write.key.as_str()).collect();
@@ -142,18 +132,8 @@ fn uniform_state_picks_up_only_the_user_source_contribution() {
     );
 
     // build the fused-source kernel: newtonian 3D + user momentum overlay.
-    let kernel = godunov_stage_gv_with_fused_sources(
-        coords,
-        Spacetime::Minkowski,
-        &spacing,
-        &axes,
-        D as u8,
-        D,
-        true,
-        GeoSource::Hydro { inertial: false },
-        &admitted(&[user_source], D),
-        false,
-    );
+    let kernel = gas_stage(coords, &spacing, &axes)
+        .trace(&admitted(&[user_source], D));
 
     // a uniform 3x3x3 state: rho/mom/nrg all constant, all flux fields too.
     // with constant fluxes, divergence is identically zero on the interior.
@@ -247,18 +227,8 @@ fn fused_source_kernel_includes_spec_param_in_signature() {
     let specs = uniform_acceleration_sources(D, false);
     let user_source = &specs[0];
 
-    let program = godunov_stage_gv_with_fused_sources(
-        coords,
-        Spacetime::Minkowski,
-        &spacing,
-        &axes,
-        D as u8,
-        D,
-        true,
-        GeoSource::Hydro { inertial: false },
-        &admitted(&[user_source], D),
-        false,
-    );
+    let program = gas_stage(coords, &spacing, &axes)
+        .trace(&admitted(&[user_source], D));
     let kernel = program.kernel();
 
     // sanity: the kernel's underlying graph contains a Param leaf named
@@ -316,7 +286,7 @@ fn multi_source_fuses_mom_and_nrg_overlays_in_one_kernel() {
     // the load-bearing claim: `uniform_acceleration_sources(D, true)`
     // returns two SourceSpecs — `[0]` targeting "mom" (S_mom_k = rho*g_ext_k) and
     // `[1]` targeting "nrg" (S_nrg = rho*(v dot g_ext)). passing both to
-    // `godunov_stage_gv_with_fused_sources` produces a single kernel that
+    // `GodunovStage::trace` produces a single kernel that
     // applies both contributions at the right per-field update sites.
     //
     // for a uniform state (zero flux divergence), the analytical update is:
@@ -341,18 +311,8 @@ fn multi_source_fuses_mom_and_nrg_overlays_in_one_kernel() {
     assert_eq!(specs[1].target_field, "nrg");
     let refs: Vec<&symbi_source_compile::source_spec::SourceSpec> = specs.iter().collect();
 
-    let kernel = godunov_stage_gv_with_fused_sources(
-        coords,
-        Spacetime::Minkowski,
-        &spacing,
-        &axes,
-        D as u8,
-        D,
-        true,
-        GeoSource::Hydro { inertial: false },
-        &admitted(&refs, D),
-        false,
-    );
+    let kernel = gas_stage(coords, &spacing, &axes)
+        .trace(&admitted(&refs, D));
 
     let rho_v = 1.5_f64;
     let mom_v = [0.3_f64, -0.2, 0.4];
@@ -440,18 +400,8 @@ fn mom_and_nrg_overlays_share_one_g_ext_scalar_leaf() {
 
     let specs = uniform_acceleration_sources(D, true);
     let refs: Vec<&symbi_source_compile::source_spec::SourceSpec> = specs.iter().collect();
-    let program = godunov_stage_gv_with_fused_sources(
-        coords,
-        Spacetime::Minkowski,
-        &spacing,
-        &axes,
-        D as u8,
-        D,
-        true,
-        GeoSource::Hydro { inertial: false },
-        &admitted(&refs, D),
-        false,
-    );
+    let program = gas_stage(coords, &spacing, &axes)
+        .trace(&admitted(&refs, D));
     let kernel = program.kernel();
 
     // every Param("g_ext_k") in the graph occurs exactly once — one
@@ -576,18 +526,8 @@ fn unsupported_target_field_panics_loudly() {
     // source on the same grid traces without a panic.
     let good = uniform_acceleration_sources(D, false);
     let good_refs: Vec<&symbi_source_compile::source_spec::SourceSpec> = good.iter().collect();
-    let _ = godunov_stage_gv_with_fused_sources(
-        coords,
-        Spacetime::Minkowski,
-        &spacing,
-        &axes,
-        D as u8,
-        D,
-        true,
-        GeoSource::Hydro { inertial: false },
-        &admitted(&good_refs, D),
-        false,
-    );
+    let _ = gas_stage(coords, &spacing, &axes)
+        .trace(&admitted(&good_refs, D));
 }
 
 #[test]
@@ -671,18 +611,7 @@ fn fused_stage_equals_plain_plus_additive_pass() {
     let axes = [0usize, 1, 2];
     let geo = GeoSource::Hydro { inertial: false };
 
-    let fused = godunov_stage_gv_with_fused_sources(
-        coords,
-        Spacetime::Minkowski,
-        &sp,
-        &axes,
-        D as u8,
-        D,
-        true,
-        geo,
-        &admitted(&refs, D),
-        false,
-    );
+    let fused = gas_stage(coords, &sp, &axes).trace(&admitted(&refs, D));
     let plain = godunov_stage_gv(
         coords,
         Spacetime::Minkowski,

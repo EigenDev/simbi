@@ -9,22 +9,26 @@
 
 use super::*;
 
-fn rmhd_stage(weighted: bool) -> symbi_ir::GvKernel {
-    godunov_stage_gv_with_fused_bodies_and_geo_weight(
-        Coords::Cartesian,
-        Spacetime::SchwarzschildKS,
-        &[Spacing::Uniform; 3],
-        &[0, 1, 2],
-        3,
-        3,
-        true,
-        GeoSource::Rmhd,
-        &AdmittedSources::none(),
-        false,
-        0,
-        weighted,
-    )
-    .into_kernel()
+fn rmhd_stage(weighted_geo_source: bool) -> symbi_ir::GvKernel {
+    stage(weighted_geo_source, false)
+        .trace(&AdmittedSources::none())
+        .into_kernel()
+}
+
+fn stage(weighted_geo_source: bool, mag_from_bcell: bool) -> GodunovStage<'static> {
+    GodunovStage {
+        coords: Coords::Cartesian,
+        spacetime: Spacetime::SchwarzschildKS,
+        spacing: &[Spacing::Uniform; 3],
+        axes: &[0, 1, 2],
+        ndim: 3,
+        ncomp: 3,
+        has_energy: true,
+        source: GeoSource::Rmhd,
+        mag_from_bcell,
+        n_bodies: 0,
+        weighted_geo_source,
+    }
 }
 
 #[test]
@@ -47,4 +51,26 @@ fn pcp_stage_carries_typed_source_weight_field() {
         .filter(|(_, bind)| *bind == FieldRef::Scratch.into())
         .count();
     assert_eq!(weights, 1);
+}
+
+#[test]
+fn replay_weight_and_magnetic_sampling_select_independent_bindings() {
+    for weighted_geo_source in [false, true] {
+        for mag_from_bcell in [false, true] {
+            let stage = stage(weighted_geo_source, mag_from_bcell);
+            let program = stage.trace(&AdmittedSources::none());
+            let inputs = program.kernel().field_inputs();
+            let count = |field: FieldRef| {
+                inputs
+                    .iter()
+                    .filter(|(_, bind)| *bind == field.into())
+                    .count()
+            };
+            assert_eq!(count(FieldRef::Scratch), usize::from(weighted_geo_source));
+            for kk in 0..3 {
+                assert_eq!(count(FieldRef::BCell(kk)), usize::from(mag_from_bcell));
+                assert_eq!(count(FieldRef::PrimMag(kk)), usize::from(!mag_from_bcell));
+            }
+        }
+    }
 }

@@ -17,7 +17,7 @@ use std::collections::HashMap;
 
 use symbi_discretize::Spacetime;
 use symbi_discretize::coords::{Coords, Spacing};
-use symbi_discretize::gv::{GeoSource, godunov_stage_gv_with_fused_bodies};
+use symbi_discretize::gv::{GeoSource, GodunovStage};
 use symbi_ir::backends::interp::{Cpu, CpuField, CpuFieldMut};
 use symbi_ir::backends::kernel::KernelEmitInputs;
 use symbi_ir::emit::{Precision, Target, TargetConfig};
@@ -35,19 +35,20 @@ fn jit_fused_godunov_matches_interp_bitwise() {
         &symbi_hydro::NEWTONIAN_SPEC,
     ).unwrap();
 
-    let program = godunov_stage_gv_with_fused_bodies(
-        Coords::Cartesian,
-        Spacetime::Minkowski,
-        &[Spacing::Uniform; 2],
-        &[0, 1],
-        2,
-        2,
-        true,
-        GeoSource::Hydro { inertial: true },
-        &force,
-        false,
-        0,
-    );
+    let program = GodunovStage {
+        coords: Coords::Cartesian,
+        spacetime: Spacetime::Minkowski,
+        spacing: &[Spacing::Uniform; 2],
+        axes: &[0, 1],
+        ndim: 2,
+        ncomp: 2,
+        has_energy: true,
+        source: GeoSource::Hydro { inertial: true },
+        mag_from_bcell: false,
+        n_bodies: 0,
+        weighted_geo_source: false,
+    }
+    .trace(&force);
     let gvk = program.kernel();
     let writes = program.writes().as_slice();
 

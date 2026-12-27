@@ -13,30 +13,6 @@ use super::{
     trace_kernel,
 };
 
-/// the standalone additive source pass: `cons += dt * \sum S(prim, x; params)`, in place, per
-/// conserved slot, for a list of spec sources. the general source executor — it runs any composed
-/// source as a separate per-stage kernel (the `body_source_gv` mechanism, generalized to
-/// `SourceSpec`s); the fused path folds the same source into the godunov stage.
-///
-/// it splices the same `splice_fused_sources_to_contribs` the fused godunov uses, so a plain
-/// `godunov_stage_gv` (flux + geometric source, no user sources) followed by this pass is the
-/// proven-equivalent decomposition of `godunov_stage_gv_with_fused_sources`. the driver passes
-/// `dt = ac*dt` (the SSP shu-osher stage weight — identical to how `body_source` is invoked), so
-/// `S` lands with the same `ac*dt` weight the fused stage applies inside its `ac*fe` combine.
-///
-// =============================================================================
-// the unified DAG-application operator.
-//
-// `apply_dag_core_gv` is the single kernel builder behind both the interior source pass and
-// the driven-boundary pass. it factors out the decisions a source/boundary
-// makes: where the DAG reads state (`StateEnv`), and how its result lands in
-// the target field (`WriteMode`). the iteration domain + target-field binding are the dispatch's job
-// (the same `dispatch_runtime_ir` + `resolve_path` serve cons.* and prim.*), so this builder is the
-// whole difference between a source and a boundary prescription. doc 32's user `combine` projects
-// onto `WriteMode`: add/relax -> Accumulate (differ only in the constructed expression), overwrite ->
-// Assign.
-// =============================================================================
-
 /// the state vocabulary the DAG reads `rho`/`vel_k` from. `Stage` binds them from the SSP stage
 /// snapshot `u_stage` (an interior source evaluates at its stage input — the stage-input invariant); `Coord`
 /// is a pure coordinate prescription — a driven boundary, whose DAG outputs the state and reads

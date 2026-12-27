@@ -30,6 +30,27 @@ reconstruction, a Riemann solve, and geometry. `coords.rs` passes the chart and
 spacing into the trace. `kernel_slug.rs` builds a kernel's name from its
 configuration.
 
+## Building a Godunov stage
+
+Start with [`gv::GodunovStage`](src/gv/godunov/update.rs). The chart
+and axis map tell the stage how to take a divergence. The regime supplies
+the stress and determines which conserved fields to update.
+
+Use `stage.trace(&sources)` for every combination of admitted sources
+and immersed bodies. Set `n_bodies` to the number of body slots.
+With no local rates, pass `&AdmittedSources::none()`. The plain
+`godunov_stage_gv` convenience function builds that case with zero bodies.
+
+Order matters. The geometric source enters the forward Euler update.
+The stage then combines that result with the snapshot, adds the admitted
+rates at weight `ac * dt`, and applies the body kick and drain. The
+rates all read the stage input. This order keeps a fused update bitwise
+equal to the separate passes.
+
+For GRMHD replay, `weighted_geo_source` binds a per-cell weight for the
+metric source alone. Independently, `mag_from_bcell` selects the cell
+field for the stress when sharing inputs with the magnetic predictor.
+
 ## Following constrained transport
 
 [ct_emf.rs](src/gv/ct_emf.rs) exports the builders. The

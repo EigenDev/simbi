@@ -24,7 +24,7 @@ mod source;
 pub use source::{StateEnv, WriteMode, source_apply_gv, boundary_fill_from_prescription_gv};
 
 mod update;
-pub use update::{GodunovStage, godunov_stage_gv_with_fused_bodies_and_geo_weight};
+pub use update::GodunovStage;
 
 use super::*;
 
@@ -65,23 +65,10 @@ pub fn godunov_mass_gv(
     })
 }
 
-/// the in-place SSP shu-osher stage update `cons = a0*u_n + ac*fe(cons)`, where the
-/// forward-euler operator is `fe(u) = u - dt*div(F) (+ dt*S_geom)`. one builder for every
-/// explicit SSP scheme: the per-stage convex coefficients `(a0, ac)` arrive as runtime
-/// scalars, so a single compiled kernel serves forward-euler `[(0,1)]`, SSP-RK2
-/// `[(0,1),(1/2,1/2)]`, and SSP-RK3 `[(0,1),(3/4,1/4),(1/3,2/3)]` — the integrator arrives as
-/// data at runtime. forward-euler is the `(a0,ac)=(0,1)` instantiation (the `a0*u_n` term reads
-/// the snapshot held by `snapshot_gv` and multiplies it by 0).
-///
-/// mass + one scalar law per momentum component (+ energy when `has_energy`). cartesian =
-/// unweighted divergence alone; curvilinear = area-weighted divergence + the geometric
-/// momentum `source` carried inside the forward-euler stage. write path == input path (in
-/// place). EOS- and geom-generic.
-///
-/// this is the no-overlay case of [`godunov_stage_gv_with_fused_sources`] — the full stage
-/// body lives there, and the empty source slice traces exactly the plain SSP stage (the splice
-/// helper short-circuits on an empty overlay list, so the trace keeps only live vocabulary
-/// nodes). kept as a named entry point for the common no-source case.
+/// trace a conservative SSP stage with flux divergence and the chart's
+/// geometric source. the two runtime coefficients select the Shu-Osher
+/// combination of the snapshot and forward Euler states. use
+/// [`GodunovStage::trace`] to include admitted rates or immersed bodies.
 pub fn godunov_stage_gv(
     coords: Coords,
     spacetime: Spacetime,
@@ -92,7 +79,7 @@ pub fn godunov_stage_gv(
     has_energy: bool,
     source: GeoSource,
 ) -> KernelProgram {
-    godunov_stage_gv_with_fused_sources(
+    GodunovStage {
         coords,
         spacetime,
         spacing,
@@ -101,91 +88,11 @@ pub fn godunov_stage_gv(
         ncomp,
         has_energy,
         source,
-        &AdmittedSources::none(),
-        false,
-    )
-}
-
-/// the SSP shu-osher stage update with a fused list of spec sources — the
-/// `godunov_stage_gv` body (runtime `(a0, ac)` convex coefficients, `cons = a0*u_n + ac*fe`)
-/// with the spec contributions spliced into the forward-euler operator:
-/// `fe(u, div, src) = u - dt*div + dt*(geo_src + \sum spec_src)`. one launch folds flux
-/// divergence + geometric source + every user overlay + the integrator combine. the dispatch
-/// `{prefix}_godunov_stage_with_{slug}_{D}d` resolves here.
-///
-/// the spec contributions live inside `fe`, so the stage's `ac` weight multiplies them — the
-/// same convex coefficient that weights the flux divergence — which is exactly the SSP
-/// source treatment (`ac*dt*S` per stage). pass an empty slice for the no-overlay variant.
-///
-/// the body-free entry: the bake-time producer for the AOT `_with_{slug}` variants, whose
-/// sources are admitted specs (`AdmittedSources::admit_specs`), delegating to
-/// [`godunov_stage_gv_with_fused_bodies`] with no immersed body. the immersed body belongs to
-/// the runtime-source path, which threads the real count through the core.
-pub fn godunov_stage_gv_with_fused_sources(
-    coords: Coords,
-    spacetime: Spacetime,
-    spacing: &[Spacing],
-    axes: &[usize],
-    ndim: u8,
-    ncomp: usize,
-    has_energy: bool,
-    source: GeoSource,
-    sources: &AdmittedSources,
-    // when this stage is fused with the cell-B predictor, the magnetic geo source reads cell-B
-    // via the predictor's `bc_k` key so try_fuse merges the two reads onto one binding.
-    // the plain (unfused) stage passes false -> reads `prim.mag[k]`.
-    mag_from_bcell: bool,
-) -> KernelProgram {
-    godunov_stage_gv_with_fused_bodies(
-        coords,
-        spacetime,
-        spacing,
-        axes,
-        ndim,
-        ncomp,
-        has_energy,
-        source,
-        sources,
-        mag_from_bcell,
-        0,
-    )
-}
-
-/// the SSP stage core over admitted sources — the `SourceProgram` values the contribution
-/// door admitted, paired with their target field. the AOT bake feeds admitted specs; the
-/// runtime user-source CPU fusion feeds `RuntimeSource`'s admitted programs. one trace, both
-/// paths — the godunov+source lowering lives in one place.
-#[allow(clippy::too_many_arguments)]
-pub fn godunov_stage_gv_with_fused_bodies(
-    coords: Coords,
-    spacetime: Spacetime,
-    spacing: &[Spacing],
-    axes: &[usize],
-    ndim: u8,
-    ncomp: usize,
-    has_energy: bool,
-    source: GeoSource,
-    sources: &AdmittedSources,
-    mag_from_bcell: bool,
-    // immersed-body count. > 0 wraps the post-combine cons with `body_evolved_gv` (gravity +
-    // accretion drain) at weight `ac*dt`, so the single fused sweep equals `plain godunov +
-    // source_apply + body_source`, in that order, bit-for-bit. 0 leaves the update body-free.
-    n_bodies: usize,
-) -> KernelProgram {
-    godunov_stage_gv_with_fused_bodies_and_geo_weight(
-        coords,
-        spacetime,
-        spacing,
-        axes,
-        ndim,
-        ncomp,
-        has_energy,
-        source,
-        sources,
-        mag_from_bcell,
-        n_bodies,
-        false,
-    )
+        mag_from_bcell: false,
+        n_bodies: 0,
+        weighted_geo_source: false,
+    }
+    .trace(&AdmittedSources::none())
 }
 
 #[cfg(test)]
