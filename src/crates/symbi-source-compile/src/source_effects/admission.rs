@@ -86,6 +86,23 @@ impl AdmittedSources {
         Self(Vec::new())
     }
 
+    /// check all contributions of one law on the same regime. each target
+    /// has its own vocabulary. repeated targets add in declaration order
+    /// and reach the evaluator as one program per field.
+    pub fn admit_user_programs(
+        programs: impl IntoIterator<Item = (&'static str, SourceProgram, UserVocabulary)>,
+        regime: &RegimeSpec,
+        d: usize,
+    ) -> Result<Self, CompositionError> {
+        let mut pairs = Vec::new();
+        for (target, program, vocabulary) in programs {
+            admit_user_contribution(target, &program, &vocabulary, regime, d)?;
+            pairs.push((target.to_owned(), program));
+        }
+        Ok(Self::sum_targets(pairs)
+            .expect("each admitted target has the component count fixed by this regime and dimension"))
+    }
+
     /// admit declarative specs at dimension `d` on `regime`: each is built at
     /// `d` and held to the signature its kind derives. the bake-time door for
     /// the fused-kernel producers, which fold the built programs into the

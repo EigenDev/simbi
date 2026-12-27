@@ -438,7 +438,7 @@ impl<'a> SimulationLaws<'a> {
 /// the additive fold: splice every built overlay into one trace as scalar
 /// leaves (shared names dedup onto one leaf, first mention fixes the manifest
 /// order) and sum corresponding components in overlay order.
-fn fold_additive(field: &str, built: &[SourceProgram]) -> SourceProgram {
+pub(crate) fn fold_additive(field: &str, built: &[SourceProgram]) -> SourceProgram {
     SourceProgram::trace(|cx| {
         let mut acc: Option<Vec<_>> = None;
         for program in built {

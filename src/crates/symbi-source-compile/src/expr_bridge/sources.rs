@@ -442,35 +442,5 @@ pub fn build_user_sources_with_law(
         lowered.extend(lower_user_source(&config, spec, law, first_parameter)?.into_pairs());
     }
 
-    let mut composed: Vec<(String, SourceProgram)> = Vec::new();
-    for (target, built) in lowered {
-        if let Some((_, existing)) = composed.iter_mut().find(|(name, _)| name == &target) {
-            *existing = sum_source_programs(existing, &built, &target)?;
-        } else {
-            composed.push((target, built));
-        }
-    }
-    Ok((AdmittedSources::new(composed), params))
-}
-
-fn sum_source_programs(
-    left: &SourceProgram,
-    right: &SourceProgram,
-    target: &str,
-) -> Result<SourceProgram, String> {
-    if left.outputs().len() != right.outputs().len() {
-        return Err(format!(
-            "source target '{target}' has incompatible component counts: {} and {}",
-            left.outputs().len(),
-            right.outputs().len()
-        ));
-    }
-    // splice both programs into one trace with params bound to same-named
-    // scalar leaves (a shared param lands on one leaf), then sum
-    // component-wise.
-    Ok(SourceProgram::trace(|cx| {
-        let l = cx.splice_source_as_scalars(left);
-        let r = cx.splice_source_as_scalars(right);
-        l.into_iter().zip(r).map(|(a, b)| a + b).collect()
-    }))
+    Ok((AdmittedSources::sum_targets(lowered)?, params))
 }

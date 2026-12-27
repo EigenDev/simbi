@@ -190,6 +190,11 @@ fn every_production_source_path_carries_the_admission_witness() {
     // consumer accepts it.
     let doors: &[(&str, &str, &str)] = &[
         (
+            "symbi-source-compile/src/source_effects/admission.rs",
+            "admit_user_programs",
+            "UserVocabulary",
+        ),
+        (
             "symbi-source-compile/src/source_spec/configured.rs",
             "user_defined_source",
             "UserVocabulary",

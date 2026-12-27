@@ -278,3 +278,61 @@ fn admitted_specs_carry_every_built_program_in_spec_order() {
         })
     ));
 }
+
+#[test]
+fn an_authored_program_must_fit_the_declared_gas_reads() {
+    let density = || SourceProgram::trace(|cx| vec![cx.scalar("rho")]);
+    let admit = |reads| {
+        let vocabulary = UserVocabulary::Families { reads, parameters: &[] };
+        AdmittedSources::admit_user_programs([("nrg", density(), vocabulary)], &NEWTONIAN_SPEC, 1)
+    };
+    assert!(matches!(
+        admit(&[ReadFamily::Pre]),
+        Err(CompositionError::UndeclaredRead { .. })
+    ));
+    let admitted = admit(&[ReadFamily::Rho]).unwrap();
+    let [(target, program)] = admitted.pairs() else { panic!("one energy contribution") };
+    assert_eq!(target, "nrg");
+    assert_eq!(program.params(), ["rho"]);
+}
+
+#[test]
+fn a_force_requires_the_work_program_to_pass_its_own_declaration() {
+    let admit = |work_reads| {
+        let momentum = SourceProgram::trace(|cx| vec![cx.scalar("rho")]);
+        let work = SourceProgram::trace(|cx| vec![cx.scalar("rho") * cx.scalar("vel_0")]);
+        let inputs = |reads| UserVocabulary::Families { reads, parameters: &[] };
+        AdmittedSources::admit_user_programs(
+            [
+                ("mom", momentum, inputs(&[ReadFamily::Rho])),
+                ("nrg", work, inputs(work_reads)),
+            ],
+            &NEWTONIAN_SPEC,
+            1,
+        )
+    };
+    assert!(matches!(
+        admit(&[ReadFamily::Rho]),
+        Err(CompositionError::UndeclaredRead { read: Read::Vel(Axis(0)), target: "nrg", .. })
+    ));
+    let pair = admit(&[ReadFamily::Rho, ReadFamily::Vel]).unwrap();
+    assert_eq!(pair.iter().map(|(slot, _)| slot.as_str()).collect::<Vec<_>>(), ["mom", "nrg"]);
+}
+
+#[test]
+fn repeated_targets_reach_the_evaluator_as_one_ordered_sum() {
+    let energy = |factor: f64| {
+        let program = SourceProgram::trace(|cx| vec![cx.scalar("rho") * cx.lit(factor)]);
+        let reads = UserVocabulary::Families {
+            reads: &[ReadFamily::Rho],
+            parameters: &[],
+        };
+        ("nrg", program, reads)
+    };
+    let terms = [energy(1e20), energy(-1e20), energy(3.0)];
+    let law = AdmittedSources::admit_user_programs(terms, &NEWTONIAN_SPEC, 1).unwrap();
+    let eval = crate::SourceEvaluator::from_built(&law);
+    assert_eq!(eval.fields().count(), 1);
+    assert_eq!(eval.params_for("nrg").unwrap(), ["rho"]);
+    assert_eq!(eval.eval("nrg", &[("rho", 2.0)]).unwrap(), [6.0]);
+}

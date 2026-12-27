@@ -37,6 +37,7 @@
 // =============================================================================
 
 mod admission;
+mod collection;
 pub use admission::{
     SourceContributionEffects, admit_user_contribution, AdmittedSources, common_target,
     early_materialization,
