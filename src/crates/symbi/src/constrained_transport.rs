@@ -26,7 +26,7 @@
 
 use symbi_algebra::Tensor;
 use symbi_carrier::Scalar;
-pub use symbi_discretize::constrained_transport::{Axis, Edge, Face, Vertex, boundary};
+pub use symbi_discretize::constrained_transport::{Axis, Edge, Face, Induction, Vertex, boundary};
 
 fn signed_sum<T, S: Scalar, const N: usize>(pairs: [(T, T); N], read: impl Fn(T) -> S) -> S {
     pairs.into_iter().fold(S::ZERO, |sum, (plus, minus)| {

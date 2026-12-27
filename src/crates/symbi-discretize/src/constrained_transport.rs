@@ -1,7 +1,7 @@
 // =============================================================================
 // constrained_transport.rs
 //
-// oriented Cartesian boundaries for magnetic flux and face-mean updates.
+// oriented coordinate boundaries for magnetic flux and face-mean updates.
 // a face at the origin describes relative offsets for a kernel trace.
 //
 // usage:
@@ -13,15 +13,6 @@ pub use symbi_algebra::domain::Axis;
 use symbi_carrier::Scalar;
 
 pub type Vertex = [usize; 3];
-
-// ordered so the cross product points along the positive normal.
-fn tangents(normal: Axis) -> [Axis; 2] {
-    match normal {
-        X => [Y, Z],
-        Y => [Z, X],
-        Z => [X, Y],
-    }
-}
 
 fn offset(mut at: Vertex, axis: Axis) -> Vertex {
     at[axis.index()] += 1;
@@ -49,10 +40,18 @@ pub fn boundary(at: Vertex) -> [(Face, Face); 3] {
 }
 
 impl Face {
+    pub(crate) fn tangents(self) -> [Axis; 2] {
+        match self.normal {
+            X => [Y, Z],
+            Y => [Z, X],
+            Z => [X, Y],
+        }
+    }
+
     /// each pair follows the circulation around the positive normal.
     /// the first edge contributes positively and the second negatively.
     pub fn boundary(self) -> [(Edge, Edge); 2] {
-        let [u, v] = tangents(self.normal);
+        let [u, v] = self.tangents();
         let at = self.at;
         let edge = |along, at| Edge { along, at };
         [
@@ -101,4 +100,46 @@ pub(crate) fn induction_rate<S: Scalar>(
     let ev = read_v(v_low);
     let de_v = inv_u * (read_v(v_high) - ev);
     de_u - de_v
+}
+
+/// the induction flux and resolved magnetic field of one transverse
+/// component in the same Riemann fan.
+#[derive(Clone, Copy)]
+pub struct Induction<S> {
+    pub flux: S,
+    pub resolved: S,
+}
+
+impl Face {
+    /// replace the fan's in-plane magnetic transport by the normal component
+    /// of E cross B. use the original fan energy on each redo. in two
+    /// dimensions the fan retains its out-of-plane induction contribution.
+    pub fn compatible_energy_flux<S: Scalar>(
+        self,
+        ndim: usize,
+        fan_energy: S,
+        electric: impl Fn(Edge) -> S,
+        induction: impl Fn(Axis) -> Induction<S>,
+    ) -> S {
+        assert!((1..=3).contains(&ndim) && self.normal.index() < ndim);
+        let [(u_low, u_high), (v_high, v_low)] = self.boundary();
+        let mut change = S::ZERO;
+        // accumulate in grid order to preserve the face flux rounding.
+        for axis in [X, Y, Z].into_iter().take(ndim) {
+            if axis == self.normal {
+                continue;
+            }
+            let along_u = axis == u_low.along;
+            let (lo, hi) = if along_u {
+                (v_low, v_high)
+            } else {
+                (u_low, u_high)
+            };
+            let mean = S::HALF * (electric(lo) + electric(hi));
+            let fan = induction(axis);
+            let oriented = if along_u { S::ZERO - mean } else { mean };
+            change = change + (oriented - fan.flux) * fan.resolved;
+        }
+        fan_energy + change
+    }
 }

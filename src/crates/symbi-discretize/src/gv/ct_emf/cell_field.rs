@@ -7,6 +7,7 @@
 //   use crate::gv::rmhd_poynting_transfer_gv;
 // =============================================================================
 
+use crate::constrained_transport::{Axis, Face, Induction};
 use symbi_algebra::algebra::Numeric;
 
 use super::super::{Coords, FieldRef, Gv, Spacetime, Spacing, ct_field, ct_field_at, gv_field_at};
@@ -19,35 +20,40 @@ use symbi_ir::{
 /// with the oriented mean of the two incident edge fields. the saved fan energy
 /// lets a first-order redo rebuild the transfer exactly once after splicing.
 pub fn rmhd_poynting_transfer_gv(ndim: usize, dir: SweepAxis) -> KernelProgram {
-    let dir = dir.index();
+    let face = Face {
+        normal: [Axis::X, Axis::Y, Axis::Z][dir.index()],
+        at: [0; 3],
+    };
     trace_kernel(|cx| {
         let riemann = cx.field("flux_nrg", FieldRef::flux_nrg());
-        let mut change = Gv::ZERO;
-        for tt in (0..ndim).filter(|&tt| tt != dir) {
-            let cyclic = tt == (dir + 1) % 3;
-            let key = if ndim == 2 {
-                CtScratchKey::edge(CtEdgeCt::Emf, CtWireName::Ez)
-            } else if cyclic {
-                CtScratchKey::edge(CtEdgeCt::EmfIncident(Transverse::B), CtWireName::EP2)
-            } else {
-                CtScratchKey::edge(CtEdgeCt::EmfIncident(Transverse::A), CtWireName::EP1)
-            };
-            let mut offsets = vec![0; ndim];
-            offsets[tt] = 1;
-            let mean =
-                Gv::from_f64(0.5) * (ct_field(cx, key) + ct_field_at(cx, key, ndim, &offsets));
-            let induction = cx.field(&format!("flux_mag_{tt}"), FieldRef::FluxMag(tt as u8));
-            let resolved = cx.field(&format!("face_mag_{tt}"), FieldRef::FaceMag(tt as u8));
-            let oriented = if cyclic { Gv::ZERO - mean } else { mean };
-            change = change + (oriented - induction) * resolved;
-        }
+        let energy = face.compatible_energy_flux(
+            ndim,
+            riemann,
+            |edge| {
+                let key = if ndim == 2 {
+                    CtScratchKey::edge(CtEdgeCt::Emf, CtWireName::Ez)
+                } else if edge.along == face.tangents()[0] {
+                    CtScratchKey::edge(CtEdgeCt::EmfIncident(Transverse::A), CtWireName::EP1)
+                } else {
+                    CtScratchKey::edge(CtEdgeCt::EmfIncident(Transverse::B), CtWireName::EP2)
+                };
+                if edge.at == face.at {
+                    ct_field(cx, key)
+                } else {
+                    ct_field_at(cx, key, ndim, &edge.at.map(|ii| ii as i32)[..ndim])
+                }
+            },
+            |axis| {
+                let tt = axis.index();
+                Induction {
+                    flux: cx.field(&format!("flux_mag_{tt}"), FieldRef::FluxMag(tt as u8)),
+                    resolved: cx.field(&format!("face_mag_{tt}"), FieldRef::FaceMag(tt as u8)),
+                }
+            },
+        );
         vec![
             KernelWrite::new("face_nrg", FieldRef::FaceNrg, riemann.node()),
-            KernelWrite::new(
-                "flux_nrg_new",
-                FieldRef::flux_nrg(),
-                (riemann + change).node(),
-            ),
+            KernelWrite::new("flux_nrg_new", FieldRef::flux_nrg(), energy.node()),
         ]
     })
 }
