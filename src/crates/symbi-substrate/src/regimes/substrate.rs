@@ -649,6 +649,10 @@ impl<Mem: MemorySpace + Sync, Sc: Scalar + OrderedNumeric, const D: usize, const
             &[],
             &[],
         );
+        if sim.has_passive_scalar() {
+            let name = format!("chi_snapshot_{D}d");
+            dispatch_named(sim, &self.pre, None, 0, &name, &sim.geom.allocated, &[], &[]);
+        }
     }
 
     fn has_additive_source(&self) -> bool {
