@@ -10,6 +10,26 @@ roughly like this:
     let sub = sim.substrate();
     evolve(&mut sim, &sub, t_final)?;
 
+## Where does my equation run?
+
+If you want to add a force or cool the gas, start with
+[the gas on a line](#cooling-a-gas-on-a-line). `realize` binds your laws
+once. The solver evaluates them on the gas at each Runge-Kutta stage.
+That interface runs a one-dimensional Newtonian ideal gas on the CPU.
+
+The examples below also let you work on one piece of the calculation
+at a time. From `src/`, run `cargo run -p symbi --example NAME`.
+
+| Example | Who advances the state? |
+| --- | --- |
+| [logistic](#growing-a-population), [two_temperature](#exchanging-heat-between-ions-and-electrons) | You supply the timestep. The local RK2 update advances a scalar or parcel. |
+| [diffusion](#spreading-a-quantity-across-a-line), [reaction_diffusion](#combining-growth-and-diffusion), [conduction](#conducting-heat-along-a-field) | A host stencil reads neighboring cells. The line can store or recompute the predictor. |
+| [poisson](#solving-poissons-equation-on-a-periodic-line), [self_gravity](#moving-mass-under-its-own-gravity) | A periodic solve spans all the host partitions. For gravity you supply the mass that crossed each face during the step. |
+
+The local and stencil examples use the gas solver's RK2 coefficients.
+Their callers own the clock and boundary data. The partitioned solves
+run on threads in one process.
+
 ## Growing a population
 
 Suppose a population grows at rate `r` until it approaches the carrying
