@@ -28,7 +28,7 @@
 // =============================================================================
 
 mod agreement;
-pub use agreement::{OpKind, ABSENT, assemble_windows, window_entries};
+pub use agreement::{OpKind, ABSENT, MIN_ASSEMBLY_PAYLOAD, assemble_windows, window_entries};
 use agreement::{encode_op, decode_op, Gather, Collective};
 
 mod blocks;

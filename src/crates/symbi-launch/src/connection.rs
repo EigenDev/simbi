@@ -59,7 +59,8 @@ fn rendezvous<const D: usize>(
     })
 }
 
-/// the link reserves eight bytes per halo value for either field precision.
+/// the link carries one indexed collective word and reserves eight bytes
+/// per halo value for either field precision.
 /// checkpoint credit already includes the block header and is measured in bytes.
 fn max_payload<const D: usize>(plans: &[&PlanExchange<'_, D>], credit: u32) -> usize {
     let largest = plans
@@ -68,7 +69,9 @@ fn max_payload<const D: usize>(plans: &[&PlanExchange<'_, D>], credit: u32) -> u
         .map(|transfer| transfer.len)
         .max()
         .unwrap_or(0);
-    (largest * 8).max(credit as usize)
+    (largest * 8)
+        .max(credit as usize)
+        .max(symbi_fabric::endpoint::MIN_ASSEMBLY_PAYLOAD)
 }
 
 pub fn open<const D: usize>(
@@ -157,6 +160,23 @@ mod tests {
         let credit = block_credit_for(bytes, 2);
         assert!(credit as usize > bytes);
         assert_eq!(max_payload(&plans, credit), credit as usize);
+    }
+
+    #[test]
+    fn a_single_cell_staging_budget_carries_an_indexed_collective_word() {
+        let partition = Partition::uniform([8], [2]).unwrap();
+        let schema = FieldSchema::new().cell("density");
+        let mesh =
+            ExchangePlan::compile(&partition, &Topology::wrapping([true]), &schema, 1).unwrap();
+        let placement = Placement::new(2, vec![WorkerId(1), WorkerId(0)]).unwrap();
+        let table = PhaseTable::flat(1).unwrap();
+        let plan = PlanExchange::new(&mesh, &placement, WorkerId(1), table);
+        let credit = block_credit_for(launch().checkpoint_budget(), 1);
+        let windows = symbi_fabric::assemble_windows;
+        assert!(windows(1, credit as usize).is_err());
+        assert_eq!(mesh.transfers().map(|t| t.len).max(), Some(1));
+        let capacity = max_payload(&[&plan], credit);
+        assert_eq!(windows(1, capacity).unwrap(), vec![0..1]);
     }
 
     #[test]

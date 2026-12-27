@@ -51,16 +51,19 @@ impl OpKind {
     }
 }
 
-/// the payload of a Contribute or Result frame: the kind byte and its words, little endian. a
-/// scalar operation carries one word; an assembled contribution carries the declared length and
-/// then (index, bits) pairs, and its result the declared length's words.
+const ASSEMBLY_HEADER: usize = 1 + size_of::<u64>();
+const ASSEMBLY_ENTRY: usize = 2 * size_of::<u64>();
+
+/// bytes for the kind, vector length and one (index, bits) pair.
+pub const MIN_ASSEMBLY_PAYLOAD: usize = ASSEMBLY_HEADER + ASSEMBLY_ENTRY;
+
 /// the windows of an assembled vector of `len` words that frames of `max_payload` bytes carry.
 /// a worker's contribution frame holds the kind byte, the window length and one (index, word)
 /// pair per word it supplies; the result frame holds the kind byte and the dense window. a
 /// window of `w` words thus fits when 9 + 16 w <= max_payload. the last window holds the
 /// remainder; a vector of no words has no window.
 pub fn assemble_windows(len: u64, max_payload: usize) -> Result<Vec<std::ops::Range<u64>>, String> {
-    let words = (max_payload.saturating_sub(9) / 16) as u64;
+    let words = (max_payload.saturating_sub(ASSEMBLY_HEADER) / ASSEMBLY_ENTRY) as u64;
     if words == 0 {
         return Err(format!("a frame of {max_payload} bytes carries no assembled word"));
     }
