@@ -18,7 +18,7 @@ mod fusion;
 use fusion::splice_fused_sources_to_contribs;
 
 mod induction;
-pub use induction::{rmhd_bcell_godunov_euler_gv, rmhd_bcell_godunov_rk2_gv};
+pub use induction::CellFieldStage;
 
 mod source;
 pub use source::{StateEnv, WriteMode, source_apply_gv, boundary_fill_from_prescription_gv};

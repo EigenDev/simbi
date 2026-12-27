@@ -10,8 +10,7 @@
 use super::{
     Geom, gen_curvilinear_hydro, gen_inertial_momentum_probe_sph_2d, gen_iso_ghost_fill,
     gen_iso_wave_speed_map_sph_log_1d, gen_neumann_ghost_fill, gen_rhd_gr_family,
-    gen_rhd_kerr_ghost_fill, gen_rmhd_bcell_from_bface_gr, gen_rmhd_bcell_godunov_euler,
-    gen_rmhd_bcell_godunov_rk2, gen_rmhd_c2p_gr, gen_rmhd_ct_gr, gen_rmhd_ct_gr_3d,
+    gen_rhd_kerr_ghost_fill, gen_rmhd_bcell_from_bface_gr, gen_rmhd_bcell_godunov, gen_rmhd_c2p_gr, gen_rmhd_ct_gr, gen_rmhd_ct_gr_3d,
     gen_rmhd_face_flux_gr, gen_rmhd_face_flux_gr_mode, gen_rmhd_geometric_source,
     gen_rmhd_godunov_gr, gen_rmhd_gr_gas_family, gen_rmhd_gr_uct, gen_rmhd_gr_uct_3d,
     gen_rmhd_gr_uct_hlld, gen_rmhd_gr_wave_speeds_cell, gen_rmhd_kerr_ghost_fill,
@@ -142,8 +141,7 @@ pub(super) fn emit(out_dir: &str) {
         // rejected in the flux match itself: frame dragging demands a dragging-consistent
         // reconstruction that lies outside the wrapper's scope.
         gen_rmhd_face_flux_gr(out_dir, 1, 0, geom.clone(), true);
-        gen_rmhd_bcell_godunov_euler(out_dir, geom.clone(), 1);
-        gen_rmhd_bcell_godunov_rk2(out_dir, geom.clone(), 1);
+        gen_rmhd_bcell_godunov(out_dir, &geom);
         gen_rmhd_bcell_from_bface_gr(out_dir, 1, &geom);
     }
     // GRMHD in the cartesian kerr-schild (x, y) plane: the spatial metric is non-diagonal

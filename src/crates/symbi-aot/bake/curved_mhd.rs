@@ -9,8 +9,7 @@
 
 use super::godunov::{RMHD, StageKernel::{Plain, Replay}};
 use super::{
-    Geom, Spacetime, emit_gv, fofc_exterior_flag_gv, gen_rmhd_bcell_godunov_euler,
-    gen_rmhd_bcell_godunov_rk2, gen_rmhd_wave_speed_map, mhd_geom_slug,
+    Geom, Spacetime, emit_gv, fofc_exterior_flag_gv, gen_rmhd_bcell_godunov, gen_rmhd_wave_speed_map, mhd_geom_slug,
 };
 
 // the GRMHD source-admissibility CFL (wu 2017 lambda_S): reads the flux light-cone rate already
@@ -188,6 +187,5 @@ pub(super) fn gen_rmhd_gr_gas_family(out_dir: &str, ndim: u8, geom: &Geom) {
         gen_rmhd_face_flux_gr_mode(out_dir, ndim, dir, geom.clone(), false, true);
         gen_rmhd_face_flux_gr(out_dir, ndim, dir, geom.clone(), true);
     }
-    gen_rmhd_bcell_godunov_euler(out_dir, geom.clone(), ndim);
-    gen_rmhd_bcell_godunov_rk2(out_dir, geom.clone(), ndim);
+    gen_rmhd_bcell_godunov(out_dir, geom);
 }

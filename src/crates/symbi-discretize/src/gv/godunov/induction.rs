@@ -200,87 +200,73 @@ fn oop_components(ncomp: usize, axes: &[usize]) -> Vec<usize> {
     (0..ncomp).filter(|c| !axes.contains(c)).collect()
 }
 
-/// the RMHD cell-B flux predictor (euler): `bcell[c] -= dt*div(bflux_c)`, in-place, for the
-/// out-of-plane components (`oop_components`). those are the genuinely cell-centered magnetic
-/// slots — stored at cell centers, hence flux-evolved (reduced-dimension MHD) while CT governs the
-/// staggered faces. the in-plane components are re-derived by `bcell_from_bface = interp(bface)`
-/// and keep that value through this pass: a transient predictor value on them poisons the FOFC/c2p
-/// recoverability probe once the magnetic-energy patch is gone. on a fully-gridded chart (3D) the
-/// out-of-plane set is empty and the kernel comes out empty — its dispatch is elided at
-/// `ndim==ncomp`.
-pub fn rmhd_bcell_godunov_euler_gv(
-    coords: Coords,
-    spacetime: Spacetime,
-    spacing: &[Spacing],
-    ndim: usize,
-    ncomp: usize,
-    axes: &[usize],
-) -> KernelProgram {
-    trace_kernel(|cx| {
-        let oop = oop_components(ncomp, axes);
-        let bc: Vec<Gv> = oop
-            .iter()
-            .map(|&c| cx.field(&format!("bc_{c}"), FieldRef::BCell(c as u8)))
-            .collect();
-        // pin the ndim*|oop| induction-flux inputs in d-outer/c-inner order (the positional dispatch
-        // order [bf_0_c, bf_1_c, ..]) before bcell_flux_div_gv reads them (it loops d).
-        for d in 0..ndim {
-            for &c in &oop {
-                gv_register_field(cx, &format!("bf_{d}_{c}"), &format!("bf_{d}_{c}"));
-            }
-        }
-        let dt = cx.scalar("dt");
-        let divs = bcell_flux_divs_gv(cx, coords, spacetime, spacing, ndim, &oop, ncomp, axes);
-        let writes = (0..oop.len())
-            .map(|i| {
-                let c = oop[i];
-                let bnew = bc[i] - dt * divs[i];
-                KernelWrite::new(format!("bc_{c}_new"), format!("bc_{c}"), bnew.node())
-            })
-            .collect();
-        writes
-    })
+/// the induction update for magnetic components perpendicular to the
+/// grid. constrained transport supplies the components on grid axes.
+#[derive(Clone, Copy)]
+pub enum CellFieldStage {
+    Euler,
+    Rk2,
 }
 
-/// the RMHD cell-B flux predictor (RK2 stage 2): `bcell[c] = 0.5*(bcell_n[c] + (bcell[c] -
-/// dt*div(bflux_c)))`, in-place, for the out-of-plane components (`oop_components`; see the
-/// euler predictor). a fully-gridded chart (3D) yields an empty kernel (dispatch elided).
-pub fn rmhd_bcell_godunov_rk2_gv(
-    coords: Coords,
-    spacetime: Spacetime,
-    spacing: &[Spacing],
-    ndim: usize,
-    ncomp: usize,
-    axes: &[usize],
-) -> KernelProgram {
-    trace_kernel(|cx| {
-        let oop = oop_components(ncomp, axes);
-        let bcn: Vec<Gv> = oop
-            .iter()
-            .map(|&c| cx.field(&format!("bcn_{c}"), FieldRef::BCellN(c as u8)))
-            .collect();
-        let bc: Vec<Gv> = oop
-            .iter()
-            .map(|&c| cx.field(&format!("bc_{c}"), FieldRef::BCell(c as u8)))
-            .collect();
-        for d in 0..ndim {
-            for &c in &oop {
-                gv_register_field(cx, &format!("bf_{d}_{c}"), &format!("bf_{d}_{c}"));
+impl CellFieldStage {
+    /// the bake and the dispatcher share the same field layout for each stage.
+    pub fn kernel_name(self, suffix: &str, ndim: usize) -> String {
+        let stage = match self {
+            Self::Euler => "euler",
+            Self::Rk2 => "rk2",
+        };
+        format!("rmhd_bcell_godunov_{stage}{suffix}_{ndim}d")
+    }
+
+    /// both stages take the induction flux divergence at the current
+    /// state. the SSP-RK2 corrector averages that Euler step with the
+    /// snapshot from the start of the step.
+    pub fn trace(
+        self,
+        coords: Coords,
+        spacetime: Spacetime,
+        spacing: &[Spacing],
+        ncomp: usize,
+        axes: &[usize],
+    ) -> KernelProgram {
+        let ndim = axes.len();
+        trace_kernel(|cx| {
+            let oop = oop_components(ncomp, axes);
+            let snapshot = match self {
+                Self::Euler => None,
+                Self::Rk2 => Some(
+                    oop.iter()
+                        .map(|&cc| cx.field(&format!("bcn_{cc}"), FieldRef::BCellN(cc as u8)))
+                        .collect::<Vec<_>>(),
+                ),
+            };
+            let bc: Vec<_> = oop
+                .iter()
+                .map(|&cc| cx.field(&format!("bc_{cc}"), FieldRef::BCell(cc as u8)))
+                .collect();
+            // the positional flux bindings run in axis-major order.
+            for dd in 0..ndim {
+                for &cc in &oop {
+                    let field = format!("bf_{dd}_{cc}");
+                    gv_register_field(cx, &field, &field);
+                }
             }
-        }
-        let dt = cx.scalar("dt");
-        let half = Gv::from_f64(0.5);
-        let divs = bcell_flux_divs_gv(cx, coords, spacetime, spacing, ndim, &oop, ncomp, axes);
-        let writes = (0..oop.len())
-            .map(|i| {
-                let c = oop[i];
-                let bc_star = bc[i] - dt * divs[i];
-                let bnew = half * (bcn[i] + bc_star);
-                KernelWrite::new(format!("bc_{c}_new"), format!("bc_{c}"), bnew.node())
-            })
-            .collect();
-        writes
-    })
+            let dt = cx.scalar("dt");
+            let corrector = snapshot.map(|start| (start, Gv::from_f64(0.5)));
+            let divs = bcell_flux_divs_gv(cx, coords, spacetime, spacing, ndim, &oop, ncomp, axes);
+            oop.iter()
+                .enumerate()
+                .map(|(ii, &cc)| {
+                    let euler = bc[ii] - dt * divs[ii];
+                    let field = match &corrector {
+                        None => euler,
+                        Some((start, half)) => *half * (start[ii] + euler),
+                    };
+                    KernelWrite::new(format!("bc_{cc}_new"), format!("bc_{cc}"), field.node())
+                })
+                .collect()
+        })
+    }
 }
 
 /// the cell-B godunov geometry: curvilinear or curved -> the gv cell geometry (area-weighted

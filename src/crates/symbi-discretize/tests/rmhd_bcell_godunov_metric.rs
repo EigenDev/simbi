@@ -35,7 +35,7 @@ mod harness;
 use harness::KernelRun;
 
 use symbi_discretize::Spacetime;
-use symbi_discretize::{Coords, Spacing, rmhd_bcell_godunov_euler_gv};
+use symbi_discretize::{CellFieldStage, Coords, Spacing};
 
 const MR: usize = 8; // r cells
 const MZ: usize = 8; // z cells
@@ -62,11 +62,10 @@ fn cyl_rz_out_of_plane_bphi_uses_metric_free_divergence() {
 
     let (bc1c, bf01c) = (bc1.clone(), bf01.clone());
     // the cyl r-z bcell predictor (axes [0,2], DOF=3): out-of-plane = B_phi (comp 1).
-    let out = KernelRun::new(rmhd_bcell_godunov_euler_gv(
+    let out = KernelRun::new(CellFieldStage::Euler.trace(
         Coords::Cylindrical,
         Spacetime::Minkowski,
         &[Spacing::Uniform; 2],
-        2,
         3,
         &[0, 2],
     ))
@@ -154,11 +153,10 @@ fn run_bcell_euler(
     bflux: impl Fn(usize, usize) -> f64,
     b0: f64,
 ) -> Vec<Option<Vec<f64>>> {
-    let mut run = KernelRun::new(rmhd_bcell_godunov_euler_gv(
+    let mut run = KernelRun::new(CellFieldStage::Euler.trace(
         coords,
         spacetime,
         &[Spacing::Uniform; 2],
-        2,
         3,
         axes,
     ))
@@ -245,11 +243,10 @@ fn sph_rtheta_out_of_plane_bphi_uses_curl_weighted_divergence() {
 /// uniform B0 in every component and the uniform radial induction flux `CFLUX` of every
 /// component; returns the updated transverse components 1 and 2
 fn run_radial_line(coords: Coords) -> [Vec<f64>; 2] {
-    let mut run = KernelRun::new(rmhd_bcell_godunov_euler_gv(
+    let mut run = KernelRun::new(CellFieldStage::Euler.trace(
         coords,
         Spacetime::Minkowski,
         &[Spacing::Uniform; 1],
-        1,
         3,
         &[0],
     ))
@@ -447,4 +444,35 @@ fn schwarzschild_ks_cyl_rz_bcell_oop_uses_covariant_divergence_and_lapse() {
         1.0 / (1.0 + 2.0 * mass / r_sph).sqrt()
     };
     assert_gr_bcell_updates(&upd0, &upd_m, div, alpha, "kerr-schild cyl r-z");
+}
+
+#[test]
+fn transverse_fields_use_their_own_flux_and_rk_snapshot() {
+    // dt/dx = 1/4. the two flux jumps have opposite signs. the RK
+    // snapshots differ from both the current and the Euler states.
+    for (stage, expected) in [
+        (CellFieldStage::Euler, [2., -1.]),
+        (CellFieldStage::Rk2, [5., -3.]),
+    ] {
+        let program = stage.trace(
+            Coords::Cartesian,
+            Spacetime::Minkowski,
+            &[Spacing::Uniform],
+            3,
+            &[0],
+        );
+        assert_eq!(program.writes().as_slice().len(), 2);
+        let result = KernelRun::new(program)
+            .grid([5])
+            .compute_window([0], [4])
+            .fields(&[("bc_1", 3.), ("bc_2", -3.), ("bcn_1", 8.), ("bcn_2", -5.)])
+            .field_with("bf_0_1", |cell| 4. * cell[0] as f64)
+            .field_with("bf_0_2", |cell| -8. * cell[0] as f64)
+            .scalars(&[("dt", 0.125), ("dx_0", 0.5)])
+            .run();
+        for ii in 0..4 {
+            assert_eq!(result.values("bc_1_new")[ii], expected[0]);
+            assert_eq!(result.values("bc_2_new")[ii], expected[1]);
+        }
+    }
 }

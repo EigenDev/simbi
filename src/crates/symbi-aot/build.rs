@@ -41,7 +41,7 @@ use symbi_discretize::{
     iso_ghost_fill_gv, iso_wave_speed_map_gv, neumann_ghost_fill_gv, nmhd_edge_emf_uct_hllc_gv,
     nmhd_edge_emf_uct_hlld_gv, nmhd_wave_speed_map_gv, nmhd_wave_speeds_cell_gv,
     rhd_wave_speed_map_gv, rmhd_average_efield_gv, rmhd_bcell_from_bface_gv,
-    rmhd_bcell_godunov_euler_gv, rmhd_bcell_godunov_rk2_gv, rmhd_ct_curl_2d_dir_gv,
+    CellFieldStage, rmhd_ct_curl_2d_dir_gv,
     rmhd_ct_curl_2d_sph_gv, rmhd_ct_curl_3d_dir_gv, rmhd_ct_curl_cyl_rphi_gv,
     rmhd_ct_curl_cyl_rz_gv, rmhd_edge_emf_gv, rmhd_edge_emf_uct_gv, rmhd_edge_emf_uct_hlld_gv,
     rmhd_ghost_fill_gv, rmhd_resistive_emf_2d_gv, rmhd_resistive_emf_3d_dir_gv,
@@ -389,7 +389,7 @@ mod hydro_kernels;
 #[path = "bake/induction.rs"]
 mod induction;
 use induction::{
-    gen_rmhd_bcell_godunov_euler, gen_rmhd_bcell_godunov_rk2, gen_rmhd_ct_curl_3d_dir,
+    gen_rmhd_bcell_godunov, gen_rmhd_ct_curl_3d_dir,
     gen_rmhd_ct_curl_cyl_rz, gen_rmhd_resistive_emf_cyl_rz, gen_rmhd_resistive_emf_ortho,
     gen_rmhd_ct_curl_2d_sph, gen_rmhd_ct_gr_3d, gen_rmhd_bcell_from_bface_gr,
     gen_rmhd_gr_uct_hlld, gen_rmhd_gr_wave_speeds_cell, gen_rmhd_gr_uct, gen_rmhd_gr_uct_3d,

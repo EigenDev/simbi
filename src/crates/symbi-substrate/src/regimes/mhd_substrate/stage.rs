@@ -333,22 +333,16 @@ fn godunov_stage_impl<const D: usize, const DOF: usize, Mem, Sc>(
         &gscalars,
     );
 
-    // the cell-B induction-flux predictor for the out-of-plane (non-CT) magnetic components: By,Bz in
-    // 1.5D and Bz in 2.5D (curvilinear: Bphi) have no staggered face to curl and are cell-centered
-    // conserved variables evolved here by the induction-flux divergence. the in-plane
-    // components are re-derived by `bcell_from_bface` and are not touched by the predictor — flux-
-    // evolving them would poison the FOFC/c2p recoverability probe now that the magnetic-energy patch
-    // is gone. a fully-gridded chart (D == DOF, i.e. 3D) has no
-    // out-of-plane component, so the predictor is a no-op and is not dispatched. forward-Euler (0,1)
-    // steps bcell; SSP-RK2 (1/2,1/2) combines with bcell_n (both guaranteed by the assert above). the
-    // predictor is always the rmhd_* kernel (Faraday induction is regime-agnostic); its name carries
-    // the same geometry/spacetime slug `sfx` as the gas stage. bound by manifest.
+    // constrained transport updates the staggered components. each
+    // remaining cell component uses the induction-flux predictor.
     if D < DOF {
-        let bname = if is_euler {
-            format!("rmhd_bcell_godunov_euler{sfx}_{D}d")
+        use symbi_discretize::CellFieldStage;
+        let stage = if is_euler {
+            CellFieldStage::Euler
         } else {
-            format!("rmhd_bcell_godunov_rk2{sfx}_{D}d")
+            CellFieldStage::Rk2
         };
+        let bname = stage.kernel_name(&sfx, D);
         let bscalars = scalars_for(&bname, &scalar);
         dispatch_named(
             sim,

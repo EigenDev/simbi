@@ -12,8 +12,7 @@ use super::{
     Coords, EdgeEmfBuilder, Geom, emit_gv, emit_rmhd_flux_gv, gen_edge_emf_variant,
     gen_imhd_bcell_from_bface, gen_imhd_c2p, gen_imhd_wave_speed_map,
     gen_imhd_wave_speeds_cell, gen_nmhd_c2p, gen_nmhd_wave_speed_map, gen_nmhd_wave_speeds_cell,
-    gen_rmhd_average_efield, gen_rmhd_bcell_from_bface, gen_rmhd_bcell_godunov_euler,
-    gen_rmhd_bcell_godunov_rk2, gen_rmhd_c2p, gen_rmhd_ct_curl_2d_sph,
+    gen_rmhd_average_efield, gen_rmhd_bcell_from_bface, gen_rmhd_bcell_godunov, gen_rmhd_c2p, gen_rmhd_ct_curl_2d_sph,
     gen_rmhd_ct_curl_cyl_rphi, gen_rmhd_ct_curl_cyl_rz, gen_rmhd_edge_emf,
     gen_rmhd_hllc_face_flux, gen_rmhd_hlld_face_flux, gen_rmhd_poynting,
     gen_rmhd_resistive_emf_cyl_rz, gen_rmhd_resistive_emf_ortho, gen_rmhd_save_efield,
@@ -59,8 +58,7 @@ pub(super) fn emit(out_dir: &str) {
         // index ABI (the 3d copy kernel OOBs on a 2d field — CUDA_ERROR_LAUNCH_FAILED).
         gen_rmhd_save_efield(out_dir, 2);
         gen_rmhd_average_efield(out_dir, 2);
-        gen_rmhd_bcell_godunov_euler(out_dir, g2.clone(), 2);
-        gen_rmhd_bcell_godunov_rk2(out_dir, g2.clone(), 2);
+        gen_rmhd_bcell_godunov(out_dir, &g2);
         gen_rmhd_bcell_from_bface(out_dir, 2);
         gen_imhd_bcell_from_bface(out_dir, 2);
         {
@@ -171,8 +169,7 @@ pub(super) fn emit(out_dir: &str) {
             gen_rmhd_ct_curl_cyl_rz(out_dir, dir, &cyl);
         }
         gen_rmhd_resistive_emf_cyl_rz(out_dir, &cyl);
-        gen_rmhd_bcell_godunov_euler(out_dir, cyl.clone(), 2);
-        gen_rmhd_bcell_godunov_rk2(out_dir, cyl.clone(), 2);
+        gen_rmhd_bcell_godunov(out_dir, &cyl);
         // RMHD regime physics: HLLE quartic flux (normal coord_n = axes[dir]) + CFL map +
         // gas godunov (cyl geo source). c2p / snapshot reused from above.
         gen_rmhd_wave_speed_map(out_dir, 2, cyl.clone());
@@ -271,8 +268,7 @@ pub(super) fn emit(out_dir: &str) {
         // physical face-area weights of the energy inner product); the chart enters only the CFL/energy
         // norm, leaving J untouched. so the ortho kernel is baked with the Cartesian in-plane metric (h = 1).
         gen_rmhd_resistive_emf_ortho(out_dir, Coords::Cartesian, "_sph", &sph);
-        gen_rmhd_bcell_godunov_euler(out_dir, sph.clone(), 2);
-        gen_rmhd_bcell_godunov_rk2(out_dir, sph.clone(), 2);
+        gen_rmhd_bcell_godunov(out_dir, &sph);
         gen_rmhd_wave_speed_map(out_dir, 2, sph.clone());
         RMHD.emit_stage(out_dir, &sph, Plain);
         // NMHD + IMHD spherical 2.5D: the CT stack (ct_curl_2d_sph, bcell predictor, edge EMF) is
@@ -309,8 +305,7 @@ pub(super) fn emit(out_dir: &str) {
         // metric-free J (see the spherical block): the cyl r-phi induction curl's (1/r) is absorbed
         // by the physical weights, so the resistive adjoint is the Cartesian difference curl.
         gen_rmhd_resistive_emf_ortho(out_dir, Coords::Cartesian, "_cyl_rphi", &cyl);
-        gen_rmhd_bcell_godunov_euler(out_dir, cyl.clone(), 2);
-        gen_rmhd_bcell_godunov_rk2(out_dir, cyl.clone(), 2);
+        gen_rmhd_bcell_godunov(out_dir, &cyl);
         // the flux is reused from cartesian (axes [0,1] = identity -> coord_n == dir -> bit-
         // identical; mhd_flux_suffix returns "" for r-phi). c2p / wave_speeds_cell / snapshot /
         // ghost / bcell_from_bface / save+avg-efield also reused. only wave-speed + gas godunov
@@ -337,8 +332,7 @@ pub(super) fn emit(out_dir: &str) {
         // the device bcell^n snapshot copy on a 1D field needs the 1d save kernel (no efield
         // save/avg in 1.5D — 0 edges — but the snapshot path still copies bcell on device).
         gen_rmhd_save_efield(out_dir, 1);
-        gen_rmhd_bcell_godunov_euler(out_dir, g1.clone(), 1);
-        gen_rmhd_bcell_godunov_rk2(out_dir, g1.clone(), 1);
+        gen_rmhd_bcell_godunov(out_dir, &g1);
         gen_rmhd_bcell_from_bface(out_dir, 1);
         gen_imhd_bcell_from_bface(out_dir, 1);
         {
@@ -391,8 +385,7 @@ pub(super) fn emit(out_dir: &str) {
     // =========================================================================
     for coords in [Coords::Spherical, Coords::Cylindrical] {
         let g1c = Geom::make(coords, 3, vec![0]);
-        gen_rmhd_bcell_godunov_euler(out_dir, g1c.clone(), 1);
-        gen_rmhd_bcell_godunov_rk2(out_dir, g1c.clone(), 1);
+        gen_rmhd_bcell_godunov(out_dir, &g1c);
         // RMHD (relativistic magnetar/pwn radial wind); the wave-speed map is the exact quartic
         // folded with the radial CFL width, the gas godunov the curvilinear geometric source.
         gen_rmhd_wave_speed_map(out_dir, 1, g1c.clone());

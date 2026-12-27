@@ -28,7 +28,7 @@ use symbi_discretize::{
     body_source_gv, geometric_momentum_source_probe_gv, geometry_probe_gv, godunov_mass_gv,
     godunov_stage_gv, inertial_momentum_probe_gv, iso_c2p_gv, iso_ghost_fill_gv,
     iso_wave_speed_map_gv, rhd_c2p_gv, rhd_wave_speed_map_gv, rmhd_average_efield_gv,
-    rmhd_bcell_from_bface_gv, rmhd_bcell_godunov_euler_gv, rmhd_bcell_godunov_rk2_gv, rmhd_c2p_gv,
+    rmhd_bcell_from_bface_gv, CellFieldStage, rmhd_c2p_gv,
     rmhd_ct_curl_2d_dir_gv, rmhd_ct_curl_3d_dir_gv, rmhd_edge_emf_gv, rmhd_ghost_fill_gv,
     rmhd_save_efield_gv, rmhd_wave_speed_map_gv, snapshot_gv,
 };
@@ -370,26 +370,17 @@ fn ct_kernels_lower() {
     // cell-B out-of-plane flux predictor (euler + rk2) on a 2D reduced plane (axes [0,1] -> the
     // predictor writes the single out-of-plane component); cartesian + spherical + cylindrical.
     for coords in [Coords::Cartesian, Coords::Spherical, Coords::Cylindrical] {
-        KernelRun::new(rmhd_bcell_godunov_euler_gv(
-            coords,
-            Spacetime::Minkowski,
-            &[Spacing::Uniform; 2],
-            2,
-            3,
-            &[0, 1],
-        ))
-        .grid([8, 8])
-        .assert_lowers();
-        KernelRun::new(rmhd_bcell_godunov_rk2_gv(
-            coords,
-            Spacetime::Minkowski,
-            &[Spacing::Uniform; 2],
-            2,
-            3,
-            &[0, 1],
-        ))
-        .grid([8, 8])
-        .assert_lowers();
+        for stage in [CellFieldStage::Euler, CellFieldStage::Rk2] {
+            KernelRun::new(stage.trace(
+                coords,
+                Spacetime::Minkowski,
+                &[Spacing::Uniform; 2],
+                3,
+                &[0, 1],
+            ))
+            .grid([8, 8])
+            .assert_lowers();
+        }
     }
     // edge-EMF save (out-of-place copy) + time-average (in-place).
     KernelRun::new(rmhd_save_efield_gv())

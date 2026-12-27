@@ -59,6 +59,12 @@ paths produce edge electric fields. [Curl](src/gv/ct_emf/curl.rs) updates
 the staggered face fields. [Cell field](src/gv/ct_emf/cell_field.rs) contains
 the face-to-cell interpolation and the RMHD energy transfer builder.
 
+[CellFieldStage](src/gv/godunov/induction.rs) evolves the magnetic
+components perpendicular to the grid. Choose `CellFieldStage::Euler`
+or `CellFieldStage::Rk2`, then call
+`trace(coords, spacetime, spacing, ncomp, axes)`. The axis map gives
+the grid dimension. Only the corrector reads the magnetic snapshot.
+
 ## Notes
 
 Kernel names encode their configuration. If you add a configuration option that

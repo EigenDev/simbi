@@ -9,64 +9,24 @@
 
 use super::{
     Coords, Geom, SweepAxis, emit_gv, mhd_geom_slug, rmhd_average_efield_gv,
-    rmhd_bcell_from_bface_gv, rmhd_bcell_godunov_euler_gv, rmhd_bcell_godunov_rk2_gv,
+    rmhd_bcell_from_bface_gv, CellFieldStage,
     rmhd_ct_curl_2d_sph_gv, rmhd_ct_curl_3d_dir_gv, rmhd_ct_curl_cyl_rphi_gv,
     rmhd_ct_curl_cyl_rz_gv, rmhd_ghost_fill_gv, rmhd_resistive_emf_cyl_rz_gv,
     rmhd_resistive_emf_ortho_gv, rmhd_save_efield_gv,
 };
 
-// the RMHD cell-B flux predictor (Euler + RK2): flux-evolve the out-of-plane (non-CT) cell B
-// components by the induction-flux divergence, in-place on their bc_{c} slots. the in-plane
-// components live on faces and are re-derived by bcell_from_bface, so the predictor leaves them
-// alone.
-pub(super) fn gen_rmhd_bcell_godunov_euler(out_dir: &str, geom: Geom, ndim: u8) {
-    // a fully-gridded chart (3D) carries all three B components on staggered faces, so there is no
-    // out-of-plane cell-centered component and the predictor is empty — skip it (godunov_stage elides
-    // the dispatch at D == DOF).
-    if (0..3).all(|c| geom.axes.contains(&c)) {
+// a fully gridded chart evolves all three components on staggered faces.
+pub(super) fn gen_rmhd_bcell_godunov(out_dir: &str, geom: &Geom) {
+    if (0..3).all(|cc| geom.axes.contains(&cc)) {
         return;
     }
-    // the face positions in the divergence measure depend on the spacing map + the spacetime
-    // (covariant measure), so those slugs ride the name (empty for uniform/flat — the existing
-    // names are unchanged).
-    let geo_slug = mhd_geom_slug(&geom); // MHD slug '_sph' for both flat and GR (swirl stays DOF=3 via the macro)
-    let name = format!(
-        "rmhd_bcell_godunov_euler{}{}_{ndim}d",
-        geo_slug,
-        geom.spacetime_suffix()
-    );
-    // ncomp = 3 (B is always a 3-vector); flux-divergence over ndim spatial directions.
-    let program = rmhd_bcell_godunov_euler_gv(
-        geom.coords,
-        geom.spacetime,
-        &geom.spacing,
-        ndim as usize,
-        3,
-        &geom.axes,
-    );
-    emit_gv(out_dir, &name, ndim, &program);
-}
-
-pub(super) fn gen_rmhd_bcell_godunov_rk2(out_dir: &str, geom: Geom, ndim: u8) {
-    // no out-of-plane component on a fully-gridded chart -> empty predictor; skip (see the euler gen).
-    if (0..3).all(|c| geom.axes.contains(&c)) {
-        return;
+    let suffix = format!("{}{}", mhd_geom_slug(geom), geom.spacetime_suffix());
+    let ndim = geom.axes.len();
+    for stage in [CellFieldStage::Euler, CellFieldStage::Rk2] {
+        let name = stage.kernel_name(&suffix, ndim);
+        let program = stage.trace(geom.coords, geom.spacetime, &geom.spacing, 3, &geom.axes);
+        emit_gv(out_dir, &name, ndim as u8, &program);
     }
-    let geo_slug = mhd_geom_slug(&geom); // MHD slug '_sph' for both flat and GR (swirl stays DOF=3 via the macro)
-    let name = format!(
-        "rmhd_bcell_godunov_rk2{}{}_{ndim}d",
-        geo_slug,
-        geom.spacetime_suffix()
-    );
-    let program = rmhd_bcell_godunov_rk2_gv(
-        geom.coords,
-        geom.spacetime,
-        &geom.spacing,
-        ndim as usize,
-        3,
-        &geom.axes,
-    );
-    emit_gv(out_dir, &name, ndim, &program);
 }
 
 // the RMHD 3D constrained-transport curl B-update along one face axis `dir`
