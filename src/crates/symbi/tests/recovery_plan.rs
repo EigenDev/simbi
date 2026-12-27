@@ -256,3 +256,162 @@ fn dispatch_count_and_refusal_follow_the_active_plan() {
     }
     eprintln!("recovery launches {expected}, separate 2, hierarchy {planned} vs {baseline}");
 }
+
+#[test]
+fn dye_uses_the_corrected_mass_flux() {
+    use std::ops::ControlFlow;
+    use symbi::prelude::Solver;
+
+    let step = |choice, raise, method, stage| {
+        let mut sim = line([32, 24], 1.4, true);
+        sim.timestepping = method;
+        for cell in sim.geom.allocated.iter() {
+            let den = *sim.fields.cons.den.view().at(cell);
+            sim.fields
+                .cons
+                .chi_field()
+                .unwrap()
+                .view_mut()
+                .set(cell, 0.5 * den);
+        }
+        let gas = prepared(&sim, 1.4, choice)
+            .with_solver(Solver::Hllc)
+            .unwrap();
+        let contact = [15, 6];
+        if raise {
+            *sim.workspace.troubled_once.lock().unwrap() = Some((0, stage, contact, false));
+        }
+        let mut grid = Hierarchy::single(sim, gas);
+        let result = grid
+            .evolve_with_callback(1.0, 1, |g| {
+                if g.levels[0].state.iteration == 1 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .unwrap();
+        assert!(grid.crash.is_none());
+        let state = &grid.levels[0].state;
+        assert_eq!(state.iteration, 1);
+        assert_eq!(
+            result.guards.troubled_cells.total,
+            if raise { 1 } else { 0 }
+        );
+        assert_eq!(result.guards.frozen_cells.total, 0);
+        assert!(
+            state
+                .workspace
+                .rejection_evidence
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        let dye = state.fields.cons.chi_field().unwrap().view();
+        for cell in state.geom.interior.iter() {
+            assert_eq!(*dye.at(cell), 0.5 * *state.fields.cons.den.view().at(cell));
+        }
+        let flux = &state.fields.flux[0];
+        assert_eq!(
+            *flux.chi_field().unwrap().view().at([16, 6]),
+            0.5 * *flux.den.view().at([16, 6])
+        );
+        (state.time, *dye.at(contact), bits(state))
+    };
+    for (method, stage) in [
+        (Timestepping::Euler, 0),
+        (Timestepping::Rk2, 0),
+        (Timestepping::Rk2, 1),
+    ] {
+        let clean = step(Choice::Separate, false, method, stage);
+        let corrected = step(Choice::Separate, true, method, stage);
+        assert_eq!(clean.0, corrected.0);
+        assert_ne!(
+            clean.1, corrected.1,
+            "the correction left the contact unchanged"
+        );
+        assert_eq!(step(Choice::Fused, true, method, stage), corrected);
+    }
+}
+
+#[test]
+fn isothermal_correction_reselects_the_donor_when_the_flux_reverses() {
+    use std::ops::ControlFlow;
+    use symbi::prelude::IsoSubstrateKernelSet;
+    use symbi_hydro::eos::Isothermal;
+    use symbi_hydro::isothermal::IsoNewtonian;
+    use symbi_hydro::state::PrimG;
+
+    type Iso = SimState<IsoNewtonian, 1, Cartesian, Isothermal<f64>, CpuSpace, HostMemory>;
+    let step = |raise| {
+        let sim = Iso::build(IsoNewtonian, Isothermal { cs: 1.0 }, Cartesian)
+            .timestepping(Timestepping::Euler)
+            .cells([32])
+            .spacing([1.0 / 32.0])
+            .origin([0.0])
+            .boundaries(Boundaries::uniform(BoundaryType::Outflow))
+            .allocate()
+            .unwrap()
+            .set_initial(|[xx]| {
+                PrimG::isothermal(Density(1.0 + xx * xx), Tensor::new([1.0 / 128.0]))
+            })
+            .build()
+            .with_passive_scalar()
+            .unwrap();
+        let gas = IsoSubstrateKernelSet::<HostMemory, f64, 1>::new(1.0, 0.4, &sim.geom.allocated);
+        for cell in sim.geom.allocated.iter() {
+            let fraction = if cell[0] < 16 { 0.25 } else { 0.75 };
+            let den = *sim.fields.cons.den.view().at(cell);
+            sim.fields
+                .cons
+                .chi_field()
+                .unwrap()
+                .view_mut()
+                .set(cell, den * fraction);
+        }
+        if raise {
+            *sim.workspace.troubled_once.lock().unwrap() = Some((0, 0, [15], false));
+        }
+        let mut grid = Hierarchy::single(sim, gas);
+        let result = grid
+            .evolve_with_callback(1.0, 1, |g| {
+                if g.levels[0].state.iteration == 1 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .unwrap();
+        assert!(grid.crash.is_none());
+        let state = &grid.levels[0].state;
+        assert_eq!(state.iteration, 1);
+        assert_eq!(
+            result.guards.troubled_cells.total,
+            if raise { 1 } else { 0 }
+        );
+        assert_eq!(result.guards.frozen_cells.total, 0);
+        assert!(
+            state
+                .workspace
+                .rejection_evidence
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        let face = &state.fields.flux[0];
+        (
+            state.time,
+            *face.den.view().at([16]),
+            *face.chi_field().unwrap().view().at([16]),
+        )
+    };
+    let clean = step(false);
+    let corrected = step(true);
+    assert_eq!(clean.0, corrected.0);
+    assert!(
+        clean.1 > 0.0 && corrected.1 < 0.0,
+        "expected opposite donors: {clean:?}, {corrected:?}"
+    );
+    assert_eq!(clean.2, clean.1 * 0.25);
+    assert_eq!(corrected.2, corrected.1 * 0.75);
+}

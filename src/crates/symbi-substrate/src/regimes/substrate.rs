@@ -751,7 +751,11 @@ impl<Mem: MemorySpace + Sync, Sc: Scalar + OrderedNumeric, const D: usize, const
                 )
             },
             || self.c2p(sim),
-            || self.godunov_stage(sim, dt, a0, ac),
+            || {
+                // the spliced mass flux selects the donor from the restored stage primitives.
+                self.chi_flux(sim);
+                self.godunov_stage(sim, dt, a0, ac);
+            },
             || self.source_apply(sim, ac * dt),
             || {
                 if sim.immersed.is_some() {

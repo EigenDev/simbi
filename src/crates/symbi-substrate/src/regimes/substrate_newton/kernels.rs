@@ -597,7 +597,11 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
                 self.stage_read().outward_walls(sim, dir);
             },
             || self.c2p(sim),
-            || self.godunov_stage(sim, dt, a0, ac),
+            || {
+                // the spliced mass flux selects the donor from the restored stage primitives.
+                self.chi_flux(sim);
+                self.godunov_stage(sim, dt, a0, ac);
+            },
             || self.source_apply(sim, ac * dt),
             || {
                 if sim.immersed.is_some() {
