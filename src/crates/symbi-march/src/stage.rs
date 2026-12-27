@@ -9,6 +9,7 @@
 //  for phase in schedule.phases { /* dispatch the operator */ }
 // =============================================================================
 
+mod graph;
 mod span;
 pub use span::{StageExit, StageSpan, Schedule};
 
@@ -39,11 +40,11 @@ impl FieldSet {
     pub const fn or(self, o: Self) -> Self {
         FieldSet(self.0 | o.0)
     }
-    pub fn contains(self, need: Self) -> bool {
+    pub const fn contains(self, need: Self) -> bool {
         self.0 & need.0 == need.0
     }
     /// whether the two sets share a field
-    pub fn meets(self, other: Self) -> bool {
+    pub const fn meets(self, other: Self) -> bool {
         self.0 & other.0 != 0
     }
     /// the fields of the set by name
@@ -139,6 +140,7 @@ impl Gate {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Phase {
     pub name: &'static str,
     pub kind: PhaseKind,
@@ -147,163 +149,97 @@ pub struct Phase {
     pub gate: Gate,
 }
 
-/// the canonical stage order shared by every driver.
-pub const STAGE_PIPELINE: &[Phase] = &PHASES;
+/// the same operator contracts drive the fold and the operand checks.
+pub const STAGE_PIPELINE: &[Phase] = &graph::schedule(operators(false));
+pub const POYNTING_PIPELINE: &[Phase] = &graph::schedule(operators(true));
 
-/// the CT solve consumes the Riemann data and rewrites face energy
-/// from the same edge field that enters the curl. a first-order correction
-/// repeats the transfer on the spliced faces and edges.
-pub const POYNTING_PIPELINE: &[Phase] = &{
-    let mut phases = PHASES;
-    let mut ii = 0;
-    while ii < phases.len() {
-        let phase = &mut phases[ii];
-        match phase.kind {
-            PhaseKind::Flux => phase.writes = phase.writes.or(FieldSet::RIEMANN_FACE),
-            PhaseKind::Efield => {
-                phase.reads = phase.reads.or(FieldSet::RIEMANN_FACE);
-                phase.writes = phase.writes.or(FieldSet::FLUX);
-            }
-            PhaseKind::Fofc => {
-                phase.reads = phase.reads.or(FieldSet::RIEMANN_FACE).or(FieldSet::EMF).or(FieldSet::FLUX);
-                phase.writes = phase.writes.or(FieldSet::EMF).or(FieldSet::MAG).or(FieldSet::RIEMANN_FACE);
-            }
-            _ => {}
-        }
-        ii += 1;
+/// each access names its incoming version. a disabled writer passes the
+/// previous value along the chain. CT energy transport makes the edge
+/// solve the last writer of the face flux before the gas update.
+const fn operators(transfer: bool) -> [graph::Operator; graph::N] {
+    use FieldSet as F;
+    use Gate::{AdditiveSource, Always, Bodies, PassiveScalar, StageInputConsumer};
+    use PhaseKind::*;
+    use graph::{Operator as Op, Origin::{After, Entry}};
+
+    let mut fan = Op::new(Flux, "flux", Always)
+        .read(Entry, F::PRIM.or(F::MAG))
+        .read(After(WaveSpeeds), F::WAVE_SPEEDS)
+        .write(Entry, F::FLUX);
+    let mut edge = Op::new(Efield, "efield", Always)
+        .read(Entry, F::PRIM.or(F::MAG))
+        .read(After(WaveSpeeds), F::WAVE_SPEEDS)
+        .read(After(Flux), F::FLUX)
+        .write(Entry, F::EMF);
+    let transport = if transfer {
+        fan = fan.write(Entry, F::RIEMANN_FACE);
+        edge = edge.read(After(Flux), F::RIEMANN_FACE).write(After(Flux), F::FLUX);
+        After(Efield)
+    } else {
+        After(Flux)
+    };
+    // the correction splices first-order faces into the troubled region.
+    // a CT redo repeats the energy transfer using the corrected edges.
+    let mut correction = Op::new(Fofc, "fofc", Gate::Fofc)
+        .read(After(SnapshotStage), F::USTAGE)
+        .read(After(C2p), F::STATUS)
+        .update(After(C2p), F::PRIM)
+        .update(After(BodySource), F::CONS)
+        .write(transport, F::FLUX);
+    if transfer {
+        correction = correction
+            .read(transport, F::FLUX)
+            .update(After(Flux), F::RIEMANN_FACE)
+            .update(After(AxisEmf), F::EMF)
+            .write(After(StageCurl), F::MAG);
     }
-    phases
-};
 
-const PHASES: [Phase; 14] = [
-    Phase {
-        name: "snapshot_stage",
-        kind: PhaseKind::SnapshotStage,
-        reads: FieldSet::CONS,
-        writes: FieldSet::USTAGE,
-        gate: Gate::StageInputConsumer,
-    },
-    Phase {
-        name: "wave_speeds",
-        kind: PhaseKind::WaveSpeeds,
-        reads: FieldSet::PRIM.or(FieldSet::MAG),
-        // on a store whose kernel set runs a speed pass (`KernelSet::runs_speed_pass`)
-        writes: FieldSet::WAVE_SPEEDS,
-        gate: Gate::Always,
-    },
-    Phase {
-        name: "flux",
-        kind: PhaseKind::Flux,
-        // the primitives and the magnetic field the stage opens with, and the wave speeds where
-        // the solver's fan reads them; a kernel set's declaration names which it consumes
-        reads: FieldSet::PRIM.or(FieldSet::MAG).or(FieldSet::WAVE_SPEEDS),
-        writes: FieldSet::FLUX,
-        gate: Gate::Always,
-    },
-    Phase {
-        name: "efield",
-        kind: PhaseKind::Efield,
-        // the ideal edge electric field from the induction fluxes and the stage's state, its
-        // upwind coefficients from the wave speeds where the method reads them
-        reads: FieldSet::FLUX.or(FieldSet::PRIM).or(FieldSet::MAG).or(FieldSet::WAVE_SPEEDS),
-        writes: FieldSet::EMF,
-        gate: Gate::Always,
-    },
-    Phase {
-        name: "godunov_stage",
-        kind: PhaseKind::Godunov,
-        // the shu-osher update a0*u_n + ac*fe(cons): the step-entry snapshot, the stage's own
-        // conserved state, the face fluxes, and the primitives a geometric source reads
-        reads: FieldSet::CONS.or(FieldSet::FLUX).or(FieldSet::UN).or(FieldSet::PRIM),
-        writes: FieldSet::CONS,
-        gate: Gate::Always,
-    },
-    // the constrained-transport update in three phases: the stage's complete edge EMF, the
-    // edges on a coordinate axis reconciled to one value per ring, then the curl. a driver
-    // holding a ring over several tiles folds the stage apart at the reconciliation and
-    // reconciles across its tiles in between.
-    Phase {
-        name: "stage_emf",
-        kind: PhaseKind::StageEmf,
-        // the resistive current from the live faces, added to the ideal field in place
-        reads: FieldSet::CONS.or(FieldSet::EMF).or(FieldSet::MAG),
-        writes: FieldSet::EMF,
-        gate: Gate::Always,
-    },
-    Phase {
-        name: "axis_emf",
-        kind: PhaseKind::AxisEmf,
-        // on a store holding edges on a coordinate axis
-        reads: FieldSet::EMF,
-        writes: FieldSet::EMF,
-        gate: Gate::Always,
-    },
-    Phase {
-        name: "stage_curl",
-        kind: PhaseKind::StageCurl,
-        // the faces from the curl of the edge field, the cell field from the faces, and the
-        // energy carrying the cell field's magnetic part
-        reads: FieldSet::CONS.or(FieldSet::EMF).or(FieldSet::MAG),
-        writes: FieldSet::MAG.or(FieldSet::CONS),
-        gate: Gate::Always,
-    },
-    Phase {
-        name: "source_apply",
-        kind: PhaseKind::SourceApply,
-        reads: FieldSet::USTAGE,
-        writes: FieldSet::CONS,
-        gate: Gate::AdditiveSource,
-    },
-    Phase {
-        name: "body_source",
-        kind: PhaseKind::BodySource,
-        // ustage because the body contribution is evaluated at the stage input, the state this
-        // stage's flux divergence was also evaluated at, and applied to the advanced cons. an
-        // explicit scheme sums the flux and every source over one state; evaluating a complete
-        // source operator on an already-advanced state composes them sequentially instead, which
-        // is first order in dt at any Runge-Kutta order. flux because a static potential's energy
-        // work on an axisymmetric plane reads this stage's face mass flux.
-        reads: FieldSet::CONS.or(FieldSet::PRIM).or(FieldSet::USTAGE).or(FieldSet::FLUX),
-        writes: FieldSet::CONS,
-        gate: Gate::Bodies,
-    },
-    Phase {
-        name: "c2p",
-        kind: PhaseKind::C2p,
-        reads: FieldSet::CONS,
-        writes: FieldSet::PRIM.or(FieldSet::STATUS),
-        gate: Gate::Always,
-    },
-    // first-order flux correction: redo any zone whose high-order c2p went
-    // unphysical with a first-order update from the stage input; host-gated
-    // internally on the failure reduction.
-    Phase {
-        name: "fofc",
-        kind: PhaseKind::Fofc,
-        // the correction's decision reads the status the recovery left
-        reads: FieldSet::CONS.or(FieldSet::PRIM).or(FieldSet::USTAGE).or(FieldSet::STATUS),
-        // the redo splices the first-order fluxes into the troubled cells' faces and rewrites
-        // those cells' conserved and primitive state
-        writes: FieldSet::PRIM.or(FieldSet::CONS).or(FieldSet::FLUX),
-        gate: Gate::Fofc,
-    },
-    // the dye rides after fofc: it consumes the (possibly spliced) mass flux
-    // and divides by the stage-final density.
-    Phase {
-        name: "chi_update",
-        kind: PhaseKind::ChiUpdate,
-        reads: FieldSet::CONS.or(FieldSet::FLUX).or(FieldSet::PRIM),
-        writes: FieldSet::CONS.or(FieldSet::PRIM),
-        gate: Gate::PassiveScalar,
-    },
-    Phase {
-        name: "ghost_fill",
-        kind: PhaseKind::GhostFill,
-        reads: FieldSet::PRIM,
-        writes: FieldSet::PRIM,
-        gate: Gate::Always,
-    },
-];
+    [
+        Op::new(SnapshotStage, "snapshot_stage", StageInputConsumer)
+            .read(Entry, F::CONS)
+            .write(Entry, F::USTAGE),
+        Op::new(WaveSpeeds, "wave_speeds", Always)
+            .read(Entry, F::PRIM.or(F::MAG))
+            .write(Entry, F::WAVE_SPEEDS),
+        fan,
+        edge,
+        Op::new(Godunov, "godunov_stage", Always)
+            .read(Entry, F::UN.or(F::PRIM))
+            .read(transport, F::FLUX)
+            .update(Entry, F::CONS),
+        // the axis collective reconciles the complete edge field before the curl.
+        Op::new(StageEmf, "stage_emf", Always)
+            .read(Entry, F::MAG)
+            .read(After(Godunov), F::CONS)
+            .update(After(Efield), F::EMF),
+        Op::new(AxisEmf, "axis_emf", Always)
+            .update(After(StageEmf), F::EMF),
+        Op::new(StageCurl, "stage_curl", Always)
+            .read(After(AxisEmf), F::EMF)
+            .update(Entry, F::MAG)
+            .update(After(Godunov), F::CONS),
+        // both sources evaluate the same stage snapshot. the body work
+        // also uses the transported face mass and the advanced gas state.
+        Op::new(SourceApply, "source_apply", AdditiveSource)
+            .read(After(SnapshotStage), F::USTAGE)
+            .write(After(StageCurl), F::CONS),
+        Op::new(BodySource, "body_source", Bodies)
+            .read(Entry, F::PRIM)
+            .read(After(SnapshotStage), F::USTAGE)
+            .read(transport, F::FLUX)
+            .update(After(SourceApply), F::CONS),
+        Op::new(C2p, "c2p", Always)
+            .read(After(BodySource), F::CONS)
+            .write(Entry, F::PRIM.or(F::STATUS)),
+        correction,
+        // the dye uses the accepted mass flux and final density.
+        Op::new(ChiUpdate, "chi_update", PassiveScalar)
+            .read(After(Fofc), F::FLUX)
+            .update(After(Fofc), F::CONS.or(F::PRIM)),
+        Op::new(GhostFill, "ghost_fill", Always)
+            .update(After(ChiUpdate), F::PRIM),
+    ]
+}
 
 /// whether a face flux that consumes the stage's opening state alone may run ahead of the span
 /// that opens a stage: every phase the pipeline places before it leaves the primitives and the
