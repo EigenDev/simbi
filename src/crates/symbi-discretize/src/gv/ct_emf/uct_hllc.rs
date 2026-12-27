@@ -7,12 +7,13 @@
 //   use crate::gv::nmhd_edge_emf_uct_hllc_gv;
 // =============================================================================
 
+use crate::constrained_transport::emf::{UctDir, uct_master_emf, weighted_average};
 use symbi_algebra::algebra::Numeric;
 use symbi_carrier::Scalar;
 
 use super::super::{Gv, gv_field_at, gv_register_field};
-use super::reconstruction::{recon_face_to_edge, uct_master_emf};
-use super::{UctDir, uct_hllc_coeffs, weighted_average};
+use super::reconstruction::recon_face_to_edge;
+use super::uct_hllc_coeffs;
 use symbi_ir::{
     CtCellCt, CtEdgeCt, CtFaceCt, CtWireName, KernelProgram, KernelWrite, PlaneComp, Transverse,
     trace_kernel,
@@ -242,7 +243,7 @@ pub fn nmhd_edge_emf_uct_hllc_gv(ndim: usize, g1: usize, g2: usize) -> KernelPro
             g2,
             1.0,
         );
-        let emf = uct_master_emf(&ux, &uy, vbar_x, vbar_y, by_e, by_w, bx_n, bx_s);
+        let emf = uct_master_emf([ux, uy], [vbar_x, vbar_y], [bx_s, bx_n], [by_w, by_e]);
         vec![KernelWrite::new(
             CtWireName::Emf.render(),
             CtEdgeCt::Emf,

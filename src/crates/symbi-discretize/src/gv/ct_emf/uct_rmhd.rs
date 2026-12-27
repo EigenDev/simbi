@@ -15,7 +15,8 @@ use super::super::{
     gv_register_field, hlld_rmhd,
 };
 use super::reconstruction::{edge_corner_offsets, recon_cell_to_face, recon_face_to_edge};
-use super::{EmfFace, WaveSumChart, corner_advection, hlld_wave_sum_terms, uct_hll_coeffs};
+use super::{EmfFace, WaveSumChart, corner_advection};
+use crate::constrained_transport::emf::{hlld_wave_sum_terms, uct_hll_coeffs};
 use symbi_algebra::{FaceNormal, Normalized};
 use symbi_hydro::quantity::{Density, Pressure};
 use symbi_ir::{
@@ -223,15 +224,8 @@ pub(super) fn rmhd_edge_emf_uct_hlld_impl(
             let (a0, a1) = (st.alf[0] - vf, st.alf[1] - vf);
             let phi_hlld = half
                 * hlld_wave_sum_terms(
-                    l0.abs(),
-                    a0.abs(),
-                    a1.abs(),
-                    l1.abs(),
-                    bt_l,
-                    st.bstar[0][t],
-                    st.bc[t],
-                    st.bstar[1][t],
-                    bt_r,
+                    [l0.abs(), a0.abs(), a1.abs(), l1.abs()],
+                    [bt_l, st.bstar[0][t], st.bc[t], st.bstar[1][t], bt_r],
                 );
             let ap = zero_g.max(l1);
             let am = zero_g.max(zero_g - l0);

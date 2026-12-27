@@ -7,13 +7,14 @@
 //   use crate::gv::nmhd_edge_emf_uct_hlld_gv;
 // =============================================================================
 
+use crate::constrained_transport::emf::{UctDir, uct_master_emf, weighted_average};
 use symbi_algebra::algebra::Numeric;
 
 use super::super::{Gv, PrimG, Tensor, gv_field_at, gv_register_field};
 use super::reconstruction::{
-    edge_corner_offsets, recon_cell_to_face, recon_face_to_edge, uct_master_emf,
+    edge_corner_offsets, recon_cell_to_face, recon_face_to_edge,
 };
-use super::{UctDir, UctHlldFan, weighted_average};
+use super::UctHlldFan;
 use symbi_algebra::{FaceNormal, Normalized};
 use symbi_hydro::energy::{Adiabatic, IsoModel};
 use symbi_hydro::mhd_state::MhdPrimG;
@@ -198,7 +199,7 @@ fn newtonian_edge_emf_uct_hlld_impl<E: UctHlldFan>(
             dr: drw.max(dre),
         };
         // master composition (eq:emf2D), identical to UCT-HLL.
-        let emf = uct_master_emf(&ux, &uy, vbar_x, vbar_y, by_e, by_w, bx_n, bx_s);
+        let emf = uct_master_emf([ux, uy], [vbar_x, vbar_y], [bx_s, bx_n], [by_w, by_e]);
         vec![KernelWrite::new(
             CtWireName::Emf.render(),
             CtEdgeCt::Emf,

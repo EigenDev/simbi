@@ -8,6 +8,8 @@
 //   let edges = Face { normal: Axis::Z, at: [0; 3] }.boundary();
 // =============================================================================
 
+pub(crate) mod emf;
+
 use Axis::*;
 pub use symbi_algebra::domain::Axis;
 use symbi_carrier::Scalar;

@@ -37,6 +37,7 @@ pub use resistive::{
     rmhd_resistive_emf_2d_gv, rmhd_resistive_emf_3d_dir_gv, rmhd_resistive_emf_cyl_rz_gv,
     rmhd_resistive_emf_ortho_gv,
 };
+use crate::constrained_transport::emf::{UctDir, hlld_wave_sum_terms, ideal_component};
 use symbi_algebra::algebra::Numeric;
 use symbi_carrier::Scalar;
 pub use uct_gr::{rmhd_edge_emf_uct_hlld_gr_3d_gv, rmhd_edge_emf_uct_hlld_gr_gv};
@@ -139,41 +140,6 @@ fn gr_plane_pos<'t>(coords: Coords, axes: &[usize], p0: Gv<'t>, p1: Gv<'t>) -> T
     }))
 }
 
-/// the per-direction UCT flux/diffusion coefficients at the edge — the (a^L, a^R, d^L, d^R) of the
-/// master formula (mignone & del zanna 2020, Eq. 30). `al`/`ar` are the advective flux weights of the
-/// upwind/downwind states (a^L + a^R = 1); `dl`/`dr` the dissipative diffusion coefficients (equal
-/// for HLL/HLLC's symmetric advection, distinct for HLLD). this struct is the only solver-specific
-/// piece: HLL fills it from the fast speeds (regime-generic); HLLC/HLLD swap it for the
-/// contact/alfven-aware coefficients (Eq. 38 / 44), and one master EMF kernel consumes either.
-struct UctDir<'t> {
-    al: Gv<'t>,
-    ar: Gv<'t>,
-    dl: Gv<'t>,
-    dr: Gv<'t>,
-}
-
-fn weighted_average<'t>(ap: Gv<'t>, vp: Gv<'t>, am: Gv<'t>, vm: Gv<'t>) -> Gv<'t> {
-    let sum = ap + am;
-    let nonzero = sum.cmp_gt(Gv::ZERO);
-    let divisor = Gv::select(nonzero, sum, Gv::ONE);
-    Gv::select(nonzero, (ap * vp + am * vm) / divisor, Gv::ZERO)
-}
-
-/// HLL coefficients (Eq. 32) from the edge signal speeds `ap = max(0, lambda_max)`,
-/// `am = max(0, -lambda_min)`: a^L = ap/(ap+am), a^R = am/(ap+am), d^L = d^R = ap*am/(ap+am).
-fn uct_hll_coeffs<'t>(ap: Gv<'t>, am: Gv<'t>) -> UctDir<'t> {
-    let sum = ap + am;
-    let nonzero = sum.cmp_gt(Gv::ZERO);
-    let divisor = Gv::select(nonzero, sum, Gv::ONE);
-    let d = Gv::select(nonzero, ap * am / divisor, Gv::ZERO);
-    UctDir {
-        al: Gv::select(nonzero, ap / divisor, Gv::from_f64(0.5)),
-        ar: Gv::select(nonzero, am / divisor, Gv::from_f64(0.5)),
-        dl: d,
-        dr: d,
-    }
-}
-
 /// HLLC coefficients (Eq. 37-38). the three-wave fan (two fast `ll<=0<=lr` + the contact `lstar`)
 /// gives a^L = a^R = 1/2 and the contact-aware diffusion
 ///   chi^s = -(vx^s - lambda^s)/(lambda^s - lstar),   d^s = ((|lstar|-|lambda^s|)/2) chi^s + |lambda^s|/2
@@ -186,7 +152,7 @@ fn uct_hllc_coeffs<'t>(
     lstar: Gv<'t>,
     vxl: Gv<'t>,
     vxr: Gv<'t>,
-) -> UctDir<'t> {
+) -> UctDir<Gv<'t>> {
     let half = Gv::from_f64(0.5);
     let speed_scale = ll
         .abs()
@@ -255,35 +221,9 @@ fn corner_advection<'t>(
         };
         let vx = velocity(keys[0], PlaneComp::P1);
         let vy = velocity(keys[1], PlaneComp::P2);
-        (wx[ii] * wy[jj]) * (vy * bx[jj] - vx * by[ii])
+        (wx[ii] * wy[jj]) * ideal_component([vx, vy], [bx[jj], by[ii]])
     };
     (quadrant(&sw, 0, 0) + quadrant(&se, 1, 0)) + (quadrant(&nw, 0, 1) + quadrant(&ne, 1, 1))
-}
-
-/// the UN-halved HLLD wave-sum dissipation for one transverse B component across the 4-wave fan
-/// (M&DZ Eq. 39): `sum_k |wave speed_k| * (jump across wave k)`. the dissipation-sign pairing is the
-/// load-bearing invariant — the wave-sum analog of the upwind pairing: the left staggered endpoint
-/// `bt_l` is diffused by the left fast wave `alam_l` (it enters as `- alam_l * bt_l`), the right
-/// endpoint `bt_r` by the right fast wave `alam_r` (`+ alam_r * bt_r`); the star / central states
-/// telescope. mispairing an endpoint with the opposite fast wave flips the dissipation sign
-/// (anti-diffusion — the invisible-subsonically failure history). the 1/2 is applied by the caller
-/// (kept out here so the pairing coefficients stay integral for the symbolic proof). the speeds are
-/// the absolute (>= 0) fan speeds; the states are the reconstructed transverse-field values.
-pub(crate) fn hlld_wave_sum_terms<'t>(
-    alam_l: Gv<'t>,
-    aalf_l: Gv<'t>,
-    aalf_r: Gv<'t>,
-    alam_r: Gv<'t>,
-    bt_l: Gv<'t>,
-    bstar_l: Gv<'t>,
-    bc: Gv<'t>,
-    bstar_r: Gv<'t>,
-    bt_r: Gv<'t>,
-) -> Gv<'t> {
-    alam_l * (bstar_l - bt_l)
-        + aalf_l * (bc - bstar_l)
-        + aalf_r * (bstar_r - bc)
-        + alam_r * (bt_r - bstar_r)
 }
 
 /// proof entry point for the HLLD wave-sum dissipation-sign pairing. traces `hlld_wave_sum_terms`
@@ -306,15 +246,12 @@ pub fn hlld_wave_sum_proof_kernel(swap: bool) -> KernelProgram {
         let bc = cx.param("bc");
         let bstar_r = cx.param("bstar_r");
         let bt_r = cx.param("bt_r");
-        let phi = if swap {
-            hlld_wave_sum_terms(
-                alam_r, aalf_l, aalf_r, alam_l, bt_l, bstar_l, bc, bstar_r, bt_r,
-            )
+        let speeds = if swap {
+            [alam_r, aalf_l, aalf_r, alam_l]
         } else {
-            hlld_wave_sum_terms(
-                alam_l, aalf_l, aalf_r, alam_r, bt_l, bstar_l, bc, bstar_r, bt_r,
-            )
+            [alam_l, aalf_l, aalf_r, alam_r]
         };
+        let phi = hlld_wave_sum_terms(speeds, [bt_l, bstar_l, bc, bstar_r, bt_r]);
         vec![KernelWrite::new("phi", "phi", phi.node())]
     })
 }

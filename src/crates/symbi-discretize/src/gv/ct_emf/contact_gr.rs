@@ -12,7 +12,7 @@ use symbi_algebra::algebra::Numeric;
 use super::super::{
     Coords, Gv, Spacetime, Spacing, Tensor, gv_axis_face_at, gv_field_at, gv_register_field,
 };
-use super::contact::ct_contact_emf_gv;
+use crate::constrained_transport::emf::{contact_emf, densitized_emf};
 use super::{gr_adm_at, gr_ct_plane, gr_plane_pos};
 use symbi_ir::{
     CtCellCt, CtEdgeCt, CtFaceCt, CtWireName, KernelProgram, KernelWrite, PlaneComp, Transverse,
@@ -87,7 +87,7 @@ pub fn rmhd_edge_emf_gr_gv(
             let vp2 = gv_field_at(cx, "edge_vp2", CtCellCt::Vel(PlaneComp::P2), ndim, o);
             let bp1 = gv_field_at(cx, "edge_bp1", CtCellCt::BCell(PlaneComp::P1), ndim, o);
             let bp2 = gv_field_at(cx, "edge_bp2", CtCellCt::BCell(PlaneComp::P2), ndim, o);
-            sqrtg * ((alpha * vp2 - beta_p2) * bp1 - (alpha * vp1 - beta_p1) * bp2)
+            densitized_emf(alpha, [beta_p1, beta_p2], sqrtg, [vp1, vp2], [bp1, bp2])
         };
         let ene = cell(&zero);
         let enw = cell(&cm(&[g1]));
@@ -168,7 +168,7 @@ pub fn rmhd_edge_emf_gr_gv(
             ndim,
             &cm(&[g1]),
         );
-        let emf = ct_contact_emf_gv(
+        let emf = contact_emf(
             [en, es, ee, ew],
             [ene, enw, ese, esw],
             [fnf, fs, fe, fw],
@@ -242,7 +242,7 @@ pub fn rmhd_edge_emf_gr_3d_gv(
             let vp2 = gv_field_at(cx, "edge_vp2", CtCellCt::Vel(PlaneComp::P2), ndim, o);
             let bp1 = gv_field_at(cx, "edge_bp1", CtCellCt::BCell(PlaneComp::P1), ndim, o);
             let bp2 = gv_field_at(cx, "edge_bp2", CtCellCt::BCell(PlaneComp::P2), ndim, o);
-            sqrtg * ((alpha * vp2 - beta_p2) * bp1 - (alpha * vp1 - beta_p1) * bp2)
+            densitized_emf(alpha, [beta_p1, beta_p2], sqrtg, [vp1, vp2], [bp1, bp2])
         };
         let ene = cell(&zero);
         let enw = cell(&cm(&[g1]));
@@ -315,7 +315,7 @@ pub fn rmhd_edge_emf_gr_3d_gv(
             ndim,
             &cm(&[g1]),
         );
-        let emf = ct_contact_emf_gv(
+        let emf = contact_emf(
             [en, es, ee, ew],
             [ene, enw, ese, esw],
             [fnf, fs, fe, fw],

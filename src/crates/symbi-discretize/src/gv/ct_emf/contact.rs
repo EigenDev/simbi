@@ -8,10 +8,10 @@
 // =============================================================================
 
 use symbi_algebra::algebra::Numeric;
-use symbi_carrier::Scalar;
 
 use super::super::{Gv, TraceCx, gv_field_at, gv_register_field};
 use super::UctHlldFan;
+use crate::constrained_transport::emf::{contact_emf, ideal_component};
 use super::reconstruction::edge_corner_offsets;
 use symbi_hydro::energy::{Adiabatic, IsoModel};
 use symbi_ir::{
@@ -19,58 +19,14 @@ use symbi_ir::{
     trace_kernel,
 };
 
-/// the gardiner & stone CT-contact edge EMF (the soft-sign blend), carrier-generic at S=Gv.
-/// a pointwise function of the 4 face EMFs, 4 cell-corner
-/// EMFs, and 4 density fluxes: `s = f/(|f|+eps)`; `0.5*((a+b) + s*(a-b))`, transitions
-/// continuously through f=0 (= a hard 3-way sign in the |f|>>eps limit). div(B) unaffected.
-/// `band`, where given, holds each face's mass-flux roundoff in the order of `dflux`: a face
-/// whose |f| lies within its band takes s = 0 exactly, the centered derivative.
-/// the four face EMFs sum as (south + north) + (west + east) and the four derivatives as
-/// (west - east) + (south - north). a mirror across either in-plane axis sends each pair to plus
-/// or minus itself, so the edge EMFs of mirror-image inputs are mirror images to the last bit.
-pub(super) fn ct_contact_emf_gv<'t>(
-    face_e: [Gv<'t>; 4],
-    cell_e: [Gv<'t>; 4],
-    dflux: [Gv<'t>; 4],
-    band: Option<[Gv<'t>; 4]>,
-) -> Gv<'t> {
-    let [en, es, ee, ew] = face_e;
-    let [ene, enw, ese, esw] = cell_e;
-    let [fnf, fs, fe, fw] = dflux;
-    let two = Gv::from_f64(2.0);
-    let flux_scale = fnf.abs().max(fs.abs()).max(fe.abs()).max(fw.abs());
-    let eps = Gv::from_f64(32.0 * f64::EPSILON) * flux_scale;
-    let eavg = Gv::from_f64(0.25) * ((es + en) + (ew + ee));
-    let soft = |f: Gv<'t>, resolved_above: Option<Gv<'t>>, a: Gv<'t>, b: Gv<'t>| {
-        let denominator = f.abs() + eps;
-        let nonzero = denominator.cmp_gt(Gv::ZERO);
-        let divisor = Gv::select(nonzero, denominator, Gv::ONE);
-        let s = Gv::select(nonzero, f / divisor, Gv::ZERO);
-        let s = match resolved_above {
-            Some(roundoff) => Gv::select(f.abs().cmp_gt(roundoff), s, Gv::ZERO),
-            None => s,
-        };
-        Gv::from_f64(0.5) * ((a + b) + s * (a - b))
-    };
-    let [band_n, band_s, band_e, band_w] = match band {
-        Some(b) => b.map(Some),
-        None => [None; 4],
-    };
-    let de_jl = soft(fw, band_w, two * (es - esw), two * (en - enw)); // west
-    let de_jr = soft(fe, band_e, two * (ese - es), two * (ene - en)); // east
-    let de_kl = soft(fs, band_s, two * (ew - esw), two * (ee - ese)); // south
-    let de_kr = soft(fnf, band_n, two * (enw - ew), two * (ene - ee)); // north
-    eavg + Gv::from_f64(0.125) * ((de_jl - de_jr) + (de_kl - de_kr))
-}
-
 /// the CT edge EMF along edge axis `dir`, mirror of `rmhd::rmhd_edge_emf`: gather the 12
 /// contact-formula inputs by integer-offset `load_at` (corner cell EMFs v_p2*b_p1 - v_p1*b_p2
 /// at coord / -e_p1 / -e_p2 / -e_p1-e_p2; face EMFs from -bflux_a / +bflux_b; density fluxes),
-/// then the `ct_contact_emf_gv` soft blend. 8 generic inputs the dispatch binds per edge.
+/// then the `contact_emf` soft blend. 8 generic inputs the dispatch binds per edge.
 pub fn rmhd_edge_emf_gv(ndim: usize, g1: usize, g2: usize) -> KernelProgram {
     trace_kernel(|cx| {
         let (face_e, cell_e, dflux) = contact_edge_inputs(cx, ndim, g1, g2);
-        let emf = ct_contact_emf_gv(face_e, cell_e, dflux, None);
+        let emf = contact_emf(face_e, cell_e, dflux, None);
         vec![KernelWrite::new(
             CtWireName::Emf.render(),
             CtEdgeCt::Emf,
@@ -120,7 +76,7 @@ fn contact_edge_inputs<'t>(
             let vp2 = gv_field_at(cx, "edge_vp2", CtCellCt::Vel(PlaneComp::P2), ndim, o);
             let bp1 = gv_field_at(cx, "edge_bp1", CtCellCt::BCell(PlaneComp::P1), ndim, o);
             let bp2 = gv_field_at(cx, "edge_bp2", CtCellCt::BCell(PlaneComp::P2), ndim, o);
-            vp2 * bp1 - vp1 * bp2
+            ideal_component([vp1, vp2], [bp1, bp2])
         };
         let ene = cell(&zero);
         let enw = cell(&cm(&[g1]));
@@ -251,7 +207,7 @@ fn newtonian_edge_emf_contact_impl<E: UctHlldFan>(
             roundoff(unit, c_se, c_ne, 1),
             roundoff(unit, c_sw, c_nw, 1),
         ];
-        let emf = ct_contact_emf_gv(face_e, cell_e, dflux, Some(band));
+        let emf = contact_emf(face_e, cell_e, dflux, Some(band));
         vec![KernelWrite::new(
             CtWireName::Emf.render(),
             CtEdgeCt::Emf,

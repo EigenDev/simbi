@@ -7,15 +7,16 @@
 //   use crate::gv::rmhd_edge_emf_uct_gv;
 // =============================================================================
 
+use crate::constrained_transport::emf::{uct_hll_coeffs, uct_master_emf, weighted_average};
 use symbi_algebra::algebra::Numeric;
 
 use super::super::{
     Coords, Gv, Spacetime, Spacing, Tensor, gv_axis_face_at, gv_field_at, gv_register_field,
     minmod3,
 };
-use super::reconstruction::{recon_face_to_edge, uct_master_emf};
+use super::reconstruction::recon_face_to_edge;
 use super::{
-    corner_advection, gr_adm_at, gr_ct_plane, gr_plane_pos, uct_hll_coeffs, weighted_average,
+    corner_advection, gr_adm_at, gr_ct_plane, gr_plane_pos,
 };
 use symbi_ir::{
     CtCellCt, CtEdgeCt, CtFaceCt, CtWireName, KernelProgram, KernelWrite, PlaneComp, Transverse,
@@ -254,7 +255,7 @@ pub fn rmhd_edge_emf_uct_gr_gv(
             1.0,
         );
         // the physical master EMF with transport velocities, densitized at the corner -> Etilde_phi.
-        let emf_phys = uct_master_emf(&ux, &uy, vtilde_r, vtilde_th, by_e, by_w, bx_n, bx_s);
+        let emf_phys = uct_master_emf([ux, uy], [vtilde_r, vtilde_th], [bx_s, bx_n], [by_w, by_e]);
         let emf = sqrtg_c * emf_phys;
         vec![KernelWrite::new(
             CtWireName::Emf.render(),
@@ -384,7 +385,7 @@ pub fn rmhd_edge_emf_uct_gr_3d_gv(
             g2,
             1.0,
         );
-        let emf_phys = uct_master_emf(&ux, &uy, vtilde_r, vtilde_th, by_e, by_w, bx_n, bx_s);
+        let emf_phys = uct_master_emf([ux, uy], [vtilde_r, vtilde_th], [bx_s, bx_n], [by_w, by_e]);
         let emf = sqrtg_c * emf_phys;
         vec![KernelWrite::new(
             CtWireName::Emf.render(),
