@@ -19,7 +19,7 @@ pub struct FacePair<S> {
 }
 
 impl<S: Scalar> FacePair<S> {
-    /// net outflow for samples that already carry the face measure.
+    /// signed difference in increasing coordinate order.
     pub fn difference(self) -> S {
         self.high - self.low
     }
@@ -29,17 +29,51 @@ impl<S: Scalar> FacePair<S> {
         self.difference() / width
     }
 
-    /// net outflow from a face average paired with its measure.
-    /// sum over directions before dividing by the cell volume.
+    /// apply one geometric factor per face, in operand order.
+    /// sum the directional outflows before dividing by the cell volume.
     ///
     /// ```
     /// use symbi_discretize::finite_volume::FacePair;
     /// let flux = FacePair { low: 2.0, high: 3.0 };
     /// let area = FacePair { low: 4.0, high: 6.0 };
-    /// assert_eq!(flux.product_difference(area), 10.0);
+    /// assert_eq!(flux.weighted(area).difference(), 10.0);
     /// ```
-    pub fn product_difference(self, other: Self) -> S {
-        self.high * other.high - self.low * other.low
+    ///
+    /// ```compile_fail,E0599
+    /// use symbi_discretize::finite_volume::FacePair;
+    /// let flux = FacePair { low: 2.0, high: 3.0 };
+    /// let area = FacePair { low: 4.0, high: 6.0 };
+    /// let _ = flux.weighted(area).weighted(area);
+    /// ```
+    pub fn weighted(self, factors: Self) -> WeightedFaces<S> {
+        let high = self.high * factors.high;
+        let low = self.low * factors.low;
+        WeightedFaces::new(low, high)
+    }
+}
+
+/// faces carrying their geometric weight. a Riemann solver may
+/// supply the weight directly, as in the densitized GR hydro flux.
+///
+/// ```compile_fail,E0308
+/// use symbi_discretize::finite_volume::{FacePair, WeightedFaces};
+/// let area = FacePair { low: 4.0, high: 6.0 };
+/// let dense = WeightedFaces::new(8.0, 18.0);
+/// let _ = area.weighted(dense);
+/// ```
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WeightedFaces<S>(FacePair<S>);
+
+impl<S: Scalar> WeightedFaces<S> {
+    /// read low and high samples that already include their measure.
+    pub fn new(low: S, high: S) -> Self {
+        Self(FacePair { low, high })
+    }
+
+    /// outward transfer in the supplied measure.
+    pub fn difference(self) -> S {
+        self.0.difference()
     }
 }
 
@@ -67,7 +101,7 @@ mod tests {
             low: area.high,
             high: 7.0,
         };
-        assert_eq!(left.product_difference(area), -15.0);
-        assert_eq!(right.product_difference(next), 15.0);
+        assert_eq!(left.weighted(area).difference(), -15.0);
+        assert_eq!(right.weighted(next).difference(), 15.0);
     }
 }

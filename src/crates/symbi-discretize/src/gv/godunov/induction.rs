@@ -8,7 +8,7 @@
 // =============================================================================
 
 use super::{
-    CellGeometryGv, Coords, FaceFlux, FieldRef, Gv, KernelProgram, KernelWrite, Spacetime, Spacing,
+    CellGeometryGv, Coords, FieldRef, Gv, InductionFlux, KernelProgram, KernelWrite, Spacetime, Spacing,
     TraceCx, coordinate_slots, gv_axis_face_at, gv_axis_width, gv_lapse_weight, gv_register_field,
     oop_curl_geometry_sph_r_gv, oop_curl_geometry_sph_rtheta_gv, trace_kernel,
 };
@@ -64,7 +64,7 @@ fn bcell_flux_divs_gv<'t>(
             .collect();
         return components
             .iter()
-            .map(|&cc| FaceFlux::Induction(cc).per_width(cx, ndim, |dd| widths[dd]))
+            .map(|&cc| InductionFlux(cc).per_width(cx, ndim, |dd| widths[dd]))
             .collect();
     }
 
@@ -73,7 +73,7 @@ fn bcell_flux_divs_gv<'t>(
         .iter()
         .map(|&cc| {
             let measure = induction_measure(cx, coords, spacetime, spacing, axes, cc);
-            (FaceFlux::Induction(cc), measure)
+            (InductionFlux(cc), measure)
         })
         .collect();
     let position = coordinate_slots(axes, &cell.centroid);

@@ -59,11 +59,13 @@ high face of one cell is the low face of its neighbor.
 
 - For a flux per unit coordinate area, `flux.divergence(width)` gives
   the directional divergence.
-- For a flux that needs a face measure, `flux.product_difference(area)`
+- For a flux that needs a face measure, `flux.weighted(area).difference()`
   gives the net outward transfer per unit time. Sum the transfers over
   all axes and divide once by the cell volume.
-- For fluxes that already represent face integrals, `flux.difference()`
-  gives that transfer directly.
+- For samples that already carry the metric, load
+  `WeightedFaces::new(low, high)`. Curved hydro uses the difference
+  divided by the coordinate width. The weighted type can only take
+  a difference, so applying another face weight fails to compile.
 
 The [trace](src/gv/geometry/divergence.rs) loads the two faces and
 accumulates the directions in grid order. The physical quantity determines

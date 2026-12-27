@@ -13,7 +13,7 @@ use super::{
     KerrKSCartesian, KerrKSCylindrical, NodeId, SchwarzschildKS, SchwarzschildKSCartesian,
     SchwarzschildKSCylindrical, Spacetime, Spacing, Tensor, CellGeometryGv,
     coordinate_slots, grhd_covariant_source, grmhd_covariant_source, gv_axis_face_at,
-    gv_cell_midpoints, gv_divergence, gv_divergence_axisymmetric_torque, gv_divergence_coord,
+    gv_cell_midpoints, GasFluxes, gv_divergence_axisymmetric_torque,
     gv_geometric_source, gv_lapse_weight, gv_metric_volume_factor_at, gv_ungridded_slot,
     is_cartesian_uniform, planar_vertical_slot, splice_fused_sources_to_contribs, trace_kernel,
 };
@@ -73,8 +73,8 @@ impl GodunovStage<'_> {
             // (1/2) sqrt(-g) (d_i g_ab) T^ab, and the energy source is identically zero because the metric
             // is stationary. GR MHD keeps the area-weighted valencia path (its induction and CT seam carry
             // the area-weighted form).
-            let densitized =
-                spacetime != Spacetime::Minkowski && matches!(source, GeoSource::Hydro { .. });
+            let fluxes = GasFluxes::for_stage(spacetime, source, geo.as_ref());
+            let densitized = matches!(fluxes, GasFluxes::Densitized);
             assert!(
                 !densitized || (sources.is_empty() && n_bodies == 0),
                 "a densitized GR state cannot take undensitized user-source or immersed-body rates"
@@ -260,15 +260,7 @@ impl GodunovStage<'_> {
                 }
                 r
             };
-            // the densitized law differences the face fluxes in plain coordinates — sqrt(-g) already
-            // carries the geometry, so every chart differences with unit weights.
-            let divergence = |base: &str| {
-                if densitized {
-                    gv_divergence_coord(cx, base, ndim, spacing)
-                } else {
-                    gv_divergence(cx, base, ndim, &geo, spacing)
-                }
-            };
+            let divergence = |base: &str| fluxes.divergence(cx, base, ndim, spacing);
             let combine = |un, fe| a0 * un + ac * fe;
             // the user sources ride as a separate additive term after the combine: `+ \sum ac*dt*contrib`,
             // accumulated exactly as `source_apply_gv` accumulates it (start from the combine result,

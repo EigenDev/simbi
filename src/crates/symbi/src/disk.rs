@@ -22,7 +22,7 @@
 //! assert_eq!(ring.weight(coordinate).0, dense.0);
 //! ```
 
-use crate::finite_volume::FacePair;
+use crate::finite_volume::{FacePair, WeightedFaces};
 use symbi_algebra::{Contravariant, Physical};
 use symbi_carrier::Scalar;
 use symbi_geometry::{Geometry, Metric, SchwarzschildKSCylindrical, volume_weighted_centroid};
@@ -140,8 +140,8 @@ impl<S: Scalar> Ring<S> {
         let volume = self.midpoint().radius * width * self.angle;
         let radii = FacePair { low: self.inner, high: self.outer };
         let current = FacePair { low: inner.radial, high: outer.radial };
-        let radial = radii.product_difference(current) * self.angle;
-        let angular = FacePair { low: low.0, high: high.0 }.difference() * width;
+        let radial = radii.weighted(current).difference() * self.angle;
+        let angular = WeightedFaces::new(low.0, high.0).difference() * width;
         -dt * self.centroid().lapse() * (radial + angular) / volume
     }
 }

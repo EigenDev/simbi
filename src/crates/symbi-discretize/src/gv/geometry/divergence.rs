@@ -7,10 +7,28 @@
 //   cargo check -p symbi-discretize
 // =============================================================================
 
-use super::{CellGeometryGv, Coords, Gv, Spacing, TraceCx, gv_axis_width, gv_faces, gv_field_at};
-use crate::finite_volume::FacePair;
+use super::{
+    CellGeometryGv, Coords, GeoSource, Gv, Spacetime, Spacing, TraceCx, gv_axis_width, gv_faces,
+    gv_field_at,
+};
+use crate::finite_volume::{FacePair, WeightedFaces};
 use symbi_algebra::Numeric;
 use symbi_carrier::Scalar;
+
+/// accumulate in grid order, starting with the first axis.
+fn axis_sum<'t>(ndim: usize, term: impl Fn(usize) -> Gv<'t>) -> Gv<'t> {
+    (0..ndim)
+        .map(term)
+        .reduce(|sum, value| sum + value)
+        .expect("a divergence needs at least one grid axis")
+}
+
+fn gas_faces<'t>(cx: TraceCx<'t>, base: &str, ndim: usize, axis: usize) -> [Gv<'t>; 2] {
+    let key = format!("{base}_{axis}");
+    let field = format!("{base}[{axis}]");
+    let read = |shift| cx.field_shifted(&key, &field, ndim as u8, axis as u8, shift);
+    [read(0), read(1)]
+}
 
 /// gas buffers use a field per axis. the induction tensor also indexes
 /// the magnetic component and binds both faces as staggered loads.
@@ -24,13 +42,8 @@ impl FaceFlux<'_> {
     fn read<'t>(self, cx: TraceCx<'t>, ndim: usize, axis: usize) -> FacePair<Gv<'t>> {
         match self {
             Self::Gas(base) => {
-                let key = format!("{base}_{axis}");
-                let field = format!("{base}[{axis}]");
-                let read = |shift| cx.field_shifted(&key, &field, ndim as u8, axis as u8, shift);
-                FacePair {
-                    low: read(0),
-                    high: read(1),
-                }
+                let [low, high] = gas_faces(cx, base, ndim, axis);
+                FacePair { low, high }
             }
             Self::Induction(component) => {
                 let key = format!("bf_{axis}_{component}");
@@ -43,28 +56,14 @@ impl FaceFlux<'_> {
         }
     }
 
-    /// accumulate in grid order, starting with the first axis.
-    fn sum<'t>(
-        self,
-        cx: TraceCx<'t>,
-        ndim: usize,
-        term: impl Fn(usize, FacePair<Gv<'t>>) -> Gv<'t>,
-    ) -> Gv<'t> {
-        (0..ndim)
-            .map(|dd| term(dd, self.read(cx, ndim, dd)))
-            .reduce(|sum, value| sum + value)
-            .expect("a divergence needs at least one grid axis")
-    }
-
-    /// difference per coordinate width for cartesian fluxes,
-    /// densitized currents and curls with unit transverse factors.
+    /// cartesian fluxes and curls with unit transverse factors.
     pub(crate) fn per_width<'t>(
         self,
         cx: TraceCx<'t>,
         ndim: usize,
         width: impl Fn(usize) -> Gv<'t>,
     ) -> Gv<'t> {
-        self.sum(cx, ndim, |dd, flux| flux.divergence(width(dd)))
+        axis_sum(ndim, |dd| self.read(cx, ndim, dd).divergence(width(dd)))
     }
 
     /// integrate each face once. keep the gas and induction operand
@@ -75,15 +74,17 @@ impl FaceFlux<'_> {
         ndim: usize,
         geo: &CellGeometryGv<'t>,
     ) -> Gv<'t> {
-        let outflow = self.sum(cx, ndim, |dd, flux| {
+        let outflow = axis_sum(ndim, |dd| {
+            let flux = self.read(cx, ndim, dd);
             let area = FacePair {
                 low: geo.area_lo[dd],
                 high: geo.area_hi[dd],
             };
             match self {
-                Self::Gas(_) => flux.product_difference(area),
-                Self::Induction(_) => area.product_difference(flux),
+                Self::Gas(_) => flux.weighted(area),
+                Self::Induction(_) => area.weighted(flux),
             }
+            .difference()
         });
         match self {
             Self::Gas(_) => outflow * geo.inv_volume,
@@ -92,29 +93,56 @@ impl FaceFlux<'_> {
     }
 }
 
-/// the fully densitized gas state carries sqrt(-g) on both sides
-/// of its conservation law. use the coordinate width on every chart.
-pub(crate) fn gv_divergence_coord<'t>(
-    cx: TraceCx<'t>,
-    base: &str,
-    ndim: u8,
-    spacing: &[Spacing],
-) -> Gv<'t> {
-    let (_, _, width) = gv_faces(cx, spacing, ndim as usize);
-    FaceFlux::Gas(base).per_width(cx, ndim as usize, |dd| width[dd])
+/// the stored gas flux determines which geometry the update can use.
+/// GR hydro carries sqrt(-g) in the face buffer. GRMHD and flat flows
+/// use the cell geometry, with unit transverse factors on uniform boxes.
+#[derive(Clone, Copy)]
+pub(crate) enum GasFluxes<'a, 't> {
+    Densitized,
+    PerArea(Option<&'a CellGeometryGv<'t>>),
 }
 
-pub(crate) fn gv_divergence<'t>(
-    cx: TraceCx<'t>,
-    base: &str,
-    ndim: u8,
-    geo: &Option<CellGeometryGv<'t>>,
-    spacing: &[Spacing],
-) -> Gv<'t> {
-    let flux = FaceFlux::Gas(base);
-    match geo {
-        Some(cell) => flux.weighted(cx, ndim as usize, cell),
-        None => flux.per_width(cx, ndim as usize, |dd| gv_axis_width(cx, dd, spacing[dd])),
+impl<'a, 't> GasFluxes<'a, 't> {
+    pub(crate) fn for_stage(
+        spacetime: Spacetime,
+        source: GeoSource,
+        cell: Option<&'a CellGeometryGv<'t>>,
+    ) -> Self {
+        match (spacetime, source) {
+            (Spacetime::Minkowski, _) => Self::PerArea(cell),
+            (_, GeoSource::Hydro { .. }) => Self::Densitized,
+            (
+                _,
+                GeoSource::HydroAzimuthalSourceControl
+                | GeoSource::Rmhd
+                | GeoSource::NewtonianMhd
+                | GeoSource::IsothermalMhd,
+            ) => Self::PerArea(cell),
+        }
+    }
+
+    pub(crate) fn divergence(
+        self,
+        cx: TraceCx<'t>,
+        base: &str,
+        ndim: u8,
+        spacing: &[Spacing],
+    ) -> Gv<'t> {
+        let ndim = ndim as usize;
+        match self {
+            Self::Densitized => {
+                let (_, _, width) = gv_faces(cx, spacing, ndim);
+                axis_sum(ndim, |dd| {
+                    let [low, high] = gas_faces(cx, base, ndim, dd);
+                    let flux = WeightedFaces::new(low, high);
+                    flux.difference() / width[dd]
+                })
+            }
+            Self::PerArea(Some(cell)) => FaceFlux::Gas(base).weighted(cx, ndim, cell),
+            Self::PerArea(None) => {
+                FaceFlux::Gas(base).per_width(cx, ndim, |dd| gv_axis_width(cx, dd, spacing[dd]))
+            }
+        }
     }
 }
 
