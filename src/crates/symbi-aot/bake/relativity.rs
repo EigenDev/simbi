@@ -7,7 +7,8 @@
 //   cargo build -p symbi-aot
 // =============================================================================
 
-use super::{Coords, EosArm, Geom, Spacetime, emit_gv, gen_godunov_stage, rhd_wave_speed_map_gv};
+use super::godunov::{RHD, StageKernel::Plain};
+use super::{Coords, EosArm, Geom, Spacetime, emit_gv, rhd_wave_speed_map_gv};
 
 // the RHD (special-relativistic) cons->prim: the first iterative c2p. the
 // relativistic pressure is a root of a 1D equation found by a fixed-bound masked
@@ -125,7 +126,7 @@ fn gen_rhd_face_flux_gr_mode(out_dir: &str, ndim: u8, dir: u8, geom: Geom, rusan
 // c2p (20-step masked newton), and the per-sweep face flux with its light-cone
 // rusanov FOFC fallback. one call per (chart, spacetime, ndim) row.
 pub(super) fn gen_rhd_gr_family(out_dir: &str, ndim: u8, geom: Geom) {
-    gen_godunov_stage(out_dir, ndim, "rhd", true, geom.clone(), None);
+    RHD.emit_stage(out_dir, &geom, Plain);
     gen_rhd_wave_speed_map(out_dir, ndim, geom.clone());
     gen_rhd_c2p_gr(out_dir, ndim, 20, geom.clone());
     for dir in 0..ndim {

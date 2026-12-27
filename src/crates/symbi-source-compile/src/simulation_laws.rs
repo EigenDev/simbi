@@ -56,25 +56,35 @@ use crate::source_spec::{SourceKind, SourceSpec};
 
 use symbi_hydro::regime_spec::RegimeSpec;
 
-/// **fused-source family**: a runtime declaration of a
-/// family of `SourceSpec` overlays that has a single corresponding AOT-baked
-/// fused godunov kernel (see `symbi-aot/build.rs::gen_godunov_euler_fused`).
-/// the family knows three things: which AOT slug it maps to (`source_id`),
-/// the parameter values for the family's runtime scalars (`g_ext_k`, `gm`,
-/// `xm_k`, ...), and a `SourceSpec` list it expands to for the additive
-/// composition layer's validation pass.
-///
-/// the canonical conversion is `into_binding_pair(d)`, which returns the
-/// `(source_id, scalar_pairs)` tuple the substrate's `FusedSourceBinding`
-/// constructor accepts. when SimulationLaws holds zero fused families the
-/// derivation yields `None` and the substrate routes to the unfused kernel.
-/// a fused-source family captures the physics identity of an
-/// overlay (uniform external acceleration, point-mass gravity, ...), leaving
-/// regime-specific concerns to the regime. `has_energy` is determined by the
-/// regime the family composes with (`SimulationLaws::with_fused_family` reads
-/// it off `self.regime.has_energy`), so the same `UniformAcceleration` family
-/// composes correctly with iso (mom-only) and with adiabatic / rhd / rmhd
-/// (mom + nrg) — one declaration, every regime.
+/// the kernel name and the rate programs depend only on the family,
+/// dimension and energy law. parameter values enter at launch.
+#[derive(Clone, Copy, Debug)]
+pub enum FusedSourceKind {
+    UniformAcceleration,
+    PointMassGravity,
+}
+
+impl FusedSourceKind {
+    pub fn source_id(self) -> &'static str {
+        match self {
+            Self::UniformAcceleration => "uniform_accel",
+            Self::PointMassGravity => "point_mass_grav",
+        }
+    }
+
+    pub fn to_source_specs(self, d: usize, has_energy: bool) -> Vec<SourceSpec> {
+        match self {
+            Self::UniformAcceleration => {
+                crate::source_spec::uniform_acceleration_sources(d, has_energy)
+            }
+            Self::PointMassGravity => {
+                crate::source_spec::point_mass_gravity_sources(d, has_energy)
+            }
+        }
+    }
+}
+
+/// a source family with its runtime scalar values.
 #[derive(Clone, Debug)]
 pub enum FusedSourceFamily {
     /// **uniform external acceleration** family. AOT slug: `"uniform_accel"`.
@@ -89,13 +99,15 @@ pub enum FusedSourceFamily {
 }
 
 impl FusedSourceFamily {
-    /// the AOT-kernel slug this family corresponds to. must match the suffix
-    /// `symbi-aot/build.rs::gen_godunov_euler_fused` emits for the family.
-    pub fn source_id(&self) -> &'static str {
+    fn kind(&self) -> FusedSourceKind {
         match self {
-            Self::UniformAcceleration { .. } => "uniform_accel",
-            Self::PointMassGravity { .. } => "point_mass_grav",
+            Self::UniformAcceleration { .. } => FusedSourceKind::UniformAcceleration,
+            Self::PointMassGravity { .. } => FusedSourceKind::PointMassGravity,
         }
+    }
+
+    pub fn source_id(&self) -> &'static str {
+        self.kind().source_id()
     }
 
     /// the `(scalar_name, value)` pairs the AOT kernel expects, in the spec's
@@ -129,21 +141,9 @@ impl FusedSourceFamily {
         (self.source_id(), self.scalar_pairs())
     }
 
-    /// the `SourceSpec` list this family expands to — feeds the additive
-    /// composition validator + the AOT build-time codegen. `d` = grid
-    /// dimension (each `build_source` is dimension-generic). `has_energy`
-    /// comes from the parent regime; the family declaration leaves it unset — the same
-    /// `UniformAcceleration` declaration composes with iso (mom-only) and
-    /// adiabatic / rhd / rmhd (mom + nrg) by varying just this flag.
+    /// expand the same rates used by the fused and additive kernels.
     pub fn to_source_specs(&self, d: usize, has_energy: bool) -> Vec<SourceSpec> {
-        match self {
-            Self::UniformAcceleration { .. } => {
-                crate::source_spec::uniform_acceleration_sources(d, has_energy)
-            }
-            Self::PointMassGravity { .. } => {
-                crate::source_spec::point_mass_gravity_sources(d, has_energy)
-            }
-        }
+        self.kind().to_source_specs(d, has_energy)
     }
 }
 

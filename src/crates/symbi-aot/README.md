@@ -26,8 +26,16 @@ the IR.
 
 ## Start here
 
-`build.rs`, especially the kernel matrix near the top. Add a kernel to the matrix
-and the generated registry will include its function automatically.
+[build.rs](build.rs) calls the kernel families in `bake/`. For a
+Godunov stage, start with [the regime table](bake/godunov.rs). Each
+row pairs a registry prefix with a regime specification and its stress
+law. The specification determines whether to update energy.
+
+[The hydro registrations](bake/hydro_kernels.rs) choose the source
+families to compile. The bake and the runtime use the same
+[`FusedSourceKind`](../symbi-source-compile/src/simulation_laws.rs)
+for the name and rate programs. Each admission produces both the fused
+stage and the separate additive kernel.
 
 ## Notes
 

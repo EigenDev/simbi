@@ -7,9 +7,10 @@
 //   cargo build -p symbi-aot
 // =============================================================================
 
+use super::godunov::{IMHD, NMHD, RMHD, StageKernel::Plain};
 use super::{
     Coords, EdgeEmfBuilder, Geom, emit_gv, emit_rmhd_flux_gv, gen_edge_emf_variant,
-    gen_godunov_stage, gen_imhd_bcell_from_bface, gen_imhd_c2p, gen_imhd_wave_speed_map,
+    gen_imhd_bcell_from_bface, gen_imhd_c2p, gen_imhd_wave_speed_map,
     gen_imhd_wave_speeds_cell, gen_nmhd_c2p, gen_nmhd_wave_speed_map, gen_nmhd_wave_speeds_cell,
     gen_rmhd_average_efield, gen_rmhd_bcell_from_bface, gen_rmhd_bcell_godunov_euler,
     gen_rmhd_bcell_godunov_rk2, gen_rmhd_c2p, gen_rmhd_ct_curl_2d_sph,
@@ -83,7 +84,7 @@ pub(super) fn emit(out_dir: &str) {
         }
         gen_rmhd_wave_speeds_cell(out_dir, 2, "", &[0, 1]);
         gen_rmhd_wave_speed_map(out_dir, 2, g2.clone());
-        gen_godunov_stage(out_dir, 2, "rmhd", true, g2.clone(), None);
+        RMHD.emit_stage(out_dir, &g2, Plain);
         gen_snapshot(out_dir, 2, "rmhd", true, g2.clone());
         // NMHD regime physics (algebraic c2p + closed-form magnetosonic HLLE/HLLC/HLLD).
         gen_nmhd_c2p(out_dir, 2);
@@ -108,7 +109,7 @@ pub(super) fn emit(out_dir: &str) {
             );
         }
         gen_nmhd_wave_speed_map(out_dir, 2, g2.clone());
-        gen_godunov_stage(out_dir, 2, "nmhd", true, g2.clone(), None);
+        NMHD.emit_stage(out_dir, &g2, Plain);
         gen_snapshot(out_dir, 2, "nmhd", true, g2.clone());
         // IMHD regime physics (no-energy c2p + HLLE/HLLD flux).
         gen_imhd_c2p(out_dir, 2);
@@ -126,7 +127,7 @@ pub(super) fn emit(out_dir: &str) {
             );
         }
         gen_imhd_wave_speed_map(out_dir, 2, g2.clone());
-        gen_godunov_stage(out_dir, 2, "imhd", false, g2.clone(), None);
+        IMHD.emit_stage(out_dir, &g2, Plain);
         gen_snapshot(out_dir, 2, "imhd", false, g2);
     }
 
@@ -175,7 +176,7 @@ pub(super) fn emit(out_dir: &str) {
         // RMHD regime physics: HLLE quartic flux (normal coord_n = axes[dir]) + CFL map +
         // gas godunov (cyl geo source). c2p / snapshot reused from above.
         gen_rmhd_wave_speed_map(out_dir, 2, cyl.clone());
-        gen_godunov_stage(out_dir, 2, "rmhd", true, cyl.clone(), None);
+        RMHD.emit_stage(out_dir, &cyl, Plain);
         for dir in 0u8..2 {
             let cn = cyl.axes[dir as usize];
             let program = symbi_discretize::gv::rmhd_flux_gv(2, dir, cn);
@@ -204,7 +205,7 @@ pub(super) fn emit(out_dir: &str) {
         }
         // NMHD regime physics (algebraic c2p + closed-form magnetosonic HLLE/HLLC/HLLD).
         gen_nmhd_wave_speed_map(out_dir, 2, cyl.clone());
-        gen_godunov_stage(out_dir, 2, "nmhd", true, cyl.clone(), None);
+        NMHD.emit_stage(out_dir, &cyl, Plain);
         for dir in 0u8..2 {
             let cn = cyl.axes[dir as usize];
             let program = symbi_discretize::gv::nmhd_flux_gv(2, dir, cn);
@@ -231,7 +232,7 @@ pub(super) fn emit(out_dir: &str) {
         }
         // IMHD regime physics (no-energy c2p + HLLE/HLLD flux).
         gen_imhd_wave_speed_map(out_dir, 2, cyl.clone());
-        gen_godunov_stage(out_dir, 2, "imhd", false, cyl.clone(), None);
+        IMHD.emit_stage(out_dir, &cyl, Plain);
         for dir in 0u8..2 {
             let cn = cyl.axes[dir as usize];
             let program = symbi_discretize::gv::imhd_flux_gv(2, dir, cn);
@@ -273,16 +274,16 @@ pub(super) fn emit(out_dir: &str) {
         gen_rmhd_bcell_godunov_euler(out_dir, sph.clone(), 2);
         gen_rmhd_bcell_godunov_rk2(out_dir, sph.clone(), 2);
         gen_rmhd_wave_speed_map(out_dir, 2, sph.clone());
-        gen_godunov_stage(out_dir, 2, "rmhd", true, sph.clone(), None);
+        RMHD.emit_stage(out_dir, &sph, Plain);
         // NMHD + IMHD spherical 2.5D: the CT stack (ct_curl_2d_sph, bcell predictor, edge EMF) is
         // regime-agnostic (shared with rmhd, baked above); only the wave-speed map + gas godunov
         // (the regime geometric momentum source, GeoSource::{NewtonianMhd,IsothermalMhd}) differ.
         // flux reused from cartesian (mhd_flux_suffix = "" for spherical identity axes); c2p /
         // snapshot / ghost / wave_speeds_cell / save+avg-efield are geometry-free.
         gen_nmhd_wave_speed_map(out_dir, 2, sph.clone());
-        gen_godunov_stage(out_dir, 2, "nmhd", true, sph.clone(), None);
+        NMHD.emit_stage(out_dir, &sph, Plain);
         gen_imhd_wave_speed_map(out_dir, 2, sph.clone());
-        gen_godunov_stage(out_dir, 2, "imhd", false, sph, None);
+        IMHD.emit_stage(out_dir, &sph, Plain);
     }
 
     // =========================================================================
@@ -315,11 +316,11 @@ pub(super) fn emit(out_dir: &str) {
         // ghost / bcell_from_bface / save+avg-efield also reused. only wave-speed + gas godunov
         // (the cyl metric: CFL phi-width = r*dphi, centrifugal/hoop source) are emitted here.
         gen_rmhd_wave_speed_map(out_dir, 2, cyl.clone());
-        gen_godunov_stage(out_dir, 2, "rmhd", true, cyl.clone(), None);
+        RMHD.emit_stage(out_dir, &cyl, Plain);
         gen_nmhd_wave_speed_map(out_dir, 2, cyl.clone());
-        gen_godunov_stage(out_dir, 2, "nmhd", true, cyl.clone(), None);
+        NMHD.emit_stage(out_dir, &cyl, Plain);
         gen_imhd_wave_speed_map(out_dir, 2, cyl.clone());
-        gen_godunov_stage(out_dir, 2, "imhd", false, cyl.clone(), None);
+        IMHD.emit_stage(out_dir, &cyl, Plain);
     }
 
     // =========================================================================
@@ -352,7 +353,7 @@ pub(super) fn emit(out_dir: &str) {
         emit_rmhd_flux_gv(out_dir, "rmhd_face_flux_1d_0", 1, 0);
         gen_rmhd_wave_speeds_cell(out_dir, 1, "", &[0]);
         gen_rmhd_wave_speed_map(out_dir, 1, g1.clone());
-        gen_godunov_stage(out_dir, 1, "rmhd", true, g1.clone(), None);
+        RMHD.emit_stage(out_dir, &g1, Plain);
         gen_snapshot(out_dir, 1, "rmhd", true, g1.clone());
         // NMHD regime physics.
         gen_nmhd_c2p(out_dir, 1);
@@ -365,7 +366,7 @@ pub(super) fn emit(out_dir: &str) {
             emit_gv(out_dir, "nmhd_face_flux_hlld_1d_0", 1, &program);
         }
         gen_nmhd_wave_speed_map(out_dir, 1, g1.clone());
-        gen_godunov_stage(out_dir, 1, "nmhd", true, g1.clone(), None);
+        NMHD.emit_stage(out_dir, &g1, Plain);
         gen_snapshot(out_dir, 1, "nmhd", true, g1.clone());
         // IMHD regime physics.
         gen_imhd_c2p(out_dir, 1);
@@ -376,7 +377,7 @@ pub(super) fn emit(out_dir: &str) {
             emit_gv(out_dir, "imhd_face_flux_hlld_1d_0", 1, &program);
         }
         gen_imhd_wave_speed_map(out_dir, 1, g1.clone());
-        gen_godunov_stage(out_dir, 1, "imhd", false, g1.clone(), None);
+        IMHD.emit_stage(out_dir, &g1, Plain);
         gen_snapshot(out_dir, 1, "imhd", false, g1);
     }
 
@@ -395,12 +396,12 @@ pub(super) fn emit(out_dir: &str) {
         // RMHD (relativistic magnetar/pwn radial wind); the wave-speed map is the exact quartic
         // folded with the radial CFL width, the gas godunov the curvilinear geometric source.
         gen_rmhd_wave_speed_map(out_dir, 1, g1c.clone());
-        gen_godunov_stage(out_dir, 1, "rmhd", true, g1c.clone(), None);
+        RMHD.emit_stage(out_dir, &g1c, Plain);
         // NMHD (closed-form magnetosonic) + IMHD (isothermal): only the wave-speed map + gas godunov
         // are geometry-dependent; the flux + c2p are shared.
         gen_nmhd_wave_speed_map(out_dir, 1, g1c.clone());
-        gen_godunov_stage(out_dir, 1, "nmhd", true, g1c.clone(), None);
+        NMHD.emit_stage(out_dir, &g1c, Plain);
         gen_imhd_wave_speed_map(out_dir, 1, g1c.clone());
-        gen_godunov_stage(out_dir, 1, "imhd", false, g1c.clone(), None);
+        IMHD.emit_stage(out_dir, &g1c, Plain);
     }
 }

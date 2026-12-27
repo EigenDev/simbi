@@ -126,7 +126,7 @@ pub(super) fn emit(out_dir: &str) {
     // and the 1D bcell flux-divergence predictor (the radial B row's flux is identically
     // zero — the transverse-B curved measures ride the densitized CT).
     for geom in [Geom::sph(1).schwarzschild_ks()] {
-        gen_rmhd_godunov_gr(out_dir, 1, geom.clone());
+        gen_rmhd_godunov_gr(out_dir, &geom);
         gen_rmhd_wave_speed_map(out_dir, 1, geom.clone());
         gen_rmhd_gr_wave_speeds_cell(out_dir, 1, &geom);
         gen_rmhd_c2p_gr(

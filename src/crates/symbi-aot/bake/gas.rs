@@ -7,137 +7,13 @@
 //   cargo build -p symbi-aot
 // =============================================================================
 
+use super::godunov::{ADIABATIC, ISO, RHD, StageKernel::Plain};
 use super::{
-    Coords, EosArm, FaceMotion, GeoSource, Geom, MAX_SOURCE_BODIES, Recon, Spacetime,
+    Coords, EosArm, FaceMotion, Geom, Recon,
     coords_suffix, emit_gv, fofc_copy_gv, fofc_select_gv, fofc_splice_gv,
-    gen_rhd_wave_speed_map, gen_rhd_wave_speed_map_eos, iso_wave_speed_map_gv, mhd_geom_slug,
+    gen_rhd_wave_speed_map, gen_rhd_wave_speed_map_eos, iso_wave_speed_map_gv,
     snapshot_gv, state_finite_probe_gv,
 };
-
-// the curvilinear geometric momentum source the godunov binds, by regime prefix: RMHD's
-// magnetic-tension-aware source via prim+bcell, else the hydro pressure+inertial source
-// via cons.mom (no-op for Cartesian).
-fn geo_source(prefix: &str) -> GeoSource {
-    match prefix {
-        "rmhd" => GeoSource::Rmhd,
-        "nmhd" => GeoSource::NewtonianMhd,
-        "imhd" => GeoSource::IsothermalMhd,
-        "adiabatic_azimuthal_source_control" => GeoSource::HydroAzimuthalSourceControl,
-        _ => GeoSource::Hydro {
-            inertial: matches!(prefix, "iso" | "adiabatic" | "rhd"),
-        },
-    }
-}
-
-// the single godunov emit chokepoint for both fused / unfused variants. one
-// `{prefix}_godunov_stage{geom_suffix}_{D}d` kernel takes the SSP Shu-Osher convex
-// coefficients `(a0, ac)` as runtime scalars, keeping the integrator stage a runtime
-// parameter rather than a codegen axis, so the same kernel serves forward-Euler,
-// SSP-RK2, and SSP-RK3 (the driver feeds the per-stage coefficients). `fused = None`
-// emits the plain kernel; `fused = Some((slug, admitted))` adds the `_with_{slug}` infix
-// and splices the admitted sources into the forward-Euler operator. one helper covers the
-// cross-product — (fused x regime x ndim x geometry) is data, with zero copy-paste.
-pub(super) fn gen_godunov_stage(
-    out_dir: &str,
-    ndim: u8,
-    prefix: &str,
-    has_energy: bool,
-    geom: Geom,
-    fused: Option<(&str, &symbi_source_compile::AdmittedSources)>,
-) {
-    let suffix_with = fused
-        .map(|(slug, _)| format!("_with_{slug}"))
-        .unwrap_or_default();
-    // MHD (rmhd/nmhd/imhd) on a flat background uses the mhd geometry slug ("_sph" for spherical),
-    // matching the runtime mhd_geom_suffix; the GR-hydro swirl (rhd) keeps geom.suffix()
-    // ("_sph_swirl"), and GR MHD goes through gen_rmhd_godunov_gr (hardcoded "_sph").
-    let geo_slug =
-        if matches!(prefix, "rmhd" | "nmhd" | "imhd") && geom.spacetime == Spacetime::Minkowski {
-            mhd_geom_slug(&geom)
-        } else {
-            geom.suffix()
-        };
-    let name = format!(
-        "{prefix}_godunov_stage{suffix_with}{}{}_{ndim}d",
-        geo_slug,
-        geom.spacetime_suffix()
-    );
-    let no_sources = symbi_source_compile::AdmittedSources::none();
-    let sources: &symbi_source_compile::AdmittedSources = match fused {
-        Some((_, s)) => s,
-        None => &no_sources,
-    };
-    let program = symbi_discretize::gv::GodunovStage {
-        coords: geom.coords,
-        spacetime: geom.spacetime,
-        spacing: &geom.spacing,
-        axes: &geom.axes,
-        ndim,
-        ncomp: geom.ncomp as usize,
-        has_energy,
-        source: geo_source(prefix),
-        mag_from_bcell: false,
-        n_bodies: 0,
-        weighted_geo_source: false,
-    }.trace(sources);
-    emit_gv(out_dir, &name, ndim, &program);
-}
-
-// the immersed-body source fused into the godunov stage. the shared body
-// operator applies the finite gravity kick and exact-exponential drain directly
-// to the combined stage state, matching the standalone device pass.
-pub(super) fn gen_godunov_with_body_source(
-    out_dir: &str,
-    ndim: u8,
-    prefix: &str,
-    has_energy: bool,
-    geom: Geom,
-) {
-    let name = format!(
-        "{prefix}_godunov_stage_with_body_source{}_{ndim}d",
-        geom.suffix()
-    );
-    let program = symbi_discretize::gv::GodunovStage {
-        coords: geom.coords,
-        spacetime: symbi_discretize::Spacetime::Minkowski,
-        spacing: &geom.spacing,
-        axes: &geom.axes,
-        ndim,
-        ncomp: geom.ncomp as usize,
-        has_energy,
-        source: geo_source(prefix),
-        mag_from_bcell: false,
-        n_bodies: MAX_SOURCE_BODIES,
-        weighted_geo_source: false,
-    }.trace(&symbi_source_compile::AdmittedSources::none());
-    emit_gv(out_dir, &name, ndim, &program);
-}
-
-// the standalone additive source kernel `{prefix}_source_with_{slug}{geom}_{D}d`: `cons += dt*S`
-// for the spec family, as a separate per-stage pass (the general source executor). same splice as
-// the fused godunov, minus the flux/combine — so plain godunov + this pass is an exact
-// decomposition of the fused stage. the driver passes dt = ac*dt.
-pub(super) fn gen_source_apply(
-    out_dir: &str,
-    ndim: u8,
-    prefix: &str,
-    has_energy: bool,
-    geom: Geom,
-    slug: &str,
-    sources: &symbi_source_compile::AdmittedSources,
-) {
-    let name = format!("{prefix}_source_with_{slug}{}_{ndim}d", geom.suffix());
-    let program = symbi_discretize::gv::source_apply_gv(
-        geom.coords,
-        &geom.spacing,
-        &geom.axes,
-        ndim,
-        geom.ncomp as usize,
-        has_energy,
-        sources,
-    );
-    emit_gv(out_dir, &name, ndim, &program);
-}
 
 // the isothermal face flux — reconstruction composed with the one
 // canonical HLLE (symbi_discretize::iso_hlle_flux). dimension-generic: it loops
@@ -290,10 +166,10 @@ pub(super) fn gen_fofc_tagged(
 // pointwise / geometry-independent at ncomp == NDIM, so the runtime reuses the
 // cartesian instances. one helper drives every (spherical, cylindrical-natural) cell.
 pub(super) fn gen_curvilinear_hydro(out_dir: &str, ndim: u8, geom: Geom) {
-    gen_godunov_stage(out_dir, ndim, "adiabatic", true, geom.clone(), None);
-    gen_godunov_stage(out_dir, ndim, "iso", false, geom.clone(), None);
+    ADIABATIC.emit_stage(out_dir, &geom, Plain);
+    ISO.emit_stage(out_dir, &geom, Plain);
     gen_iso_wave_speed_map(out_dir, ndim, geom.clone());
-    gen_godunov_stage(out_dir, ndim, "rhd", true, geom.clone(), None);
+    RHD.emit_stage(out_dir, &geom, Plain);
     gen_rhd_wave_speed_map(out_dir, ndim, geom.clone());
     // the taub-mathews twin: the wave-speed map is the only chart-suffixed rhd
     // kernel the tm closure touches (c2p and flux are pointwise / chart-free at

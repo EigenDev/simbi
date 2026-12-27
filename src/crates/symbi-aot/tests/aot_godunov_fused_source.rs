@@ -333,21 +333,16 @@ fn iso_aot_fused_runs_at_f32() {
 
 #[test]
 fn bake_matrix_emits_every_regime_family_ndim_cell() {
-    // **structural fingerprint**: the data-driven bake
-    // matrix in build.rs (regimes x FUSED_FAMILIES x ndim) must emit a
-    // kernel at every cell of the cube. asserts the loop walked the table
-    // — adding a row to regimes or FUSED_FAMILIES must surface here as a
-    // new kernel without any other change in the codebase.
-    let regimes = ["iso", "adiabatic"];
-    let families = ["uniform_accel", "point_mass_grav"];
-    for regime in regimes {
-        for family in families {
+    // the driver can use either the fused stage or the separate rate
+    // kernel for each admitted family. check the runtime names directly.
+    for regime in ["iso", "adiabatic"] {
+        for family in ["uniform_accel", "point_mass_grav"] {
             for ndim in 1..=3 {
-                let name = format!("{regime}_godunov_stage_with_{family}_{ndim}d");
-                assert!(
-                    kernel_by_name::<f64>(&name).is_some(),
-                    "bake matrix missing cell '{name}' — REGIMES × FUSED_FAMILIES × ndim loop drift",
-                );
+                for operation in ["godunov_stage", "source"] {
+                    let name = format!("{regime}_{operation}_with_{family}_{ndim}d");
+                    assert!(kernel_by_name::<f64>(&name).is_some(), "missing f64 {name}");
+                    assert!(kernel_by_name::<f32>(&name).is_some(), "missing f32 {name}");
+                }
             }
         }
     }

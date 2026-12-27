@@ -7,9 +7,10 @@
 //   cargo build -p symbi-aot
 // =============================================================================
 
+use super::godunov::{IMHD, NMHD, RMHD, StageKernel::Plain};
 use super::{
     EdgeEmfBuilder, Geom, emit_gv, fofc_bflux_splice_gv, gen_edge_emf_variant, gen_fofc,
-    gen_fofc_tagged, gen_godunov_stage, gen_imhd_bcell_from_bface, gen_imhd_c2p,
+    gen_fofc_tagged, gen_imhd_bcell_from_bface, gen_imhd_c2p,
     gen_imhd_c2p_probes, gen_imhd_face_flux_3d, gen_imhd_ghost_fill, gen_imhd_hlld_face_flux,
     gen_imhd_wave_speed_map, gen_imhd_wave_speeds_cell, gen_nmhd_c2p, gen_nmhd_face_flux_3d,
     gen_nmhd_hllc_face_flux, gen_nmhd_hlld_face_flux, gen_nmhd_wave_speed_map,
@@ -80,9 +81,9 @@ pub(super) fn emit(out_dir: &str) {
     // `_stage` kernel as hydro. only the constrained transport stays baked + 2-stage: the bface curl
     // time-averages the rk2 edge EMF, so the RMHD `godunov_stage` gates (a0,ac) -> {euler, rk2} and
     // rejects other coefficients (SSP-RK3 + CT is unimplemented).
-    gen_godunov_stage(out_dir, 3, "rmhd", true, Geom::cart(3), None);
-    gen_godunov_stage(out_dir, 3, "rmhd", true, Geom::sph(3), None);
-    gen_godunov_stage(out_dir, 3, "rmhd", true, Geom::cyl_3d(), None);
+    RMHD.emit_stage(out_dir, &Geom::cart(3), Plain);
+    RMHD.emit_stage(out_dir, &Geom::sph(3), Plain);
+    RMHD.emit_stage(out_dir, &Geom::cyl_3d(), Plain);
     gen_snapshot(out_dir, 3, "rmhd", true, Geom::cart(3));
     // first-order flux-correction copies + select for every regime x dimension (the substrate runs
     // FOFC after c2p). pointwise, so one triple per (prefix, has_energy, ndim) covers every chart.
@@ -134,7 +135,7 @@ pub(super) fn emit(out_dir: &str) {
     // geometry-independent (Cartesian emit covers all coords).
     for geom in [Geom::cart(3), Geom::sph(3), Geom::cyl_3d()] {
         gen_imhd_wave_speed_map(out_dir, 3, geom.clone());
-        gen_godunov_stage(out_dir, 3, "imhd", false, geom, None);
+        IMHD.emit_stage(out_dir, &geom, Plain);
     }
     gen_snapshot(out_dir, 3, "imhd", false, Geom::cart(3));
     gen_imhd_bcell_from_bface(out_dir, 3);
@@ -157,6 +158,6 @@ pub(super) fn emit(out_dir: &str) {
     // godunov piece that differs from RMHD by geometry. emitted for all 3 coords (Cartesian
     // has zero source, so it matches the EOS-generic stage).
     for geom in [Geom::cart(3), Geom::sph(3), Geom::cyl_3d()] {
-        gen_godunov_stage(out_dir, 3, "nmhd", true, geom, None);
+        NMHD.emit_stage(out_dir, &geom, Plain);
     }
 }

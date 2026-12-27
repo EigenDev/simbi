@@ -7,8 +7,9 @@
 //   cargo build -p symbi-aot
 // =============================================================================
 
+use super::godunov::{RMHD, StageKernel::{Plain, Replay}};
 use super::{
-    GeoSource, Geom, Spacetime, emit_gv, fofc_exterior_flag_gv, gen_rmhd_bcell_godunov_euler,
+    Geom, Spacetime, emit_gv, fofc_exterior_flag_gv, gen_rmhd_bcell_godunov_euler,
     gen_rmhd_bcell_godunov_rk2, gen_rmhd_wave_speed_map, mhd_geom_slug,
 };
 
@@ -76,58 +77,17 @@ pub(super) fn gen_rmhd_source_cfl_gr(out_dir: &str, ndim: u8, geom: Geom) {
     emit_gv(out_dir, &name, ndim, &program);
 }
 
-// the GRMHD gas godunov: ncomp = 3 (B is always a 3-vector) with the mhd-style geometry
-// slug (the runtime's mhd_geom_suffix — always "_sph", not the hydro DOF-lift "_sph_swirl") and the
-// spacetime tag like every GR kernel. GeoSource::Rmhd selects the ideal-MHD
-// stress in the covariant contraction; unfused (the geo source reads prim.mag).
-pub(super) fn gen_rmhd_godunov_gr(out_dir: &str, ndim: u8, geom: Geom) {
+// the replay scales the metric source alone. the limiter computes the
+// local fraction from the anchor and the full stage.
+pub(super) fn gen_rmhd_godunov_gr(out_dir: &str, geom: &Geom) {
+    let ndim = geom.axes.len() as u8;
     assert!(geom.spacetime != Spacetime::Minkowski);
-    let name = format!(
-        "rmhd_godunov_stage{}{}_{ndim}d",
-        mhd_geom_slug(&geom),
-        geom.spacetime_suffix()
-    );
-    let program = symbi_discretize::gv::GodunovStage {
-        coords: geom.coords,
-        spacetime: geom.spacetime,
-        spacing: &geom.spacing,
-        axes: &geom.axes,
-        ndim,
-        ncomp: 3,
-        has_energy: true,
-        source: GeoSource::Rmhd,
-        mag_from_bcell: false,
-        n_bodies: 0,
-        weighted_geo_source: false,
-    }.trace(&symbi_source_compile::AdmittedSources::none());
-    emit_gv(out_dir, &name, ndim, &program);
-
-    // the fofc replay uses the same conservative flux stage while multiplying only the local
-    // metric source by `scratch`. scratch = 0 forms the source-free low-order anchor; the
-    // admissible source-ray fraction then replays the identical stage with scratch = theta.
-    let weighted_name = format!(
-        "rmhd_godunov_stage_pcp{}{}_{ndim}d",
-        mhd_geom_slug(&geom),
-        geom.spacetime_suffix()
-    );
-    let program = symbi_discretize::gv::GodunovStage {
-        coords: geom.coords,
-        spacetime: geom.spacetime,
-        spacing: &geom.spacing,
-        axes: &geom.axes,
-        ndim,
-        ncomp: 3,
-        has_energy: true,
-        source: GeoSource::Rmhd,
-        mag_from_bcell: false,
-        n_bodies: 0,
-        weighted_geo_source: true,
-    }.trace(&symbi_source_compile::AdmittedSources::none());
-    emit_gv(out_dir, &weighted_name, ndim, &program);
+    RMHD.emit_stage(out_dir, geom, Plain);
+    RMHD.emit_stage(out_dir, geom, Replay);
 
     let theta_name = format!(
         "rmhd_fofc_source_theta{}{}_{ndim}d",
-        mhd_geom_slug(&geom),
+        mhd_geom_slug(geom),
         geom.spacetime_suffix()
     );
     let program = symbi_discretize::gv::fofc_source_theta_gr_mhd_gv(
@@ -140,7 +100,7 @@ pub(super) fn gen_rmhd_godunov_gr(out_dir: &str, ndim: u8, geom: Geom) {
 
     let exterior_name = format!(
         "rmhd_fofc_exterior{}{}_{ndim}d",
-        mhd_geom_slug(&geom),
+        mhd_geom_slug(geom),
         geom.spacetime_suffix()
     );
     let program =
@@ -215,7 +175,7 @@ pub(super) fn gen_rmhd_face_flux_gr_mode(
 // MUB09 HLLD), and the out-of-plane cell-B flux predictor (euler + rk2). the CT family
 // stays per-chart — which edge EMFs exist depends on the chart's staggered complex.
 pub(super) fn gen_rmhd_gr_gas_family(out_dir: &str, ndim: u8, geom: &Geom) {
-    gen_rmhd_godunov_gr(out_dir, ndim, geom.clone());
+    gen_rmhd_godunov_gr(out_dir, geom);
     gen_rmhd_wave_speed_map(out_dir, ndim, geom.clone());
     gen_rmhd_c2p_gr(
         out_dir,

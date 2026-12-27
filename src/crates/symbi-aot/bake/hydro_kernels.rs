@@ -7,19 +7,24 @@
 //   cargo build -p symbi-aot
 // =============================================================================
 
+use super::godunov::{
+    ADIABATIC, AZIMUTHAL_CONTROL, ISO, RHD,
+    StageKernel::{Bodies, Family, Plain},
+};
+use symbi_source_compile::simulation_laws::FusedSourceKind::{PointMassGravity, UniformAcceleration};
 use super::{
-    Coords, EosArm, FUSED_FAMILIES, FaceMotion, Geom, MAX_SOURCE_BODIES, REGIMES, Recon,
+    Coords, EosArm, FaceMotion, Geom, MAX_SOURCE_BODIES, Recon,
     body_feedback_gv, body_feedback_iso_gv, body_source_face_work_gv, body_source_gv,
     body_source_iso_gv, emit_gv, fofc_select_with_body_gv, gen_adiabatic_c2p,
     gen_adiabatic_face_flux, gen_adiabatic_hllc_face_flux, gen_adiabatic_hllc_plus_face_flux,
     gen_adiabatic_wb_face_flux, gen_body_feedback, gen_body_feedback_iso, gen_body_source,
     gen_body_source_iso, gen_body_source_iso_closure, gen_body_source_wb, gen_curvilinear_hydro,
-    gen_fofc_body_select, gen_fofc_tagged, gen_godunov_stage, gen_godunov_with_body_source,
+    gen_fofc_body_select, gen_fofc_tagged,
     gen_iso_c2p, gen_iso_face_flux, gen_iso_ghost_fill, gen_iso_pre, gen_iso_wave_speed_map,
     gen_neumann_ghost_fill, gen_rhd_c2p, gen_rhd_face_flux, gen_rhd_hllc_face_flux,
     gen_rhd_hllc_plus_face_flux, gen_rhd_wave_speed_map, gen_rhd_wave_speed_map_eos,
     gen_rmhd_hllc_face_flux, gen_rmhd_hlld_face_flux, gen_robin_ghost_fill, gen_snapshot,
-    gen_source_apply, gen_wb_ghost_fill,
+    gen_wb_ghost_fill,
 };
 
 pub(super) fn emit(out_dir: &str) {
@@ -37,12 +42,12 @@ pub(super) fn emit(out_dir: &str) {
         gen_iso_ghost_fill(out_dir, ndim, Geom::cart(ndim));
         gen_neumann_ghost_fill(out_dir, ndim, Geom::cart(ndim));
         gen_robin_ghost_fill(out_dir, ndim, Geom::cart(ndim));
-        gen_godunov_stage(out_dir, ndim, "iso", false, Geom::cart(ndim), None);
+        ISO.emit_stage(out_dir, &Geom::cart(ndim), Plain);
         gen_snapshot(out_dir, ndim, "iso", false, Geom::cart(ndim));
         // adiabatic (ideal-gas Euler): the same EOS-generic update + the energy law
         // and the closed-form c2p closure (shares iso's wave-speed map + ghost fill).
         gen_adiabatic_c2p(out_dir, ndim, Geom::cart(ndim));
-        gen_godunov_stage(out_dir, ndim, "adiabatic", true, Geom::cart(ndim), None);
+        ADIABATIC.emit_stage(out_dir, &Geom::cart(ndim), Plain);
         gen_snapshot(out_dir, ndim, "adiabatic", true, Geom::cart(ndim));
         // RHD (special-relativistic Euler): the iterative c2p (20-step masked
         // Newton) + the relativistic flux/wave-speed map; the
@@ -51,7 +56,7 @@ pub(super) fn emit(out_dir: &str) {
         gen_rhd_c2p(out_dir, ndim, 20, EosArm::TaubMathews);
         gen_rhd_wave_speed_map(out_dir, ndim, Geom::cart(ndim));
         gen_rhd_wave_speed_map_eos(out_dir, ndim, Geom::cart(ndim), EosArm::TaubMathews);
-        gen_godunov_stage(out_dir, ndim, "rhd", true, Geom::cart(ndim), None);
+        RHD.emit_stage(out_dir, &Geom::cart(ndim), Plain);
         gen_snapshot(out_dir, ndim, "rhd", true, Geom::cart(ndim));
         // one face flux per sweep dir (the reconstruction axis is baked).
         for dir in 0..ndim {
@@ -100,72 +105,14 @@ pub(super) fn emit(out_dir: &str) {
         gen_rmhd_hllc_face_flux(out_dir, 3, dir);
         gen_rmhd_hlld_face_flux(out_dir, 3, dir);
     }
-    // the dry AOT-bake matrix.
-    //
-    // every fused godunov kernel symbi-aot emits is one point in the cube:
-    //
-    //   {regime}  x  {fused family}  x  {ndim}  x  {integrator kind}  x  {geometry}
-    //
-    // declaring it as data + a nested loop replaces the copy-paste fan-out.
-    // adding RHD / RMHD = one row in `REGIMES`; adding accretion = one row
-    // in `FAMILIES`; adding spherical = wrap a `for geom in GEOMS` loop.
-    // curvilinear fused kernels are unbaked. this
-    // is the load-bearing shape: every new fused-kernel variant is a data
-    // addition, and the emit block stays fixed. one godunov-stage kernel per cell
-    // serves every SSP scheme — the integrator stage is a runtime coefficient,
-    // not a codegen axis.
+    // admit each family once for both the fused stage and the separate rate pass.
     for ndim in 1u8..=3 {
-        for regime in REGIMES {
-            for family in FUSED_FAMILIES {
-                let specs = family.source_specs(ndim as usize, regime.has_energy);
-                let refs: Vec<&symbi_source_compile::source_spec::SourceSpec> =
-                    specs.iter().collect();
-                // the family's specs pass the contribution door at this dimension on this
-                // regime before either kernel folds them: a spec off its signature fails
-                // the bake.
-                let admitted = symbi_source_compile::AdmittedSources::admit_specs(
-                    &refs,
-                    regime.spec,
-                    ndim as usize,
-                )
-                .unwrap_or_else(|e| {
-                    panic!(
-                        "{} {}d {}: fused family fails admission: {e:?}",
-                        regime.prefix,
-                        ndim,
-                        family.slug()
-                    )
-                });
-                // the fused variant — source folded into the godunov stage (one launch).
-                gen_godunov_stage(
-                    out_dir,
-                    ndim,
-                    regime.prefix,
-                    regime.has_energy,
-                    Geom::cart(ndim),
-                    Some((family.slug(), &admitted)),
-                );
-                // the standalone additive variant — `cons += dt*S` as a separate per-stage pass.
-                // the general source executor: plain godunov + this pass reproduces the fused
-                // stage exactly.
-                gen_source_apply(
-                    out_dir,
-                    ndim,
-                    regime.prefix,
-                    regime.has_energy,
-                    Geom::cart(ndim),
-                    family.slug(),
-                    &admitted,
-                );
+        let geom = Geom::cart(ndim);
+        for regime in [ISO, ADIABATIC] {
+            for family in [UniformAcceleration, PointMassGravity] {
+                regime.emit_stage(out_dir, &geom, Family(family));
             }
-            // the immersed-body source, fused (Cartesian; cyl/sph below).
-            gen_godunov_with_body_source(
-                out_dir,
-                ndim,
-                regime.prefix,
-                regime.has_energy,
-                Geom::cart(ndim),
-            );
+            regime.emit_stage(out_dir, &geom, Bodies);
         }
     }
     // the cylindrical r-z axisymmetric adiabatic family: a 2-axis
@@ -194,9 +141,9 @@ pub(super) fn emit(out_dir: &str) {
         gen_adiabatic_c2p(out_dir, 2, geom.clone());
         let program = symbi_discretize::gv::iso_c2p_gv::<3>();
         emit_gv(out_dir, &format!("iso_c2p{}_2d", geom.suffix()), 2, &program);
-        for (prefix, has_energy) in [("adiabatic", true), ("iso", false)] {
-            gen_godunov_stage(out_dir, 2, prefix, has_energy, geom.clone(), None);
-            gen_snapshot(out_dir, 2, prefix, has_energy, geom.clone());
+        for regime in [ADIABATIC, ISO] {
+            regime.emit_stage(out_dir, &geom, Plain);
+            gen_snapshot(out_dir, 2, regime.prefix, regime.spec.has_energy, geom.clone());
         }
         for dir in 0..2 {
             gen_adiabatic_face_flux(out_dir, 2, dir, geom.clone(), Recon::Plm, FaceMotion::Moving);
@@ -228,7 +175,7 @@ pub(super) fn emit(out_dir: &str) {
     }
     // the azimuthal source-form control against the torque form, on the two axisymmetric planes
     for geom in [cyl.clone(), Geom::sph_swirl()] {
-        gen_godunov_stage(out_dir, 2, "adiabatic_azimuthal_source_control", true, geom, None);
+        AZIMUTHAL_CONTROL.emit_stage(out_dir, &geom, Plain);
     }
     // a central point mass's gravity on the axisymmetric planes: the cartesian acceleration
     // projected onto the three physical momenta, with its reaction reduced for the body ledger

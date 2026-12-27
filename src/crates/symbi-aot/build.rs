@@ -78,82 +78,6 @@ fn coords_suffix(coords: Coords) -> &'static str {
     symbi_discretize::kernel_slug::coord_suffix(coords.to_geometry())
 }
 
-// =============================================================================
-// data-driven AOT bake matrix.
-//
-// `RegimeBuild` + `FamilyKind` declare every point in the fused-kernel bake
-// matrix as data. the codegen loop in main() walks
-// these tables x ndim and dispatches to the one `gen_godunov_euler_unified`
-// chokepoint. adding a regime or a family is a row addition; adding a
-// geometry is a column. zero copy-paste. RHD/RMHD + curvilinear extensions
-// follow once their fused-source builders validate against the GPU.
-// =============================================================================
-
-/// one row in the regime bake table — the kernel-name prefix, whether the
-/// regime carries an energy conservation law, and the regime spec the fused
-/// specs are admitted against. iso (mass + mom only) sets `has_energy =
-/// false`; adiabatic / RHD / RMHD set `true`.
-struct RegimeBuild {
-    prefix: &'static str,
-    has_energy: bool,
-    spec: &'static symbi_hydro::RegimeSpec,
-}
-
-/// every regime with AOT-baked fused-source kernels. RHD + RMHD slot in
-/// as additional rows once their fused-source path validates on the GPU.
-const REGIMES: &[RegimeBuild] = &[
-    RegimeBuild {
-        prefix: "iso",
-        has_energy: false,
-        spec: &symbi_hydro::ISO_NEWTONIAN_SPEC,
-    },
-    RegimeBuild {
-        prefix: "adiabatic",
-        has_energy: true,
-        spec: &symbi_hydro::NEWTONIAN_SPEC,
-    },
-];
-
-/// build-time identity of a fused-source family — one variant per AOT slug.
-/// mirrors the runtime `symbi_source_compile::FusedSourceFamily` as a bare enum, carrying
-/// zero runtime params: `source_specs(d, has_energy)` materializes the spec list
-/// build.rs needs from the symbi-hydro factory functions, parameterized by
-/// ndim + the regime's energy flag.
-#[derive(Clone, Copy)]
-enum FamilyKind {
-    UniformAccel,
-    PointMassGrav,
-}
-
-impl FamilyKind {
-    fn slug(self) -> &'static str {
-        match self {
-            Self::UniformAccel => "uniform_accel",
-            Self::PointMassGrav => "point_mass_grav",
-        }
-    }
-
-    fn source_specs(
-        self,
-        d: usize,
-        has_energy: bool,
-    ) -> Vec<symbi_source_compile::source_spec::SourceSpec> {
-        match self {
-            Self::UniformAccel => {
-                symbi_source_compile::source_spec::uniform_acceleration_sources(d, has_energy)
-            }
-            Self::PointMassGrav => {
-                symbi_source_compile::source_spec::point_mass_gravity_sources(d, has_energy)
-            }
-        }
-    }
-}
-
-/// every AOT-baked fused-source family. adding a family (accretion sink,
-/// immersed-body gravity, ...) is one row here once the corresponding
-/// `*_sources` factory + `FusedSourceFamily` variant exist.
-const FUSED_FAMILIES: &[FamilyKind] = &[FamilyKind::UniformAccel, FamilyKind::PointMassGrav];
-
 // a kernel instance's discretization config — the three facts that travel together per
 // instance: the coordinate system, the vector-component count `ncomp`
 // (the momentum/velocity DOF), and the grid-axis -> coordinate-role map `axes`. cartesian
@@ -447,10 +371,13 @@ use curved_mhd::{
     gen_rmhd_gr_gas_family,
 };
 
+#[path = "bake/godunov.rs"]
+mod godunov;
+
 #[path = "bake/gas.rs"]
 mod gas;
 use gas::{
-    gen_godunov_stage, gen_godunov_with_body_source, gen_source_apply, gen_iso_face_flux,
+    gen_iso_face_flux,
     gen_adiabatic_face_flux, gen_iso_c2p, gen_iso_pre, gen_iso_wave_speed_map, gen_snapshot,
     gen_fofc, gen_state_finite, gen_fofc_tagged, gen_curvilinear_hydro, gen_adiabatic_c2p,
     gen_adiabatic_hllc_face_flux, gen_adiabatic_wb_face_flux, gen_adiabatic_hllc_plus_face_flux,
