@@ -13,4 +13,4 @@
 
 ---
 
-[Previous · SYMBI and the Rust backend](symbi.md)  |  [Next · Troubleshooting](support.md)
+[Previous · Checking an extension](symbi/verification.md)  |  [Next · Troubleshooting](support.md)

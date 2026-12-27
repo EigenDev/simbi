@@ -26,5 +26,11 @@
 # Under the hood
 
 - [SYMBI and the Rust backend](symbi.md)
+  - [A gas that cools](symbi/laws.md)
+  - [From cells to faces](symbi/operators.md)
+  - [The computation graph](symbi/graph.md)
+  - [A step that can fail](symbi/steps.md)
+  - [Execution plans](symbi/execution.md)
+  - [Checking an extension](symbi/verification.md)
 - [Further reading on physics and numerical methods](reading.md)
 - [Troubleshooting](support.md)

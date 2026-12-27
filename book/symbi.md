@@ -17,6 +17,12 @@ unlawful parallel combinations, while the baked manifest is the sole authority
 for runtime buffer roles. Generated kernels compute only the values needed by
 their outputs.
 
+## Follow one calculation
+
+Start with [two boxes of cooling gas](symbi/laws.md). Then take [a passive dye across a face](symbi/operators.md), trace [the computation graph](symbi/graph.md) and follow [a step that can fail](symbi/steps.md). The last two chapters cover [execution plans](symbi/execution.md) and [how to check an extension](symbi/verification.md).
+
+The file paths in these chapters start at `src/crates` and the Cargo commands run from `src`.
+
 ## A tour of the crates
 
 - **`symbi-ir`** holds the kernel IR, graph passes, and CPU/CUDA/HIP code generation
@@ -72,4 +78,4 @@ For one concrete reference point, in double precision on my Apple M4 Pro laptop 
 
 ---
 
-[Previous · Afterglow analysis](afterglow.md)  |  [Next · Further reading on physics and numerical methods](reading.md)
+[Previous · Afterglow analysis](afterglow.md)  |  [Next · A gas that cools](symbi/laws.md)
