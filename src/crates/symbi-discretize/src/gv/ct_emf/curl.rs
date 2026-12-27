@@ -12,13 +12,12 @@ use symbi_carrier::Scalar;
 
 use super::super::{
     Coords, Gv, Spacetime, Spacing, Tensor, TraceCx, ct_field, ct_field_at, gv_axis_face_at,
-    gv_field_at, gv_scale_factor,
+    gv_scale_factor,
 };
-use super::{gr_adm_at, gr_ct_plane, gr_plane_pos};
-use crate::constrained_transport::{Axis, Edge, advance_xy, induction_rate};
+use super::{gr_adm_at, gr_plane_pos, incident_key};
+use crate::constrained_transport::{Axis, Edge, Face, advance_plane};
 use symbi_ir::{
-    CtEdgeCt, CtFaceCt, CtScratchKey, CtWireName, KernelProgram, KernelWrite, SweepAxis,
-    Transverse, trace_kernel,
+    CtFaceCt, CtScratchKey, CtWireName, KernelProgram, KernelWrite, SweepAxis, trace_kernel,
 };
 
 /// the orthogonal-curl scale-factor weights for the
@@ -38,22 +37,16 @@ fn ct_curl_metric_gv<'t>(
     cx: TraceCx<'t>,
     coords: Coords,
     spacing: &[Spacing],
-    dir: usize,
+    face: Face,
 ) -> CtCurlMetricGv<'t> {
-    let p1 = (dir + 1) % 3;
-    let p2 = (dir + 2) % 3;
-    let pos_at = |off: [i64; 3]| {
-        (0..3)
-            .map(|ax| gv_axis_face_at(cx, ax, spacing[ax], off[ax]))
-            .collect::<Vec<_>>()
-    };
-    let pos_here = pos_at([0, 0, 0]);
-    let mut op2 = [0, 0, 0];
-    op2[p2] = 1;
-    let pos_p2 = pos_at(op2);
-    let mut op1 = [0, 0, 0];
-    op1[p1] = 1;
-    let pos_p1 = pos_at(op1);
+    let dir = face.normal.index();
+    let [p1, p2] = face.tangents().map(Axis::index);
+    let [(_, u_high), (v_high, _)] = face.boundary();
+    let pos_at =
+        |off: [usize; 3]| [0, 1, 2].map(|aa| gv_axis_face_at(cx, aa, spacing[aa], off[aa] as i64));
+    let pos_here = pos_at(face.at);
+    let pos_p2 = pos_at(u_high.at);
+    let pos_p1 = pos_at(v_high.at);
     let h1_here = gv_scale_factor(coords, p1, &pos_here);
     let h1_p2 = gv_scale_factor(coords, p1, &pos_p2);
     let h2_here = gv_scale_factor(coords, p2, &pos_here);
@@ -106,229 +99,128 @@ fn ct_curl_metric_gv<'t>(
     }
 }
 
-/// the 2.5D in-plane CT curl B-update along a single face axis `dir` from the single
-/// out-of-plane corner EMF Ez (cartesian), in-place on `b` (`bface[dir]`). one kernel per dir
-/// (mirroring the 3D `rmhd_ct_curl_3d_dir`) because bx lives on x-faces and by on
-/// y-faces — distinct staggered domains, each updated over its own face domain so
-/// the high boundary face is covered. dir=0: dBx/dt = -dEz/dy -> b -= dt*idy*(Ez[j+1]-Ez);
-/// dir=1: dBy/dt = +dEz/dx -> b += dt*idx*(Ez[i+1]-Ez). div(B)=0 preserved.
-/// (the out-of-plane Bz rides the induction-flux divergence.)
+// register the full positional geometry ABI even on faces whose weight
+// needs only one coordinate.
+fn pin_spacing(cx: TraceCx, spacing: &[Spacing], ndim: usize) {
+    for aa in 0..ndim {
+        let _ = gv_axis_face_at(cx, aa, spacing[aa], 0);
+        let _ = gv_axis_face_at(cx, aa, spacing[aa], 1);
+    }
+}
+
+// defer the far read until the chart has traced its geometry.
+struct PlaneEdge<'t> {
+    cx: TraceCx<'t>,
+    near: Gv<'t>,
+    dt: Gv<'t>,
+    offset: [i32; 2],
+}
+
+impl<'t> PlaneEdge<'t> {
+    fn far(&self) -> Gv<'t> {
+        ct_field_at(
+            self.cx,
+            CtScratchKey::spelled(CtWireName::Ez),
+            2,
+            &self.offset,
+        )
+    }
+}
+
+fn plane_curl(
+    axes: [usize; 2],
+    dir: usize,
+    spacing: Option<&[Spacing]>,
+    change: impl for<'t> FnOnce(PlaneEdge<'t>, usize) -> Gv<'t>,
+) -> KernelProgram {
+    trace_kernel(|cx| {
+        let b = ct_field(cx, CtFaceCt::BFaceSweep);
+        let near = ct_field(cx, CtScratchKey::spelled(CtWireName::Ez));
+        let dt = cx.scalar("dt");
+        if let Some(spacing) = spacing {
+            pin_spacing(cx, spacing, 2);
+        }
+        let next = advance_plane(axes, dir, b, |across, offset| {
+            change(
+                PlaneEdge {
+                    cx,
+                    near,
+                    dt,
+                    offset,
+                },
+                across,
+            )
+        });
+        vec![KernelWrite::new("b_new", CtFaceCt::BFaceSweep, next.node())]
+    })
+}
+
+/// Cartesian in-plane induction from the two z-directed edges of each face.
 pub fn rmhd_ct_curl_2d_dir_gv(dir: SweepAxis) -> KernelProgram {
-    let normal = [Axis::X, Axis::Y][dir.index()];
-    trace_kernel(|cx| {
-        let b = ct_field(cx, CtFaceCt::BFaceSweep);
-        let key = CtScratchKey::edge(CtEdgeCt::Emf, CtWireName::Ez);
-        let ez = ct_field(cx, key);
-        let dt = cx.scalar("dt");
-        let b_new = advance_xy(
-            normal,
-            b,
-            ez,
-            dt,
-            |axis| cx.scalar(["idx", "idy"][axis.index()]),
-            |edge| ct_field_at(cx, key, 2, &edge.at.map(|ii| ii as i32)[..2]),
-        );
-        vec![KernelWrite::new(
-            "b_new",
-            CtFaceCt::BFaceSweep,
-            b_new.node(),
-        )]
+    plane_curl([0, 1], dir.index(), None, |edge, across| {
+        let inv = edge.cx.scalar(["idx", "idy"][across]);
+        let far = edge.far();
+        edge.dt * inv * (far - edge.near)
     })
 }
 
-/// the 2.5D cylindrical r-z (axisymmetric) CT curl from the single out-of-plane edge EMF
-/// E_phi (`efield[0]`), in-place on `b` (`bface[dir]`). derived from the 3D cyl curl restricted
-/// to E_phi with d/dphi = 0 (verified to reproduce the 3D-cyl ct_curl_metric formula):
-///   dir=0 (B_r, r-face):  dB_r/dt = +d_z E_phi            (z = grid axis 1; flat, no metric)
-///   dir=1 (B_z, z-face):  dB_z/dt = -(1/r) d_r(r E_phi)   (r = grid axis 0; cylindrical metric)
-/// r is computed per-cell from gv_axis_face_at(cx, 0, ..) (the geom scalars x_lo_0/dx_0). E_phi is
-/// the corner field at offsets `[0,0]/[+grid]`. div(B)=0 preserved by the discrete d-of-d.
+/// the R-z plane uses azimuthal edge lengths R and axial lengths one.
 pub fn rmhd_ct_curl_cyl_rz_gv(dir: SweepAxis, spacing: &[Spacing]) -> KernelProgram {
-    let dir = dir.index();
-    trace_kernel(|cx| {
-        let b = ct_field(cx, CtFaceCt::BFaceSweep);
-        let ez = ct_field(cx, CtScratchKey::edge(CtEdgeCt::Emf, CtWireName::Ez)); // the out-of-plane corner EMF E_phi
-        let dt = cx.scalar("dt");
-        // positional scalar ABI: the runtime curl dispatch pushes `[dt] ++ push_curvilinear_geom`
-        // = [dt, x_lo_0, dx_0, x_lo_1, dx_1] (all grid axes, every dir). scalar_params is fixed at
-        // registration order and keeps every registered slot, so each dir branch registers the full
-        // geom set in that order — else dir=0 (which only touches axis 1) would bind x_lo_1 to the
-        // runtime's x_lo_0 slot. this prelude pins the canonical order; the body's reads dedupe in.
-        for ax in 0..2 {
-            let _ = gv_axis_face_at(cx, ax, spacing[ax], 0);
-            let _ = gv_axis_face_at(cx, ax, spacing[ax], 1);
-        }
-        let b_new = if dir == 0 {
-            // dB_r/dt = +d_z E_phi : finite difference along grid axis 1 (z). no metric (h_z = 1).
-            let inv_dz = Gv::ONE
-                / (gv_axis_face_at(cx, 1, spacing[1], 1) - gv_axis_face_at(cx, 1, spacing[1], 0));
-            let ez_zp = ct_field_at(
-                cx,
-                CtScratchKey::edge(CtEdgeCt::Emf, CtWireName::Ez),
-                2,
-                &[0, 1],
-            );
-            b + dt * inv_dz * (ez_zp - ez)
+    plane_curl([0, 2], dir.index(), Some(spacing), |edge, across| {
+        let coord = |side| gv_axis_face_at(edge.cx, across, spacing[across], side);
+        let inv = Gv::ONE / (coord(1) - coord(0));
+        if across == 1 {
+            let far = edge.far();
+            edge.dt * inv * (far - edge.near)
         } else {
-            // dB_z/dt = -(1/r_c) d_r(r E_phi) : the cylindrical metric on the radial derivative.
-            // r at the cell's two r-faces (= the corner radii bounding this z-face), cell-center r_c.
-            // minus because (curl E)_z = +(1/r) d_r(r E_phi) and dB/dt = -curl(E) — opposite sign to
-            // the spherical-poloidal B_theta update (curl_theta carries its own minus). the plus form
-            // leaks div(B) secularly (d/dt div(B) != 0); the rotor div(B) blows to O(1) in one step.
-            let inv_dr = Gv::ONE
-                / (gv_axis_face_at(cx, 0, spacing[0], 1) - gv_axis_face_at(cx, 0, spacing[0], 0));
-            let r_lo = gv_axis_face_at(cx, 0, spacing[0], 0);
-            let r_hi = gv_axis_face_at(cx, 0, spacing[0], 1);
-            let r_c = (r_lo + r_hi) * Gv::from_f64(0.5);
-            let ez_rp = ct_field_at(
-                cx,
-                CtScratchKey::edge(CtEdgeCt::Emf, CtWireName::Ez),
-                2,
-                &[1, 0],
-            );
-            b - dt * (Gv::ONE / r_c) * inv_dr * (r_hi * ez_rp - r_lo * ez)
-        };
-        vec![KernelWrite::new(
-            "b_new",
-            CtFaceCt::BFaceSweep,
-            b_new.node(),
-        )]
+            let lo = coord(0);
+            let hi = coord(1);
+            let center = (lo + hi) * Gv::HALF;
+            let far = edge.far();
+            edge.dt * (Gv::ONE / center) * inv * (hi * far - lo * edge.near)
+        }
     })
 }
 
-/// the 2.5D cylindrical r-phi disk CT curl from the single out-of-plane edge EMF E_z
-/// (`efield[0]`), in-place on `b` (`bface[dir]`). derived from the cyl curl restricted to E_z with
-/// d/dz = 0 (verified to preserve the staggered cyl div(B) = (1/r)d_r(r B_r) + (1/r)d_phi B_phi):
-///   dir=0 (B_r, r-face):   dB_r/dt   = -(1/r) d_phi E_z   (phi = grid axis 1; 1/r metric, r = the r-face radius)
-///   dir=1 (B_phi, phi-face): dB_phi/dt = +d_r E_z         (r = grid axis 0; flat, metric-free — mirror of r-z)
-/// r is the r-face radius (where B_r lives) via gv_axis_face_at(cx, 0, .., 0). E_z is the corner field
-/// at offsets `[0,0]/[+grid]`. div(B)=0 preserved by the discrete d-of-d (mixed partials cancel).
+/// the R-phi plane uses a physical azimuthal width R_face dphi.
 pub fn rmhd_ct_curl_cyl_rphi_gv(dir: SweepAxis, spacing: &[Spacing]) -> KernelProgram {
-    let dir = dir.index();
-    trace_kernel(|cx| {
-        let b = ct_field(cx, CtFaceCt::BFaceSweep);
-        let ez = ct_field(cx, CtScratchKey::edge(CtEdgeCt::Emf, CtWireName::Ez)); // the out-of-plane corner EMF E_z
-        let dt = cx.scalar("dt");
-        // positional scalar ABI: the runtime curl dispatch pushes [dt, x_lo_0, dx_0, x_lo_1, dx_1]
-        // every dir (see rmhd_ct_curl_cyl_rz_gv). pin the full geom set in canonical order up front.
-        for ax in 0..2 {
-            let _ = gv_axis_face_at(cx, ax, spacing[ax], 0);
-            let _ = gv_axis_face_at(cx, ax, spacing[ax], 1);
-        }
-        let b_new = if dir == 0 {
-            // dB_r/dt = -(1/r) d_phi E_z : the 1/r metric on the phi-derivative (grid axis 1). r is
-            // the r-face radius (B_r lives on the r-face = the cell's low r-face, offset 0).
-            let r_face = gv_axis_face_at(cx, 0, spacing[0], 0);
-            let inv_dphi = Gv::ONE
-                / (gv_axis_face_at(cx, 1, spacing[1], 1) - gv_axis_face_at(cx, 1, spacing[1], 0));
-            let ez_phip = ct_field_at(
-                cx,
-                CtScratchKey::edge(CtEdgeCt::Emf, CtWireName::Ez),
-                2,
-                &[0, 1],
-            );
-            b - dt * (Gv::ONE / r_face) * inv_dphi * (ez_phip - ez)
+    plane_curl([0, 1], dir.index(), Some(spacing), |edge, across| {
+        let coord = |side| gv_axis_face_at(edge.cx, across, spacing[across], side);
+        let radius = (across == 1).then(|| gv_axis_face_at(edge.cx, 0, spacing[0], 0));
+        let inv = Gv::ONE / (coord(1) - coord(0));
+        let far = edge.far();
+        if let Some(radius) = radius {
+            edge.dt * (Gv::ONE / radius) * inv * (far - edge.near)
         } else {
-            // dB_phi/dt = +d_r E_z : finite difference along grid axis 0 (r). the phi-component of the
-            // cyl curl is metric-free, and the discrete d-of-d still cancels (proven).
-            let inv_dr = Gv::ONE
-                / (gv_axis_face_at(cx, 0, spacing[0], 1) - gv_axis_face_at(cx, 0, spacing[0], 0));
-            let ez_rp = ct_field_at(
-                cx,
-                CtScratchKey::edge(CtEdgeCt::Emf, CtWireName::Ez),
-                2,
-                &[1, 0],
-            );
-            b + dt * inv_dr * (ez_rp - ez)
-        };
-        vec![KernelWrite::new(
-            "b_new",
-            CtFaceCt::BFaceSweep,
-            b_new.node(),
-        )]
+            edge.dt * inv * (far - edge.near)
+        }
     })
 }
 
-/// the 2.5D spherical (r-theta plane, out-of-plane phi) CT curl from the single corner EMF
-/// E_phi (`efield[0]`), in-place on `b` (`bface[dir]`). faraday dB/dt = -curl E with E = E_phi phi-hat
-/// (axisymmetric) gives the spherical-metric in-plane update:
-///   dir=0 (B_r,   r-face):     dB_r/dt   = -(1/(r_f sin th_c)) d_th(sin th * E_phi)   (th = grid axis 1)
-///   dir=1 (B_th, theta-face):  dB_th/dt  = +(1/r_c) d_r(r * E_phi)                     (r  = grid axis 0)
-/// r_f is the r-face radius (where B_r lives); r_c / th_c are the staggered cell centers. mirrors
-/// `rmhd_ct_curl_cyl_rz_gv` with the added sin(theta) area weight on the B_r update (and the
-/// opposite B_theta sign vs the cylinder's B_z). div(B)=0 preservation for a nontrivial poloidal
-/// (B_r, B_theta) field is pinned by tests/rmhd_ct_curl_2d_sph_poloidal_divb.rs: B = curl(A_phi)
-/// through this kernel, area-weighted div machine-zero both before and after a curl(E_phi) step.
+/// spherical poloidal fluxes use r sin(theta) on azimuthal edges and
+/// midpoint quadrature in the transverse face measure.
 pub fn rmhd_ct_curl_2d_sph_gv(dir: SweepAxis, spacing: &[Spacing]) -> KernelProgram {
-    let dir = dir.index();
-    trace_kernel(|cx| {
-        let b = ct_field(cx, CtFaceCt::BFaceSweep);
-        let ez = ct_field(cx, CtScratchKey::edge(CtEdgeCt::Emf, CtWireName::Ez)); // the out-of-plane corner EMF E_phi
-        let dt = cx.scalar("dt");
-        // positional scalar ABI: the runtime curl dispatch pushes [dt, x_lo_0, dx_0, x_lo_1, dx_1]
-        // every dir (see rmhd_ct_curl_cyl_rz_gv). pin the full geom set in canonical order up front.
-        for ax in 0..2 {
-            let _ = gv_axis_face_at(cx, ax, spacing[ax], 0);
-            let _ = gv_axis_face_at(cx, ax, spacing[ax], 1);
-        }
+    plane_curl([0, 1], dir.index(), Some(spacing), |edge, across| {
         let half = Gv::from_f64(0.5);
-        let b_new = if dir == 0 {
-            // dB_r/dt = -(1/(r_f sin th_c)) d_th(sin th E_phi). r_f = the low r-face (B_r lives there);
-            // th_lo/th_hi are the corner thetas bounding this r-face, th_c the cell-center theta.
-            let r_f = gv_axis_face_at(cx, 0, spacing[0], 0);
-            let th_lo = gv_axis_face_at(cx, 1, spacing[1], 0);
-            let th_hi = gv_axis_face_at(cx, 1, spacing[1], 1);
-            let th_c = (th_lo + th_hi) * half;
-            let inv_dth = Gv::ONE / (th_hi - th_lo);
-            let ez_thp = ct_field_at(
-                cx,
-                CtScratchKey::edge(CtEdgeCt::Emf, CtWireName::Ez),
-                2,
-                &[0, 1],
-            );
-            b - dt
-                * (Gv::ONE / (r_f * th_c.sin()))
-                * inv_dth
-                * (th_hi.sin() * ez_thp - th_lo.sin() * ez)
+        let radius = (across == 1).then(|| gv_axis_face_at(edge.cx, 0, spacing[0], 0));
+        let lo = gv_axis_face_at(edge.cx, across, spacing[across], 0);
+        let hi = gv_axis_face_at(edge.cx, across, spacing[across], 1);
+        let center = (lo + hi) * half;
+        let inv = Gv::ONE / (hi - lo);
+        let far = edge.far();
+        if let Some(radius) = radius {
+            edge.dt
+                * (Gv::ONE / (radius * center.sin()))
+                * inv
+                * (hi.sin() * far - lo.sin() * edge.near)
         } else {
-            // dB_th/dt = +(1/r_c) d_r(r E_phi). r_lo/r_hi are the corner radii bounding this theta-face,
-            // r_c the cell-center radius (opposite sign to the cylinder's B_z update).
-            let r_lo = gv_axis_face_at(cx, 0, spacing[0], 0);
-            let r_hi = gv_axis_face_at(cx, 0, spacing[0], 1);
-            let r_c = (r_lo + r_hi) * half;
-            let inv_dr = Gv::ONE / (r_hi - r_lo);
-            let ez_rp = ct_field_at(
-                cx,
-                CtScratchKey::edge(CtEdgeCt::Emf, CtWireName::Ez),
-                2,
-                &[1, 0],
-            );
-            b + dt * (Gv::ONE / r_c) * inv_dr * (r_hi * ez_rp - r_lo * ez)
-        };
-        vec![KernelWrite::new(
-            "b_new",
-            CtFaceCt::BFaceSweep,
-            b_new.node(),
-        )]
+            edge.dt * (Gv::ONE / center) * inv * (hi * far - lo * edge.near)
+        }
     })
 }
 
-/// the 2.5D curved-spacetime (r-theta plane) CT curl from the single densitized corner EMF
-/// `Etilde_phi` (`efield[0]`), in-place on the physical `b` (`bface[dir]`). the update evolves the
-/// densitized field Btilde^i = sqrt(gamma) B^i with the coordinate curl — the form whose
-/// discrete divergence d_i Btilde^i telescopes to zero for arbitrary per-face constant weights —
-/// then divides back by this face's own weight `w = sqrt(gamma)(face center) x coordinate
-/// length` so the stored value stays the physical B every consumer reads. with the two in-plane
-/// grid axes `axes = [a0, a1]` (spherical [r, theta], cartesian [x, y], cylindrical r-z [R, z]):
-///   dir=0 (B_a0, a0-face):  B_a0 -= s dt (Etilde(a1_hi) - Etilde(a1_lo)) / (sqrtg(a0_f, a1_c) da1)
-///   dir=1 (B_a1, a1-face):  B_a1 += s dt (Etilde(a0_hi) - Etilde(a0_lo)) / (sqrtg(a0_c, a1_f) da0)
-/// from d_t Btilde^i = -eps^{ijk} d_j Etilde_k with k the out-of-plane component: s is the
-/// orientation eps(a0, a1, k) of the grid pair, +1 where the grid axes carry the cyclic pair
-/// (spherical [r, theta], cartesian [x, y], the disk [R, phi]) and -1 on the cylindrical [R, z]
-/// plane, whose cyclic in-plane pair is (z, R). sqrt(gamma) comes from the metric
-/// trait at the face center via `gr_adm_at` / `gr_plane_pos`, so one builder serves every
-/// KS-family chart. div preservation for a nontrivial poloidal field is pinned by
-/// tests/rmhd_ct_curl_2d_sph_gr_divb.rs (the w-weighted divergence, machine-zero).
+/// curved planes carry densitized corner EMFs. the face measure uses
+/// sqrt(gamma) at the face center and the coordinate width across it.
 pub fn rmhd_ct_curl_2d_sph_gr_gv(
     dir: usize,
     spacetime: Spacetime,
@@ -336,180 +228,99 @@ pub fn rmhd_ct_curl_2d_sph_gr_gv(
     spacing: &[Spacing],
     axes: &[usize],
 ) -> KernelProgram {
-    trace_kernel(|cx| {
-        let b = ct_field(cx, CtFaceCt::BFaceSweep);
-        let ez = ct_field(cx, CtScratchKey::edge(CtEdgeCt::Emf, CtWireName::Ez)); // the out-of-plane densitized corner EMF Etilde
-        let dt = cx.scalar("dt");
-        // positional scalar ABI mirror of the flat curl: pin [x_lo_0, dx_0, x_lo_1, dx_1] up front.
-        for ax in 0..2 {
-            let _ = gv_axis_face_at(cx, ax, spacing[ax], 0);
-            let _ = gv_axis_face_at(cx, ax, spacing[ax], 1);
-        }
+    plane_curl([axes[0], axes[1]], dir, Some(spacing), |edge, across| {
         let half = Gv::from_f64(0.5);
-        let sqrtg = |p0, p1| gr_adm_at(cx, spacetime, coords, gr_plane_pos(coords, axes, p0, p1)).1;
-        // the grid pair is cyclic when the first cyclic in-plane component lies on grid axis 0
-        let cyclic = gr_ct_plane(axes).2 == 0;
-        let b_new = if dir == 0 {
-            // B_a0 lives on the low a0-face; a1_lo/a1_hi are the bounding corners of the a1 axis.
-            let a0_f = gv_axis_face_at(cx, 0, spacing[0], 0);
-            let a1_lo = gv_axis_face_at(cx, 1, spacing[1], 0);
-            let a1_hi = gv_axis_face_at(cx, 1, spacing[1], 1);
-            let a1_c = (a1_lo + a1_hi) * half;
-            let w = sqrtg(a0_f, a1_c) * (a1_hi - a1_lo);
-            let ez_a1p = ct_field_at(
-                cx,
-                CtScratchKey::edge(CtEdgeCt::Emf, CtWireName::Ez),
-                2,
-                &[0, 1],
-            );
-            let change = dt * (ez_a1p - ez) / w;
-            if cyclic { b - change } else { b + change }
+        let coord = |aa: usize, side| gv_axis_face_at(edge.cx, aa, spacing[aa], side);
+        let x = coord(0, 0);
+        let x_hi = (across == 0).then(|| coord(0, 1));
+        let y = coord(1, 0);
+        let (pos, lo, hi) = if let Some(hi) = x_hi {
+            let pos = gr_plane_pos(coords, axes, (x + hi) * half, y);
+            (pos, x, hi)
         } else {
-            // B_a1 lives on the low a1-face; a0_lo/a0_hi are the bounding corners of the a0 axis.
-            let a0_lo = gv_axis_face_at(cx, 0, spacing[0], 0);
-            let a0_hi = gv_axis_face_at(cx, 0, spacing[0], 1);
-            let a1_f = gv_axis_face_at(cx, 1, spacing[1], 0);
-            let a0_c = (a0_lo + a0_hi) * half;
-            let w = sqrtg(a0_c, a1_f) * (a0_hi - a0_lo);
-            let ez_a0p = ct_field_at(
-                cx,
-                CtScratchKey::edge(CtEdgeCt::Emf, CtWireName::Ez),
-                2,
-                &[1, 0],
-            );
-            let change = dt * (ez_a0p - ez) / w;
-            if cyclic { b + change } else { b - change }
+            let hi = coord(1, 1);
+            let pos = gr_plane_pos(coords, axes, x, (y + hi) * half);
+            (pos, y, hi)
         };
-        vec![KernelWrite::new(
-            "b_new",
-            CtFaceCt::BFaceSweep,
-            b_new.node(),
-        )]
+        let sqrtg = gr_adm_at(edge.cx, spacetime, coords, pos).1;
+        let area = sqrtg * (hi - lo);
+        edge.dt * (edge.far() - edge.near) / area
     })
 }
 
-/// the 3D CT curl B-update along face axis `dir` (in-place on `b`), mirror of
-/// `rmhd::rmhd_ct_curl_3d_dir`: `B_dir += dt*curl`, `curl = dE_p1/dx_p2 - dE_p2/dx_p1`
-/// (cartesian, uniform `id_p1`/`id_p2`) or the orthogonal h-weighted curl (curvilinear, via
-/// `ct_curl_metric_gv`). reads e_p1/e_p2 at the cell + `+e_p2`/`+e_p1`. div(B)=0 preserved.
+fn incident<'t>(cx: TraceCx<'t>, face: Face, edge: Edge) -> Gv<'t> {
+    ct_field_at(
+        cx,
+        incident_key(face, edge, 3),
+        3,
+        &edge.at.map(|ii| ii as i32),
+    )
+}
+
+/// Cartesian and orthogonal 3D faces use the same cyclic stencil.
+/// orthogonal fields carry edge scale factors inside each difference.
 pub fn rmhd_ct_curl_3d_dir_gv(coords: Coords, spacing: &[Spacing], dir: usize) -> KernelProgram {
+    let face = Face::at_origin(dir);
     trace_kernel(|cx| {
         let b = ct_field(cx, CtFaceCt::BFaceSweep);
         let dt = cx.scalar("dt");
+        let [u, _] = face.tangents();
         let curl = if coords == Coords::Cartesian {
-            let incident = |wire: CtWireName, side| {
-                let name = wire.render();
-                let field = CtEdgeCt::EmfIncident(side);
-                move |edge: Edge| gv_field_at(cx, &name, field, 3, &edge.at.map(|ii| ii as i32))
-            };
-            induction_rate(
-                [Axis::X, Axis::Y, Axis::Z][dir],
-                [cx.scalar("id_p1"), cx.scalar("id_p2")],
-                incident(CtWireName::EP1, Transverse::A),
-                incident(CtWireName::EP2, Transverse::B),
-            )
+            let inv_u = cx.scalar("id_p1");
+            let inv_v = cx.scalar("id_p2");
+            face.induction_rate(|across, low, high| {
+                let inv = if across == u { inv_u } else { inv_v };
+                let near = incident(cx, face, low);
+                inv * (incident(cx, face, high) - near)
+            })
         } else {
-            let p1 = (dir + 1) % 3;
-            let p2 = (dir + 2) % 3;
-            let m = ct_curl_metric_gv(cx, coords, spacing, dir);
-            let off = |ax: usize| -> [i32; 3] {
-                let mut o = [0, 0, 0];
-                o[ax] = 1;
-                o
-            };
-            // (1/(h_p1c h_p2c)) [ d(h_p1 E_p1)/dx_p2 - d(h_p2 E_p2)/dx_p1 ], h-weighted edge EMFs.
-            let de = |key: &str, runtime: CtEdgeCt, ax: usize, w_here, w_plus, inv_dx| {
-                let e_h = gv_field_at(cx, key, runtime, 3, &[0, 0, 0]);
-                let e_p = gv_field_at(cx, key, runtime, 3, &off(ax));
-                (w_plus * e_p - w_here * e_h) * inv_dx
-            };
-            let de1 = de(
-                &CtWireName::EP1.render(),
-                CtEdgeCt::EmfIncident(Transverse::A),
-                p2,
-                m.h1_here,
-                m.h1_p2,
-                m.inv_dx_p2,
-            );
-            let de2 = de(
-                &CtWireName::EP2.render(),
-                CtEdgeCt::EmfIncident(Transverse::B),
-                p1,
-                m.h2_here,
-                m.h2_p1,
-                m.inv_dx_p1,
-            );
-            m.inv_pref * (de1 - de2)
+            let m = ct_curl_metric_gv(cx, coords, spacing, face);
+            m.inv_pref
+                * face.induction_rate(|across, low, high| {
+                    let (w0, w1, inv) = if across == u {
+                        (m.h2_here, m.h2_p1, m.inv_dx_p1)
+                    } else {
+                        (m.h1_here, m.h1_p2, m.inv_dx_p2)
+                    };
+                    let near = incident(cx, face, low);
+                    let far = incident(cx, face, high);
+                    (w1 * far - w0 * near) * inv
+                })
         };
-        let b_new = b + dt * curl;
-        vec![KernelWrite::new(
-            "b_new",
-            CtFaceCt::BFaceSweep,
-            b_new.node(),
-        )]
+        let next = b + dt * curl;
+        vec![KernelWrite::new("b_new", CtFaceCt::BFaceSweep, next.node())]
     })
 }
 
-/// the curved-spacetime 3D CT face-B update along face axis `dir` from the two incident
-/// densitized edge EMFs: the coordinate curl of Etilde divided by the face's own
-/// sqrt(gamma) — the densitized induction d(sqrt(gamma) B)/dt = -curl(Etilde) solved for
-/// B at the face point, so div(sqrt(gamma) B) is preserved exactly (the coordinate curl
-/// telescopes for any weight).
+/// densitized edge samples already include the metric. divide the
+/// coordinate curl by the face value of sqrt(gamma) once.
 pub fn rmhd_ct_curl_3d_gr_dir_gv(
     dir: usize,
     spacetime: Spacetime,
     coords: Coords,
     spacing: &[Spacing],
 ) -> KernelProgram {
+    let face = Face::at_origin(dir);
     trace_kernel(|cx| {
-        let p1 = (dir + 1) % 3;
-        let p2 = (dir + 2) % 3;
         let b = ct_field(cx, CtFaceCt::BFaceSweep);
         let dt = cx.scalar("dt");
-        // positional scalar ABI: pin every axis's face coords up front (the runtime pushes the
-        // full geom set in axis order, and the binding holds only while every slot is registered).
-        for ax in 0..3 {
-            let _ = gv_axis_face_at(cx, ax, spacing[ax], 0);
-            let _ = gv_axis_face_at(cx, ax, spacing[ax], 1);
-        }
+        pin_spacing(cx, spacing, 3);
         let half = Gv::from_f64(0.5);
-        let a_f = |ax: usize, o: i64| gv_axis_face_at(cx, ax, spacing[ax], o);
-        let a_c = |ax: usize| (a_f(ax, 0) + a_f(ax, 1)) * half;
-        // sqrt(gamma) at this face's center: on the low dir-face, centered transversely.
-        let face_pos = {
-            let mut x = [Gv::ZERO; 3];
-            x[dir] = a_f(dir, 0);
-            x[p1] = a_c(p1);
-            x[p2] = a_c(p2);
-            Tensor::new(x)
-        };
-        let sqrtg = gr_adm_at(cx, spacetime, coords, face_pos).1;
-        let off = |ax: usize| -> [i32; 3] {
-            let mut o = [0, 0, 0];
-            o[ax] = 1;
-            o
-        };
-        let inv_dx = |ax: usize| Gv::ONE / (a_f(ax, 1) - a_f(ax, 0));
-        let de = |key: &str, runtime: CtEdgeCt, ax: usize| {
-            let e_h = gv_field_at(cx, key, runtime, 3, &[0, 0, 0]);
-            let e_p = gv_field_at(cx, key, runtime, 3, &off(ax));
-            (e_p - e_h) * inv_dx(ax)
-        };
-        let de1 = de(
-            &CtWireName::EP1.render(),
-            CtEdgeCt::EmfIncident(Transverse::A),
-            p2,
-        );
-        let de2 = de(
-            &CtWireName::EP2.render(),
-            CtEdgeCt::EmfIncident(Transverse::B),
-            p1,
-        );
-        let b_new = b + dt * (de1 - de2) / sqrtg;
-        vec![KernelWrite::new(
-            "b_new",
-            CtFaceCt::BFaceSweep,
-            b_new.node(),
-        )]
+        let a_f = |aa: usize, side| gv_axis_face_at(cx, aa, spacing[aa], side);
+        let a_c = |aa: usize| (a_f(aa, 0) + a_f(aa, 1)) * half;
+        let [p1, p2] = face.tangents().map(Axis::index);
+        let mut x = [Gv::ZERO; 3];
+        x[dir] = a_f(dir, 0);
+        x[p1] = a_c(p1);
+        x[p2] = a_c(p2);
+        let sqrtg = gr_adm_at(cx, spacetime, coords, Tensor::new(x)).1;
+        let curl = face.induction_rate(|across, low, high| {
+            let near = incident(cx, face, low);
+            let far = incident(cx, face, high);
+            let aa = across.index();
+            (far - near) * (Gv::ONE / (a_f(aa, 1) - a_f(aa, 0)))
+        });
+        let next = b + dt * curl / sqrtg;
+        vec![KernelWrite::new("b_new", CtFaceCt::BFaceSweep, next.node())]
     })
 }

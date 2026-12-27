@@ -15,9 +15,7 @@ use super::super::{
     minmod3,
 };
 use super::reconstruction::recon_face_to_edge;
-use super::{
-    corner_advection, gr_adm_at, gr_ct_plane, gr_plane_pos,
-};
+use super::{corner_advection, gr_adm_at, gr_ct_plane, gr_plane_pos};
 use symbi_ir::{
     CtCellCt, CtEdgeCt, CtFaceCt, CtWireName, KernelProgram, KernelWrite, PlaneComp, Transverse,
     trace_kernel,

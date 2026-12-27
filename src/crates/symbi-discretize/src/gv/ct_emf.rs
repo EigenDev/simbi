@@ -21,6 +21,7 @@ mod uct_hllc;
 mod uct_hlld;
 mod uct_rmhd;
 
+use crate::constrained_transport::emf::{UctDir, hlld_wave_sum_terms, ideal_component};
 pub use cell_field::{
     imhd_bcell_from_bface_gv, rmhd_bcell_from_bface_gr_gv, rmhd_bcell_from_bface_gv,
     rmhd_poynting_transfer_gv,
@@ -37,7 +38,6 @@ pub use resistive::{
     rmhd_resistive_emf_2d_gv, rmhd_resistive_emf_3d_dir_gv, rmhd_resistive_emf_cyl_rz_gv,
     rmhd_resistive_emf_ortho_gv,
 };
-use crate::constrained_transport::emf::{UctDir, hlld_wave_sum_terms, ideal_component};
 use symbi_algebra::algebra::Numeric;
 use symbi_carrier::Scalar;
 pub use uct_gr::{rmhd_edge_emf_uct_hlld_gr_3d_gv, rmhd_edge_emf_uct_hlld_gr_gv};
@@ -59,6 +59,22 @@ use symbi_ir::{
     CtCellCt, CtEdgeCt, CtScratchKey, CtWireName, KernelProgram, KernelWrite, PlaneComp,
     trace_kernel,
 };
+
+// energy and induction read the same staggered edge buffers. the first
+// and second incident buffers follow the positive cyclic frame of the face.
+fn incident_key(
+    face: crate::constrained_transport::Face,
+    edge: crate::constrained_transport::Edge,
+    ndim: usize,
+) -> CtScratchKey {
+    CtScratchKey::spelled(if ndim == 2 {
+        CtWireName::Ez
+    } else if edge.along == face.tangents()[0] {
+        CtWireName::EP1
+    } else {
+        CtWireName::EP2
+    })
+}
 
 /// chart-generic ADM data (lapse alpha, sqrt(det gamma), full shift beta) at a world position, for
 /// the curved-spacetime CT stack. one (spacetime, coords) match selects the KS-family metric of the

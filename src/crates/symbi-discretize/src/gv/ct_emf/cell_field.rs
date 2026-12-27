@@ -7,36 +7,26 @@
 //   use crate::gv::rmhd_poynting_transfer_gv;
 // =============================================================================
 
-use crate::constrained_transport::{Axis, Face, Induction};
+use crate::constrained_transport::{Face, Induction};
 use symbi_algebra::algebra::Numeric;
 
 use super::super::{Coords, FieldRef, Gv, Spacetime, Spacing, ct_field, ct_field_at, gv_field_at};
 use symbi_ir::{
-    CtEdgeCt, CtFaceCt, CtScratchKey, CtWireName, KernelProgram, KernelWrite, KernelWrites,
-    PhysComp, SweepAxis, Transverse, trace_kernel,
+    CtFaceCt, KernelProgram, KernelWrite, KernelWrites, PhysComp, SweepAxis, trace_kernel,
 };
 
 /// replace each in-plane induction flux in the electromagnetic energy transport
 /// with the oriented mean of the two incident edge fields. the saved fan energy
 /// lets a first-order redo rebuild the transfer exactly once after splicing.
 pub fn rmhd_poynting_transfer_gv(ndim: usize, dir: SweepAxis) -> KernelProgram {
-    let face = Face {
-        normal: [Axis::X, Axis::Y, Axis::Z][dir.index()],
-        at: [0; 3],
-    };
+    let face = Face::at_origin(dir.index());
     trace_kernel(|cx| {
         let riemann = cx.field("flux_nrg", FieldRef::flux_nrg());
         let energy = face.compatible_energy_flux(
             ndim,
             riemann,
             |edge| {
-                let key = if ndim == 2 {
-                    CtScratchKey::edge(CtEdgeCt::Emf, CtWireName::Ez)
-                } else if edge.along == face.tangents()[0] {
-                    CtScratchKey::edge(CtEdgeCt::EmfIncident(Transverse::A), CtWireName::EP1)
-                } else {
-                    CtScratchKey::edge(CtEdgeCt::EmfIncident(Transverse::B), CtWireName::EP2)
-                };
+                let key = super::incident_key(face, edge, ndim);
                 if edge.at == face.at {
                     ct_field(cx, key)
                 } else {

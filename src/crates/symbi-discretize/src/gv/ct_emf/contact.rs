@@ -11,8 +11,8 @@ use symbi_algebra::algebra::Numeric;
 
 use super::super::{Gv, TraceCx, gv_field_at, gv_register_field};
 use super::UctHlldFan;
-use crate::constrained_transport::emf::{contact_emf, ideal_component};
 use super::reconstruction::edge_corner_offsets;
+use crate::constrained_transport::emf::{contact_emf, ideal_component};
 use symbi_hydro::energy::{Adiabatic, IsoModel};
 use symbi_ir::{
     CtCellCt, CtEdgeCt, CtFaceCt, CtWireName, KernelProgram, KernelWrite, PlaneComp, Transverse,

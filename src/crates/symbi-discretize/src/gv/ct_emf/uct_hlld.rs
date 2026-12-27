@@ -11,10 +11,8 @@ use crate::constrained_transport::emf::{UctDir, uct_master_emf, weighted_average
 use symbi_algebra::algebra::Numeric;
 
 use super::super::{Gv, PrimG, Tensor, gv_field_at, gv_register_field};
-use super::reconstruction::{
-    edge_corner_offsets, recon_cell_to_face, recon_face_to_edge,
-};
 use super::UctHlldFan;
+use super::reconstruction::{edge_corner_offsets, recon_cell_to_face, recon_face_to_edge};
 use symbi_algebra::{FaceNormal, Normalized};
 use symbi_hydro::energy::{Adiabatic, IsoModel};
 use symbi_hydro::mhd_state::MhdPrimG;

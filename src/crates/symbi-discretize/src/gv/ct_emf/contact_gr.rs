@@ -12,8 +12,8 @@ use symbi_algebra::algebra::Numeric;
 use super::super::{
     Coords, Gv, Spacetime, Spacing, Tensor, gv_axis_face_at, gv_field_at, gv_register_field,
 };
-use crate::constrained_transport::emf::{contact_emf, densitized_emf};
 use super::{gr_adm_at, gr_ct_plane, gr_plane_pos};
+use crate::constrained_transport::emf::{contact_emf, densitized_emf};
 use symbi_ir::{
     CtCellCt, CtEdgeCt, CtFaceCt, CtWireName, KernelProgram, KernelWrite, PlaneComp, Transverse,
     trace_kernel,

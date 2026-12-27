@@ -42,6 +42,14 @@ pub fn boundary(at: Vertex) -> [(Face, Face); 3] {
 }
 
 impl Face {
+    /// a face at the origin turns edge vertices into relative stencil offsets.
+    pub(crate) fn at_origin(normal: usize) -> Self {
+        Self {
+            normal: [X, Y, Z][normal],
+            at: [0; 3],
+        }
+    }
+
     pub(crate) fn tangents(self) -> [Axis; 2] {
         match self.normal {
             X => [Y, Z],
@@ -61,47 +69,36 @@ impl Face {
             (edge(v, offset(at, u)), edge(v, at)),
         ]
     }
-}
 
-// only z-directed edges contribute to the in-plane curl. the transverse
-// spacing belongs to the axis separating those edges.
-pub(crate) fn advance_xy<S: Scalar>(
-    normal: Axis,
-    entry: S,
-    ez: S,
-    dt: S,
-    inverse_width: impl Fn(Axis) -> S,
-    sample: impl Fn(Edge) -> S,
-) -> S {
-    let face = Face { normal, at: [0; 3] };
-    let [(u_low, u_high), (v_high, v_low)] = face.boundary();
-    let change = |across, edge| {
-        let inverse = inverse_width(across);
-        let far = sample(edge);
-        dt * inverse * (far - ez)
-    };
-    match (u_low.along, v_low.along) {
-        (Z, across) => entry + change(across, u_high),
-        (across, Z) => entry - change(across, v_high),
-        _ => unreachable!("an xy sweep has an x or y normal"),
+    /// evaluate both forward differences in cyclic order. the caller supplies
+    /// the metric factors for each oriented edge and transverse interval.
+    pub(crate) fn induction_rate<S: Scalar>(self, difference: impl Fn(Axis, Edge, Edge) -> S) -> S {
+        let [(u_low, u_high), (v_high, v_low)] = self.boundary();
+        difference(v_low.along, u_low, u_high) - difference(u_low.along, v_low, v_high)
     }
 }
 
-// the two line lengths cancel against the face area. evaluate each
-// forward difference in the field's own incident edge buffer.
-pub(crate) fn induction_rate<S: Scalar>(
-    normal: Axis,
-    [inv_u, inv_v]: [S; 2],
-    read_u: impl Fn(Edge) -> S,
-    read_v: impl Fn(Edge) -> S,
+/// project a 3D face onto a coordinate plane. axes maps grid slots to
+/// physical components. the surviving pair runs along the omitted axis.
+/// the change uses grid indices while its sign follows physical orientation.
+pub(crate) fn advance_plane<S: Scalar>(
+    axes: [usize; 2],
+    dir: usize,
+    entry: S,
+    change: impl FnOnce(usize, [i32; 2]) -> S,
 ) -> S {
-    let face = Face { normal, at: [0; 3] };
-    let [(u_low, u_high), (v_high, v_low)] = face.boundary();
-    let eu = read_u(u_low);
-    let de_u = inv_v * (read_u(u_high) - eu);
-    let ev = read_v(v_low);
-    let de_v = inv_u * (read_v(v_high) - ev);
-    de_u - de_v
+    assert_ne!(axes[0], axes[1], "a CT plane requires two distinct axes");
+    let face = Face::at_origin(axes[dir]);
+    let [(_, u_high), (v_high, v_low)] = face.boundary();
+    let across = 1 - dir;
+    let positive = axes[across] == v_low.along.index();
+    let far = if positive { u_high } else { v_high };
+    let delta = change(across, axes.map(|aa| far.at[aa] as i32));
+    if positive {
+        entry + delta
+    } else {
+        entry - delta
+    }
 }
 
 /// the induction flux and resolved magnetic field of one transverse
@@ -143,5 +140,61 @@ impl Face {
             change = change + (oriented - fan.flux) * fan.resolved;
         }
         fan_energy + change
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "a CT plane requires two distinct axes")]
+    fn a_repeated_axis_has_no_plane_orientation() {
+        let _ = advance_plane([0, 0], 0, 1., |_, _| 0.);
+    }
+
+    #[test]
+    fn plane_orientation_uses_physical_axes_and_offsets_use_grid_slots() {
+        // the first three ordered planes have positive handedness and
+        // the reversed planes have negative handedness.
+        for (axes, sign) in [
+            ([0, 1], 1.),
+            ([1, 2], 1.),
+            ([2, 0], 1.),
+            ([1, 0], -1.),
+            ([2, 1], -1.),
+            ([0, 2], -1.),
+        ] {
+            let change = |aa: usize, offset: [i32; 2]| {
+                assert_eq!(offset, [[1, 0], [0, 1]][aa]);
+                [2., 3.][aa]
+            };
+            assert_eq!(advance_plane(axes, 0, 8., change), 8. - sign * 3.);
+            assert_eq!(advance_plane(axes, 1, 8., change), 8. + sign * 2.);
+        }
+    }
+
+    #[test]
+    fn the_plane_keeps_the_out_of_plane_induction_term_in_the_fan() {
+        let face = Face {
+            normal: Y,
+            at: [7, 3, 0],
+        };
+        let electric = |edge: Edge| {
+            assert_eq!(edge.along, Z);
+            match edge.at {
+                [7, 3, 0] => 2.,
+                [8, 3, 0] => 6.,
+                _ => panic!("edge outside the face"),
+            }
+        };
+        let energy = face.compatible_energy_flux(2, 32., electric, |axis| {
+            assert_eq!(axis, X);
+            Induction {
+                flux: 1.,
+                resolved: 3.,
+            }
+        });
+        assert_eq!(energy, 41.);
     }
 }
