@@ -24,7 +24,7 @@ mod points;
 pub use points::{ExchangePoint, SLIP_STATE, SLIP_SHARED_FACES, SLIP_CELLS, FinePoint, AuditAt};
 
 mod schema;
-pub use schema::{FieldKind, FieldEntry, FieldSchema, FieldLayout};
+pub use schema::{FieldKind, FieldEntry, FieldSchema, FieldLayout, HaloSource};
 
 mod stencils;
 
@@ -320,6 +320,7 @@ impl<const D: usize> ExchangePlan<D> {
         seam: Option<PolarSeam>,
         interior_lo: &dyn Fn(TileId) -> Option<[isize; D]>,
     ) -> Result<Self, PlanError> {
+        schema.check_reach(ng).map_err(PlanError::Partition)?;
         let counts = partition.counts();
         if let Some(s) = &seam {
             if s.slabs.iter().sum::<usize>() % 2 != 0 {
@@ -512,14 +513,10 @@ impl<const D: usize> ExchangePlan<D> {
         Ok(Self { digest, ..plan })
     }
 
-    /// whether `transfer` moves at `point`: an interface audit at the `Audit` points, a banded
-    /// cell field at the `Troubled` points, every other transfer at every other root point;
-    /// a root plan moves nothing at a fine point.
+    /// the producer chooses the root barrier. shared faces have a separate
+    /// audit point, and each refined role maps its own points onto the root.
     pub fn moves_at(&self, transfer: &Transfer<D>, point: ExchangePoint) -> bool {
-        let banded = matches!(
-            self.schema.entries[transfer.field as usize].kind,
-            FieldKind::CellBand(_)
-        );
+        let source = self.schema.entries[transfer.field as usize].source;
         match point {
             ExchangePoint::Fine { .. }
             | ExchangePoint::CorrectedFaces
@@ -540,8 +537,8 @@ impl<const D: usize> ExchangePlan<D> {
             ExchangePoint::Audit(_) => transfer.audit,
             ExchangePoint::Troubled(_)
             | ExchangePoint::EquilibriumTroubled
-            | ExchangePoint::EquilibriumLevel { troubled: true, .. } => banded,
-            _ => !banded && !transfer.audit,
+            | ExchangePoint::EquilibriumLevel { troubled: true, .. } => source == HaloSource::Mark && !transfer.audit,
+            _ => source == HaloSource::State && !transfer.audit,
         }
     }
 
@@ -606,14 +603,19 @@ impl<const D: usize> ExchangePlan<D> {
         h.u32(self.schema.len() as u32);
         for e in &self.schema.entries {
             h.str(&e.name);
+            // preserve the original tags for state cells, faces and mark bands.
+            let tags = match e.source {
+                HaloSource::State => [0, 1, 3],
+                HaloSource::Mark => [4, 5, 2],
+            };
             match e.kind {
-                FieldKind::Cell => h.u8(0),
+                FieldKind::Cell => h.u8(tags[0]),
                 FieldKind::Face(d) => {
-                    h.u8(1);
+                    h.u8(tags[1]);
                     h.u8(d);
                 }
                 FieldKind::CellBand(band) => {
-                    h.u8(2);
+                    h.u8(tags[2]);
                     h.u8(band);
                 }
             }

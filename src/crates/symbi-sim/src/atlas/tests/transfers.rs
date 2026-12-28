@@ -419,3 +419,72 @@ fn transfer_ids_follow_schedule_order_and_tiles_index_flat() {
     assert_eq!(first.src.0 as usize, leg.hi);
     assert_eq!(first.dst.0 as usize, leg.lo);
 }
+
+#[test]
+fn a_band_must_fit_the_available_cell_halo() {
+    let partition = Partition::uniform([16, 12], [2, 1]).unwrap();
+    let compile = |width| {
+        let schema = FieldSchema::new().cell_band("mark", width);
+        ExchangePlan::compile(&partition, &Topology::open(), &schema, 2)
+    };
+    let full = compile(2).unwrap();
+    assert_eq!(full.transfers().count(), 2);
+    for width in [3, 0] {
+        let error = compile(width).expect_err("the complete band must fit");
+        assert!(error.to_string().contains("mark"), "{error}");
+    }
+}
+
+#[test]
+fn identical_bands_move_at_their_own_producers_barriers() {
+    let partition = ragged();
+    let compile = |schema| ExchangePlan::compile(&partition, &Topology::open(), &schema, 3).unwrap();
+    let state = compile(FieldSchema::new().state_band("cell", 1));
+    let marked = compile(FieldSchema::new().cell_band("cell", 1));
+    assert_eq!(state.axes, marked.axes);
+    assert_ne!(state.digest, marked.digest);
+    let both = compile(FieldSchema::new().state_band("state", 1).cell_band("marked", 1));
+    let mut seen = [0; 2];
+    for transfer in both.transfers() {
+        let is_state = transfer.field == 0;
+        seen[transfer.field as usize] += 1;
+        for point in [ExchangePoint::Prime, ExchangePoint::Stage(1), ExchangePoint::Rollback] {
+            assert_eq!(both.moves_at(transfer, point), is_state);
+        }
+        for point in [ExchangePoint::Troubled(0), ExchangePoint::EquilibriumTroubled] {
+            assert_eq!(both.moves_at(transfer, point), !is_state);
+        }
+        assert!(!both.moves_at(transfer, ExchangePoint::Audit(AuditAt::Prime)));
+    }
+    assert!(seen[0] > 0 && seen[0] == seen[1]);
+}
+
+#[test]
+fn the_wire_slots_bind_dye_and_each_staggered_component_to_its_own_field() {
+    let sim = mhd_tile(&ragged(), 0, 2).with_passive_scalar().unwrap();
+    let store = &*sim;
+    let gas = &store.fields.prim;
+    let mag = store.fields.mhd.as_ref().unwrap();
+    let expected = [
+        ("rho", &gas.rho),
+        ("v0", &gas.vel[0]),
+        ("v1", &gas.vel[1]),
+        ("v2", &gas.vel[2]),
+        ("pre", gas.pre.as_ref().unwrap()),
+        ("chi", gas.chi.as_ref().unwrap()),
+        ("b0", &mag.bcell.b[0]),
+        ("b1", &mag.bcell.b[1]),
+        ("b2", &mag.bcell.b[2]),
+        ("bface0", &mag.bface.b[0]),
+        ("bface1", &mag.bface.b[1]),
+        ("fofc_flag", &store.workspace.fofc_flag),
+    ];
+    let schema = crate::decomp::plan_schema(store);
+    let fields = crate::decomp::plan_fields(store);
+    assert_eq!(schema.len(), expected.len());
+    assert_eq!(fields.len(), expected.len());
+    for (ii, (name, field)) in expected.into_iter().enumerate() {
+        assert_eq!(schema.entries[ii].name, name);
+        assert!(std::ptr::eq(fields[ii], field), "incorrect binding for {name}");
+    }
+}
