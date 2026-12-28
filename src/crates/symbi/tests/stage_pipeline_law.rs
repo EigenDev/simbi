@@ -1310,12 +1310,11 @@ fn a_fused_update_is_declared_from_its_own_kernel_or_held_in_tile_order() {
     let store: &Store = &tile;
     let input = |field, version| StageInput { field, part: Part::Interior, version, reach: 0 };
     // the baked family: the update launches `adiabatic_godunov_stage_with_uniform_accel_2d`
-    let pair = SimulationLaws::new(&NEWTONIAN_SPEC)
-        .with_fused_family(FusedSourceFamily::UniformAcceleration { g_ext: vec![0.4, 0.0] }, 2)
-        .derive_fused_binding()
-        .expect("a fused family produces a binding");
-    assert_eq!(pair.0, "uniform_accel");
-    let baked = Kernels::new(GAMMA, 0.4, &tile.geom.allocated).with_fused_source(FusedSourceBinding::from_pair(pair));
+    let laws = SimulationLaws::new(&NEWTONIAN_SPEC)
+        .with_fused_family(FusedSourceFamily::UniformAcceleration { g_ext: vec![0.4, 0.0] }, 2);
+    let family = laws.fused_family().unwrap().expect("one family produces a binding");
+    assert_eq!(family.source_id(), "uniform_accel");
+    let baked = Kernels::new(GAMMA, 0.4, &tile.geom.allocated).with_fused_source(FusedSourceBinding::from(family));
     let plain = Kernels::new(GAMMA, 0.4, &tile.geom.allocated);
     let of = |set: &Kernels| KernelSet::<2, 2, HostMemory, f64>::godunov_inputs(set, store);
     let declared = of(&baked).expect("the baked fused update declares its inputs");

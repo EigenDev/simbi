@@ -190,15 +190,13 @@ impl FusedSourceBinding {
             scalars: scalars.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
         }
     }
+}
 
-    /// construct from the `(source_id, scalar_pairs)` tuple
-    /// `symbi_source_compile::SimulationLaws::derive_fused_binding()` returns. closes the
-    /// data-driven loop: a `SimulationLaws` declaration becomes a substrate-ready
-    /// binding without the caller hand-spelling param names.
-    pub fn from_pair((source_id, pairs): (&'static str, Vec<(String, f64)>)) -> Self {
+impl From<&symbi_source_compile::FusedSourceFamily> for FusedSourceBinding {
+    fn from(family: &symbi_source_compile::FusedSourceFamily) -> Self {
         Self {
-            source_id: source_id.to_string(),
-            scalars: pairs.into_iter().collect(),
+            source_id: family.source_id().to_owned(),
+            scalars: family.scalar_pairs().into_iter().collect(),
         }
     }
 }

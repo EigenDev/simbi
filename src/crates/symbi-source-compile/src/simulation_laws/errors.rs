@@ -14,6 +14,8 @@ use super::{Read, SourceKind, SourceParameter, SourceTarget};
 /// kind/target, and the offending leaf or target where one exists).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompositionError {
+    /// a single fused kernel requires exactly one family.
+    MultipleFusedFamilies { count: usize },
     /// the regime's own laws table references a field not in
     /// `RegimeSpec.fields`. surfaces internal inconsistency in the spec.
     UnknownLawField {

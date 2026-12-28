@@ -133,14 +133,6 @@ impl FusedSourceFamily {
         }
     }
 
-    /// the canonical (source_id, scalar_pairs) bundle the substrate
-    /// `FusedSourceBinding::new(source_id, &pairs)` consumes. one-call
-    /// derivation of "what AOT kernel + what scalar values" from a runtime
-    /// family declaration.
-    pub fn into_binding_pair(&self) -> (&'static str, Vec<(String, f64)>) {
-        (self.source_id(), self.scalar_pairs())
-    }
-
     /// expand the same rates used by the fused and additive kernels.
     pub fn to_source_specs(&self, d: usize, has_energy: bool) -> Vec<SourceSpec> {
         self.kind().to_source_specs(d, has_energy)
@@ -151,23 +143,8 @@ impl FusedSourceFamily {
 // Overlay — the readable composition surface over the source monoid
 // =============================================================================
 
-/// the user-facing **source overlay**: a value in the additive source monoid
-/// (A1's commutative `Add`, identity `Overlay::none()`). carries two payloads:
-///
-///   - `fused`: physics families with an AOT-baked fused godunov kernel
-///     (`point_mass`, `uniform_accel`). the substrate prefers these — proven
-///     bit-for-bit equivalent to the additive pass (see
-///     `godunov_with_fused_source::fused_stage_equals_plain_plus_additive_pass`).
-///   - `specs`: non-fused additive sources, run through the per-stage
-///     `source_apply` pass. (none ship as built-ins; the channel exists
-///     for the general path + user-defined expression sources.)
-///
-/// `a + b` concatenates both payloads — purely additive, so the source set is
-/// order-independent. caveat: the substrate consumes the first fused family
-/// (`derive_fused_binding`); composing two fused families needs either a
-/// composite AOT slug or the additive pass for the 2nd+ — until then, the order
-/// of two fused families is observable. one fused family + N additive specs is
-/// fully general.
+/// addition concatenates the built-in families and explicit source specifications.
+/// each family expands into additive rates. the fused kernel accepts a single family.
 #[derive(Clone, Debug, Default)]
 pub struct Overlay {
     pub fused: Vec<FusedSourceFamily>,
@@ -215,9 +192,7 @@ pub fn uniform_accel(g_ext: Vec<f64>) -> Overlay {
 /// and add overlays via the `with_*` builders. validation runs separately
 /// so the structural composition can be inspected before the cross-checks.
 ///
-/// `fused_families` declares which AOT-baked fused
-/// kernel families this simulation wants the substrate to use. each family
-/// resolves to a `FusedSourceBinding` via `derive_fused_binding(d)`.
+/// the full family list supplies the additive operators and the checked fused binding.
 #[derive(Clone, Debug)]
 pub struct SimulationLaws<'a> {
     pub regime: &'a RegimeSpec,
@@ -225,11 +200,6 @@ pub struct SimulationLaws<'a> {
     pub gravity: Vec<SourceSpec>,
     pub ib: Vec<SourceSpec>,
     pub user: Vec<SourceSpec>,
-    /// the AOT-fused source families bound for this
-    /// simulation. typically one family (e.g., uniform_accel) — but the
-    /// derivation accepts more for composite slugs (e.g.
-    /// `"uniform_accel_pointmass"`). the substrate consumes the first
-    /// family via `derive_fused_binding(d)`.
     pub fused_families: Vec<FusedSourceFamily>,
 }
 
@@ -264,14 +234,7 @@ impl<'a> SimulationLaws<'a> {
         self
     }
 
-    /// append a fused-source family to this simulation's
-    /// runtime declaration. `has_energy` is taken from `self.regime.has_energy` —
-    /// the family is a regime-independent physics declaration, the regime
-    /// determines whether the energy-side overlay applies. the substrate picks
-    /// this up via `derive_fused_binding()` and routes the godunov kernel
-    /// through the AOT-baked fused variant. also appends the family's expanded
-    /// `SourceSpec` list to the appropriate overlay bucket so the additive
-    /// composition validator sees them — one declaration, every layer consistent.
+    /// declare one family and expand its rates using the regime's energy equation.
     pub fn with_fused_family(mut self, family: FusedSourceFamily, d: usize) -> Self {
         let specs = family.to_source_specs(d, self.regime.has_energy);
         match &family {
@@ -312,28 +275,16 @@ impl<'a> SimulationLaws<'a> {
         self
     }
 
-    /// derive the canonical (source_id, scalar_pairs)
-    /// bundle the substrate's `FusedSourceBinding::new(source_id, &pairs)`
-    /// consumes — or `None` when no family is configured (the substrate
-    /// then routes through the unfused godunov, the prior default).
-    ///
-    /// this picks the first family in `fused_families`; multi-family
-    /// composite slugs (e.g., `"uniform_accel_pointmass"`) require a larger
-    /// AOT bake-matrix. a SimulationLaws with two families trips a
-    /// `debug_assert`, so a dropped family is reported.
-    pub fn derive_fused_binding(&self) -> Option<(&'static str, Vec<(String, f64)>)> {
-        debug_assert!(
-            self.fused_families.len() <= 1,
-            "SimulationLaws::derive_fused_binding: only the first of {} fused families is used \
-             until the AOT layer grows composite-family slugs",
-            self.fused_families.len(),
-        );
-        self.fused_families.first().map(|f| f.into_binding_pair())
+    /// select the family for a single fused kernel. additive composition retains every family.
+    pub fn fused_family(&self) -> Result<Option<&FusedSourceFamily>, CompositionError> {
+        match self.fused_families.as_slice() {
+            [] => Ok(None),
+            [family] => Ok(Some(family)),
+            families => Err(CompositionError::MultipleFusedFamilies { count: families.len() }),
+        }
     }
 
-    /// iterate all overlay sources in additive-composition order (geometric,
-    /// gravity, IB, user). the substrate emitter walks this to build the
-    /// per-field source accumulator.
+    /// every additive contribution in bucket order.
     pub fn overlays(&self) -> impl Iterator<Item = &SourceSpec> {
         self.geometric
             .iter()

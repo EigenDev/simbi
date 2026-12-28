@@ -143,8 +143,8 @@ fn overlay_with_equals_with_fused_family() {
 
     // the substrate-facing derivation is identical (slug + scalar pairs).
     assert_eq!(
-        via_surface.derive_fused_binding(),
-        via_setter.derive_fused_binding()
+        via_surface.fused_family().unwrap().map(|family| (family.source_id(), family.scalar_pairs())),
+        via_setter.fused_family().unwrap().map(|family| (family.source_id(), family.scalar_pairs()))
     );
     // and the validation-facing bucket contents are identical.
     let kinds = |s: &SimulationLaws| -> Vec<SourceKind> {
@@ -177,10 +177,6 @@ fn overlay_add_is_associative_with_identity() {
 
 #[test]
 fn overlay_sum_threads_both_families() {
-    // `point_mass + uniform_accel` buckets gravity and user, and declares
-    // two fused families. (derive_fused_binding picks the first — the
-    // documented single-family substrate limit; the 2nd awaits the additive
-    // pass or a composite slug.)
     let laws = SimulationLaws::new(&ISO_NEWTONIAN_SPEC).with(
         point_mass(1.0, vec![0.0, 0.0], 0.0) + uniform_accel(vec![0.0, -1.0]),
         2,
@@ -188,7 +184,11 @@ fn overlay_sum_threads_both_families() {
     assert_eq!(laws.fused_families.len(), 2);
     assert!(!laws.gravity.is_empty(), "point_mass buckets into gravity");
     assert!(!laws.user.is_empty(), "uniform_accel buckets into user");
-    // first family is the one the single-family substrate would bind
-    // (derive_fused_binding itself debug_asserts len<=1, so check directly).
     assert_eq!(laws.fused_families[0].source_id(), "point_mass_grav");
+    assert_eq!(laws.fused_families[1].source_id(), "uniform_accel");
+    assert_eq!(
+        laws.fused_family().unwrap_err(),
+        CompositionError::MultipleFusedFamilies { count: 2 }
+    );
+    assert!(laws.validate().is_ok());
 }

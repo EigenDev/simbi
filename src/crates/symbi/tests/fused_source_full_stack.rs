@@ -12,7 +12,7 @@
 // what this validates as a single layered claim:
 //
 //   - `SimulationLaws::new(&NEWTONIAN_SPEC).with_fused_family(uniform_accel)`
-//     -> `derive_fused_binding()` -> `FusedSourceBinding::from_pair()` ->
+//     -> `fused_family()` -> `FusedSourceBinding::from()` ->
 //     `AdiabaticSubstrateKernelSet::with_fused_source()` produces a kernel
 //     set whose evolve loop accelerates an initially-stationary gas in 2D
 //     (the 2D AOT kernel exists + the data-driven derivation
@@ -76,19 +76,25 @@ fn simulation_laws_drives_2d_evolve_via_uniform_accel_family() {
         },
         2,
     );
-    let pair = laws
-        .derive_fused_binding()
+    let family = laws
+        .fused_family()
+        .expect("one declared family")
         .expect("a fused family produces a binding");
     assert_eq!(
-        pair.0, "uniform_accel",
+        family.source_id(), "uniform_accel",
         "the derived slug matches the AOT kernel name"
     );
-    let binding = FusedSourceBinding::from_pair(pair);
+    let binding = FusedSourceBinding::from(family);
 
     // wire through the kernel set + evolve via the production loop.
-    let sub =
-        AdiabaticSubstrateKernelSet::<HostMemory, f64, 2>::new(GAMMA, 0.4, &sim.geom.allocated)
-            .with_fused_source(binding);
+    let sub = symbi::regimes::source_config::configure_source(
+        AdiabaticSubstrateKernelSet::<HostMemory, f64, 2>::new(GAMMA, 0.4, &sim.geom.allocated),
+        &laws,
+    ).expect("single acceleration family");
+    let fused = sub.fused_source.as_ref().expect("baked acceleration");
+    assert_eq!(fused.source_id, binding.source_id);
+    assert_eq!(fused.scalars, binding.scalars);
+    assert!(sub.additive_source.is_none());
     let t_final = 0.05_f64;
     evolve(&mut sim, &sub, t_final).expect("2D evolve with fused source failed");
 
@@ -172,18 +178,18 @@ fn point_mass_gravity_aot_kernel_binds_x_to_centroid_not_scalar() {
 
 #[test]
 fn empty_simulation_laws_derives_no_binding() {
-    // no families declared => `derive_fused_binding` => None => substrate
+    // no families declared => `fused_family` => None => substrate
     // routes through the unfused godunov.
     let laws = SimulationLaws::new(&NEWTONIAN_SPEC);
     assert!(
-        laws.derive_fused_binding().is_none(),
+        laws.fused_family().unwrap().is_none(),
         "an empty SimulationLaws must derive None",
     );
 }
 
 #[test]
 fn fused_source_family_round_trip_uniform_accel() {
-    // contract test: the family's `into_binding_pair` produces
+    // contract test: the family's `scalar_pairs` produces
     // exactly the scalar pairs the AOT kernel manifest expects, for every
     // baked dimension.
     for ndim in 1usize..=3 {
@@ -191,7 +197,11 @@ fn fused_source_family_round_trip_uniform_accel() {
         let family = FusedSourceFamily::UniformAcceleration {
             g_ext: g_ext.clone(),
         };
-        let (slug, pairs) = family.into_binding_pair();
+        let slug = family.source_id();
+        let pairs = family.scalar_pairs();
+        let binding = FusedSourceBinding::from(&family);
+        assert_eq!(binding.source_id, slug);
+        assert_eq!(binding.scalars, pairs.iter().cloned().collect());
         assert_eq!(slug, "uniform_accel");
         assert_eq!(pairs.len(), ndim);
         for (k, (name, value)) in pairs.iter().enumerate() {
@@ -218,7 +228,11 @@ fn fused_source_family_round_trip_point_mass_grav() {
             xm: xm.clone(),
             eps: 0.0,
         };
-        let (slug, pairs) = family.into_binding_pair();
+        let slug = family.source_id();
+        let pairs = family.scalar_pairs();
+        let binding = FusedSourceBinding::from(&family);
+        assert_eq!(binding.source_id, slug);
+        assert_eq!(binding.scalars, pairs.iter().cloned().collect());
         assert_eq!(slug, "point_mass_grav");
         // pairs: xm_0..xm_{D-1}, then gm, then eps
         assert_eq!(pairs.len(), ndim + 2);
