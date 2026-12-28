@@ -9,7 +9,7 @@
 //   - `rmhd_bcell_godunov_{euler,rk2}{geom}_{D}d`   (mhd out-of-plane B predictor, D < DOF)
 //   - `rmhd_ct_curl_2d_{dir}{geom}`                 (mhd 2D in-plane metric CT curl)
 // a `(dims, coords)` whose dispatch arm exists but whose kernel was never baked panics mid-run at
-// `expect_kernel` (symbi-exec/layout.rs). this asserts each name the flat dispatch can request either
+// `missing_kernel` (symbi-exec/layout.rs). this asserts each name the flat dispatch can request either
 // resolves in the registry or is a KNOWN_UNBAKED gap with a recorded reason — so a new gap (a chart
 // that regresses out of the bake) fails at this gate ahead of a user's first step.
 //
@@ -29,7 +29,8 @@
 // =============================================================================
 
 use symbi::regimes::mhd_substrate::predictor_emf_kernels;
-use symbi::regimes::substrate_kernels::{geom_suffix, kernel_exists, mhd_geom_suffix};
+use symbi_aot::kernel_exists;
+use symbi::regimes::substrate_kernels::{geom_suffix, mhd_geom_suffix};
 use symbi_geometry::Geometry;
 
 // known-unbaked flat combos the dispatch can request that are deliberately not baked (they fail
@@ -83,7 +84,7 @@ fn every_hydro_stage_and_cfl_kernel_is_emitted() {
     assert!(
         missing.is_empty(),
         "{} flat hydro godunov/wave-speed kernel(s) the dispatch can request are NOT emitted and \
-         are not in KNOWN_UNBAKED (mid-run expect_kernel panic):\n  {}",
+         are not in KNOWN_UNBAKED (mid-run missing_kernel panic):\n  {}",
         missing.len(),
         missing.join("\n  ")
     );
@@ -117,7 +118,7 @@ fn every_balanced_body_source_and_ghost_kernel_is_emitted() {
     assert!(
         missing.is_empty(),
         "{} balanced body-source/ghost kernel(s) the dispatch can request are NOT emitted and \
-         are not in KNOWN_UNBAKED (mid-run expect_kernel panic):\n  {}",
+         are not in KNOWN_UNBAKED (mid-run missing_kernel panic):\n  {}",
         missing.len(),
         missing.join("\n  ")
     );
@@ -168,7 +169,7 @@ fn every_mhd_stage_cfl_and_bcell_kernel_is_emitted() {
     assert!(
         missing.is_empty(),
         "{} flat mhd godunov/wave-speed/bcell/ct-curl kernel(s) the dispatch can request are NOT \
-         emitted and are not in KNOWN_UNBAKED (mid-run expect_kernel panic):\n  {}",
+         emitted and are not in KNOWN_UNBAKED (mid-run missing_kernel panic):\n  {}",
         missing.len(),
         missing.join("\n  ")
     );
@@ -329,7 +330,7 @@ fn every_curved_admissibility_kernel_is_emitted() {
     assert!(
         missing.is_empty(),
         "{} curved-spacetime kernel(s) the dispatch can request are NOT emitted and are not \
-         in KNOWN_UNBAKED (mid-run expect_kernel panic):\n  {}",
+         in KNOWN_UNBAKED (mid-run missing_kernel panic):\n  {}",
         missing.len(),
         missing.join("\n  ")
     );
@@ -480,7 +481,7 @@ fn the_projection_name_is_built_once_for_both_sides() {
 // =============================================================================
 // the solver matrix. `Solver::valid_for(regime)` is what a config is checked against, so every pair
 // it accepts is a pair a user can select — and selecting one whose face-flux kernel was never baked
-// panics at `expect_kernel` on the first step, after the queue slot is spent.
+// panics at `missing_kernel` on the first step, after the queue slot is spent.
 //
 // nothing else covers this. the families above enumerate (regime x dimension x geometry) at the
 // default solver; widening the matrix to admit a new (solver, regime) pair leaves them all green.
@@ -736,7 +737,7 @@ fn every_lifted_plane_kernel_is_emitted() {
     assert!(
         missing.is_empty(),
         "{} lifted-plane kernel(s) the dispatch can request are NOT emitted and are not in \
-         KNOWN_UNBAKED (mid-run expect_kernel panic):\n  {}",
+         KNOWN_UNBAKED (mid-run missing_kernel panic):\n  {}",
         missing.len(),
         missing.join("\n  ")
     );

@@ -3,7 +3,7 @@
 //
 // typed names for the AMR-transfer / field-op kernel family — the registry key
 // that links a generated kernel (build.rs `emit_gv`) to its dispatch lookup
-// (`kernel_by_name`).
+// (`cpu_kernel_by_name`).
 //
 // that key was minted as a bare `format!("refine_prolong_{tag}_{ndim}d")` on both
 // sides (build.rs and the per-field dispatch in transfer.rs / the registers).
@@ -219,7 +219,7 @@ fn dim_ix(ndim: u8) -> usize {
 }
 
 // "!" sentinels mark axis >= ndim cells that no valid KernelId can reach; if one
-// is ever returned, `kernel_by_name("...!...")` misses and fails loudly.
+// is ever returned, `cpu_kernel_by_name("...!...")` misses and fails loudly.
 const RESTRICT_FACE: [[&str; 3]; 3] = [
     ["refine_restrict_face_0_1d", "!", "!"],
     [
@@ -480,7 +480,7 @@ mod tests {
     use super::*;
 
     // pin the on-disk registry ABI: these strings are the keys build.rs writes
-    // into the generated `kernel_by_name` match. a refactor that shifts any of
+    // into the generated `cpu_kernel_by_name` match. a refactor that shifts any of
     // them silently breaks every dispatch — this test is the tripwire.
     #[test]
     fn names_are_the_pinned_registry_keys() {

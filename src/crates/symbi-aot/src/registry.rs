@@ -45,10 +45,18 @@ pub fn ir_by_name(name: &str) -> Option<&'static str> {
     Some(IR_BLOBS[slot(name)?].1)
 }
 
-/// combined lookup for callers that need the host function and the full graph.
-pub fn kernel_by_name<S: Scalar + OrderedNumeric>(
-    name: &str,
-) -> Option<(KernelFn<S>, &'static str)> {
-    let ii = slot(name)?;
-    Some((cpu_table::<S>()[ii], IR_BLOBS[ii].1))
+#[test]
+fn both_precisions_resolve_the_registered_cpu_functions() {
+    let singles = cpu_table::<f32>();
+    let doubles = cpu_table::<f64>();
+    assert!(!IR_BLOBS.is_empty());
+    assert_eq!(singles.len(), IR_BLOBS.len());
+    assert_eq!(doubles.len(), IR_BLOBS.len());
+    for (ii, &(name, ir)) in IR_BLOBS.iter().enumerate() {
+        assert_eq!(ir_by_name(name), Some(ir), "{name}");
+        let single = cpu_kernel_by_name::<f32>(name).unwrap_or_else(|| panic!("missing {name}"));
+        let double = cpu_kernel_by_name::<f64>(name).unwrap_or_else(|| panic!("missing {name}"));
+        assert!(std::ptr::fn_addr_eq(single, singles[ii]), "{name}");
+        assert!(std::ptr::fn_addr_eq(double, doubles[ii]), "{name}");
+    }
 }

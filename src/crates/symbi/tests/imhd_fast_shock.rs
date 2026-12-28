@@ -48,7 +48,7 @@
 
 use symbi::prelude::Solver;
 use symbi::regimes::substrate_isothermal_mhd::IsothermalMhdSubstrateKernelSet;
-use symbi::regimes::substrate_kernels::kernel_exists;
+use symbi_aot::kernel_exists;
 use symbi::sim::evolve::evolve;
 use symbi::sim::state::*;
 use symbi_algebra::Tensor;

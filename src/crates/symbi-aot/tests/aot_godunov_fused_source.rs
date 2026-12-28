@@ -12,7 +12,7 @@
 //     the compiled kernel at build time.
 //
 // **what's validated**:
-//   - each fused kernel resolves through the AOT registry (`kernel_by_name`)
+//   - each fused kernel resolves through the AOT registry (`cpu_kernel_by_name`)
 //     and the generated `pub fn ..__raw<S>(..)` signature — present means the
 //     build emitted, compiled, and registered.
 //   - invoked on a uniform state with zero-flux inputs, the kernels produce
@@ -28,7 +28,7 @@
 // the registry checks share this executable's f32 and f64 CPU tables and neutral IR.
 mod registry;
 
-use symbi_aot::{NamedKernel, kernel_by_name};
+use symbi_aot::{NamedKernel, cpu_kernel_by_name};
 
 // the godunov-stage kernel reads the u_n snapshot + the SSP (a0, ac) coefficients. these wrappers
 // drive the forward-Euler stage (a0=0, ac=1): u_n is multiplied by 0, so it is set to the current
@@ -122,14 +122,15 @@ fn adi_fused<S: symbi_aot::Scalar + symbi_aot::OrderedNumeric + Send + Sync>(
 fn iso_fused_kernel_registered_by_name() {
     // structural: the AOT build emitted the kernel, the registry exposes it.
     // a `Some` here proves the build.rs pipeline (gen_godunov_euler_fused ->
-    // emit_gv -> write_both -> registry -> kernel_by_name) closed for the
+    // emit_gv -> write_both -> registry -> cpu_kernel_by_name) closed for the
     // fused-source variant.
-    let resolved = kernel_by_name::<f64>("iso_godunov_stage_with_uniform_accel_1d");
+    let name = "iso_godunov_stage_with_uniform_accel_1d";
+    let resolved = cpu_kernel_by_name::<f64>(name);
     assert!(
         resolved.is_some(),
-        "iso fused kernel must register through kernel_by_name"
+        "iso fused kernel must register through cpu_kernel_by_name"
     );
-    let (_kfn, ir_blob) = resolved.unwrap();
+    let ir_blob = symbi_aot::ir_by_name(name).expect("fused kernel IR");
     assert!(
         !ir_blob.is_empty(),
         "fused kernel must expose a non-empty IR blob"
@@ -138,12 +139,13 @@ fn iso_fused_kernel_registered_by_name() {
 
 #[test]
 fn adiabatic_fused_kernel_registered_by_name() {
-    let resolved = kernel_by_name::<f64>("adiabatic_godunov_stage_with_uniform_accel_1d");
+    let name = "adiabatic_godunov_stage_with_uniform_accel_1d";
+    let resolved = cpu_kernel_by_name::<f64>(name);
     assert!(
         resolved.is_some(),
-        "adiabatic fused kernel must register through kernel_by_name"
+        "adiabatic fused kernel must register through cpu_kernel_by_name"
     );
-    let (_kfn, ir_blob) = resolved.unwrap();
+    let ir_blob = symbi_aot::ir_by_name(name).expect("fused kernel IR");
     assert!(
         !ir_blob.is_empty(),
         "fused kernel must expose a non-empty IR blob"
@@ -340,8 +342,8 @@ fn bake_matrix_emits_every_regime_family_ndim_cell() {
             for ndim in 1..=3 {
                 for operation in ["godunov_stage", "source"] {
                     let name = format!("{regime}_{operation}_with_{family}_{ndim}d");
-                    assert!(kernel_by_name::<f64>(&name).is_some(), "missing f64 {name}");
-                    assert!(kernel_by_name::<f32>(&name).is_some(), "missing f32 {name}");
+                    assert!(cpu_kernel_by_name::<f64>(&name).is_some(), "missing f64 {name}");
+                    assert!(cpu_kernel_by_name::<f32>(&name).is_some(), "missing f32 {name}");
                 }
             }
         }

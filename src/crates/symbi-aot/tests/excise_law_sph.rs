@@ -23,7 +23,8 @@
 // =============================================================================
 
 use symbi_algebra::Tensor;
-use symbi_aot::{CpuField, CpuFieldMut, kernel_by_name};
+mod artifacts;
+use symbi_aot::{CpuField, CpuFieldMut};
 use symbi_geometry::{KerrKS, Metric};
 use symbi_hydro::RhdGr;
 use symbi_hydro::eos::IdealGas;
@@ -148,9 +149,9 @@ fn smooth_row(axis: Axis) -> Row {
 }
 
 fn run_compiled(g: &mut Row, axis: Axis) {
-    let (fill, fill_ir) = kernel_by_name::<f64>("excise_fill_sph_1d").expect("sph fill kernel");
-    let (wb, wb_ir) = kernel_by_name::<f64>("excise_writeback_sph_1d").expect("sph writeback");
-    let (p2c, p2c_ir) = kernel_by_name::<f64>("excise_p2c_sph_ks_1d").expect("sph p2c kernel");
+    let (fill, fill_ir) = artifacts::law("excise_fill_sph_1d");
+    let (wb, wb_ir) = artifacts::law("excise_writeback_sph_1d");
+    let (p2c, p2c_ir) = artifacts::law("excise_p2c_sph_ks_1d");
 
     let (x_lo, dx) = axis.params();
     let scalar = |name: &str| -> f64 {

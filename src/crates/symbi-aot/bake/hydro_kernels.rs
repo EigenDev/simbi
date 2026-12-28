@@ -31,7 +31,7 @@ pub(super) fn emit(out_dir: &str) {
     // the three hydro regimes are fully D-generic: one builder each, instantiated
     // at every dimension 1..=3 (and per sweep dir for the flux — the reconstruction
     // axis is baked per kernel instance). the D-generic SubstrateKernelSet<.., const D>
-    // picks the instance by name (`kernel_by_name`). the godunov / snapshot / rk2
+    // picks the instance by name (`cpu_kernel_by_name`). the godunov / snapshot / rk2
     // builders are EOS-generic — `has_energy` adds the energy conservation law
     // (iso = false; adiabatic + rhd = true).
     for ndim in 1u8..=3 {

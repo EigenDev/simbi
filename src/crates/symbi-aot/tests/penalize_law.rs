@@ -9,7 +9,8 @@
 // =============================================================================
 
 use symbi_algebra::Tensor;
-use symbi_aot::{CpuField, CpuFieldMut, kernel_by_name};
+mod artifacts;
+use symbi_aot::{CpuField, CpuFieldMut};
 use symbi_hydro::energy::Adiabatic;
 use symbi_hydro::quantity::{Density, EnergyDensity};
 use symbi_hydro::state::ConsG;
@@ -90,7 +91,7 @@ fn run_pen(
 
 #[test]
 fn compiled_drain_penalize_matches_the_f64_chain_bitwise() {
-    let (kernel, ir) = kernel_by_name::<f64>("penalize_drain_2d").expect("kernel in registry");
+    let (kernel, ir) = artifacts::law("penalize_drain_2d");
     assert!(
         kernel_output_support_from_ir(ir).is_some(),
         "the penalize kernel must declare its support ball",
@@ -282,7 +283,7 @@ fn compiled_drain_penalize_matches_the_f64_chain_bitwise() {
 #[test]
 fn compiled_iso_drain_penalize_matches_the_f64_chain_bitwise() {
     use symbi_hydro::energy::IsoModel;
-    let (kernel, ir) = kernel_by_name::<f64>("penalize_drain_iso_2d").expect("iso kernel");
+    let (kernel, ir) = artifacts::law("penalize_drain_iso_2d");
     assert!(kernel_output_support_from_ir(ir).is_some());
     const CS: f64 = 0.8;
 
@@ -425,7 +426,7 @@ fn compiled_iso_drain_penalize_matches_the_f64_chain_bitwise() {
 fn compiled_iso_drain_penalize_cylindrical_matches_the_f64_chain_bitwise() {
     use symbi_geometry::{CylindricalRPhi, Metric};
     use symbi_hydro::energy::IsoModel;
-    let (kernel, ir) = kernel_by_name::<f64>("penalize_drain_iso_cyl_2d").expect("cyl kernel");
+    let (kernel, ir) = artifacts::law("penalize_drain_iso_cyl_2d");
     // a cylindrical kernel dispatches over the whole interior: the cartesian mask
     // region forms a coordinate ball only on the identity chart, so the support
     // derivation declines off it.
@@ -601,14 +602,12 @@ fn compiled_iso_drain_penalize_cylindrical_matches_the_f64_chain_bitwise() {
 fn compiled_torque_free_penalize_cylindrical_matches_and_reduces_at_xi0() {
     use symbi_geometry::{CylindricalRPhi, Metric};
     use symbi_hydro::energy::IsoModel;
-    let (tf, ir) =
-        kernel_by_name::<f64>("penalize_torque_free_iso_cyl_2d").expect("cyl torque-free kernel");
+    let (tf, ir) = artifacts::law("penalize_torque_free_iso_cyl_2d");
     // a cylindrical kernel dispatches over the whole interior: the cartesian mask
     // region forms a coordinate ball only on the identity chart, so the support
     // derivation declines off it.
     assert!(kernel_output_support_from_ir(ir).is_none());
-    let (drain, drain_ir) =
-        kernel_by_name::<f64>("penalize_drain_iso_cyl_2d").expect("cyl drain kernel");
+    let (drain, drain_ir) = artifacts::law("penalize_drain_iso_cyl_2d");
 
     const CS: f64 = 0.8;
     const R_LO: f64 = 0.0;
@@ -820,11 +819,9 @@ fn compiled_torque_free_penalize_cylindrical_matches_and_reduces_at_xi0() {
 #[test]
 fn compiled_iso_torque_free_penalize_matches_the_f64_chain_and_reduces_at_xi0() {
     use symbi_hydro::energy::IsoModel;
-    let (tf, ir) =
-        kernel_by_name::<f64>("penalize_torque_free_iso_2d").expect("torque-free kernel");
+    let (tf, ir) = artifacts::law("penalize_torque_free_iso_2d");
     assert!(kernel_output_support_from_ir(ir).is_some());
-    let (drain, drain_ir) =
-        kernel_by_name::<f64>("penalize_drain_iso_2d").expect("iso drain kernel");
+    let (drain, drain_ir) = artifacts::law("penalize_drain_iso_2d");
 
     const CS: f64 = 0.8;
     const VEL: [f64; 2] = [0.05, -0.03];
@@ -1007,9 +1004,9 @@ fn compiled_iso_torque_free_penalize_matches_the_f64_chain_and_reduces_at_xi0() 
 // the porous kernel to the drain kernel bit-for-bit on the same inputs.
 #[test]
 fn compiled_porous_penalize_matches_the_f64_chain_and_reduces_at_p1() {
-    let (porous, ir) = kernel_by_name::<f64>("penalize_porous_2d").expect("porous kernel");
+    let (porous, ir) = artifacts::law("penalize_porous_2d");
     assert!(kernel_output_support_from_ir(ir).is_some());
-    let (drain, drain_ir) = kernel_by_name::<f64>("penalize_drain_2d").expect("drain kernel");
+    let (drain, drain_ir) = artifacts::law("penalize_drain_2d");
 
     const P: f64 = 0.4;
     const K_ETA_N: f64 = 30.0;
@@ -1270,8 +1267,8 @@ fn compiled_porous_penalize_matches_the_f64_chain_and_reduces_at_p1() {
 // (the wall channels carry an exact (1 - p) = 0). proves the regime twin is wired.
 #[test]
 fn iso_porous_reduces_to_iso_drain_at_p1() {
-    let (porous, pir) = kernel_by_name::<f64>("penalize_porous_iso_2d").expect("iso porous");
-    let (drain, dir) = kernel_by_name::<f64>("penalize_drain_iso_2d").expect("iso drain");
+    let (porous, pir) = artifacts::law("penalize_porous_iso_2d");
+    let (drain, dir) = artifacts::law("penalize_drain_iso_2d");
     let n2 = N * N;
     let (mut den, mut mx, mut my) = (vec![0.0; n2], vec![0.0; n2], vec![0.0; n2]);
     for jj in 0..N {
@@ -1322,8 +1319,8 @@ fn iso_porous_reduces_to_iso_drain_at_p1() {
 // the adiabatic torque-free twin: xi = 0 equals the adiabatic drain, bit for bit.
 #[test]
 fn adiabatic_torque_free_reduces_to_drain_at_xi0() {
-    let (tf, tir) = kernel_by_name::<f64>("penalize_torque_free_2d").expect("adiabatic tf");
-    let (drain, dir) = kernel_by_name::<f64>("penalize_drain_2d").expect("adiabatic drain");
+    let (tf, tir) = artifacts::law("penalize_torque_free_2d");
+    let (drain, dir) = artifacts::law("penalize_drain_2d");
     let n2 = N * N;
     let (mut den, mut mx, mut my, mut nrg) =
         (vec![0.0; n2], vec![0.0; n2], vec![0.0; n2], vec![0.0; n2]);
@@ -1381,7 +1378,7 @@ fn adiabatic_torque_free_reduces_to_drain_at_xi0() {
 fn off_center_cylindrical_drain_masks_a_ball_around_a_cartesian_point() {
     use symbi_geometry::{CylindricalRPhi, Metric};
     use symbi_hydro::energy::IsoModel;
-    let (kernel, ir) = kernel_by_name::<f64>("penalize_drain_iso_cyl_2d").expect("cyl drain");
+    let (kernel, ir) = artifacts::law("penalize_drain_iso_cyl_2d");
     const CS: f64 = 0.8;
     const R_LO: f64 = 0.0;
     const DR: f64 = 0.05;
@@ -1475,7 +1472,7 @@ fn off_center_cylindrical_drain_masks_a_ball_around_a_cartesian_point() {
 /// and both arms of the spherical-rate maximum are unchanged.
 #[test]
 fn uniform_state_scaling_leaves_the_drained_fraction_invariant() {
-    let (kernel, ir) = kernel_by_name::<f64>("penalize_drain_2d").expect("kernel in registry");
+    let (kernel, ir) = artifacts::law("penalize_drain_2d");
     let n2 = N * N;
     let scalar = |name: &str| -> f64 {
         match name {

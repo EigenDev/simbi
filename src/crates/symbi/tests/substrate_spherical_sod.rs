@@ -12,7 +12,7 @@
 // proof the spherical geometric source actually engages: run the identical grid +
 // initial state under M=Spherical and M=Cartesian; the spherical geometric source
 // changes the solution, so the radial density profiles must differ measurably. a
-// missing _sph kernel would panic in kernel_by_name, so a clean run also proves the
+// missing _sph kernel would panic in cpu_kernel_by_name, so a clean run also proves the
 // curvilinear instances are registered and dispatched.
 // =============================================================================
 
@@ -417,7 +417,7 @@ fn full_substrate_spherical_2d_adiabatic() {
 // each runs the M-generic _sph kernel through evolve() on an annular wedge and asserts a
 // finite/positive/(subluminal) state + geometry active (the radial profile differs from
 // the identical Cartesian run; a Cartesian-vs-Cartesian run is bit-identical, diff 0). a
-// missing _sph kernel would panic in kernel_by_name, so a clean run proves dispatch too.
+// missing _sph kernel would panic in cpu_kernel_by_name, so a clean run proves dispatch too.
 // the cells covered here are adiabatic 3D, iso 2D/3D, and rhd 2D/3D.
 
 const TR: usize = 24; // 3D wedge radial cells

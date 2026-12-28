@@ -45,7 +45,7 @@
 // =============================================================================
 
 use symbi::prelude::Solver;
-use symbi::regimes::substrate_kernels::kernel_exists;
+use symbi_aot::kernel_exists;
 use symbi::regimes::substrate_newtonian_mhd::NewtonianMhdSubstrateKernelSet;
 use symbi::sim::evolve::evolve;
 use symbi::sim::state::*;

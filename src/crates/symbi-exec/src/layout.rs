@@ -9,8 +9,7 @@
 //  let manifest = expect_manifest(name);
 // =============================================================================
 
-use symbi_algebra::{Domain, OrderedNumeric};
-use symbi_carrier::Scalar;
+use symbi_algebra::Domain;
 
 // per-axis allocated lo / extent + volume — where every cell-centered buffer lives.
 pub fn alloc_layout<const D: usize>(allocated: &Domain<D>) -> ([i32; D], [u32; D], usize) {
@@ -32,13 +31,6 @@ pub fn exec_layout<const D: usize>(dom: &Domain<D>) -> ([u32; D], [i32; D]) {
         dlo[ax] = dom.spaces[ax].lo as i32;
     }
     (grid, dlo)
-}
-
-/// resolve both artifacts for callers that inspect the graph and run the kernel.
-pub fn expect_kernel<S: Scalar + OrderedNumeric>(
-    name: &str,
-) -> (symbi_aot::KernelFn<S>, &'static str) {
-    symbi_aot::kernel_by_name::<S>(name).unwrap_or_else(|| missing_kernel(name))
 }
 
 /// the buffer and scalar ABI shared by all precisions.

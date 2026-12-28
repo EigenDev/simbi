@@ -16,8 +16,8 @@ physics again.
 - Use `ir_by_name(name)` for device rendering and `IR_BLOBS` for graph audits.
 
 All lookups share one name index. The function and manifest tables link
-independently of the graphs. The combined `kernel_by_name::<S>(name)` remains
-available for callers that need both the CPU function and its IR.
+independently of the graphs. For tests that need both, look up the function
+and graph by the same name.
 
 ## Dependencies
 

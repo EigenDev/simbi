@@ -52,7 +52,7 @@
 // =============================================================================
 
 use symbi::prelude::Solver;
-use symbi::regimes::substrate_kernels::kernel_exists;
+use symbi_aot::kernel_exists;
 use symbi::regimes::substrate_rmhd::RmhdSubstrateKernelSet;
 use symbi::sim::evolve::{KernelSet, evolve};
 use symbi::sim::state::*;

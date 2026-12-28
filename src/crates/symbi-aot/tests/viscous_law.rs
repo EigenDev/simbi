@@ -9,7 +9,8 @@
 // =============================================================================
 
 use symbi_algebra::Tensor;
-use symbi_aot::{CpuField, CpuFieldMut, kernel_by_name};
+mod artifacts;
+use symbi_aot::{CpuField, CpuFieldMut};
 use symbi_hydro::viscous::{viscous_mom_update_2d, viscous_mom_update_3d};
 
 const N: usize = 24;
@@ -24,7 +25,7 @@ fn cc(i: usize) -> f64 {
 
 #[test]
 fn compiled_viscous_iso_matches_the_f64_chain_bitwise() {
-    let (kernel, ir) = kernel_by_name::<f64>("viscous_iso_2d").expect("viscous kernel");
+    let (kernel, ir) = artifacts::law("viscous_iso_2d");
 
     let n2 = N * N;
     let (mut rho, mut v0, mut v1) = (vec![0.0; n2], vec![0.0; n2], vec![0.0; n2]);
@@ -117,7 +118,7 @@ fn compiled_viscous_iso_matches_the_f64_chain_bitwise() {
 // must be bit-identical to the f64 chain that computes the same per-cell nu.
 #[test]
 fn compiled_viscous_iso_alpha_matches_the_f64_chain_bitwise() {
-    let (kernel, ir) = kernel_by_name::<f64>("viscous_iso_alpha_2d").expect("alpha viscous kernel");
+    let (kernel, ir) = artifacts::law("viscous_iso_alpha_2d");
 
     const ALPHA: f64 = 0.1;
     const CS: f64 = 0.1;
@@ -241,7 +242,7 @@ const N3: usize = 12;
 
 #[test]
 fn compiled_viscous_iso_3d_matches_the_f64_chain_bitwise() {
-    let (kernel, ir) = kernel_by_name::<f64>("viscous_iso_3d").expect("viscous 3d kernel");
+    let (kernel, ir) = artifacts::law("viscous_iso_3d");
 
     let n3 = N3 * N3 * N3;
     let at = |i: usize, j: usize, k: usize| i + j * N3 + k * N3 * N3;
@@ -353,8 +354,7 @@ fn compiled_viscous_iso_3d_matches_the_f64_chain_bitwise() {
 // radius, a function of x,y alone, so every k-slice of the nu stencil is equal.
 #[test]
 fn compiled_viscous_iso_alpha_3d_matches_the_f64_chain_bitwise() {
-    let (kernel, ir) =
-        kernel_by_name::<f64>("viscous_iso_alpha_3d").expect("alpha viscous 3d kernel");
+    let (kernel, ir) = artifacts::law("viscous_iso_alpha_3d");
 
     const ALPHA: f64 = 0.1;
     const CS: f64 = 0.1;
@@ -505,7 +505,7 @@ fn compiled_viscous_iso_alpha_3d_matches_the_f64_chain_bitwise() {
 #[test]
 fn compiled_viscous_iso_ortho_cyl_matches_the_f64_chain_bitwise() {
     use symbi_hydro::viscous::viscous_mom_update_orthogonal_2d;
-    let (kernel, ir) = kernel_by_name::<f64>("viscous_iso_ortho_cyl_2d").expect("ortho cyl kernel");
+    let (kernel, ir) = artifacts::law("viscous_iso_ortho_cyl_2d");
 
     const R_LO: f64 = 0.1;
     const DR: f64 = 0.05;
@@ -634,8 +634,7 @@ fn compiled_viscous_iso_ortho_cyl_matches_the_f64_chain_bitwise() {
 #[test]
 fn compiled_viscous_iso_alpha_ortho_cyl_matches_the_f64_chain_bitwise() {
     use symbi_hydro::viscous::viscous_mom_update_orthogonal_2d;
-    let (kernel, ir) =
-        kernel_by_name::<f64>("viscous_iso_alpha_ortho_cyl_2d").expect("alpha ortho cyl kernel");
+    let (kernel, ir) = artifacts::law("viscous_iso_alpha_ortho_cyl_2d");
 
     const R_LO: f64 = 0.1;
     const DR: f64 = 0.05;

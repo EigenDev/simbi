@@ -103,7 +103,7 @@ where
 /// the source the device compiles for `name`: the registry's ir rendered for the build's target
 #[cfg(feature = "gpu")]
 fn device_source(name: &str) -> String {
-    let (_, ir) = symbi::regimes::substrate_kernels::expect_kernel::<f64>(name);
+    let ir = symbi_aot::ir_by_name(name).unwrap_or_else(|| panic!("missing device IR for {name}"));
     #[cfg(feature = "hip")]
     let target = symbi_ir::emit::Target::Hip;
     #[cfg(not(feature = "hip"))]

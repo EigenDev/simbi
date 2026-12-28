@@ -20,7 +20,7 @@ use symbi_aot::NamedKernel;
 const PROD: &str = "rmhd_fofc_project_ks_3d";
 
 fn manifest(name: &str) -> (Vec<String>, Vec<String>) {
-    let (_, ir) = symbi_aot::kernel_by_name::<f64>(name)
+    let ir = symbi_aot::ir_by_name(name)
         .unwrap_or_else(|| panic!("kernel '{name}' is not baked"));
     let bindings = symbi_ir::kernel_bindings_from_ir(ir);
     let inputs = bindings

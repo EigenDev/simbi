@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 use symbi_aot::{
-    IR_BLOBS, cpu_kernel_by_name, ir_by_name, kernel_by_name, kernel_exists, manifest_by_name,
+    IR_BLOBS, cpu_kernel_by_name, ir_by_name, kernel_exists, manifest_by_name,
 };
 
 #[test]
@@ -48,20 +48,6 @@ fn every_dispatch_manifest_matches_its_prepared_kernel() {
 }
 
 #[test]
-fn both_precisions_resolve_the_registered_cpu_functions() {
-    for &(name, ir) in IR_BLOBS {
-        let single = cpu_kernel_by_name::<f32>(name).unwrap_or_else(|| panic!("missing {name}"));
-        let double = cpu_kernel_by_name::<f64>(name).unwrap_or_else(|| panic!("missing {name}"));
-        let (legacy_single, source) = kernel_by_name::<f32>(name).unwrap();
-        assert_eq!(source, ir, "{name}");
-        assert!(std::ptr::fn_addr_eq(single, legacy_single), "{name}");
-        let (legacy_double, source) = kernel_by_name::<f64>(name).unwrap();
-        assert_eq!(source, ir, "{name}");
-        assert!(std::ptr::fn_addr_eq(double, legacy_double), "{name}");
-    }
-}
-
-#[test]
 fn all_lookups_refuse_partial_and_unknown_names() {
     for name in [
         "",
@@ -74,7 +60,7 @@ fn all_lookups_refuse_partial_and_unknown_names() {
         assert!(cpu_kernel_by_name::<f64>(name).is_none());
         assert!(ir_by_name(name).is_none());
         assert!(manifest_by_name(name).is_none());
-        assert!(kernel_by_name::<f32>(name).is_none());
+        assert!(cpu_kernel_by_name::<f32>(name).is_none());
     }
 }
 

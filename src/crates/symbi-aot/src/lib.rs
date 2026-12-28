@@ -38,7 +38,7 @@
 // fails loud + named on drift). see named_call.rs.
 pub mod named_call;
 mod registry;
-pub use registry::{cpu_kernel_by_name, ir_by_name, kernel_by_name, kernel_exists, manifest_by_name};
+pub use registry::{cpu_kernel_by_name, ir_by_name, kernel_exists, manifest_by_name};
 pub use named_call::NamedKernel;
 
 // generic over scalar `T` (kernel precision); `T = f64` default for the

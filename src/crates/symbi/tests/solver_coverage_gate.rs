@@ -9,7 +9,8 @@
 // wave -> no HLLC.
 // =============================================================================
 
-use symbi::regimes::substrate_kernels::{Solver, kernel_exists};
+use symbi_aot::kernel_exists;
+use symbi::regimes::substrate_kernels::Solver;
 
 // the MHD regimes and the solvers each one's KernelSet is meant to serve.
 const MHD_REGIMES: &[(&str, &[Solver])] = &[

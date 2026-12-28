@@ -13,7 +13,8 @@
 // =============================================================================
 
 use symbi_algebra::Tensor;
-use symbi_aot::{CpuField, CpuFieldMut, kernel_by_name};
+mod artifacts;
+use symbi_aot::{CpuField, CpuFieldMut};
 use symbi_geometry::{KerrKSCartesian, Metric};
 use symbi_hydro::RhdGr;
 use symbi_hydro::eos::IdealGas;
@@ -126,9 +127,9 @@ fn smooth_grid() -> Grid {
 /// run the compiled sequence: K x (fill -> writeback), then the rebuild.
 /// dispatched over the interior so the fill's +-1 stencil stays in bounds.
 fn run_compiled(g: &mut Grid) {
-    let (fill, fill_ir) = kernel_by_name::<f64>("excise_fill_2d").expect("fill kernel");
-    let (wb, wb_ir) = kernel_by_name::<f64>("excise_writeback_2d").expect("writeback kernel");
-    let (p2c, p2c_ir) = kernel_by_name::<f64>("excise_p2c_cart_ks_2d").expect("p2c kernel");
+    let (fill, fill_ir) = artifacts::law("excise_fill_2d");
+    let (wb, wb_ir) = artifacts::law("excise_writeback_2d");
+    let (p2c, p2c_ir) = artifacts::law("excise_p2c_cart_ks_2d");
 
     let scalar = |name: &str| -> f64 {
         match name {

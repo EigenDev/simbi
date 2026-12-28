@@ -18,7 +18,8 @@
 //     sampler distinguishes a too-narrow declaration
 // =============================================================================
 
-use symbi_aot::{CpuField, CpuFieldMut, kernel_by_name};
+mod artifacts;
+use symbi_aot::{CpuField, CpuFieldMut};
 use symbi_ir::{Support, kernel_output_support_from_ir, kernel_scalar_params_typed_from_ir};
 
 const N: usize = 96;
@@ -78,7 +79,7 @@ fn cons_fields() -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
 // run body_feedback_drain_2d over the full grid into 7 sentinel-filled outputs.
 fn run_drain() -> (Vec<Vec<f64>>, Support) {
     let name = "body_feedback_drain_2d";
-    let (kernel, ir) = kernel_by_name::<f64>(name).expect("drain kernel in the registry");
+    let (kernel, ir) = artifacts::law(name);
     let support = kernel_output_support_from_ir(ir)
         .expect("the drain kernel must DECLARE its output support (docs/design/48 part 3)");
 
