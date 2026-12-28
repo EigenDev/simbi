@@ -117,22 +117,12 @@ pub(super) fn write_both_with_support(
             &serial_file,
             &emit_kernel_cpu_serial(graph, &serial_inputs),
         );
-        // the neutral IR blob is renderer-agnostic (same graph) — reuse it under
-        // the serial name so the registry stays uniform (CPU-only path; unused).
-        fs::write(
-            Path::new(out_dir).join(format!("{serial_name}.ir.json")),
-            &ir,
-        )
-        .expect("failed to write serial ir blob");
         REGISTRY.lock().unwrap().push((serial_file, serial_name));
     }
 }
 
-// write the single registry module from everything write_both emitted this run:
-// one `include!` per CPU kernel + one `<KERNEL>_IR` blob const per kernel (the
-// serialized backend-neutral lowered IR / Prepared). the const
-// name + .ir.json filename derive uniformly from kernel_name (iso_c2p_1d ->
-// ISO_C2P_1D_IR + iso_c2p_1d.ir.json), so no per-kernel hand-registration survives.
+// the serial and parallel CPU entry points share one prepared graph.
+// both names expose the same neutral artifact to renderers and inspectors.
 pub(super) fn write_registry(out_dir: &str) {
     let reg = REGISTRY.lock().unwrap();
     let mut src = String::new();
@@ -144,10 +134,14 @@ pub(super) fn write_registry(out_dir: &str) {
         src.push_str(&format!(
             "include!(concat!(env!(\"OUT_DIR\"), \"/{cpu_file}\"));\n"
         ));
-        src.push_str(&format!(
-            "pub const {}_IR: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/{kernel_name}.ir.json\"));\n",
-            kernel_name.to_uppercase(),
-        ));
+        let symbol = kernel_name.to_uppercase();
+        if let Some(base) = symbol.strip_suffix("_SERIAL") {
+            src.push_str(&format!("pub const {symbol}_IR: &str = {base}_IR;\n"));
+        } else {
+            src.push_str(&format!(
+                "pub const {symbol}_IR: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/{kernel_name}.ir.json\"));\n",
+            ));
+        }
     }
     // the name index contains only dispatch names and registration slots.
     // separate tables let the linker retain just the artifacts a caller reads.
