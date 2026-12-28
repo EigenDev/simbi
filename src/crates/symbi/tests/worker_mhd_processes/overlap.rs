@@ -45,7 +45,7 @@ fn magnetic_faces_survive_a_cut_correction_and_a_rejected_corrector() {
                         ("W_OVERLAP", expected.to_string()),
                         (
                             "W_EDGES",
-                            if ct == "contact" { expected } else { 0 }.to_string(),
+                            expected.to_string(),
                         ),
                     ],
                 );
@@ -111,15 +111,12 @@ fn transverse_faces_wait_for_the_halo_in_every_sweep() {
         })
         .seed_faces(|dd, [x, y, z]| [y, z, x][dd])
         .build();
-    assert!(
-        sim.substrate()
-            .ct_method(CtMethod::Uct)
-            .split_efield(&sim)
-            .is_none()
-    );
+    // both contact and UCT consume the completed interior face sweeps.
     for solver in [Solver::Hlle, Solver::Hlld] {
         check_windows(&sim, sim.substrate().with_solver(solver).unwrap());
         check_windows(&volume, volume.substrate().with_solver(solver).unwrap());
+        check_windows(&sim, sim.substrate().ct_method(CtMethod::Uct).with_solver(solver).unwrap());
+        check_windows(&volume, volume.substrate().ct_method(CtMethod::Uct).with_solver(solver).unwrap());
     }
 }
 
@@ -217,7 +214,7 @@ fn check_edges<const D: usize>(
 ) {
     let mhd = store.fields.mhd.as_ref().unwrap();
     let faces = kernels.split_flux(store).unwrap();
-    let edges = kernels.split_efield(store).expect("contact edges");
+    let edges = kernels.split_efield(store).expect("partitionable edges");
     let active = if D == 2 { 1 } else { 3 };
     let fields = &mhd.efield.e[..active];
     let clear = || {
@@ -231,7 +228,17 @@ fn check_edges<const D: usize>(
     for dd in 0..D {
         kernels.flux(store, dd);
     }
+    let speeds = if kernels.runs_speed_pass(store) {
+        (0..D).flat_map(|dd| [&mhd.wave_speed_l[dd], &mhd.wave_speed_r[dd]]).collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    kernels.wave_speeds(store);
+    let reference: Vec<_> = speeds.iter().map(|field| field.download().unwrap()).collect();
     kernels.efield(store);
+    for field in &speeds {
+        field.upload(&vec![f64::NAN; field.domain().volume()]).unwrap();
+    }
     let expected: Vec<_> = fields
         .iter()
         .map(|field| field.download().unwrap())
@@ -249,12 +256,32 @@ fn check_edges<const D: usize>(
     for early in [true, false] {
         clear();
         if early {
+            let pressure = store.fields.prim.pre_field().unwrap();
+            let saved = pressure.download().unwrap();
+            let mut masked = saved.clone();
+            for cell in pressure.domain().iter().filter(|&cell| !store.geom.interior.contains(cell)) {
+                masked[pressure.domain().flat_index(cell)] = f64::NAN;
+            }
+            pressure.upload(&masked).unwrap();
             (edges.interior)(store);
+            pressure.upload(&saved).unwrap();
         } else {
             for dd in 0..D {
                 (faces.boundary)(store, dd);
             }
             (edges.boundary)(store);
+        }
+        for (field, full) in speeds.iter().zip(&reference) {
+            let actual = field.download().unwrap();
+            for cell in field.domain().iter() {
+                let ii = field.domain().flat_index(cell);
+                assert!(full[ii].is_finite());
+                if early && !store.geom.interior.contains(cell) {
+                    assert!(actual[ii].is_nan(), "early halo speed at {cell:?}");
+                } else {
+                    assert_eq!(actual[ii].to_bits(), full[ii].to_bits(), "cell speed at {cell:?}");
+                }
+            }
         }
         for (slot, field) in fields.iter().enumerate() {
             let actual = field.download().unwrap();

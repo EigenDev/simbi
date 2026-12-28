@@ -224,7 +224,11 @@ where
                 sim.mark_stage_input_captured();
                 kernels.snapshot_stage(sim);
             }),
-            PhaseKind::WaveSpeeds => kernels.wave_speeds(sim),
+            PhaseKind::WaveSpeeds => {
+                if !matches!(supplied, Some(Supplied::Edges)) {
+                    kernels.wave_speeds(sim);
+                }
+            }
             PhaseKind::Flux => {
                 if !schedule.flux_ahead {
                     for dd in 0..D {

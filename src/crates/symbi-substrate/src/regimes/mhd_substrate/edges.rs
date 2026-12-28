@@ -9,7 +9,8 @@
 
 use super::ct_edges;
 use crate::regimes::substrate_kernels::{
-    ScalarBind, Solver, bind_by_manifest, ct_role, dispatch_fields_each, geom_scalar, kernel_geom,
+    EosParam, ScalarBind, Solver, bind_by_manifest, ct_role, dispatch_fields_each, dispatch_named,
+    geom_scalar, kernel_geom,
     mhd_geom_suffix, scalars_for, spacetime_slug,
 };
 use symbi_algebra::{Domain, OrderedNumeric};
@@ -170,14 +171,41 @@ pub(crate) fn efield<const D: usize, const DOF: usize, Mem, Sc>(
     efield_on(sim, ct_method, solver, prefix, gamma, theta, None);
 }
 
-/// the contact gather reads two incident faces in each plane direction.
+/// the full tile and its local and halo windows share one speed kernel.
+pub(crate) fn flat_wave_kernel<const D: usize, Mem, Sc>(
+    sim: &FieldStore<D, 3, Mem, Sc>,
+    prefix: &str,
+    eos: EosParam,
+) -> (String, Vec<Sc>)
+where
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+{
+    // the fan of slot d follows the component grid axis d carries; the r-z chart lifts its
+    // second axis onto z and takes its own kernel, named like its face fluxes
+    let fsfx = symbi_discretize::kernel_slug::mhd_flux_suffix(sim.geom.coords, &sim.geom.axes);
+    let wsname = format!("{}_wave_speeds_cell{fsfx}_{D}d", prefix);
+    let scalars = scalars_for(&wsname, |bind| match bind {
+        ScalarBind::Ref(sref @ (ScalarRef::Gamma | ScalarRef::Cs)) => {
+            crate::regimes::substrate_kernels::eos_scalar(eos, *sref, "wave_speeds")
+        }
+        o => panic!(
+            "{} wave_speeds: unexpected scalar {o:?}",
+            prefix
+        ),
+    });
+    (wsname, scalars)
+}
+
+/// each edge gathers from both plane directions.
 /// a face pair is local when the edge lies inside both sweep intervals.
 /// the coordinate along the edge keeps its full extent.
-pub(crate) fn split_contact<const D: usize, Mem, Sc>(
+pub(crate) fn split_edges<const D: usize, Mem, Sc>(
     sim: &FieldStore<D, 3, Mem, Sc>,
+    ct_method: CtMethod,
     solver: Solver,
     prefix: &'static str,
-    gamma: f64,
+    eos: EosParam,
     theta: f64,
     reach: usize,
 ) -> Option<SplitEdges<D, 3, Mem, Sc>>
@@ -204,16 +232,35 @@ where
     if interior.iter().all(Vec::is_empty) {
         return None;
     }
-    let bind = |regions: Vec<Vec<Domain<D>>>| {
+    // UCT takes the signal speeds of the cells around each edge. the
+    // face stencil places all four inside the tile for every local edge.
+    let speeds = (ct_method == CtMethod::Uct).then(|| flat_wave_kernel(sim, prefix, eos));
+    let bind = |regions: Vec<Vec<Domain<D>>>, local: bool| {
+        let speed_pass = speeds.as_ref().map(|(name, scalars)| {
+            let cells = if local {
+                vec![sim.geom.interior.clone()]
+            } else {
+                sim.geom.allocated.guillotine_difference(&sim.geom.interior)
+            };
+            (name.clone(), scalars.clone(), cells)
+        });
         let spaces = sim.geom.interior.spaces.clone();
+        let ghosts = sim.geom.ng;
         let axes = sim.geom.axes;
         Box::new(move |store: &FieldStore<D, 3, Mem, Sc>| {
             assert_eq!(store.geom.interior.spaces, spaces);
             assert_eq!(store.geom.axes, axes);
-            efield_on(store, CtMethod::Contact, solver, prefix, gamma, theta, Some(&regions));
+            assert_eq!(store.geom.ng, ghosts);
+            if let Some((name, scalars, cells)) = &speed_pass {
+                let pre = store.fields.prim.pre_field().expect("adiabatic UCT pressure");
+                for region in cells {
+                    dispatch_named(store, pre, None, 0, name, region, &[], scalars);
+                }
+            }
+            efield_on(store, ct_method, solver, prefix, eos.value(), theta, Some(&regions));
         })
     };
-    Some(SplitEdges { interior: bind(interior), boundary: bind(boundary) })
+    Some(SplitEdges { interior: bind(interior, true), boundary: bind(boundary, false) })
 }
 
 fn efield_on<const D: usize, const DOF: usize, Mem, Sc>(

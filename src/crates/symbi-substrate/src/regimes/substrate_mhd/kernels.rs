@@ -9,7 +9,7 @@
 
 use super::{
     CtMethod, FieldStore, KernelSet, MemorySpace, MhdSubstrateKernelSet,
-    OrderedNumeric, Regime, Scalar, ScalarBind, ScalarRef, dispatch_driven_boundaries,
+    OrderedNumeric, Regime, Scalar, ScalarBind, dispatch_driven_boundaries,
     dispatch_named, dispatch_runtime_source, kernel_geom, mhd_geom_suffix,
     refuse_gradient_faces, scalars_for, spacetime_slug,
 };
@@ -90,15 +90,15 @@ where
     fn split_efield(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> Option<symbi_sim::substrate_seam::SplitEdges<D, 3, Mem, Sc>> {
         use crate::regimes::substrate_kernels::windows::opening_reach;
         use symbi_sim::stage::FieldSet;
-        if !self.opening_faces_supported(sim) || self.edge_ct_method() != CtMethod::Contact {
+        if !self.opening_faces_supported(sim) {
             return None;
         }
         let reach = opening_reach(&self.flux_inputs(sim)?, FieldSet::PRIM.or(FieldSet::MAG))?;
         if sim.geom.ng < reach {
             return None;
         }
-        crate::regimes::mhd_substrate::split_contact(
-            sim, self.solver, Self::kernel_prefix(), self.eos_param.value(), self.theta, reach,
+        crate::regimes::mhd_substrate::split_edges(
+            sim, self.edge_ct_method(), self.solver, Self::kernel_prefix(), self.eos_param, self.theta, reach,
         )
     }
 
@@ -417,19 +417,9 @@ where
             );
             return;
         }
-        // the fan of slot d follows the component grid axis d carries; the r-z chart lifts its
-        // second axis onto z and takes its own kernel, named like its face fluxes
-        let fsfx = symbi_discretize::kernel_slug::mhd_flux_suffix(sim.geom.coords, &sim.geom.axes);
-        let wsname = format!("{}_wave_speeds_cell{fsfx}_{D}d", Self::kernel_prefix());
-        let scalars = scalars_for(&wsname, |bind| match bind {
-            ScalarBind::Ref(sref @ (ScalarRef::Gamma | ScalarRef::Cs)) => {
-                crate::regimes::substrate_kernels::eos_scalar(self.eos_param, *sref, "c2p")
-            }
-            o => panic!(
-                "{} wave_speeds: unexpected scalar {o:?}",
-                Self::kernel_prefix()
-            ),
-        });
+        let (wsname, scalars) = crate::regimes::mhd_substrate::flat_wave_kernel(
+            sim, Self::kernel_prefix(), self.eos_param,
+        );
         // bind by manifest: prim + bcell reads -> the per-axis `wave_speed_{l,r}[k]` writes (typed
         // `WaveSpeedL/R(k)`). energy regimes have prim.pre; isothermal (no pressure) passes den as
         // the leading window field (mirrors the cfl dispatch).

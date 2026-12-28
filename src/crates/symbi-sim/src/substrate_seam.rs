@@ -85,6 +85,8 @@ pub struct SplitFlux<const D: usize, const DOF: usize, Mem: MemoryStorage, Sc: S
 /// disjoint edge EMFs computed after the corresponding face sweeps.
 /// the interior closure reads only local cells and faces. the boundary
 /// closure completes every edge after the last sweep direction.
+/// when the edge law consumes cell wave speeds, the same closures
+/// produce them on the tile interior and its ghost cells, respectively.
 pub struct SplitEdges<const D: usize, const DOF: usize, Mem: MemoryStorage, Sc: Scalar + OrderedNumeric> {
     pub interior: Box<dyn Fn(&FieldStore<D, DOF, Mem, Sc>) + Send + Sync>,
     pub boundary: Box<dyn Fn(&FieldStore<D, DOF, Mem, Sc>) + Send + Sync>,
