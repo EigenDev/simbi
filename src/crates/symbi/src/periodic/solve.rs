@@ -162,14 +162,13 @@ impl<L: Link> Session<'_, 1, L> {
         pending: bool,
     ) -> Result<f64, Error> {
         let error = residual(dx);
-        Ok(self
-            .begin(self.plan.line_ops().residual)?
-            .par_iter_mut()
-            .zip(rhs)
-            .map(|(tile, source)| {
+        self.sweep_regions(
+            self.plan.line_ops().residual,
+            |ii, tile, region| {
+                let source = rhs[ii].as_ref();
                 let mut norm = 0.0_f64;
-                for (ii, &f) in source.as_ref().iter().enumerate() {
-                    let pos = ii as isize;
+                for [pos] in region.iter() {
+                    let f = source[pos as usize];
                     let cells = TRIPLE.map(|dd| *tile.current.at([pos + dd as isize]));
                     let r = error(cells, f);
                     if !r.is_finite() {
@@ -181,7 +180,8 @@ impl<L: Link> Session<'_, 1, L> {
                     }
                 }
                 norm
-            })
-            .reduce(|| 0., f64::max))
+            },
+            f64::max,
+        )
     }
 }

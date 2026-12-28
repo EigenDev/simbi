@@ -416,6 +416,63 @@ fn line(launch: &WorkerLaunch, schedule: Schedule) {
     run.finish().unwrap();
 }
 
+// the wide tile has a radius-two interior. the other tile on the same
+// worker is entirely boundary, so both sets contribute to the verdict.
+fn mixed_widths(launch: &WorkerLaunch) {
+    let mesh = Partition::explicit([28], [vec![13, 19, 21]]).unwrap();
+    let plan = Plan::line(&mesh, placement(launch), Schedule::Fused).unwrap();
+    let mut run = plan.launch(launch, WAIT).unwrap();
+    let indices: Vec<Vec<_>> = run
+        .tiles()
+        .map(|tile| {
+            let start = tile.offset[0] as usize;
+            (start..start + tile.interior[0].size()).collect()
+        })
+        .collect();
+    if launch.worker == launch.owner[0] {
+        assert_eq!(indices.iter().map(Vec::len).collect::<Vec<_>>(), [13, 2]);
+    }
+    assert_eq!(plan.halo_width(), 2);
+    let mut input = [0.; 28];
+    input[6] = f64::MAX;
+    input[7] = -f64::MAX;
+    let mut values = samples(&indices, &input);
+    assert!(matches!(
+        run.diffuse(&mut buffers(&mut values), 1., 1., 0.125),
+        Err(Error::NonFinite)
+    ));
+    assert_eq!(run.halo_exchanges(), 1);
+    check(&indices, &values, &input);
+
+    let seed = std::array::from_fn::<_, 28, _>(|ii| ((7 * ii + 3) % 19) as f64);
+    let mut values = samples(&indices, &seed);
+    let mut whole = PeriodicLine::new(&seed).unwrap();
+    for _ in 0..3 {
+        run.diffuse(&mut buffers(&mut values), 1., 1., 0.125)
+            .unwrap();
+        whole.diffuse(1., 1., 0.125, Schedule::Fused).unwrap();
+        check(&indices, &values, whole.values());
+    }
+    assert_ne!(whole.values()[6], seed[6]);
+    assert_ne!(whole.values()[19], seed[19]);
+    assert_eq!(run.halo_exchanges(), 4);
+
+    // all nonzero sources lie strictly inside one tile. its first
+    // residual alone requires a second iteration on the whole line.
+    let mut rhs = [0.; 28];
+    rhs[5] = 1.;
+    rhs[8] = -1.;
+    let mut values = samples(&indices, &rhs);
+    let method = Method::DampedJacobi { max_sweeps: 1 };
+    let failure = run.solve(&mut buffers(&mut values), 1., 1e-9, method);
+    assert!(
+        matches!(failure, Err(Error::Poisson(Failure::Residual { sweeps: 1, norm })) if norm > 0.)
+    );
+    check(&indices, &values, &rhs);
+    assert_eq!(run.halo_exchanges(), 6);
+    run.finish().unwrap();
+}
+
 fn plane(launch: &WorkerLaunch) {
     let parts = Partition::explicit([9, 7], [vec![4], vec![2]]).unwrap();
     let plan = Plan::plane(&parts, placement(launch)).unwrap();
@@ -485,6 +542,7 @@ fn periodic_operators_on_disjoint_workers() {
             ("staged", Some(Schedule::Staged)),
             ("fused", Some(Schedule::Fused)),
             ("plane", None),
+            ("mixed", None),
         ] {
             // the staged line must also carry the collectives at minimum credit.
             launch.staging_cells = if name == "staged" { 1 } else { 256 };
@@ -497,6 +555,9 @@ fn periodic_operators_on_disjoint_workers() {
                     OWNERS.to_vec()
                 };
                 line(&launch, schedule);
+            } else if name == "mixed" {
+                launch.owner = OWNERS.to_vec();
+                mixed_widths(&launch);
             } else {
                 plane(&launch);
             }
@@ -551,7 +612,7 @@ fn periodic_operators_on_disjoint_workers() {
         assert_eq!(std::fs::read_to_string(&receipt).unwrap(), "complete");
         std::fs::remove_file(receipt).unwrap();
     }
-    for name in ["staged", "fused", "plane"] {
+    for name in ["staged", "fused", "plane", "mixed"] {
         let _ = std::fs::remove_file(group.join(name));
     }
     std::fs::remove_dir(group).unwrap();
