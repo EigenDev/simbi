@@ -65,7 +65,7 @@ impl<const D: usize, const DOF: usize, M: MemorySpace, Sc: WorkerScalar> TileRun
             facts::<M>(stores.len()),
             stages,
             |op| match op {
-                Operator::Flux => bind(&mut fluxes, kernels.iter().map(|kk| kk.flux_apart())),
+                Operator::Flux => bind(&mut fluxes, kernels.iter().zip(stores).map(|(kernel, store)| kernel.flux_apart(store))),
                 Operator::Update => bind(&mut updates, kernels.iter().map(|kk| kk.godunov_apart())),
                 Operator::Recovery => bind(&mut recoveries, kernels.iter().map(|kk| kk.c2p_apart())),
             },

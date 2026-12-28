@@ -34,6 +34,7 @@ mod params;
 mod runtime_source;
 pub(crate) mod stage_inputs;
 mod types;
+pub(crate) mod windows;
 
 pub use exec::*;
 pub use layout::*;

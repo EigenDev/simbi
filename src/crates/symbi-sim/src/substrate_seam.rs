@@ -113,10 +113,9 @@ where
 
     fn flux(&self, store: &FieldStore<NDIM, DOF, Mem, Sc>, dir: usize);
 
-    /// `flux` as a value that owns everything it reads besides the store, for a thread other
-    /// than the one holding this set: the same operation, bit for bit. `None` where the flux
-    /// reads state this set alone holds
-    fn flux_apart(&self) -> Option<FluxApart<NDIM, DOF, Mem, Sc>> {
+    /// bind the store's sweep for a thread other than the one holding this set.
+    /// the callable owns its parameters and requires the same tile layout at execution.
+    fn flux_apart(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>) -> Option<FluxApart<NDIM, DOF, Mem, Sc>> {
         None
     }
 

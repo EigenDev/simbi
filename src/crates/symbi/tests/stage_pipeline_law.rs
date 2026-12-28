@@ -110,7 +110,7 @@ impl KernelSet<2, 2, HostMemory, f64> for Recorder {
     fn flux(&self, _s: &Store, dir: usize) {
         self.push(&format!("flux{dir}"));
     }
-    fn flux_apart(&self) -> Option<symbi::sim::substrate_seam::FluxApart<2, 2, HostMemory, f64>> {
+    fn flux_apart(&self, _store: &Store) -> Option<symbi::sim::substrate_seam::FluxApart<2, 2, HostMemory, f64>> {
         let log = self.log.clone();
         Some(Box::new(move |_s, dir| log.lock().unwrap().push(format!("flux{dir}"))))
     }
@@ -636,7 +636,7 @@ fn fluxes_and_updates_made_ahead_keep_each_stores_stage_sequence() {
                 // store by store, the operator made apart that the store's stage resumes from
                 let mut made: Vec<Option<MadeApart>> = (0..3).map(|_| None).collect();
                 if ahead {
-                    let fluxes: Vec<_> = sets.iter().map(|set| set.flux_apart().expect("the recorder hands its flux over")).collect();
+                    let fluxes: Vec<_> = sets.iter().zip(&stores).map(|(set, store)| set.flux_apart(store).expect("the recorder hands its flux over")).collect();
                     made = fold_fluxes_ahead(&stores, &fluxes).into_iter().map(|flux| Some(MadeApart::Flux(flux))).collect();
                     assert_eq!(made.len(), 3, "every store is fluxed");
                 }
@@ -775,7 +775,7 @@ fn the_acts_of_a_stage_hold_their_places_however_its_operators_are_made() {
             }
             let mut held = None;
             if made != Made::Spans {
-                let flux = fold_fluxes_ahead(&[store], &[set.flux_apart().expect("the flux")]).pop().expect("one store, one flux");
+                let flux = fold_fluxes_ahead(&[store], &[set.flux_apart(store).expect("the flux")]).pop().expect("one store, one flux");
                 held = Some(MadeApart::Flux(flux));
             }
             if matches!(made, Made::Update | Made::Recovery) {
@@ -991,7 +991,7 @@ fn recoveries_finishing_out_of_order_report_each_stores_failure_in_store_order()
         let mut marked = Vec::new();
         let mut recovered: Vec<Option<MadeApart>> = (0..3).map(|_| None).collect();
         if together {
-            let fluxes: Vec<_> = sets.iter().map(|set| KernelSet::<2, 2, HostMemory, f64>::flux_apart(set).expect("the flux")).collect();
+            let fluxes: Vec<_> = sets.iter().zip(&stores).map(|(set, store)| KernelSet::<2, 2, HostMemory, f64>::flux_apart(set, store).expect("the flux")).collect();
             let fluxed = fold_fluxes_ahead(&stores, &fluxes);
             let due: Vec<_> = fluxed.into_iter().enumerate().map(|(kk, flux)| fold_stage_before_update(stores[kk], &sets[kk], args, Some(flux), &mut |point| plant(kk, point))).collect();
             // the buffers each store's stage has written so far, as its write audit holds them
@@ -1334,7 +1334,7 @@ fn a_fused_update_is_declared_from_its_own_kernel_or_held_in_tile_order() {
     let mut at_run_time = Kernels::new(GAMMA, 0.4, &tile.geom.allocated).with_runtime_source(built, source.params.clone());
     at_run_time.fuse_runtime = true;
     assert!(of(&at_run_time).is_none() && KernelSet::<2, 2, HostMemory, f64>::godunov_apart(&at_run_time).is_none());
-    assert!(KernelSet::<2, 2, HostMemory, f64>::flux_apart(&at_run_time).is_some());
+    assert!(KernelSet::<2, 2, HostMemory, f64>::flux_apart(&at_run_time, &tile).is_some());
     let facts = Facts { tiles: 4, pool_threads: 6, host: true };
     let held = plan(Request::Auto, facts, [true, false, true], [Ok(()), Err("undeclared"), Ok(())]);
     assert_eq!((held.name(), held.phases().as_str()), ("tiles-together", "flux"));

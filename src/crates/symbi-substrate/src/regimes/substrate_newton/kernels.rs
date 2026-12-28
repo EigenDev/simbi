@@ -38,20 +38,15 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
         self.stage_read().flux(sim, dir);
     }
 
-    fn flux_apart(&self) -> Option<symbi_sim::substrate_seam::FluxApart<D, DOF, Mem, Sc>> {
+    fn flux_apart(&self, _store: &FieldStore<D, DOF, Mem, Sc>) -> Option<symbi_sim::substrate_seam::FluxApart<D, DOF, Mem, Sc>> {
         let read = self.stage_read();
         Some(Box::new(move |sim, dir| read.flux(sim, dir)))
     }
 
     fn split_flux(&self, sim: &FieldStore<D, DOF, Mem, Sc>) -> Option<symbi_sim::substrate_seam::SplitFlux<D, DOF, Mem, Sc>> {
-        use symbi_sim::stage::FieldSet;
-        use symbi_sim::stage_readiness::{Part, Version};
-        let inputs = self.flux_inputs(sim)?;
-        if inputs.iter().any(|input| input.field != FieldSet::PRIM || input.version != Version::StageEntry) {
-            return None;
-        }
-        let reach = inputs.iter().find(|input| input.part == Part::Halo)?.reach;
-        self.stage_read().split_flux(sim, usize::from(reach))
+        use crate::regimes::substrate_kernels::windows::opening_reach;
+        let reach = opening_reach(&self.flux_inputs(sim)?, symbi_sim::stage::FieldSet::PRIM)?;
+        self.stage_read().split_flux(sim, reach)
     }
 
     fn flux_inputs(&self, sim: &FieldStore<D, DOF, Mem, Sc>) -> Option<Vec<symbi_sim::stage_readiness::StageInput>> {
