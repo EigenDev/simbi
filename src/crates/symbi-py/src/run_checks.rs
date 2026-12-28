@@ -16,7 +16,7 @@ use super::validation::alpha_key_verdict;
 use crate::bodies::admission;
 use crate::config::{BodyParams, Config};
 use crate::run::layout::{refinement_regions_nd, tile_partition, whole_grid, wrap_capability};
-use symbi::prelude::{BoundaryType, Solver};
+use symbi::prelude::BoundaryType;
 
 /// the semantic admission every driver applies before it builds anything: a configured setting
 /// either reaches the kernels the run dispatches or is refused here by name. the single grid, the
@@ -135,30 +135,6 @@ pub(super) fn validate_run(cfg: &Config) -> Result<(), String> {
             &cfg.coord_system,
             cfg.locally_isothermal,
         )?;
-    }
-    // a curved spacetime is a relativistic construct: only the relativistic regimes compose
-    // with it (the non-relativistic kernel rows are never baked with a spacetime slug).
-    if cfg.spacetime != "minkowski" && !matches!(cfg.regime.as_str(), "rhd" | "rmhd") {
-        return Err(format!(
-            "spacetime '{}' requires a relativistic regime (rhd or rmhd); got '{}'",
-            cfg.spacetime, cfg.regime
-        ));
-    }
-    // the relativistic gas flux on a curved spacetime is baked for HLLE alone (with its rusanov
-    // first-order fallback): a request for another solver is refused here, before any driver
-    // builds a kernel set
-    if cfg.spacetime != "minkowski" && cfg.regime == "rhd" {
-        if let Some(refusal) = cfg.solver.curved_gas_refusal(&cfg.spacetime) {
-            return Err(refusal);
-        }
-    }
-    // the magnetized flux on a curved spacetime is baked for HLLE and HLLD (with the rusanov
-    // first-order fallback): a request for a contact-resolving solver is refused here, where the
-    // curved flux name carries no tag for it and would resolve to the HLLE kernel
-    if cfg.spacetime != "minkowski" && cfg.regime == "rmhd" {
-        if let Some(refusal) = cfg.solver.curved_magnetized_refusal(&cfg.spacetime) {
-            return Err(refusal);
-        }
     }
     // bonded fragments ride the uni-grid cartesian newtonian/isothermal paths:
     // the per-fragment support-box dispatch plus the host bonded subcycle.
@@ -380,14 +356,6 @@ pub(super) fn validate_run(cfg: &Config) -> Result<(), String> {
             "wb_reconstruction with the {} regime: the balanced reconstruction is built for the \
              newtonian regime only; unset it",
             cfg.regime
-        ));
-    }
-    // the isothermal hydro substrate evaluates the hlle flux
-    if cfg.regime == "isothermal" && cfg.solver != Solver::Hlle {
-        return Err(format!(
-            "solver = '{}' with the isothermal regime: isothermal hydro evaluates the hlle flux; \
-             set solver = hlle",
-            format!("{:?}", cfg.solver).to_lowercase()
         ));
     }
     Ok(())

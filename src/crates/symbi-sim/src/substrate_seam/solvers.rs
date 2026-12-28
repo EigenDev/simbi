@@ -192,15 +192,20 @@ pub enum RegimeKind {
 impl RegimeKind {
     /// classify a regime from its compile-time `SPEC`.
     pub fn of<S: Scalar, const D: usize, R: Regime<S, D>>() -> Self {
-        match R::SPEC.name {
+        Self::from_spec(R::SPEC).expect("the regime needs a registered solver family")
+    }
+
+    /// resolve the same solver family from a configuration's registered gas specification.
+    pub fn from_spec(spec: &symbi_hydro::RegimeSpec) -> Option<Self> {
+        Some(match spec.name {
             "newtonian" => RegimeKind::Newtonian,
             "iso_newtonian" => RegimeKind::IsoNewtonian,
             "rhd" => RegimeKind::Rhd,
             "rmhd" => RegimeKind::Rmhd,
             "newtonian_mhd" => RegimeKind::NewtonianMhd,
             "iso_mhd" => RegimeKind::IsoMhd,
-            other => panic!("RegimeKind::of: unknown regime spec name '{other}'"),
-        }
+            _ => return None,
+        })
     }
     /// whether this family carries a magnetic field (the only distinction the solver matrix needs).
     pub fn is_mhd(self) -> bool {

@@ -17,6 +17,8 @@ use crate::config::Config;
 use crate::sources::{
     lower_configured_censuses, lower_configured_sources, regime_spec_for, state_law_of,
 };
+use symbi::prelude::Solver;
+use symbi_sim::substrate_seam::RegimeKind;
 
 /// whether a config's `alpha`-key spelling is unambiguous.
 ///
@@ -115,6 +117,47 @@ pub(super) fn validate_configuration(
     validate_precision(cfg)
 }
 
+fn validate_solver(cfg: &Config, spec: &symbi_hydro::RegimeSpec) -> Result<(), String> {
+    if cfg.spacetime != "minkowski" {
+        if !spec.is_relativistic {
+            return Err(format!(
+                "spacetime '{}' requires a relativistic regime (rhd or rmhd); got '{}'",
+                cfg.spacetime, cfg.regime
+            ));
+        }
+        let refusal = if spec.is_mhd {
+            cfg.solver.curved_magnetized_refusal(&cfg.spacetime)
+        } else {
+            cfg.solver.curved_gas_refusal(&cfg.spacetime)
+        };
+        if let Some(reason) = refusal {
+            return Err(reason);
+        }
+    }
+    let family = RegimeKind::from_spec(spec)
+        .ok_or_else(|| format!("unknown solver family for regime '{}'", cfg.regime))?;
+    if !cfg.solver.valid_for(family) {
+        let solver = cfg.solver.config_name();
+        if family == RegimeKind::IsoNewtonian {
+            return Err(format!(
+                "solver = '{solver}' with the isothermal regime: isothermal hydro evaluates the hlle flux; \
+                 set solver = hlle"
+            ));
+        }
+        let supported = Solver::ALL
+            .iter()
+            .filter(|candidate| candidate.valid_for(family))
+            .map(|candidate| candidate.config_name())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "solver '{solver}' has no flux for the '{}' regime. supported solvers: {supported}",
+            cfg.regime
+        ));
+    }
+    Ok(())
+}
+
 /// the configuration checks every entry point applies before draining the initial state; the
 /// single-process entry adds its device request on top
 pub(super) fn validate_config_checks(cfg: &Config) -> Result<(), String> {
@@ -123,6 +166,7 @@ pub(super) fn validate_config_checks(cfg: &Config) -> Result<(), String> {
     cfg.timestepping
         .validate_for(preflight_spec)
         .map_err(|err| err.to_string())?;
+    validate_solver(cfg, preflight_spec)?;
     // the cartesian constrained-transport curl reads one uniform width per axis; on a mapped axis
     // the staggered field would evolve on the uniform lattice while the gas moves on the mapped one
     let spacings = [&cfg.x1_spacing, &cfg.x2_spacing, &cfg.x3_spacing];

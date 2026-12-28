@@ -10,7 +10,7 @@
 # - viscosity on the relativistic gas;
 # - a neumann wall on a magnetized regime (no gradient ghost fill);
 # - the balanced reconstruction outside the newtonian regime;
-# - a non-hlle solver on isothermal hydro;
+# - unsupported solver and time integrator choices;
 # - mesh refinement of a one-dimensional magnetized grid;
 # - a gravitating body on a curvilinear magnetized chart (body gravity acts on
 #   magnetized gas on cartesian charts);
@@ -48,7 +48,7 @@ from typing import Annotated, Any
 from pydantic import computed_field
 
 from simbi import Neumann, ProblemParam, SimbiProblem
-from simbi.types import BoundaryCondition, CoordSystem, Regime, Solver
+from simbi.types import BoundaryCondition, CoordSystem, Regime, Solver, TimeStepping
 from simbi.types.bodies import (BodyCapability, BondedAssembly, BondMaterial, GravitationalProperties, ImmersedBodyConfig,
                                  RigidProperties)
 
@@ -68,6 +68,7 @@ class Probe(SimbiProblem):
     coord_system: Annotated[CoordSystem, ProblemParam(CoordSystem(OV.get("chart", "cartesian")), description="chart")]
     regime: Annotated[Regime, ProblemParam(Regime(OV.get("regime", "newtonian")), description="regime")]
     solver: Annotated[Solver, ProblemParam(Solver(OV.get("solver", "hlle")), description="solver")]
+    timestepping: Annotated[TimeStepping, ProblemParam(TimeStepping(OV.get("time", "rk2")), description="integrator")]
     sound_speed: Annotated[float | None, ProblemParam(OV.get("cs"), description="cs")]
     adiabatic_index: Annotated[float | None, ProblemParam(None if OV.get("regime") == "isothermal" else 5.0 / 3.0, description="gamma")]
     wb_reconstruction: Annotated[bool, ProblemParam(OV.get("wb", False), description="balanced")]
@@ -156,6 +157,8 @@ class Probe(SimbiProblem):
 MHD = {"regime": "nmhd", "res": [16, 16, 1], "row": [1.0, 0.1, 0.0, 0.0, 1.0]}
 # name: (settings, refusal every driver names)
 REFUSED = {
+    "rk3-mhd": ({**MHD, "time": "rk3"}, "MHD constrained transport supports Euler and RK2. RK3 is unsupported."),
+    "hllc-plus-mhd": ({**MHD, "solver": "hllc_plus"}, "solver 'hllc_plus' has no flux for the 'nmhd' regime"),
     "bonded-mhd": ({**MHD, "bonded": True}, "bonded_assembly (2 fragments) is wired for newtonian/isothermal hydro; got regime 'nmhd'"),
     "bonded-rhd": ({"regime": "rhd", "bonded": True}, "bonded_assembly (2 fragments) is wired for newtonian/isothermal hydro; got regime 'rhd'"),
     "resistive-hydro": ({"resistivity": 0.1}, "resistivity is an MHD operator"),
