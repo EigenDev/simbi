@@ -4,12 +4,10 @@
 // the first-order flux correction of a magnetized relativistic shock whose
 // troubled cells lie against an uneven tile cut on one side, marched with its
 // fields in single and in double precision by the grid march.
-// the fixture is two opposed streams on a periodic plane, colliding one column
-// right of the cut at column 100 of 256: the recovery rejects the high-order
-// update in the columns left of the cut and leaves the first column right of
-// it clean, so the face the cut shares is corrected on the word of the left
-// tile alone. the right tile learns of it through the troubled flags that
-// cross the cut.
+// the periodic plane holds opposed streams. a collision beside the cut
+// tests parity under correction. translating the discontinuities places
+// the last stage's trouble directly against the left side of the cut.
+// the clean right tile receives the left tile's flag through its ghost.
 // in each precision
 // - the premises: the correction fired, no cell froze, and steps ended with
 //   the column left of the cut flagged and the column right of it clean
@@ -61,7 +59,19 @@ const N: [usize; 2] = [256, 8];
 const CUT: usize = 100;
 /// the row the four-tile arm is cut at: tiles of 3 and 5 rows
 const CUT_Y: usize = 3;
-const SPEED: f64 = 0.95;
+#[derive(Clone, Copy)]
+struct Shock {
+    collide: usize,
+    speed: f64,
+}
+
+const NEAR_CUT: Shock = Shock { collide: CUT + 1, speed: 0.95 };
+
+// the expansion interface lies half a domain from the collision. the
+// moderate Euler shock flags its first column. at the higher speed the
+// RK2 corrector flags the next column. place each at the last left cell.
+const EULER: Shock = Shock { collide: CUT - 1 + N[0] / 2, speed: 0.95 };
+const RK2: Shock = Shock { collide: CUT - 2 + N[0] / 2, speed: 0.98 };
 const T_END: f64 = 0.06;
 
 /// the fofc counters are one per process
@@ -103,7 +113,7 @@ macro_rules! precision {
 
             type Sim = SimStateGeneric<Rmhd, 2, 3, Cartesian, IdealGas<$s>, $space, $mem, $s>;
 
-            fn tile(place: &PlacedTile<2>, ts: Timestepping, collide: usize) -> Sim {
+            fn tile(place: &PlacedTile<2>, ts: Timestepping, shock: Shock) -> Sim {
                 Sim::build(Rmhd, IdealGas { gamma: GAMMA as $s }, Cartesian)
                     .placed(&whole(), place)
                     .cfl(0.1)
@@ -112,21 +122,21 @@ macro_rules! precision {
                     .expect("a tile of the periodic plane")
                     .set_initial(move |[x, _y]| {
                         let column = (x * N[0] as f64).floor() as usize;
-                        let behind = (column + N[0] - collide) % N[0] >= N[0] / 2;
-                        let vx = if behind { SPEED } else { -(SPEED - 0.01) };
+                        let behind = (column + N[0] - shock.collide) % N[0] >= N[0] / 2;
+                        let vx = if behind { shock.speed } else { -(shock.speed - 0.01) };
                         MhdPrim::new(Prim::adiabatic(Density(1.0), Tensor::new([vx as $s, 0.0, 0.0]), Pressure(1e-4)), Tensor::new([0.0, B0Y as $s, 0.0]))
                     })
                     .seed_faces_uniform([0.0, B0Y as $s])
                     .build()
             }
 
-            /// the fixture colliding at column `collide`, on the grid cut at `cuts`
-            pub fn run(cuts: [Vec<usize>; 2], ts: Timestepping, collide: usize) -> Run {
+            /// the opposed streams on the grid cut at `cuts`
+            pub fn run(cuts: [Vec<usize>; 2], ts: Timestepping, shock: Shock) -> Run {
                 fofc_reset_stats();
                 let partition = Partition::explicit(N, cuts).expect("the cuts lie inside the grid");
                 let counts = partition.counts();
                 let places: Vec<_> = (0..partition.n_tiles()).map(|flat| whole().place(&partition, unflatten(flat, counts))).collect();
-                let mut tiles: Vec<Sim> = places.iter().map(|place| tile(place, ts, collide)).collect();
+                let mut tiles: Vec<Sim> = places.iter().map(|place| tile(place, ts, shock)).collect();
                 let kernels: Vec<_> = tiles
                     .iter()
                     .map(|sim| {
@@ -205,6 +215,7 @@ macro_rules! precision {
                     .halt;
                     assert!(halt.is_none(), "the march halted: {halt:?}");
                 }
+                assert!(tiles.iter().all(|sim| sim.time == T_END), "every tile must reach the final clock");
                 let (fallbacks, freezes) = fofc_stats();
                 // the fields by whole-grid cell; a shared face from each holder, compared
                 let mut bits = vec![vec![u64::MAX; N[0] * N[1]]; 8];
@@ -249,14 +260,13 @@ precision!(device_single, f32, symbi_xpu::DeviceSpace, symbi_xpu::DeviceMemory, 
 #[cfg(feature = "gpu")]
 precision!(device_double, f64, symbi_xpu::DeviceSpace, symbi_xpu::DeviceMemory, symbi_sim::decomp::DeviceCopy, |_tile: usize| 0);
 
-fn a_correction_crosses_the_cut(name: &str, run: fn([Vec<usize>; 2], Timestepping, usize) -> Run, ts: Timestepping, cuts: [Vec<usize>; 2], collide: usize) {
-    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let one = run([Vec::new(), Vec::new()], ts, collide);
+type March = fn([Vec<usize>; 2], Timestepping, Shock) -> Run;
+
+fn compare(name: &str, run: March, ts: Timestepping, cuts: [Vec<usize>; 2], shock: Shock) -> Run {
+    let one = run([Vec::new(), Vec::new()], ts, shock);
     assert!(one.fallbacks > 0, "{name}: the correction never fired");
     assert_eq!(one.freezes, 0, "{name}: the one-grid run froze a cell");
-    let cut = run(cuts, ts, collide);
-    assert!(cut.left_only_steps > 0, "{name}: no step ended with the left of the cut flagged and the right clean");
-    assert!(cut.corrected_faces > 0, "{name}: no face of the cut took a flux other than its high-order one on those steps");
+    let cut = run(cuts, ts, shock);
     assert_eq!(cut.unseen, 0, "{name}: the right tile's cut ghost missed the left tile's flag {} times", cut.unseen);
     assert_eq!(cut.unequal_flux, 0, "{name}: the two tiles hold different corrected fluxes through the shared face in {} components", cut.unequal_flux);
     assert_eq!(cut.untraced, 0, "{name}: the tiles' trace of the troubled cut faces lacks {} of the lines these readings owe", cut.untraced);
@@ -265,30 +275,36 @@ fn a_correction_crosses_the_cut(name: &str, run: fn([Vec<usize>; 2], Timesteppin
     assert_eq!(cut.fallbacks, one.fallbacks, "{name}: the tiles and the one grid corrected different numbers of cells");
     let differing: usize = cut.bits.iter().zip(&one.bits).map(|(a, b)| a.iter().zip(b).filter(|(x, y)| x != y).count()).sum();
     assert_eq!(differing, 0, "{name}: the tiles' accepted state differs from the one grid's in {differing} values");
+    cut
 }
 
-// the last-stage troubled columns of this shock under the upwind constrained transport are
-// c - 5 ..= c - 2 and c + 1 ..= c + 5 around the collision column c: c = CUT + 1 puts column
-// CUT - 1 in trouble and leaves column CUT clean
+fn a_correction_crosses_the_cut(name: &str, run: March, ts: Timestepping, cuts: [Vec<usize>; 2], shock: Shock) {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    compare(name, run, ts, cuts.clone(), NEAR_CUT);
+    let cut = compare(name, run, ts, cuts, shock);
+    assert!(cut.left_only_steps > 0, "{name}: no step ended with the left of the cut flagged and the right clean");
+    assert!(cut.corrected_faces > 0, "{name}: no face of the cut took a flux other than its high-order one on those steps");
+    assert_eq!(cut.corrected_faces, cut.left_only_steps * N[1] as u64, "{name}: expected correction along the entire column");
+}
 
 #[test]
 fn a_double_precision_correction_crosses_an_uneven_cut() {
-    a_correction_crosses_the_cut("f64, euler, two tiles", double::run, Timestepping::Euler, [vec![CUT], vec![]], CUT + 1);
+    a_correction_crosses_the_cut("f64, euler, two tiles", double::run, Timestepping::Euler, [vec![CUT], vec![]], EULER);
 }
 
 #[test]
 fn a_single_precision_correction_crosses_an_uneven_cut() {
-    a_correction_crosses_the_cut("f32, euler, two tiles", single::run, Timestepping::Euler, [vec![CUT], vec![]], CUT + 1);
+    a_correction_crosses_the_cut("f32, euler, two tiles", single::run, Timestepping::Euler, [vec![CUT], vec![]], EULER);
 }
 
 #[test]
 fn a_double_precision_correction_crosses_a_tile_corner() {
-    a_correction_crosses_the_cut("f64, rk2, four tiles", double::run, Timestepping::Rk2, [vec![CUT], vec![CUT_Y]], CUT + 1);
+    a_correction_crosses_the_cut("f64, rk2, four tiles", double::run, Timestepping::Rk2, [vec![CUT], vec![CUT_Y]], RK2);
 }
 
 #[test]
 fn a_single_precision_correction_crosses_a_tile_corner() {
-    a_correction_crosses_the_cut("f32, rk2, four tiles", single::run, Timestepping::Rk2, [vec![CUT], vec![CUT_Y]], CUT + 1);
+    a_correction_crosses_the_cut("f32, rk2, four tiles", single::run, Timestepping::Rk2, [vec![CUT], vec![CUT_Y]], RK2);
 }
 
 // two tiles on one device: the troubled flag, the corrected flux and the accepted state cross the
@@ -297,11 +313,11 @@ fn a_single_precision_correction_crosses_a_tile_corner() {
 #[cfg(feature = "gpu")]
 #[test]
 fn a_double_precision_correction_crosses_an_uneven_cut_between_two_tiles_on_one_device() {
-    a_correction_crosses_the_cut("f64, euler, two tiles on one device", device_double::run, Timestepping::Euler, [vec![CUT], vec![]], CUT + 1);
+    a_correction_crosses_the_cut("f64, euler, two tiles on one device", device_double::run, Timestepping::Euler, [vec![CUT], vec![]], EULER);
 }
 
 #[cfg(feature = "gpu")]
 #[test]
 fn a_single_precision_correction_crosses_an_uneven_cut_between_two_tiles_on_one_device() {
-    a_correction_crosses_the_cut("f32, euler, two tiles on one device", device_single::run, Timestepping::Euler, [vec![CUT], vec![]], CUT + 1);
+    a_correction_crosses_the_cut("f32, euler, two tiles on one device", device_single::run, Timestepping::Euler, [vec![CUT], vec![]], EULER);
 }
