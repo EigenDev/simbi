@@ -26,6 +26,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use symbi::prelude::SimSubstrate;
+use symbi::regimes::substrate_kernels::Solver;
 use symbi::sim::decomp::{LocalCopy, Partition, Topology, plan_schema, unflatten};
 use symbi::sim::state::*;
 use symbi_algebra::Tensor;
@@ -208,7 +209,13 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
     let placement = Placement::new(arm.workers(), owner).expect("placement");
     let mine: Vec<usize> = (0..n).filter(|&f| placement.owner_of(TileId(f as u32)) == me).collect();
     let mut built: Vec<Sim> = mine.iter().map(|&f| tile(arm, f)).collect();
-    let kernels: Vec<_> = built.iter().map(|s| s.substrate()).collect();
+    let kernels: Vec<_> = built.iter().map(|sim| {
+        let set = sim.substrate();
+        let Some(uct) = env_u64("W_UCT") else { return set };
+        let solver = if env_u64("W_HLLD") == Some(1) { Solver::Hlld } else { Solver::Hlle };
+        let method = if uct == 1 { CtMethod::Uct } else { CtMethod::Contact };
+        set.with_solver(solver).unwrap().ct_method(method)
+    }).collect();
     let tiles: Vec<TileId> = mine.iter().map(|&f| TileId(f as u32)).collect();
     let schema = plan_schema(&*built[0]);
     let plan = ExchangePlan::compile(&partition, &Topology::wrapping([true; 3]), &schema, built[0].geom.ng)
@@ -273,6 +280,10 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
         &cfg,
         |_, _, _, _| Ok(ControlFlow::Continue(())),
     )?;
+    if let Some(expected) = env_u64("W_OVERLAP") {
+        assert_eq!(report.overlapped_flux_stages, expected);
+        assert_eq!(report.overlapped_edge_stages, expected);
+    }
     fabric.finish(TRANSFER_DEADLINE)?;
     drop(stores);
     std::fs::write(&out, dump(&built, &mine, arm)).unwrap();
@@ -500,15 +511,16 @@ fn three_cuts_corner_four_workers() -> Case {
     }
 }
 
-fn assert_cut_matches_uncut(test: &str, case: Case) {
+fn assert_cut_matches_uncut(test: &str, case: Case, recipe: &[(&str, String)]) -> Assembled {
     let label = format!("{} workers, {} tiles, stage {}", case.arm.workers(), case.arm.owner.len(), case.stage);
-    let inject = vec![
+    let mut inject = vec![
         ("W_TROUBLE_STAGE", case.stage.to_string()),
         ("W_TROUBLE_I", case.cell[0].to_string()),
         ("W_TROUBLE_J", case.cell[1].to_string()),
         ("W_TROUBLE_K", case.cell[2].to_string()),
     ];
-    let clean = run_arm(test, "clean", &uncut(), &[]);
+    let clean = run_arm(test, "clean", &uncut(), recipe);
+    inject.extend_from_slice(recipe);
     assert_all_ok(&clean, "clean");
     let clean_report = clean[0].report.clone().expect("report");
     assert_eq!((clean_report.troubled, clean_report.exchanges), (0, 0), "{label}: the vortex corrected by itself");
@@ -520,6 +532,13 @@ fn assert_cut_matches_uncut(test: &str, case: Case) {
     assert_eq!((reference_report.troubled, reference_report.frozen), (1, 0), "{label}: uncut census");
     assert!(reference_report.div < DIV_TOL, "{label}: one-worker div B {:e}", reference_report.div);
 
+    if !recipe.is_empty() {
+        inject.extend([
+            ("RAYON_NUM_THREADS", "2".into()),
+            ("SYMBI_TILE_SCHEDULE", "auto".into()),
+            ("W_OVERLAP", STEPS.to_string()),
+        ]);
+    }
     let outcomes = run_arm(test, "cut", &case.arm, &inject);
     assert_all_ok(&outcomes, &label);
     for (w, o) in outcomes.iter().enumerate() {
@@ -536,6 +555,7 @@ fn assert_cut_matches_uncut(test: &str, case: Case) {
     assert!(assembled_div(&got) < DIV_TOL, "{label}: assembled div B {:e}", assembled_div(&got));
     let n = differing(&got, &want);
     assert_eq!(n, 0, "{label}: {n} cells or faces differ from the one-worker run");
+    got
 }
 
 macro_rules! gate {
@@ -545,10 +565,29 @@ macro_rules! gate {
             if in_worker_role() {
                 worker_main();
             }
-            assert_cut_matches_uncut(stringify!($name), $case());
+            assert_cut_matches_uncut(stringify!($name), $case(), &[]);
         }
     };
 }
 
 gate!(one_cut_two_workers_match_one_worker, one_cut_two_workers);
 gate!(three_cuts_corner_on_four_workers_match_one_worker, three_cuts_corner_four_workers);
+
+#[test]
+fn every_edge_orientation_survives_a_three_way_cut_correction_during_exchange() {
+    if in_worker_role() {
+        worker_main();
+    }
+    let test = "every_edge_orientation_survives_a_three_way_cut_correction_during_exchange";
+    let mut fields = Vec::new();
+    for hlld in ["0", "1"] {
+        for uct in ["0", "1"] {
+            let recipe = [("W_UCT", uct.into()), ("W_HLLD", hlld.into())];
+            let got = assert_cut_matches_uncut(test, three_cuts_corner_four_workers(), &recipe);
+            for other in &fields {
+                assert!(differing(&got, other) > 0, "identical field for distinct CT or fan");
+            }
+            fields.push(got);
+        }
+    }
+}

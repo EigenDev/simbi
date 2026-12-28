@@ -213,6 +213,7 @@ macro_rules! precision {
                             Some("viscous") => s.substrate().with_viscosity(RECIPE_NU),
                             Some("excise") => s.substrate().with_excision(RECIPE_RADIUS, 1.0, 1.0),
                             Some(other) => panic!("recipe {other}"),
+                            None if env_u64("W_UCT") == Some(1) => s.substrate().ct_method(CtMethod::Uct),
                             None => s.substrate(),
                         }
                     })
@@ -898,12 +899,24 @@ fn nonconsecutive_magnetic_tiles_keep_the_same_face_bits_and_traffic_in_each_pre
     if in_worker_role() {
         worker_main();
     }
-    let test = "nonconsecutive_magnetic_tiles_keep_the_same_face_bits_and_traffic_in_each_precision";
+    check_nonconsecutive("nonconsecutive_magnetic_tiles_keep_the_same_face_bits_and_traffic_in_each_precision", false);
+}
+
+#[test]
+fn uct_keeps_face_bits_and_traffic_across_nonconsecutive_tiles_in_each_precision() {
+    if in_worker_role() {
+        worker_main();
+    }
+    check_nonconsecutive("uct_keeps_face_bits_and_traffic_across_nonconsecutive_tiles_in_each_precision", true);
+}
+
+fn check_nonconsecutive(test: &str, uct: bool) {
     let arm = Arm { cuts0: vec![12, CUT, 48], owner: vec![0, 1, 0, 1] };
     for precision in ["f32", "f64"] {
         let run = |mode: &str, expected: u64| {
             let mut env = with(precision, &flagged(1));
             env.extend([
+                ("W_UCT", u8::from(uct).to_string()),
                 ("RAYON_NUM_THREADS", "2".into()),
                 ("SYMBI_TILE_SCHEDULE", mode.into()),
                 ("W_OVERLAP", expected.to_string()),
