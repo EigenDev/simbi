@@ -157,7 +157,7 @@ pub(super) fn gen_rhd_hllc_face_flux(out_dir: &str, ndim: u8, dir: u8, eos: EosA
 
 // the RHD CFL wave-speed map: per-cell max(|lambda_-|, |lambda_+|), the
 // relativistic 1D characteristic speeds. like the iso map but the relativistic
-// closed form (no inv_dx baked); the host folds max + cfl_from_smax(s_max,cfl,dx).
+// closed form (no inv_dx baked); the host applies the CFL condition.
 pub(super) fn gen_rhd_wave_speed_map(out_dir: &str, ndim: u8, geom: Geom) {
     gen_rhd_wave_speed_map_eos(out_dir, ndim, geom, EosArm::IdealGamma)
 }

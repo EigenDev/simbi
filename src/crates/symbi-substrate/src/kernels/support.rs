@@ -20,7 +20,7 @@
 //       });
 //
 //   // cfl: provide the map kernel and reduction result, get the timestep
-//   let dt = cfl_from_smax(s_max, cfl_number, dx_min);
+//   let dt = cfl_from_lambda(lambda_max, cfl_number);
 // =============================================================================
 
 use symbi_algebra::{Domain, Space};
@@ -482,17 +482,6 @@ impl<'a, const D: usize> GhostFillDriver<'a, D> {
 // CFL scaling
 // =============================================================================
 
-/// standard CFL timestep from a pre-reduced max wave speed and the minimum
-/// cell width. kernels compute `s_max` themselves (map + reduction); this
-/// helper applies the scaling `cfl * dx_min / s_max`.
-///
-/// this is the isotropic form. the anisotropic-correct form is `cfl_from_lambda`,
-/// which a call site with a per-axis wave-speed map uses instead.
-#[inline]
-pub fn cfl_from_smax(s_max: f64, cfl_number: f64, dx_min: f64) -> f64 {
-    cfl_number * dx_min / s_max
-}
-
 /// strict anisotropic CFL: kernels compute per-cell
 /// `lambda = max_d ((|v_d| + cs) / dx_d)`, host reduces to `lambda_max`,
 /// this helper returns `dt = cfl / lambda_max`. matches the per-axis
@@ -548,7 +537,8 @@ mod tests {
 
     #[test]
     fn cfl_scaling() {
-        assert_eq!(cfl_from_smax(2.0, 0.4, 0.1), 0.4 * 0.1 / 2.0);
+        assert_eq!(cfl_from_lambda(2.0 / 0.1, 0.4), 0.4 / 20.0);
+        assert_eq!(cfl_from_lambda(2.0 / 0.125, 0.5), 0.5 * 0.125 / 2.0);
     }
 
     #[test]

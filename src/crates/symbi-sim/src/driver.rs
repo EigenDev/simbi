@@ -5,7 +5,7 @@
 // these are not specific to the single-grid integrator — both the top-level
 // `evolve` loop (symbi) and the refinement hierarchy driver (symbi-refinement) need them, so they
 // live in the sim-state core below both drivers:
-// - check_dt / check_dt_or_panic — dt-livelock guard (NaN/Inf/non-positive)
+// - check_dt — dt-livelock guard (NaN/Inf/non-positive)
 // - agree_timestep — the root timestep every march agrees on: candidates judged before any cap,
 //   the valid minimum reduced across ranks, then the final-time and user caps
 // - retry_timestep — the halved step after a rejection
@@ -15,7 +15,7 @@
 //
 // usage:
 //  let agreed = agree_timestep(candidates, max_dt, t_final - t, reduce_min)?;
-//  let dt = sim.timestepping...; check_dt_or_panic(dt, iter, time);
+//  check_dt(dt, iter, time)?;
 //  prof("flux", || k.flux(sim, dd));
 // =============================================================================
 
@@ -26,20 +26,9 @@ use symbi_xpu::{ExecutionSpace, MemoryStorage};
 
 use crate::state::{FieldStore, SimStateGeneric};
 
-/// the loud livelock guard: a NaN/Inf/non-positive `dt` means the state went NaN and the loop
-/// would spin forever without surfacing it. shared by `evolve` and the refinement driver so both paths
-/// have identical protection.
-pub fn check_dt_or_panic(dt: f64, iter: u64, time: f64) {
-    if let Err(e) = check_dt(dt, iter, time) {
-        panic!("{}", e.detail);
-    }
-}
-
-/// fallible form of [`check_dt_or_panic`]: returns `Err` (same diagnostic text) on a
-/// NaN/Inf/non-positive dt. used at the `evolve` loop site as `check_dt(..)?`
-/// so a NaN cascade surfaces as a `Result::Err` to the caller.
+/// validate a single CFL candidate with its iteration and clock for diagnostics.
 pub fn check_dt(dt: f64, iter: u64, time: f64) -> symbi_xpu::Result<()> {
-    if !dt.is_finite() || dt <= 0.0 {
+    if minimum_candidate([dt]).is_err() {
         return Err(symbi_xpu::XpuError {
             operation: "evolve",
             code: -1,
@@ -482,64 +471,57 @@ pub fn evolve_bodies<R: Regime<f64, D>, const D: usize, const DOF: usize, M, E, 
 #[cfg(test)]
 mod tests {
     use super::{
-        AgreedTimestep, InvalidCandidate, TimestepFailure, advance_clock, agree_timestep, check_dt_or_panic,
+        AgreedTimestep, InvalidCandidate, TimestepFailure, advance_clock, agree_timestep, check_dt,
         downstream_injection_weight, needs_step_snapshot, retry_timestep, stage_schedule,
     };
 
     #[test]
-    fn check_dt_or_panic_accepts_positive_finite() {
-        // does not panic.
-        check_dt_or_panic(1e-3, 0, 0.0);
-        check_dt_or_panic(1.0, 100, 0.5);
-        check_dt_or_panic(f64::MIN_POSITIVE, 0, 0.0);
+    fn check_dt_accepts_positive_finite() {
+        check_dt(1e-3, 0, 0.0).unwrap();
+        check_dt(1.0, 100, 0.5).unwrap();
+        check_dt(f64::MIN_POSITIVE, 0, 0.0).unwrap();
     }
 
     #[test]
-    #[should_panic(expected = "invalid dt")]
-    fn check_dt_or_panic_rejects_nan() {
-        check_dt_or_panic(f64::NAN, 42, 1.5);
+    fn check_dt_rejects_nan() {
+        let err = check_dt(f64::NAN, 42, 1.5).unwrap_err();
+        assert!(err.detail.contains("invalid dt"), "{}", err.detail);
     }
 
     #[test]
-    #[should_panic(expected = "invalid dt")]
-    fn check_dt_or_panic_rejects_pos_inf() {
-        check_dt_or_panic(f64::INFINITY, 42, 1.5);
+    fn check_dt_rejects_pos_inf() {
+        let err = check_dt(f64::INFINITY, 42, 1.5).unwrap_err();
+        assert!(err.detail.contains("invalid dt"), "{}", err.detail);
     }
 
     #[test]
-    #[should_panic(expected = "invalid dt")]
-    fn check_dt_or_panic_rejects_neg_inf() {
-        check_dt_or_panic(f64::NEG_INFINITY, 42, 1.5);
+    fn check_dt_rejects_neg_inf() {
+        let err = check_dt(f64::NEG_INFINITY, 42, 1.5).unwrap_err();
+        assert!(err.detail.contains("invalid dt"), "{}", err.detail);
     }
 
     #[test]
-    #[should_panic(expected = "invalid dt")]
-    fn check_dt_or_panic_rejects_zero() {
-        // dt == 0 is the proximate cause of livelock: `time += 0` never advances.
-        check_dt_or_panic(0.0, 42, 1.5);
+    fn check_dt_rejects_zero() {
+        let err = check_dt(0.0, 42, 1.5).unwrap_err();
+        assert!(err.detail.contains("invalid dt"), "{}", err.detail);
     }
 
     #[test]
-    #[should_panic(expected = "invalid dt = -0e0")]
-    fn check_dt_or_panic_rejects_negative_zero_with_diagnostic() {
-        // -0.0 is the actual symptom of NaN-poisoned cfl reduction
-        // (f64::max(NaN, x) returns x; reduction stays at NEG_INFINITY;
-        // cfl_from_smax = c * dx / -inf = -0.0). the panic message
-        // formats it as `-0e0` so future debuggers grep for the
-        // canonical form.
-        check_dt_or_panic(-0.0, 42, 1.5);
+    fn check_dt_rejects_negative_zero_with_diagnostic() {
+        let err = check_dt(-0.0, 42, 1.5).unwrap_err();
+        assert!(err.detail.contains("invalid dt = -0e0"), "{}", err.detail);
     }
 
     #[test]
-    #[should_panic(expected = "invalid dt")]
-    fn check_dt_or_panic_rejects_negative() {
-        check_dt_or_panic(-1.0, 42, 1.5);
+    fn check_dt_rejects_negative() {
+        let err = check_dt(-1.0, 42, 1.5).unwrap_err();
+        assert!(err.detail.contains("invalid dt"), "{}", err.detail);
     }
 
     #[test]
-    #[should_panic(expected = "iter 99")]
-    fn check_dt_or_panic_message_carries_iter() {
-        check_dt_or_panic(f64::NAN, 99, 2.5);
+    fn check_dt_message_carries_iter() {
+        let err = check_dt(f64::NAN, 99, 2.5).unwrap_err();
+        assert!(err.detail.contains("iter 99"), "{}", err.detail);
     }
 
     #[test]

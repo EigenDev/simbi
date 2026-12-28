@@ -244,9 +244,7 @@ pub fn field_segmented_sum_exact<Sc: Scalar + OrderedNumeric, Mem: MemorySpace, 
 /// the host (f64) identity + combine for a reduction op — the CPU algebra mirroring
 /// the device's `reduction_identity_combine`.
 pub(super) fn host_identity_combine(op: ReductionOp) -> (f64, fn(f64, f64) -> f64) {
-    // min/max must propagate NaN: `f64::min`/`f64::max` silently return the
-    // non-NaN operand, which would drop a single poisoned wave-speed cell and let
-    // garbage advance past `check_dt_or_panic` ([[feedback_no_silent_floors]]).
+    // propagate a single NaN through min and max so the timestep agreement rejects it.
     // add/mul propagate NaN natively (a + NaN == NaN). `x != x` is the branchless
     // NaN test; it mirrors the CUDA in-block combine in `reduction_identity_combine`.
     match op {

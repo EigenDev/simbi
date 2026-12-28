@@ -42,14 +42,8 @@ where
     symbi_hydro::c2p_result::ErrorCode(combined)
 }
 
-/// failure-only NaN locator. scan the interior for the first cell whose conserved state (density,
-/// energy, or cell-centered B) is non-finite and report its index + physical coordinate + the
-/// offending values. called once, only when the cfl `dt` has already gone non-finite (the terminal
-/// cascade, right before `check_dt_or_panic`), confined entirely to that failure path — so the
-/// one-time host-read page-fault cost is irrelevant (the process is about to panic anyway). this
-/// is the deliberate exception to the "no per-cell host scans" rule: it converts the bare "state
-/// went NaN/inf" into "cell [i,j,k] at x = .. went NaN, den=.. nrg=..", which is where a
-/// no-silent-floors debug session starts.
+/// on a failed CFL estimate, locate the first nonfinite interior state and report
+/// its cell index, physical coordinates and values in one host scan.
 pub(super) fn report_first_nonfinite_cell<R, const D: usize, const DOF: usize, M, E, S, Mem>(
     sim: &SimStateGeneric<R, D, DOF, M, E, S, Mem>,
 ) -> Option<[isize; D]>

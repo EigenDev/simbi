@@ -1,10 +1,8 @@
 // =============================================================================
 // cfl_nan_reduction.rs
 //
-// no silent floors: a single NaN cell in the
-// wave-speed scratch must propagate through the CFL max-reduction so the
-// downstream dt guard fires. f64::max(finite, NaN) == finite silently drops the
-// NaN, which would let garbage advance past check_dt_or_panic to checkpoint.
+// a single NaN in the wave-speed scratch must reach the timestep guard
+// through the CFL max reduction.
 //
 // this pins the host fold path (runs without cuda). the device kernel + its
 // host-side partials fold get the same NaN-propagation; the cuda-gated diff test

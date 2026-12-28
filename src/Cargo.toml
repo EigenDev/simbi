@@ -63,7 +63,7 @@ codegen-units = 256
 
 # debug-build size control (docs: the 134 test+example binaries x full dwarf of a heavily
 # monomorphized generic codebase = a ~200GB target/). `line-tables-only` keeps panic file:line +
-# backtraces (the nan-locator / check_dt_or_panic / manifest-slot panics all still resolve) while
+# backtraces (the nan-locator / manifest-slot panics all still resolve) while
 # dropping the heavy type/local-variable dwarf that explodes per monomorphization; deps carry no
 # debuginfo for serde/rayon/hdf5 is unused; split-debuginfo keeps dwarf out of the
 # linked binaries. lose only debugger local-variable inspection, which this cfd work rarely uses.

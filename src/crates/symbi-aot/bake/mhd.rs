@@ -243,7 +243,7 @@ pub(super) fn gen_edge_emf_variant(
 }
 
 // the RMHD CFL wave-speed map (3D): per-cell max over axes of the quartic
-// max(|lambda_-|,|lambda_+|). host folds max + cfl_from_smax.
+// max(|lambda_-|,|lambda_+|). host applies the CFL condition.
 pub(super) fn gen_rmhd_wave_speed_map(out_dir: &str, ndim: u8, geom: Geom) {
     // curved spacetime: the state-dependent fast-magnetosonic bound through the banyuls-font
     // two-velocity transform, shifted to coordinate speeds — the GR counterpart of the flat
