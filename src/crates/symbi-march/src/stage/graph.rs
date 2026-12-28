@@ -199,6 +199,41 @@ mod tests {
     }
 
     #[test]
+    fn split_folds_keep_every_reader_between_ring_assembly_and_curl() {
+        use crate::stage::StageSpan::*;
+        // the fan and edge solver compute their speeds inline. the separate
+        // speed pass reads the reconciled edges and supplies the curl.
+        const PLAN: &[Phase] = &{
+            let mut ops = operators(false);
+            ops[Flux as usize] = Operator::new(Flux, "flux", Gate::Always)
+                .read(Entry, FieldSet::PRIM.or(FieldSet::MAG))
+                .write(Entry, FieldSet::FLUX);
+            ops[Efield as usize] = Operator::new(Efield, "efield", Gate::Always)
+                .read(After(Flux), FieldSet::FLUX)
+                .write(Entry, FieldSet::EMF);
+            ops[WaveSpeeds as usize] = Operator::new(WaveSpeeds, "speeds", Gate::Always)
+                .read(After(AxisEmf), FieldSet::EMF)
+                .write(Entry, FieldSet::WAVE_SPEEDS);
+            ops[StageCurl as usize] = ops[StageCurl as usize]
+                .read(After(WaveSpeeds), FieldSet::WAVE_SPEEDS);
+            schedule(ops)
+        };
+        let expected: Vec<_> = PLAN.iter().map(|ph| ph.kind).collect();
+        assert!(expected.windows(3).any(|w| w == [AxisEmf, WaveSpeeds, StageCurl]));
+        let kinds = |span: crate::stage::StageSpan| {
+            span.schedule_for(PLAN).phases.iter().map(|ph| ph.kind)
+        };
+        for resume in [vec![FromStageCurlThroughMark], vec![StageCurlAlone, AfterStageCurlThroughMark]] {
+            let actual: Vec<_> = kinds(ThroughStageEmf)
+                .chain([AxisEmf])
+                .chain(resume.into_iter().flat_map(kinds))
+                .chain(kinds(FromCorrection))
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
     fn overwrites_wait_for_readers_and_ct_owns_the_transferred_flux() {
         for transfer in [false, true] {
             let ops = operators(transfer);

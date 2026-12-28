@@ -49,6 +49,15 @@ pub struct Schedule {
     pub flux_ahead: bool,
 }
 
+// a boundary belongs to both adjacent spans. a collective that executes a
+// phase itself resumes immediately after it, including any newly scheduled
+// readers of its output. a synchronization alone resumes at the same index.
+struct Cut {
+    stop: usize,
+    resume: usize,
+    exit: StageExit,
+}
+
 impl StageSpan {
     /// the endpoints follow named phases of the same table that supplies their operands.
     pub fn schedule(self) -> Schedule {
@@ -61,33 +70,35 @@ impl StageSpan {
         use StageExit::{Complete, Handoff, Mark};
         use StageSpan::*;
 
-        let place = |kind| {
+        let at = |kind| {
             pipeline
                 .iter()
                 .position(|phase| phase.kind == kind)
                 .expect("stage boundary in the pipeline")
         };
-        let end = pipeline.len();
-        // a resumed stage starts after the collective that produced its input.
-        let start = match self {
-            Whole | ThroughMark | WithFluxThroughMark | BeforeUpdate | WithFluxBeforeUpdate
-            | ThroughStageEmf => 0,
-            AfterUpdateThroughMark | BeforeRecovery => place(Godunov) + 1,
-            AfterRecoveryThroughMark => place(C2p) + 1,
-            FromStageCurlThroughMark | StageCurlAlone => place(StageCurl),
-            AfterStageCurlThroughMark => place(StageCurl) + 1,
-            FromCorrection => place(Fofc),
+        let apart = |stop, exit| Cut { stop, resume: stop + 1, exit };
+        let sync = |stop, exit| Cut { stop, resume: stop, exit };
+        let update = || apart(at(Godunov), Handoff);
+        let recovery = || apart(at(C2p), StageExit::BeforeRecovery);
+        let rings = || apart(at(AxisEmf), Handoff);
+        let poles = || sync(at(StageCurl) + 1, Handoff);
+        let flags = || sync(at(Fofc), Mark);
+        let end = sync(pipeline.len(), Complete);
+
+        let (start, cut) = match self {
+            Whole => (0, end),
+            ThroughMark | WithFluxThroughMark => (0, flags()),
+            BeforeUpdate | WithFluxBeforeUpdate => (0, update()),
+            AfterUpdateThroughMark => (update().resume, flags()),
+            BeforeRecovery => (update().resume, recovery()),
+            AfterRecoveryThroughMark => (recovery().resume, flags()),
+            ThroughStageEmf => (0, rings()),
+            FromStageCurlThroughMark => (rings().resume, flags()),
+            StageCurlAlone => (rings().resume, poles()),
+            AfterStageCurlThroughMark => (poles().resume, flags()),
+            FromCorrection => (flags().resume, end),
         };
-        // the endpoint owns the corresponding handoff for every entry path.
-        let (stop, exit) = match self {
-            Whole | FromCorrection => (end, Complete),
-            ThroughMark | WithFluxThroughMark | AfterUpdateThroughMark | AfterRecoveryThroughMark
-            | FromStageCurlThroughMark | AfterStageCurlThroughMark => (place(Fofc), Mark),
-            BeforeUpdate | WithFluxBeforeUpdate => (place(Godunov), Handoff),
-            BeforeRecovery => (place(C2p), StageExit::BeforeRecovery),
-            ThroughStageEmf => (place(AxisEmf), Handoff),
-            StageCurlAlone => (place(StageCurl) + 1, Handoff),
-        };
+        let Cut { stop, exit, .. } = cut;
         let (prior, phases) = pipeline[..stop].split_at(start);
         Schedule {
             prior,
