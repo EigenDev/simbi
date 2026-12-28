@@ -32,7 +32,8 @@ use symbi_hydro::mhd_state::MhdPrim;
 use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::rmhd::Rmhd;
 use symbi_hydro::state::Prim;
-use symbi_sim::stage::{HookPoint, StageArgs, StageOutcome, fold_stage_from_correction, fold_stage_through_mark};
+use symbi_sim::driver::{StageStorage, StepPlan};
+use symbi_sim::stage::{HookPoint, StageOutcome, fold_stage_from_correction, fold_stage_through_mark};
 use symbi_xpu::{CpuSpace, HostMemory};
 
 type Sim = SimState<Rmhd, 3, SchwarzschildKSCartesian<f64>, IdealGas<f64>, CpuSpace, HostMemory>;
@@ -81,16 +82,7 @@ fn frozen_stage(exclusion: RetryExclusion) -> (StageOutcome, f64, Vec<u64>, Vec<
     k.snapshot_retry(&sim);
     k.snapshot(&sim);
     let dt = k.cfl(&sim).min(0.1);
-    let args = StageArgs {
-        dt,
-        a0: 0.0,
-        ac: 1.0,
-        stage: 0,
-        n_stages: 2,
-        injection_weight: symbi_sim::driver::downstream_injection_weight(Timestepping::Rk2.stages(), 0),
-        allow_elision: false,
-        exit_fraction: symbi_sim::driver::stage_exit_fraction(Timestepping::Rk2.stages(), 0),
-    };
+    let args = StepPlan::new(Timestepping::Rk2.stages(), StageStorage::Separate).stage(0, dt).args;
     let mut hook = |hp: HookPoint| match hp {
         // after the stage snapshot: the redo restarts from this input and the select holds it
         HookPoint::AfterFlux => *sim.stage_input().nrg_field().unwrap().view_mut().at_mut(cell) = POISON,

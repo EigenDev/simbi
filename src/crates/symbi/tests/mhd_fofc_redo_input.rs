@@ -35,6 +35,7 @@ use symbi_hydro::mhd_state::MhdPrim;
 use symbi_hydro::newtonian_mhd::NewtonianMhd;
 use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::state::Prim;
+use symbi_sim::driver::{StageStorage, StepPlan};
 use symbi_sim::stage::{StageArgs, fold_stage, fold_stage_from_correction, fold_stage_through_mark};
 use symbi_sim::substrate_seam::KernelSet;
 use symbi_xpu::{CpuSpace, HostMemory};
@@ -98,14 +99,8 @@ fn redo_fluxes(ts: Timestepping, stage: usize, overwrite: Overwrite) -> (Vec<u64
     let stages = ts.stages();
     let n_stages = stages.len();
     let args = |index: usize| StageArgs {
-        dt: DT,
-        a0: stages[index].0,
-        ac: stages[index].1,
-        stage: index,
-        n_stages,
         injection_weight: 1.0,
-        allow_elision: false,
-        exit_fraction: symbi_sim::driver::stage_exit_fraction(stages, index),
+        ..StepPlan::new(stages, StageStorage::Separate).stage(index, DT).args
     };
     sim.dt = DT;
     let sim = &*sim;
@@ -275,15 +270,9 @@ fn assert_correction_is_local(ts: Timestepping, stage: usize, label: &str) {
         let kernels = sim.substrate();
         let stages = ts.stages();
         let args = |index: usize| StageArgs {
-            dt: DT,
-            a0: stages[index].0,
-            ac: stages[index].1,
-            stage: index,
-            n_stages: stages.len(),
-            injection_weight: 1.0,
-            allow_elision: false,
-            exit_fraction: symbi_sim::driver::stage_exit_fraction(stages, index),
-        };
+        injection_weight: 1.0,
+        ..StepPlan::new(stages, StageStorage::Separate).stage(index, DT).args
+    };
         sim.dt = DT;
         {
             let sim = &*sim;

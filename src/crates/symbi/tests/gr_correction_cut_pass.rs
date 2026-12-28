@@ -42,8 +42,9 @@ use symbi_hydro::mhd_state::MhdPrim;
 use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::rmhd::Rmhd;
 use symbi_hydro::state::Prim;
+use symbi_sim::driver::{StageStorage, StepPlan};
 use symbi_sim::stage::{
-    SingleGridStep, StageArgs, fold_stage_excision, fold_stage_from_correction,
+    SingleGridStep, fold_stage_excision, fold_stage_from_correction,
     fold_stage_through_mark,
 };
 use symbi_xpu::{CpuSpace, HostMemory};
@@ -263,16 +264,7 @@ fn neighbor_report(stage: usize) -> (u64, SourceReplayOutcome, bool) {
         .fold(f64::INFINITY, f64::min);
     let stages = Timestepping::Rk2.stages();
     for ii in 0..=stage {
-        let args = StageArgs {
-            dt,
-            a0: stages[ii].0,
-            ac: stages[ii].1,
-            stage: ii,
-            n_stages: 2,
-            injection_weight: symbi_sim::driver::downstream_injection_weight(stages, ii),
-            allow_elision: false,
-            exit_fraction: symbi_sim::driver::stage_exit_fraction(stages, ii),
-        };
+        let args = StepPlan::new(stages, StageStorage::Separate).stage(ii, dt).args;
         for (s, k) in sh.iter().zip(&ks) {
             let _ = fold_stage_through_mark(s, k, args, &mut |_| {});
         }

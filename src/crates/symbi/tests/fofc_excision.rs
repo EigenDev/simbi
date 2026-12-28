@@ -40,6 +40,7 @@ use symbi_hydro::mhd_state::MhdPrim;
 use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::rmhd::Rmhd;
 use symbi_hydro::state::Prim;
+use symbi_sim::driver::{StageStorage, StepPlan};
 use symbi_sim::stage::{
     HookPoint, SingleGridStep, StageArgs, StageOutcome, fold_stage_excision, fold_stage_from_correction,
     fold_stage_through_mark,
@@ -128,16 +129,7 @@ fn valid(sim: &Sim, c: [isize; 3]) -> bool {
 fn args(sim: &Sim, k: &Kern) -> StageArgs {
     let dt = k.cfl(sim).min(0.1);
     assert!(dt.is_finite() && dt > 0.0, "no finite timestep ({dt:e})");
-    StageArgs {
-        dt,
-        a0: 0.0,
-        ac: 1.0,
-        stage: 0,
-        n_stages: 2,
-        injection_weight: symbi_sim::driver::downstream_injection_weight(Timestepping::Rk2.stages(), 0),
-        allow_elision: false,
-        exit_fraction: symbi_sim::driver::stage_exit_fraction(Timestepping::Rk2.stages(), 0),
-    }
+    StepPlan::new(Timestepping::Rk2.stages(), StageStorage::Separate).stage(0, dt).args
 }
 
 /// the first span of an rk2 predictor stage with `poisoned` cells given a negative energy just

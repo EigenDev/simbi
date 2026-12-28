@@ -39,6 +39,7 @@ use symbi_hydro::newtonian_mhd::NewtonianMhd;
 use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::state::Prim;
 use symbi_ib::{Body, BodyCollection, MagneticSpec, SurfaceSpec};
+use symbi_sim::driver::{StageStorage, StepPlan};
 use symbi_sim::stage::{HookPoint, StageArgs, fold_stage};
 use symbi_substrate::regimes::mhd_substrate::{
     apply_resistive_emf_on, body_resistive_emf_on, ct_curl,
@@ -141,16 +142,7 @@ fn configure(s: &mut Sim, mode: Resistivity, eta: f64) -> Kern {
 
 fn args(stage: usize) -> StageArgs {
     let stages = Timestepping::Rk2.stages();
-    StageArgs {
-        dt: DT,
-        a0: stages[stage].0,
-        ac: stages[stage].1,
-        stage,
-        n_stages: 2,
-        injection_weight: symbi_sim::driver::downstream_injection_weight(stages, stage),
-        allow_elision: false,
-        exit_fraction: symbi_sim::driver::stage_exit_fraction(stages, stage),
-    }
+    StepPlan::new(stages, StageStorage::Separate).stage(stage, DT).args
 }
 
 fn edges(fields: &[Field<f64, 3, HostMemory>]) -> Vec<Vec<f64>> {

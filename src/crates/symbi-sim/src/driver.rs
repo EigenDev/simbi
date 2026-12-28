@@ -46,7 +46,7 @@ pub fn retry_timestep(dt: f64, time: f64) -> symbi_xpu::Result<f64> {
 
 pub use symbi_march::step::{
     PlannedStage, StageSpec, StageStorage, StepPlan, downstream_injection_weight,
-    needs_step_snapshot, stage_exit_fraction, stage_tag,
+    needs_step_snapshot, stage_tag,
 };
 
 // env-gated per-phase profiler (SYMBI_PROFILE=1). accumulates main-thread wall

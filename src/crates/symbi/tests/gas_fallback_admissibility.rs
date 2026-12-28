@@ -36,6 +36,7 @@ use symbi_hydro::Newtonian;
 use symbi_hydro::eos::IdealGas;
 use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::state::Prim;
+use symbi_sim::driver::{StageStorage, StepPlan};
 use symbi_sim::stage::{StageArgs, StageOutcome, fold_stage};
 use symbi_sim::substrate_seam::KernelSet;
 use symbi_xpu::{CpuSpace, HostMemory};
@@ -88,14 +89,8 @@ fn first_stage(store: &FieldStore<2, 2, HostMemory>, kernels: &impl KernelSet<2,
         store,
         kernels,
         StageArgs {
-            dt,
-            a0: stages[0].0,
-            ac: stages[0].1,
-            stage: 0,
-            n_stages: 2,
             injection_weight: 1.0,
-            allow_elision: true,
-            exit_fraction: symbi_sim::driver::stage_exit_fraction(stages, 0),
+            ..StepPlan::new(stages, StageStorage::ReuseStepEntry).stage(0, dt).args
         },
         &mut |_| {},
     )

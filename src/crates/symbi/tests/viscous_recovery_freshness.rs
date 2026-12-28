@@ -32,9 +32,10 @@ use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
 use symbi::regimes::substrate_newton::AdiabaticSubstrateKernelSet;
 use symbi::sim::decomp::{LocalCopy, Partition, Schedule, Topology, exchange_grid, unflatten};
+use symbi_sim::driver::{StageStorage, StepPlan};
 use symbi_sim::stage::{
     FieldSet, PostStepError, Recover, Refresh, RefreshAt, StepContext, StepOp, StepPhase, fold_post_step, fold_post_step_with,
-    fold_stage, StageArgs,
+    fold_stage,
 };
 use symbi::sim::state::*;
 use symbi_algebra::Tensor;
@@ -164,18 +165,9 @@ fn march(stores: &[&Store], kernels: &[&Kern], schedule: &Schedule<2>, table: &[
     let stages = Timestepping::Euler.stages();
     for _ in 0..steps {
         let dt = stores.iter().zip(kernels).map(|(s, k)| k.cfl(s)).fold(f64::INFINITY, f64::min);
-        for (ii, &(a0, ac)) in stages.iter().enumerate() {
+        for planned in StepPlan::new(stages, StageStorage::Separate).stages(dt) {
             for (k, store) in stores.iter().enumerate() {
-                let args = StageArgs {
-                    dt,
-                    a0,
-                    ac,
-                    stage: ii,
-                    n_stages: stages.len(),
-                    injection_weight: symbi_sim::driver::downstream_injection_weight(stages, ii),
-                    allow_elision: false,
-                    exit_fraction: symbi_sim::driver::stage_exit_fraction(stages, ii),
-                };
+                let args = planned.args;
                 let outcome = fold_stage(store, kernels[k], args, &mut |_| {});
                 assert_eq!(outcome, symbi_sim::stage::StageOutcome::Accepted, "a stage of the vortex array asked for a retry");
             }

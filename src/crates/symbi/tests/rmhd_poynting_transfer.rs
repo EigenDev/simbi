@@ -45,6 +45,7 @@ use symbi_hydro::mhd_state::MhdPrim;
 use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::rmhd::Rmhd;
 use symbi_hydro::state::Prim;
+use symbi_sim::driver::{StageStorage, StepPlan};
 use symbi_sim::stage::{StageArgs, fold_stage, fold_stage_from_correction, fold_stage_through_mark};
 use symbi_sim::substrate_seam::KernelSet;
 use symbi_xpu::{CpuSpace, HostMemory};
@@ -123,14 +124,8 @@ fn face_bits(sim: &Sim, dir: usize) -> Vec<u64> {
 fn args(ts: Timestepping, index: usize) -> StageArgs {
     let stages = ts.stages();
     StageArgs {
-        dt: DT,
-        a0: stages[index].0,
-        ac: stages[index].1,
-        stage: index,
-        n_stages: stages.len(),
         injection_weight: 1.0,
-        allow_elision: false,
-        exit_fraction: symbi_sim::driver::stage_exit_fraction(stages, index),
+        ..StepPlan::new(stages, StageStorage::Separate).stage(index, DT).args
     }
 }
 

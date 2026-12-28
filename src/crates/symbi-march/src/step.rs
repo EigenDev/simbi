@@ -163,11 +163,6 @@ fn exit_fraction(count: usize, index: usize, exit: f64) -> f64 {
     if index + 1 == count { 1.0 } else { exit }
 }
 
-pub fn stage_exit_fraction(stages: &[(f64, f64)], stage: usize) -> f64 {
-    let (_, exit) = clocks(stages).nth(stage).expect("stage outside the scheme");
-    exit_fraction(stages.len(), stage, exit)
-}
-
 /// CT distinguishes Euler, predictor, corrector and interior stages.
 /// the interior tag lets the CT hook refuse unsupported schemes.
 pub fn stage_tag(ii: usize, n: usize) -> u8 {

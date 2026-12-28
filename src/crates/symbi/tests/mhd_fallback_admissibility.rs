@@ -33,6 +33,7 @@ use symbi_hydro::mhd_state::MhdPrim;
 use symbi_hydro::newtonian_mhd::NewtonianMhd;
 use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::state::Prim;
+use symbi_sim::driver::{StageStorage, StepPlan};
 use symbi_sim::stage::{StageArgs, StageOutcome, fold_stage};
 use symbi_sim::substrate_seam::KernelSet;
 use symbi_xpu::{CpuSpace, HostMemory};
@@ -117,14 +118,8 @@ fn a_frozen_cell_left_outside_the_admissible_set_requests_a_retry() {
         store,
         &kernels,
         StageArgs {
-            dt: DT_LARGE,
-            a0: stages[0].0,
-            ac: stages[0].1,
-            stage: 0,
-            n_stages: 2,
             injection_weight: 1.0,
-            allow_elision: true,
-            exit_fraction: symbi_sim::driver::stage_exit_fraction(stages, 0),
+            ..StepPlan::new(stages, StageStorage::ReuseStepEntry).stage(0, DT_LARGE).args
         },
         &mut |_| {},
     );

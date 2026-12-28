@@ -47,7 +47,8 @@ use symbi_hydro::mhd_state::MhdPrim;
 use symbi_hydro::newtonian_mhd::NewtonianMhd;
 use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::state::Prim;
-use symbi_sim::stage::{HookPoint, StageArgs, fold_stage};
+use symbi_sim::driver::{StageStorage, StepPlan};
+use symbi_sim::stage::{HookPoint, fold_stage};
 use symbi_xpu::{CpuSpace, HostMemory};
 
 type Cyl =
@@ -389,16 +390,7 @@ macro_rules! arm_impl {
                 k.snapshot_retry(&s);
                 k.snapshot(&s);
                 if stage == 1 {
-                    let args = StageArgs {
-                        dt,
-                        a0: stages[0].0,
-                        ac: stages[0].1,
-                        stage: 0,
-                        n_stages: 2,
-                        injection_weight: symbi_sim::driver::downstream_injection_weight(stages, 0),
-                        allow_elision: false,
-                        exit_fraction: symbi_sim::driver::stage_exit_fraction(stages, 0),
-                    };
+                    let args = StepPlan::new(stages, StageStorage::Separate).stage(0, dt).args;
                     let _ = fold_stage(&s, &k, args, &mut |_| {});
                     let b = broken(&s, true);
                     println!("R {label} after stage 0 (full): {}", if b.is_empty() { "z-uniform".to_string() } else { b.join(", ") });
@@ -478,16 +470,7 @@ macro_rules! arm_impl {
                     k.snapshot_retry(&s);
                     k.snapshot(&s);
                     for stage in 0..2 {
-                        let args = StageArgs {
-                            dt,
-                            a0: stages[stage].0,
-                            ac: stages[stage].1,
-                            stage,
-                            n_stages: 2,
-                            injection_weight: symbi_sim::driver::downstream_injection_weight(stages, stage),
-                            allow_elision: false,
-                            exit_fraction: symbi_sim::driver::stage_exit_fraction(stages, stage),
-                        };
+                        let args = StepPlan::new(stages, StageStorage::Separate).stage(stage, dt).args;
                         let hit = std::cell::Cell::new(false);
                         let mut hook = |hp: HookPoint| {
                             if hit.get() {

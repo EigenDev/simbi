@@ -61,7 +61,7 @@ fn rk3_intermediate_state_returns_to_the_half_step() {
         let args = stage.args;
         assert_eq!(stage.entry, [0.0, 1.0, 0.5][ii]);
         assert_eq!(args.exit_fraction, exits[ii]);
-        assert_eq!(stage_exit_fraction(RK3, ii), exits[ii]);
+        assert_eq!(plan.stage(ii, 0.25).args.exit_fraction, exits[ii]);
         assert_eq!(stage.flux_weight, [1.0 / 6.0, 1.0 / 6.0, 2.0 / 3.0][ii]);
         assert_eq!(args.injection_weight, [1.0 / 6.0, 2.0 / 3.0, 1.0][ii]);
         assert_eq!((args.a0, args.ac), RK3[ii]);
@@ -122,5 +122,5 @@ fn the_terminal_boundary_clock_uses_the_step_endpoint() {
     assert!(clocks(&table).nth(1).unwrap().1 < 1.0);
     let last = StepPlan::new(&table, StageStorage::Separate).stage(1, 0.125);
     assert_eq!(last.args.exit_fraction, 1.0);
-    assert_eq!(stage_exit_fraction(&table, 1), 1.0);
+    assert_eq!(StepPlan::new(&table, StageStorage::Separate).stages(0.125).last().unwrap().args.exit_fraction, 1.0);
 }

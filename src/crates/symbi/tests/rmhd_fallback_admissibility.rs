@@ -32,6 +32,7 @@ use symbi::symbi_hydro::quantity::{Density, Pressure};
 use symbi::symbi_hydro::rmhd::Rmhd;
 use symbi::symbi_hydro::state::Prim;
 use symbi::symbi_xpu::{CpuSpace, HostMemory};
+use symbi_sim::driver::{StageStorage, StepPlan};
 use symbi_sim::stage::{StageArgs, StageOutcome, fold_stage};
 use symbi_sim::substrate_seam::KernelSet;
 
@@ -116,14 +117,8 @@ fn a_cell_left_under_the_magnetized_energy_bound_carries_a_refusing_status() {
         store,
         &kernels,
         StageArgs {
-            dt,
-            a0: stages[0].0,
-            ac: stages[0].1,
-            stage: 0,
-            n_stages: 2,
             injection_weight: 1.0,
-            allow_elision: true,
-            exit_fraction: symbi_sim::driver::stage_exit_fraction(stages, 0),
+            ..StepPlan::new(stages, StageStorage::ReuseStepEntry).stage(0, dt).args
         },
         &mut |_| {},
     );
