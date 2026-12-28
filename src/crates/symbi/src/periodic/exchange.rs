@@ -110,11 +110,7 @@ impl<'a, const D: usize, L: Link> Session<'a, D, L> {
         let table = PhaseTable::flat(1).expect("one scalar exchange per sweep");
         let exchange = PlanExchange::new(&plan.exchange, &plan.placement, me, table);
         let mut fabric = open(&exchange)?;
-        let remote_axis = (0..D).find(|&axis| {
-            exchange.held_transfers(axis).any(|transfer| {
-                plan.placement.owner_of(transfer.src) != plan.placement.owner_of(transfer.dst)
-            })
-        });
+        let remote_axis = exchange.first_remote_axis(ExchangePoint::Stage(0));
         let reach = if remote_axis.is_some() {
             plan.halo_width()
         } else {
@@ -326,12 +322,7 @@ impl<'a, const D: usize, L: Link> Session<'a, D, L> {
                     let Some((_, compute)) = work.take_if(|(target, _)| *target == axis) else {
                         return fabric.wait(deadline);
                     };
-                    // the link stays on its owner. the join precedes scatter,
-                    // including on timeout or disconnect.
-                    rayon::in_place_scope(|scope| {
-                        scope.spawn(move |_| compute(held));
-                        fabric.wait(deadline)
-                    })
+                    symbi_exec::policy::while_polling(move || compute(held), || fabric.wait(deadline))
                 },
                 &mut elapsed,
             )

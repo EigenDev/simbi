@@ -245,3 +245,13 @@ mod own_pool_tests {
         assert_eq!((own_pools(), own_pool_threads()), (0, 0));
     }
 }
+
+/// keep the network endpoint on its owner while a pool task reads local data.
+/// both calls finish before the owner can scatter received values, including
+/// when polling returns an error.
+pub fn while_polling<T>(work: impl FnOnce() + Send, poll: impl FnOnce() -> T) -> T {
+    rayon::in_place_scope(|scope| {
+        scope.spawn(move |_| work());
+        poll()
+    })
+}

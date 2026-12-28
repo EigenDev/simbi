@@ -116,6 +116,16 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
         self.held[axis].iter().map(move |&at| &listed[at as usize])
     }
 
+    /// the first phase with a send or receive on this worker at the given point
+    pub fn first_remote_axis(&self, point: ExchangePoint) -> Option<usize> {
+        (0..self.plan.axes.len()).find(|&axis| {
+            self.held_transfers(axis).any(|transfer| {
+                self.placement.owner_of(transfer.src) != self.placement.owner_of(transfer.dst)
+                    && self.moves(transfer, point)
+            })
+        })
+    }
+
     /// every transfer's value count where this worker has a part in it and zero elsewhere,
     /// indexed by transfer id: the buffers this worker's endpoint fills or reads
     pub fn held_lens(&self) -> Vec<usize> {
