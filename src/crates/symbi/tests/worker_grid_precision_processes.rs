@@ -283,6 +283,9 @@ macro_rules! precision {
                 let report = march(&tiles, &mut stores, &kernel_refs, &devices, &exchange, &mut fabric, &cfg)?;
                 let stats = fabric.stats();
                 fabric.finish(TRANSFER_DEADLINE)?;
+                if let Some(count) = env_u64("W_OVERLAP") {
+                    assert_eq!(report.overlapped_flux_stages, count);
+                }
                 drop(stores);
                 std::fs::write(&out, dump(&built, &mine, &partition)).unwrap();
                 let div = built.iter().map(tile_div).fold(0.0, f64::max);
@@ -885,6 +888,41 @@ fn the_grid_march_refuses_a_set_with_a_post_step_operator_by_name_in_each_precis
             }
             let said: String = outcomes.iter().map(|o| o.stderr.as_str()).collect::<Vec<_>>().join("\n");
             assert!(said.contains(named) && said.contains("no post-step recipe"), "{recipe} {precision}: the refusal names no operator:\n{said}");
+        }
+    }
+}
+
+#[test]
+fn nonconsecutive_magnetic_tiles_keep_the_same_face_bits_and_traffic_in_each_precision() {
+    if in_worker_role() {
+        worker_main();
+    }
+    let test = "nonconsecutive_magnetic_tiles_keep_the_same_face_bits_and_traffic_in_each_precision";
+    let arm = Arm { cuts0: vec![12, CUT, 48], owner: vec![0, 1, 0, 1] };
+    for precision in ["f32", "f64"] {
+        let run = |mode: &str, expected: u64| {
+            let mut env = with(precision, &flagged(1));
+            env.extend([
+                ("RAYON_NUM_THREADS", "2".into()),
+                ("SYMBI_TILE_SCHEDULE", mode.into()),
+                ("W_OVERLAP", expected.to_string()),
+            ]);
+            let outcomes = run_arm(test, mode, &arm, &env);
+            assert_all_ok(&outcomes, mode);
+            assert_eq!(outcomes.len(), 2);
+            assert_eq!(outcomes[1].report.as_ref().unwrap().troubled, 1);
+            assert!(outcomes[0].report.as_ref().unwrap().neighbor > 0);
+            outcomes
+        };
+        let ordered = run("order", 0);
+        let overlapped = run("auto", STEPS);
+        assert_eq!(differing(&assemble(&ordered, "order"), &assemble(&overlapped, "auto")), 0);
+        for (aa, bb) in ordered.iter().zip(&overlapped) {
+            let (aa, bb) = (aa.report.as_ref().unwrap(), bb.report.as_ref().unwrap());
+            assert_eq!((bb.steps, bb.rejections, bb.frozen), (STEPS, 0, 0));
+            assert_eq!(aa.dts, bb.dts);
+            assert!(bb.halo_bytes > 0 && bb.audit_faces > 0);
+            assert_eq!((aa.halo_frames, aa.halo_bytes, aa.audits), (bb.halo_frames, bb.halo_bytes, bb.audits));
         }
     }
 }
