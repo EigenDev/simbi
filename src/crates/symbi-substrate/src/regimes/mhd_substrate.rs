@@ -34,7 +34,7 @@ pub(crate) use correction::{
 pub use curl::{bcell_from_bface, ct_curl};
 pub(crate) use curl::{derive_pole_faces, derives_pole_faces};
 pub use edges::unbuilt_edge_emf;
-pub(crate) use edges::{efield, refuse_unbuilt_edge_emf, transport_metric};
+pub(crate) use edges::{efield, refuse_unbuilt_edge_emf, split_contact, transport_metric};
 pub(crate) use ghost::{flag_ghost_fill, ghost_fill};
 pub use ghost::{wrap_periodic_conserved_ghosts, wrap_periodic_corner_ghosts};
 pub use predictor::predictor_emf_kernels;

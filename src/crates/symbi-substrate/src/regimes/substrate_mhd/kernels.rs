@@ -87,6 +87,21 @@ where
         split_faces(sim, reach, super::setup::magnetic_faces, sweep)
     }
 
+    fn split_efield(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> Option<symbi_sim::substrate_seam::SplitEdges<D, 3, Mem, Sc>> {
+        use crate::regimes::substrate_kernels::windows::opening_reach;
+        use symbi_sim::stage::FieldSet;
+        if !self.opening_faces_supported(sim) || self.edge_ct_method() != CtMethod::Contact {
+            return None;
+        }
+        let reach = opening_reach(&self.flux_inputs(sim)?, FieldSet::PRIM.or(FieldSet::MAG))?;
+        if sim.geom.ng < reach {
+            return None;
+        }
+        crate::regimes::mhd_substrate::split_contact(
+            sim, self.solver, Self::kernel_prefix(), self.eos_param.value(), self.theta, reach,
+        )
+    }
+
     fn snapshot_stage_faces(&self, sim: &FieldStore<D, 3, Mem, Sc>) {
         crate::regimes::mhd_substrate::snapshot_stage_faces(sim);
     }

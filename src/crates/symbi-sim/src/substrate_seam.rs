@@ -82,6 +82,14 @@ pub struct SplitFlux<const D: usize, const DOF: usize, Mem: MemoryStorage, Sc: S
     pub boundary: FluxApart<D, DOF, Mem, Sc>,
 }
 
+/// disjoint edge EMFs computed after the corresponding face sweeps.
+/// the interior closure reads only local cells and faces. the boundary
+/// closure completes every edge after the last sweep direction.
+pub struct SplitEdges<const D: usize, const DOF: usize, Mem: MemoryStorage, Sc: Scalar + OrderedNumeric> {
+    pub interior: Box<dyn Fn(&FieldStore<D, DOF, Mem, Sc>) + Send + Sync>,
+    pub boundary: Box<dyn Fn(&FieldStore<D, DOF, Mem, Sc>) + Send + Sync>,
+}
+
 /// a kernel set's conserved update of a store from its face fluxes, `(store, dt, a0, ac)`,
 /// callable from any thread
 pub type UpdateApart<const NDIM: usize, const DOF: usize, Mem, Sc> =
@@ -122,6 +130,11 @@ where
     /// bind the two sweeps when the opening primitives and the tile geometry
     /// determine every face operand throughout a halo exchange.
     fn split_flux(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>) -> Option<SplitFlux<NDIM, DOF, Mem, Sc>> {
+        None
+    }
+
+    /// bind edge windows to the same tile and stencil as `split_flux`.
+    fn split_efield(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>) -> Option<SplitEdges<NDIM, DOF, Mem, Sc>> {
         None
     }
 

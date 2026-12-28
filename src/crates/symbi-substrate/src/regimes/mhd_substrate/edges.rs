@@ -12,7 +12,8 @@ use crate::regimes::substrate_kernels::{
     ScalarBind, Solver, bind_by_manifest, ct_role, dispatch_fields_each, geom_scalar, kernel_geom,
     mhd_geom_suffix, scalars_for, spacetime_slug,
 };
-use symbi_algebra::OrderedNumeric;
+use symbi_algebra::{Domain, OrderedNumeric};
+use symbi_sim::substrate_seam::SplitEdges;
 use symbi_carrier::Scalar;
 use symbi_grid::Field;
 use symbi_ir::{CtCellCt, CtEdgeCt, CtFaceCt, CtScratch, FieldBind, ScalarRef, Transverse};
@@ -166,6 +167,67 @@ pub(crate) fn efield<const D: usize, const DOF: usize, Mem, Sc>(
     Mem: MemorySpace + Sync,
     Sc: Scalar + OrderedNumeric,
 {
+    efield_on(sim, ct_method, solver, prefix, gamma, theta, None);
+}
+
+/// the contact gather reads two incident faces in each plane direction.
+/// a face pair is local when the edge lies inside both sweep intervals.
+/// the coordinate along the edge keeps its full extent.
+pub(crate) fn split_contact<const D: usize, Mem, Sc>(
+    sim: &FieldStore<D, 3, Mem, Sc>,
+    solver: Solver,
+    prefix: &'static str,
+    gamma: f64,
+    theta: f64,
+    reach: usize,
+) -> Option<SplitEdges<D, 3, Mem, Sc>>
+where
+    Mem: MemorySpace + Sync,
+    Sc: Scalar + OrderedNumeric,
+{
+    let fields = &sim.fields.mhd.as_ref()?.efield;
+    let mut interior = Vec::new();
+    let mut boundary = Vec::new();
+    for edge in ct_edges::<D>(&sim.geom.axes) {
+        let full = fields[edge.slot].domain();
+        let plane = [edge.g1.index(), edge.g2.index()];
+        if plane.iter().any(|&dd| full.spaces[dd].size() <= 2 * reach) {
+            interior.push(Vec::new());
+            boundary.push(vec![full.clone()]);
+            continue;
+        }
+        let inner = full.contract_axis(plane[0], reach as isize)
+            .contract_axis(plane[1], reach as isize);
+        boundary.push(full.guillotine_difference(&inner));
+        interior.push(vec![inner]);
+    }
+    if interior.iter().all(Vec::is_empty) {
+        return None;
+    }
+    let bind = |regions: Vec<Vec<Domain<D>>>| {
+        let spaces = sim.geom.interior.spaces.clone();
+        let axes = sim.geom.axes;
+        Box::new(move |store: &FieldStore<D, 3, Mem, Sc>| {
+            assert_eq!(store.geom.interior.spaces, spaces);
+            assert_eq!(store.geom.axes, axes);
+            efield_on(store, CtMethod::Contact, solver, prefix, gamma, theta, Some(&regions));
+        })
+    };
+    Some(SplitEdges { interior: bind(interior), boundary: bind(boundary) })
+}
+
+fn efield_on<const D: usize, const DOF: usize, Mem, Sc>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
+    ct_method: CtMethod,
+    solver: Solver,
+    prefix: &str,
+    gamma: f64,
+    theta: f64,
+    windows: Option<&[Vec<Domain<D>>]>,
+) where
+    Mem: MemorySpace + Sync,
+    Sc: Scalar + OrderedNumeric,
+{
     // the RMHD UCT-HLLD edge EMF declares the EOS scalar (gamma); the UCT edge EMFs declare the PLM
     // slope limiter (theta, for the transverse R+/- reconstruction of the staggered fields); the rest
     // have an empty scalar manifest. resolve by manifest so one call serves all.
@@ -223,6 +285,13 @@ pub(crate) fn efield<const D: usize, const DOF: usize, Mem, Sc>(
     let axes = sim.geom.axes;
 
     for edge in ct_edges::<D>(&axes) {
+        let regions = match windows {
+            Some(slots) => slots[edge.slot].as_slice(),
+            None => std::slice::from_ref(mhd.efield[edge.slot].domain()),
+        };
+        if regions.is_empty() {
+            continue;
+        }
         // p1/p2 = in-plane physical components (vel/bcell, cyclic for sign);
         // g1/g2 = the grid axes carrying them (flux / bflux-outer / stencil offsets).
         let (p1, p2, g1, g2) = (
@@ -244,7 +313,7 @@ pub(crate) fn efield<const D: usize, const DOF: usize, Mem, Sc>(
         // by the recorded manifest so the bind cannot drift from the producer's slot sequence (a
         // missing/extra slot panics). per-buffer layout (`dispatch_fields_each` -> `Field::domain()`)
         // binds the staggered `efield` output and the cell inputs each in its own domain; the exec
-        // window is the edge field's own domain.
+        // windows partition the edge field's own domain.
         let slot = |b: &FieldBind| -> &Field<Sc, D, Mem> {
             use symbi_ir::PlaneComp as Pc;
             match ct_role(b) {
@@ -284,13 +353,8 @@ pub(crate) fn efield<const D: usize, const DOF: usize, Mem, Sc>(
         };
         let (inputs, outputs) = bind_by_manifest(&name, slot);
         let scalars = scalars_for(&name, &scalar);
-        dispatch_fields_each::<Sc, Mem, D>(
-            &name,
-            mhd.efield[edge.slot].domain(),
-            &inputs,
-            &outputs,
-            &[],
-            &scalars,
-        );
+        for region in regions {
+            dispatch_fields_each::<Sc, Mem, D>(&name, region, &inputs, &outputs, &[], &scalars);
+        }
     }
 }

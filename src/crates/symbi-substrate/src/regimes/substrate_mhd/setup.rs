@@ -144,19 +144,22 @@ where
         Self::flux_on(sim, dir, &name, self.eos_param, theta, &[face]);
     }
 
+    pub(super) fn opening_faces_supported(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> bool {
+        Self::kernel_prefix() == "nmhd"
+            && matches!(D, 2 | 3)
+            && matches!(self.solver, Solver::Hlle | Solver::Hlld)
+            && windows::stationary_tile(sim)
+            && spacetime_slug(sim.geom.spacetime).is_empty()
+            && !self.transfers_energy(sim)
+    }
+
     /// the Cartesian Newtonian fans compute their own wave speeds. the UCT
     /// edge solve reads the materialized speeds at its place in the stage.
     pub(super) fn opening_sweep(
         &self,
         sim: &FieldStore<D, 3, Mem, Sc>,
     ) -> Option<impl Fn(&FieldStore<D, 3, Mem, Sc>, usize, &[Domain<D>]) + Clone + Send + Sync + 'static + use<R, Mem, Sc, D>> {
-        if Self::kernel_prefix() != "nmhd"
-            || !matches!(D, 2 | 3)
-            || !matches!(self.solver, Solver::Hlle | Solver::Hlld)
-            || !windows::stationary_tile(sim)
-            || !spacetime_slug(sim.geom.spacetime).is_empty()
-            || self.transfers_energy(sim)
-        {
+        if !self.opening_faces_supported(sim) {
             return None;
         }
         let names: [String; D] = std::array::from_fn(|dd| self.face_flux_kernel(sim, dd));
