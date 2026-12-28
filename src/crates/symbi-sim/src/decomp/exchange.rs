@@ -199,7 +199,7 @@ pub fn exchange_grid<
 
 /// the ghost layers of the troubled-cell flag that decide a correction on shared data: a
 /// face on a cut takes the first-order flux when either cell sharing it is troubled.
-pub const TROUBLE_REACH: usize = 1;
+pub use symbi_march::stage_readiness::TROUBLE_REACH;
 
 /// carry every tile's troubled-cell flags into its neighbors' first ghost layer, axis by
 /// axis so tile-corner diagonals arrive through the second axis, and return per tile the

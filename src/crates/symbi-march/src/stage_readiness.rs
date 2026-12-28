@@ -45,6 +45,9 @@
 use crate::stage::{FieldSet, Phase, PhaseKind};
 pub use crate::stage::Gates;
 
+mod halo;
+pub use halo::{StageHalos, TROUBLE_REACH};
+
 /// the part of a cell field a read or a write touches
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Part {
