@@ -76,7 +76,7 @@ impl TilePlan {
 }
 
 /// the reason the facts alone keep every operator in tile order, where they do
-pub fn held_in_tile_order(request: Request, facts: &Facts) -> Option<&'static str> {
+fn held_in_tile_order(request: Request, facts: &Facts) -> Option<&'static str> {
     if request == Request::TileOrder {
         return Some("tile order was requested (SYMBI_TILE_SCHEDULE=order)");
     }
@@ -176,7 +176,7 @@ impl TilePlan {
 
 /// prepare operators in dependency order. stop at the first unavailable input,
 /// unavailable kernel or requested limit, before preparing any later operator.
-pub fn select(request: Request, facts: Facts, mut prepare: impl FnMut(Operator) -> Result<(), &'static str>) -> TilePlan {
+fn select(request: Request, facts: Facts, mut prepare: impl FnMut(Operator) -> Result<(), &'static str>) -> TilePlan {
     if let Some(reason) = held_in_tile_order(request, &facts) {
         return TilePlan::tile_order(facts, reason);
     }
@@ -202,18 +202,17 @@ pub fn select(request: Request, facts: Facts, mut prepare: impl FnMut(Operator) 
     selected
 }
 
-/// choose from precomputed capabilities and readiness verdicts in flux, update and recovery order
-pub fn plan(request: Request, facts: Facts, hands: [bool; 3], ready: [Result<(), &'static str>; 3]) -> TilePlan {
-    select(request, facts, |op| {
-        let at = op as usize;
-        if hands[at] { ready[at] } else { Err(op.unavailable()) }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::stage::STAGE_PIPELINE;
+
+    fn plan(request: Request, facts: Facts, hands: [bool; 3], ready: [Result<(), &'static str>; 3]) -> TilePlan {
+        select(request, facts, |op| {
+            let at = op as usize;
+            if hands[at] { ready[at] } else { Err(op.unavailable()) }
+        })
+    }
 
     const MANY: Facts = Facts {
         tiles: 64,

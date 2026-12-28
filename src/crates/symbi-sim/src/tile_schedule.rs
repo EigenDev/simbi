@@ -7,7 +7,7 @@
 //  let requested = tile_schedule::request();
 // =============================================================================
 
-pub use symbi_march::placement::{Facts, Request, TilePlan, held_in_tile_order, plan};
+pub use symbi_march::placement::Request;
 
 /// the request of this process's environment (`SYMBI_TILE_SCHEDULE`)
 pub fn request() -> Request {

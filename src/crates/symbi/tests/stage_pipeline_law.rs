@@ -1301,7 +1301,8 @@ fn a_fused_update_is_declared_from_its_own_kernel_or_held_in_tile_order() {
     use symbi_hydro::NEWTONIAN_SPEC;
     use symbi_sim::stage::{FieldSet, PhaseKind};
     use symbi_sim::stage_readiness::{Part, StageInput, Version};
-    use symbi_sim::tile_schedule::{Facts, Request, plan};
+    use symbi_march::placement::{ExecutionPlan, Facts, LevelSchedule, Operator, Request, TileInputs};
+    use symbi_sim::stage_readiness::gates_of;
     use symbi_source_compile::expr_bridge::build_user_source;
     use symbi_source_compile::{FusedSourceFamily, SimulationLaws, SourceConfig};
     type Kernels = AdiabaticSubstrateKernelSet<HostMemory, f64, 2>;
@@ -1336,6 +1337,27 @@ fn a_fused_update_is_declared_from_its_own_kernel_or_held_in_tile_order() {
     assert!(of(&at_run_time).is_none() && KernelSet::<2, 2, HostMemory, f64>::godunov_apart(&at_run_time).is_none());
     assert!(KernelSet::<2, 2, HostMemory, f64>::flux_apart(&at_run_time, &tile).is_some());
     let facts = Facts { tiles: 4, pool_threads: 6, host: true };
-    let held = plan(Request::Auto, facts, [true, false, true], [Ok(()), Err("undeclared"), Ok(())]);
+    let mut flux_tiles = Vec::new();
+    let held = ExecutionPlan::build(
+        LevelSchedule::Independent(Request::Auto),
+        facts,
+        2,
+        |op| match op {
+            Operator::Flux => KernelSet::<2, 2, HostMemory, f64>::flux_apart(&at_run_time, store).is_some(),
+            Operator::Update => KernelSet::<2, 2, HostMemory, f64>::godunov_apart(&at_run_time).is_some(),
+            Operator::Recovery => panic!("recovery requested after the update stayed in tile order"),
+        },
+        |op, ii| {
+            assert_eq!(op, Operator::Flux);
+            flux_tiles.push(ii);
+            Some(TileInputs {
+                pipeline: KernelSet::<2, 2, HostMemory, f64>::stage_pipeline(&at_run_time, store),
+                gates: gates_of(store, &at_run_time),
+                inputs: KernelSet::<2, 2, HostMemory, f64>::flux_inputs(&at_run_time, store)?,
+            })
+        },
+    ).placement();
+    assert_eq!(flux_tiles, [0, 1, 2, 3]);
+    assert_eq!(held.reason, Operator::Update.unavailable());
     assert_eq!((held.name(), held.phases().as_str()), ("tiles-together", "flux"));
 }

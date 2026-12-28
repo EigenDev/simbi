@@ -45,6 +45,7 @@ symbi-discretize = { path = "../symbi-discretize" }
 symbi-xpu = { path = "../symbi-xpu" }
 
 [dev-dependencies]
+symbi-march = { path = "../symbi-march" }
 # crates the integration tests, benches and examples name directly
 symbi-aot = { path = "../symbi-aot" }
 symbi-ib = { path = "../symbi-ib" }
