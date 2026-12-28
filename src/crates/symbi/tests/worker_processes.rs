@@ -21,7 +21,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use symbi::regimes::substrate_newton::AdiabaticSubstrateKernelSet;
 use symbi::sim::decomp::{
-    LocalCopy, Partition, Schedule, Topology, evolve_scheduled, plan_fields, plan_schema, unflatten,
+    LocalCopy, Partition, Schedule, Topology, evolve_scheduled, plan_fields, stage_schema, unflatten,
 };
 use symbi::sim::state::*;
 use symbi_algebra::Tensor;
@@ -248,7 +248,7 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
         planned_dye::prepare(&mut built, mode == 1);
     }
     let tiles: Vec<TileId> = mine.iter().map(|&f| TileId(f as u32)).collect();
-    let schema = plan_schema(&*built[0].0);
+    let schema = stage_schema(&*built[0].0, &built[0].1).expect("stage halo requirements");
     let plan = ExchangePlan::compile(&partition, &arm.topology(), &schema, built[0].0.geom.ng)
         .expect("plan");
     let exchange = PlanExchange::new(&plan, &placement, me, PhaseTable::flat(2).unwrap());

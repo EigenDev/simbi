@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use symbi::regimes::fofc::{fofc_reset_stats, fofc_stats};
 use symbi::regimes::substrate_newton::AdiabaticSubstrateKernelSet;
-use symbi::sim::decomp::{FinePartition, LocalCopy, Partition, Topology, flatten, plan_cons_schema, plan_schema, unflatten};
+use symbi::sim::decomp::{FinePartition, LocalCopy, Partition, Topology, flatten, plan_cons_schema, stage_schema, unflatten};
 use symbi::sim::refinement::launched::{
     ClockField,
     Held, RefinedConfig, RefinedGrids, RefinedPlans, evolve_refined_worker, load_refined_tiles, prim_stencil_boxes, refined_checkpoint,
@@ -501,7 +501,7 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
         .map(|&f| fine_partition.fine_tile_of(unflatten(f, counts)).map(|tc| TileId(flatten(tc, fine_counts) as u32)))
         .collect();
     let root_store = &*tiles[0].levels[0].state;
-    let schema = plan_schema(root_store);
+    let schema = stage_schema(root_store, &tiles[0].levels[0].kernels).expect("stage halo requirements");
     let cons_schema = plan_cons_schema(root_store);
     let ng = arm.ng;
     let root_plan = ExchangePlan::compile(&partition, &Topology::open(), &schema, ng).expect("root plan");

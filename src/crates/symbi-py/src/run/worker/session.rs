@@ -49,7 +49,7 @@ where
     <R as Regime<f64, DOF>>::Cons: symbi_hydro::state::SeedableCons<f64, DOF>,
     <R as Regime<f64, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<f64, DOF>,
 {
-    use symbi::sim::decomp::{LocalCopy, plan_schema};
+    use symbi::sim::decomp::{LocalCopy, stage_schema};
     use symbi_fabric::{Fabric, WorkerId};
     use symbi_sim::atlas::{ExchangePlan, TileId};
     use symbi_sim::checkpoint::{LevelTiles, PhysicsIdentity, TileView};
@@ -75,7 +75,7 @@ where
     let identity = PhysicsIdentity::of(&tiles[0].0);
     let tile_ids: Vec<TileId> = mine.iter().map(|&f| TileId(f as u32)).collect();
     let my_offsets: Vec<[isize; D]> = mine.iter().map(|&f| offsets[f]).collect();
-    let schema = plan_schema(&*tiles[0].0);
+    let schema = stage_schema(&*tiles[0].0, &tiles[0].1)?;
     let seam = layout.seam.clone();
     let plan_clock = std::time::Instant::now();
     let plan = ExchangePlan::compile_with_seam(partition, topology, &schema, ng, seam).map_err(|e| e.to_string())?;

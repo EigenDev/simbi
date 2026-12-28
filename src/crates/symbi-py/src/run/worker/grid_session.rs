@@ -42,7 +42,7 @@ where
     <R as Regime<Sc, DOF>>::Cons: symbi_hydro::state::SeedableCons<Sc, DOF>,
     <R as Regime<Sc, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, DOF>,
 {
-    use symbi::sim::decomp::{LocalCopy, plan_schema};
+    use symbi::sim::decomp::{LocalCopy, stage_schema};
     use symbi_fabric::{Fabric, HaloValue, WorkerId};
     use symbi_sim::atlas::{ExchangePlan, TileId};
     use symbi_sim::checkpoint::{LevelTiles, PhysicsIdentity, RestorePass, TileView, partitioned_fields_pass};
@@ -66,7 +66,7 @@ where
     let identity = PhysicsIdentity::of(&tiles[0].0);
     let tile_ids: Vec<TileId> = mine.iter().map(|&f| TileId(f as u32)).collect();
     let my_offsets: Vec<[isize; D]> = mine.iter().map(|&f| offsets[f]).collect();
-    let schema = plan_schema(&tiles[0].0.store);
+    let schema = stage_schema(&tiles[0].0.store, &tiles[0].1)?;
     let plan = ExchangePlan::compile_with_seam(partition, topology, &schema, ng, None).map_err(|e| e.to_string())?;
     let table = PhaseTable::flat(cfg.timestepping.stages().len() as u8).map_err(|e| e.to_string())?;
     let mut sequence = ExchangeSequence::new(me, table);

@@ -56,7 +56,7 @@ where
     <R as Regime<f64, DOF>>::Cons: symbi_hydro::state::SeedableCons<f64, DOF>,
     <R as Regime<f64, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<f64, DOF>,
 {
-    use symbi::sim::decomp::{LocalCopy, plan_cons_schema, plan_schema, unflatten};
+    use symbi::sim::decomp::{LocalCopy, plan_cons_schema, stage_schema, unflatten};
     use symbi::sim::refinement::launched::{
         Held, NestedHeld, NestedPlans, RefinedConfig, RefinedGrids, RefinedPlans, evolve_refined_worker, face_stencil_boxes_of_tile,
         load_refined_tiles, refined_checkpoint,
@@ -113,7 +113,7 @@ where
     let root_store = &*tiles[0].levels[0].state;
     let ng = root_store.geom.ng;
     let magnetized = root_store.fields.mhd.is_some();
-    let schema = plan_schema(root_store);
+    let schema = stage_schema(root_store, &tiles[0].levels[0].kernels)?;
     let cons_schema = plan_cons_schema(root_store);
     let open = symbi::sim::decomp::Topology::open();
     let root_plan = ExchangePlan::compile(partition, &wrap, &schema, ng).map_err(|e| e.to_string())?;

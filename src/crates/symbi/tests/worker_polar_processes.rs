@@ -24,7 +24,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use symbi::prelude::SimSubstrate;
 use std::f64::consts::PI;
-use symbi::sim::decomp::{LocalCopy, Partition, PolarSeam, Topology, plan_schema, unflatten};
+use symbi::sim::decomp::{LocalCopy, Partition, PolarSeam, Topology, stage_schema, unflatten};
 use symbi::sim::state::*;
 use symbi_algebra::Tensor;
 use symbi_fabric::rendezvous::{Identity, Rendezvous, connect};
@@ -184,7 +184,7 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
     let mut built: Vec<Sim> = mine.iter().map(|&f| tile(arm, f)).collect();
     let kernels: Vec<_> = built.iter().map(|sim| sim.substrate()).collect();
     let tiles: Vec<TileId> = mine.iter().map(|&f| TileId(f as u32)).collect();
-    let schema = plan_schema(&*built[0]);
+    let schema = stage_schema(&*built[0], &kernels[0]).expect("stage halo requirements");
     let plan = ExchangePlan::compile_with_seam(
         &partition,
         &Topology::wrapping([false, false, true]),
