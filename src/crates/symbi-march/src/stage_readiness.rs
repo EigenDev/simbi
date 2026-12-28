@@ -280,9 +280,9 @@ pub fn operands_available_ahead_of(pipeline: &[Phase], gates: Gates, kind: Phase
     Ok(())
 }
 
-/// a face partition may also supply its incident edges when the face
-/// solve is their sole in-stage producer and the edge scratch is available
-/// throughout the prefix. the caller checks the hook and spatial support.
+/// an opening face partition supplies the edges that consume its fluxes.
+/// a cell speed pass may travel with the edges if it reads the same stage
+/// entry and owns the speed scratch. the caller checks spatial support.
 pub fn edges_follow_opening_flux(pipeline: &[Phase], gates: Gates, inputs: &[StageInput]) -> bool {
     use FieldSet as F;
     use PhaseKind::{Efield, Flux};
@@ -296,11 +296,28 @@ pub fn edges_follow_opening_flux(pipeline: &[Phase], gates: Gates, inputs: &[Sta
     {
         return false;
     }
+    let mut required = F::FLUX.or(F::PRIM).or(F::MAG);
+    if gates.speeds {
+        let prefix = &pipeline[..at];
+        let Some(ii) = prefix.iter().position(|ph| ph.kind == PhaseKind::WaveSpeeds) else {
+            return false;
+        };
+        let speed = &prefix[ii];
+        if !performed(speed, gates) || speed.reads != F::PRIM.or(F::MAG)
+            || speed.writes != F::WAVE_SPEEDS
+            || prefix[..ii].iter().any(|ph| performed(ph, gates)
+                && ph.reads.or(ph.writes).meets(F::WAVE_SPEEDS))
+        {
+            return false;
+        }
+        required = required.or(F::WAVE_SPEEDS);
+    }
     let mut reads = F::NONE;
     for input in inputs {
         let available = match input.version {
             Version::StageEntry => F::PRIM.or(F::MAG),
             Version::After(Flux) => F::FLUX,
+            Version::After(PhaseKind::WaveSpeeds) if gates.speeds => F::WAVE_SPEEDS,
             _ => return false,
         };
         if input.part != Part::Interior || !available.contains(input.field) {
@@ -308,7 +325,7 @@ pub fn edges_follow_opening_flux(pipeline: &[Phase], gates: Gates, inputs: &[Sta
         }
         reads = reads.or(input.field);
     }
-    reads == F::FLUX.or(F::PRIM).or(F::MAG)
+    reads == required
         && operands_available_ahead_of(pipeline, gates, Efield, inputs).is_ok()
 }
 
@@ -343,7 +360,7 @@ mod tests {
     const FLUX: [StageInput; 2] = [INTERIOR, HALO];
 
     #[test]
-    fn edges_can_follow_the_opening_flux_only_when_the_fan_supplies_their_last_input() {
+    fn edges_can_follow_the_opening_flux_with_each_required_producer() {
         let gates = Gates { magnetic: true, ..Gates::gas(false, false, true, false) };
         let mag = StageInput { field: FieldSet::MAG, ..INTERIOR };
         let contact = [INTERIOR, mag, HIGH_ORDER];
@@ -355,12 +372,21 @@ mod tests {
             ..INTERIOR
         };
         let uct = [INTERIOR, mag, HIGH_ORDER, speeds];
-        assert!(!edges_follow_opening_flux(STAGE_PIPELINE, Gates { speeds: true, ..gates }, &uct));
+        let with_speeds = Gates { speeds: true, ..gates };
+        assert!(!edges_follow_opening_flux(STAGE_PIPELINE, gates, &uct));
+        assert!(!edges_follow_opening_flux(STAGE_PIPELINE, with_speeds, &contact));
+        assert!(edges_follow_opening_flux(STAGE_PIPELINE, with_speeds, &uct));
         assert!(!edges_follow_opening_flux(crate::stage::POYNTING_PIPELINE, gates, &contact));
 
         let prior = |reads, writes| with_ahead(Phase {
             name: "prior", kind: PhaseKind::SnapshotStage, reads, writes, gate: Gate::Always,
         });
+        let speed_observer = prior(FieldSet::WAVE_SPEEDS, FieldSet::NONE);
+        assert!(!edges_follow_opening_flux(&speed_observer, with_speeds, &uct));
+        let mut extra_input = STAGE_PIPELINE.to_vec();
+        let speed = extra_input.iter_mut().find(|ph| ph.kind == PhaseKind::WaveSpeeds).unwrap();
+        speed.reads = speed.reads.or(FieldSet::CONS);
+        assert!(!edges_follow_opening_flux(&extra_input, with_speeds, &uct));
         for pipeline in [
             prior(FieldSet::EMF, FieldSet::NONE),
             prior(FieldSet::NONE, FieldSet::EMF),
