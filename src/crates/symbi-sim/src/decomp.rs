@@ -56,7 +56,7 @@ pub use exchange::{
 pub use faces::{TileCuts, copy_shared_faces, exchange_faces};
 pub use fields::{
     ExchangeSet, plan_band_fields, plan_band_schema, plan_cons_fields, plan_cons_schema,
-    plan_fields, plan_schema,
+    plan_fields, plan_schema, stage_schema,
 };
 pub use gather::{gather_faces, gather_interiors, gather_tracers};
 pub(crate) use injection::{spawn_continuous_injection_set, spawn_injection_set};

@@ -8,18 +8,17 @@
 // =============================================================================
 
 use super::TROUBLE_REACH;
+use crate::atlas::FieldSchema;
+use crate::stage::PhaseKind;
+use crate::stage_readiness::{StageHalos, gates_of};
+use crate::substrate_seam::KernelSet;
+use symbi_ir::FieldRef;
 use crate::state::FieldStore;
 use symbi_algebra::OrderedNumeric;
 use symbi_carrier::Scalar;
 use symbi_grid::Field;
 use symbi_xpu::MemorySpace;
 
-/// the cell-centered components the flux stage reconstructs from, derived from the store's
-/// populated primitive slots (`PrimFields::exchange_fields`): rho, each velocity, pressure, the
-/// passive scalar when present, and -- for MHD -- the cell-centered magnetic field `bcell` (the
-/// reconstruction reads it like any other primitive). hydro/iso stores have no `mhd`, so the bcell
-/// tail is empty there and the exchange is unchanged. the staggered `bface` is exchanged separately
-/// (`bface_strips`), since its faces live on a different domain than the cells.
 /// which field set a cut exchange moves. the steady-state loop exchanges primitives (plus the
 /// mhd cell/face fields): the flux stage reconstructs from prim, and its doc's invariant --
 /// "cons ghosts are never read by the flux stage" -- is true for every stage of the evolve loop.
@@ -48,33 +47,34 @@ pub(super) fn exchange_set_fields<
     }
 }
 
-pub(super) fn prim_fields<
-    const D: usize,
-    const DOF: usize,
-    M: MemorySpace,
-    Sc: Scalar + OrderedNumeric,
->(
+/// the reconstruction reads primitive and magnetic cell fields together.
+fn cell_slots<const D: usize, const DOF: usize, M: MemorySpace, Sc: Scalar + OrderedNumeric>(
+    store: &FieldStore<D, DOF, M, Sc>,
+) -> impl Iterator<Item = (FieldRef, &Field<Sc, D, M>)> {
+    store.fields.prim.exchange_slots().chain(
+        store.fields.mhd.iter().flat_map(|mhd| {
+            mhd.bcell.b.iter().enumerate().map(|(ii, field)| (FieldRef::BCell(ii as u8), field))
+        }),
+    )
+}
+
+pub(super) fn prim_fields<const D: usize, const DOF: usize, M: MemorySpace, Sc: Scalar + OrderedNumeric>(
     store: &FieldStore<D, DOF, M, Sc>,
 ) -> Vec<&Field<Sc, D, M>> {
-    let mut fields = store.fields.prim.exchange_fields();
-    if let Some(mhd) = store.fields.mhd.as_ref() {
-        fields.extend(mhd.bcell.b.iter());
-    }
+    let components = store.fields.mhd.as_ref().map_or(0, |mag| mag.bcell.b.len());
+    let mut fields = Vec::with_capacity(DOF + 3 + components);
+    fields.extend(cell_slots(store).map(|(_, field)| field));
     fields
 }
 
-/// the fields a compiled exchange plan moves, in schema order: the primitive set as
-/// `prim_fields` lists it, then the staggered face-normal fields for MHD, then the
-/// troubled-cell flag.
-pub fn plan_fields<
-    const D: usize,
-    const DOF: usize,
-    M: MemorySpace,
-    Sc: Scalar + OrderedNumeric,
->(
+/// the schema indexes this list directly. the optional correction reads
+/// the final slot, so all state positions are independent of its gate.
+pub fn plan_fields<const D: usize, const DOF: usize, M: MemorySpace, Sc: Scalar + OrderedNumeric>(
     store: &FieldStore<D, DOF, M, Sc>,
 ) -> Vec<&Field<Sc, D, M>> {
-    let mut fields = prim_fields(store);
+    let magnetic = store.fields.mhd.as_ref().map_or(0, |mag| mag.bcell.b.len() + mag.bface.b.len());
+    let mut fields = Vec::with_capacity(DOF + 4 + magnetic);
+    fields.extend(cell_slots(store).map(|(_, field)| field));
     if let Some(mhd) = store.fields.mhd.as_ref() {
         fields.extend(mhd.bface.b.iter());
     }
@@ -119,39 +119,72 @@ pub fn plan_cons_schema<const D: usize, const DOF: usize, M: MemorySpace>(
     schema
 }
 
-/// the schema `plan_fields` realizes: one entry per field, cells first, faces after, so a
-/// plan compiled from it indexes `plan_fields` directly.
-pub fn plan_schema<
-    const D: usize,
-    const DOF: usize,
-    M: MemorySpace,
-    Sc: Scalar + OrderedNumeric + symbi_fabric::HaloValue,
->(
+/// the full exchange for a store without a selected kernel set.
+pub fn plan_schema<const D: usize, const DOF: usize, M: MemorySpace, Sc>(
     store: &FieldStore<D, DOF, M, Sc>,
-) -> crate::atlas::FieldSchema {
-    let mut schema = crate::atlas::FieldSchema::new().cell("rho");
-    for i in 0..store.fields.prim.vel.len() {
-        schema = schema.cell(&format!("v{i}"));
-    }
-    if store.fields.prim.pre.is_some() {
-        schema = schema.cell("pre");
-    }
-    if store.fields.prim.chi.is_some() {
-        schema = schema.cell("chi");
+) -> FieldSchema
+where
+    Sc: Scalar + OrderedNumeric + symbi_fabric::HaloValue,
+{
+    state_schema(store, TROUBLE_REACH)
+}
+
+/// bind the active stage operators once at launch. the opening reads
+/// establish the minimum cell halo. boundary fills, rollback and parent
+/// stencils consume the full state, including any extra allocated layers.
+pub fn stage_schema<const D: usize, const DOF: usize, M: MemorySpace, Sc, K>(
+    store: &FieldStore<D, DOF, M, Sc>,
+    kernels: &K,
+) -> Result<FieldSchema, String>
+where
+    Sc: Scalar + OrderedNumeric + symbi_fabric::HaloValue,
+    K: KernelSet<D, DOF, M, Sc>,
+{
+    let reads = StageHalos::derive(
+        kernels.stage_pipeline(store),
+        gates_of(store, kernels),
+        kernels.reconstruction_reach(),
+        |kind| match kind {
+            PhaseKind::Flux => kernels.flux_inputs(store),
+            PhaseKind::Efield => kernels.efield_inputs(store),
+            PhaseKind::Godunov => kernels.godunov_inputs(store),
+            PhaseKind::StageCurl => kernels.curl_inputs(store),
+            PhaseKind::C2p => kernels.c2p_inputs(store),
+            _ => None,
+        },
+    )?;
+    let mut schema = state_schema(store, reads.correction);
+    schema.minimum_reach = reads.primitives.max(reads.magnetic);
+    schema.check_reach(store.geom.ng)?;
+    Ok(schema)
+}
+
+fn state_schema<const D: usize, const DOF: usize, M: MemorySpace, Sc>(
+    store: &FieldStore<D, DOF, M, Sc>,
+    correction: usize,
+) -> FieldSchema
+where
+    Sc: Scalar + OrderedNumeric + symbi_fabric::HaloValue,
+{
+    let mut schema = FieldSchema::new();
+    for (slot, _) in cell_slots(store) {
+        schema = match slot {
+            FieldRef::PrimRho => schema.cell("rho"),
+            FieldRef::PrimVel(ii) => schema.cell(&format!("v{ii}")),
+            FieldRef::PrimPre => schema.cell("pre"),
+            FieldRef::PrimChi => schema.cell("chi"),
+            FieldRef::BCell(ii) => schema.cell(&format!("b{ii}")),
+            _ => unreachable!("unexpected halo cell slot {slot:?}"),
+        };
     }
     if let Some(mhd) = store.fields.mhd.as_ref() {
-        for i in 0..mhd.bcell.b.len() {
-            schema = schema.cell(&format!("b{i}"));
-        }
-        for d in 0..D {
-            schema = schema.face(&format!("bface{d}"), d as u8);
+        for dd in 0..mhd.bface.b.len() {
+            schema = schema.face(&format!("bface{dd}"), dd as u8);
         }
     }
-    // the troubled-cell flag rides last, over the ghost layer next to the interior, and
-    // moves at the `Troubled` points only.
-    schema = schema.cell_band("fofc_flag", TROUBLE_REACH as u8);
-    debug_assert_eq!(schema.len(), plan_fields(store).len());
-    // every field of a store is held in the store's scalar
+    if correction > 0 {
+        schema = schema.cell_band("fofc_flag", correction as u8);
+    }
     schema.held_in(Sc::ELEMENT)
 }
 
@@ -159,8 +192,8 @@ pub fn plan_schema<
 /// one ghost layer beside each cut, the cells a balanced band chain resumes from
 pub fn plan_band_schema() -> crate::atlas::FieldSchema {
     crate::atlas::FieldSchema::new()
-        .cell_band("rho", 1)
-        .cell_band("band_anchor", 1)
+        .state_band("rho", 1)
+        .state_band("band_anchor", 1)
 }
 
 /// the fields `plan_band_schema` realizes on a level's store, the band equilibria in `anchor`

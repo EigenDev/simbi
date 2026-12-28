@@ -348,17 +348,21 @@ impl<const NDIM: usize, const DOF: usize, M: MemoryStorage, Sc: Scalar + Ordered
         self.chi.as_ref()
     }
 
-    /// the cell-centered primitive components the flux stage reconstructs from and the
-    /// decomposition exchanges each step, in a fixed order: rho, vel[0..DOF], pre
-    /// (adiabatic only), chi (the passive scalar, run-level opt-in). derived beside the
-    /// fields for the same reason as the conserved set — every optional slot the store
-    /// carries reaches the transport; a `None` slot contributes nothing.
+    /// the primitive slots in exchange order. plans and live field lists
+    /// project the same slots, including the optional pressure and dye.
+    pub(crate) fn exchange_slots(
+        &self,
+    ) -> impl Iterator<Item = (symbi_ir::FieldRef, &Field<Sc, NDIM, M>)> {
+        use symbi_ir::FieldRef::{PrimChi, PrimPre, PrimRho, PrimVel};
+        std::iter::once((PrimRho, &self.rho))
+            .chain(self.vel.iter().enumerate().map(|(ii, field)| (PrimVel(ii as u8), field)))
+            .chain(self.pre.as_ref().map(|field| (PrimPre, field)))
+            .chain(self.chi.as_ref().map(|field| (PrimChi, field)))
+    }
+
     pub fn exchange_fields(&self) -> Vec<&Field<Sc, NDIM, M>> {
-        let mut fields: Vec<&Field<Sc, NDIM, M>> = Vec::with_capacity(DOF + 2);
-        fields.push(&self.rho);
-        fields.extend(self.vel.iter());
-        fields.extend(self.pre.as_ref());
-        fields.extend(self.chi.as_ref());
+        let mut fields = Vec::with_capacity(DOF + 3);
+        fields.extend(self.exchange_slots().map(|(_, field)| field));
         fields
     }
 

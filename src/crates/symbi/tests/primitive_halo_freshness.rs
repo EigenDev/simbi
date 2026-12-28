@@ -206,3 +206,95 @@ fn the_plan_names_the_points_that_bring_a_halo_up() {
         assert!(exchange.refreshes_state_halo(TileId(0), point), "one tile at {point:?}");
     }
 }
+
+#[test]
+fn a_stage_plan_requires_the_selected_reconstructions_full_stencil() {
+    use symbi::sim::decomp::stage_schema;
+    use symbi_discretize::Recon;
+
+    let partition = Partition::explicit([N, N], [vec![CUT], vec![]]).unwrap();
+    let sim = tile(&partition, 0);
+    let store: &Store = &sim;
+    let kernel = |recon| {
+        AdiabaticSubstrateKernelSet::<HostMemory, f64, 2>::new(GAMMA, 0.4, &store.geom.allocated)
+            .reconstruction(recon)
+    };
+    let plm = stage_schema(store, &kernel(Recon::Plm)).unwrap();
+    let compile = |schema, ng| ExchangePlan::compile(&partition, &Topology::open(), schema, ng);
+    let plan = compile(&plm, NG).unwrap();
+    let full = plan_schema(store);
+    let legacy = compile(&full, NG).unwrap();
+    assert_eq!(plan.axes, legacy.axes);
+    assert_eq!(plan.digest, legacy.digest);
+    assert!(
+        plan.transfers()
+            .any(|tt| plan.moves_at(tt, ExchangePoint::Troubled(0)))
+    );
+    assert!(
+        compile(&plm, 1)
+            .unwrap_err()
+            .to_string()
+            .contains("require 2 ghost layers")
+    );
+
+    let ppm = kernel(Recon::Ppm);
+    let reads = KernelSet::flux_inputs(&ppm, store).expect("the PPM manifest is available");
+    assert!(
+        reads
+            .iter()
+            .any(|read| read.part == Part::Halo && read.reach == 3)
+    );
+    assert_eq!(store.geom.ng, 2);
+    let error = stage_schema(store, &ppm).unwrap_err();
+    assert!(
+        error.contains("require 3 ghost layers") && error.contains("holds 2"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_inactive_correction_reserves_no_flag_transfers() {
+    use symbi::sim::decomp::stage_schema;
+
+    struct Gas;
+    impl KernelSet<2, 2, HostMemory, f64> for Gas {
+        fn flux(&self, _: &Store, _: usize) {
+            unreachable!()
+        }
+        fn godunov_stage(&self, _: &Store, _: f64, _: f64, _: f64) {
+            unreachable!()
+        }
+        fn c2p(&self, _: &Store) {
+            unreachable!()
+        }
+        fn snapshot(&self, _: &Store) {
+            unreachable!()
+        }
+        fn cfl(&self, _: &Store) -> f64 {
+            unreachable!()
+        }
+        fn ghost_fill(&self, _: &Store) {
+            unreachable!()
+        }
+    }
+
+    let partition = Partition::explicit([N, N], [vec![CUT], vec![]]).unwrap();
+    let sim = tile(&partition, 0);
+    let store: &Store = &sim;
+    assert!(!Gas.fofc_active());
+    let schema = stage_schema(store, &Gas).unwrap();
+    let plan = ExchangePlan::compile(&partition, &Topology::open(), &schema, NG).unwrap();
+    assert_eq!(
+        schema
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        ["rho", "v0", "v1", "pre"]
+    );
+    assert_eq!(plan.transfers().count(), 8);
+    for tt in plan.transfers() {
+        assert!(plan.moves_at(tt, ExchangePoint::Stage(0)));
+        assert!(!plan.moves_at(tt, ExchangePoint::Troubled(0)));
+    }
+}
