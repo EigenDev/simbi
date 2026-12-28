@@ -14,7 +14,7 @@ When you inspect a run, look at the final clock, accepted steps, rejected attemp
 
 ## What survives a retry?
 
-Follow `take_root_step` in `symbi-sim/src/step_transaction.rs`. The driver supplies the operation that can capture, run and restore an attempt. A distributed execution also needs agreement among the participants. If one tile discovers a failure after another has finished its local work, they must still agree on the state and clock from which to try again.
+Follow `take_root_step_report` in `symbi-sim/src/step_transaction.rs`. The driver supplies the operation that can capture, run and restore an attempt. A distributed execution also needs agreement among the participants. If one tile discovers a failure after another has finished its local work, they must still agree on the state and clock from which to try again.
 
 There are two useful comparisons.
 

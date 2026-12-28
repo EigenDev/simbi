@@ -70,7 +70,7 @@ use migration::{
 };
 use operations::ScheduledStep;
 pub use operations::{
-    clamp_user_dt, derive_pole_faces, evolve_decomposed, evolve_scheduled, prime_tiles,
+    derive_pole_faces, evolve_decomposed, evolve_scheduled, prime_tiles,
     probe_stage, refresh_halos,
 };
 use partition::tile_partition_of;

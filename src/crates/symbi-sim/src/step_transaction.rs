@@ -2,7 +2,7 @@
 // step_transaction.rs
 //
 // the acceptance of one root step, the same on every march. a driver supplies
-// the mechanics of an attempt through `RootAttempt`; `take_root_step` owns every
+// the mechanics of an attempt through `RootAttempt`; `take_root_step_report` owns every
 // decision about it:
 // - each attempt captures the step entry, then runs at its timestep; the
 //   capture covers everything a restore reads whenever the step can end in a
@@ -24,7 +24,7 @@
 // the pending acts are those of the guard, projection and dual-energy ledgers.
 //
 // usage:
-//  match take_root_step(&mut attempt, &guard, candidate, time)? {
+//  match take_root_step_report(&mut attempt, &guard, candidate, time)?.step {
 //      RootStep::Accepted { dt } => { /* accepted-step tail, publication */ }
 //      RootStep::Halted(halt) => { /* the driver's halt report */ }
 //  }
@@ -81,7 +81,7 @@ pub enum AttemptReply {
 }
 
 /// a `RootAttempt` answered by one closure over the march's scope: the march's mechanics stay
-/// beside the locals and macros they read, and every decision stays with `take_root_step`
+/// beside the locals and macros they read, and every decision stays with `take_root_step_report`
 pub struct ScopedAttempt<F>(pub F);
 
 impl<E, F: FnMut(AttemptOp) -> Result<AttemptReply, E>> ScopedAttempt<F> {
@@ -231,17 +231,6 @@ fn commit_pending() {
     if crate::guard_ledger::scope_is_open() {
         crate::guard_ledger::step_commit();
     }
-}
-
-/// one root step from its candidate timestep, the timestep its first attempt runs at after the
-/// cfl agreement and every cap, at the step entry `time`
-pub fn take_root_step<A: RootAttempt>(
-    attempt: &mut A,
-    guard: &RetryGuard,
-    candidate: f64,
-    time: f64,
-) -> Result<RootStep, A::Error> {
-    Ok(take_root_step_report(attempt, guard, candidate, time)?.step)
 }
 
 /// every driver receives the count from the same ledger that enforces the guard.
@@ -455,7 +444,7 @@ mod tests {
     fn a_rejected_attempt_replays_from_the_entry_and_only_the_accepted_attempt_commits() {
         let scope = guard_ledger::open_scope();
         let mut march = Scripted::new(vec![1]);
-        let step = take_root_step(&mut march, &GUARD, 1.0, 0.0).unwrap();
+        let step = take_root_step_report(&mut march, &GUARD, 1.0, 0.0).unwrap().step;
         assert_eq!(step, RootStep::Accepted { dt: 0.5 });
         assert_eq!(
             march.state, 1,
@@ -481,7 +470,7 @@ mod tests {
         let _guards = guard_ledger::open_scope();
         let scope = crate::conservation_ledger::open_scope();
         let mut march = Scripted::new(vec![1]);
-        assert_eq!(take_root_step(&mut march, &GUARD, 1.0, 0.0).unwrap(), RootStep::Accepted { dt: 0.5 });
+        assert_eq!(take_root_step_report(&mut march, &GUARD, 1.0, 0.0).unwrap().step, RootStep::Accepted { dt: 0.5 });
         let accepted = scope.accepted();
         drop(scope);
         let (attempted, _) = crate::conservation_ledger::ledger_report();
@@ -495,7 +484,7 @@ mod tests {
         let scope = crate::conservation_ledger::open_scope();
         let mut march = Scripted::new(vec![1]);
         march.retry_source = Some(false);
-        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| take_root_step(&mut march, &GUARD, 1.0, 0.0)));
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| take_root_step_report(&mut march, &GUARD, 1.0, 0.0)));
         let message = failed.expect_err("a failed attempt with no retry entry was committed");
         let text = message.downcast_ref::<String>().cloned().unwrap_or_default();
         assert!(text.contains("no retry entry") && text.contains("attempt 1 after 0"), "{text}");
@@ -509,7 +498,7 @@ mod tests {
         let _guards = guard_ledger::open_scope();
         let scope = crate::conservation_ledger::open_scope();
         let mut march = Scripted::new(vec![1, 2, 3]);
-        let step = take_root_step(&mut march, &GUARD, 1.0, 0.0).unwrap();
+        let step = take_root_step_report(&mut march, &GUARD, 1.0, 0.0).unwrap().step;
         assert!(matches!(step, RootStep::Halted(StepHalt::Guard(_))), "{step:?}");
         assert_eq!(scope.accepted().stages, 0, "a refused step reached the accepted receipts");
         drop(scope);
@@ -519,7 +508,7 @@ mod tests {
     fn a_step_the_guard_refuses_restores_the_entry_and_commits_nothing() {
         let scope = guard_ledger::open_scope();
         let mut march = Scripted::new(vec![1, 2]);
-        let step = take_root_step(&mut march, &GUARD, 1.0, 0.0).unwrap();
+        let step = take_root_step_report(&mut march, &GUARD, 1.0, 0.0).unwrap().step;
         let RootStep::Halted(StepHalt::Guard(failure)) = step else {
             panic!("the reduction to 1/4 was admitted: {step:?}")
         };
@@ -544,7 +533,7 @@ mod tests {
     fn a_rejection_past_the_limit_restores_the_entry_and_halts_with_every_rejection() {
         let scope = guard_ledger::open_scope();
         let mut march = Scripted::new(vec![1, 2, 3]);
-        let step = take_root_step(&mut march, &GUARD, 1.0, 0.0).unwrap();
+        let step = take_root_step_report(&mut march, &GUARD, 1.0, 0.0).unwrap().step;
         let RootStep::Halted(StepHalt::Guard(failure)) = step else {
             panic!("a third rejection was admitted: {step:?}")
         };
@@ -571,7 +560,7 @@ mod tests {
             for rejected in [vec![], vec![1]] {
                 let mut march = Scripted::new(rejected);
                 march.streak = 3;
-                let step = take_root_step(&mut march, &RetryGuard::default(), dt, time).unwrap();
+                let step = take_root_step_report(&mut march, &RetryGuard::default(), dt, time).unwrap().step;
                 let RootStep::Halted(StepHalt::Timestep { dt: stopped, detail }) = step else {
                     panic!("an unrepresentable step reached the attempt: {step:?}")
                 };
@@ -588,7 +577,7 @@ mod tests {
     fn invalid_candidates_and_overflow_halt_at_entry() {
         for (time, dt) in [(1.0, -1.0), (1.0, 0.0), (1.0, f64::INFINITY), (1.0, f64::NAN), (f64::MAX, f64::MAX)] {
             let mut march = Scripted::new(vec![]);
-            let step = take_root_step(&mut march, &RetryGuard::default(), dt, time).unwrap();
+            let step = take_root_step_report(&mut march, &RetryGuard::default(), dt, time).unwrap().step;
             assert!(matches!(step, RootStep::Halted(StepHalt::Timestep { .. })));
             assert!(march.log.is_empty());
         }
@@ -600,7 +589,7 @@ mod tests {
         let mut march = Scripted::new(vec![]);
         let dt = f64::EPSILON;
         assert_eq!(1.0 + dt, 1.0_f64.next_up());
-        let step = take_root_step(&mut march, &RetryGuard::default(), dt, 1.0).unwrap();
+        let step = take_root_step_report(&mut march, &RetryGuard::default(), dt, 1.0).unwrap().step;
         assert_eq!(step, RootStep::Accepted { dt });
         assert_eq!((march.attempts, march.state), (1, 1));
     }
@@ -612,7 +601,7 @@ mod tests {
         let candidate = f64::EPSILON;
         assert!(1.0 + candidate > 1.0, "the first attempt can advance");
         assert_eq!(1.0 + 0.5 * candidate, 1.0, "only the retry rounds back");
-        let step = take_root_step(&mut march, &RetryGuard::default(), candidate, 1.0).unwrap();
+        let step = take_root_step_report(&mut march, &RetryGuard::default(), candidate, 1.0).unwrap().step;
         let RootStep::Halted(StepHalt::Timestep { dt, .. }) = step else {
             panic!("the vanishing retry ran: {step:?}")
         };
@@ -631,7 +620,7 @@ mod tests {
             severe_ratio: 1.0,
             sustained_steps: 1,
         };
-        let step = take_root_step(&mut march, &every_step, 1.0, 0.0).unwrap();
+        let step = take_root_step_report(&mut march, &every_step, 1.0, 0.0).unwrap().step;
         assert!(
             matches!(step, RootStep::Halted(StepHalt::Guard(_))),
             "{step:?}"
@@ -646,7 +635,7 @@ mod tests {
         let mut march = Scripted::new(vec![1]);
         march.panics_at = Some(2);
         march.contained = true;
-        let step = take_root_step(&mut march, &GUARD, 1.0, 0.0).unwrap();
+        let step = take_root_step_report(&mut march, &GUARD, 1.0, 0.0).unwrap().step;
         assert_eq!(step, RootStep::Halted(StepHalt::Unrecoverable { detail: "attempt 2 failed".into() }));
         assert_eq!(march.state, 0, "the halt left the panicked attempt's state");
         assert_eq!(march.log.last().map(String::as_str), Some("restore"), "the entry was not restored");
@@ -658,7 +647,7 @@ mod tests {
         let mut march = Scripted::new(Vec::new());
         march.panics_at = Some(1);
         march.rejected = vec![2];
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| take_root_step(&mut march, &GUARD, 1.0, 0.0)));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| take_root_step_report(&mut march, &GUARD, 1.0, 0.0)));
         assert!(caught.is_err(), "a march whose peers run elsewhere had its panic contained");
     }
 }

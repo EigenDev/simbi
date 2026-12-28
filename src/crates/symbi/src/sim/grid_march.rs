@@ -9,7 +9,7 @@
 // a step is
 // - the cfl limit of every tile's kernel set, agreed against the remaining
 //   time and the user's cap (`driver::local_timestep`)
-// - the step transaction (`step_transaction::take_root_step`): the stage
+// - the step transaction (`step_transaction::take_root_step_report`): the stage
 //   sequence of the time integrator, each stage agreed across the tiles
 //   (`decomp::TileStages`) and followed by the halo exchange the schedule
 //   plans, replayed at a reduced timestep when a stage asks for a retry

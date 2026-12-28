@@ -3,8 +3,7 @@
 //
 // prime and advance decomposed stores on an agreed halo schedule.
 //
-// usage:
-//   let step = clamp_user_dt(dt, max_dt);
+// the shared timestep agreement applies the user cap before each attempt.
 // =============================================================================
 
 use super::{
@@ -71,13 +70,6 @@ fn flip_polar_bands<const D: usize, const DOF: usize, M, Sc, K>(
             kernels[tile].flip_polar_band(tiles[tile], seam.mirror, side, schedule.reach())
         });
     }
-}
-
-/// the user clamp `dt = min(dt, max_dt)` (0 disables), the single grid's `Hierarchy::clamp_dt`.
-/// every tile carries the run's clamp; `min` is exact, so clamping the minimum over the tiles and
-/// the remaining time equals the single grid's clamp-then-final-time order bit for bit
-pub fn clamp_user_dt(dt: f64, max_dt: f64) -> f64 {
-    if max_dt > 0.0 { dt.min(max_dt) } else { dt }
 }
 
 #[allow(clippy::too_many_arguments)]

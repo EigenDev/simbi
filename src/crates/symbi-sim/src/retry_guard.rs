@@ -16,7 +16,7 @@
 // - each rejection records its evidence: the cells whose freeze acts counted
 //   toward it, with the tile, level, stage and attempt that produced them.
 //
-// the step transaction (`step_transaction::take_root_step`) is the one caller
+// the step transaction (`step_transaction::take_root_step_report`) is the one caller
 // on every march.
 //
 // usage:
