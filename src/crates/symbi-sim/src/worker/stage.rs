@@ -61,6 +61,7 @@ where
     pub(super) injected: Option<[isize; D]>,
     /// a test fault rejects this stage
     pub(super) forced: bool,
+    prepared: Option<Vec<crate::stage::FluxAhead>>,
     pub(super) run: &'a TileRun<D, DOF, M, Sc>,
     /// tile by tile, the operator of this stage made with the tiles together that the tile's
     /// stage resumes from: taken by the span that folds the tile through its mark
@@ -104,7 +105,7 @@ where
         if let StagePlan::Together(last) = self.plan {
             self.made_apart =
                 self.run
-                    .issue(last, self.stores, self.kernels, self.args, self.stage_hook);
+                    .issue(last, self.prepared.take(), self.stores, self.kernels, self.args, self.stage_hook);
             assert_eq!(
                 self.made_apart.len(),
                 self.stores.len(),
@@ -362,11 +363,14 @@ where
     // for all of its tiles, so workers holding different numbers of tiles issue the same
     // collective sequence
     let run =
-        tile_run.get_or_insert_with(|| TileRun::settle(stores, kernels, args.n_stages, rings.0));
+        tile_run.get_or_insert_with(|| TileRun::settle(stores, kernels, args.n_stages, rings.0, exchange));
     let plan = run
         .plan
         .open(stores.iter().map(|store| store.stage_open_facts()));
+    let prepared = run.overlap.as_mut().and_then(|split| split.complete(stores, plan, args.stage));
+    report.overlapped_flux_stages += u64::from(prepared.is_some());
     let mut level_stage = WorkerStage {
+        prepared,
         stores,
         kernels,
         tiles,

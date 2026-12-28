@@ -5,10 +5,11 @@
 // opening state and returns one completion token per tile for the stage fold.
 //
 // usage:
-//  let run = TileRun::settle(stores, kernels, stages, shared_ring);
-//  let made = run.issue(last, stores, kernels, args, hook);
+//  let run = TileRun::settle(stores, kernels, stages, shared_ring, exchange);
+//  let made = run.issue(last, prepared, stores, kernels, args, hook);
 // =============================================================================
 
+use super::overlap::Overlap;
 use super::{WorkerReport, WorkerScalar};
 use crate::decomp::TileStageHook;
 use crate::stage::{self, MadeApart, StageArgs};
@@ -36,6 +37,7 @@ fn bind<T>(slots: &mut Vec<T>, kernels: impl Iterator<Item = Option<T>>) -> bool
 
 pub(super) struct TileRun<const D: usize, const DOF: usize, M: MemorySpace, Sc: WorkerScalar> {
     pub(super) plan: ExecutionPlan,
+    pub(super) overlap: Option<Overlap<D, DOF, M, Sc>>,
     fluxes: Vec<FluxApart<D, DOF, M, Sc>>,
     updates: Vec<UpdateApart<D, DOF, M, Sc>>,
     recoveries: Vec<RecoveryApart<D, DOF, M, Sc>>,
@@ -47,6 +49,7 @@ impl<const D: usize, const DOF: usize, M: MemorySpace, Sc: WorkerScalar> TileRun
         kernels: &[&K],
         stages: usize,
         shared_ring: bool,
+        exchange: &crate::plan_exchange::PlanExchange<'_, D>,
     ) -> Self {
         assert_eq!(stores.len(), kernels.len(), "one kernel set per tile");
         let level = if shared_ring {
@@ -90,18 +93,24 @@ impl<const D: usize, const DOF: usize, M: MemorySpace, Sc: WorkerScalar> TileRun
         if !selected.recovery {
             recoveries.clear();
         }
-        Self { plan, fluxes, updates, recoveries }
+        let overlap = if selected.flux && stages > 1 {
+            Overlap::bind(exchange, stores, kernels)
+        } else {
+            None
+        };
+        Self { plan, fluxes, updates, recoveries, overlap }
     }
 
     pub(super) fn issue<K: KernelSet<D, DOF, M, Sc>>(
         &self,
         last: Operator,
+        prepared: Option<Vec<stage::FluxAhead>>,
         stores: &[&FieldStore<D, DOF, M, Sc>],
         kernels: &[&K],
         args: StageArgs,
         hook: &mut TileStageHook<'_, D, DOF, M, Sc>,
     ) -> Vec<Option<MadeApart>> {
-        let fluxed = stage::fold_fluxes_ahead(stores, &self.fluxes);
+        let fluxed = prepared.unwrap_or_else(|| stage::fold_fluxes_ahead(stores, &self.fluxes));
         if last == Operator::Flux {
             return fluxed.into_iter().map(|flux| Some(MadeApart::Flux(flux))).collect();
         }

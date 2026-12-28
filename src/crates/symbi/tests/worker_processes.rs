@@ -293,17 +293,17 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
         stores.push(&mut **s);
         kernels.push(&*k);
     }
-    let report = evolve_worker(
-        &tiles,
-        &mut stores,
-        &kernels,
-        &devices,
-        &exchange,
-        &LocalCopy,
-        &mut fabric,
-        &cfg,
-        |_, _, _, _| Ok(ControlFlow::Continue(())),
-    )?;
+    let report = if env_u64("W_GRID_DRIVER") == Some(1) {
+        symbi_sim::worker::evolve_grid_worker(
+            &tiles, &mut stores, &kernels, &devices, &exchange, &LocalCopy, &mut fabric,
+            &cfg, &mut |_, _| Ok(()), |_, _, _, _| Ok(ControlFlow::Continue(())),
+        )
+    } else {
+        evolve_worker(
+            &tiles, &mut stores, &kernels, &devices, &exchange, &LocalCopy, &mut fabric,
+            &cfg, |_, _, _, _| Ok(ControlFlow::Continue(())),
+        )
+    }?;
     fabric.finish(TRANSFER_DEADLINE)?;
     if env_u64("W_TRACE_CORRECTION").is_some() {
         drop(fabric);
@@ -323,6 +323,9 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
         let together = std::env::var("SYMBI_TILE_SCHEDULE").unwrap() == "together";
         assert_eq!(report.recovery_stages_together, if together { 2 * STEPS } else { 0 });
         eprintln!("launches={}", symbi_exec::policy::report_dispatch_profile().0);
+    }
+    if let Some(expected) = env_u64("W_EXPECT_OVERLAP") {
+        assert_eq!(report.overlapped_flux_stages, expected);
     }
     if let Some(prefix) = env_u64("W_EXPECT_PREFIX") {
         let plan = report.tile_plan.expect("the worker reached a stage");
@@ -1078,6 +1081,7 @@ fn each_placement_counts_the_rejected_predictor_and_replays_the_same_tiles() {
             ("RAYON_NUM_THREADS", "2".to_owned()),
             ("SYMBI_TILE_SCHEDULE", mode.to_owned()),
             ("W_EXPECT_PREFIX", prefix.to_string()),
+            ("W_EXPECT_OVERLAP", if prefix == 0 { 0 } else { STEPS }.to_string()),
         ]);
         assert_all_ok(&outcomes);
         assert_eq!(outcomes.len(), 2);
@@ -1110,5 +1114,58 @@ fn each_placement_counts_the_rejected_predictor_and_replays_the_same_tiles() {
         for (got, expected) in together.iter().zip(&ordered) {
             assert_eq!(got.report.as_ref().unwrap(), expected.report.as_ref().unwrap(), "{mode}");
         }
+    }
+}
+
+#[test]
+fn overlapped_faces_survive_a_cut_correction_and_a_rejected_corrector() {
+    if in_worker_role() {
+        worker_main();
+    }
+    let test = "overlapped_faces_survive_a_cut_correction_and_a_rejected_corrector";
+    let arm = Arm {
+        cuts0: vec![29],
+        cuts1: vec![35],
+        periodic: [true, true],
+        owner: vec![0, 0, 1, 1],
+    };
+    let run = |mode: &str, grid: bool, expected: u64| {
+        let outcomes = run_arm(test, mode, &arm, &[
+            ("W_TROUBLE_STEP", "3".to_owned()),
+            ("W_TROUBLE_STAGE", "1".to_owned()),
+            ("W_TROUBLE_I", "28".to_owned()),
+            ("W_TROUBLE_J", "34".to_owned()),
+            ("W_REJECT_STEP", "5".to_owned()),
+            ("W_REJECT_STAGE", "1".to_owned()),
+            ("W_REJECT_WORKER", "1".to_owned()),
+            ("RAYON_NUM_THREADS", "2".to_owned()),
+            ("SYMBI_TILE_SCHEDULE", mode.to_owned()),
+            ("W_GRID_DRIVER", u8::from(grid).to_string()),
+            ("W_EXPECT_OVERLAP", expected.to_string()),
+        ]);
+        assert_all_ok(&outcomes);
+        assert_eq!(outcomes.len(), 2);
+        for outcome in &outcomes {
+            let report = outcome.report.as_ref().expect("worker report");
+            assert_eq!((report.steps, report.rejections, report.frozen), (STEPS, 1, 0));
+        }
+        assert!(outcomes[1].report.as_ref().unwrap().neighbor > 0);
+        outcomes
+    };
+    let ordered = run("order", false, 0);
+    let mut want = vec![Vec::new(); 4];
+    for outcome in &ordered {
+        for (tile, values) in &outcome.tiles {
+            want[*tile] = values.clone();
+        }
+    }
+    assert!(want.iter().all(|values| !values.is_empty()));
+    // the failed corrector consumes a sweep. the replay computes a fresh one.
+    for grid in [false, true] {
+        let overlapped = run("auto", grid, STEPS + 1);
+        for (reference, got) in ordered.iter().zip(&overlapped) {
+            assert_eq!(reference.report, got.report);
+        }
+        assert_tiles_match(&overlapped, &want, "corrected and replayed");
     }
 }

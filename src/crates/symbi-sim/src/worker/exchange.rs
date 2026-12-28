@@ -53,9 +53,35 @@ where
     T: HaloTransport<Sc>,
     L: Link,
 {
+    exchange_point_with(
+        exchange, tiles, stores, devices, transport, fabric, point, step, attempt,
+        |_, link| link.wait(deadline), spent,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn exchange_point_with<const D: usize, const DOF: usize, M, Sc, T, L>(
+    exchange: &PlanExchange<'_, D>,
+    tiles: &[TileId],
+    stores: &[&FieldStore<D, DOF, M, Sc>],
+    devices: &[i32],
+    transport: &T,
+    fabric: &mut Fabric<L>,
+    point: ExchangePoint,
+    step: u64,
+    attempt: u16,
+    wait: impl FnMut(usize, &mut Fabric<L>) -> Result<(), FabricError>,
+    spent: &mut Duration,
+) -> Result<(), FabricError>
+where
+    M: MemorySpace,
+    Sc: WorkerScalar,
+    T: HaloTransport<Sc>,
+    L: Link,
+{
     let fields = field_lists(exchange, tiles, stores);
-    exchange_point_fields(
-        exchange, &fields, devices, transport, fabric, point, step, attempt, deadline, spent,
+    exchange_point_fields_with(
+        exchange, &fields, devices, transport, fabric, point, step, attempt, wait, spent,
     )?;
     // a tile whose every state transfer moved at this point holds its neighbors' primitives as
     // they stand; a point that moves the flag band alone leaves the halo as current as it was

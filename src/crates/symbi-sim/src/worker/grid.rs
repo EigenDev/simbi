@@ -74,7 +74,7 @@ where
 {
     /// the cut halos at `point`, the polar bands signed, the physical ghosts at the cut corners,
     /// and the audit of every shared face `at` where the run audits every point
-    fn refresh(&mut self, point: ExchangePoint, at: AuditAt) -> Result<(), WorkerError> {
+    fn refresh(&mut self, point: ExchangePoint, at: AuditAt, another_stage: bool) -> Result<(), WorkerError> {
         let sh: Vec<&FieldStore<D, DOF, M, Sc>> = self.stores.iter().map(|s| &**s).collect();
         refresh_fields(
             self.exchange,
@@ -91,6 +91,8 @@ where
             self.cfg,
             self.timing,
             self.report,
+            self.tile_run.as_mut().filter(|_| another_stage).and_then(|run| run.overlap.as_mut()),
+            false,
         )
     }
 
@@ -127,6 +129,7 @@ where
             self.refresh(
                 ExchangePoint::Stage(stage.args.stage as u8),
                 AuditAt::Stage(stage.args.stage as u8),
+                stage.args.stage + 1 < stage.args.n_stages,
             )?;
         }
         Ok(true)
@@ -185,7 +188,7 @@ where
             restore_fields(self.tiles, &sh, self.kernels, self.devices)
                 .map_err(|e| fail(self.fabric, e))?;
         }
-        self.refresh(ExchangePoint::Rollback, AuditAt::Rollback)?;
+        self.refresh(ExchangePoint::Rollback, AuditAt::Rollback, false)?;
         self.attempt += 1;
         Ok(())
     }

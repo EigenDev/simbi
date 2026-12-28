@@ -31,6 +31,7 @@ mod fields;
 mod grid;
 mod guard;
 mod march;
+mod overlap;
 mod placement;
 mod published;
 mod receipts;
@@ -176,6 +177,9 @@ pub struct WorkerReport {
     pub exchange_holds: u64,
     /// how this worker ran the tile-local operators of its stages, and why
     pub tile_plan: Option<crate::tile_schedule::TilePlan>,
+    /// stage sweeps completed from a local pass issued during halo exchange
+    /// and a boundary pass, including stages on attempts later rejected
+    pub overlapped_flux_stages: u64,
     /// stages whose face fluxes this worker computed one tile to a pool thread
     pub flux_stages_together: u64,
     /// stages whose conserved updates this worker made one tile to a pool thread

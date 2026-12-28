@@ -9,7 +9,7 @@
 
 use super::receipts::receipt_merge;
 use super::{
-    ReceiptMerge, WorkerError, WorkerReport, WorkerTiming, audit_point, combine_exact_sums,
+    ReceiptMerge, WorkerError, WorkerReport, WorkerTiming, combine_exact_sums,
     exchange_point, fail, flip_polar_bands, reduce_exact_sums,
 };
 use crate::atlas::{AuditAt, ExchangePoint, TileId};
@@ -162,13 +162,13 @@ where
     pub(super) layouts: &'a [crate::tracers::TransportLayout<D>],
     pub(super) discrete: bool,
     pub(super) continuous: bool,
-    pub(super) audit: bool,
+    pub(super) cfg: &'a super::WorkerConfig,
+    pub(super) overlap: Option<&'a mut super::overlap::Overlap<D, DOF, M, f64>>,
     /// a test fault holds this worker ahead of this stage's halo exchange
     pub(super) hold: Option<Duration>,
     /// a test fault times this stage's halo exchange
     pub(super) timed: bool,
     pub(super) excise_passes: usize,
-    pub(super) deadline: Duration,
     pub(super) iter: u64,
     pub(super) attempt: u16,
     pub(super) stage: u8,
@@ -199,7 +199,7 @@ where
             kernels: self.kernels,
             step: self.iter,
             attempt: self.attempt,
-            deadline: self.deadline,
+            deadline: self.cfg.deadline,
             spent: &mut self.timing.exchange,
             failure: None,
             excise_at: self.stage,
@@ -219,51 +219,12 @@ where
             std::thread::sleep(hold);
             self.report.exchange_holds += 1;
         }
-        let host_clock = || {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_micros())
-        };
-        let entered = host_clock();
-        exchange_point(
-            self.exchange,
-            tiles,
-            &sh,
-            devices,
-            self.transport,
-            self.fabric,
-            ExchangePoint::Stage(self.stage),
-            self.iter,
-            self.attempt,
-            self.deadline,
-            &mut self.timing.exchange,
+        super::fields::refresh_fields(
+            self.exchange, tiles, &sh, kernels, devices, self.transport, self.fabric,
+            ExchangePoint::Stage(self.stage), AuditAt::Stage(self.stage),
+            self.iter, self.attempt, self.cfg, self.timing, self.report,
+            self.overlap.take(), self.timed,
         )
-        .map_err(|e| fail(self.fabric, e.into()))?;
-        if self.timed {
-            self.report.timed_exchange = Some((entered, host_clock()));
-        }
-        flip_polar_bands(self.exchange, tiles, &sh, kernels, devices);
-        for k in 0..sh.len() {
-            with_device(devices[tiles[k].0 as usize], || {
-                kernels[k].ghost_fill(sh[k])
-            });
-        }
-        if self.audit {
-            audit_point(
-                self.exchange,
-                tiles,
-                &sh,
-                devices,
-                self.fabric,
-                AuditAt::Stage(self.stage),
-                self.iter,
-                self.attempt,
-                self.deadline,
-                self.report,
-            )
-            .map_err(|e| fail(self.fabric, e))?;
-        }
-        Ok(())
     }
 
     fn tracers(&self) -> (bool, bool) {
@@ -294,7 +255,7 @@ where
             self.tiles,
             self.exchange.plan(),
             self.fabric,
-            self.deadline,
+            self.cfg.deadline,
         )
         .map_err(|e| fail(self.fabric, e.into()))?;
         self.report.tracer_migrations.add(moves);

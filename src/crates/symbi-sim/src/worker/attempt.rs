@@ -109,7 +109,6 @@ where
         let timing = &mut *self.timing;
         let report = &mut *self.report;
         let tile_run = &mut *self.tile_run;
-        let deadline = cfg.deadline;
         let n = stores.len();
         macro_rules! shared {
             () => {{
@@ -164,7 +163,12 @@ where
                 layouts: tracer_layouts,
                 discrete: has_tracers,
                 continuous: has_continuous,
-                audit: cfg.audit_every_point,
+                cfg,
+                // tracer transport reads this stage's fluxes after the refresh.
+                overlap: tile_run.as_mut()
+                    .filter(|_| !has_tracers && !has_continuous && excise_passes == 0
+                        && stage.index + 1 < planned.args.n_stages)
+                    .and_then(|run| run.overlap.as_mut()),
                 hold: cfg
                     .injection
                     .hold_before_exchange
@@ -173,7 +177,6 @@ where
                     }),
                 timed: attempt == 0 && cfg.injection.time_exchange_at == Some((iter, stage.index)),
                 excise_passes,
-                deadline,
                 iter,
                 attempt,
                 stage: stage.index as u8,
@@ -427,6 +430,8 @@ where
             self.cfg,
             self.timing,
             self.report,
+            None,
+            false,
         )?;
         self.attempt += 1;
         Ok(())

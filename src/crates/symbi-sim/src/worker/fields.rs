@@ -115,6 +115,8 @@ pub(super) fn refresh_fields<const D: usize, const DOF: usize, M, Sc, K, T, L>(
     cfg: &WorkerConfig,
     timing: &mut WorkerTiming,
     report: &mut WorkerReport,
+    mut overlap: Option<&mut super::overlap::Overlap<D, DOF, M, Sc>>,
+    timed: bool,
 ) -> Result<(), WorkerError>
 where
     M: MemorySpace,
@@ -123,7 +125,13 @@ where
     T: HaloTransport<Sc>,
     L: Link,
 {
-    exchange_point(
+    let host_clock = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_micros())
+    };
+    let entered = timed.then(host_clock);
+    super::exchange::exchange_point_with(
         exchange,
         tiles,
         stores,
@@ -133,10 +141,18 @@ where
         point,
         iter,
         attempt,
-        cfg.deadline,
+        |axis, link| match (overlap.as_deref_mut(), point) {
+            (Some(split), ExchangePoint::Stage(stage)) => {
+                split.wait(stores, stage, axis, link, cfg.deadline)
+            }
+            _ => link.wait(cfg.deadline),
+        },
         &mut timing.exchange,
     )
     .map_err(|e| fail(fabric, e.into()))?;
+    if let Some(start) = entered {
+        report.timed_exchange = Some((start, host_clock()));
+    }
     flip_polar_bands(exchange, tiles, stores, kernels, devices);
     for k in 0..stores.len() {
         with_device(devices[tiles[k].0 as usize], || {
