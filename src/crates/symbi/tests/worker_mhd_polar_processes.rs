@@ -325,8 +325,8 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
         .zip(&seed)
         .map(|(s, (flux, scale))| cell_flux(s).iter().zip(flux).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max) / scale)
         .fold(0.0, f64::max);
-    assert_eq!((report.flux_stages_together, report.update_stages_together, report.recovery_stages_together), (0, 0, 0));
-    let ring_order = report.tile_plan.is_some_and(|plan| {
+    assert_eq!((report.tile_work.flux, report.tile_work.update, report.tile_work.recovery), (0, 0, 0));
+    let ring_order = report.tile_work.plan.is_some_and(|plan| {
         plan.facts.tiles == tiles.len() && plan.phases() == "none" && plan.reason.contains("axis ring")
     });
     println!(

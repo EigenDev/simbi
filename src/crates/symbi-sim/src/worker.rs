@@ -176,18 +176,12 @@ pub struct WorkerReport {
     /// the halo exchanges a test fault held this worker ahead of
     pub exchange_holds: u64,
     /// how this worker ran the tile-local operators of its stages, and why
-    pub tile_plan: Option<crate::tile_schedule::TilePlan>,
+    pub tile_work: crate::tile_schedule::TileActivity,
     /// stage sweeps completed from a local pass issued during halo exchange
     /// and a boundary pass, including stages on attempts later rejected
     pub overlapped_flux_stages: u64,
     /// face handoffs that also completed the edge EMF, including rejected attempts
     pub overlapped_edge_stages: u64,
-    /// stages whose face fluxes this worker computed one tile to a pool thread
-    pub flux_stages_together: u64,
-    /// stages whose conserved updates this worker made one tile to a pool thread
-    pub update_stages_together: u64,
-    /// stages whose primitives this worker recovered one tile to a pool thread
-    pub recovery_stages_together: u64,
     /// when this worker entered and completed the halo exchange a test fault times, in
     /// microseconds of the host's clock since the unix epoch; a held worker enters after its hold
     pub timed_exchange: Option<(u128, u128)>,

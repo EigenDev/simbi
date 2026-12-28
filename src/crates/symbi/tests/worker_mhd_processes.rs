@@ -314,8 +314,8 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
     if let Some(expected) = env_u64("W_OVERLAP") {
         assert_eq!(report.rejections, 1);
         assert_eq!(report.overlapped_flux_stages, expected, "completed split sweeps");
-        assert_eq!(report.flux_stages_together, 2 * expected);
-        assert_eq!((report.update_stages_together, report.recovery_stages_together), (0, 0));
+        assert_eq!(report.tile_work.flux, 2 * expected);
+        assert_eq!((report.tile_work.update, report.tile_work.recovery), (0, 0));
     }
     if hooked {
         assert_eq!(report.overlapped_edge_stages, 0);

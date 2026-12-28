@@ -20,14 +20,14 @@ use crate::decomp::HaloTransport;
 use crate::plan_exchange::PlanExchange;
 use crate::stage::{
     StageArgs, StageOutcome, fold_stage_after_curl_through_mark, fold_stage_curl,
-    fold_stage_from_correction, fold_stage_through_emf, fold_stage_through_mark,
+    fold_stage_from_correction, fold_stage_through_emf,
     raise_troubled_cell,
 };
 use crate::state::FieldStore;
 use crate::substrate_seam::KernelSet;
 use std::time::{Duration, Instant};
 use symbi_fabric::{Fabric, Link, OpKind};
-use symbi_march::placement::{Operator, StagePlan};
+use symbi_march::placement::StagePlan;
 use symbi_xpu::{MemorySpace, with_device};
 
 /// one stage of a worker's tiles: each tile folds on its device under the run's stage hook, the
@@ -51,7 +51,7 @@ where
     pub(super) timing: &'a mut WorkerTiming,
     pub(super) stage_hook: &'a mut crate::decomp::TileStageHook<'h, D, DOF, M, Sc>,
     pub(super) args: StageArgs,
-    pub(super) plan: StagePlan,
+    marks: crate::tile_schedule::TileMarks,
     pub(super) n_cells: [usize; D],
     pub(super) ring_len: u64,
     pub(super) deadline: Duration,
@@ -61,11 +61,7 @@ where
     pub(super) injected: Option<[isize; D]>,
     /// a test fault rejects this stage
     pub(super) forced: bool,
-    prepared: Option<Vec<crate::stage::FluxAhead>>,
-    pub(super) run: &'a TileRun<D, DOF, M, Sc>,
-    /// tile by tile, the operator of this stage made with the tiles together that the tile's
-    /// stage resumes from: taken by the span that folds the tile through its mark
-    pub(super) made_apart: Vec<Option<crate::stage::MadeApart>>,
+
 }
 
 impl<const D: usize, const DOF: usize, M, Sc, K, T, L>
@@ -98,48 +94,13 @@ where
     }
 
     fn stage_plan(&self) -> StagePlan {
-        self.plan
+        self.marks.plan
     }
 
-    fn ahead_of_marks(&mut self) -> Result<(), WorkerError> {
-        if let StagePlan::Together(last) = self.plan {
-            self.made_apart =
-                self.run
-                    .issue(last, self.prepared.take(), self.stores, self.kernels, self.args, self.stage_hook);
-            assert_eq!(
-                self.made_apart.len(),
-                self.stores.len(),
-                "one completion per tile"
-            );
-        }
-        Ok(())
-    }
-
-    fn mark(&mut self, k: usize) -> Result<u64, WorkerError> {
-        use crate::stage::MadeApart;
-        let (store, kernel, args, dev, hook) = (
-            self.stores[k],
-            self.kernels[k],
-            self.args,
-            self.dev(k),
-            &mut *self.stage_hook,
-        );
-        with_device(dev, || {
-            let mut visit = |hp| hook(k, store, hp, args);
-            let StagePlan::Together(last) = self.plan else {
-                return Ok(fold_stage_through_mark(store, kernel, args, &mut visit));
-            };
-            let made = self.made_apart[k].take().expect("one completion per tile");
-            let completed = match &made {
-                MadeApart::Flux(_) => Operator::Flux,
-                MadeApart::Update(_) => Operator::Update,
-                MadeApart::Recovery(_) => Operator::Recovery,
-            };
-            assert_eq!(completed, last, "tile must resume at the planned handoff");
-            Ok(crate::stage::fold_stage_through_mark_from(
-                store, kernel, args, made, &mut visit,
-            ))
-        })
+    fn mark(&mut self, kk: usize) -> Result<u64, WorkerError> {
+        Ok(with_device(self.dev(kk), || {
+            self.marks.fold(kk, self.stores[kk], self.kernels[kk], self.args, self.stage_hook)
+        }))
     }
 
     fn mark_through_emf(&mut self, k: usize) -> Result<(), WorkerError> {
@@ -365,17 +326,17 @@ where
     let run = tile_run.get_or_insert_with(|| {
         TileRun::settle(stores, kernels, args.n_stages, rings.0, stage_hook.is_some(), exchange)
     });
-    let plan = run
-        .plan
-        .open(stores.iter().map(|store| store.stage_open_facts()));
+    let plan = run.batch.open(stores);
     let prepared = run.overlap.as_mut().and_then(|split| split.complete(stores, plan, args.stage));
     report.overlapped_flux_stages += u64::from(prepared.is_some());
     report.overlapped_edge_stages += u64::from(prepared.as_ref().is_some_and(|tiles| {
         tiles.first().is_some_and(|flux| flux.edges)
     }));
     let mut noop = |_: usize, _: &FieldStore<D, DOF, M, Sc>, _: crate::stage::HookPoint, _: StageArgs| {};
+    let stage_hook = stage_hook.unwrap_or(&mut noop);
+    let marks = run.batch.start(plan, prepared, stores, kernels, args, stage_hook);
     let mut level_stage = WorkerStage {
-        prepared,
+        marks,
         stores,
         kernels,
         tiles,
@@ -384,9 +345,8 @@ where
         transport,
         fabric,
         timing,
-        stage_hook: stage_hook.unwrap_or(&mut noop),
+        stage_hook,
         args,
-        plan,
         n_cells: rings.1,
         ring_len: rings.2,
         deadline: cfg.deadline,
@@ -394,11 +354,9 @@ where
         attempt,
         injected,
         forced: attempt == 0 && cfg.injection.reject_at.contains(&(iter, args.stage)),
-        run,
-        made_apart: Vec::new(),
     };
     let agreed = crate::collective_stage::collective_stage(&mut level_stage)?;
-    report.record_placement(run.plan.placement(), plan);
+    report.tile_work.record(run.batch.plan.placement(), plan);
     report.troubled_exchanges += u64::from(agreed.exchanged);
     report.neighbor_corrections += agreed.neighbor_corrections;
     report.rejections_raised += u64::from(agreed.raised);

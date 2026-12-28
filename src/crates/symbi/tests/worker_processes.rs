@@ -321,21 +321,21 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
     }
     if dye.is_some() {
         let together = std::env::var("SYMBI_TILE_SCHEDULE").unwrap() == "together";
-        assert_eq!(report.recovery_stages_together, if together { 2 * STEPS } else { 0 });
+        assert_eq!(report.tile_work.recovery, if together { 2 * STEPS } else { 0 });
         eprintln!("launches={}", symbi_exec::policy::report_dispatch_profile().0);
     }
     if let Some(expected) = env_u64("W_EXPECT_OVERLAP") {
         assert_eq!(report.overlapped_flux_stages, expected);
     }
     if let Some(prefix) = env_u64("W_EXPECT_PREFIX") {
-        let plan = report.tile_plan.expect("the worker reached a stage");
+        let plan = report.tile_work.plan.expect("the worker reached a stage");
         assert!(plan.facts.host);
         assert_eq!((plan.facts.tiles, plan.facts.pool_threads), (2, 2));
         assert_eq!([plan.flux, plan.update, plan.recovery], [prefix >= 1, prefix >= 2, prefix >= 3]);
         assert_eq!((report.steps, report.rejections), (STEPS, 1));
         // every accepted step ran both RK stages. the rejected predictor ran once.
         let stages = 2 * STEPS + 1;
-        let actual = [report.flux_stages_together, report.update_stages_together, report.recovery_stages_together];
+        let actual = [report.tile_work.flux, report.tile_work.update, report.tile_work.recovery];
         assert_eq!(actual, [1, 2, 3].map(|limit| if prefix >= limit { stages } else { 0 }));
     }
     let mut bytes = Vec::new();

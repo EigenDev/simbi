@@ -173,7 +173,7 @@ fn exchange_profile(launch: &WorkerLaunch, report: &WorkerReport) {
 
 fn schedule(launch: &WorkerLaunch, report: &WorkerReport) {
     // the schedule this worker chose for its tile-local operators and why, on request
-    if let (true, Some(plan)) = (std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1"), report.tile_plan) {
+    if let (true, Some(plan)) = (std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1"), report.tile_work.plan) {
         let line = format!(
             "SIMBI plan: worker={}/{} tiles={} pool_threads={} schedule={} phases={} stages={} updates={} recoveries={} reason: {}\n",
             launch.worker,
@@ -182,9 +182,9 @@ fn schedule(launch: &WorkerLaunch, report: &WorkerReport) {
             plan.facts.pool_threads,
             plan.name(),
             plan.phases(),
-            report.flux_stages_together,
-            report.update_stages_together,
-            report.recovery_stages_together,
+            report.tile_work.flux,
+            report.tile_work.update,
+            report.tile_work.recovery,
             plan.reason
         );
         let _ = std::io::stderr().write_all(line.as_bytes());

@@ -21,3 +21,7 @@ pub fn request() -> Request {
         Ok(other) => panic!("SYMBI_TILE_SCHEDULE is auto, order, flux, flux+update or together, got `{other}`"),
     })
 }
+
+mod batch;
+pub use batch::TileActivity;
+pub(crate) use batch::{TileBatch, TileMarks};
