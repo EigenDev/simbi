@@ -253,7 +253,7 @@ where
                 kernels.godunov_stage(sim, args.dt, args.a0, args.ac)
             }),
             PhaseKind::StageEmf => {
-                prof("stage_emf", || kernels.stage_emf(sim, args.dt, tag));
+                prof("stage_emf", || kernels.stage_emf(sim, args));
                 produced_edge_field();
             }
             PhaseKind::AxisEmf => {
@@ -277,7 +277,7 @@ where
                         panic!("the stage's curl is refused: {}", declined.reason());
                     }
                 }
-                prof("stage_curl", || kernels.stage_curl(sim, args.dt, tag))
+                prof("stage_curl", || kernels.stage_curl(sim, args))
             }
             PhaseKind::SourceApply => prof("source_apply", || {
                 kernels.source_apply(sim, args.ac * args.dt)
@@ -354,7 +354,14 @@ where
     }
 
     let troubled = match schedule.exit {
-        StageExit::Complete => return (StageOutcome::Accepted, 0),
+        StageExit::Complete => {
+            // every redo blends against the same previous integral. publish
+            // the accepted edges only after the last correction of the stage.
+            if magnetized && args.stage + 1 < args.n_stages {
+                kernels.save_stage_emf(sim);
+            }
+            return (StageOutcome::Accepted, 0);
+        }
         StageExit::Handoff => 0,
         StageExit::BeforeRecovery => {
             before_recovery(sim, kernels, args.stage, hook);

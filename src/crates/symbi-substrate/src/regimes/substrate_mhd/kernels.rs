@@ -565,6 +565,13 @@ where
     }
 
     fn validate_grid(&self, sim: &FieldStore<D, 3, Mem, Sc>, refined: bool) -> symbi_xpu::Result<()> {
+        if refined && sim.timestepping == symbi_sim::state::Timestepping::Rk3 {
+            return Err(symbi_xpu::XpuError {
+                operation: "configure time integration",
+                code: -1,
+                detail: symbi_sim::state::ConfigError::Rk3ConstrainedTransport.to_string(),
+            });
+        }
         if !self.transfers_energy(sim) {
             return Ok(());
         }
@@ -655,11 +662,14 @@ where
         ])
     }
 
-    fn stage_emf(&self, sim: &FieldStore<D, 3, Mem, Sc>, _dt: f64, stage: u8) {
-        crate::regimes::mhd_substrate::complete_stage_emf(sim, stage, self.resistivity);
+    fn stage_emf(&self, sim: &FieldStore<D, 3, Mem, Sc>, args: symbi_sim::stage::StageArgs) {
+        crate::regimes::mhd_substrate::complete_stage_emf(sim, args.ac, self.resistivity);
     }
-    fn stage_curl(&self, sim: &FieldStore<D, 3, Mem, Sc>, dt: f64, stage: u8) {
-        crate::regimes::mhd_substrate::curl_stage_emf(sim, R::SPEC.has_energy, dt, stage);
+    fn stage_curl(&self, sim: &FieldStore<D, 3, Mem, Sc>, args: symbi_sim::stage::StageArgs) {
+        crate::regimes::mhd_substrate::curl_stage_emf(sim, R::SPEC.has_energy, args);
+    }
+    fn save_stage_emf(&self, sim: &FieldStore<D, 3, Mem, Sc>) {
+        crate::regimes::mhd_substrate::save_stage_emf(sim);
     }
     fn derives_pole_faces(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> bool {
         crate::regimes::mhd_substrate::derives_pole_faces(sim)

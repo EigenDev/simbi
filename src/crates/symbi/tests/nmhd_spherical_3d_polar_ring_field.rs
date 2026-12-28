@@ -388,7 +388,7 @@ fn electromotive(sim: &Sim, k: &Kern) -> [Vec<([isize; 3], f64)>; 2] {
         k.flux(sim, d);
     }
     k.efield(sim);
-    k.stage_emf(sim, sim.dt, 0);
+    k.stage_emf(sim, symbi_sim::state::Timestepping::Euler.stage_args(0, sim.dt));
     let int = &sim.geom.interior;
     let radial = || -> Vec<([isize; 3], f64)> {
         // the radial edges, the corners of the (theta, phi) lattice included

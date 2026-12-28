@@ -223,21 +223,9 @@ where
         stage: u8,
         redo_update: &mut dyn FnMut(),
     ) -> symbi_sim::substrate_seam::FofcReport {
-        // every stage ends its constrained-transport update the same way, the RK2 predictor
-        // included: it curls the edge EMF into the faces from the anchor saved in `bface_n` and
-        // interpolates the cell field from them. the redo repeats that update on every stage,
-        // with the accepted EMF in the role the stage gives it:
-        //   forward Euler  B^{n+1} = B^n - dt curl(E)
-        //   RK2 predictor  B^*     = B^n - dt curl(E_1), and E_1 is saved as the history
-        //   RK2 corrector  B^{n+1} = B^n - dt/2 curl(E_1 + E_2)
-        // where an accepted EMF is the first-order one on an edge touching a flagged cell and
-        // the high-order one elsewhere. the saved high-order EMF of the corrector is already
-        // the time average, so the corrector's first-order branch is averaged with the accepted
-        // E_1 before the splice chooses between the two, and both branches carry half weights.
-        // the predictor saves again after its splice, so the history the corrector averages is
-        // the EMF the predictor faces were curled from. a redo that stopped at the gas update
-        // would leave the cell field flux-predicted over the whole grid, in cells no flag
-        // touched, and a tile that ran no pass would keep the interpolated one.
+        // the high-order edges already contain this stage's integral.
+        // blend the first-order edges with the same incoming history
+        // before choosing the accepted integral at each flagged edge.
         let has_energy = R::SPEC.has_energy;
         let rebuild_spliced_ct = || {
             use crate::regimes::mhd_substrate as ct;
@@ -269,9 +257,7 @@ where
             if self.transfers_energy(sim) {
                 ct::fofc_poynting_rebuild(sim, prefix, flag);
             }
-            if stage == 2 {
-                ct::average_with_predictor_emf(sim);
-            }
+            ct::accumulate_emf(sim, ac);
             ct::fofc_emf_splice(sim, flag);
             // every azimuthal copy of an edge on a coordinate axis is one physical segment: the
             // redo keeps the ring's reconciled accepted EMF, identical on every tile holding a
@@ -279,9 +265,6 @@ where
             {
                 let mhd = sim.fields.mhd.as_ref().expect("the MHD redo requires magnetic fields");
                 symbi_sim::axis_ring::restore_rings_from(sim, &mhd.efield_ho);
-            }
-            if stage == 1 {
-                ct::save_predictor_emf(sim);
             }
             // the redo curls again from the stage's anchor and keeps the pole faces the stage
             // derived from its high-order curl, identical on every tile holding a part of the

@@ -126,8 +126,8 @@ fn the_replayed_stage_reproduces_the_production_cell_and_its_negative_internal_e
     }
     kernels.efield(&s);
     kernels.godunov_stage(&s, DT, 0.0, 1.0);
-    kernels.stage_emf(&s, DT, 1);
-    kernels.stage_curl(&s, DT, 1);
+    kernels.stage_emf(&s, symbi_sim::state::Timestepping::Rk2.stage_args(0, DT));
+    kernels.stage_curl(&s, symbi_sim::state::Timestepping::Rk2.stage_args(0, DT));
     let m = s.fields.mhd.as_ref().expect("mhd");
     let cons = &s.fields.cons;
     let replayed = [

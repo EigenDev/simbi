@@ -164,7 +164,12 @@ pub(super) fn validate_config_checks(cfg: &Config) -> Result<(), String> {
     poynting::check_restart(cfg)?;
     let preflight_spec = regime_spec_for(&cfg.regime)?;
     cfg.timestepping
-        .validate_for(preflight_spec)
+        .validate_for(preflight_spec, symbi_sim::state::CtGrid {
+            dimensions: cfg.dims,
+            flat_cartesian: cfg.coord_system == "cartesian" && cfg.spacetime == "minkowski",
+            device: cfg!(feature = "gpu"),
+            refined: cfg.refinement_enabled || !cfg.refinement_regions.is_empty(),
+        })
         .map_err(|err| err.to_string())?;
     validate_solver(cfg, preflight_spec)?;
     // the cartesian constrained-transport curl reads one uniform width per axis; on a mapped axis

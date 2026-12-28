@@ -54,7 +54,7 @@ pub use magnetic::{
 pub use magnetic_slip::{MagneticSlipCellComplex, MagneticSlipWorkspace};
 pub use ownership::CompositeOwnership;
 pub use sampling::{FieldDecimation, FieldKind};
-pub use workspace::{RkWorkspace, RkWorkspaceGeneric, Timestepping};
+pub use workspace::{CtGrid, RkWorkspace, RkWorkspaceGeneric, Timestepping};
 
 /// all field storage for one partition. `NDIM` = grid dim, `DOF` = vector (momentum)
 /// component dim.

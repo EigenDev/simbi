@@ -441,7 +441,7 @@ macro_rules! arm_impl {
                 scan("efield");
                 k.godunov_stage(&s, dt, a0, ac);
                 scan("godunov_stage");
-                k.post_godunov(&s, dt, stage as u8 + 1);
+                k.post_godunov(&s, symbi_sim::state::Timestepping::Rk2.stage_args(stage, dt));
                 scan("post_godunov");
                 k.source_apply(&s, ac * dt);
                 scan("source_apply");

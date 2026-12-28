@@ -163,8 +163,7 @@ fn exit_fraction(count: usize, index: usize, exit: f64) -> f64 {
     if index + 1 == count { 1.0 } else { exit }
 }
 
-/// CT distinguishes Euler, predictor, corrector and interior stages.
-/// the interior tag lets the CT hook refuse unsupported schemes.
+/// diagnostics distinguish Euler, predictor, corrector and interior stages.
 pub fn stage_tag(ii: usize, n: usize) -> u8 {
     if n == 1 {
         0

@@ -115,6 +115,7 @@ fn oop_components(ncomp: usize, axes: &[usize]) -> Vec<Magnetic> {
 pub enum CellFieldStage {
     Euler,
     Rk2,
+    Blend,
 }
 
 impl CellFieldStage {
@@ -123,13 +124,13 @@ impl CellFieldStage {
         let stage = match self {
             Self::Euler => "euler",
             Self::Rk2 => "rk2",
+            Self::Blend => "blend",
         };
         format!("rmhd_bcell_godunov_{stage}{suffix}_{ndim}d")
     }
 
-    /// both stages take the induction flux divergence at the current
-    /// state. the SSP-RK2 corrector averages that Euler step with the
-    /// snapshot from the start of the step.
+    /// the step snapshot and the Euler result take the gas stage weights.
+    /// the trapezoidal row adds before scaling to preserve its rounding.
     pub fn trace(
         self,
         coords: Coords,
@@ -143,7 +144,7 @@ impl CellFieldStage {
             let oop = oop_components(ncomp, axes);
             let snapshot = match self {
                 Self::Euler => None,
-                Self::Rk2 => Some(
+                Self::Rk2 | Self::Blend => Some(
                     oop.iter()
                         .map(|&cc| cc.snapshot().read(cx))
                         .collect::<Vec<_>>(),
@@ -160,7 +161,16 @@ impl CellFieldStage {
                 }
             }
             let dt = cx.scalar("dt");
-            let corrector = snapshot.map(|start| (start, Gv::from_f64(0.5)));
+            let corrector = snapshot.map(|start| {
+                let weights = match self {
+                    Self::Blend => (cx.scalar("a0"), cx.scalar("ac")),
+                    _ => {
+                        let half = Gv::from_f64(0.5);
+                        (half, half)
+                    }
+                };
+                (start, weights)
+            });
             let divs = bcell_flux_divs_gv(cx, coords, spacetime, spacing, axes, &oop);
             oop.iter()
                 .enumerate()
@@ -168,7 +178,8 @@ impl CellFieldStage {
                     let euler = bc[ii] - dt * divs[ii];
                     let field = match &corrector {
                         None => euler,
-                        Some((start, half)) => *half * (start[ii] + euler),
+                        Some((start, (half, _))) if matches!(self, Self::Rk2) => *half * (start[ii] + euler),
+                        Some((start, (a0, ac))) => *a0 * start[ii] + *ac * euler,
                     };
                     cc.cell().replace(field)
                 })

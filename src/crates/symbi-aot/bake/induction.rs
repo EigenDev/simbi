@@ -22,7 +22,9 @@ pub(super) fn gen_rmhd_bcell_godunov(out_dir: &str, geom: &Geom) {
     }
     let suffix = format!("{}{}", mhd_geom_slug(geom), geom.spacetime_suffix());
     let ndim = geom.axes.len();
-    for stage in [CellFieldStage::Euler, CellFieldStage::Rk2] {
+    let blended = (ndim == 2 && geom.coords == Coords::Cartesian && geom.spacetime == super::Spacetime::Minkowski)
+        .then_some(CellFieldStage::Blend);
+    for stage in [CellFieldStage::Euler, CellFieldStage::Rk2].into_iter().chain(blended) {
         let name = stage.kernel_name(&suffix, ndim);
         let program = stage.trace(geom.coords, geom.spacetime, &geom.spacing, 3, &geom.axes);
         emit_gv(out_dir, &name, ndim as u8, &program);

@@ -70,6 +70,10 @@ enum Resistivity {
 }
 
 fn sim(mode: Resistivity) -> Sim {
+    with_scheme(mode, Timestepping::Rk2)
+}
+
+fn with_scheme(mode: Resistivity, scheme: Timestepping) -> Sim {
     let tau = std::f64::consts::TAU;
     let dx = 1.0 / N as f64;
     let s = Sim::build(NewtonianMhd, IdealGas { gamma: GAMMA }, Cartesian)
@@ -77,7 +81,7 @@ fn sim(mode: Resistivity) -> Sim {
         .spacing([dx; 3])
         .boundaries(Boundaries::uniform(BoundaryType::Periodic))
         .cfl(0.3)
-        .timestepping(Timestepping::Rk2)
+        .timestepping(scheme)
         .allocate()
         .expect("sim")
         .set_initial(|[x, y, z]| {
@@ -403,4 +407,79 @@ fn a_body_localized_resistivity_follows_the_same_contract() {
     assert_contract(Resistivity::Body, &[0], "body, correction in the predictor");
     assert_contract(Resistivity::Body, &[1], "body, correction in the corrector");
     assert_corrected_history(Resistivity::Body, "body, corrections in both stages");
+}
+
+// a twin takes a plain Euler step from each RK input. the independent
+// convex combination checks every face, including corrected faces.
+fn rk3_input(completed: usize, poison: bool) -> (Sim, Kern) {
+    let mut s = with_scheme(Resistivity::Uniform, Timestepping::Rk3);
+    let k = configure(&mut s, Resistivity::Uniform, ETA);
+    k.c2p(&s);
+    k.ghost_fill(&s);
+    k.snapshot_retry(&s);
+    k.snapshot(&s);
+    let plan = StepPlan::new(Timestepping::Rk3.stages(), StageStorage::Separate);
+    for stage in plan.stages(DT).take(completed) {
+        advance(&s, &k, stage.args, poison);
+    }
+    (s, k)
+}
+
+fn advance(s: &Sim, k: &Kern, args: StageArgs, poison: bool) {
+    let cell = std::array::from_fn(|dd| s.geom.interior.spaces[dd].lo + POISONED[dd] as isize);
+    let outcome = fold_stage(s, k, args, &mut |point| {
+        if poison && matches!(point, HookPoint::BeforeC2p) {
+            *s.fields.cons.nrg_field().unwrap().view_mut().at_mut(cell) = -1.0;
+        }
+    });
+    assert_eq!(outcome, symbi_sim::stage::StageOutcome::Accepted);
+    assert_eq!(*s.workspace.fofc_flag.view().at(cell) > 0.0, poison);
+}
+
+#[test]
+fn rk3_curls_the_accepted_emfs_from_step_entry_even_after_correction() {
+    let plan = StepPlan::new(Timestepping::Rk3.stages(), StageStorage::Separate);
+    for poison in [false, true] {
+        let (s, k) = rk3_input(0, poison);
+        let entry = faces(&s);
+        let mhd = s.fields.mhd.as_ref().unwrap();
+        let mut raw = Vec::new();
+        for (ii, (start, current)) in [(0., 1.), (0.75, 0.25), (1./3., 2./3.)].into_iter().enumerate() {
+            let (twin, tk) = rk3_input(ii, poison);
+            assert_eq!(faces(&s), faces(&twin));
+            advance(&twin, &tk, StageArgs::equilibrium_probe(DT), poison);
+            let euler_faces = faces(&twin);
+            let emf = edges(&twin.fields.mhd.as_ref().unwrap().efield.e);
+            if poison {
+                let (clean, ck) = rk3_input(ii, true);
+                advance(&clean, &ck, StageArgs::equilibrium_probe(DT), false);
+                assert!(max_diff(&emf, &edges(&clean.fields.mhd.as_ref().unwrap().efield.e)) > 1e-8);
+            }
+            raw.push(emf);
+            advance(&s, &k, plan.stage(ii, DT).args, poison);
+            let actual = faces(&s);
+            assert!(max_diff(&entry, &actual) > 1e-5);
+            for dd in 0..3 {
+                for (jj, &value) in actual[dd].iter().enumerate() {
+                    let expected = start * entry[dd][jj] + current * euler_faces[dd][jj];
+                    assert!((value - expected).abs() < 32. * f64::EPSILON, "stage {ii} direction {dd}");
+                }
+            }
+            let history = edges(&mhd.efield.e);
+            if ii < 2 {
+                assert_eq!(edges(&mhd.efield_n.e), history);
+            }
+            for (dd, field) in history.iter().enumerate() {
+                for (jj, &value) in field.iter().enumerate() {
+                    let instant = |ss: usize| raw[ss][dd][jj];
+                    let expected = match ii {
+                        0 => instant(0),
+                        1 => (instant(0) + instant(1)) / 4.,
+                        _ => (instant(0) + instant(1) + 4. * instant(2)) / 6.,
+                    };
+                    assert!((value - expected).abs() < 8. * f64::EPSILON);
+                }
+            }
+        }
+    }
 }

@@ -476,3 +476,30 @@ fn transverse_fields_use_their_own_flux_and_rk_snapshot() {
         }
     }
 }
+
+#[test]
+fn the_edge_and_cell_induction_kernels_use_the_same_stage_weight() {
+    for (a0, ac) in [(0.75, 0.25), (1. / 3., 2. / 3.)] {
+        let cell = KernelRun::new(CellFieldStage::Blend.trace(
+            Coords::Cartesian,
+            Spacetime::Minkowski,
+            &[Spacing::Uniform; 2],
+            3,
+            &[0, 1],
+        ))
+        .grid([5, 5])
+        .compute_window([0, 0], [4, 4])
+        .fields(&[("bc_2", 3.), ("bcn_2", 8.), ("bf_1_2", 0.)])
+        .field_with("bf_0_2", |cell| 4. * cell[0] as f64)
+        .scalars(&[("dt", 0.125), ("dx_0", 0.5), ("dx_1", 0.5), ("a0", a0), ("ac", ac)])
+        .run();
+        // the stage-entry value is 3, the Euler result is 2.
+        assert_eq!(cell.values("bc_2_new")[0], a0 * 8. + ac * 2.);
+        let edge = KernelRun::new(symbi_discretize::rmhd_average_efield_gv())
+            .grid([5, 5])
+            .fields(&[("e", 3.), ("e_n", -1.)])
+            .scalars(&[("ac", ac)])
+            .run();
+        assert_eq!(edge.values("e_new"), &[ac * 2.; 25]);
+    }
+}

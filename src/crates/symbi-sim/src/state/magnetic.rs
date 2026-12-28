@@ -217,10 +217,7 @@ pub struct MhdStaggeredFields<
     /// D=DOF this is the fully interpolated B.
     pub bcell: BcellFields<D, DOF, M, Sc>,
 
-    /// RK2 snapshot of bcell at the start of a step (bcell^n). the godunov
-    /// flux-evolves bcell as a conserved component (the gas scale/add steps
-    /// include B); the RK2 combine needs bcell^n. the flux-predicted bcell is
-    /// the b_old the magnetic-energy correction reads before CT overwrites bcell.
+    /// step-entry cell field for the Shu-Osher blend of transverse components.
     pub bcell_n: BcellFields<D, DOF, M, Sc>,
 
     /// FOFC: the stage-input cell B (snapshot in `snapshot_stage`, alongside `u_stage`). the
@@ -235,11 +232,8 @@ pub struct MhdStaggeredFields<
     /// only used in 2D/3D.
     pub bface: BfaceFields<D, M, Sc>,
 
-    /// FOFC: snapshot of `bface` taken in `post_godunov` immediately ahead of the corrector/euler
-    /// curl (bface still holds its step-start value there, so this is `bface^n`). the CT redo
-    /// restores `bface <- bface_n` and re-applies the curl from the spliced edge EMF (HO off the
-    /// fallback region, FO on it), so the curl is applied exactly once. used in 2D/3D, and touched
-    /// on a firing substage.
+    /// step-entry faces saved before the first curl. each later stage and
+    /// each first-order redo curls its complete edge integral from this anchor.
     pub bface_n: BfaceFields<D, M, Sc>,
 
     /// the face field a stage's flux sweep reads as its normal B, transverse ghosts included,
@@ -249,7 +243,7 @@ pub struct MhdStaggeredFields<
     /// high-order sweep read; by then the live interior faces hold the stage's curled values
     /// while their transverse ghosts still hold the stage-entry ones. a flux input only:
     /// `bface_n` remains the base the constrained-transport update integrates from, which at
-    /// the RK2 corrector is the step-entry field and differs from this stage-entry one.
+    /// each blending stage holds the step-entry faces.
     /// written every stage, with no alias to another buffer.
     pub bface_stage: BfaceFields<D, M, Sc>,
 
@@ -257,7 +251,7 @@ pub struct MhdStaggeredFields<
     /// transient — recomputed each stage from fluxes and prims.
     pub efield: EfieldFields<D, M, Sc>,
 
-    /// saved E from RK2 stage 1 (for time-averaging).
+    /// accepted edge integral of the preceding stage in units of the step duration.
     pub efield_n: EfieldFields<D, M, Sc>,
 
     /// FOFC: save of the high-order edge EMF (`= efield` at FOFC entry). the CT redo splices the
@@ -339,7 +333,7 @@ impl<const D: usize, const DOF: usize, M: MemoryStorage, Sc: Scalar + OrderedNum
         let bcell = BcellFields {
             b: array_field_zeros::<D, DOF, M, Cell, Sc>(allocated)?,
         };
-        // RK2 snapshot of bcell (same domain).
+        // step-entry snapshot of bcell (same domain).
         let bcell_n = BcellFields {
             b: array_field_zeros::<D, DOF, M, Cell, Sc>(allocated)?,
         };

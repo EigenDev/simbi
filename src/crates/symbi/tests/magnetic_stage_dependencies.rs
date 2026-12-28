@@ -310,7 +310,7 @@ fn through_emf(store: &Store, k: &Kern, dt: f64) {
     }
     k.efield(store);
     k.godunov_stage(store, dt, 0.0, 1.0);
-    k.stage_emf(store, dt, 0);
+    k.stage_emf(store, symbi_sim::state::Timestepping::Euler.stage_args(0, dt));
 }
 
 /// the unnormalized discrete magnetic flux out of every interior cell with the CT face weights
@@ -397,7 +397,7 @@ fn a_tile_sharing_a_polar_ring_curls_the_field_reconciled_across_the_tiles() {
     through_emf(&single, &k, dt);
     assert!(holds_whole_rings(&single));
     reconcile_whole_rings::<3, 3, HostMemory, f64>(&single);
-    k.stage_curl(&single, dt, 0);
+    k.stage_curl(&single, symbi_sim::state::Timestepping::Euler.stage_args(0, dt));
 
     // what each tile declares and what the decision says of it before and after the reconciliation
     let tiles = split_shell(dt);
@@ -431,7 +431,7 @@ fn a_tile_sharing_a_polar_ring_curls_the_field_reconciled_across_the_tiles() {
 
     // the curl taken before the reconciliation changes a pole cell's flux
     for (sim, k) in &tiles {
-        k.stage_curl(sim, dt, 0);
+        k.stage_curl(sim, symbi_sim::state::Timestepping::Euler.stage_args(0, dt));
     }
     let leak = tiles.iter().zip(&before).map(|((sim, _), was)| pole_change(was, &cell_flux(sim))).fold(0.0, f64::max);
     assert!(leak > 1.0e-9 * scale, "the unreconciled curl left the pole flux within {leak:e} of a scale {scale:e}; the fixture exercises no ring");
@@ -442,7 +442,7 @@ fn a_tile_sharing_a_polar_ring_curls_the_field_reconciled_across_the_tiles() {
     let stores: Vec<&Store> = tiles.iter().map(|(sim, _)| -> &Store { sim }).collect();
     reconcile_across(&stores);
     for (sim, k) in &tiles {
-        k.stage_curl(sim, dt, 0);
+        k.stage_curl(sim, symbi_sim::state::Timestepping::Euler.stage_args(0, dt));
     }
     derive_pole_faces_across(&stores);
     let kept = tiles.iter().zip(&before).map(|((sim, _), was)| pole_change(was, &cell_flux(sim))).fold(0.0, f64::max);

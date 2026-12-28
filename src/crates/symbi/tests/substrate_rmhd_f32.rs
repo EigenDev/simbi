@@ -107,7 +107,7 @@ fn substrate_rmhd_f32_smoke() {
     assert_finite(&sim.fields.cons.den, &interior, "godunov den");
     assert_finite(cnrg, &interior, "godunov nrg");
 
-    sub.post_godunov(&sim, dt, 0);
+    sub.post_godunov(&sim, symbi_sim::state::Timestepping::Euler.stage_args(0, dt));
     let mhd = sim.fields.mhd.as_ref().unwrap();
     assert_finite(&mhd.bcell[0], &interior, "ct bcell0");
     assert_finite(&mhd.bcell[1], &interior, "ct bcell1");

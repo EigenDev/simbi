@@ -7,8 +7,8 @@
 // the regime supplies the flux solver, recovery, and wave-speed estimate.
 //
 // usage:
-//   mhd_substrate::complete_stage_emf(sim, stage, eta);
-//   mhd_substrate::curl_stage_emf(sim, has_energy, dt, stage);
+//   mhd_substrate::complete_stage_emf(sim, args.ac, eta);
+//   mhd_substrate::curl_stage_emf(sim, has_energy, args);
 // =============================================================================
 
 mod correction;
@@ -39,7 +39,7 @@ pub(crate) use ghost::{flag_ghost_fill, ghost_fill};
 pub use ghost::{wrap_periodic_conserved_ghosts, wrap_periodic_corner_ghosts};
 pub use predictor::predictor_emf_kernels;
 pub(crate) use predictor::{
-    average_with_predictor_emf, complete_stage_emf, curl_stage_emf, save_predictor_emf,
+    accumulate_emf, complete_stage_emf, curl_stage_emf, save_stage_emf,
 };
 pub use resistive::{
     apply_resistive_emf, apply_resistive_emf_on, body_resistive_emf, body_resistive_emf_on,

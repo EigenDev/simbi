@@ -109,10 +109,11 @@ the staggered face fields. [Cell field](src/gv/ct_emf/cell_field.rs) contains
 the face-to-cell interpolation and the RMHD energy transfer builder.
 
 [CellFieldStage](src/gv/godunov/induction.rs) evolves the magnetic
-components perpendicular to the grid. Choose `CellFieldStage::Euler`
-or `CellFieldStage::Rk2`, then call
-`trace(coords, spacetime, spacing, ncomp, axes)`. The axis map gives
-the grid dimension. Only the corrector reads the magnetic snapshot.
+components perpendicular to the grid. Call
+`trace(coords, spacetime, spacing, ncomp, axes)` on the selected stage.
+`Euler` reads the live field. `Rk2` averages the Euler result with the
+step snapshot. `Blend` uses the gas coefficients `a0` and `ac` for the
+two later SSP-RK3 stages. The axis map gives the grid dimension.
 
 ## Notes
 

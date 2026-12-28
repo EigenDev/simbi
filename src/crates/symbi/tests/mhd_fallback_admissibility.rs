@@ -50,13 +50,17 @@ const DT_LARGE: f64 = 2.0 * DT_REFERENCE;
 type Sim = SimStateGeneric<NewtonianMhd, 2, 3, Cartesian, IdealGas<f64>, CpuSpace, HostMemory>;
 
 fn build() -> Sim {
+    build_with(Timestepping::Rk2)
+}
+
+fn build_with(scheme: Timestepping) -> Sim {
     let h = 1.0 / N as f64;
     let sim = Sim::build(NewtonianMhd, IdealGas { gamma: GAMMA }, Cartesian)
         .cells([N, N])
         .spacing([h, h])
         .boundaries(Boundaries([[BoundaryType::Periodic; 2], [BoundaryType::Periodic; 2]]))
         .cfl(0.3)
-        .timestepping(Timestepping::Rk2)
+        .timestepping(scheme)
         .allocate()
         .expect("sim")
         .set_initial(|[x, y]| {
@@ -175,4 +179,32 @@ fn a_rejected_step_replays_from_its_entry_and_matches_a_clean_run_at_the_accepte
         state_bits(&retried) == state_bits(&clean),
         "the replay differs from a clean step at dt = {accepted:.6e}: the rejected attempt leaked into the replay"
     );
+}
+
+#[test]
+fn rk3_restarts_the_edge_history_after_rejection_at_any_stage() {
+    let dt = DT_REFERENCE / 16.0;
+    let run = |reject: Option<usize>| {
+        let mut sim = build_with(Timestepping::Rk3);
+        let kernels = sim.substrate();
+        let before = state_bits(&sim);
+        if let Some(stage) = reject {
+            sim.workspace.unrecoverable_once.lock().unwrap().push((0, stage, [7, 9], false));
+        }
+        step_once(&mut sim, &kernels, if reject.is_some() { 2.0 * dt } else { dt });
+        assert_eq!(sim.dt, dt);
+        let expected = reject.map(|stage| (0, stage, [7, 9], true));
+        assert_eq!(&*sim.workspace.unrecoverable_once.lock().unwrap(), expected.as_slice());
+        let mut state = state_bits(&sim);
+        assert_ne!(state.last(), before.last(), "the transverse faces stayed fixed");
+        let mhd = sim.fields.mhd.as_ref().unwrap();
+        for field in [&mhd.efield[0], &mhd.efield_n[0]] {
+            state.push(bits(field, field.domain()));
+        }
+        state
+    };
+    let clean = run(None);
+    for stage in 0..3 {
+        assert!(run(Some(stage)) == clean, "stage {stage} leaked rejected values");
+    }
 }

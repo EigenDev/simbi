@@ -100,7 +100,7 @@ macro_rules! suite {
                 k.efield(sim);
                 k.snapshot(sim);
                 k.godunov_stage(sim, DT, 0.0, 1.0);
-                k.post_godunov(sim, DT, 0);
+                k.post_godunov(sim, symbi_sim::state::Timestepping::Euler.stage_args(0, DT));
             }
 
             /// the arrays the mirror relates over columns 2..N-2, each with its parity: cell

@@ -194,11 +194,11 @@ fn a_stage_curled_from_the_unreconciled_ring_changes_the_pole_cells_flux() {
             }
             k.efield(&sim);
             k.godunov_stage(&sim, dt, 0.0, 1.0);
-            k.stage_emf(&sim, dt, 0);
+            k.stage_emf(&sim, symbi_sim::state::Timestepping::Euler.stage_args(0, dt));
             if reconcile {
                 symbi_sim::axis_ring::reconcile_whole_rings(&sim);
             }
-            k.stage_curl(&sim, dt, 0);
+            k.stage_curl(&sim, symbi_sim::state::Timestepping::Euler.stage_args(0, dt));
             let last = (N[1] - 1) as isize;
             (largest_change(&before, &cell_flux(&sim), |j| j == 0 || j == last), scale)
         };

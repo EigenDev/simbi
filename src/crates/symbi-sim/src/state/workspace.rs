@@ -24,13 +24,44 @@ pub enum Timestepping {
     Rk3,
 }
 
-impl Timestepping {
-    /// CT stores one predictor EMF and curls its trapezoidal average on the RK2 corrector.
-    pub fn validate_for(self, regime: &symbi_hydro::RegimeSpec) -> Result<(), super::ConfigError> {
-        match self {
-            Self::Rk3 if regime.is_mhd => Err(super::ConfigError::Rk3ConstrainedTransport),
-            Self::Euler | Self::Rk2 | Self::Rk3 => Ok(()),
+/// grid properties that determine the available CT integrators.
+#[derive(Clone, Copy)]
+pub struct CtGrid {
+    pub dimensions: usize,
+    pub flat_cartesian: bool,
+    pub device: bool,
+    pub refined: bool,
+}
+
+impl CtGrid {
+    pub(crate) fn of<const D: usize, Sc: Scalar, Mem: symbi_xpu::MemorySpace>(
+        metric: &impl symbi_geometry::Metric<Sc, D>,
+    ) -> Self {
+        Self {
+            dimensions: D,
+            flat_cartesian: metric.geometry() == symbi_geometry::Geometry::Cartesian
+                && metric.spacetime() == symbi_geometry::Spacetime::Minkowski,
+            device: Mem::IS_DEVICE_ACCESSIBLE,
+            refined: false,
         }
+    }
+}
+
+impl Timestepping {
+    pub fn validate_for(self, regime: &symbi_hydro::RegimeSpec, grid: CtGrid) -> Result<(), super::ConfigError> {
+        if self == Self::Rk3 && regime.is_mhd
+            && (regime.is_relativistic || !matches!(grid.dimensions, 2 | 3)
+                || !grid.flat_cartesian || grid.device || grid.refined)
+        {
+            return Err(super::ConfigError::Rk3ConstrainedTransport);
+        }
+        Ok(())
+    }
+
+    /// a standalone stage using explicit step and stage snapshots.
+    pub fn stage_args(self, index: usize, dt: f64) -> crate::stage::StageArgs {
+        use crate::driver::{StageStorage, StepPlan};
+        StepPlan::new(self.stages(), StageStorage::Separate).stage(index, dt).args
     }
 
     /// the explicit SSP scheme as Shu-Osher convex coefficients: one `(a0, ac)` row per stage,

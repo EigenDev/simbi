@@ -367,13 +367,14 @@ where
     /// rejected attempt's primitives.
     fn restore_step(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>) {}
 
-    /// the stage's complete edge EMF, the ideal EMF of its sweep plus every non-ideal and
-    /// time-averaging contribution, ready for the curl (constrained transport). default: no-op.
-    fn stage_emf(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>, _dt: f64, _stage: u8) {}
+    /// fold the instantaneous edge field into the step's EMF integral.
+    fn stage_emf(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>, _args: crate::stage::StageArgs) {}
 
-    /// the stage's constrained-transport update from its complete edge EMF: the predictor
-    /// history save, the curl into the faces and the face-to-cell field. default: no-op.
-    fn stage_curl(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>, _dt: f64, _stage: u8) {}
+    /// curl the reconciled integral from step entry and interpolate the cell field.
+    fn stage_curl(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>, _args: crate::stage::StageArgs) {}
+
+    /// retain the accepted integral for the next stage, including any corrected edges.
+    fn save_stage_emf(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>) {}
 
     /// whether the set derives the zero-area faces on a spherical pole from the ring of cells
     /// beside it (`axis_ring::derive_whole_pole_faces`). a store holding its rings whole derives
@@ -406,10 +407,13 @@ where
 
     /// the whole post-godunov update of one store holding every copy of its axis rings: the
     /// complete EMF, the shared axis edges reconciled, then the curl.
-    fn post_godunov(&self, store: &FieldStore<NDIM, DOF, Mem, Sc>, dt: f64, stage: u8) {
-        self.stage_emf(store, dt, stage);
+    fn post_godunov(&self, store: &FieldStore<NDIM, DOF, Mem, Sc>, args: crate::stage::StageArgs) {
+        self.stage_emf(store, args);
         self.axis_emf(store);
-        self.stage_curl(store, dt, stage);
+        self.stage_curl(store, args);
+        if args.stage + 1 < args.n_stages {
+            self.save_stage_emf(store);
+        }
     }
 
     /// electric field computation (MHD). default: no-op.

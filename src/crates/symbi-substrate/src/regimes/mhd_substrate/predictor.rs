@@ -1,10 +1,12 @@
 // =============================================================================
 // predictor.rs
 //
-// combine predictor and corrector edge fields for the constrained transport update.
+// accumulate accepted edge fields with the gas stage weights. the curl
+// always starts from the step-entry faces.
 //
 // usage:
-//   save_predictor_emf(sim);
+//   complete_stage_emf(sim, args.ac, eta);
+//   curl_stage_emf(sim, has_energy, args);
 // =============================================================================
 
 use super::stage::{fused_avg_buffers, fused_save_buffers};
@@ -20,11 +22,7 @@ use symbi_grid::Field;
 use symbi_sim::state::FieldStore;
 use symbi_xpu::MemorySpace;
 
-/// the device kernels that save and time-average the RK2 predictor edge EMF on a grid with grid
-/// axes `axes`, as (save, average); none on a grid with no constrained-transport edge (1.5D, where
-/// the out-of-plane field rides the induction flux and the in-plane field holds its initial value).
-/// the save and the average act edge by edge, so on an empty edge set both are the identity, the
-/// same empty fold the host branch runs
+/// pointwise edge history kernels for the active edges of this grid.
 pub fn predictor_emf_kernels<const D: usize>(axes: &[usize]) -> Option<(String, String)> {
     if ct_edges::<D>(axes).is_empty() {
         return None;
@@ -35,11 +33,8 @@ pub fn predictor_emf_kernels<const D: usize>(axes: &[usize]) -> Option<(String, 
     ))
 }
 
-/// the accepted predictor EMF: `efield_n <- efield`, the first term of the RK2 average
-/// `B^{n+1} = B^n - dt/2 curl(E_1 + E_2)`. it must be the EMF the predictor faces were curled
-/// from, so the predictor's redo saves again after it splices. device uses the pointwise copy
-/// kernel, host the fused memcpy; both loop the complex's edges.
-pub(crate) fn save_predictor_emf<const D: usize, const DOF: usize, Mem, Sc>(
+/// copy the accepted integral to the history read by the following stage.
+pub(crate) fn save_stage_emf<const D: usize, const DOF: usize, Mem, Sc>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
 ) where
     Mem: MemorySpace + Sync,
@@ -47,10 +42,10 @@ pub(crate) fn save_predictor_emf<const D: usize, const DOF: usize, Mem, Sc>(
 {
     let mhd = sim.fields.mhd.as_ref().expect("MHD requires mhd fields");
     let edges = ct_edges::<D>(&sim.geom.axes);
-    let Some((sname, _)) = predictor_emf_kernels::<D>(&sim.geom.axes) else {
-        return;
-    };
     if Mem::IS_DEVICE_ACCESSIBLE {
+        let Some((sname, _)) = predictor_emf_kernels::<D>(&sim.geom.axes) else {
+            return;
+        };
         let launch = resolve_baked::<Sc, Mem>(&sname);
         for e in &edges {
             let (l, ext, _) = field_layout(&mhd.efield[e.slot]);
@@ -83,20 +78,25 @@ pub(crate) fn save_predictor_emf<const D: usize, const DOF: usize, Mem, Sc>(
     }
 }
 
-/// the RK2 time average on every edge: `efield <- 1/2 (efield + efield_n)`, the corrector-stage
-/// EMF with the accepted predictor EMF. applied once to whichever stage EMF `efield` holds.
-pub(crate) fn average_with_predictor_emf<const D: usize, const DOF: usize, Mem, Sc>(
+/// for B_i = B_n - dt curl(W_i), the Shu-Osher update gives
+/// W_i = ac_i (E_i + W_prev). the first row starts a fresh history.
+pub(crate) fn accumulate_emf<const D: usize, const DOF: usize, Mem, Sc>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
+    ac: f64,
 ) where
     Mem: MemorySpace + Sync,
     Sc: Scalar + OrderedNumeric,
 {
+    if ac == 1.0 {
+        return;
+    }
     let mhd = sim.fields.mhd.as_ref().expect("MHD requires mhd fields");
     let edges = ct_edges::<D>(&sim.geom.axes);
-    let Some((_, aname)) = predictor_emf_kernels::<D>(&sim.geom.axes) else {
-        return;
-    };
+    let weight = Sc::from_f64(ac);
     if Mem::IS_DEVICE_ACCESSIBLE {
+        let Some((_, aname)) = predictor_emf_kernels::<D>(&sim.geom.axes) else {
+            return;
+        };
         let launch = resolve_baked::<Sc, Mem>(&aname);
         for e in &edges {
             let (l, ext, _) = field_layout(&mhd.efield[e.slot]);
@@ -116,7 +116,7 @@ pub(crate) fn average_with_predictor_emf<const D: usize, const DOF: usize, Mem, 
                 grid: &ext,
                 dom_lo: &l,
                 ints: &[],
-                scalars: &[],
+                scalars: &[weight],
             };
             launch(inv);
         }
@@ -125,23 +125,14 @@ pub(crate) fn average_with_predictor_emf<const D: usize, const DOF: usize, Mem, 
             .iter()
             .map(|e| (&mhd.efield[e.slot], &mhd.efield_n[e.slot]))
             .collect();
-        fused_avg_buffers(&pairs);
+        fused_avg_buffers(&pairs, weight);
     }
 }
 
-/// the stage's complete edge EMF: the ideal EMF of its sweep plus the ohmic `eta * J` and the
-/// body-localized `eta * chi * J`, the current taken from the live faces, which hold the stage
-/// input here (B^n in the predictor and the forward-Euler stage, B* in the corrector); the RK2
-/// corrector then time-averages it with the saved predictor EMF. `eta * J` carries the resistive
-/// diffusion `eta * lap(B)` through the same curl, div-B-clean; chart routing (cartesian
-/// 2.5D/3D, cyl r-z/r-phi, sph r-theta, 3D sph/cyl) lives in apply_resistive_emf, which refuses
-/// any chart without an adjoint-verified resistive curl. ohmic heating is automatic and
-/// energy-conserving: nrg is the total energy, and `bcell_from_bface` reconciles it with the
-/// resistively-decayed B, so the dissipated 1/2 B^2 becomes internal energy to machine precision.
-/// the edges on a coordinate axis are reconciled between this and `curl_stage_emf`.
+/// the ideal and resistive contributions use the same stage-entry faces.
 pub(crate) fn complete_stage_emf<const D: usize, const DOF: usize, Mem, Sc>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
-    stage: u8,
+    ac: f64,
     eta: f64,
 ) where
     Mem: MemorySpace + Sync,
@@ -151,39 +142,26 @@ pub(crate) fn complete_stage_emf<const D: usize, const DOF: usize, Mem, Sc>(
         apply_resistive_emf::<D, DOF, Mem, Sc>(sim, eta);
     }
     body_resistive_emf::<D, DOF, Mem, Sc>(sim);
-    if stage == 2 {
-        average_with_predictor_emf(sim);
-    }
+    accumulate_emf(sim, ac);
 }
 
-/// the CT update from the stage's complete (reconciled) edge EMF, one code path for every D,
-/// driven by the `StaggerComplex` table:
-///   RK2 predictor  save the EMF as the history, anchor B^n in bface_n (also the FOFC anchor),
-///                  curl to B* = B^n - dt curl(E^n); the corrector's godunov then evaluates
-///                  E* = E(B*), so the averaged EMF is a true midpoint
-///   RK2 corrector  restore the anchor B^n the predictor saved, curl the averaged EMF once from it
-///   forward Euler  anchor B^n in bface_n (the FOFC redo anchor), curl directly
-/// derive the pole faces and interpolate the cell field from the updated faces.
+/// save the anchor once per attempt, then restore it for each later curl.
 pub(crate) fn curl_stage_emf<const D: usize, const DOF: usize, Mem, Sc>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
     has_energy: bool,
-    dt: f64,
-    stage: u8,
+    args: symbi_sim::stage::StageArgs,
 ) where
     Mem: MemorySpace + Sync,
     Sc: Scalar + OrderedNumeric,
 {
     let mhd = sim.fields.mhd.as_ref().expect("MHD requires mhd fields");
-    if stage == 1 {
-        save_predictor_emf(sim);
-    }
-    let pairs: Vec<(&Field<Sc, D, Mem>, &Field<Sc, D, Mem>)> = if stage == 2 {
+    let pairs: Vec<(&Field<Sc, D, Mem>, &Field<Sc, D, Mem>)> = if args.stage > 0 {
         (0..D).map(|d| (&mhd.bface_n[d], &mhd.bface[d])).collect()
     } else {
         (0..D).map(|d| (&mhd.bface[d], &mhd.bface_n[d])).collect()
     };
     fofc_copy_fields(&pairs);
-    ct_curl::<D, DOF, Mem, Sc>(sim, dt);
+    ct_curl::<D, DOF, Mem, Sc>(sim, args.dt);
     derive_pole_faces(sim);
     bcell_from_bface::<D, DOF, Mem, Sc>(sim, has_energy);
 }

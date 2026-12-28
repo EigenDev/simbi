@@ -274,7 +274,8 @@ where
                 value: self.cfl,
             });
         }
-        self.timestepping.validate_for(R::SPEC)?;
+        self.timestepping
+            .validate_for(R::SPEC, super::CtGrid::of::<D, Sc, Mem>(&self.metric))?;
         let sim = SimStateGeneric::new(
             self.regime,
             self.eos,
@@ -546,7 +547,7 @@ pub enum ConfigError {
     MissingSpacing,
     /// a grid scalar (cells / spacing / cfl) was non-positive.
     NonPositive { field: &'static str, value: f64 },
-    /// the magnetic stage history supports forward Euler and SSP-RK2.
+    /// the requested magnetic grid lies outside the SSP-RK3 domain.
     Rk3ConstrainedTransport,
     /// the requested Riemann solver is invalid for the regime family (see [`crate::substrate_seam::Solver::valid_for`]).
     SolverRegimeMismatch {
@@ -571,7 +572,7 @@ impl std::fmt::Display for ConfigError {
                 write!(f, "config: {field} must be positive (got {value:e})")
             }
             ConfigError::Rk3ConstrainedTransport => f.write_str(
-                "config: MHD constrained transport supports Euler and RK2. RK3 is unsupported.",
+                "config: MHD constrained transport supports Euler and RK2. RK3 requires unrefined 2D or 3D Cartesian Newtonian MHD on CPU.",
             ),
             ConfigError::SolverRegimeMismatch { solver, regime } => {
                 write!(
@@ -589,6 +590,7 @@ impl std::error::Error for ConfigError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::CtGrid;
     use symbi_geometry::Cartesian;
     use symbi_hydro::{Newtonian, Rmhd, eos::IdealGas};
     use symbi_xpu::{CpuSpace, HostMemory};
@@ -619,16 +621,25 @@ mod tests {
             ISO_MHD_SPEC, ISO_NEWTONIAN_SPEC, NEWTONIAN_MHD_SPEC, NEWTONIAN_SPEC, RHD_SPEC, RMHD_SPEC,
         };
 
+        let grid = CtGrid::of::<2, f64, HostMemory>(&Cartesian);
         for regime in [&NEWTONIAN_MHD_SPEC, &ISO_MHD_SPEC, &RMHD_SPEC] {
-            assert!(Timestepping::Euler.validate_for(regime).is_ok());
-            assert!(Timestepping::Rk2.validate_for(regime).is_ok());
-            assert!(matches!(
-                Timestepping::Rk3.validate_for(regime),
-                Err(ConfigError::Rk3ConstrainedTransport)
-            ));
+            assert!(Timestepping::Euler.validate_for(regime, grid).is_ok());
+            assert!(Timestepping::Rk2.validate_for(regime, grid).is_ok());
+            assert_eq!(Timestepping::Rk3.validate_for(regime, grid).is_ok(), !regime.is_relativistic);
+            for outside in [
+                CtGrid { dimensions: 1, ..grid },
+                CtGrid { flat_cartesian: false, ..grid },
+                CtGrid { device: true, ..grid },
+                CtGrid { refined: true, ..grid },
+            ] {
+                assert!(matches!(
+                    Timestepping::Rk3.validate_for(regime, outside),
+                    Err(ConfigError::Rk3ConstrainedTransport)
+                ));
+            }
         }
         for regime in [&NEWTONIAN_SPEC, &ISO_NEWTONIAN_SPEC, &RHD_SPEC] {
-            assert!(Timestepping::Rk3.validate_for(regime).is_ok());
+            assert!(Timestepping::Rk3.validate_for(regime, grid).is_ok());
         }
     }
 

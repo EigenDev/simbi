@@ -56,11 +56,12 @@ pub(super) fn fused_save_buffers<const D: usize, Sc, Mem>(
 #[inline]
 pub(super) fn fused_avg_buffers<const D: usize, Sc, Mem>(
     pairs: &[(&Field<Sc, D, Mem>, &Field<Sc, D, Mem>)],
+    weight: Sc,
 ) where
     Sc: Scalar + OrderedNumeric,
     Mem: MemorySpace,
 {
-    let half = Sc::from_f64(0.5);
+    assert!(Mem::IS_HOST_RESIDENT && !Mem::IS_DEVICE_ACCESSIBLE);
     for (e_field, en_field) in pairs {
         let n = e_field.view().len();
         debug_assert_eq!(
@@ -72,7 +73,7 @@ pub(super) fn fused_avg_buffers<const D: usize, Sc, Mem>(
             let e = std::slice::from_raw_parts_mut(e_field.as_mut_ptr(), n);
             let en = std::slice::from_raw_parts(en_field.as_ptr(), n);
             for (e_ref, &en_val) in e.iter_mut().zip(en.iter()) {
-                *e_ref = half * (*e_ref + en_val);
+                *e_ref = weight * (*e_ref + en_val);
             }
         }
     }
@@ -305,15 +306,9 @@ fn godunov_stage_impl<const D: usize, const DOF: usize, Mem, Sc>(
             ),
         }
     };
-    const EPS: f64 = 1e-12;
-    let is_euler = a0.abs() < EPS && (ac - 1.0).abs() < EPS;
-    let is_rk2 = (a0 - 0.5).abs() < EPS && (ac - 0.5).abs() < EPS;
-    // constrained transport supports only forward-Euler (0,1) and SSP-RK2 (1/2,1/2) stages (the CT
-    // curl time-averages the rk2 EMF; SSP-RK3 + CT is unimplemented). reject anything else up front.
     assert!(
-        is_euler || is_rk2,
-        "MHD constrained transport supports only forward-Euler (0,1) and SSP-RK2 (1/2,1/2) stages; \
-         got (a0,ac)=({a0},{ac})."
+        sim.timestepping.stages().contains(&(a0, ac)),
+        "MHD stage ({a0}, {ac}) outside the configured Shu-Osher table"
     );
 
     // the gas conserved update (D/S_k/tau or D/S_k) via the runtime-coefficient stage kernel, bound
@@ -354,10 +349,10 @@ fn godunov_stage_impl<const D: usize, const DOF: usize, Mem, Sc>(
     // remaining cell component uses the induction-flux predictor.
     if D < DOF {
         use symbi_discretize::CellFieldStage;
-        let stage = if is_euler {
-            CellFieldStage::Euler
-        } else {
-            CellFieldStage::Rk2
+        let stage = match (a0, ac) {
+            (0.0, 1.0) => CellFieldStage::Euler,
+            (0.5, 0.5) => CellFieldStage::Rk2,
+            _ => CellFieldStage::Blend,
         };
         let bname = stage.kernel_name(&suffix, D);
         let bscalars = scalars_for(&bname, &scalar);

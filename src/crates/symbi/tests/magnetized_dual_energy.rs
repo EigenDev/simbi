@@ -308,8 +308,8 @@ mod frozen_e5 {
         }
         k.efield(&s);
         k.godunov_stage(&s, DT, 0.0, 1.0);
-        k.stage_emf(&s, DT, 1);
-        k.stage_curl(&s, DT, 1);
+        k.stage_emf(&s, symbi_sim::state::Timestepping::Rk2.stage_args(0, DT));
+        k.stage_curl(&s, symbi_sim::state::Timestepping::Rk2.stage_args(0, DT));
         // premise: before the synchronization the center cell is the production E5 state
         let m = s.fields.mhd.as_ref().expect("mhd");
         let cons = &s.fields.cons;

@@ -312,13 +312,13 @@ pub fn rmhd_save_efield_gv() -> KernelProgram {
     })
 }
 
-/// the RK2 edge-EMF time-average `e = 0.5*(e + e_n)`, in-place on e. mirror of
-/// `rmhd::rmhd_average_efield`.
+/// the complete stage EMF and the preceding edge integral share the
+/// Shu-Osher weight of the current Euler update.
 pub fn rmhd_average_efield_gv() -> KernelProgram {
     trace_kernel(|cx| {
         let e = ct_field(cx, CtScratchKey::edge(CtEdgeCt::Emf, CtWireName::E));
         let en = ct_field(cx, CtEdgeCt::EmfSaved);
-        let e_new = Gv::from_f64(0.5) * (e + en);
+        let e_new = cx.scalar("ac") * (e + en);
         vec![KernelWrite::new(
             "e_new",
             CtScratchKey::edge(CtEdgeCt::Emf, CtWireName::E),

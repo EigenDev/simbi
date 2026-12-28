@@ -325,7 +325,7 @@ fn mhd_debug_rk2_stages() {
                 }
                 k.efield(&**s);
                 k.godunov_stage(&**s, dt, a0, ac);
-                k.post_godunov(&**s, dt, (si + 1) as u8);
+                k.post_godunov(&**s, symbi_sim::state::Timestepping::Rk2.stage_args(si, dt));
                 k.c2p(&**s);
                 k.ghost_fill(&**s);
             }
@@ -438,13 +438,13 @@ fn mhd_debug_rk2_stages() {
     }
     for (s, k) in &mono {
         k.godunov_stage(&**s, dt_mono, stages[1].0, stages[1].1);
-        k.post_godunov(&**s, dt_mono, 2);
+        k.post_godunov(&**s, symbi_sim::state::Timestepping::Rk2.stage_args(1, dt_mono));
         k.c2p(&**s);
         k.ghost_fill(&**s);
     }
     for (s, k) in &dec {
         k.godunov_stage(&**s, dt_dec, stages[1].0, stages[1].1);
-        k.post_godunov(&**s, dt_dec, 2);
+        k.post_godunov(&**s, symbi_sim::state::Timestepping::Rk2.stage_args(1, dt_dec));
         k.c2p(&**s);
         k.ghost_fill(&**s);
     }
