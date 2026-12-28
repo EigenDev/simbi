@@ -331,6 +331,34 @@ where
     T: HaloTransport<Sc>,
     L: Link,
 {
+    exchange_point_fields_with(
+        exchange, fields, devices, transport, fabric, point, step, attempt,
+        |_, link| link.wait(deadline), spent,
+    )
+}
+
+/// drive each open axis to completion before its scatter. the wait policy
+/// may compute from resident data while the fabric polls its private buffers.
+/// all reads finish before the next axis gathers the received corners.
+#[allow(clippy::too_many_arguments)]
+pub fn exchange_point_fields_with<const D: usize, M, Sc, T, L>(
+    exchange: &PlanExchange<'_, D>,
+    fields: &dyn TileFields<Sc, D, M>,
+    devices: &[i32],
+    transport: &T,
+    fabric: &mut Fabric<L>,
+    point: ExchangePoint,
+    step: u64,
+    attempt: u16,
+    mut wait: impl FnMut(usize, &mut Fabric<L>) -> Result<(), FabricError>,
+    spent: &mut Duration,
+) -> Result<(), FabricError>
+where
+    M: MemorySpace,
+    Sc: WorkerScalar,
+    T: HaloTransport<Sc>,
+    L: Link,
+{
     // the kernels before the exchange complete on the clock of the compute that launched them
     crate::decomp::drain_devices::<M>(devices);
     let clock = Instant::now();
@@ -343,7 +371,7 @@ where
             let staged = Instant::now();
             exchange.open_axis(fields, devices, transport, fabric, epoch)?;
             let opened = Instant::now();
-            fabric.wait(deadline)?;
+            wait(axis, fabric)?;
             let landed = Instant::now();
             exchange.finish_axis_at(fields, fabric, axis, point)?;
             crate::plan_exchange::profile_phase(

@@ -41,7 +41,8 @@ mod tail;
 
 pub use bodies::{body_delta_words, decode_body_delta, encode_body_delta};
 pub use exchange::{
-    PlanPart, audit_point, exchange_point, exchange_point_fields, exchange_point_plans,
+    PlanPart, audit_point, exchange_point, exchange_point_fields, exchange_point_fields_with,
+    exchange_point_plans,
     field_lists, flip_polar_bands, probe_equilibrium, refresh_closure_halo,
 };
 pub use grid::evolve_grid_worker;
