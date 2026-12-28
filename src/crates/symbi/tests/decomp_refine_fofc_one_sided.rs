@@ -271,3 +271,28 @@ fn trouble_on_one_side_of_a_fine_cut_matches_the_one_tile_hierarchy() {
     assert_eq!(differing, 0, "{differing} composite cells differ from the one-tile hierarchy");
     assert_eq!(mono.freezes, dec.freezes, "the arms froze different cell counts");
 }
+
+#[test]
+fn subcycles_and_corrections_reuse_the_two_level_schedules() {
+    // the profiler reads its environment once per process. isolate the phase
+    // counts from other marches in this binary.
+    const CHILD: &str = "SIMBI_TEST_LEVEL_SCHEDULES";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .env("SYMBI_PROFILE", "1")
+            .args(["--exact", "subcycles_and_corrections_reuse_the_two_level_schedules"])
+            .output().unwrap();
+        let output = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && output.contains("1 passed"), "{output}\n{}", String::from_utf8_lossy(&result.stderr));
+        return;
+    }
+    let split = Partition::explicit([NX, NY], [vec![CUT], Vec::new()]).unwrap();
+    let dec = run(&split);
+    assert!(dec.left_only_steps > 0, "expected trouble on just one side of the fine cut");
+    let phases = symbi_sim::driver::report_phase_calls();
+    let calls = |phase| phases.iter().find(|(name, _)| *name == phase).map_or(0, |(_, n)| *n);
+    assert!(calls("exchange_trouble") > 0, "{phases:?}");
+    assert!(calls("exchange_copy") >= 3 * STEPS, "{phases:?}");
+    assert_eq!(calls("exchange_schedule"), 2, "{phases:?}");
+}

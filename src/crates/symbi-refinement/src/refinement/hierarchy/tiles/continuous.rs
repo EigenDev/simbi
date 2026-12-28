@@ -8,10 +8,9 @@
 // =============================================================================
 
 use super::{
-    BandSeam, BandSide, Boundaries, BoundaryType, ExecutionSpace, Field, FieldStore,
-    FineSubgrid, HaloTransport, Hierarchy, KernelSet, MemorySpace, Metric, Regime,
-    band_distance, band_hops, drain_devices, exchange_level_halos, level_topology, phase_probe,
-    schedule_of_tiles,
+    BandSeam, BandSide, Boundaries, BoundaryType, ExecutionSpace, Field,
+    LevelExchange, HaloTransport, Hierarchy, KernelSet, MemorySpace, Metric, Regime,
+    band_distance, band_hops, drain_devices, exchange_level_halos, phase_probe,
 };
 
 /// the whole domain's extent and the boundary each axis presents to a continuous tracer: the root
@@ -46,10 +45,7 @@ where
 /// carry every tile's band anchors on level `level` into its neighbors' cut ghosts
 fn exchange_level_band_anchor<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T>(
     tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
-    level: usize,
-    order: &[usize],
-    counts: [usize; NDIM],
-    devices: &[i32],
+    plan: &LevelExchange<NDIM>,
     transport: &T,
 ) where
     R: Regime<f64, NDIM> + Copy,
@@ -60,8 +56,9 @@ fn exchange_level_band_anchor<R, const NDIM: usize, const DOF: usize, M, E, S, M
     K: KernelSet<NDIM, DOF, Mem, f64>,
     T: HaloTransport,
 {
+    let (level, order, devices) = (plan.level, &plan.order, &plan.devices);
     drain_devices::<Mem>(devices);
-    let states: Vec<&FieldStore<NDIM, DOF, Mem, f64>> = order.iter().map(|&i| &*tiles[i].levels[level].state).collect();
+    let states = plan.states(tiles);
     let anchors: Vec<&Field<f64, NDIM, Mem>> = order
         .iter()
         .map(|&i| {
@@ -69,8 +66,7 @@ fn exchange_level_band_anchor<R, const NDIM: usize, const DOF: usize, M, E, S, M
             l.band_anchor.get_or_init(|| Field::zeros(&l.state.geom.allocated).expect("band anchor scratch"))
         })
         .collect();
-    let schedule = schedule_of_tiles(&states, counts, &level_topology(tiles, level, order));
-    symbi_sim::decomp::exchange_cell_field(&states, &anchors, &schedule, devices, transport);
+    symbi_sim::decomp::exchange_cell_field(&states, &anchors, &plan.schedule, devices, transport);
     drain_devices::<Mem>(devices);
 }
 
@@ -82,9 +78,8 @@ fn exchange_level_band_anchor<R, const NDIM: usize, const DOF: usize, M, E, S, M
 /// holds level `level` and `fine` level `level + 1`
 pub(super) fn decomposed_bands<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T>(
     tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
-    level: usize,
-    coarse: (&[usize], [usize; NDIM], &[i32]),
-    fine: &FineSubgrid<NDIM>,
+    coarse: &LevelExchange<NDIM>,
+    fine: &LevelExchange<NDIM>,
     transport: &T,
 ) where
     R: Regime<f64, NDIM> + Copy,
@@ -95,6 +90,7 @@ pub(super) fn decomposed_bands<R, const NDIM: usize, const DOF: usize, M, E, S, 
     K: KernelSet<NDIM, DOF, Mem, f64>,
     T: HaloTransport,
 {
+    let level = coarse.level;
     let holders: Vec<(usize, i32)> = fine
         .order
         .iter()
@@ -122,10 +118,10 @@ pub(super) fn decomposed_bands<R, const NDIM: usize, const DOF: usize, M, E, S, 
             // the far tiles rewrite hop by hop away from the uncovered cell: each resumes the chains
             // the tile between it and the seam carried to their common cut
             for hop in band_hops(seams.iter().map(|(_, _, s)| s)) {
-                exchange_level_halos(tiles, level, coarse.0, coarse.1, coarse.2, transport);
-                exchange_level_halos(tiles, level + 1, &fine.order, fine.counts, &fine.devices, transport);
-                exchange_level_band_anchor(tiles, level, coarse.0, coarse.1, coarse.2, transport);
-                exchange_level_band_anchor(tiles, level + 1, &fine.order, fine.counts, &fine.devices, transport);
+                exchange_level_halos(tiles, coarse, transport);
+                exchange_level_halos(tiles, fine, transport);
+                exchange_level_band_anchor(tiles, coarse, transport);
+                exchange_level_band_anchor(tiles, fine, transport);
                 for (i, d, seam) in seams.iter().filter(|(_, _, s)| s.side != BandSide::Near && band_distance(s) == hop) {
                     phase_probe::set_tile(*i);
                 symbi_xpu::with_device(*d, || tiles[*i].rewrite_band_seam(level, seam));
@@ -139,10 +135,7 @@ pub(super) fn decomposed_bands<R, const NDIM: usize, const DOF: usize, M, E, S, 
 /// physical and coarse-fine ghosts
 pub(super) fn exchange_level_ito<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T>(
     tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
-    level: usize,
-    order: &[usize],
-    counts: [usize; NDIM],
-    devices: &[i32],
+    plan: &LevelExchange<NDIM>,
     transport: &T,
 ) where
     R: Regime<f64, NDIM> + Copy,
@@ -153,10 +146,10 @@ pub(super) fn exchange_level_ito<R, const NDIM: usize, const DOF: usize, M, E, S
     K: KernelSet<NDIM, DOF, Mem, f64>,
     T: HaloTransport,
 {
+    let devices = &plan.devices;
     drain_devices::<Mem>(devices);
-    let states: Vec<&FieldStore<NDIM, DOF, Mem, f64>> = order.iter().map(|&i| &*tiles[i].levels[level].state).collect();
-    let schedule = schedule_of_tiles(&states, counts, &level_topology(tiles, level, order));
-    symbi_sim::decomp::exchange_ito_coefficients(&states, &schedule, devices, transport);
+    let states = plan.states(tiles);
+    symbi_sim::decomp::exchange_ito_coefficients(&states, &plan.schedule, devices, transport);
     drain_devices::<Mem>(devices);
 }
 

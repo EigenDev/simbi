@@ -8,7 +8,7 @@
 // =============================================================================
 
 use super::{
-    ExecutionSpace, FineSubgrid, HaloTransport, Hierarchy, KernelSet, MemorySpace, Metric,
+    ExecutionSpace, LevelExchange, HaloTransport, Hierarchy, KernelSet, MemorySpace, Metric,
     RATIO, Regime, StencilTime, decomposed_bands, decomposed_level_stage,
     exchange_flux_contributions, exchange_level_halos, exchange_level_ito,
     exchange_level_tracers, gather_prim_stencils_at, migrate_level_continuous, phase_probe,
@@ -20,15 +20,12 @@ use super::{
 /// substeps, each prolonging the coarse-fine ghosts from the parent at the substep's time
 /// fraction, then the stages with the troubled marks and the halos crossing the cuts, the tail
 /// ahead of the finer subcycle, the subcycle of the next level with its restriction and reflux
-/// into this one, and the tail after it. `fine[k]` is the sub-grid of the tiles carrying level
-/// `k + 1`; `root` is the root tiles' grid and devices, across whose cuts each level-1 stage's
-/// register units travel. returns whether some tile rejected the step.
-#[allow(clippy::too_many_arguments)]
+/// into this one, and the tail after it. the parent plan routes each fine stage's
+/// register contributions across parent cuts. returns whether some tile rejected the step.
 pub(super) fn decomposed_subcycle<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T>(
     tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
     parent: usize,
-    fine: &[FineSubgrid<NDIM>],
-    root: ([usize; NDIM], &[i32]),
+    levels: &[LevelExchange<NDIM>],
     transport: &T,
     nstages: usize,
     dt: f64,
@@ -43,7 +40,7 @@ where
     T: HaloTransport,
 {
     let level = parent + 1;
-    let fg = &fine[parent];
+    let fg = &levels[level];
     let fine_dt = dt / RATIO as f64;
     for sub in 0..RATIO {
         let alpha = sub as f64 / RATIO as f64;
@@ -54,7 +51,7 @@ where
             });
         }
         // the cut halos filled before the flux reads them
-        exchange_level_halos(tiles, level, &fg.order, fg.counts, &fg.devices, transport);
+        exchange_level_halos(tiles, fg, transport);
         for &i in &fg.order {
             phase_probe::set_tile(i);
             phase_probe::sample("prolong", level, &tiles[i].levels[level].state);
@@ -65,21 +62,15 @@ where
             phase_probe::sample("begin", level, &tiles[i].levels[level].state);
         }
         // the level at its substep's entry, the old time level of a finer patch face on its cut
-        gather_prim_stencils_at(tiles, level, root.1, transport, StencilTime::Old);
+        gather_prim_stencils_at(tiles, level, &levels[0].devices, transport, StencilTime::Old);
         for jj in 0..nstages {
-            if decomposed_level_stage(tiles, level, &fg.order, fg.counts, &fg.devices, transport, jj, fine_dt, alpha) {
+            if decomposed_level_stage(tiles, fg, transport, jj, fine_dt, alpha) {
                 return true;
             }
             exchange_level_tracers(tiles, level, jj);
-            exchange_level_halos(tiles, level, &fg.order, fg.counts, &fg.devices, transport);
+            exchange_level_halos(tiles, fg, transport);
             // the register units of this stage across the cuts of the parent level
-            if parent == 0 {
-                let order: Vec<usize> = (0..tiles.len()).collect();
-                exchange_flux_contributions(tiles, 0, &order, root.0, root.1, transport);
-            } else {
-                let pg = &fine[parent - 1];
-                exchange_flux_contributions(tiles, parent, &pg.order, pg.counts, &pg.devices, transport);
-            }
+            exchange_flux_contributions(tiles, &levels[parent], transport);
             for &i in &fg.order {
                 phase_probe::set_tile(i);
                 phase_probe::sample(phase_probe::STAGE[jj], level, &tiles[i].levels[level].state);
@@ -93,19 +84,19 @@ where
         // the viscous transport on the run's finest level writes the interior momentum and energy
         // and recovers the primitives: the cut halos carry its output to the readers after the
         // tail and to the checkpoint, as the single hierarchy's fill carries it across a seam
-        if fine.get(level).is_none() && fg.order.iter().any(|&i| tiles[i].levels[level].kernels.is_viscous()) {
-            exchange_level_halos(tiles, level, &fg.order, fg.counts, &fg.devices, transport);
+        if levels.get(level + 1).is_none() && fg.order.iter().any(|&i| tiles[i].levels[level].kernels.is_viscous()) {
+            exchange_level_halos(tiles, fg, transport);
         }
         // the level's accepted ito coefficients across its cuts, before a finer level prolongs them
         // and the level's tracers interpolate them
         let continuous = fg.order.iter().any(|&i| tiles[i].levels[level].state.continuous_tracers.is_some());
         if continuous {
-            exchange_level_ito(tiles, level, &fg.order, fg.counts, &fg.devices, transport);
+            exchange_level_ito(tiles, fg, transport);
         }
-        if let Some(finer) = fine.get(level) {
+        if let Some(finer) = levels.get(level + 1) {
             // the level after its stages and tail, the new time level of a finer patch face on its cut
-            gather_prim_stencils_at(tiles, level, root.1, transport, StencilTime::New);
-            if decomposed_subcycle(tiles, level, fine, root, transport, nstages, fine_dt) {
+            gather_prim_stencils_at(tiles, level, &levels[0].devices, transport, StencilTime::New);
+            if decomposed_subcycle(tiles, level, levels, transport, nstages, fine_dt) {
                 return true;
             }
             for (k, &i) in finer.order.iter().enumerate() {
@@ -120,7 +111,7 @@ where
                     symbi_xpu::with_device(fg.devices[k], || tiles[i].reflux_received_at(level));
                 }
             }
-            decomposed_bands(tiles, level, (&fg.order, fg.counts, &fg.devices), finer, transport);
+            decomposed_bands(tiles, fg, finer, transport);
             for (k, &i) in finer.order.iter().enumerate() {
                 symbi_xpu::with_device(finer.devices[k], || tiles[i].level_restrict_finish(level, alpha));
             }
@@ -131,7 +122,7 @@ where
                     symbi_xpu::with_device(fg.devices[k], || tiles[i].recover_level(level));
                 }
             }
-            exchange_level_halos(tiles, level, &fg.order, fg.counts, &fg.devices, transport);
+            exchange_level_halos(tiles, fg, transport);
             for &i in &finer.order {
                 phase_probe::set_tile(i);
                 phase_probe::sample("restrict", level, &tiles[i].levels[level].state);

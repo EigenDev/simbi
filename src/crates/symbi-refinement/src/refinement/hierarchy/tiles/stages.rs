@@ -8,10 +8,9 @@
 // =============================================================================
 
 use super::{
-    BoundaryType, Domain, ExecutionSpace, FieldStore, HaloTransport, Hierarchy, KernelSet,
+    BoundaryType, Domain, ExecutionSpace, HaloTransport, Hierarchy, KernelSet,
     MemorySpace, Metric, PrimStencil, Regime, Space, StageCollective, StencilTime,
-    copy_field_region, drain_devices, exchange_grid, fine_subgrid_of_level, level_topology,
-    prof, schedule_of_tiles,
+    copy_field_region, drain_devices, exchange_grid, fine_subgrid_of_level, LevelExchange, prof,
 };
 
 /// one stage of `level` across the tiles of a decomposed level: every tile marks its troubled
@@ -19,13 +18,9 @@ use super::{
 /// interior, and every tile then corrects with the knowledge of trouble against its cuts, so
 /// the two tiles sharing a face take the same corrected flux there. returns true on a stage
 /// retry request from any tile.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn decomposed_level_stage<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T>(
     tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
-    level: usize,
-    order: &[usize],
-    counts: [usize; NDIM],
-    devices: &[i32],
+    plan: &LevelExchange<NDIM>,
     transport: &T,
     ii: usize,
     dt: f64,
@@ -40,8 +35,9 @@ where
     K: KernelSet<NDIM, DOF, Mem, f64>,
     T: HaloTransport,
 {
-    let mut level_stage =
-        TiledLevelStage { tiles, level, order, counts, devices, transport, ii, dt, alpha0, receipt_starts: vec![0; order.len()] };
+    let mut level_stage = TiledLevelStage {
+        tiles, plan, transport, ii, dt, alpha0, receipt_starts: vec![0; plan.order.len()],
+    };
     let Ok::<_, std::convert::Infallible>(agreed) = symbi_sim::collective_stage::collective_stage(&mut level_stage);
     agreed.retry
 }
@@ -60,10 +56,7 @@ where
     T: HaloTransport,
 {
     tiles: &'a mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
-    level: usize,
-    order: &'a [usize],
-    counts: [usize; NDIM],
-    devices: &'a [i32],
+    plan: &'a LevelExchange<NDIM>,
     transport: &'a T,
     ii: usize,
     dt: f64,
@@ -85,12 +78,12 @@ where
     type Error = std::convert::Infallible;
 
     fn tiles(&self) -> usize {
-        self.order.len()
+        self.plan.order.len()
     }
 
     fn mark(&mut self, k: usize) -> Result<u64, Self::Error> {
-        let (tile, level, ii, dt, alpha0) = (&mut self.tiles[self.order[k]], self.level, self.ii, self.dt, self.alpha0);
-        let mark = symbi_xpu::with_device(self.devices[k], || tile.level_stage_through_mark(level, ii, dt, alpha0));
+        let (tile, level, ii, dt, alpha0) = (&mut self.tiles[self.plan.order[k]], self.plan.level, self.ii, self.dt, self.alpha0);
+        let mark = symbi_xpu::with_device(self.plan.devices[k], || tile.level_stage_through_mark(level, ii, dt, alpha0));
         self.receipt_starts[k] = mark.receipt_start;
         Ok(mark.troubled)
     }
@@ -100,12 +93,11 @@ where
     }
 
     fn exchange_trouble(&mut self) -> Result<Vec<bool>, Self::Error> {
-        let (tiles, level, order, devices) = (&*self.tiles, self.level, self.order, self.devices);
+        let (tiles, level, order, devices) = (&*self.tiles, self.plan.level, &self.plan.order, &self.plan.devices);
         drain_devices::<Mem>(devices);
         let received = {
-            let states: Vec<&FieldStore<NDIM, DOF, Mem, f64>> = order.iter().map(|&i| &*tiles[i].levels[level].state).collect();
-            let schedule = schedule_of_tiles(&states, self.counts, &level_topology(tiles, level, order));
-            prof("exchange_trouble", || symbi_sim::decomp::exchange_trouble(&states, &schedule, devices, self.transport))
+            let states = self.plan.states(tiles);
+            prof("exchange_trouble", || symbi_sim::decomp::exchange_trouble(&states, &self.plan.schedule, devices, self.transport))
         };
         drain_devices::<Mem>(devices);
         Ok(order
@@ -120,16 +112,16 @@ where
 
     fn correct(&mut self, k: usize, cut_trouble: bool) -> Result<bool, Self::Error> {
         let (tile, level, ii, dt, alpha0, start) =
-            (&mut self.tiles[self.order[k]], self.level, self.ii, self.dt, self.alpha0, self.receipt_starts[k]);
-        Ok(symbi_xpu::with_device(self.devices[k], || tile.level_stage_from_correction(level, ii, dt, alpha0, cut_trouble, start)))
+            (&mut self.tiles[self.plan.order[k]], self.plan.level, self.ii, self.dt, self.alpha0, self.receipt_starts[k]);
+        Ok(symbi_xpu::with_device(self.plan.devices[k], || tile.level_stage_from_correction(level, ii, dt, alpha0, cut_trouble, start)))
     }
 
     fn freeze_streak(&self, k: usize) -> u32 {
-        self.tiles[self.order[k]].levels[self.level].kernels.freeze_streak()
+        self.tiles[self.plan.order[k]].levels[self.plan.level].kernels.freeze_streak()
     }
 
     fn set_freeze_streak(&mut self, k: usize, streak: u32) {
-        self.tiles[self.order[k]].levels[self.level].kernels.set_freeze_streak(streak);
+        self.tiles[self.plan.order[k]].levels[self.plan.level].kernels.set_freeze_streak(streak);
     }
 }
 
@@ -140,10 +132,7 @@ where
 /// physical boundary, neither of which `exchange_grid` touches (it moves only internal cuts).
 pub(super) fn exchange_level_halos<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T>(
     tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
-    level: usize,
-    order: &[usize],
-    counts: [usize; NDIM],
-    devices: &[i32],
+    plan: &LevelExchange<NDIM>,
     transport: &T,
 ) where
     R: Regime<f64, NDIM> + Copy,
@@ -154,14 +143,11 @@ pub(super) fn exchange_level_halos<R, const NDIM: usize, const DOF: usize, M, E,
     K: KernelSet<NDIM, DOF, Mem, f64>,
     T: HaloTransport,
 {
+    let (level, order, devices) = (plan.level, &plan.order, &plan.devices);
     prof("exchange_drain", || drain_devices::<Mem>(devices));
     {
-        let states: Vec<&FieldStore<NDIM, DOF, Mem, f64>> = order
-            .iter()
-            .map(|&i| &*tiles[i].levels[level].state)
-            .collect();
-        let schedule = prof("exchange_schedule", || schedule_of_tiles(&states, counts, &level_topology(tiles, level, order)));
-        prof("exchange_copy", || exchange_grid(&states, &schedule, devices, transport));
+        let states = plan.states(tiles);
+        prof("exchange_copy", || exchange_grid(&states, &plan.schedule, devices, transport));
     }
     prof("exchange_fill", || {
         for (k, &i) in order.iter().enumerate() {
@@ -383,7 +369,8 @@ where
             });
         }
         if let Some(grid) = fine_subgrid_of_level(tiles, counts, devices, level) {
-            exchange_level_halos(tiles, level, &grid.order, grid.counts, &grid.devices, transport);
+            let plan = LevelExchange::bind(tiles, level, grid);
+            exchange_level_halos(tiles, &plan, transport);
         }
     }
     for tile in tiles.iter() {

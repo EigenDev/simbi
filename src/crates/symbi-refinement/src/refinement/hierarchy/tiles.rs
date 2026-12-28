@@ -23,6 +23,9 @@ pub use continuous::receipts_status;
 mod reflux;
 use reflux::exchange_flux_contributions;
 
+mod layout;
+use layout::LevelExchange;
+
 mod stages;
 use stages::{decomposed_level_stage, exchange_level_halos};
 pub use stages::{gather_prim_stencils, gather_prim_stencils_at, prime_decomposed_levels};
@@ -136,24 +139,25 @@ where
         Some((devices, _, _)) => drain_devices::<Mem>(devices),
         None => symbi_substrate::regimes::substrate_gpu::device_sync::<Mem>(),
     };
-    let root_order: Vec<usize> = (0..n).collect();
     let nstages = tiles[0].levels[0].state.timestepping.stages().len();
-    // the sub-grid of every refined level; each tile learns the run's depth, since the finest
-    // level's physics belongs to the run's finest level whichever levels the tile holds
-    let fine: Vec<FineSubgrid<NDIM>> = match decomp {
-        Some((devices, counts, _)) => {
+    let levels = match decomp {
+        Some((devices, counts, transport)) => {
             let depth = tiles.iter().map(|h| h.levels.len()).max().unwrap_or(1);
-            for h in tiles.iter_mut() {
-                h.set_run_levels(depth);
+            for tile in tiles.iter_mut() {
+                tile.set_run_levels(depth);
             }
-            (1..depth).map_while(|level| fine_subgrid_of_level(tiles, counts, devices, level)).collect()
+            let root = FineSubgrid { counts, order: (0..n).collect(), devices: devices.to_vec() };
+            let fine = (1..depth).map_while(|level| fine_subgrid_of_level(tiles, counts, devices, level));
+            let plans: Vec<_> = std::iter::once(root)
+                .chain(fine)
+                .enumerate()
+                .map(|(level, grid)| LevelExchange::bind(tiles, level, grid))
+                .collect();
+            exchange_level_halos(tiles, &plans[0], transport);
+            plans
         }
         None => Vec::new(),
     };
-    // cut halos current before the first flux.
-    if let Some((devices, counts, transport)) = decomp {
-        exchange_level_halos(tiles, 0, &root_order, counts, devices, transport);
-    }
 
     let advance = |tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>], remaining: f64| {
         for tile in tiles.iter() {
@@ -163,12 +167,12 @@ where
             // a panic outside a complete capture leaves the hierarchy for inspection.
             let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 match decomp {
-                    Some((devices, counts, transport)) => {
+                    Some((_, _, transport)) => {
                         let t = tiles[0].levels[0].state.time;
                         if let Some(adt) =
-                            decomposed_root_attempt(tiles, counts, devices, transport, &fine, &root_order, nstages, gdt, t)
+                            decomposed_root_attempt(tiles, &levels, transport, nstages, gdt, t)
                         {
-                            decomposed_root_post(tiles, counts, devices, transport, &root_order, adt, t);
+                            decomposed_root_post(tiles, &levels[0], transport, adt, t);
                         }
                     }
                     None => tiles[0].step_root_with_dt(gdt),
@@ -218,10 +222,8 @@ where
 /// all tiles stay in lockstep), then the root halo refresh for the next step's stage 0.
 fn decomposed_root_post<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T>(
     tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
-    counts: [usize; NDIM],
-    devices: &[i32],
+    root: &LevelExchange<NDIM>,
     transport: &T,
-    root_order: &[usize],
     gdt: f64,
     t: f64,
 )
@@ -234,6 +236,7 @@ where
     K: KernelSet<NDIM, DOF, Mem, f64>,
     T: HaloTransport,
 {
+    let devices = &root.devices;
     let n = tiles.len();
         // the root's own per-level census row at its new clock, ahead of the body step as the
         // single hierarchy records it in the root's tail
@@ -290,7 +293,7 @@ where
         }
         // the restrict/c2p recomputed root prim over the allocated domain (incl. the cut halo from
         // stale halo cons, and the cut-adjacent reflux ghosts); refresh for the next step's stage 0.
-        exchange_level_halos(tiles, 0, &root_order, counts, devices, transport);
+        exchange_level_halos(tiles, root, transport);
 }
 
 /// the decomposed hierarchy driver (refinement x decomposition): lockstep-advance N

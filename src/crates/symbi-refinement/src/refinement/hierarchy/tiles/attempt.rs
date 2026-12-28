@@ -8,13 +8,13 @@
 // =============================================================================
 
 use super::{
-    ExecutionSpace, FieldStore, FineSubgrid, HaloTransport, Hierarchy, HierarchyRetrySidecars,
+    ExecutionSpace, LevelExchange, HaloTransport, Hierarchy, HierarchyRetrySidecars,
     KernelSet, MemorySpace, Metric, Regime, RootAttempt, StencilTime, advance_clock,
     decomposed_bands, decomposed_level_stage, decomposed_subcycle, drain_devices,
     exchange_level_halos, exchange_level_ito, exchange_level_tracers, gather_prim_stencils,
-    horizon_partial_of, horizon_request, level_topology,
+    horizon_partial_of, horizon_request,
     migrate_continuous_to_finest_decomposed, migrate_level_continuous, phase_probe, prof,
-    schedule_of_tiles, spawn_decomposed_continuous, spawn_decomposed_injections,
+    spawn_decomposed_continuous, spawn_decomposed_injections,
     take_local_step,
 };
 
@@ -33,11 +33,8 @@ where
     T: HaloTransport,
 {
     tiles: &'a mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
-    counts: [usize; NDIM],
-    devices: &'a [i32],
+    levels: &'a [LevelExchange<NDIM>],
     transport: &'a T,
-    fine: &'a [FineSubgrid<NDIM>],
-    root_order: &'a [usize],
     nstages: usize,
     restorable: bool,
     sidecars: Option<Vec<HierarchyRetrySidecars<NDIM>>>,
@@ -57,8 +54,9 @@ where
     /// levels subcycled across their tiles with their restriction and reflux, and the root clock.
     /// returns whether some tile rejected the step
     fn root_step(&mut self, dt: f64) -> bool {
-        let (tiles, counts, devices, transport, fine, root_order, nstages) =
-            (&mut *self.tiles, self.counts, self.devices, self.transport, self.fine, self.root_order, self.nstages);
+        let (tiles, transport, nstages) = (&mut *self.tiles, self.transport, self.nstages);
+        let root = &self.levels[0];
+        let (devices, root_order) = (&root.devices, &root.order);
         let n = tiles.len();
         for i in 0..n {
             symbi_xpu::with_device(devices[i], || tiles[i].level_step_begin(0, dt));
@@ -71,12 +69,12 @@ where
         // the root SSP stages, each with the troubled marks crossing the cuts before the
         // correction and a root halo exchange after.
         for ii in 0..nstages {
-            retry |= decomposed_level_stage(tiles, 0, root_order, counts, devices, transport, ii, dt, 0.0);
+            retry |= decomposed_level_stage(tiles, root, transport, ii, dt, 0.0);
             if retry {
                 break;
             }
             exchange_level_tracers(tiles, 0, ii);
-            exchange_level_halos(tiles, 0, root_order, counts, devices, transport);
+            exchange_level_halos(tiles, root, transport);
             for &i in root_order {
                 phase_probe::set_tile(i);
                 phase_probe::sample(phase_probe::STAGE[ii], 0, &tiles[i].levels[0].state);
@@ -137,16 +135,16 @@ where
                     tiles[i].hold_continuous_injection(0);
                     symbi_xpu::with_device(devices[i], || tiles[i].prepare_level_ito_coefficients(0));
                 }
-                exchange_level_ito(tiles, 0, root_order, counts, devices, transport);
+                exchange_level_ito(tiles, root, transport);
             }
             // the refined levels, subcycled across their tiles, then each refined tile's root
             // takes the restriction and reflux of level 1, and the root halos carry the
             // restricted covered cells: the next step's prolongation snapshot and the
             // cut-adjacent stencils read them.
-            if let Some(fg) = fine.first() {
+            if let Some(fg) = self.levels.get(1) {
                 // the roots after their stages and tail, the new time level of a patch face on a cut
                 gather_prim_stencils(tiles, devices, transport, StencilTime::New);
-                retry |= decomposed_subcycle(tiles, 0, fine, (counts, devices), transport, nstages, dt);
+                retry |= decomposed_subcycle(tiles, 0, self.levels, transport, nstages, dt);
                 if !retry {
                     for (k, &i) in fg.order.iter().enumerate() {
                         phase_probe::set_tile(i);
@@ -165,9 +163,9 @@ where
                         }
                     }
                     if tiles.iter().any(|h| h.band_starts_across_cut(0)) {
-                        exchange_level_halos(tiles, 0, root_order, counts, devices, transport);
+                        exchange_level_halos(tiles, root, transport);
                     }
-                    decomposed_bands(tiles, 0, (root_order, counts, devices), fg, transport);
+                    decomposed_bands(tiles, root, fg, transport);
                     for (k, &i) in fg.order.iter().enumerate() {
                         symbi_xpu::with_device(fg.devices[k], || tiles[i].level_restrict_finish(0, 0.0));
                     }
@@ -178,7 +176,7 @@ where
                             symbi_xpu::with_device(devices[i], || tiles[i].recover_level(0));
                         }
                     }
-                    exchange_level_halos(tiles, 0, root_order, counts, devices, transport);
+                    exchange_level_halos(tiles, root, transport);
                     for &i in root_order {
                         phase_probe::set_tile(i);
                         phase_probe::sample("restrict", 0, &tiles[i].levels[0].state);
@@ -208,34 +206,29 @@ where
         retry
     }
 
-    /// the run's finest level: its index, the tiles holding it, their devices and its tile grid
-    fn finest(&self) -> (usize, Vec<usize>, Vec<i32>, [usize; NDIM]) {
-        match self.fine.last() {
-            Some(fg) => (self.fine.len(), fg.order.clone(), fg.devices.clone(), fg.counts),
-            None => (0, self.root_order.to_vec(), self.devices.to_vec(), self.counts),
-        }
-    }
-
     /// whether the finest level carries a magnetic-slip body
     fn slip_runs(&self) -> bool {
-        let (lf, holders, _, _) = self.finest();
+        let plan = self.levels.last().expect("root plan");
+        let (lf, holders) = (plan.level, &plan.order);
         holders.iter().any(|&i| self.tiles[i].finest_has_magnetic_slip() && self.tiles[i].levels.len() == lf + 1)
     }
 
     /// the finest level's primitives recovered on every tile holding it, then its cut and physical
     /// halos, as the single hierarchy rebuilds its finest level after a split operator
     fn rebuild_finest(&mut self) {
-        let (lf, holders, devices, counts) = self.finest();
+        let plan = self.levels.last().expect("root plan");
+        let (lf, holders, devices) = (plan.level, &plan.order, &plan.devices);
         for (k, &i) in holders.iter().enumerate() {
             let level = &self.tiles[i].levels[lf];
             symbi_xpu::with_device(devices[k], || level.kernels.c2p(&level.state));
         }
-        exchange_level_halos(self.tiles, lf, &holders, counts, &devices, self.transport);
+        exchange_level_halos(self.tiles, plan, self.transport);
     }
 
     /// the material drain D(dt) on the finest level of every tile holding it, then its rebuild
     fn drain(&mut self, dt: f64) {
-        let (lf, holders, devices, _) = self.finest();
+        let plan = self.levels.last().expect("root plan");
+        let (lf, holders, devices) = (plan.level, &plan.order, &plan.devices);
         for (k, &i) in holders.iter().enumerate() {
             let level = &self.tiles[i].levels[lf];
             symbi_xpu::with_device(devices[k], || level.kernels.penalize(&level.state, dt));
@@ -246,12 +239,12 @@ where
     /// the implicit magnetic-slip midpoint M(dt) over the finest level's tiles in lockstep, its
     /// heat booked once, then the rebuild. returns whether the solve converged
     fn slip(&mut self, dt: f64) -> bool {
-        let (lf, holders, devices, counts) = self.finest();
-        drain_devices::<Mem>(&devices);
+        let plan = self.levels.last().expect("root plan");
+        let (lf, holders, devices) = (plan.level, &plan.order, &plan.devices);
+        drain_devices::<Mem>(devices);
         {
-            let states: Vec<&FieldStore<NDIM, DOF, Mem, f64>> = holders.iter().map(|&i| &*self.tiles[i].levels[lf].state).collect();
-            let schedule = schedule_of_tiles(&states, counts, &level_topology(self.tiles, lf, &holders));
-            let cuts = symbi_sim::decomp::TileCuts { schedule: &schedule, devices: &devices, transport: self.transport };
+            let states = plan.states(self.tiles);
+            let cuts = symbi_sim::decomp::TileCuts { schedule: &plan.schedule, devices, transport: self.transport };
             let reference = &*self.tiles[holders[0]].levels[lf].state;
             if !self.tiles[holders[0]].levels[lf].kernels.magnetic_slip_step_tiles(&states, reference, dt, &cuts, true) {
                 return false;
@@ -264,16 +257,15 @@ where
     /// the covered cells of every coarser level become the finest state on every tile, then every
     /// coarser level's cut halos carry it
     fn sync_fine_to_coarse(&mut self) {
-        let (lf, _, _, _) = self.finest();
+        let lf = self.levels.len() - 1;
         if lf == 0 {
             return;
         }
         for (i, tile) in self.tiles.iter().enumerate() {
-            symbi_xpu::with_device(self.devices[i], || tile.sync_all_fine_to_coarse());
+            symbi_xpu::with_device(self.levels[0].devices[i], || tile.sync_all_fine_to_coarse());
         }
-        exchange_level_halos(self.tiles, 0, self.root_order, self.counts, self.devices, self.transport);
-        for (k, fg) in self.fine.iter().enumerate().take(lf - 1) {
-            exchange_level_halos(self.tiles, k + 1, &fg.order, fg.counts, &fg.devices, self.transport);
+        for plan in &self.levels[..lf] {
+            exchange_level_halos(self.tiles, plan, self.transport);
         }
     }
 
@@ -326,7 +318,7 @@ where
         }
         self.restorable = restorable;
         for (i, tile) in self.tiles.iter().enumerate() {
-            symbi_xpu::with_device(self.devices[i], || {
+            symbi_xpu::with_device(self.levels[0].devices[i], || {
                 if restorable {
                     for level in &tile.levels {
                         level.kernels.snapshot_retry(&level.state);
@@ -361,7 +353,7 @@ where
         // included, before any halo is exchanged
         let sidecars = self.sidecars.as_ref().expect("the first attempt captured the side-cars");
         for (i, tile) in self.tiles.iter_mut().enumerate() {
-            symbi_xpu::with_device(self.devices[i], || {
+            symbi_xpu::with_device(self.levels[0].devices[i], || {
                 for level in &tile.levels {
                     level.kernels.restore_step(&level.state);
                 }
@@ -369,10 +361,9 @@ where
             });
             tile.restore_retry_sidecars(&sidecars[i]);
         }
-        drain_devices::<Mem>(self.devices);
-        exchange_level_halos(self.tiles, 0, self.root_order, self.counts, self.devices, self.transport);
-        for (k, fg) in self.fine.iter().enumerate() {
-            exchange_level_halos(self.tiles, k + 1, &fg.order, fg.counts, &fg.devices, self.transport);
+        drain_devices::<Mem>(&self.levels[0].devices);
+        for plan in self.levels {
+            exchange_level_halos(self.tiles, plan, self.transport);
         }
         Ok(())
     }
@@ -401,11 +392,8 @@ where
 #[allow(clippy::too_many_arguments)]
 pub(super) fn decomposed_root_attempt<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T>(
     tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
-    counts: [usize; NDIM],
-    devices: &[i32],
+    levels: &[LevelExchange<NDIM>],
     transport: &T,
-    fine: &[FineSubgrid<NDIM>],
-    root_order: &[usize],
     nstages: usize,
     candidate: f64,
     t: f64,
@@ -421,7 +409,7 @@ where
 {
     let guard = tiles[0].levels[0].state.retry_guard;
     let mut attempt =
-        TiledRootAttempt { tiles: &mut *tiles, counts, devices, transport, fine, root_order, nstages, restorable: false, sidecars: None };
+        TiledRootAttempt { tiles: &mut *tiles, levels, transport, nstages, restorable: false, sidecars: None };
     let dt = match take_local_step(&mut attempt, &guard, candidate, t) {
         Ok(dt) => dt,
         Err(halt) => {

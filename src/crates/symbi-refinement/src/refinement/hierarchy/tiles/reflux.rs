@@ -8,7 +8,7 @@
 // =============================================================================
 
 use super::{
-    ExecutionSpace, HaloTransport, Hierarchy, KernelSet, MemorySpace, Metric, Regime,
+    ExecutionSpace, HaloTransport, Hierarchy, KernelSet, LevelExchange, MemorySpace, Metric, Regime,
     drain_devices, flatten, unflatten,
 };
 
@@ -20,10 +20,7 @@ use super::{
 /// the level's tile at position `k` of `order` sits at flat position `k` of `counts`
 pub(super) fn exchange_flux_contributions<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T>(
     tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
-    level: usize,
-    order: &[usize],
-    counts: [usize; NDIM],
-    devices: &[i32],
+    plan: &LevelExchange<NDIM>,
     transport: &T,
 ) where
     R: Regime<f64, NDIM> + Copy,
@@ -34,6 +31,8 @@ pub(super) fn exchange_flux_contributions<R, const NDIM: usize, const DOF: usize
     K: KernelSet<NDIM, DOF, Mem, f64>,
     T: HaloTransport,
 {
+    let (level, order, devices) = (plan.level, &plan.order, &plan.devices);
+    let counts = plan.schedule.counts();
     if !order.iter().any(|&i| tiles[i].flux_registers.get(level).is_some_and(|r| r.has_contributing() || r.has_receiving())) {
         return;
     }
