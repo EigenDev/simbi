@@ -748,6 +748,17 @@ fn min_broadcasts_the_smaller_candidate_as_bits() {
 }
 
 #[test]
+fn flag_reduction_preserves_independent_bits_on_both_peers() {
+    let link = Loopback::new();
+    let (mut a, mut b) = pair2(&link);
+    for (left, right) in [(0, 0), (0, 2), (1, 0), (2, 1), (3, 3), (1 << 63, 5)] {
+        let result = run_collective(&mut a, &mut b, OpKind::BitOr, left, right);
+        assert_eq!(result, (left | right, left | right));
+    }
+    assert_eq!(run_collective(&mut a, &mut b, OpKind::Any, 2, 4), (1, 1));
+}
+
+#[test]
 fn an_invalid_min_candidate_is_refused_locally() {
     let link = Loopback::new();
     let (mut a, _b) = pair2(&link);

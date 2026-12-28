@@ -114,7 +114,7 @@ impl<L: Link> Fabric<L> {
                     }
                     dense
                 }
-                OpKind::Deposit => vec![scalars().fold(0, |flags, word| flags | word)],
+                OpKind::BitOr | OpKind::Deposit => vec![scalars().fold(0, |flags, word| flags | word)],
             };
             if kind == OpKind::Deposit {
                 for (held, words) in self.collective.deposits.iter_mut().zip(&contributions) {

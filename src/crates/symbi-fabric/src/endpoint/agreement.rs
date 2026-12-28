@@ -32,6 +32,8 @@ pub enum OpKind {
     /// operations until its caller takes them, and the result is the bitwise or of the flags
     /// alone, one word whatever the number of workers
     Deposit = 6,
+    /// one independent any vote per bit of a single word
+    BitOr = 7,
 }
 
 /// the bits an assembled vector holds at an index no worker supplied
@@ -46,6 +48,7 @@ impl OpKind {
             4 => OpKind::CheckpointClose,
             5 => OpKind::Assemble,
             6 => OpKind::Deposit,
+            7 => OpKind::BitOr,
             _ => return None,
         })
     }
