@@ -41,7 +41,10 @@ mod equation;
 mod exchange;
 mod gravity;
 mod operators;
+#[cfg(test)]
+mod overlap_tests;
 mod parcels;
+mod regions;
 mod solve;
 mod stencil;
 

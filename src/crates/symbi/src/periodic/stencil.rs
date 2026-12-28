@@ -152,22 +152,27 @@ impl<const D: usize, L: Link> Session<'_, D, L> {
         update: impl Fn(f64, &Grid<D>, [isize; D]) -> f64 + Sync,
     ) -> Result<Pending, Error> {
         input.require(self, Error::NonFinite)?;
-        let bad = self
-            .begin(pass)?
-            .par_iter_mut()
-            .zip(entry)
-            .any(|(tile, initial)| {
-                for (ii, &u) in initial.iter().enumerate() {
-                    let cell = tile.cells.unflatten(ii);
+        let bad = self.sweep_regions(
+            pass,
+            |ii, tile, region| {
+                for jj in 0..region.volume() {
+                    let cell = region.unflatten(jj);
+                    let u = entry[ii][tile.cells.flat_index(cell)];
                     let value = update(u, &tile.current, cell);
                     if !value.is_finite() {
                         return true;
                     }
                     tile.next.set(cell, value);
                 }
-                tile.swap();
                 false
-            });
+            },
+            |left, right| left || right,
+        )?;
+        if !bad {
+            for tile in self.overwrite() {
+                tile.swap();
+            }
+        }
         Ok(Pending::new(bad))
     }
 }

@@ -9,6 +9,7 @@
 // =============================================================================
 
 use super::dependencies::{Halo, Pass};
+use super::regions::Regions;
 use super::{Collectives, Error, Plan};
 use rayon::prelude::*;
 use std::time::Duration;
@@ -19,7 +20,7 @@ use symbi_sim::atlas::{ExchangePoint, TileId, TileLayout, domain_of};
 use symbi_sim::decomp::LocalCopy;
 use symbi_sim::phase_table::PhaseTable;
 use symbi_sim::plan_exchange::{HeldTiles, PlanExchange, TileFields};
-use symbi_sim::worker::exchange_point_fields;
+use symbi_sim::worker::exchange_point_fields_with;
 use symbi_xpu::HostMemory;
 
 pub(super) type Grid<const D: usize> = Field<f64, D, HostMemory>;
@@ -29,11 +30,12 @@ pub(super) struct Tile<'a, const D: usize> {
     pub cells: Domain<D>,
     pub current: Grid<D>,
     pub next: Grid<D>,
+    regions: Vec<Regions<D>>,
     wrap: Vec<([isize; D], [isize; D])>,
 }
 
 impl<'a, const D: usize> Tile<'a, D> {
-    fn new(layout: &'a TileLayout<D>, uncut: [bool; D]) -> Result<Self, Error> {
+    fn new(layout: &'a TileLayout<D>, uncut: [bool; D], reach: usize) -> Result<Self, Error> {
         let cells = domain_of(&layout.interior);
         let allocated = domain_of(&layout.allocated);
         let allocate = || Field::zeros(&allocated).map_err(|err| Error::Layout(err.to_string()));
@@ -56,6 +58,9 @@ impl<'a, const D: usize> Tile<'a, D> {
         }
         Ok(Self {
             layout,
+            regions: (1..=reach)
+                .map(|radius| Regions::new(&cells, radius))
+                .collect(),
             cells,
             current: allocate()?,
             next: allocate()?,
@@ -91,6 +96,7 @@ pub struct Session<'a, const D: usize, L: Link> {
     devices: Vec<i32>,
     pub(super) calls: Collectives,
     halo: Halo,
+    remote_axis: Option<usize>,
     epoch: u64,
 }
 
@@ -104,13 +110,23 @@ impl<'a, const D: usize, L: Link> Session<'a, D, L> {
         let table = PhaseTable::flat(1).expect("one scalar exchange per sweep");
         let exchange = PlanExchange::new(&plan.exchange, &plan.placement, me, table);
         let mut fabric = open(&exchange)?;
+        let remote_axis = (0..D).find(|&axis| {
+            exchange.held_transfers(axis).any(|transfer| {
+                plan.placement.owner_of(transfer.src) != plan.placement.owner_of(transfer.dst)
+            })
+        });
+        let reach = if remote_axis.is_some() {
+            plan.halo_width()
+        } else {
+            0
+        };
         let owned = plan
             .exchange
             .tiles
             .iter()
             .filter(|layout| plan.placement.owner_of(layout.tile) == me);
         let held = owned
-            .map(|layout| Tile::new(layout, plan.uncut))
+            .map(|layout| Tile::new(layout, plan.uncut, reach))
             .collect::<Result<Vec<_>, _>>()
             .inspect_err(|err| fabric.abort(&err.to_string()))?;
         Ok(Self {
@@ -122,6 +138,7 @@ impl<'a, const D: usize, L: Link> Session<'a, D, L> {
             devices: vec![0; plan.exchange.n_tiles()],
             calls: Collectives::default(),
             halo: Halo::default(),
+            remote_axis,
             epoch: 0,
         })
     }
@@ -220,19 +237,83 @@ impl<'a, const D: usize, L: Link> Session<'a, D, L> {
     pub(super) fn begin(&mut self, pass: Pass) -> Result<&mut [Tile<'a, D>], Error> {
         debug_assert!(pass.radius <= self.plan.halo_width());
         if self.halo.begin(pass) {
-            self.exchange()?;
+            self.exchange(None, |_| {})?;
         }
         Ok(&mut self.held)
     }
 
-    fn exchange(&mut self) -> Result<(), Error> {
+    /// reduce independent tile regions with a commutative operation whose
+    /// identity is T::default(). each region reads current and writes its
+    /// own cells in next. promotion belongs to the consumer of the result.
+    pub(super) fn sweep_regions<T: Send + Default>(
+        &mut self,
+        pass: Pass,
+        evaluate: impl Fn(usize, &Tile<'a, D>, &Domain<D>) -> T + Sync,
+        merge: impl Fn(T, T) -> T + Sync,
+    ) -> Result<T, Error> {
+        assert!(pass.radius <= self.plan.halo_width());
+        let refresh = self.halo.begin(pass);
+        if refresh && let Some(axis) = self.remote_axis {
+            let slot = pass.radius - 1;
+            if self
+                .held
+                .iter()
+                .any(|tile| tile.regions[slot].interior.is_some())
+            {
+                let mut early = T::default();
+                self.exchange(Some(axis), |held| {
+                    early = held
+                        .par_iter()
+                        .enumerate()
+                        .filter_map(|(ii, tile)| {
+                            tile.regions[slot]
+                                .interior
+                                .as_ref()
+                                .map(|cells| evaluate(ii, tile, cells))
+                        })
+                        .reduce(T::default, &merge);
+                })?;
+                let late = self
+                    .held
+                    .par_iter()
+                    .enumerate()
+                    .map(|(ii, tile)| {
+                        tile.regions[slot]
+                            .boundary
+                            .iter()
+                            .map(|cells| evaluate(ii, tile, cells))
+                            .fold(T::default(), &merge)
+                    })
+                    .reduce(T::default, &merge);
+                return Ok(merge(early, late));
+            }
+        }
+        if refresh {
+            self.exchange(None, |_| {})?;
+        }
+        Ok(self
+            .held
+            .par_iter()
+            .enumerate()
+            .map(|(ii, tile)| evaluate(ii, tile, &tile.cells))
+            .reduce(T::default, &merge))
+    }
+
+    fn exchange(
+        &mut self,
+        during: Option<usize>,
+        compute: impl FnOnce(&[Tile<'a, D>]) + Send,
+    ) -> Result<(), Error> {
         if self.plan.exchange.n_tiles() > 1 {
             let fields = Fields {
                 index: self.exchange.held_tiles(),
                 fields: self.held.iter().map(|tile| &tile.current).collect(),
             };
             let mut elapsed = Duration::ZERO;
-            exchange_point_fields(
+            let held = &self.held;
+            let deadline = self.deadline;
+            let mut work = during.map(|axis| (axis, compute));
+            exchange_point_fields_with(
                 &self.exchange,
                 &fields,
                 &self.devices,
@@ -241,7 +322,17 @@ impl<'a, const D: usize, L: Link> Session<'a, D, L> {
                 ExchangePoint::Stage(0),
                 self.epoch,
                 0,
-                self.deadline,
+                |axis, fabric| {
+                    let Some((_, compute)) = work.take_if(|(target, _)| *target == axis) else {
+                        return fabric.wait(deadline);
+                    };
+                    // the link stays on its owner. the join precedes scatter,
+                    // including on timeout or disconnect.
+                    rayon::in_place_scope(|scope| {
+                        scope.spawn(move |_| compute(held));
+                        fabric.wait(deadline)
+                    })
+                },
                 &mut elapsed,
             )
             .map_err(|err| self.transport(err))?;
