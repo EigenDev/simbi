@@ -39,11 +39,6 @@ symbi-refinement = { path = "../symbi-refinement" }
 # the reconstruction and closure selectors re-exported at the crate root
 symbi-discretize = { path = "../symbi-discretize" }
 
-[build-dependencies]
-# the stub-PTX compile in build.rs shares the nvcc host-compiler probe
-# (which_first / ccbin_retry_candidate) with the runtime AOT path — one copy.
-symbi-xpu = { path = "../symbi-xpu" }
-
 [dev-dependencies]
 symbi-march = { path = "../symbi-march" }
 # crates the integration tests, benches and examples name directly
