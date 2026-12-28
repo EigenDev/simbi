@@ -79,9 +79,9 @@ where
     fold_span(sim, kernels, args, span, hook, supplied).1
 }
 
-/// the first span of a stage folded in three: every phase through the stage's complete edge EMF.
+/// every phase through the stage's complete edge EMF.
 /// a driver whose tiles share an axis ring reconciles the ring across them before
-/// `fold_stage_curl_through_mark` continues the stage.
+/// `fold_stage_curl` continues the stage.
 pub fn fold_stage_through_emf<const D: usize, const DOF: usize, Mem, Sc, K>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
     kernels: &K,
@@ -95,30 +95,10 @@ pub fn fold_stage_through_emf<const D: usize, const DOF: usize, Mem, Sc, K>(
     let _ = fold_span(sim, kernels, args, StageSpan::ThroughStageEmf, hook, None);
 }
 
-/// the second span of a stage folded in three: the curl of the reconciled EMF and every phase
-/// before the correction, then the troubled-cell mark. `reconciled` is the evidence of the
-/// reconciliation the stage ran over this store after `fold_stage_through_emf`; a curl that
-/// consumes a ring's reconciled edge field is refused under evidence that names other stores.
-/// returns the number of troubled interior cells; `fold_stage_from_correction` must follow.
-pub fn fold_stage_curl_through_mark<const D: usize, const DOF: usize, Mem, Sc, K>(
-    sim: &FieldStore<D, DOF, Mem, Sc>,
-    kernels: &K,
-    args: StageArgs,
-    reconciled: &crate::axis_ring::RingsReconciled,
-    hook: &mut impl FnMut(HookPoint),
-) -> u64
-where
-    Mem: MemoryStorage,
-    Sc: Scalar + OrderedNumeric,
-    K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
-{
-    fold_span(sim, kernels, args, StageSpan::FromStageCurlThroughMark, hook, Some(Supplied::Rings(reconciled))).1
-}
-
 /// the curl of the reconciled EMF alone, of a stage whose tiles share a pole ring: the driver
 /// derives the pole faces across the tiles and repeats each tile's face-to-cell conversion
 /// before `fold_stage_after_curl_through_mark` continues the stage. `reconciled` is the evidence
-/// `fold_stage_curl_through_mark` takes.
+/// that the ring exchange covers this store and its current edge field.
 pub fn fold_stage_curl<const D: usize, const DOF: usize, Mem, Sc, K>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
     kernels: &K,

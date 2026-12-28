@@ -223,14 +223,13 @@ mod tests {
         let kinds = |span: crate::stage::StageSpan| {
             span.schedule_for(PLAN).phases.iter().map(|ph| ph.kind)
         };
-        for resume in [vec![FromStageCurlThroughMark], vec![StageCurlAlone, AfterStageCurlThroughMark]] {
-            let actual: Vec<_> = kinds(ThroughStageEmf)
-                .chain([AxisEmf])
-                .chain(resume.into_iter().flat_map(kinds))
-                .chain(kinds(FromCorrection))
-                .collect();
-            assert_eq!(actual, expected);
-        }
+        let actual: Vec<_> = kinds(ThroughStageEmf)
+            .chain([AxisEmf])
+            .chain(kinds(StageCurlAlone))
+            .chain(kinds(AfterStageCurlThroughMark))
+            .chain(kinds(FromCorrection))
+            .collect();
+        assert_eq!(actual, expected);
     }
 
     #[test]

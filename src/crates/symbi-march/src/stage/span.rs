@@ -23,7 +23,6 @@ pub enum StageSpan {
     BeforeRecovery,
     AfterRecoveryThroughMark,
     ThroughStageEmf,
-    FromStageCurlThroughMark,
     StageCurlAlone,
     AfterStageCurlThroughMark,
     FromCorrection,
@@ -93,7 +92,6 @@ impl StageSpan {
             BeforeRecovery => (update().resume, recovery()),
             AfterRecoveryThroughMark => (recovery().resume, flags()),
             ThroughStageEmf => (0, rings()),
-            FromStageCurlThroughMark => (rings().resume, flags()),
             StageCurlAlone => (rings().resume, poles()),
             AfterStageCurlThroughMark => (poles().resume, flags()),
             FromCorrection => (flags().resume, end),
@@ -147,7 +145,6 @@ mod tests {
             (BeforeRecovery, Some(C2p)),
             (AfterRecoveryThroughMark, None),
         ],
-        &[(ThroughStageEmf, Some(AxisEmf)), (FromStageCurlThroughMark, None)],
         &[
             (ThroughStageEmf, Some(AxisEmf)),
             (StageCurlAlone, None),
@@ -159,7 +156,7 @@ mod tests {
     fn every_split_preserves_enabled_phases_and_effects() {
         use crate::stage::POYNTING_PIPELINE;
         use crate::stage_readiness::performed;
-        assert_eq!(ROUTES.len(), 8);
+        assert_eq!(ROUTES.len(), 7);
         for pipeline in [STAGE_PIPELINE, POYNTING_PIPELINE] {
             for bits in 0..128 {
                 let gates = Gates {
@@ -173,6 +170,12 @@ mod tests {
                 };
                 let enabled = |phase: &&Phase| performed(phase, gates);
                 let expected: Vec<_> = pipeline.iter().filter(enabled).collect();
+                let whole = Whole.schedule_for(pipeline);
+                let full: Vec<_> = whole.phases.iter().filter(enabled).collect();
+                assert_eq!(full.len(), expected.len());
+                for (actual, wanted) in full.iter().zip(&expected) {
+                    assert!(std::ptr::eq(*actual, *wanted), "{gates:?} at {}", wanted.name);
+                }
                 for route in ROUTES {
                     let mut found = Vec::new();
                     for &(span, collective) in *route {
@@ -244,7 +247,6 @@ mod tests {
                 BeforeRecovery,
                 AfterUpdateThroughMark,
                 AfterRecoveryThroughMark,
-                FromStageCurlThroughMark,
                 StageCurlAlone,
                 AfterStageCurlThroughMark,
                 FromCorrection,

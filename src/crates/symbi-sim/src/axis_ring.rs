@@ -50,7 +50,7 @@
 //   derive_pole_faces_across(&stores);        // of tiles sharing rings cut through the azimuth
 //   reconcile_whole_rings(store);             // a tile holding every copy of its rings
 //   let reconciled = reconcile_across(&stores); // tiles sharing rings cut through the azimuth
-//   fold_stage_curl_through_mark(store, kernels, args, &reconciled, hook);
+//   fold_stage_curl(store, kernels, args, &reconciled, hook);
 //   restore_rings_from(store, &efield_ho);    // keep the reconciled ring through a redo
 // =============================================================================
 

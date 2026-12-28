@@ -48,7 +48,7 @@ use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::rmhd::Rmhd;
 use symbi_hydro::state::Prim;
 use symbi_sim::axis_ring::{axis_rings, derive_pole_faces_across, holds_whole_rings, reconcile_across, reconcile_whole_rings, ring_operations};
-use symbi_sim::stage::{FieldSet, PhaseKind, STAGE_PIPELINE, StageArgs, fold_stage, fold_stage_after_curl_through_mark, fold_stage_curl, fold_stage_curl_through_mark, fold_stage_through_emf, fold_stage_through_mark};
+use symbi_sim::stage::{FieldSet, PhaseKind, STAGE_PIPELINE, StageArgs, fold_stage, fold_stage_after_curl_through_mark, fold_stage_curl, fold_stage_through_emf, fold_stage_through_mark};
 use symbi_sim::stage_readiness::{
     Declined, Gates, Part, StageInput, StoreFacts, Version, explain, gates_of, holds_reconciled_rings, performed_phases, producers, ready_at_its_place,
     ready_at_stage_open,
@@ -567,7 +567,7 @@ fn the_curl_is_refused_ahead_of_its_dispatch_without_this_stages_reconciliation(
         assert!(!foreign.covers::<3, 3, HostMemory, f64>(sim));
         let before = face_bits(sim);
         let said = refusal(std::panic::AssertUnwindSafe(|| {
-            fold_stage_curl_through_mark::<3, 3, HostMemory, f64, Kern>(sim, k, args, &foreign, &mut |_| {});
+            fold_stage_curl::<3, 3, HostMemory, f64, Kern>(sim, k, args, &foreign, &mut |_| {});
         }));
         assert!(said.contains("the stage's curl is refused") && said.contains(Declined::RingUnreconciled(StageInput { field: FieldSet::EMF, part: Part::Interior, version: Version::After(PhaseKind::AxisEmf), reach: 0 }).reason()), "the refusal reads {said:?}");
         assert_eq!(face_bits(sim), before, "the refused curl wrote a magnetic face");
@@ -607,7 +607,7 @@ fn the_evidence_of_an_earlier_edge_field_authorizes_no_curl_of_a_new_one_on_the_
         assert!(!earlier.covers::<3, 3, HostMemory, f64>(sim), "the earlier evidence still covers a tile holding a new edge field");
         let before = face_bits(sim);
         let said = refusal(std::panic::AssertUnwindSafe(|| {
-            fold_stage_curl_through_mark::<3, 3, HostMemory, f64, Kern>(sim, k, args, &earlier, &mut |_| {});
+            fold_stage_curl::<3, 3, HostMemory, f64, Kern>(sim, k, args, &earlier, &mut |_| {});
         }));
         assert!(said.contains("the stage's curl is refused"), "the refusal reads {said:?}");
         assert_eq!(face_bits(sim), before, "the refused curl wrote a magnetic face");
@@ -617,7 +617,8 @@ fn the_evidence_of_an_earlier_edge_field_authorizes_no_curl_of_a_new_one_on_the_
     let current = reconcile_across(&stores);
     for (sim, k) in &tiles {
         let before = face_bits(sim);
-        fold_stage_curl_through_mark::<3, 3, HostMemory, f64, Kern>(sim, k, args, &current, &mut |_| {});
+        fold_stage_curl::<3, 3, HostMemory, f64, Kern>(sim, k, args, &current, &mut |_| {});
+        fold_stage_after_curl_through_mark::<3, 3, HostMemory, f64, Kern>(sim, k, args, &mut |_| {});
         assert!(face_bits(sim) != before, "the admitted curl left the tile's faces as they were");
     }
 }
@@ -704,6 +705,7 @@ fn the_stage_of_a_flat_magnetized_store_divides_at_the_curl_under_evidence_namin
     assert!(!foreign.covers::<3, 3, HostMemory, f64>(store));
     assert_eq!(face_bits(store), entry, "the two boxes open on different faces");
     fold_stage_through_emf::<3, 3, HostMemory, f64, Kern>(store, &k, args, &mut |_| {});
-    fold_stage_curl_through_mark::<3, 3, HostMemory, f64, Kern>(store, &k, args, &foreign, &mut |_| {});
+    fold_stage_curl::<3, 3, HostMemory, f64, Kern>(store, &k, args, &foreign, &mut |_| {});
+    fold_stage_after_curl_through_mark::<3, 3, HostMemory, f64, Kern>(store, &k, args, &mut |_| {});
     assert_eq!(face_bits(store), reference, "the divided stage of the box differs from the stage folded whole");
 }

@@ -26,7 +26,7 @@ mod handoff;
 pub(crate) use handoff::fold_sweeps_ahead;
 pub use handoff::{
     fold_stage, fold_stage_through_mark, fold_stage_through_mark_from, fold_stage_through_emf,
-    fold_stage_curl_through_mark, fold_stage_curl, fold_stage_after_curl_through_mark,
+    fold_stage_curl, fold_stage_after_curl_through_mark,
     fold_stage_from_correction, fold_flux_with_its_operands, fold_flux_with_its_operands_of,
     fold_fluxes_ahead, fold_stage_before_update, fold_updates_ahead, fold_stage_before_recovery,
     fold_recoveries_ahead,
