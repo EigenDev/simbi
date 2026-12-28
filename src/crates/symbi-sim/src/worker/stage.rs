@@ -340,7 +340,7 @@ pub(super) fn root_stage<const D: usize, const DOF: usize, M, Sc, K, T, L>(
     fabric: &mut Fabric<L>,
     timing: &mut WorkerTiming,
     report: &mut WorkerReport,
-    stage_hook: &mut crate::decomp::TileStageHook<'_, D, DOF, M, Sc>,
+    stage_hook: Option<&mut crate::decomp::TileStageHook<'_, D, DOF, M, Sc>>,
     cfg: &WorkerConfig,
     rings: (bool, [usize; D], u64),
     iter: u64,
@@ -362,13 +362,18 @@ where
     // the stage runs in two spans around the correction, every agreement one vote of this worker
     // for all of its tiles, so workers holding different numbers of tiles issue the same
     // collective sequence
-    let run =
-        tile_run.get_or_insert_with(|| TileRun::settle(stores, kernels, args.n_stages, rings.0, exchange));
+    let run = tile_run.get_or_insert_with(|| {
+        TileRun::settle(stores, kernels, args.n_stages, rings.0, stage_hook.is_some(), exchange)
+    });
     let plan = run
         .plan
         .open(stores.iter().map(|store| store.stage_open_facts()));
     let prepared = run.overlap.as_mut().and_then(|split| split.complete(stores, plan, args.stage));
     report.overlapped_flux_stages += u64::from(prepared.is_some());
+    report.overlapped_edge_stages += u64::from(prepared.as_ref().is_some_and(|tiles| {
+        tiles.first().is_some_and(|flux| flux.edges)
+    }));
+    let mut noop = |_: usize, _: &FieldStore<D, DOF, M, Sc>, _: crate::stage::HookPoint, _: StageArgs| {};
     let mut level_stage = WorkerStage {
         prepared,
         stores,
@@ -379,7 +384,7 @@ where
         transport,
         fabric,
         timing,
-        stage_hook,
+        stage_hook: stage_hook.unwrap_or(&mut noop),
         args,
         plan,
         n_cells: rings.1,

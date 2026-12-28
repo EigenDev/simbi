@@ -113,14 +113,19 @@ where
 /// over one stage restores it, so the redo lands outside and the correcting select freezes the cell.
 const UNRECOVERABLE_POISON: f64 = -1.0e3;
 
+/// evidence supplied by the preceding tile operation, scoped to this span.
+pub(super) enum Supplied<'a> {
+    Edges,
+    Rings(&'a crate::axis_ring::RingsReconciled),
+}
+
 pub(super) fn fold_span<const D: usize, const DOF: usize, Mem, Sc, K>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
     kernels: &K,
     args: StageArgs,
     span: StageSpan,
     hook: &mut impl FnMut(HookPoint),
-    // the evidence of a ring reconciliation across the tiles, for the span that opens at the curl
-    given: Option<&crate::axis_ring::RingsReconciled>,
+    supplied: Option<Supplied<'_>>,
 ) -> (StageOutcome, u64)
 where
     Mem: MemoryStorage,
@@ -235,7 +240,9 @@ where
                 hook(HookPoint::AfterFlux);
             }
             PhaseKind::Efield => {
-                prof("efield", || kernels.efield(sim));
+                if !matches!(supplied, Some(Supplied::Edges)) {
+                    prof("efield", || kernels.efield(sim));
+                }
                 produced_edge_field();
             }
             PhaseKind::Godunov => prof("godunov_stage", || {
@@ -258,7 +265,10 @@ where
                 // stage's reconciliation over this store: the phase before it in this span, or
                 // the reconciliation across the tiles the caller hands in
                 if let Some(inputs) = kernels.curl_inputs(sim) {
-                    let evidence = given.or(reconciled_here.as_ref()).filter(|held| held.covers(sim));
+                    let evidence = match supplied {
+                        Some(Supplied::Rings(rings)) => Some(rings),
+                        _ => reconciled_here.as_ref(),
+                    }.filter(|held| held.covers(sim));
                     if let Err(declined) = crate::stage_readiness::holds_reconciled_rings(&inputs, evidence) {
                         panic!("the stage's curl is refused: {}", declined.reason());
                     }

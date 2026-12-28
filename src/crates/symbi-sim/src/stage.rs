@@ -23,6 +23,7 @@ pub(crate) use execution::raise_troubled_cell;
 use execution::fold_span;
 
 mod handoff;
+pub(crate) use handoff::fold_sweeps_ahead;
 pub use handoff::{
     fold_stage, fold_stage_through_mark, fold_stage_through_mark_from, fold_stage_through_emf,
     fold_stage_curl_through_mark, fold_stage_curl, fold_stage_after_curl_through_mark,
@@ -169,6 +170,7 @@ pub struct AfterUpdate {
 #[derive(Debug)]
 pub struct FluxAhead {
     store: usize,
+    pub(crate) edges: bool,
 }
 
 /// a store folded up to its recovery (`fold_stage_before_recovery`), the recovery phase's hook

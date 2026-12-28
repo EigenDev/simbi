@@ -43,6 +43,10 @@ fn magnetic_faces_survive_a_cut_correction_and_a_rejected_corrector() {
                         ("RAYON_NUM_THREADS", "2".into()),
                         ("SYMBI_TILE_SCHEDULE", mode.into()),
                         ("W_OVERLAP", expected.to_string()),
+                        (
+                            "W_EDGES",
+                            if ct == "contact" { expected } else { 0 }.to_string(),
+                        ),
                     ],
                 );
                 assert_all_ok(&outcomes, mode);
@@ -107,6 +111,12 @@ fn transverse_faces_wait_for_the_halo_in_every_sweep() {
         })
         .seed_faces(|dd, [x, y, z]| [y, z, x][dd])
         .build();
+    assert!(
+        sim.substrate()
+            .ct_method(CtMethod::Uct)
+            .split_efield(&sim)
+            .is_none()
+    );
     for solver in [Solver::Hlle, Solver::Hlld] {
         check_windows(&sim, sim.substrate().with_solver(solver).unwrap());
         check_windows(&volume, volume.substrate().with_solver(solver).unwrap());
@@ -198,4 +208,113 @@ fn check_windows<const D: usize>(
             }
         }
     }
+    check_edges(store, &kernels);
+}
+
+fn check_edges<const D: usize>(
+    store: &FieldStore<D, 3, HostMemory, f64>,
+    kernels: &impl KernelSet<D, 3, HostMemory, f64>,
+) {
+    let mhd = store.fields.mhd.as_ref().unwrap();
+    let faces = kernels.split_flux(store).unwrap();
+    let edges = kernels.split_efield(store).expect("contact edges");
+    let active = if D == 2 { 1 } else { 3 };
+    let fields = &mhd.efield.e[..active];
+    let clear = || {
+        for field in fields {
+            field
+                .upload(&vec![f64::NAN; field.domain().volume()])
+                .unwrap();
+        }
+    };
+    clear();
+    for dd in 0..D {
+        kernels.flux(store, dd);
+    }
+    kernels.efield(store);
+    let expected: Vec<_> = fields
+        .iter()
+        .map(|field| field.download().unwrap())
+        .collect();
+    for dd in 0..D {
+        for field in
+            std::iter::once(&store.fields.flux[dd].den).chain((0..3).map(|kk| &mhd.bflux[dd][kk]))
+        {
+            field
+                .upload(&vec![f64::NAN; field.domain().volume()])
+                .unwrap();
+        }
+        (faces.interior)(store, dd);
+    }
+    for early in [true, false] {
+        clear();
+        if early {
+            (edges.interior)(store);
+        } else {
+            for dd in 0..D {
+                (faces.boundary)(store, dd);
+            }
+            (edges.boundary)(store);
+        }
+        for (slot, field) in fields.iter().enumerate() {
+            let actual = field.download().unwrap();
+            let mut checked = 0;
+            for edge in field.domain().iter() {
+                // both transverse face pairs need two cells on each side.
+                let local = (0..D).all(|dd| {
+                    let cells = &store.geom.interior.spaces[dd];
+                    (D == 3 && dd == slot)
+                        || (edge[dd] >= cells.lo + 2
+                            && edge[dd] <= cells.lo + cells.size() as isize - 2)
+                });
+                let ii = field.domain().flat_index(edge);
+                let want = expected[slot][ii];
+                assert!(want.is_finite());
+                if local == early {
+                    assert_eq!(
+                        actual[ii].to_bits(),
+                        want.to_bits(),
+                        "edge {slot} at {edge:?}"
+                    );
+                    checked += 1;
+                } else {
+                    assert!(actual[ii].is_nan(), "duplicate edge {slot} at {edge:?}");
+                }
+            }
+            assert!(checked > 0 && checked < field.domain().volume());
+        }
+    }
+}
+
+#[test]
+fn a_flux_hook_keeps_the_edge_solve_after_the_last_face_write() {
+    if in_worker_role() {
+        worker_main();
+    }
+    let test = "overlap::a_flux_hook_keeps_the_edge_solve_after_the_last_face_write";
+    let arm = Arm {
+        cuts0: vec![29],
+        cuts1: vec![35],
+        owner: vec![0, 0, 1, 1],
+    };
+    let run = |mode: &str, change: bool| {
+        let mut env = vec![
+            ("SYMBI_TILE_SCHEDULE", mode.into()),
+            ("RAYON_NUM_THREADS", "2".into()),
+        ];
+        if change {
+            env.push(("W_ALTER_FLUX", "1".into()));
+        }
+        let workers = run_arm(test, mode, &arm, &env);
+        assert_all_ok(&workers, mode);
+        let grid = assemble(&workers, mode);
+        assert!(assembled_div(&grid) < DIV_TOL);
+        grid.faces
+    };
+    let ordered = run("order", true);
+    assert!(
+        ordered != run("order", false),
+        "hook did not change any face"
+    );
+    assert!(ordered == run("auto", true), "edge used a stale face flux");
 }

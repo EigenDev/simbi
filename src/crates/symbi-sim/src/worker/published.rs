@@ -45,7 +45,7 @@ pub fn evolve_worker_published<const D: usize, const DOF: usize, M, K, T, L, F>(
     cfg: &WorkerConfig,
     continuous: Option<&ContinuousTracerContext<'_, D>>,
     slip: Option<&SlipPlans<'_, D>>,
-    stage_hook: &mut crate::decomp::TileStageHook<'_, D, DOF, M>,
+    mut stage_hook: Option<&mut crate::decomp::TileStageHook<'_, D, DOF, M>>,
     on_primed: &mut PrimedHook<'_, D, DOF, M, L>,
     on_step: F,
 ) -> Result<WorkerReport, WorkerError>
@@ -324,7 +324,7 @@ where
                 transport,
                 fabric: &mut *fabric,
                 cfg,
-                stage_hook: &mut *stage_hook,
+                stage_hook: stage_hook.as_deref_mut(),
                 timing,
                 report,
                 step,

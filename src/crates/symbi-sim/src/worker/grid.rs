@@ -115,7 +115,7 @@ where
                     &mut *self.fabric,
                     &mut *self.timing,
                     &mut *self.report,
-                    &mut |_, _, _, _| {},
+                    None,
                     self.cfg,
                     (self.has_axis_rings, self.n_cells, self.ring_len),
                     iter,

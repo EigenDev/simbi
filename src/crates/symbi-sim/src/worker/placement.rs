@@ -5,7 +5,7 @@
 // opening state and returns one completion token per tile for the stage fold.
 //
 // usage:
-//  let run = TileRun::settle(stores, kernels, stages, shared_ring, exchange);
+//  let run = TileRun::settle(stores, kernels, stages, shared_ring, has_stage_hook, exchange);
 //  let made = run.issue(last, prepared, stores, kernels, args, hook);
 // =============================================================================
 
@@ -49,6 +49,7 @@ impl<const D: usize, const DOF: usize, M: MemorySpace, Sc: WorkerScalar> TileRun
         kernels: &[&K],
         stages: usize,
         shared_ring: bool,
+        has_stage_hook: bool,
         exchange: &crate::plan_exchange::PlanExchange<'_, D>,
     ) -> Self {
         assert_eq!(stores.len(), kernels.len(), "one kernel set per tile");
@@ -94,7 +95,7 @@ impl<const D: usize, const DOF: usize, M: MemorySpace, Sc: WorkerScalar> TileRun
             recoveries.clear();
         }
         let overlap = if selected.flux && stages > 1 {
-            Overlap::bind(exchange, stores, kernels)
+            Overlap::bind(exchange, stores, kernels, has_stage_hook)
         } else {
             None
         };

@@ -43,7 +43,7 @@ where
     pub(super) transport: &'a T,
     pub(super) fabric: &'a mut Fabric<L>,
     pub(super) cfg: &'a WorkerConfig,
-    pub(super) stage_hook: &'a mut crate::decomp::TileStageHook<'h, D, DOF, M>,
+    pub(super) stage_hook: Option<&'a mut crate::decomp::TileStageHook<'h, D, DOF, M>>,
     pub(super) timing: &'a mut WorkerTiming,
     pub(super) report: &'a mut WorkerReport,
     pub(super) step: StepPlan<'a>,
@@ -105,7 +105,6 @@ where
         let a_n = &self.a_n;
         let stores = &mut *self.stores;
         let fabric = &mut *self.fabric;
-        let stage_hook = &mut *self.stage_hook;
         let timing = &mut *self.timing;
         let report = &mut *self.report;
         let tile_run = &mut *self.tile_run;
@@ -137,7 +136,7 @@ where
                 &mut *fabric,
                 &mut *timing,
                 &mut *report,
-                &mut *stage_hook,
+                self.stage_hook.as_deref_mut(),
                 cfg,
                 (has_axis_rings, n_cells, ring_len),
                 iter,

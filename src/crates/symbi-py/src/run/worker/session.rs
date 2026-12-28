@@ -477,6 +477,20 @@ where
             announce_retry_guard(cfg, &*stores[0]);
         }
         let cut_trace = cut_trace_requested()?;
+        // a declared target adds its residual before every recovery.
+        let mut restore_target = |tile: usize,
+                                  store: &symbi_sim::state::FieldStore<D, DOF, DefaultMemory, f64>,
+                                  point: symbi_sim::stage::HookPoint,
+                                  args: symbi_sim::stage::StageArgs| {
+            if let (symbi_sim::stage::HookPoint::BeforeC2p, Some(residuals)) = (point, residuals.as_ref()) {
+                symbi::sim::refinement::equilibrium::accumulate(
+                    &residuals[tile],
+                    &store.fields.cons,
+                    &store.geom.interior,
+                    args.ac * args.dt,
+                );
+            }
+        };
         let report = symbi_sim::worker::evolve_worker_published(
             &tile_ids,
             &mut stores,
@@ -488,20 +502,7 @@ where
             &worker_cfg,
             continuous_context.as_ref(),
             slip_context.as_ref(),
-            // the declared target's residual, added back before the recovery of every stage
-            &mut |tile: usize,
-                  store: &symbi_sim::state::FieldStore<D, DOF, DefaultMemory, f64>,
-                  point: symbi_sim::stage::HookPoint,
-                  args: symbi_sim::stage::StageArgs| {
-                if let (symbi_sim::stage::HookPoint::BeforeC2p, Some(residuals)) = (point, residuals.as_ref()) {
-                    symbi::sim::refinement::equilibrium::accumulate(
-                        &residuals[tile],
-                        &store.fields.cons,
-                        &store.geom.interior,
-                        args.ac * args.dt,
-                    );
-                }
-            },
+            if residuals.is_some() { Some(&mut restore_target) } else { None },
             &mut on_primed,
             |iter, time, sh, fabric| {
                 if fault.exit_after == Some(iter) {

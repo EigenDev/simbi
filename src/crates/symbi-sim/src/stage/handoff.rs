@@ -9,6 +9,7 @@
 
 #[cfg(debug_assertions)]
 use super::StageWriteAudit;
+use super::execution::Supplied;
 use super::{
     AfterUpdate, FieldStore, FluxAhead, HookPoint, KernelSet, MadeApart, MemoryStorage,
     OrderedNumeric, Phase, PhaseKind, Recovered, RecoveryDue, Scalar, StageArgs, StageOutcome,
@@ -69,13 +70,13 @@ where
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    let (store, span) = match made {
-        MadeApart::Flux(flux) => (flux.store, StageSpan::WithFluxThroughMark),
-        MadeApart::Update(after) => (after.store, StageSpan::AfterUpdateThroughMark),
-        MadeApart::Recovery(recovered) => (recovered.store, StageSpan::AfterRecoveryThroughMark),
+    let (store, span, supplied) = match made {
+        MadeApart::Flux(flux) => (flux.store, StageSpan::WithFluxThroughMark, flux.edges.then_some(Supplied::Edges)),
+        MadeApart::Update(after) => (after.store, StageSpan::AfterUpdateThroughMark, None),
+        MadeApart::Recovery(recovered) => (recovered.store, StageSpan::AfterRecoveryThroughMark, None),
     };
     assert_eq!(store, store_id(sim), "the store resumed is the store the operator was made on");
-    fold_span(sim, kernels, args, span, hook, None).1
+    fold_span(sim, kernels, args, span, hook, supplied).1
 }
 
 /// the first span of a stage folded in three: every phase through the stage's complete edge EMF.
@@ -111,7 +112,7 @@ where
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    fold_span(sim, kernels, args, StageSpan::FromStageCurlThroughMark, hook, Some(reconciled)).1
+    fold_span(sim, kernels, args, StageSpan::FromStageCurlThroughMark, hook, Some(Supplied::Rings(reconciled))).1
 }
 
 /// the curl of the reconciled EMF alone, of a stage whose tiles share a pole ring: the driver
@@ -129,7 +130,7 @@ pub fn fold_stage_curl<const D: usize, const DOF: usize, Mem, Sc, K>(
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    let _ = fold_span(sim, kernels, args, StageSpan::StageCurlAlone, hook, Some(reconciled));
+    let _ = fold_span(sim, kernels, args, StageSpan::StageCurlAlone, hook, Some(Supplied::Rings(reconciled)));
 }
 
 /// every phase after the curl before the correction, then the troubled-cell mark, on a store
@@ -239,7 +240,25 @@ where
     Sc: Scalar + OrderedNumeric,
     FieldStore<D, DOF, Mem, Sc>: Sync,
 {
+    fold_sweeps_ahead(stores, fluxes, None)
+}
+
+/// when local edges were issued during exchange, finish the boundary edges
+/// on each tile after its final face direction. the token covers both writes.
+pub(crate) fn fold_sweeps_ahead<const D: usize, const DOF: usize, Mem, Sc>(
+    stores: &[&FieldStore<D, DOF, Mem, Sc>],
+    fluxes: &[crate::substrate_seam::FluxApart<D, DOF, Mem, Sc>],
+    edges: Option<&[crate::substrate_seam::SplitEdges<D, DOF, Mem, Sc>]>,
+) -> Vec<FluxAhead>
+where
+    Mem: MemoryStorage,
+    Sc: Scalar + OrderedNumeric,
+    FieldStore<D, DOF, Mem, Sc>: Sync,
+{
     assert_eq!(stores.len(), fluxes.len());
+    if let Some(edges) = edges {
+        assert_eq!(stores.len(), edges.len());
+    }
     assert!(Mem::IS_HOST_RESIDENT && !Mem::IS_DEVICE_ACCESSIBLE, "the stores are host stores");
     assert!(flux_leads_the_stage(), "a phase ahead of the flux writes a field the flux reads");
     prof("flux", || {
@@ -251,9 +270,12 @@ where
             for dd in 0..D {
                 fluxes[kk](sim, dd);
             }
+            if let Some(edges) = edges {
+                (edges[kk].boundary)(sim);
+            }
         })
     });
-    stores.iter().map(|sim| FluxAhead { store: store_id(*sim) }).collect()
+    stores.iter().map(|sim| FluxAhead { store: store_id(*sim), edges: edges.is_some() }).collect()
 }
 
 /// the first span of a stage whose conserved update is made apart: every phase before the
@@ -272,14 +294,14 @@ where
     Sc: Scalar + OrderedNumeric,
     K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
-    let span = match flux {
+    let (span, supplied) = match flux {
         Some(flux) => {
             assert_eq!(flux.store, store_id(sim), "the store opened is the store fluxed");
-            StageSpan::WithFluxBeforeUpdate
+            (StageSpan::WithFluxBeforeUpdate, flux.edges.then_some(Supplied::Edges))
         }
-        None => StageSpan::BeforeUpdate,
+        None => (StageSpan::BeforeUpdate, None),
     };
-    let _ = fold_span(sim, kernels, args, span, hook, None);
+    let _ = fold_span(sim, kernels, args, span, hook, supplied);
     UpdateDue { store: store_id(sim) }
 }
 

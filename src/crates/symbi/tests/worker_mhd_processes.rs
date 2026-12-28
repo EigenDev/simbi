@@ -276,23 +276,51 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
     };
     let mut stores: Vec<&mut FieldStore<2, 3, HostMemory, f64>> = built.iter_mut().map(|s| &mut **s).collect();
     let kernel_refs: Vec<_> = kernels.iter().collect();
-    let report = evolve_worker(
-        &tiles,
-        &mut stores,
-        &kernel_refs,
-        &devices,
-        &exchange,
-        &LocalCopy,
-        &mut fabric,
-        &cfg,
-        |_, _, _, _| Ok(ControlFlow::Continue(())),
-    )?;
+    let hooked = env_u64("W_ALTER_FLUX").is_some();
+    let report = if hooked {
+        let mut changes = 0;
+        let report = symbi_sim::worker::evolve_worker_traced(
+            &tiles, &mut stores, &kernel_refs, &devices, &exchange, &LocalCopy,
+            &mut fabric, &cfg, None, None,
+            &mut |_, store, point, args| {
+                if matches!(point, symbi_sim::stage::HookPoint::AfterFlux) && args.stage == 1 {
+                    let face = std::array::from_fn(|dd| store.geom.interior.spaces[dd].lo + 6);
+                    let flux = &store.fields.mhd.as_ref().unwrap().bflux[0][1];
+                    flux.set(face, flux.read_one(face).unwrap() + 0.03125);
+                    changes += 1;
+                }
+            },
+            |_, _, _, _| Ok(ControlFlow::Continue(())),
+        )?;
+        assert_eq!(changes, tiles.len() as u64 * STEPS);
+        report
+    } else {
+        evolve_worker(
+            &tiles,
+            &mut stores,
+            &kernel_refs,
+            &devices,
+            &exchange,
+            &LocalCopy,
+            &mut fabric,
+            &cfg,
+            |_, _, _, _| Ok(ControlFlow::Continue(())),
+        )?
+    };
     fabric.finish(TRANSFER_DEADLINE)?;
+    if let Some(expected) = env_u64("W_EDGES") {
+        assert_eq!(report.overlapped_edge_stages, expected, "completed edge partitions");
+    }
     if let Some(expected) = env_u64("W_OVERLAP") {
         assert_eq!(report.rejections, 1);
         assert_eq!(report.overlapped_flux_stages, expected, "completed split sweeps");
         assert_eq!(report.flux_stages_together, 2 * expected);
         assert_eq!((report.update_stages_together, report.recovery_stages_together), (0, 0));
+    }
+    if hooked {
+        assert_eq!(report.overlapped_edge_stages, 0);
+        let ordered = std::env::var("SYMBI_TILE_SCHEDULE").unwrap() == "order";
+        assert_eq!(report.overlapped_flux_stages, if ordered { 0 } else { STEPS });
     }
     drop(stores);
     std::fs::write(&out, dump(&built, &mine, &partition)).unwrap();

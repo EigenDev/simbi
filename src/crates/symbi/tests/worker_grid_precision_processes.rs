@@ -285,6 +285,7 @@ macro_rules! precision {
                 fabric.finish(TRANSFER_DEADLINE)?;
                 if let Some(count) = env_u64("W_OVERLAP") {
                     assert_eq!(report.overlapped_flux_stages, count);
+                    assert_eq!(report.overlapped_edge_stages, count);
                 }
                 drop(stores);
                 std::fs::write(&out, dump(&built, &mine, &partition)).unwrap();

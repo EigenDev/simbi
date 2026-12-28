@@ -180,6 +180,8 @@ pub struct WorkerReport {
     /// stage sweeps completed from a local pass issued during halo exchange
     /// and a boundary pass, including stages on attempts later rejected
     pub overlapped_flux_stages: u64,
+    /// face handoffs that also completed the edge EMF, including rejected attempts
+    pub overlapped_edge_stages: u64,
     /// stages whose face fluxes this worker computed one tile to a pool thread
     pub flux_stages_together: u64,
     /// stages whose conserved updates this worker made one tile to a pool thread
@@ -394,7 +396,7 @@ where
         &mut Fabric<L>,
     ) -> Result<ControlFlow<()>, WorkerError>,
 {
-    evolve_worker_traced(
+    evolve_worker_published(
         tiles,
         stores,
         kernels,
@@ -405,7 +407,8 @@ where
         cfg,
         None,
         None,
-        &mut |_, _, _, _| {},
+        None,
+        &mut |_, _| Ok(()),
         on_step,
     )
 }
@@ -466,7 +469,7 @@ where
         cfg,
         continuous,
         slip,
-        stage_hook,
+        Some(stage_hook),
         &mut |_, _| Ok(()),
         on_step,
     )
