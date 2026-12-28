@@ -280,6 +280,38 @@ pub fn operands_available_ahead_of(pipeline: &[Phase], gates: Gates, kind: Phase
     Ok(())
 }
 
+/// a face partition may also supply its incident edges when the face
+/// solve is their sole in-stage producer and the edge scratch is available
+/// throughout the prefix. the caller checks the hook and spatial support.
+pub fn edges_follow_opening_flux(pipeline: &[Phase], gates: Gates, inputs: &[StageInput]) -> bool {
+    use FieldSet as F;
+    use PhaseKind::{Efield, Flux};
+
+    let Some(at) = pipeline.iter().position(|phase| phase.kind == Efield) else {
+        return false;
+    };
+    let edge = &pipeline[at];
+    if !performed(edge, gates) || edge.writes != F::EMF
+        || pipeline[..at].iter().any(|ph| performed(ph, gates) && ph.reads.or(ph.writes).meets(F::EMF))
+    {
+        return false;
+    }
+    let mut reads = F::NONE;
+    for input in inputs {
+        let available = match input.version {
+            Version::StageEntry => F::PRIM.or(F::MAG),
+            Version::After(Flux) => F::FLUX,
+            _ => return false,
+        };
+        if input.part != Part::Interior || !available.contains(input.field) {
+            return false;
+        }
+        reads = reads.or(input.field);
+    }
+    reads == F::FLUX.or(F::PRIM).or(F::MAG)
+        && operands_available_ahead_of(pipeline, gates, Efield, inputs).is_ok()
+}
+
 /// whether the operator of kind `kind`, consuming `inputs`, may run on a store holding `facts`
 /// as its stage opens, under the stage order `pipeline` and the store's `gates`
 pub fn ready_at_stage_open(pipeline: &[Phase], gates: Gates, kind: PhaseKind, inputs: &[StageInput], facts: StoreFacts) -> Result<(), Declined> {
@@ -309,6 +341,34 @@ mod tests {
     const INTERIOR: StageInput = StageInput { field: FieldSet::PRIM, part: Part::Interior, version: Version::StageEntry, reach: 0 };
     const HALO: StageInput = StageInput { field: FieldSet::PRIM, part: Part::Halo, version: Version::StageEntry, reach: 2 };
     const FLUX: [StageInput; 2] = [INTERIOR, HALO];
+
+    #[test]
+    fn edges_can_follow_the_opening_flux_only_when_the_fan_supplies_their_last_input() {
+        let gates = Gates { magnetic: true, ..Gates::gas(false, false, true, false) };
+        let mag = StageInput { field: FieldSet::MAG, ..INTERIOR };
+        let contact = [INTERIOR, mag, HIGH_ORDER];
+        assert!(edges_follow_opening_flux(STAGE_PIPELINE, gates, &contact));
+        assert!(!edges_follow_opening_flux(STAGE_PIPELINE, gates, &[INTERIOR, mag]));
+        let speeds = StageInput {
+            field: FieldSet::WAVE_SPEEDS,
+            version: Version::After(PhaseKind::WaveSpeeds),
+            ..INTERIOR
+        };
+        let uct = [INTERIOR, mag, HIGH_ORDER, speeds];
+        assert!(!edges_follow_opening_flux(STAGE_PIPELINE, Gates { speeds: true, ..gates }, &uct));
+        assert!(!edges_follow_opening_flux(crate::stage::POYNTING_PIPELINE, gates, &contact));
+
+        let prior = |reads, writes| with_ahead(Phase {
+            name: "prior", kind: PhaseKind::SnapshotStage, reads, writes, gate: Gate::Always,
+        });
+        for pipeline in [
+            prior(FieldSet::EMF, FieldSet::NONE),
+            prior(FieldSet::NONE, FieldSet::EMF),
+            prior(FieldSet::NONE, FieldSet::MAG),
+        ] {
+            assert!(!edges_follow_opening_flux(&pipeline, gates, &contact));
+        }
+    }
 
     fn every_gate() -> Vec<Gates> {
         (0..16).map(|bits| Gates::gas(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0)).collect()
