@@ -274,6 +274,7 @@ where
                 value: self.cfl,
             });
         }
+        self.timestepping.validate_for(R::SPEC)?;
         let sim = SimStateGeneric::new(
             self.regime,
             self.eos,
@@ -545,6 +546,8 @@ pub enum ConfigError {
     MissingSpacing,
     /// a grid scalar (cells / spacing / cfl) was non-positive.
     NonPositive { field: &'static str, value: f64 },
+    /// the magnetic stage history supports forward Euler and SSP-RK2.
+    Rk3ConstrainedTransport,
     /// the requested Riemann solver is invalid for the regime family (see [`crate::substrate_seam::Solver::valid_for`]).
     SolverRegimeMismatch {
         solver: crate::substrate_seam::Solver,
@@ -567,6 +570,9 @@ impl std::fmt::Display for ConfigError {
             ConfigError::NonPositive { field, value } => {
                 write!(f, "config: {field} must be positive (got {value:e})")
             }
+            ConfigError::Rk3ConstrainedTransport => f.write_str(
+                "config: MHD constrained transport supports Euler and RK2. RK3 is unsupported.",
+            ),
             ConfigError::SolverRegimeMismatch { solver, regime } => {
                 write!(
                     f,
@@ -579,3 +585,64 @@ impl std::fmt::Display for ConfigError {
 }
 
 impl std::error::Error for ConfigError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use symbi_geometry::Cartesian;
+    use symbi_hydro::{Newtonian, Rmhd, eos::IdealGas};
+    use symbi_xpu::{CpuSpace, HostMemory};
+
+    type Plane<R, Sc> = SimStateGeneric<R, 2, 3, Cartesian, IdealGas<Sc>, CpuSpace, HostMemory, Sc>;
+
+    fn check_ct_scheme<Sc: Scalar + OrderedNumeric>(gamma: Sc, scheme: Timestepping) {
+        let grid = || {
+            Plane::<Rmhd, Sc>::build(Rmhd, IdealGas { gamma }, Cartesian)
+                .cells([8, 8])
+                .spacing([1.0; 2])
+                .timestepping(scheme)
+        };
+        if scheme == Timestepping::Rk3 {
+            let err = grid().allocate().err().expect("RK3 reached a CT grid");
+            let raw = grid().finish().err().expect("RK3 reached an unseeded CT grid");
+            assert!(matches!(err, ConfigError::Rk3ConstrainedTransport));
+            assert_eq!(raw.detail, err.to_string());
+        } else {
+            grid().allocate().expect("supported CT scheme");
+            grid().finish().expect("supported unseeded CT scheme");
+        }
+    }
+
+    #[test]
+    fn rk3_admission_distinguishes_magnetized_and_unmagnetized_regimes() {
+        use symbi_hydro::{
+            ISO_MHD_SPEC, ISO_NEWTONIAN_SPEC, NEWTONIAN_MHD_SPEC, NEWTONIAN_SPEC, RHD_SPEC, RMHD_SPEC,
+        };
+
+        for regime in [&NEWTONIAN_MHD_SPEC, &ISO_MHD_SPEC, &RMHD_SPEC] {
+            assert!(Timestepping::Euler.validate_for(regime).is_ok());
+            assert!(Timestepping::Rk2.validate_for(regime).is_ok());
+            assert!(matches!(
+                Timestepping::Rk3.validate_for(regime),
+                Err(ConfigError::Rk3ConstrainedTransport)
+            ));
+        }
+        for regime in [&NEWTONIAN_SPEC, &ISO_NEWTONIAN_SPEC, &RHD_SPEC] {
+            assert!(Timestepping::Rk3.validate_for(regime).is_ok());
+        }
+    }
+
+    #[test]
+    fn rk3_requires_a_supported_magnetic_stage_history() {
+        for scheme in [Timestepping::Euler, Timestepping::Rk2, Timestepping::Rk3] {
+            check_ct_scheme(1.4_f32, scheme);
+            check_ct_scheme(1.4_f64, scheme);
+            Plane::<Newtonian, f64>::build(Newtonian, IdealGas { gamma: 1.4 }, Cartesian)
+                .cells([8, 8])
+                .spacing([1.0; 2])
+                .timestepping(scheme)
+                .allocate()
+                .expect("hydrodynamics supports all three schemes");
+        }
+    }
+}

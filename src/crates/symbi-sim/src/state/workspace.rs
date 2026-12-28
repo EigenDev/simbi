@@ -25,13 +25,20 @@ pub enum Timestepping {
 }
 
 impl Timestepping {
+    /// CT stores one predictor EMF and curls its trapezoidal average on the RK2 corrector.
+    pub fn validate_for(self, regime: &symbi_hydro::RegimeSpec) -> Result<(), super::ConfigError> {
+        match self {
+            Self::Rk3 if regime.is_mhd => Err(super::ConfigError::Rk3ConstrainedTransport),
+            Self::Euler | Self::Rk2 | Self::Rk3 => Ok(()),
+        }
+    }
+
     /// the explicit SSP scheme as Shu-Osher convex coefficients: one `(a0, ac)` row per stage,
     /// where stage `i` updates `cons = a0*u_n + ac*(cons - dt*div(F) + dt*S)`. forward-Euler is
     /// the single row `(0, 1)`; SSP-RK2 (Heun) is the predictor `(0,1)` + the trapezoidal
     /// corrector `(1/2, 1/2)`; SSP-RK3 (Shu-Osher) adds the `(3/4, 1/4)` + `(1/3, 2/3)` rows.
-    /// `a0 + ac == 1` for every row (SSP consistency). this table is the integrator — the one
-    /// `godunov_stage` kernel reads `(a0, ac)` as runtime scalars, so adding a scheme is a row
-    /// in this table.
+    /// `a0 + ac == 1` for every row (SSP consistency). the gas stage reads these coefficients
+    /// as runtime scalars. [`Self::validate_for`] checks that the magnetic update supports the scheme.
     pub const fn stages(self) -> &'static [(f64, f64)] {
         match self {
             Self::Euler => &[(0.0, 1.0)],

@@ -88,8 +88,8 @@ where
     /// coarse cells [cov_lo, cov_hi) lives at [r*cov_lo, r*cov_hi)). `x_lo` stays the
     /// global physical origin — the coordinate of index 0 — so `geom.centroid` is
     /// correct on every level with the same formula.
-    /// crate-internal: the amr hierarchy builds fine levels at absolute indices; the public
-    /// constructor is [`super::SimBuilder`] (which always uses `interior_lo = [0; D]`).
+    /// the AMR hierarchy builds fine levels at absolute indices. [`super::SimBuilder`]
+    /// uses `interior_lo = [0; D]`.
     #[allow(clippy::too_many_arguments)]
     pub fn new_at(
         regime: R,
@@ -108,6 +108,11 @@ where
     where
         Mem: MemorySpace,
     {
+        timestepping.validate_for(R::SPEC).map_err(|err| symbi_xpu::XpuError {
+            operation: "configure time integration",
+            code: -1,
+            detail: err.to_string(),
+        })?;
         let ng_i = ng as isize;
         let allocated = Domain::new(std::array::from_fn(|ax| Space {
             name: axis_name(ax),

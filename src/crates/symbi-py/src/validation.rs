@@ -119,10 +119,14 @@ pub(super) fn validate_configuration(
 /// single-process entry adds its device request on top
 pub(super) fn validate_config_checks(cfg: &Config) -> Result<(), String> {
     poynting::check_restart(cfg)?;
+    let preflight_spec = regime_spec_for(&cfg.regime)?;
+    cfg.timestepping
+        .validate_for(preflight_spec)
+        .map_err(|err| err.to_string())?;
     // the cartesian constrained-transport curl reads one uniform width per axis; on a mapped axis
     // the staggered field would evolve on the uniform lattice while the gas moves on the mapped one
     let spacings = [&cfg.x1_spacing, &cfg.x2_spacing, &cfg.x3_spacing];
-    if cfg.regime.contains("mhd")
+    if preflight_spec.is_mhd
         && cfg.coord_system == "cartesian"
         && cfg.dims >= 2
         && spacings[..cfg.dims.min(3)]
@@ -195,7 +199,6 @@ pub(super) fn validate_config_checks(cfg: &Config) -> Result<(), String> {
     // of those and defers the failure to dispatch, after a queue slot has been spent.
     // the same law the run will attach under, so the pre-flight check validates the
     // configuration that will actually execute rather than a flat stand-in.
-    let preflight_spec = regime_spec_for(&cfg.regime)?;
     lower_configured_sources(
         &cfg.source_jsons,
         preflight_spec,
