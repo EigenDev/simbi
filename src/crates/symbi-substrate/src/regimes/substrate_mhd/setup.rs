@@ -202,13 +202,10 @@ where
         }
     }
 
-    /// first-order flux correction for the MHD regimes: the shared face-based gas redo (first-order
-    /// flux = the light-cone Lax-Friedrichs / Rusanov fan) plus the constrained-transport re-sync.
-    /// the induction/CT subsystem is invariant under a gas FOFC — B evolves by curl-of-EMF,
-    /// independent of the gas c2p — so the face field, EMF, and curl stay high-order; the redo only
-    /// (a) restores the HO induction flux for the cell-B predictor so its magnetic-energy patch is
-    /// the small HO reconciliation (not the FO-vs-HO shock), and (b) re-runs `bcell_from_bface` on the
-    /// patch stages to re-attach `bcell = interp(bface_HO)` + the patch onto the corrected gas.
+    /// redo the gas update with corrected face fluxes. splice the first-order
+    /// EMF on edges touching flagged cells, then curl from the saved faces
+    /// and interpolate the cell field. where CT supplies energy transport,
+    /// rebuild that flux from the stage EMF before time averaging.
     ///
     /// on a curved background the redo continues into the conservative source replay: with the
     /// spliced flux and EMF fixed, the pointwise geometric source is scaled per cell to the

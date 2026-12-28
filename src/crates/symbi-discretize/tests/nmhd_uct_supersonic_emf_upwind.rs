@@ -19,7 +19,7 @@
 // grid, evolved purely by the CT induction loop (uniform rho/p/v -> the gas is
 // frozen, only B advects). it chains the production kernels through the CPU
 // interpreter harness:
-//   nmhd_edge_emf_uct_hllc_gv (the master EMF) -> rmhd_ct_curl_2d_dir_gv (induction)
+//   nmhd_edge_emf_uct_hlld_gv (edge EMF) -> rmhd_ct_curl_2d_dir_gv (induction)
 // over N steps, asserting B / magnetic energy stays bounded and finite. with the
 // correct upwind pairing the loop translates and stays bounded; with the
 // downwind-paired bug the magnetic energy diverges. flipping by_w<->by_e at
@@ -298,7 +298,7 @@ fn build_emf_inputs(sim: &Sim) -> EmfInputs {
     e
 }
 
-// run the production NMHD uct-hllc edge EMF kernel over the interior corners. returns
+// run the production NMHD UCT-HLLD edge EMF kernel over the interior corners. returns
 // the full Ez buffer (corner field, cell-indexed: ez[i,j] = E_z at corner (i-1/2,j-1/2)).
 fn run_edge_emf(sim: &Sim) -> Vec<f64> {
     let inp = build_emf_inputs(sim);

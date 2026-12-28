@@ -65,7 +65,7 @@ pub enum Recon {
     /// piecewise linear, runtime-theta limiter family (theta-MC / van leer / pcm at 0).
     #[default]
     Plm,
-    /// piecewise parabolic (colella & woodward 1984 monotonized interfaces) supplying
+    /// piecewise parabolic with the Colella and Sekora (2008) extremum-preserving limiter, supplying
     /// method-of-lines face states; carries its own monotonicity constraint, no theta.
     Ppm,
 }

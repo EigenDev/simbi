@@ -163,7 +163,7 @@ pub(crate) fn complete_stage_emf<const D: usize, const DOF: usize, Mem, Sc>(
 ///                  E* = E(B*), so the averaged EMF is a true midpoint
 ///   RK2 corrector  restore the anchor B^n the predictor saved, curl the averaged EMF once from it
 ///   forward Euler  anchor B^n in bface_n (the FOFC redo anchor), curl directly
-/// then the pole faces of a store holding its rings whole, and the face->cell B interpolation with the 1/2|B|^2 magnetic-energy correction.
+/// derive the pole faces and interpolate the cell field from the updated faces.
 pub(crate) fn curl_stage_emf<const D: usize, const DOF: usize, Mem, Sc>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
     has_energy: bool,

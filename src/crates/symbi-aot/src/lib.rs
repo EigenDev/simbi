@@ -18,7 +18,7 @@
 // =============================================================================
 
 // the CPU field descriptor the generated kernels take. carries the buffer
-// pointer plus its pre-multiplied row-major strides, so a kernel's per-cell index
+// pointer plus its precomputed axis-0-fastest strides, so a kernel's per-cell index
 // arithmetic reads `lo` / `strides` off a single descriptor and indexes `data`
 // directly. the strides are computed once at construction (host-side, per kernel
 // launch) from `symbi_algebra::strides_from_extent`, the single definition of the

@@ -54,11 +54,8 @@ pub trait WithExcision: Sized {
 // classification enums
 // =============================================================================
 
-/// Riemann solver selector for the substrate flux dispatch. iso is HLLE-only by
-/// physics (no contact wave); the other regimes route between `_hlle` (default,
-/// unsuffixed), `_hllc` (contact-resolving, all regimes that have a contact
-/// wave), and `_hlld` (RMHD-only 5-wave; the gv-traced version uses
-/// `Scalar::iterate_vec` for the 15-step secant on pressure).
+/// Riemann solver for the gas flux. [`Solver::valid_for`] lists the supported
+/// regime families. chart-specific restrictions apply at dispatch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Solver {
     Hlle,
@@ -66,30 +63,9 @@ pub enum Solver {
     /// HLL flux where the intermediate state of the normal-field construction moves at or
     /// above the speed of light (`symbi_hydro::riemann::hllc_rmhd` states the condition).
     Hllc,
-    /// HLLC plus the anti-dissipation pressure correction (Chen, Li, Li, Yuan & Gao,
-    /// J. Comput. Phys. 456:111027, 2022; the low-mach half of the HLLC+ scheme of Chen, Lin,
-    /// Li & Yan, SIAM J. Sci. Comput. 42:B921, 2020). newtonian only. the correction rescales
-    /// the dissipation proportional to the face's normal velocity jump — the term of magnitude
-    /// `rho c du` that carries the whole low-mach accuracy defect — down to the convective
-    /// magnitude, recovering the `Ma^2` scaling of pressure fluctuations that the continuous
-    /// Euler system obeys. it reads the local mach number alone, saturating at the sonic point,
-    /// so the scheme has no reference mach number to set.
-    ///
-    /// every signal speed, the contact speed, the contact pressure and both star states keep
-    /// their classical values, so the flux is classical HLLC identically wherever the normal
-    /// velocity jump vanishes. a stagnant stratified column is such a face, which is what makes
-    /// this variant safe on a hydrostatic background: the pressure-jump dissipation that damps
-    /// the hydrostatic truncation residual stays at full strength. measured on a balanced
-    /// isentropic column at rest, the residual speed holds at 3e-15 on 128 cells and 5e-15 on
-    /// 256, where the acoustic ramp reaches 8e-11 and 1e-3 on the same pair.
-    ///
-    /// the correction addresses the face's normal velocity jump; the grid-aligned shock
-    /// instability is carried by the transverse one, and the scaling saturates as the local
-    /// mach number approaches unity, which is the regime a shock front occupies. this arm
-    /// therefore inherits classical HLLC's behavior on the carbuncle, measured on Quirk's
-    /// odd-even test at a transverse kinetic energy of 8.9e-3 against classical HLLC's 4.8e-3
-    /// and the acoustic ramp's 1.2e-8. a run whose science lives in stratified subsonic flow
-    /// takes this arm; a run resolving a grid-aligned strong shock takes the ramp.
+    /// HLLC+ retains the classical wave speeds and star states. newtonian
+    /// gas uses the low-mach pressure correction. both newtonian and flat
+    /// relativistic gas use the transverse shear correction with shock sensors.
     HllcPlus,
     Hlld,
 }

@@ -1,17 +1,11 @@
 // =============================================================================
-// emit_kernel_cpu.rs
+// kernel_cpu.rs
 //
-// the CPU-native (Rust) sibling of emit_kernel.rs's `emit_kernel_from_lowering`
-// (which emits a CUDA `__global__`). this is the build-time AOT path for the CPU
-// backend: a scalarized stencil kernel -> a compilable Rust
-// `pub fn` that iterates the dispatch window over `&[f64]` / `&mut [f64]`
-// buffers, with the same flat-index ABI as the CUDA emitter (coord is absolute;
-// access is `buf[(coord - buf_lo) . strides]`).
-//
-// it reuses the proven `emit_cpu` ScalarExpr/ScalarStmt renderer for the f64
-// body and writes, and the same buffer-binding + FieldLoadAt-resolution
-// structure as the CUDA emitter; the syntax (Rust slices, a cell loop) is the
-// whole of the difference. precision is f64: the substrate is double-precision.
+// emit scalarized stencils as generic Rust functions for the CPU bake.
+// the renderer borrows inputs as `CpuField<S>` and outputs as `CpuFieldMut<S>`.
+// each view supplies its origin and strides. an in-place field uses
+// one mutable view, with the cell's reads evaluated before the store.
+// the scalar type selects the field precision at instantiation.
 //
 // indices are integers. coord index params are `I32` in the IR, so coord and
 // index arithmetic is pure `i32` — coord vars, strides, and buffer-lo offsets are
@@ -23,23 +17,8 @@
 // value used as an index) panics loudly here, so integer arithmetic stays in
 // integer space.
 //
-// signature shape (1D; 2D/3D add stride extents and nested loops):
-//   pub fn <name>(
-//       buf0: &mut [f64], buf1: &[f64], ...,   // outputs &mut, inputs-only &
-//       grid_size_0: i32, dom_lo_0: i32,
-//       buf_lo_0_0: i32, ..., <scalar params>: f64,
-//   ) {
-//       for _i0 in 0..grid_size_0 {
-//           let ii: i32 = _i0 + dom_lo_0;
-//           let <key>: f64 = buf<N>[(ii - buf_lo_<N>_0) as usize];
-//           <body>
-//           buf<N>[<flat>] = <expr>;
-//       }
-//   }
-//
-// aliasing: a buffer both read and written (in-place conserved update) is one
-// `&mut [f64]` param; reads go through it into f64 locals ahead of the store, so
-// every borrow is released by the time the write happens.
+// usage:
+//   let kernel = emit_kernel_cpu(&graph, &inputs);
 // =============================================================================
 
 /// the default CPU cache-tile edge. the emitter parallelizes over `N^ndim` cache
@@ -89,11 +68,9 @@ fn unchecked_loads() -> bool {
         || vec_loop()
 }
 
-/// SYMBI_VEC_LOOP=1 (ndim>=2): emit the row-parallel loop — parallelize over the
-/// outer (non-contiguous) axes, with a countable inner loop walking the contiguous
-/// last axis. combined with the unit-stride index (emit::emit_*_index) this is the
-/// shape LLVM loop-vectorizes (the simd-spike form). 1D / coalesce-incompatible
-/// kernels fall back to flat/tiled. read at emit time; build.rs tracks the env.
+/// with the debug emission knobs, `SYMBI_VEC_LOOP=1` parallelizes rows
+/// and iterates along the unit-stride `CONTIGUOUS_AXIS` (axis 0).
+/// the flat and tiled loops handle 1D and incompatible layouts.
 fn vec_loop() -> bool {
     // debug-emit-knobs gates the SYMBI_VEC_LOOP a/b knob; feature off (default) = canonical env-unset shape (false).
     #[cfg(feature = "debug-emit-knobs")]

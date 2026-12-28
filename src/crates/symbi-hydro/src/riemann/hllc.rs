@@ -4,7 +4,7 @@
 // the HLLC three-wave riemann solvers — one function per regime, all
 // rotationally and dimensionally invariant (nhat-parametrized, generic over
 // `S: Scalar` and `const D: usize`). a `ShockwaveLimiter` parameter
-// selects the variant (Standard / Fleischmann LM); the
+// selects the newtonian flux (`Standard` or `HllcPlus`). the
 // relativistic regimes ignore it.
 //
 //   newtonian  `hllc`       — toro eq 10.37-10.39 star state, +/- the HLLC+ corrections.
@@ -221,9 +221,7 @@ pub fn hllc<S: Scalar, const D: usize>(
     hllc_newtonian_body(eos, prim_l, prim_r, nhat, vface, shock_smoother, shear)
 }
 
-/// the newtonian HLLC body — Standard / Fleischmann star-state dispatch,
-/// cells to HLLE before reaching this point). callable directly for
-/// regression diff harnesses.
+/// newtonian HLLC with optional HLLC+ corrections to the flux.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn hllc_newtonian_body<S: Scalar, const D: usize>(

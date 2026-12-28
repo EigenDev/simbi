@@ -154,16 +154,11 @@ pub(crate) fn derive_pole_faces<const D: usize, const DOF: usize, Mem, Sc>(
     }
 }
 
-/// face->cell B interpolation (the D in-plane components) + magnetic-energy correction, in place on
-/// bcell + cons.nrg over the interior. `bcell = interp(bface)` and `nrg += (1/2)(gamma_ij B^i B^j |
-/// interp - | bcell_old)` keeps the cell B and the total energy consistent with the CT-updated face
-/// field. bind by manifest: the kernel is component-agnostic (positional), each slot mapped to its
-/// actual field, axis-role'd, ordered by the recorded manifest: `bf_{c}` (grid face c, the reserved
-/// CT face scratch `BFaceComp(c)`) -> `bface[c]`; `bc_{c}` (in-place cell, grid face c carries physical
-/// component `axes[c]`) -> `bcell[axes[c]]`. the interpolation leaves the energy untouched: `cons.nrg`
-/// already carries the magnetic energy and is conserved by the godunov flux. idempotent: once
-/// `bcell == interp(bface)` a second call is the identity, so the gas-only FOFC redo re-runs it to
-/// re-attach the consistent cell B onto the FOFC'd gas.
+/// derive each in-plane cell field from the mean of its bounding faces.
+/// the face slots follow grid order. flat kernels use grid slots for cell
+/// outputs too, while curved-spacetime kernels name physical components.
+/// the gas flux carries magnetic energy. interpolation writes only cell B,
+/// so repeating it after flux correction preserves the gas update.
 pub fn bcell_from_bface<const D: usize, const DOF: usize, Mem, Sc>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
     has_energy: bool,
@@ -185,8 +180,6 @@ pub fn bcell_from_bface<const D: usize, const DOF: usize, Mem, Sc>(
     );
     let gr = !st.is_empty();
     let bname = if gr {
-        // the GR interpolation: the energy patch contracts through the spatial metric, and the
-        // kernel's bc_ indices are physical components (all three enter the contraction).
         format!("rmhd_bcell_from_bface{sfx}{st}_{D}d")
     } else if has_energy {
         format!("rmhd_bcell_from_bface_{D}d")

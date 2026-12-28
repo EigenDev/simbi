@@ -5,9 +5,9 @@
 // the codegen substrate's mathematical contract, all in one crate.
 //
 // symbi-discretize lowers carrier-generic physics into this IR by tracing it at
-// `S = Gv`; symbi-aot's build.rs emits kernels (CPU Rust + CUDA source + neutral
-// IR blobs) from the resulting graph. nvcc orchestration lives in symbi-xpu, not
-// here — this crate does not shell a toolchain.
+// `S = Gv`. symbi-aot emits Rust for CPU execution and stores the neutral
+// graph and launch manifest. device execution renders target source from
+// that graph at runtime and compiles it through symbi-xpu.
 //
 // organization:
 //   gv                   — the Gv carrier (the symbi-carrier Scalar impl that

@@ -22,9 +22,8 @@ use super::{
 /// builds on the HLL intermediate state, solves a quadratic for the contact
 /// speed `a_star`, branches on whether the normal B-field is null. one
 /// function for all dimensions and directions. carrier-generic over `S`.
-/// the magnetized relativistic fan runs the Standard flavor, so a requested
-/// Fleischmann LM resolves to Standard. reads the pressure jump
-/// from the hydro half of the MHD primitive (`prim_l.hydro.pre`).
+/// the relativistic fan uses the standard HLLC construction and reads
+/// the pressure jump from the hydro primitives.
 ///
 /// the flux returned at a face is one of four (`RmhdHllcBranch` names them):
 /// - the upwind physical flux, when the fan lies on one side of the face;
