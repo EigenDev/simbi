@@ -7,12 +7,25 @@
 //   cargo check -p symbi-substrate
 // =============================================================================
 
+use crate::regimes::substrate_kernels::{EosParam, windows};
+use symbi_algebra::Domain;
 use symbi_sim::substrate_seam::KernelSet;
 use super::{
     CtMethod, Field, FieldRef, FieldStore, MemorySpace, MhdSubstrateKernelSet, OrderedNumeric,
     Regime, Scalar, ScalarBind, Solver, dispatch_named, kernel_bindings, kernel_geom,
     mhd_flux_suffix, mhd_geom_suffix, scalars_for, spacetime_slug, transport_metric,
 };
+
+/// CT corners use one extra row on both sides of every transverse axis.
+pub(super) fn magnetic_faces<const D: usize>(cells: &Domain<D>, dir: usize) -> Domain<D> {
+    let mut faces = cells.extend(dir, 0, 1);
+    for dd in 0..D {
+        if dd != dir {
+            faces = faces.expand(dd, 1);
+        }
+    }
+    faces
+}
 
 impl<R, Mem, Sc, const D: usize> MhdSubstrateKernelSet<R, Mem, Sc, D>
 where
@@ -126,14 +139,41 @@ where
         gr_solver: &str,
         theta: f64,
     ) {
-        // face domain extended +1 on the sweep hi + 1 on each transverse axis (CT corners).
-        let mut face = sim.geom.interior.extend(dir, 0, 1);
-        for ax in 0..D {
-            if ax != dir {
-                face = face.expand(ax, 1);
-            }
+        let face = magnetic_faces(&sim.geom.interior, dir);
+        let name = Self::flux_kernel_name(sim, dir, flat_suffix, gr_solver);
+        Self::flux_on(sim, dir, &name, self.eos_param, theta, &[face]);
+    }
+
+    /// the Cartesian Newtonian fans compute their own wave speeds. the UCT
+    /// edge solve reads the materialized speeds at its place in the stage.
+    pub(super) fn opening_sweep(
+        &self,
+        sim: &FieldStore<D, 3, Mem, Sc>,
+    ) -> Option<impl Fn(&FieldStore<D, 3, Mem, Sc>, usize, &[Domain<D>]) + Clone + Send + Sync + 'static + use<R, Mem, Sc, D>> {
+        if Self::kernel_prefix() != "nmhd"
+            || !matches!(D, 2 | 3)
+            || !matches!(self.solver, Solver::Hlle | Solver::Hlld)
+            || !windows::stationary_tile(sim)
+            || !spacetime_slug(sim.geom.spacetime).is_empty()
+            || self.transfers_energy(sim)
+        {
+            return None;
         }
-        let flux_name = Self::flux_kernel_name(sim, dir, flat_suffix, gr_solver);
+        let names: [String; D] = std::array::from_fn(|dd| self.face_flux_kernel(sim, dd));
+        let (eos, theta) = (self.eos_param, self.theta);
+        Some(move |store: &FieldStore<D, 3, Mem, Sc>, dd: usize, regions: &[Domain<D>]| {
+            Self::flux_on(store, dd, &names[dd], eos, theta, regions);
+        })
+    }
+
+    fn flux_on(
+        sim: &FieldStore<D, 3, Mem, Sc>,
+        dir: usize,
+        flux_name: &str,
+        eos: EosParam,
+        theta: f64,
+        regions: &[Domain<D>],
+    ) {
         let (x_lo_k, dx_k) = kernel_geom(
             &sim.geom.x_lo,
             &sim.geom.dx,
@@ -141,10 +181,10 @@ where
             sim.geom.coords,
             sim.motion.a,
         );
-        let scalars = scalars_for(&flux_name, |bind| match bind {
+        let scalars = scalars_for(flux_name, |bind| match bind {
             ScalarBind::Ref(sref) => crate::regimes::substrate_kernels::mhd_scalar(
                 sim,
-                self.eos_param,
+                eos,
                 theta,
                 &x_lo_k,
                 &dx_k,
@@ -153,8 +193,10 @@ where
             ),
             o => panic!("{} flux: unexpected scalar {o:?}", Self::kernel_prefix()),
         });
-        let pre_bind = self.pressure_slot(sim);
-        dispatch_named(sim, pre_bind, None, dir, &flux_name, &face, &[], &scalars);
+        let pre_bind = Self::pressure_slot(sim);
+        for face in regions {
+            dispatch_named(sim, pre_bind, None, dir, flux_name, face, &[], &scalars);
+        }
     }
 
     /// first-order flux correction for the MHD regimes: the shared face-based gas redo (first-order

@@ -24,10 +24,9 @@ where
     /// uniform across the regime family, so the slot must carry some live field on
     /// iso; density is the regime's own positivity-bearing quantity, which is what
     /// the c2p probes anchor on there.
-    pub(super) fn pressure_slot<'a, const DOF: usize>(
-        &self,
-        sim: &'a FieldStore<D, DOF, Mem, Sc>,
-    ) -> &'a Field<Sc, D, Mem> {
+    pub(super) fn pressure_slot<const DOF: usize>(
+        sim: &FieldStore<D, DOF, Mem, Sc>,
+    ) -> &Field<Sc, D, Mem> {
         if R::SPEC.has_energy {
             sim.fields
                 .prim

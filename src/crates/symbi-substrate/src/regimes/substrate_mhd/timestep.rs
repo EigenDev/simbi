@@ -91,7 +91,7 @@ where
         let scalars = scalars_for(&wname, &resolve_scalar);
         // bind by manifest: prim + bcell reads -> the `scratch` lambda write (the cfl_scratch
         // field, supplied as the scratch override). iso passes a dummy pre (reads cs^2*rho).
-        let pre_bind = self.pressure_slot(sim);
+        let pre_bind = Self::pressure_slot(sim);
         dispatch_named(
             sim,
             pre_bind,

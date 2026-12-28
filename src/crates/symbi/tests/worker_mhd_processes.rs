@@ -34,6 +34,10 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use symbi::prelude::SimSubstrate;
+use symbi::regimes::substrate_kernels::Solver;
+
+#[path = "worker_mhd_processes/overlap.rs"]
+mod overlap;
 use symbi::sim::decomp::{LocalCopy, Partition, Topology, stage_schema, unflatten};
 use symbi::sim::state::*;
 use symbi_algebra::Tensor;
@@ -210,7 +214,12 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
     let kernels: Vec<_> = built
         .iter()
         .map(|s| {
-            let k = s.substrate().with_resistivity(eta);
+            let solver = match std::env::var("W_SOLVER").as_deref() {
+                Ok("hlld") => Solver::Hlld,
+                _ => Solver::Hlle,
+            };
+            let k = s.substrate().with_resistivity(eta).with_solver(solver).unwrap();
+            assert_eq!(k.solver, solver);
             if uct { k.ct_method(CtMethod::Uct) } else { k }
         })
         .collect();
@@ -252,6 +261,9 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
             [env_u64("W_TROUBLE_I").unwrap() as isize, env_u64("W_TROUBLE_J").unwrap() as isize, 0],
         ));
     }
+    if me == WorkerId(1) && env_u64("W_REJECT").is_some() {
+        injection.reject_at = vec![(5, 1)];
+    }
     let cfg = WorkerConfig {
         regime: RegimeKind::of::<f64, 2, NewtonianMhd>(),
         timestepping: Timestepping::Rk2,
@@ -276,6 +288,12 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
         |_, _, _, _| Ok(ControlFlow::Continue(())),
     )?;
     fabric.finish(TRANSFER_DEADLINE)?;
+    if let Some(expected) = env_u64("W_OVERLAP") {
+        assert_eq!(report.rejections, 1);
+        assert_eq!(report.overlapped_flux_stages, expected, "completed split sweeps");
+        assert_eq!(report.flux_stages_together, 2 * expected);
+        assert_eq!((report.update_stages_together, report.recovery_stages_together), (0, 0));
+    }
     drop(stores);
     std::fs::write(&out, dump(&built, &mine, &partition)).unwrap();
     let div = built.iter().map(tile_div).fold(0.0, f64::max);

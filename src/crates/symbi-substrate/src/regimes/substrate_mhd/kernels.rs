@@ -71,6 +71,22 @@ where
         self.flux_impl(sim, dir, self.flat_flux_suffix(sim), self.curved_solver_tag(sim), self.theta);
     }
 
+    fn flux_apart(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> Option<symbi_sim::substrate_seam::FluxApart<D, 3, Mem, Sc>> {
+        let sweep = self.opening_sweep(sim)?;
+        Some(Box::new(move |store, dd| {
+            let faces = super::setup::magnetic_faces(&store.geom.interior, dd);
+            sweep(store, dd, &[faces]);
+        }))
+    }
+
+    fn split_flux(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> Option<symbi_sim::substrate_seam::SplitFlux<D, 3, Mem, Sc>> {
+        use crate::regimes::substrate_kernels::windows::{opening_reach, split_faces};
+        use symbi_sim::stage::FieldSet;
+        let sweep = self.opening_sweep(sim)?;
+        let reach = opening_reach(&self.flux_inputs(sim)?, FieldSet::PRIM.or(FieldSet::MAG))?;
+        split_faces(sim, reach, super::setup::magnetic_faces, sweep)
+    }
+
     fn snapshot_stage_faces(&self, sim: &FieldStore<D, 3, Mem, Sc>) {
         crate::regimes::mhd_substrate::snapshot_stage_faces(sim);
     }
@@ -313,7 +329,7 @@ where
         });
         // bind by manifest: cons.{den,mom,nrg?} + bcell(3) reads -> prim.{rho,vel,pre?} writes.
         // the energy regimes' `prim.pre` is an output here, so `pre` binds the real field.
-        let pre_bind = self.pressure_slot(sim);
+        let pre_bind = Self::pressure_slot(sim);
         dispatch_named(
             sim,
             pre_bind,
@@ -402,7 +418,7 @@ where
         // bind by manifest: prim + bcell reads -> the per-axis `wave_speed_{l,r}[k]` writes (typed
         // `WaveSpeedL/R(k)`). energy regimes have prim.pre; isothermal (no pressure) passes den as
         // the leading window field (mirrors the cfl dispatch).
-        let pre_bind = self.pressure_slot(sim);
+        let pre_bind = Self::pressure_slot(sim);
         dispatch_named(
             sim,
             pre_bind,
