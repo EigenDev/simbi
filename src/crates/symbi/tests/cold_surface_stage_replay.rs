@@ -31,8 +31,8 @@ use symbi_hydro::newtonian::Newtonian;
 use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::state::Prim;
 use symbi_ib::{Body, BodyCollection, SofteningKind};
-use symbi_sim::driver::{downstream_injection_weight, needs_step_snapshot, stage_exit_fraction, stage_schedule};
-use symbi_sim::stage::{HookPoint, StageArgs, StageOutcome, fold_stage};
+use symbi_sim::driver::{StageStorage, StepPlan};
+use symbi_sim::stage::{HookPoint, StageOutcome, fold_stage};
 use symbi_sim::substrate_seam::KernelSet;
 use symbi_xpu::{CpuSpace, HostMemory};
 
@@ -301,11 +301,12 @@ fn replay(options: Options) -> Outcome {
         let dt = if active { cfl_dt * options.dt_factor } else { cfl_dt };
         sim.dt = dt;
         let stages = sim.timestepping.stages();
-        if needs_step_snapshot(stages) {
+        let plan = StepPlan::new(stages, StageStorage::ReuseStepEntry);
+        if plan.needs_step_snapshot() {
             KernelSet::snapshot(k, &sim);
         }
         last_frames.clear();
-        for spec in stage_schedule(stages) {
+        for planned in plan.stages(dt) {
             assert_eq!(stages.len(), 2, "the boundary ledger weights each of the two stages by one half");
             let input = cons_of(&sim.fields.cons, NI, NJ);
             let u_n = cons_of(&sim.workspace.u_n, NI, NJ);
@@ -319,16 +320,7 @@ fn replay(options: Options) -> Outcome {
             let stage_outcome = fold_stage(
                 store_ref,
                 k,
-                StageArgs {
-                    dt,
-                    a0: spec.a0,
-                    ac: spec.ac,
-                    stage: spec.index,
-                    n_stages: stages.len(),
-                    injection_weight: downstream_injection_weight(stages, spec.index),
-                    allow_elision: true,
-                    exit_fraction: stage_exit_fraction(stages, spec.index),
-                },
+                planned.args,
                 &mut |point| match point {
                     HookPoint::AfterFlux => {
                         flux = Some([cons_of(&store_ref.fields.flux[0], NI + 1, NJ), cons_of(&store_ref.fields.flux[1], NI, NJ + 1)]);
@@ -337,11 +329,11 @@ fn replay(options: Options) -> Outcome {
                         if active && options.energy != EnergyTerm::Kernel {
                             let probe = Frame {
                                 step: 0,
-                                stage: spec.index,
+                                stage: planned.args.stage,
                                 time: 0.0,
                                 dt,
-                                a0: spec.a0,
-                                ac: spec.ac,
+                                a0: planned.args.a0,
+                                ac: planned.args.ac,
                                 input: input.clone(),
                                 u_n: u_n.clone(),
                                 rho: rho.clone(),
@@ -384,7 +376,7 @@ fn replay(options: Options) -> Outcome {
                     !(specific > 0.0),
                     "step {} stage {}: outcome {stage_outcome:?} against the output's lowest specific internal energy {specific:e}",
                     sim.iteration,
-                    spec.index
+                    planned.args.stage
                 );
             }
             // the state the accepted stage leaves, after any correction
@@ -395,11 +387,11 @@ fn replay(options: Options) -> Outcome {
             wall[1] += 0.5 * dt * through_walls[1];
             let frame = Frame {
                 step: sim.iteration,
-                stage: spec.index,
+                stage: planned.args.stage,
                 time: sim.time,
                 dt,
-                a0: spec.a0,
-                ac: spec.ac,
+                a0: planned.args.a0,
+                ac: planned.args.ac,
                 input,
                 u_n,
                 rho,

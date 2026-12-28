@@ -29,8 +29,8 @@ use symbi_hydro::newtonian::Newtonian;
 use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::state::Prim;
 use symbi_ib::{Body, BodyCollection, SofteningKind};
-use symbi_sim::driver::{downstream_injection_weight, needs_step_snapshot, stage_exit_fraction, stage_schedule};
-use symbi_sim::stage::{HookPoint, StageArgs, StageOutcome, fold_stage};
+use symbi_sim::driver::{StageStorage, StepPlan};
+use symbi_sim::stage::{HookPoint, StageOutcome, fold_stage};
 use symbi_discretize::ibm::{body_gravity, body_potential};
 use symbi_sim::substrate_seam::KernelSet;
 use symbi_xpu::{CpuSpace, HostMemory};
@@ -120,10 +120,11 @@ macro_rules! frames {
             assert!(dt > 0.0, "the timestep is {dt}");
             sim.dt = dt;
             let stages = sim.timestepping.stages();
-            if needs_step_snapshot(stages) {
+            let plan = StepPlan::new(stages, StageStorage::ReuseStepEntry);
+            if plan.needs_step_snapshot() {
                 KernelSet::snapshot(&kernels, &sim);
             }
-            for spec in stage_schedule(stages) {
+            for planned in plan.stages(dt) {
                 let input = cons_of(&sim.fields.cons, n[0], n[1]);
                 let u_n = cons_of(&sim.workspace.u_n, n[0], n[1]);
                 let mut flux = None;
@@ -131,16 +132,7 @@ macro_rules! frames {
                 let outcome = fold_stage(
                     store_ref,
                     &kernels,
-                    StageArgs {
-                        dt,
-                        a0: spec.a0,
-                        ac: spec.ac,
-                        stage: spec.index,
-                        n_stages: stages.len(),
-                        injection_weight: downstream_injection_weight(stages, spec.index),
-                        allow_elision: true,
-                        exit_fraction: stage_exit_fraction(stages, spec.index),
-                    },
+                    planned.args,
                     &mut |point| {
                         if point == HookPoint::AfterFlux {
                             flux = Some([cons_of(&store_ref.fields.flux[0], n[0] + 1, n[1]), cons_of(&store_ref.fields.flux[1], n[0], n[1] + 1)]);
@@ -148,7 +140,7 @@ macro_rules! frames {
                     },
                 );
                 assert_eq!(outcome, StageOutcome::Accepted, "this fixture has no retry path");
-                frames.push(Frame { dt, a0: spec.a0, ac: spec.ac, input, u_n, flux: flux.expect("the stage's fluxes"), output: cons_of(&sim.fields.cons, n[0], n[1]) });
+                frames.push(Frame { dt, a0: planned.args.a0, ac: planned.args.ac, input, u_n, flux: flux.expect("the stage's fluxes"), output: cons_of(&sim.fields.cons, n[0], n[1]) });
             }
             sim.time += dt;
             sim.iteration += 1;

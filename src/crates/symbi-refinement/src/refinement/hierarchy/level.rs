@@ -81,7 +81,7 @@ where
     /// parent's step; 0.0 on the root. the coarse-fine ghosts are
     /// stage-correct in time: the prolong feeding stage k reconstructs at the
     /// shu-osher stage time `alpha0 + c_k / RATIO` (see
-    /// stage_time_fractions), which restores second-order temporal coupling
+    /// StepPlan), which restores second-order temporal coupling
     /// at the interface — substep-start-frozen ghosts measurably collapse the
     /// boundary to first order. the stage loop mirrors sim/evolve.rs::step, and a
     /// 1-level hierarchy reproduces it bit-for-bit.

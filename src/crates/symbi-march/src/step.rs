@@ -168,16 +168,6 @@ pub fn stage_exit_fraction(stages: &[(f64, f64)], stage: usize) -> f64 {
     exit_fraction(stages.len(), stage, exit)
 }
 
-/// the output clocks obtained from the stage recurrence, including the final blend.
-pub fn stage_time_fractions(stages: &[(f64, f64)]) -> Vec<f64> {
-    clocks(stages).map(|(_, exit)| exit).collect()
-}
-
-/// the input clocks and coefficients for callers that retain a schedule.
-pub fn stage_schedule(stages: &[(f64, f64)]) -> Vec<StageSpec> {
-    clocks(stages).map(|(spec, _)| spec).collect()
-}
-
 /// CT distinguishes Euler, predictor, corrector and interior stages.
 /// the interior tag lets the CT hook refuse unsupported schemes.
 pub fn stage_tag(ii: usize, n: usize) -> u8 {

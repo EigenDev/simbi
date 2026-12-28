@@ -45,8 +45,8 @@ use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::state::Prim;
 use symbi_ib::{Body, BodyCollection, SofteningKind};
 use symbi_sim::checkpoint::{load_checkpoint, write_checkpoint};
-use symbi_sim::driver::{downstream_injection_weight, needs_step_snapshot, stage_exit_fraction, stage_schedule};
-use symbi_sim::stage::{HookPoint, StageArgs, StageOutcome, fold_stage};
+use symbi_sim::driver::{StageStorage, StepPlan};
+use symbi_sim::stage::{HookPoint, StageOutcome, fold_stage};
 use symbi_sim::substrate_seam::KernelSet;
 use symbi_xpu::{CpuSpace, HostMemory};
 
@@ -664,26 +664,18 @@ pub fn march(sim: &mut Sim, kernels: &Kern, mesh: &Mesh, ledger: &mut Ledger, la
         sim.dt = dt;
         let stages = sim.timestepping.stages();
         assert_eq!(stages.len(), 2, "the ledger weights the two stages of rk2 by one half each");
-        if needs_step_snapshot(stages) {
+        let plan = StepPlan::new(stages, StageStorage::ReuseStepEntry);
+        if plan.needs_step_snapshot() {
             KernelSet::snapshot(kernels, &*sim);
         }
         let mut failure = None;
-        for spec in stage_schedule(stages) {
+        for planned in plan.stages(dt) {
             let store_ref: &FieldStore<2, 3, HostMemory, f64> = &*sim;
             let mut output = None;
             let outcome = fold_stage(
                 store_ref,
                 kernels,
-                StageArgs {
-                    dt,
-                    a0: spec.a0,
-                    ac: spec.ac,
-                    stage: spec.index,
-                    n_stages: stages.len(),
-                    injection_weight: downstream_injection_weight(stages, spec.index),
-                    allow_elision: true,
-                    exit_fraction: stage_exit_fraction(stages, spec.index),
-                },
+                planned.args,
                 &mut |point| match point {
                     HookPoint::AfterFlux => accumulate(&store_ref.fields, mesh, ledger, 0.5 * dt),
                     HookPoint::BeforeC2p => output = Some(extremes_of(&store_ref.fields, mesh)),
@@ -691,7 +683,7 @@ pub fn march(sim: &mut Sim, kernels: &Kern, mesh: &Mesh, ledger: &mut Ledger, la
                 },
             );
             if outcome != StageOutcome::Accepted {
-                failure = Some(format!("stage {} of step {} asked for a retry, which this fixture has no path for", spec.index, sim.iteration));
+                failure = Some(format!("stage {} of step {} asked for a retry, which this fixture has no path for", planned.args.stage, sim.iteration));
                 break;
             }
             let output = output.expect("the stage reached its recovery");
@@ -699,7 +691,7 @@ pub fn march(sim: &mut Sim, kernels: &Kern, mesh: &Mesh, ledger: &mut Ledger, la
             if let Some(cell) = output.rejected {
                 failure = Some(format!(
                     "stage {} of step {} at t = {:?} left the admissible set at cell [{}, {}], r = {:?}, theta = {:?}",
-                    spec.index, sim.iteration, sim.time, cell[0], cell[1], mesh.r_c[cell[0]], mesh.t_c[cell[1]]
+                    planned.args.stage, sim.iteration, sim.time, cell[0], cell[1], mesh.r_c[cell[0]], mesh.t_c[cell[1]]
                 ));
                 break;
             }

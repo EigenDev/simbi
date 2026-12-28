@@ -53,8 +53,7 @@ fn rk2_corrector_halves_the_face_flux_and_keeps_the_whole_output_correction() {
 #[test]
 fn rk3_intermediate_state_returns_to_the_half_step() {
     let plan = StepPlan::new(RK3, StageStorage::ReuseStepEntry);
-    let schedule = stage_schedule(RK3);
-    let exits = stage_time_fractions(RK3);
+    let (schedule, exits): (Vec<_>, Vec<_>) = clocks(RK3).unzip();
     assert_eq!(exits, [1.0, 0.5, 1.0]);
     assert_eq!(schedule.len(), 3);
     assert_eq!(plan.stages(0.25).len(), 3);
@@ -120,7 +119,7 @@ fn register_rounding_follows_successive_blends() {
 #[test]
 fn the_terminal_boundary_clock_uses_the_step_endpoint() {
     let table = [(0.0, 1.0), (0.5, 0.5 - f64::EPSILON)];
-    assert!(stage_time_fractions(&table)[1] < 1.0);
+    assert!(clocks(&table).nth(1).unwrap().1 < 1.0);
     let last = StepPlan::new(&table, StageStorage::Separate).stage(1, 0.125);
     assert_eq!(last.args.exit_fraction, 1.0);
     assert_eq!(stage_exit_fraction(&table, 1), 1.0);

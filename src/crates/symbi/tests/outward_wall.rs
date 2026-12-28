@@ -28,8 +28,8 @@ use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::state::Prim;
 use symbi_ib::{Body, BodyCollection, SofteningKind};
 use symbi_sim::conservation_ledger;
-use symbi_sim::driver::{downstream_injection_weight, needs_step_snapshot, stage_exit_fraction, stage_schedule};
-use symbi_sim::stage::{HookPoint, StageArgs, StageOutcome, fold_stage};
+use symbi_sim::driver::{StageStorage, StepPlan};
+use symbi_sim::stage::{HookPoint, StageOutcome, fold_stage};
 use symbi_sim::substrate_seam::KernelSet;
 use symbi_xpu::{CpuSpace, HostMemory};
 
@@ -151,10 +151,11 @@ fn march(sim: &mut Sim, k: &Kern, steps: usize, mass: f64) -> Vec<StageRecord> {
         assert!(dt > 0.0, "the timestep at step {} is {dt}", sim.iteration);
         sim.dt = dt;
         let stages = sim.timestepping.stages();
-        if needs_step_snapshot(stages) {
+        let plan = StepPlan::new(stages, StageStorage::ReuseStepEntry);
+        if plan.needs_step_snapshot() {
             KernelSet::snapshot(k, sim);
         }
-        for spec in stage_schedule(stages) {
+        for planned in plan.stages(dt) {
             let store: &FieldStore<2, 3, HostMemory, f64> = sim;
             let pressure: Vec<f64> =
                 (0..NJ).map(|j| *store.fields.prim.pre_field().expect("pre").view().at([NI as isize - 1, j as isize])).collect();
@@ -162,21 +163,12 @@ fn march(sim: &mut Sim, k: &Kern, steps: usize, mass: f64) -> Vec<StageRecord> {
             let outcome = fold_stage(
                 store,
                 k,
-                StageArgs {
-                    dt,
-                    a0: spec.a0,
-                    ac: spec.ac,
-                    stage: spec.index,
-                    n_stages: stages.len(),
-                    injection_weight: downstream_injection_weight(stages, spec.index),
-                    allow_elision: true,
-                    exit_fraction: stage_exit_fraction(stages, spec.index),
-                },
+                planned.args,
                 &mut |point| {
                     if point == HookPoint::AfterFlux {
                         let faces = (0..NJ).map(|j| WallFace { flux: radial_flux(store, NI, j), beside_pressure: pressure[j] }).collect();
                         let rates = wall_rates(store, mass);
-                        let w = dt * spec.ac * downstream_injection_weight(stages, spec.index);
+                        let w = dt * planned.args.ac * planned.args.injection_weight;
                         record = Some(StageRecord { faces, outflow: [w * rates[0], w * rates[1]] });
                     }
                 },

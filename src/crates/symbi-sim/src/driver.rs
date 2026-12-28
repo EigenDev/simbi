@@ -10,7 +10,7 @@
 //   the valid minimum reduced across ranks, then the final-time and user caps
 // - retry_timestep — the halved step after a rejection
 // - the SYMBI_PROFILE per-phase profiler (prof / reset_profile / report_profile)
-// - stage_tag / stage_time_fractions — SSP Shu-Osher stage bookkeeping
+// - stage_tag / StepPlan — SSP Shu-Osher stage bookkeeping
 // - evolve_bodies — immersed-body diagnostics consolidation + prescribed binary motion
 //
 // usage:
@@ -56,7 +56,7 @@ pub fn retry_timestep(dt: f64, time: f64) -> symbi_xpu::Result<f64> {
 
 pub use symbi_march::step::{
     PlannedStage, StageSpec, StageStorage, StepPlan, downstream_injection_weight,
-    needs_step_snapshot, stage_exit_fraction, stage_schedule, stage_tag, stage_time_fractions,
+    needs_step_snapshot, stage_exit_fraction, stage_tag,
 };
 
 // env-gated per-phase profiler (SYMBI_PROFILE=1). accumulates main-thread wall
@@ -472,7 +472,7 @@ pub fn evolve_bodies<R: Regime<f64, D>, const D: usize, const DOF: usize, M, E, 
 mod tests {
     use super::{
         AgreedTimestep, InvalidCandidate, TimestepFailure, advance_clock, agree_timestep, check_dt,
-        downstream_injection_weight, needs_step_snapshot, retry_timestep, stage_schedule,
+        downstream_injection_weight, needs_step_snapshot, retry_timestep, StageStorage, StepPlan,
     };
 
     #[test]
@@ -526,7 +526,8 @@ mod tests {
 
     #[test]
     fn rk3_stage_schedule_uses_stage_input_times() {
-        let schedule = stage_schedule(&[(0.0, 1.0), (0.75, 0.25), (1.0 / 3.0, 2.0 / 3.0)]);
+        let table = [(0.0, 1.0), (0.75, 0.25), (1.0 / 3.0, 2.0 / 3.0)];
+        let schedule: Vec<_> = StepPlan::new(&table, StageStorage::Separate).stages(1.0).collect();
         assert_eq!(schedule.len(), 3);
         assert_eq!(schedule[0].entry, 0.0);
         assert_eq!(schedule[1].entry, 1.0);

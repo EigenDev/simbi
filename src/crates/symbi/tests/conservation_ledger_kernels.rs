@@ -31,8 +31,8 @@ use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::state::Prim;
 use symbi_ib::{Body, BodyCollection, SofteningKind};
 use symbi_sim::conservation_ledger::{Extreme, Transport};
-use symbi_sim::driver::{downstream_injection_weight, needs_step_snapshot, stage_exit_fraction, stage_schedule};
-use symbi_sim::stage::{StageArgs, StageOutcome, fold_stage};
+use symbi_sim::driver::{StageStorage, StepPlan};
+use symbi_sim::stage::{StageOutcome, fold_stage};
 use symbi_sim::substrate_seam::KernelSet;
 use symbi_xpu::{CpuSpace, HostMemory};
 
@@ -79,24 +79,16 @@ macro_rules! march {
             assert!(dt > 0.0, "timestep {dt}");
             $sim.dt = dt;
             let stages = $sim.timestepping.stages();
-            if needs_step_snapshot(stages) {
+            let plan = StepPlan::new(stages, StageStorage::ReuseStepEntry);
+            if plan.needs_step_snapshot() {
                 KernelSet::snapshot(k, &*$sim);
             }
-            for spec in stage_schedule(stages) {
+            for planned in plan.stages(dt) {
                 let store: &Store = &$sim;
                 let outcome = fold_stage(
                     store,
                     k,
-                    StageArgs {
-                        dt,
-                        a0: spec.a0,
-                        ac: spec.ac,
-                        stage: spec.index,
-                        n_stages: stages.len(),
-                        injection_weight: downstream_injection_weight(stages, spec.index),
-                        allow_elision: true,
-                        exit_fraction: stage_exit_fraction(stages, spec.index),
-                    },
+                    planned.args,
                     &mut |_| {},
                 );
                 assert_eq!(outcome, StageOutcome::Accepted);
