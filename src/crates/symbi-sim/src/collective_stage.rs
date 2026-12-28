@@ -12,11 +12,9 @@
 //   troubled flags cross the cuts, and each tile learns whether a neighbor's
 //   trouble reached its cut ghosts;
 // - every local tile corrects with that knowledge;
-// - the participants agree the level's freeze streak from the count the tiles
-//   held before the pass (the first local tile's, zero on a participant
-//   holding none) and whether any tile froze, and every local tile holds it;
-// - a test fault may force a rejection, and the participants agree the retry
-//   before any halo of the stage moves;
+// - the correction produces two independent votes. the agreed freeze advances
+//   every tile's streak from its entry count. the agreed retry rejects the
+//   step before any halo of the stage moves.
 // - where a tile was troubled and the stage stands, the pole faces are derived
 //   across the tiles from the faces the corrections left.
 // a participant holding no tile at the level issues every agreement with
@@ -32,6 +30,14 @@
 // =============================================================================
 
 use symbi_march::placement::StagePlan;
+
+/// both flags become available after every local correction. the freeze
+/// streak includes rejected attempts, so each flag has its own global vote.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CorrectionVote {
+    pub froze: bool,
+    pub retry: bool,
+}
 
 /// the mechanics of one stage of one level on one participant's tiles
 pub trait StageCollective {
@@ -102,6 +108,14 @@ pub trait StageCollective {
     fn agree_retry(&mut self, local: bool) -> Result<bool, Self::Error> {
         self.any(local)
     }
+    /// reduce the two results of the same correction pass. scalar transports
+    /// can issue the votes separately. workers carry both flags in one word.
+    fn agree_correction(&mut self, local: CorrectionVote) -> Result<CorrectionVote, Self::Error> {
+        Ok(CorrectionVote {
+            froze: self.any(local.froze)?,
+            retry: self.agree_retry(local.retry)?,
+        })
+    }
     /// make this participant's open stage of conservation receipts the merge of every
     /// participant's part, where the retry vote left the parts apart. the tiles of one process
     /// hold the whole stage as they booked it
@@ -171,16 +185,16 @@ pub fn collective_stage<C: StageCollective>(cx: &mut C) -> Result<StageAgreement
         neighbor_corrections += u64::from(cut_trouble[k] && own[k] == 0);
         retry |= cx.correct(k, cut_trouble[k])?;
     }
-    let froze = (0..n).any(|k| cx.freeze_streak(k) > 0);
-    let streak = crate::stage::agreed_freeze_streak(prior, cx.any(froze)?);
+    let raised = retry | cx.forced_rejection();
+    let global = cx.agree_correction(CorrectionVote {
+        froze: (0..n).any(|kk| cx.freeze_streak(kk) > 0),
+        retry: raised,
+    })?;
+    let streak = crate::stage::agreed_freeze_streak(prior, global.froze);
     for k in 0..n {
         cx.set_freeze_streak(k, streak);
     }
-    retry |= cx.forced_rejection();
-    let raised = retry;
-    // the rejection is decided before this stage's halos move, so no halo is computed from a
-    // rejected state
-    let retry = cx.agree_retry(retry)?;
+    let retry = global.retry;
     // every local tile has booked its part of the stage's conservation receipts: the participants
     // merge their parts and each closes the stage as one, so every participant holds the whole
     // grid's receipts. a rejected stage's receipts stay pending, and the step's discard drops them
@@ -284,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn a_clean_stage_exchanges_nothing_and_agrees_three_times() {
+    fn a_clean_stage_on_scalar_transport_exchanges_nothing_and_agrees_three_times() {
         let mut cx = Scripted::new(vec![0, 0], vec![]);
         let agreed = collective_stage(&mut cx).unwrap();
         assert_eq!(agreed, StageAgreement::default());
@@ -297,9 +311,9 @@ mod tests {
                 "correct 0 false",
                 "correct 1 false",
                 "any false",
+                "any false",
                 "streak 0 0",
-                "streak 1 0",
-                "any false"
+                "streak 1 0"
             ]
         );
     }
@@ -362,22 +376,19 @@ mod tests {
     }
 
     #[test]
-    fn a_forced_rejection_and_a_tile_retry_both_reach_the_agreement_after_the_streak() {
+    fn a_forced_rejection_and_a_tile_retry_each_preserve_the_agreed_freeze() {
         let mut cx = Scripted::new(vec![0], vec![]);
         cx.forced = true;
         let agreed = collective_stage(&mut cx).unwrap();
         assert!(agreed.retry && agreed.raised, "the forced rejection is this participant's own");
-        assert_eq!(cx.log.last().map(String::as_str), Some("any true"));
-        assert_eq!(
-            cx.log[cx.log.len() - 2],
-            "streak 0 0",
-            "the retry was agreed before the streak"
-        );
+        assert_eq!(cx.log, ["mark 0", "any false", "correct 0 false", "any false", "any true", "streak 0 0"]);
+        assert_eq!(cx.streaks, [0]);
 
-        let mut cx = Scripted::new(vec![0, 0], vec![]);
+        let mut cx = Scripted::new(vec![0, 0], vec![false, true]);
         cx.retries = vec![false, true];
         let agreed = collective_stage(&mut cx).unwrap();
         assert!(agreed.retry && agreed.raised, "a tile's retry is this participant's own");
+        assert_eq!(cx.streaks, [4, 4]);
     }
 
     /// a participant whose tiles share an axis ring: the stage's spans in order
@@ -451,7 +462,11 @@ mod tests {
         let agreed = collective_stage(&mut cx).unwrap();
         assert!(agreed.exchanged && !agreed.retry);
         assert_eq!(cx.inner.log.last().map(String::as_str), Some("pole faces false"), "{:?}", cx.inner.log);
-        assert_eq!(cx.inner.log[cx.inner.log.len() - 2], "any false", "the retry was agreed before the pole faces: {:?}", cx.inner.log);
+        assert_eq!(
+            &cx.inner.log[cx.inner.log.len() - 5..],
+            ["any false", "any false", "streak 0 0", "streak 1 0", "pole faces false"],
+            "both votes and streaks precede the pole faces"
+        );
 
         let mut cx = Ringed { inner: Scripted::new(vec![0, 2], vec![]) };
         cx.inner.forced = true;

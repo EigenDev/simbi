@@ -8,9 +8,10 @@
 // =============================================================================
 
 use super::WorkerError;
+use crate::collective_stage::CorrectionVote;
 use super::reductions::assembly_cost;
 use std::time::Duration;
-use symbi_fabric::{Fabric, Link};
+use symbi_fabric::{Fabric, Link, OpKind};
 
 /// how the workers bring a stage's conservation receipts together
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -179,9 +180,40 @@ pub fn reduce_stage_receipts<L: Link>(
     retry: bool,
     deadline: Duration,
 ) -> Result<bool, WorkerError> {
+    let vote = CorrectionVote { froze: false, retry };
+    Ok(agree_correction(fabric, vote, Some(ReceiptMerge::Reduce), deadline)?.retry)
+}
+
+/// one bit per independent result. the low bit carries the retry on both
+/// transports. a receipt deposit reserves the high bit for continuation.
+pub fn agree_correction<L: Link>(
+    fabric: &mut Fabric<L>,
+    local: CorrectionVote,
+    receipts: Option<ReceiptMerge>,
+    deadline: Duration,
+) -> Result<CorrectionVote, WorkerError> {
+    const RETRY: u64 = 1;
+    const FREEZE: u64 = 2;
+    let flags = (u64::from(local.retry) * RETRY) | (u64::from(local.froze) * FREEZE);
+    let agreed = if receipts == Some(ReceiptMerge::Reduce) {
+        deposit_stage(fabric, flags, deadline)?
+    } else {
+        fabric.collective(OpKind::BitOr, flags, deadline)?
+    };
+    Ok(CorrectionVote {
+        froze: agreed & FREEZE != 0,
+        retry: agreed & RETRY != 0,
+    })
+}
+
+fn deposit_stage<L: Link>(
+    fabric: &mut Fabric<L>,
+    flags: u64,
+    deadline: Duration,
+) -> Result<u64, WorkerError> {
     use crate::conservation_ledger::{StageMerge, take_stage_compact};
     let (payload, cells) = take_stage_compact();
-    let (flags, rounds) = fabric.deposit(u64::from(retry), &payload, deadline)?;
+    let (flags, rounds) = fabric.deposit(flags, &payload, deadline)?;
     let rounds = u64::from(rounds);
     let (sent, cells) = (rounds + payload.len() as u64, cells as u64);
     if fabric.is_coordinator() {
@@ -216,5 +248,68 @@ pub fn reduce_stage_receipts<L: Link>(
             cells,
         );
     }
-    Ok(flags & 1 != 0)
+    Ok(flags)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Instant;
+    use symbi_fabric::{SessionId, TcpLink, WorkerId};
+
+    #[test]
+    fn correction_flags_share_one_round_with_or_without_receipts() {
+        const DEADLINE: Duration = Duration::from_secs(5);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (host, _) = listener.accept().unwrap();
+        std::thread::scope(|scope| {
+            for (rank, stream) in [(0, host), (1, peer)] {
+                scope.spawn(move || {
+                    let link = TcpLink::new(WorkerId(rank), 2, 4096);
+                    link.attach(WorkerId(1 - rank), stream).unwrap();
+                    let mut fabric = Fabric::new(
+                        link, WorkerId(rank), SessionId(7), 2, 1, &[], vec![vec![0]; 2],
+                    );
+                    let marker = |fabric: &mut Fabric<TcpLink>| {
+                        let index = fabric.begin_collective(OpKind::Any, 0).unwrap();
+                        let start = Instant::now();
+                        while fabric.collective_progress().unwrap().is_none() {
+                            assert!(start.elapsed() < DEADLINE);
+                        }
+                        index
+                    };
+                    // negotiate frame capacity outside the stage, as at launch.
+                    fabric.agreed_max_payload(DEADLINE).unwrap();
+                    let first = marker(&mut fabric);
+                    let mut stages = 0;
+                    for deposit in [false, true] {
+                        let _scope = deposit.then(crate::conservation_ledger::open_scope);
+                        for left in 0..4 {
+                            for right in 0..4 {
+                                let vote = |bits: u64| CorrectionVote {
+                                    retry: bits & 1 != 0,
+                                    froze: bits & 2 != 0,
+                                };
+                                let local = vote(if rank == 0 { left } else { right });
+                                let result = agree_correction(
+                                    &mut fabric, local, deposit.then_some(ReceiptMerge::Reduce), DEADLINE,
+                                ).unwrap();
+                                assert_eq!(result, vote(left | right), "{rank} {left} {right} {deposit}");
+                                if deposit {
+                                    crate::conservation_ledger::close_stage();
+                                }
+                                stages += 1;
+                            }
+                        }
+                    }
+                    assert_eq!(stages, 32);
+                    let last = marker(&mut fabric);
+                    assert_eq!(last - first - 1, stages);
+                    fabric.finish(DEADLINE).unwrap();
+                });
+            }
+        });
+    }
 }

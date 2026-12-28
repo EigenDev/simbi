@@ -12,9 +12,10 @@ use super::placement::TileRun;
 use super::receipts::receipt_merge;
 use super::{
     ReceiptMerge, WorkerConfig, WorkerError, WorkerReport, WorkerScalar, WorkerTiming,
-    combine_stage_receipts, exchange_point, fail, reduce_stage_receipts,
+    combine_stage_receipts, exchange_point, fail,
 };
 use crate::atlas::{ExchangePoint, TileId};
+use crate::collective_stage::CorrectionVote;
 use crate::decomp::HaloTransport;
 use crate::plan_exchange::PlanExchange;
 use crate::stage::{
@@ -301,14 +302,10 @@ where
         self.forced
     }
 
-    // under the reduction the retry vote carries this worker's part of the stage's receipts to
-    // the coordinator; the gathered reference votes alone and merges afterwards
-    fn agree_retry(&mut self, local: bool) -> Result<bool, WorkerError> {
-        if receipt_merge() != ReceiptMerge::Reduce || !crate::conservation_ledger::scope_is_open() {
-            return self.any(local);
-        }
+    fn agree_correction(&mut self, local: CorrectionVote) -> Result<CorrectionVote, WorkerError> {
+        let receipts = crate::conservation_ledger::scope_is_open().then(receipt_merge);
         let clock = Instant::now();
-        let agreed = reduce_stage_receipts(self.fabric, local, self.deadline);
+        let agreed = super::agree_correction(self.fabric, local, receipts, self.deadline);
         self.timing.collectives += clock.elapsed();
         agreed.map_err(|e| fail(self.fabric, e))
     }

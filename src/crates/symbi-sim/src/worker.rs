@@ -8,12 +8,10 @@
 // tile, the fabric any over every worker's count decides whether the flags
 // cross the cuts, and a tile whose cut ghosts received a set flag corrects
 // with a clean interior, so a face two tiles share takes one flux; a stage's
-// rejection is the fabric any over every worker's outcome and is decided
-// before that stage's halos move; and every exchange runs the compiled plan
-// across workers under grants. each worker issues one collective per
-// decision whatever number of tiles it holds. the tile operations themselves
-// are the same kernel calls in the same order, so the owned tiles of a worker
-// match the single-process reference bitwise.
+// freeze and retry flags share one word before its halos move. the fabric
+// carries that word with any compact conservation receipts. every exchange
+// runs the compiled plan across workers under grants. the tile operations
+// follow the same kernel order as the single-process reference.
 //
 // the loop evolves single-level hydro and ideal MHD with their dye, immersed
 // bodies and mesh motion, and the relativistic gas with its excision and
@@ -49,7 +47,7 @@ pub use exchange::{
 pub use grid::evolve_grid_worker;
 pub use guard::{agree_retry_guard, guard_failure, halted_step_cause};
 pub use published::evolve_worker_published;
-pub use receipts::{ReceiptMerge, ReceiptTraffic, combine_stage_receipts, reduce_stage_receipts};
+pub use receipts::{ReceiptMerge, ReceiptTraffic, agree_correction, combine_stage_receipts, reduce_stage_receipts};
 pub use reductions::{
     combine_census_partials, combine_exact_sum, combine_exact_sums, combine_horizon_partials,
     reduce_exact_sums,

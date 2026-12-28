@@ -305,6 +305,20 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
         |_, _, _, _| Ok(ControlFlow::Continue(())),
     )?;
     fabric.finish(TRANSFER_DEADLINE)?;
+    if env_u64("W_TRACE_CORRECTION").is_some() {
+        drop(fabric);
+        assert_eq!((report.steps, report.rejections), (STEPS, 1));
+        let path = out.with_file_name(format!("votes.w{}.tsv", me.0));
+        let trace = std::fs::read_to_string(path).unwrap();
+        assert!(trace.lines().next().unwrap().contains(" dropped=0 "));
+        let votes = trace.lines()
+            .filter(|line| line.starts_with("begin\t"))
+            .map(|line| line.split_whitespace().nth(3).unwrap().parse::<u8>().unwrap())
+            .filter(|&kind| kind == symbi_fabric::OpKind::BitOr as u8)
+            .count();
+        // the rejected predictor contributes one more correction boundary.
+        assert_eq!(votes as u64, 2 * STEPS + 1);
+    }
     if dye.is_some() {
         let together = std::env::var("SYMBI_TILE_SCHEDULE").unwrap() == "together";
         assert_eq!(report.recovery_stages_together, if together { 2 * STEPS } else { 0 });
@@ -415,6 +429,9 @@ fn spawn(
     }
     for (k, v) in extra {
         cmd.env(k, v);
+    }
+    if extra.iter().any(|(key, _)| *key == "W_TRACE_CORRECTION") {
+        cmd.env("SIMBI_FABRIC_TRACE", dir.join("votes"));
     }
     let mut child = cmd.spawn().unwrap();
     let stderr = child.stderr.take().unwrap();
@@ -1074,6 +1091,19 @@ fn each_placement_counts_the_rejected_predictor_and_replays_the_same_tiles() {
         }
     }
     assert!(want.iter().all(|values| !values.is_empty()));
+    // the gathered ledger leaves the correction word on its own transport.
+    let gathered = run_arm(test, "gathered", &arm, &[
+        ("W_REJECT_STEP", "5".to_owned()),
+        ("W_REJECT_STAGE", "0".to_owned()),
+        ("W_REJECT_WORKER", "1".to_owned()),
+        ("SYMBI_RECEIPT_MERGE", "gather".to_owned()),
+        ("W_TRACE_CORRECTION", "1".to_owned()),
+    ]);
+    assert_all_ok(&gathered);
+    assert_tiles_match(&gathered, &want, "gathered");
+    for (got, expected) in gathered.iter().zip(&ordered) {
+        assert_eq!(got.report.as_ref().unwrap(), expected.report.as_ref().unwrap());
+    }
     for (mode, prefix) in [("flux", 1), ("flux+update", 2), ("together", 3), ("auto", 3)] {
         let together = run(mode, prefix);
         assert_tiles_match(&together, &want, mode);
