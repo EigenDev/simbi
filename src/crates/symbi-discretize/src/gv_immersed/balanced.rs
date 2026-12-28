@@ -172,10 +172,8 @@ pub fn stencil_potential_gv<'t>(
 /// byte. off equilibrium the source differs from `rho g` at second order, so smooth dynamics
 /// are unchanged at the scheme's order.
 ///
-/// gravity alone, on purpose: every accreting surface in this codebase drains through the
-/// penalization stack (`penalize_owns_accretion` = true), so the legacy in-source sink is
-/// already inert on production configs; a balanced source preserves an equilibrium, and an
-/// active sink is precisely what removes one. the dispatch refuses that pairing outright.
+/// the balanced source supplies gravity alone. penalization owns accretion,
+/// and the dispatch rejects active sinks in a balanced equilibrium.
 pub fn body_source_wb_gv(
     n_bodies: usize,
     coords: Coords,

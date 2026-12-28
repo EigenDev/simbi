@@ -10,7 +10,7 @@
 use super::super::binding::{bind_by_manifest, resolve_feedback_slot, resolve_path};
 use super::super::exec::dispatch_fields;
 use super::super::params::{
-    ScalarBind, body_scalar, geom_scalar, kernel_geom, resolve_body_scalars, scalars_for,
+    ScalarBind, geom_scalar, kernel_geom, resolve_body_scalars, scalars_for, source_body_scalar,
 };
 use super::cfl::gas_plane_suffix;
 use symbi_algebra::{Domain, OrderedNumeric};
@@ -188,15 +188,7 @@ fn dispatch_body_feedback_split<const D: usize, const DOF: usize, Mem, Sc>(
         match *sref {
             ScalarRef::Dt => dt,
             ScalarRef::Gamma | ScalarRef::Cs => gamma,
-            ScalarRef::Body { idx: 0, field } => {
-                if matches!(field, symbi_ir::BodyScalar::Sink)
-                    && super::super::params::penalize_owns_accretion::<D, DOF, Mem, Sc>(sim)
-                {
-                    0.0
-                } else {
-                    body_scalar::<D>(Some(bodies), b as u8, field)
-                }
-            }
+            ScalarRef::Body { idx: 0, field } => source_body_scalar(Some(bodies), b as u8, field),
             other => geom_scalar(&x_lo_k, &dx_k, &geom.maps, &geom.index_offset, other)
                 .unwrap_or_else(|| panic!("body kernel: unexpected scalar param {other:?}")),
         }

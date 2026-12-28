@@ -637,9 +637,6 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
     }
 
     fn penalize(&self, sim: &FieldStore<D, DOF, Mem, Sc>, dt: f64) {
-        // the penalization drain is the sole accretion mechanism on
-        // cartesian grids — the in-godunov sink resolves its rate to
-        // zero under the same predicate (params::penalize_owns_accretion).
         dispatch_penalize(sim, dt, self.gamma, self.c_drain);
     }
 

@@ -10,8 +10,8 @@
 use super::{
     ExecPolicy, Field, FieldStore, FusedCpuKernel, MemorySpace, MemoryStorage, OrderedNumeric,
     RuntimeSource, Scalar, ScalarBind, ScalarRef, alloc_layout, apply_runtime_source_gpu,
-    body_scalar, dispatch_source_only_cpu, exec_layout, geom_scalar, kernel_geom, motion_scalar,
-    policy_for, resolve_path, resolve_runtime_param, source_only_cpu_kernel,
+    dispatch_source_only_cpu, exec_layout, geom_scalar, kernel_geom, motion_scalar, policy_for,
+    resolve_path, resolve_runtime_param, source_body_scalar, source_only_cpu_kernel,
 };
 
 /// select the device kernel, standalone host kernel or per-cell host
@@ -179,9 +179,7 @@ pub(crate) fn dispatch_fused_runtime_cpu<const D: usize, const DOF: usize, Mem, 
     // the map-aware face parameters: on a log axis the decade slope stands in the `dx` slot
     let (x_lo_phys, dx_phys) =
         kernel_geom(&sim.geom.x_lo, &sim.geom.dx, &sim.geom.maps, sim.geom.coords, sim.motion.a);
-    // the immersed-body params (packed by the same side-car the standalone `body_source` reads), so the
-    // fused body wrap resolves `body_{idx}_{field}` identically to the two-pass. `None` -> body_scalar
-    // returns zero (an inert slot), matching the MAX_SOURCE_BODIES bake.
+    // the fused and standalone body sources share scalar bindings.
     let bodies = sim.immersed.as_ref().map(|im| &im.bodies);
     let scalars: Vec<f64> = fk.scalar_params.iter().map(|bind| {
         let ScalarBind::Ref(sref) = bind else {
@@ -196,15 +194,7 @@ pub(crate) fn dispatch_fused_runtime_cpu<const D: usize, const DOF: usize, Mem, 
                 .unwrap_or_else(|| panic!("fused runtime source: param p{i} not provided")),
             // the fused body fold declares these: the EOS parameter and the per-body params.
             ScalarRef::Gamma | ScalarRef::Cs => gamma,
-            ScalarRef::Body { idx, field } => {
-                if matches!(field, symbi_ir::BodyScalar::Sink)
-                    && super::super::params::penalize_owns_accretion::<D, DOF, Mem, Sc>(sim)
-                {
-                    0.0
-                } else {
-                    body_scalar::<D>(bodies, idx, field)
-                }
-            }
+            ScalarRef::Body { idx, field } => source_body_scalar(bodies, idx, field),
             other => motion_scalar(&sim.motion, sim.geom.coords, D, other)
                 .or_else(|| geom_scalar(&x_lo_phys, &dx_phys, &sim.geom.maps, &sim.geom.index_offset, other))
                 .unwrap_or_else(|| panic!(

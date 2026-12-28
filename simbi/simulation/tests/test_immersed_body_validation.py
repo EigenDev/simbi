@@ -42,15 +42,9 @@ def test_zero_accretion_radius_rejected() -> None:
 
 @pytest.mark.parametrize("rate", [-1.0, 1.0e-30, 0.5, 1.0e6])
 def test_any_nonzero_sink_rate_rejected(rate: float) -> None:
-    # the drain rate is not a parameter. the spherical accretor drains at the problem-data rate
-    # the penalization drain, and the sink scalar is bound to zero wherever a surface
-    # exists — which `penalize_owns_accretion` makes unconditional.
-    #
-    # any nonzero value is refused, not merely a negative one. a positive value is the dangerous
-    # case: it is silently ignored, so a run asserts control over its accretion rate that it does not
-    # have, and the resulting Mdot is entirely reasonable-looking — it is simply the free-fall
-    # drain, whatever the dial said. three shipped configs built scientific arguments on this dial,
-    # including a proposed comparison against Xu (2023)'s smooth sink that was never reachable.
+    # penalization computes the drain rate from the flow and body properties.
+    # source and feedback kernels bind a zero sink rate on every chart.
+    # refusing a positive input keeps a computed rate from looking user-controlled.
     with pytest.raises(ConfigError, match="sink_rate"):
         AccretionProperties(accretion_radius=0.5, sink_rate=rate)
 

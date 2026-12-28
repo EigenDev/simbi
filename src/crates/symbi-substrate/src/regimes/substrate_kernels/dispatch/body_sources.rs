@@ -8,8 +8,8 @@
 // =============================================================================
 
 use super::super::params::{
-    ScalarBind, body_scalar, geom_scalar, kernel_geom, motion_scalar, resolve_body_scalars,
-    scalars_for,
+    ScalarBind, geom_scalar, kernel_geom, motion_scalar, resolve_body_scalars, scalars_for,
+    source_body_scalar,
 };
 use super::cfl::gas_plane_suffix;
 use super::dispatch_named;
@@ -263,15 +263,7 @@ pub fn dispatch_godunov_with_body_source<const D: usize, const DOF: usize, Mem, 
             ScalarBind::Ref(ScalarRef::A0) => a0,
             ScalarBind::Ref(ScalarRef::Ac) => ac,
             ScalarBind::Ref(ScalarRef::Gamma) | ScalarBind::Ref(ScalarRef::Cs) => eos_param,
-            ScalarBind::Ref(ScalarRef::Body { idx, field }) => {
-                if matches!(field, symbi_ir::BodyScalar::Sink)
-                    && super::super::params::penalize_owns_accretion::<D, DOF, Mem, Sc>(sim)
-                {
-                    0.0
-                } else {
-                    body_scalar::<D>(bodies, *idx, *field)
-                }
-            }
+            ScalarBind::Ref(ScalarRef::Body { idx, field }) => source_body_scalar(bodies, *idx, *field),
             ScalarBind::Ref(sref) => motion_scalar(&sim.motion, geom.coords, D, *sref)
                 .or_else(|| {
                     geom_scalar(

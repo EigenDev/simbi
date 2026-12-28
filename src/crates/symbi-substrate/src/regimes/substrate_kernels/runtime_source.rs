@@ -51,7 +51,7 @@ use super::exec::{ExecPolicy, policy_for};
 
 use super::layout::{alloc_layout, exec_layout};
 
-use super::params::{ScalarBind, body_scalar, geom_scalar, kernel_geom, motion_scalar};
+use super::params::{ScalarBind, geom_scalar, kernel_geom, motion_scalar, source_body_scalar};
 
 use symbi_ib::collection::MAX_SOURCE_BODIES;
 

@@ -282,33 +282,17 @@ pub(crate) fn body_scalar<const D: usize>(
     }
 }
 
-/// dispatch the forward body source (`body_source_{D}d`): a cons->cons in-place update
-/// `cons += dt * (S_grav + S_accretion)`. the scalar tail is resolved by name from the kernel
-/// manifest (`dt`, `gamma`, the per-axis `x_lo`/`dx`, and the MAX_SOURCE_BODIES body params packed
-/// from the immersed side-car), so the runtime never hand-orders it. body-free sims are gated by the caller.
-/// resolve a body kernel's scalar tail by name: `dt`, `gamma`, the per-axis `x_lo`/`dx`, and
-/// the MAX_SOURCE_BODIES body params from the immersed side-car. shared by the forward source + the backward
-/// feedback (both kernels take the same scalar set).
-
-/// whether the IBM penalization owns accretion on this sim:
-/// cartesian (adiabatic and isothermal kernels are baked). where true,
-/// every legacy sink-rate scalar resolves to zero (an exact no-op in the
-/// traced drain) and `dispatch_penalize` performs the drain instead.
-pub fn penalize_owns_accretion<const D: usize, const DOF: usize, Mem, Sc>(
-    sim: &FieldStore<D, DOF, Mem, Sc>,
-) -> bool
-where
-    Mem: MemoryStorage,
-    Sc: Scalar + OrderedNumeric,
-{
-    // every immersed-boundary surface (drain / porous / torque-free) is baked for
-    // every chart — the mask distance maps the cell centroid to Cartesian and the
-    // wall / torque-free normal rotates into the physical frame — so the penalize
-    // path owns accretion on any grid and the legacy in-godunov sink is retired.
-    // an unsupported (surface, regime) pair fails loud in the dispatch, never
-    // silently degrades to the legacy sink.
-    let _ = sim;
-    true
+/// penalization owns accretion on every chart. source and feedback kernels
+/// bind a zero sink rate and share the body's gravity and geometry parameters.
+pub(super) fn source_body_scalar<const D: usize>(
+    bodies: Option<&symbi_ib::BodyCollection<f64, D>>,
+    idx: u8,
+    field: BodyScalar,
+) -> f64 {
+    match field {
+        BodyScalar::Sink => 0.0,
+        _ => body_scalar(bodies, idx, field),
+    }
 }
 
 /// the one runtime EOS scalar a kernel family binds, tagged by meaning: the
@@ -419,23 +403,38 @@ where
             // `gamma` carries the regime EOS parameter: the adiabatic index for `Gamma`, the
             // isothermal sound speed for `Cs` (the iso freeze-select-with-body kernel).
             ScalarRef::Gamma | ScalarRef::Cs => gamma,
-            // the IBM penalize path owns accretion on cartesian adiabatic grids:
-            // the in-godunov sink resolves its rate to zero there (drain_rate =
-            // chi min(sink, cs/dx) is an exact arithmetic no-op at sink = 0, same
-            // baked kernel, gravity untouched). curvilinear grids keep the
-            // in-godunov sink until the SDF layer speaks curvilinear coordinates.
-            ScalarRef::Body { idx, field } => {
-                if matches!(field, BodyScalar::Sink)
-                    && penalize_owns_accretion::<D, DOF, Mem, Sc>(sim)
-                {
-                    0.0
-                } else {
-                    body_scalar::<D>(bodies, idx, field)
-                }
-            }
+            ScalarRef::Body { idx, field } => source_body_scalar(bodies, idx, field),
             other => geom_scalar(&x_lo_k, &dx_k, &sim.geom.maps, &sim.geom.index_offset, other)
                 .unwrap_or_else(|| panic!("body kernel: unexpected scalar param {other:?}")),
         };
         Sc::from_f64(v)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BodyScalar, body_scalar, source_body_scalar};
+    use symbi_algebra::Tensor;
+    use symbi_ib::{Body, BodyCollection};
+
+    #[test]
+    fn the_source_leaves_the_drain_to_penalization() {
+        let bodies = BodyCollection::new().add(Body::black_hole(
+            0,
+            Tensor::new([0.25, 0.5]),
+            Tensor::zeros(),
+            2.0,
+            0.05,
+            0.125,
+            8.0,
+            0.0,
+            0.25,
+        ));
+        let slot = Some(&bodies);
+        assert_eq!(body_scalar(slot, 0, BodyScalar::Sink), 8.0);
+        assert_eq!(source_body_scalar(slot, 0, BodyScalar::Sink), 0.0);
+        assert_eq!(source_body_scalar(slot, 0, BodyScalar::Mass), 2.0);
+        assert_eq!(source_body_scalar(slot, 0, BodyScalar::Soft), 0.125);
+        assert_eq!(source_body_scalar(slot, 1, BodyScalar::Mass), 0.0);
+    }
 }
