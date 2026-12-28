@@ -9,7 +9,7 @@
 // p 1) inside r = 0.08, the ambient constants (rho 1e-4, p 3e-5) from r = 1
 // outward, and between them core - slope (r - 0.08) with
 // slope = (core - ambient) / (1 - 0.08); a uniform field B_x = 0.1, outflow
-// boundaries; HLLE, PLM with theta 1.5, contact constrained transport, RK2,
+// boundaries; HLLE, PLM with theta 1.5, contact constrained transport, RK2 or RK3,
 // CFL 0.1.
 // - under y -> -y the state maps onto itself with B a vector: rho, p, v_x and
 //   B_x hold, v_y and B_y reverse
@@ -83,13 +83,13 @@ fn gas_at(r: f64) -> [f64; 2] {
     }
 }
 
-fn build() -> Sim {
+fn build(scheme: Timestepping) -> Sim {
     Sim::build(Rmhd, IdealGas { gamma: GAMMA }, Cartesian)
         .cells([N, N])
         .bounds([-HALF_WIDTH; 2], [HALF_WIDTH; 2])
         .boundaries(Boundaries::uniform(BoundaryType::Outflow))
         .cfl(CFL)
-        .timestepping(Timestepping::Rk2)
+        .timestepping(scheme)
         .allocate()
         .expect("the blast grid")
         .set_initial(|[x, y]| {
@@ -293,16 +293,24 @@ impl Step {
 
 #[test]
 fn the_blast_keeps_both_mirror_symmetries_to_the_last_bit() {
-    check_mirrors(false);
+    check_mirrors(Timestepping::Rk2, false);
 }
 
 #[test]
 fn the_in_plane_energy_transfer_keeps_both_blast_mirrors() {
-    check_mirrors(true);
+    check_mirrors(Timestepping::Rk2, true);
 }
 
-fn check_mirrors(transfer: bool) {
-    let mut sim = build();
+#[test]
+fn rk3_keeps_both_blast_mirrors_with_automatic_energy_transport() {
+    check_mirrors(Timestepping::Rk3, false);
+}
+
+fn check_mirrors(scheme: Timestepping, transfer: bool) {
+    let mut sim = build(scheme);
+    if scheme == Timestepping::Rk3 {
+        assert!(sim.fields.mhd.as_ref().unwrap().poynting.is_some());
+    }
     let kernels = kernels(&sim);
     let kernels = if transfer {
         let domain = sim.geom.allocated.clone();
@@ -361,9 +369,9 @@ fn check_mirrors(transfer: bool) {
         assert_eq!(step.out_of_plane, 0, "step {}: S_z or cell B_z holds a nonzero value", step.iteration);
         assert_eq!(step.inadmissible, 0, "step {}: cells outside the admissible set", step.iteration);
         assert!(step.lowest_surplus >= 0.0, "step {}: a cell lies {:e} under the energy bound", step.iteration, step.lowest_surplus);
-        // constrained transport changes a cell's divergence by rounding alone: each of a step's
-        // two stages rounds each of the cell's four face values by one unit roundoff of |B| at
-        // the most, the increment's and its addition's. measured after ten steps: 5.5e-16
+        // the accepted curl updates the four faces from step entry with one
+        // integrated edge field. allow two eps per face per accepted step
+        // for rounding the increment and adding it to the entry field.
         let rounding = 8.0 * f64::EPSILON * step.iteration as f64;
         assert!(step.divergence <= rounding, "step {}: |div B| h / |B| = {:e} exceeds the rounding of its face updates {rounding:e}", step.iteration, step.divergence);
     }

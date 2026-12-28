@@ -19,11 +19,23 @@ pytestmark = pytest.mark.simulation
 @pytest.mark.parametrize("precision", ["f32", "f64"])
 @pytest.mark.parametrize("options", [{"timestepping": "rk3"}, {"order": 3}])
 @pytest.mark.parametrize("entry", ["validate", "run"])
-def test_rk3_refused_before_ct_writes_a_checkpoint(tmp_path, options, entry, precision):
+def test_rk3_admission_precedes_ct_output(tmp_path, options, entry, precision):
     problem = MhdEnergyConservation(
         resolution=(32, 8, 1), data_directory=tmp_path, field_precision=precision, **options
     )
     assert problem.timestepping.value == "rk3"
+    if ph.BACKEND == "cpu" and precision == "f64" and "timestepping" in options:
+        if entry == "validate":
+            validate_problem(problem, compute_mode="cpu")
+            assert not list(tmp_path.rglob("*.h5"))
+        else:
+            run(problem, compute_mode="cpu", max_steps=1)
+            (final,) = tmp_path.glob("*.final.h5")
+            with h5py.File(final) as checkpoint:
+                meta = checkpoint["metadata"].attrs
+                assert meta["poynting_energy_flux"] and meta["timestepping"] == "rk3"
+                assert meta["iteration"] == 1 and meta["time"] > 0
+        return
     with pytest.raises(ValueError, match="MHD constrained transport supports Euler and RK2.*RK3"):
         if entry == "validate":
             validate_problem(problem, compute_mode=ph.BACKEND)

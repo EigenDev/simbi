@@ -108,7 +108,7 @@ where
     where
         Mem: MemorySpace,
     {
-        timestepping.validate_for(R::SPEC, super::CtGrid::of::<D, Sc, Mem>(&metric)).map_err(|err| symbi_xpu::XpuError {
+        timestepping.validate_for(R::SPEC, super::CtGrid::of::<D, Sc, Mem>(&metric, &eos)).map_err(|err| symbi_xpu::XpuError {
             operation: "configure time integration",
             code: -1,
             detail: err.to_string(),
@@ -168,12 +168,11 @@ where
         let mhd = if regime.is_mhd() {
             let source_replay =
                 has_energy && geom.spacetime != symbi_geometry::Spacetime::Minkowski;
-            Some(MhdStaggeredFields::zeros(
-                &allocated,
-                &geom.interior,
-                true,
-                source_replay,
-            )?)
+            let mut fields = MhdStaggeredFields::zeros(&allocated, &geom.interior, true, source_replay)?;
+            if timestepping.requires_poynting(R::SPEC) {
+                fields.alloc_poynting(&allocated)?;
+            }
+            Some(fields)
         } else {
             None
         };

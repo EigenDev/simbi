@@ -543,7 +543,7 @@ where
             self.eos_param.value(),
             self.theta,
         );
-        // the stage's own edge field is complete here, ahead of the RK2 average: the transfer
+        // the stage's own edge field is complete here, ahead of the time blend: the transfer
         // moves the energy flux onto it before the conserved update reads the flux
         if self.transfers_energy(sim) {
             self.refuse_outside_poynting_scope(sim);
@@ -556,6 +556,8 @@ where
     }
 
     fn prepare_standalone(&self, sim: &mut FieldStore<D, 3, Mem, Sc>) -> symbi_xpu::Result<()> {
+        // RK3 has its transfer storage from grid allocation. the eligible
+        // standalone RK2 march acquires it here once the solver is known.
         if sim.timestepping == symbi_sim::state::Timestepping::Rk2
             && self.poynting_refusal(sim).is_none()
         {
@@ -586,8 +588,8 @@ where
         if let Some(reason) = self.transfer_refusal(sim) {
             return Err(refuse(&reason));
         }
-        if sim.timestepping != symbi_sim::state::Timestepping::Rk2 {
-            return Err(refuse("a march other than RK2"));
+        if sim.timestepping == symbi_sim::state::Timestepping::Euler {
+            return Err(refuse("a march other than RK2 or RK3"));
         }
         // every RK stage reads the unmodified fan at the edge solve and the
         // transferred flux at the gas update. the curl reads the completed EMF.

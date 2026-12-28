@@ -212,7 +212,9 @@ where
     }
 
     pub(super) fn transfers_energy(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> bool {
-        self.poynting_energy_flux || sim.fields.mhd.as_ref().is_some_and(|mhd| mhd.poynting.is_some())
+        sim.timestepping.requires_poynting(R::SPEC)
+            || self.poynting_energy_flux
+            || sim.fields.mhd.as_ref().is_some_and(|mhd| mhd.poynting.is_some())
     }
 
     pub(super) fn transfer_refusal(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> Option<String> {

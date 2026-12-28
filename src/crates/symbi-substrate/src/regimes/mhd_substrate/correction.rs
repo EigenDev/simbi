@@ -84,7 +84,7 @@ pub(crate) fn poynting_transfer<const D: usize, const DOF: usize, Mem, Sc>(
     }
 }
 
-/// save the stage's own edge field `efield -> efield_own` ahead of the RK2 average, the edge
+/// save the stage's own edge field `efield -> efield_own` ahead of the time blend, the edge
 /// field the first-order redo keeps on the edges outside its rebuild.
 pub(crate) fn save_own_emf<const D: usize, const DOF: usize, Mem, Sc>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
@@ -125,7 +125,7 @@ pub(crate) fn fofc_poynting_save<const D: usize, const DOF: usize, Mem, Sc>(
 }
 
 /// FOFC rebuild of the poynting transfer once the redo has recomputed the stage's own edge field
-/// from the spliced induction flux and before the RK2 average: the own edge field keeps its
+/// from the spliced induction flux and before the time blend: the own edge field keeps its
 /// high-order value on every edge touching no flagged cell, the resolved face field takes the
 /// face rule of the gas splice, and the transfer runs again on every face. a face whose riemann
 /// flux, induction flux, resolved field and both edges are the high-order ones reproduces its

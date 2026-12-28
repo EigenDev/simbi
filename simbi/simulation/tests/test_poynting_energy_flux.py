@@ -35,6 +35,7 @@ def _blast(directory, cap, **settings):
         assert np.all(state["pre"] > 0)
         assert np.all(state["v3"] == 0) and np.all(state["b3"] == 0)
         assert np.any(state["v1"] != 0)
+        assert checkpoint["metadata"].attrs["timestepping"] == settings.get("timestepping", "rk2")
         method = bool(checkpoint["metadata"].attrs["poynting_energy_flux"])
         return files[0], method, float(level.attrs["time"]), state
 
@@ -42,8 +43,9 @@ def _blast(directory, cap, **settings):
 @pytest.mark.simulation
 @pytest.mark.parametrize("solver", [Solver.HLLE, Solver.HLLD])
 @pytest.mark.parametrize("ct", [CtMethod.CONTACT, CtMethod.UCT])
-def test_blast_uses_ct_energy_and_preserves_it_on_restart(tmp_path, solver, ct):
-    settings = dict(solver=solver, ct_method=ct)
+@pytest.mark.parametrize("scheme", ["rk2", "rk3"])
+def test_blast_uses_ct_energy_and_preserves_it_on_restart(tmp_path, solver, ct, scheme):
+    settings = dict(solver=solver, ct_method=ct, timestepping=scheme)
     first, enabled, t_first, _ = _blast(tmp_path / "first", 1, **settings)
     assert enabled and t_first > 0
     _, enabled, time, direct = _blast(tmp_path / "direct", 2, **settings)
@@ -57,8 +59,9 @@ def test_blast_uses_ct_energy_and_preserves_it_on_restart(tmp_path, solver, ct):
 
 @pytest.mark.simulation
 @pytest.mark.parametrize("missing", [False, True])
-def test_a_checkpoint_with_a_different_energy_method_refuses_restart(tmp_path, missing):
-    first, enabled, _, _ = _blast(tmp_path / "first", 1)
+@pytest.mark.parametrize("scheme", ["rk2", "rk3"])
+def test_a_checkpoint_with_a_different_energy_method_refuses_restart(tmp_path, missing, scheme):
+    first, enabled, _, _ = _blast(tmp_path / "first", 1, timestepping=scheme)
     assert enabled
     with h5py.File(first, "r+") as handle:
         attrs = handle["metadata"].attrs
@@ -66,7 +69,7 @@ def test_a_checkpoint_with_a_different_energy_method_refuses_restart(tmp_path, m
             del attrs["poynting_energy_flux"]
         else:
             attrs.modify("poynting_energy_flux", False)
-    problem = MagneticBomb(checkpoint_file=first, resolution=(64, 64), data_directory=tmp_path / "switch")
+    problem = MagneticBomb(checkpoint_file=first, resolution=(64, 64), data_directory=tmp_path / "switch", timestepping=scheme)
     for call in (runner.validate_problem, lambda p: runner.run(p, compute_mode="cpu", max_steps=2)):
         with pytest.raises(ValueError, match="poynting_energy_flux"):
             call(problem)
@@ -94,7 +97,8 @@ def test_other_methods_keep_their_own_energy_transport(tmp_path, change):
 
 @pytest.mark.simulation
 @pytest.mark.parametrize("component", ["v_z", "B_z"])
-def test_an_out_of_plane_value_after_the_seed_sample_is_transported(tmp_path, component):
+@pytest.mark.parametrize("scheme", ["rk2", "rk3"])
+def test_an_out_of_plane_value_after_the_seed_sample_is_transported(tmp_path, component, scheme):
     class TiltedBlast(MagneticBomb):
         def initial_primitive_state(self):
             gas, bx, by, bz = super().initial_primitive_state()
@@ -109,7 +113,7 @@ def test_an_out_of_plane_value_after_the_seed_sample_is_transported(tmp_path, co
 
             return (velocity if component == "v_z" else gas, bx, by, field if component == "B_z" else bz)
 
-    problem = TiltedBlast(resolution=(32, 32), data_directory=tmp_path)
+    problem = TiltedBlast(resolution=(32, 32), timestepping=scheme, data_directory=tmp_path)
     runner.run(problem, compute_mode="cpu", max_steps=1)
     files = list(tmp_path.glob("*final*.h5"))
     assert len(files) == 1
@@ -137,7 +141,8 @@ def test_the_cpu_device_check_precedes_the_energy_choice_on_a_multi_gpu_request(
 @pytest.mark.simulation
 @pytest.mark.parametrize("solver", [Solver.HLLE, Solver.HLLD])
 @pytest.mark.parametrize("ct", [CtMethod.CONTACT, CtMethod.UCT])
-def test_oblique_cube_selects_ct_energy(tmp_path, solver, ct):
+@pytest.mark.parametrize("scheme", ["rk2", "rk3"])
+def test_oblique_cube_selects_ct_energy(tmp_path, solver, ct, scheme):
     from simbi.simulation.cellwise import magnetized_state_from_points
     from simbi_configs.examples.srmhd.rmhd_orszag_tang import OrszagTang
 
@@ -153,7 +158,7 @@ def test_oblique_cube_selects_ct_energy(tmp_path, solver, ct):
 
     problem = Cube(
         resolution=(8, 10, 12), bounds=[(0.0, 1.0)] * 3, adiabatic_index=4 / 3,
-        solver=solver, ct_method=ct, data_directory=tmp_path, end_time=1.0,
+        solver=solver, ct_method=ct, timestepping=scheme, data_directory=tmp_path, end_time=1.0,
     )
     runner.validate_problem(problem)
     runner.run(problem, compute_mode="cpu", max_steps=1)
@@ -171,3 +176,44 @@ def test_oblique_cube_selects_ct_energy(tmp_path, solver, ct):
             assert np.isfinite(values).all() and np.ptp(values) > 1e-6
         assert np.min(gas["pre"]) > 0
         assert checkpoint["metadata"].attrs["poynting_energy_flux"]
+
+        assert checkpoint["metadata"].attrs["timestepping"] == scheme
+        faces = checkpoint["level_0/partition_0/hydro/magnetic"]
+        divergence = np.zeros((12, 10, 8))
+        scale = 0.0
+        for dd, count in enumerate((8, 10, 12)):
+            field = faces[f"B{dd + 1}/data"][()]
+            part = count * np.diff(field, axis=-1-dd)
+            assert part.shape == divergence.shape
+            divergence += part
+            scale += count * np.max(np.abs(field))
+        assert np.max(np.abs(divergence)) < 48 * np.finfo(float).eps * scale
+
+
+@pytest.mark.simulation
+@pytest.mark.parametrize("change", [
+    dict(adiabatic_index=1.5),
+    dict(field_precision="f32"),
+    dict(decompose=[[16], []]),
+    dict(reconstruction="pcm"),
+    dict(resistivity=0.01),
+    dict(solver=Solver.HLLC),
+])
+def test_relativistic_rk3_requires_ct_energy_before_launch(tmp_path, change):
+    from pydantic import computed_field
+
+    class ResistiveBlast(MagneticBomb):
+        @computed_field
+        @property
+        def resistivity(self) -> float:
+            return 0.01
+
+    cls = ResistiveBlast if "resistivity" in change else MagneticBomb
+    settings = {} if cls is ResistiveBlast else change
+    problem = cls(resolution=(32, 32), data_directory=tmp_path, timestepping="rk3", **settings)
+    for key, requested in change.items():
+        assert getattr(problem, key) == requested
+    for call in (runner.validate_problem, lambda p: runner.run(p, compute_mode="cpu", max_steps=1)):
+        with pytest.raises(ValueError, match="RK3.*Poynting"):
+            call(problem)
+    assert not list(tmp_path.rglob("*.h5"))

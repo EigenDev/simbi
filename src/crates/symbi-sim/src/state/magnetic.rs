@@ -181,7 +181,7 @@ pub struct PoyntingTransferFields<
     pub face_mag_ho: [BfluxFields<D, DOF, M, Sc>; D],
     /// the riemann energy flux of each face ahead of the transfer, per sweep axis
     pub face_nrg: [Field<Sc, D, M>; D],
-    /// the stage's own edge field ahead of the RK2 average, saved at the high-order edge phase:
+    /// the stage's own edge field ahead of the time blend, saved at the high-order edge phase:
     /// the first-order redo rebuilds the transfer from it on the edges it keeps
     pub efield_own: EfieldFields<D, M, Sc>,
 }

@@ -251,9 +251,8 @@ where
                 }
                 ct::body_resistive_emf_on(sim, &stage_faces);
             }
-            // the poynting transfer rebuilt from the stage's own edge field, ahead of its RK2
-            // average; it writes energy fluxes only, and the curl integrates the averaged,
-            // spliced stored edge field
+            // rebuild the work from this stage's spliced electric field
+            // before blending the edges for the curl.
             if self.transfers_energy(sim) {
                 ct::fofc_poynting_rebuild(sim, prefix, flag);
             }

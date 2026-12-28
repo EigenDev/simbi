@@ -52,7 +52,7 @@ fn sample<const D: usize>(seed: Seed, at: [f64; D]) -> [f64; 8] {
     ]
 }
 
-fn march<const D: usize>(seed: Seed, solver: Solver, ct: CtMethod, preallocated: bool) -> Vec<[f64; 8]>
+fn march<const D: usize>(ts: Timestepping, seed: Seed, solver: Solver, ct: CtMethod, preallocated: bool) -> Vec<[f64; 8]>
 where
     Cartesian: Metric<f64, D>,
 {
@@ -65,7 +65,7 @@ where
         .spacing([2f64.sqrt() / N as f64; D])
         .boundaries(Boundaries::uniform(BoundaryType::Periodic))
         .cfl(CFL)
-        .timestepping(Timestepping::Rk2)
+        .timestepping(ts)
         .allocate()
         .unwrap()
         .set_initial(|at| {
@@ -158,9 +158,15 @@ where
 }
 
 fn extrusion(solver: Solver, preallocated: bool) {
+    for ts in [Timestepping::Rk2, Timestepping::Rk3] {
+        compare_plane(ts, solver, preallocated);
+    }
+}
+
+fn compare_plane(ts: Timestepping, solver: Solver, preallocated: bool) {
     for seed in [Seed::Shear, Seed::Jump] {
-        let plane = march::<2>(seed, solver, CtMethod::Uct, preallocated);
-        let cube = march::<3>(seed, solver, CtMethod::Uct, preallocated);
+        let plane = march::<2>(ts, seed, solver, CtMethod::Uct, preallocated);
+        let cube = march::<3>(ts, seed, solver, CtMethod::Uct, preallocated);
         assert_eq!(plane.len(), N * N);
         assert_eq!(cube.len(), 4 * plane.len());
         for (base, stack) in plane.iter().zip(cube.chunks_exact(4)) {
@@ -176,8 +182,10 @@ fn extrusion(solver: Solver, preallocated: bool) {
 
 #[test]
 fn cold_shear_retries_without_publishing_a_freeze() {
-    march::<2>(Seed::Cold, Solver::Hlle, CtMethod::Contact, false);
-    march::<2>(Seed::Cold, Solver::Hlle, CtMethod::Contact, true);
+    for ts in [Timestepping::Rk2, Timestepping::Rk3] {
+        march::<2>(ts, Seed::Cold, Solver::Hlle, CtMethod::Contact, false);
+        march::<2>(ts, Seed::Cold, Solver::Hlle, CtMethod::Contact, true);
+    }
 }
 #[test]
 fn hlle_uct_reduces_to_the_plane() {
@@ -199,6 +207,12 @@ fn edge_energy_reduces_to_the_plane() {
 /// own edge fields before temporal averaging.
 #[test]
 fn all_six_face_terms_transport_energy_in_a_volume() {
+    for ts in [Timestepping::Rk2, Timestepping::Rk3] {
+        check_face_terms(ts);
+    }
+}
+
+fn check_face_terms(ts: Timestepping) {
     for solver in [Solver::Hlle, Solver::Hlld] {
         for ct in [CtMethod::Contact, CtMethod::Uct] {
             let shape = [8, 10, 12];
@@ -211,7 +225,7 @@ fn all_six_face_terms_transport_energy_in_a_volume() {
                 .spacing(shape.map(|n| 1.0 / n as f64))
                 .boundaries(Boundaries::uniform(BoundaryType::Periodic))
                 .cfl(CFL)
-                .timestepping(Timestepping::Rk2)
+                .timestepping(ts)
                 .allocate()
                 .unwrap()
                 .set_initial(|x| {

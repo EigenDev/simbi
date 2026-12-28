@@ -275,7 +275,7 @@ where
             });
         }
         self.timestepping
-            .validate_for(R::SPEC, super::CtGrid::of::<D, Sc, Mem>(&self.metric))?;
+            .validate_for(R::SPEC, super::CtGrid::of::<D, Sc, Mem>(&self.metric, &self.eos))?;
         let sim = SimStateGeneric::new(
             self.regime,
             self.eos,
@@ -572,7 +572,7 @@ impl std::fmt::Display for ConfigError {
                 write!(f, "config: {field} must be positive (got {value:e})")
             }
             ConfigError::Rk3ConstrainedTransport => f.write_str(
-                "config: MHD constrained transport supports Euler and RK2. RK3 requires unrefined 2D or 3D Cartesian Newtonian MHD on CPU.",
+                "config: MHD constrained transport supports Euler and RK2. RK3 requires unrefined 2D or 3D Cartesian MHD on CPU. RMHD also requires Poynting energy transport on a single f64 grid with ideal gas gamma = 4/3, PLM and HLLE or HLLD.",
             ),
             ConfigError::SolverRegimeMismatch { solver, regime } => {
                 write!(
@@ -621,16 +621,18 @@ mod tests {
             ISO_MHD_SPEC, ISO_NEWTONIAN_SPEC, NEWTONIAN_MHD_SPEC, NEWTONIAN_SPEC, RHD_SPEC, RMHD_SPEC,
         };
 
-        let grid = CtGrid::of::<2, f64, HostMemory>(&Cartesian);
+        let grid = CtGrid::of::<2, f64, HostMemory>(&Cartesian, &IdealGas { gamma: 1.4 });
         for regime in [&NEWTONIAN_MHD_SPEC, &ISO_MHD_SPEC, &RMHD_SPEC] {
             assert!(Timestepping::Euler.validate_for(regime, grid).is_ok());
             assert!(Timestepping::Rk2.validate_for(regime, grid).is_ok());
             assert_eq!(Timestepping::Rk3.validate_for(regime, grid).is_ok(), !regime.is_relativistic);
+            let transfer = CtGrid { poynting_energy_flux: true, ..grid };
+            assert!(Timestepping::Rk3.validate_for(regime, transfer).is_ok());
             for outside in [
-                CtGrid { dimensions: 1, ..grid },
-                CtGrid { flat_cartesian: false, ..grid },
-                CtGrid { device: true, ..grid },
-                CtGrid { refined: true, ..grid },
+                CtGrid { dimensions: 1, ..transfer },
+                CtGrid { flat_cartesian: false, ..transfer },
+                CtGrid { device: true, ..transfer },
+                CtGrid { refined: true, ..transfer },
             ] {
                 assert!(matches!(
                     Timestepping::Rk3.validate_for(regime, outside),
@@ -641,6 +643,20 @@ mod tests {
         for regime in [&NEWTONIAN_SPEC, &ISO_NEWTONIAN_SPEC, &RHD_SPEC] {
             assert!(Timestepping::Rk3.validate_for(regime, grid).is_ok());
         }
+    }
+
+    #[test]
+    fn relativistic_rk3_allocates_the_required_transfer_at_grid_creation() {
+        let grid = || {
+            Plane::<Rmhd, f64>::build(Rmhd, IdealGas { gamma: 4.0 / 3.0 }, Cartesian)
+                .cells([8, 8])
+                .spacing([1.0; 2])
+                .timestepping(Timestepping::Rk3)
+        };
+        let sim = grid().finish().expect("RMHD RK3");
+        assert!(sim.fields.mhd.as_ref().unwrap().poynting.is_some());
+        grid().allocate().expect("seedable RMHD RK3");
+        check_ct_scheme(4.0_f32 / 3.0, Timestepping::Rk3);
     }
 
     #[test]

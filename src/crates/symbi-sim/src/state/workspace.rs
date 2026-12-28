@@ -31,11 +31,14 @@ pub struct CtGrid {
     pub flat_cartesian: bool,
     pub device: bool,
     pub refined: bool,
+    /// storage eligibility at allocation, resolved energy method at dispatch.
+    pub poynting_energy_flux: bool,
 }
 
 impl CtGrid {
-    pub(crate) fn of<const D: usize, Sc: Scalar, Mem: symbi_xpu::MemorySpace>(
+    pub(crate) fn of<const D: usize, Sc: Scalar + OrderedNumeric, Mem: symbi_xpu::MemorySpace>(
         metric: &impl symbi_geometry::Metric<Sc, D>,
+        eos: &impl symbi_hydro::eos::Eos<Sc>,
     ) -> Self {
         Self {
             dimensions: D,
@@ -43,15 +46,25 @@ impl CtGrid {
                 && metric.spacetime() == symbi_geometry::Spacetime::Minkowski,
             device: Mem::IS_DEVICE_ACCESSIBLE,
             refined: false,
+            poynting_energy_flux: std::any::TypeId::of::<Sc>() == std::any::TypeId::of::<f64>()
+                && eos.gamma_for_ops() == 4.0 / 3.0,
         }
     }
 }
 
 impl Timestepping {
+    /// relativistic RK3 uses the stage-local electromagnetic work on every face.
+    pub fn requires_poynting(self, regime: &symbi_hydro::RegimeSpec) -> bool {
+        self == Self::Rk3 && regime.is_mhd && regime.is_relativistic
+    }
+
     pub fn validate_for(self, regime: &symbi_hydro::RegimeSpec, grid: CtGrid) -> Result<(), super::ConfigError> {
         if self == Self::Rk3 && regime.is_mhd
-            && (regime.is_relativistic || !matches!(grid.dimensions, 2 | 3)
-                || !grid.flat_cartesian || grid.device || grid.refined)
+            && (!matches!(grid.dimensions, 2 | 3)
+                || !grid.flat_cartesian
+                || grid.device
+                || grid.refined
+                || (self.requires_poynting(regime) && !grid.poynting_energy_flux))
         {
             return Err(super::ConfigError::Rk3ConstrainedTransport);
         }

@@ -21,7 +21,7 @@ pub(super) fn standalone(cfg: &Config) -> Result<bool, String> {
         && cfg.gamma == 4.0 / 3.0
         && matches!(cfg.solver, Solver::Hlle | Solver::Hlld)
         && cfg.reconstruction_name == "plm"
-        && matches!(cfg.timestepping, Timestepping::Rk2)
+        && matches!(cfg.timestepping, Timestepping::Rk2 | Timestepping::Rk3)
         && !cfg!(feature = "gpu")
         && !cfg.refinement_enabled
         && cfg.refinement_regions.is_empty()

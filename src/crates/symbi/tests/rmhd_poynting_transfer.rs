@@ -69,6 +69,10 @@ const ROUNDING: f64 = 8.0 * f64::EPSILON;
 
 /// the smooth fixture, with the transfer's fields allocated when `with_fields` holds
 fn fixture(ts: Timestepping, with_fields: bool) -> Sim {
+    periodic_flow(ts, with_fields, 0.0, 0.2)
+}
+
+fn periodic_flow(ts: Timestepping, with_fields: bool, drift: f64, amplitude: f64) -> Sim {
     let h = 1.0 / N as f64;
     let mut sim = Sim::build(Rmhd, IdealGas { gamma: GAMMA }, Cartesian)
         .cells([N, N])
@@ -79,7 +83,11 @@ fn fixture(ts: Timestepping, with_fields: bool) -> Sim {
         .allocate()
         .expect("sim")
         .set_initial(|[x, y]| {
-            let v = Tensor::new([-0.2 * (2.0 * PI * y).sin(), 0.2 * (2.0 * PI * x).sin(), 0.0]);
+            let v = Tensor::new([
+                drift - amplitude * (2.0 * PI * y).sin(),
+                drift + amplitude * (2.0 * PI * x).sin(),
+                0.0,
+            ]);
             MhdPrim::new(
                 Prim::adiabatic(Density(1.0), v, Pressure(1.0)),
                 Tensor::new([-0.5 * (2.0 * PI * y).sin(), 0.5 * (4.0 * PI * x).sin(), 0.0]),
@@ -639,3 +647,6 @@ fn assert_cell_energy(sim: &Sim, ts: Timestepping, stage: usize) {
     assert!(transport.abs() > rounding, "unresolved perimeter transport");
     assert!((net - transport).abs() <= rounding, "patch gained {net:e}, perimeter supplied {transport:e}");
 }
+
+#[path = "rmhd_poynting_transfer/rk3.rs"]
+mod rk3;
