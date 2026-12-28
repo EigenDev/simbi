@@ -128,6 +128,7 @@ where
             .map(symbi_sim::projection_ledger::LedgerScope::accepted)
             .unwrap_or_default(),
         guards: guard_scope.accepted(),
+        tile_work: Default::default(),
         // a hierarchy records its halt on the tile itself (`crash`), caught step panics included
         halt: None,
     };

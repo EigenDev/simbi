@@ -200,7 +200,7 @@ pub enum MadeApart {
 }
 
 /// the identity a token carries of the store it was issued for
-fn store_id<const D: usize, const DOF: usize, Mem, Sc>(sim: &FieldStore<D, DOF, Mem, Sc>) -> usize
+pub(crate) fn store_id<const D: usize, const DOF: usize, Mem, Sc>(sim: &FieldStore<D, DOF, Mem, Sc>) -> usize
 where
     Mem: MemoryStorage,
     Sc: Scalar + OrderedNumeric,

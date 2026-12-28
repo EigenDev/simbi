@@ -197,6 +197,52 @@ macro_rules! precision {
                 worst
             }
 
+            #[test]
+            fn a_local_grid_batches_the_ragged_magnetic_faces() {
+                use symbi_sim::decomp::Schedule;
+                use symbi::sim::grid_march::{march_tiles, prime_tiles};
+                let run = |threads| {
+                    rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+                        let arm = Arm { cuts0: vec![12, CUT, 48], owner: vec![0, 0, 0, 0] };
+                        let partition = arm.partition();
+                        let mine: Vec<_> = (0..partition.n_tiles()).collect();
+                        let mut grid: Vec<_> = mine.iter().map(|&ii| tile(&arm, ii)).collect();
+                        let schedule = Schedule::derive(partition.counts(), grid[0].geom.ng, &Topology::wrapping([true; 2]));
+                        let devices = vec![0; grid.len()];
+                        let kernels: Vec<_> = grid.iter().map(|s| s.substrate().ct_method(CtMethod::Uct)).collect();
+                        let sets: Vec<_> = kernels.iter().collect();
+                        let initial = dump(&grid, &mine, &partition);
+                        let mut stores: Vec<_> = grid.iter_mut().collect();
+                        prime_tiles(&stores, &sets, &schedule, &devices, &LocalCopy).unwrap();
+                        let report = march_tiles(&mut stores, &sets, &schedule, &devices, &LocalCopy, 1.0, 1, |tiles| {
+                            if tiles[0].iteration >= STEPS { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+                        });
+                        assert!(report.halt.is_none(), "{:?}", report.halt);
+                        assert!(grid.iter().all(|sim| sim.iteration == STEPS));
+                        let mut state = dump(&grid, &mine, &partition);
+                        assert!(state != initial);
+                        for sim in &grid {
+                            state.extend(sim.time.to_le_bytes());
+                            let mhd = sim.fields.mhd.as_ref().unwrap();
+                            for field in sim.fields.cons.mom.iter().chain(&sim.fields.cons.nrg).chain((0..3).map(|dd| &mhd.bcell[dd])) {
+                                let view = field.view();
+                                for cc in sim.geom.interior.iter() {
+                                    state.extend(view.at(cc).to_le_bytes());
+                                }
+                            }
+                        }
+                        (state, report.tile_work)
+                    })
+                };
+                let (ordered, serial) = run(1);
+                let (parallel, work) = run(2);
+                assert_eq!(serial.flux, 0);
+                use symbi_sim::tile_schedule::{Request, request};
+                let expected = if request() == Request::TileOrder { 0 } else { 2 * STEPS };
+                assert_eq!((work.flux, work.update, work.recovery), (expected, 0, 0), "{work:?}");
+                assert!(ordered == parallel, "a field or clock changed across tile schedules");
+            }
+
             pub fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> {
                 let partition = arm.partition();
                 let n = partition.n_tiles();

@@ -63,9 +63,11 @@ pub fn halt_leaves_accepted_state(step: Option<&crate::step_transaction::StepHal
     step.is_some()
 }
 
-/// the accepted evidence of one run.
+/// run diagnostics with accepted ledgers and attempted tile activity.
 #[derive(Clone, Debug, Default)]
 pub struct RunDiagnostics {
+    /// operator batches completed across the local tiles, including retried work.
+    pub tile_work: crate::tile_schedule::TileActivity,
     /// the admissible-boundary projection's accepted intervention totals, booked
     /// over the states that survived into the solution.
     pub projection: ProjectionLedger,

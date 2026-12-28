@@ -383,7 +383,7 @@ where
             cfg.t_final,
             1,
             &transport,
-            &mut stage_hook,
+            if residuals.is_some() { Some(&mut stage_hook) } else { None },
             &mut |sh| {
                 let Some(path) = opening.as_ref() else {
                     return std::ops::ControlFlow::Continue(());

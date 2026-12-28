@@ -46,20 +46,14 @@ where
         stores: &[&FieldStore<D, DOF, M, f64>],
         _at: crate::stage::RefreshAt,
     ) {
-        drain_devices::<M>(self.devices);
-        exchange_grid(stores, self.schedule, self.devices, self.transport);
-        flip_polar_bands(stores, self.kernels, self.schedule, self.devices);
-        // the physical fill at the cut corners reads the exchanged halo
-        for (k, store) in stores.iter().enumerate() {
-            symbi_xpu::with_device(self.devices[k], || self.kernels[k].ghost_fill(store));
-        }
+        refresh_halos(stores, self.kernels, self.schedule, self.devices, self.transport);
     }
 }
 
 /// negate the odd components of every polar ghost band the antipodal legs filled: the band is
 /// a rotated copy of the interior, and the components the half-turn reverses take their sign
 /// here, once, before the physical-boundary refill reads the band's edge.
-pub(super) fn flip_polar_bands<const D: usize, const DOF: usize, M, Sc, K>(
+fn flip_polar_bands<const D: usize, const DOF: usize, M, Sc, K>(
     tiles: &[&FieldStore<D, DOF, M, Sc>],
     kernels: &[&K],
     schedule: &Schedule<D>,
@@ -153,7 +147,7 @@ where
         t_final,
         interval,
         transport,
-        &mut |_, _, _, _| {},
+        None,
         &mut |_| ControlFlow::Continue(()),
         on_checkpoint,
     )
@@ -230,8 +224,11 @@ pub fn refresh_halos<const D: usize, const DOF: usize, M, Sc, K, T>(
     drain_devices::<M>(devices);
     exchange_grid(tiles, schedule, devices, transport);
     flip_polar_bands(tiles, kernels, schedule, devices);
-    for i in 0..tiles.len() {
-        symbi_xpu::with_device(devices[i], || kernels[i].ghost_fill(tiles[i]));
+    for (ii, tile) in tiles.iter().enumerate() {
+        symbi_xpu::with_device(devices[ii], || kernels[ii].ghost_fill(tile));
+        if M::IS_HOST_RESIDENT && !M::IS_DEVICE_ACCESSIBLE && schedule.reach() == tile.geom.ng {
+            tile.mark_primitive_halo_current();
+        }
     }
 }
 

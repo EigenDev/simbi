@@ -29,6 +29,7 @@ mod fields;
 mod gather;
 mod injection;
 mod march;
+mod stages;
 #[cfg(feature = "gpu")]
 mod messages;
 mod migration;
@@ -67,7 +68,7 @@ pub(crate) use migration::owner_tile;
 use migration::{
     blend_mass_transport_ancestry, migrate_continuous_tracers, migrate_mass_transport_tracers,
 };
-use operations::{ScheduledStep, flip_polar_bands};
+use operations::ScheduledStep;
 pub use operations::{
     clamp_user_dt, derive_pole_faces, evolve_decomposed, evolve_scheduled, prime_tiles,
     probe_stage, refresh_halos,
@@ -88,7 +89,8 @@ use symbi_xpu::MemorySpace;
 #[cfg(feature = "gpu")]
 use symbi_xpu::ctx_sync;
 
-pub use march::{TileStageHook, evolve_scheduled_hooked, receipts_status, tile_stage};
+pub use march::{TileStageHook, evolve_scheduled_hooked, receipts_status};
+pub use stages::TileStages;
 
 /// move `src` over `src_region` into `dst` over `dst_region`, cell-for-cell. the two
 /// regions have identical shape (same per-axis extents); the transport pairs them by

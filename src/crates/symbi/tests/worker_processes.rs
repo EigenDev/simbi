@@ -586,7 +586,7 @@ fn reference_after(arm: &Arm, steps: u64) -> Vec<Vec<f64>> {
     built.iter().map(|(s, _)| tile_values(s)).collect()
 }
 
-fn march_tiles(arm: &Arm, steps: u64, built: &mut [(Sim, Kern)]) {
+fn march_tiles(arm: &Arm, steps: u64, built: &mut [(Sim, Kern)]) -> symbi_sim::run_diagnostics::RunDiagnostics {
     let partition = arm.partition();
     let n = partition.n_tiles();
     let mut stores: Vec<&mut Store> = Vec::new();
@@ -613,7 +613,7 @@ fn march_tiles(arm: &Arm, steps: u64, built: &mut [(Sim, Kern)]) {
                 ControlFlow::Continue(())
             }
         },
-    );
+    )
 }
 
 fn assert_all_ok(outcomes: &[Outcome]) {
@@ -1169,3 +1169,6 @@ fn overlapped_faces_survive_a_cut_correction_and_a_rejected_corrector() {
         assert_tiles_match(&overlapped, &want, "corrected and replayed");
     }
 }
+
+#[path = "worker_processes/local.rs"]
+mod local;

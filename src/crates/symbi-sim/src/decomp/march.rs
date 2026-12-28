@@ -9,8 +9,8 @@
 
 use super::{
     HaloTransport, Schedule, ScheduledStep, Tallied, TileCuts, assert_cut_axes_declare_cuts,
-    blend_mass_transport_ancestry, derive_pole_faces, drain_devices, exchange_grid,
-    exchange_ito_coefficients, exchange_trouble, flip_polar_bands, migrate_continuous_tracers,
+    blend_mass_transport_ancestry, drain_devices,
+    exchange_ito_coefficients, migrate_continuous_tracers,
     migrate_mass_transport_tracers, refresh_halos, spawn_decomposed_continuous_injection,
     spawn_decomposed_injection, tile_partition_of, unflatten,
 };
@@ -22,147 +22,8 @@ use crate::state::{BoundaryType, FieldStore, Timestepping};
 use crate::step_transaction::take_root_step_report;
 use crate::substrate_seam::KernelSet;
 use std::ops::ControlFlow;
-use symbi_algebra::OrderedNumeric;
-use symbi_carrier::Scalar;
+use super::TileStages;
 use symbi_xpu::MemorySpace;
-
-/// one stage of the flat in-process tiles: each tile folds on its device under the run's stage
-/// hook, the troubled flags cross the cuts by the in-process exchange, and every agreement is the
-/// tiles' own
-struct FlatStage<'a, 'h, const D: usize, const DOF: usize, M, Sc, K, T>
-where
-    M: MemorySpace,
-    Sc: Scalar + OrderedNumeric,
-    K: KernelSet<D, DOF, M, Sc>,
-    T: HaloTransport<Sc>,
-{
-    stores: &'a [&'a FieldStore<D, DOF, M, Sc>],
-    kernels: &'a [&'a K],
-    schedule: &'a Schedule<D>,
-    devices: &'a [i32],
-    transport: &'a T,
-    stage_hook: &'a mut TileStageHook<'h, D, DOF, M, Sc>,
-    args: crate::stage::StageArgs,
-    axis_rings: bool,
-}
-
-/// one stage of the tiles of one process, agreed across the cuts: every tile folds through its
-/// troubled-cell mark on its device, the flags cross the cuts where any tile is troubled, and
-/// every tile corrects. `axis_rings` holds where the tiles share an axis ring, whose edges are
-/// reconciled between the stage's edge EMF and its curl. the halos of the stage's state are the
-/// caller's to refresh
-#[allow(clippy::too_many_arguments)]
-pub fn tile_stage<const D: usize, const DOF: usize, M, Sc, K, T>(
-    stores: &[&FieldStore<D, DOF, M, Sc>],
-    kernels: &[&K],
-    schedule: &Schedule<D>,
-    devices: &[i32],
-    transport: &T,
-    stage_hook: &mut TileStageHook<'_, D, DOF, M, Sc>,
-    args: crate::stage::StageArgs,
-    axis_rings: bool,
-) -> crate::collective_stage::StageAgreement
-where
-    M: MemorySpace,
-    Sc: Scalar + OrderedNumeric,
-    K: KernelSet<D, DOF, M, Sc>,
-    T: HaloTransport<Sc>,
-{
-    let mut stage = FlatStage { stores, kernels, schedule, devices, transport, stage_hook, args, axis_rings };
-    let Ok::<_, std::convert::Infallible>(agreed) = crate::collective_stage::collective_stage(&mut stage);
-    agreed
-}
-
-impl<const D: usize, const DOF: usize, M, Sc, K, T> crate::collective_stage::StageCollective for FlatStage<'_, '_, D, DOF, M, Sc, K, T>
-where
-    M: MemorySpace,
-    Sc: Scalar + OrderedNumeric,
-    K: KernelSet<D, DOF, M, Sc>,
-    T: HaloTransport<Sc>,
-{
-    type Error = std::convert::Infallible;
-
-    fn tiles(&self) -> usize {
-        self.stores.len()
-    }
-
-    fn mark(&mut self, k: usize) -> Result<u64, Self::Error> {
-        let (store, kernel, args, hook) = (self.stores[k], self.kernels[k], self.args, &mut *self.stage_hook);
-        Ok(symbi_xpu::with_device(self.devices[k], || {
-            crate::stage::fold_stage_through_mark(store, kernel, args, &mut |hp| hook(k, store, hp, args))
-        }))
-    }
-
-    fn axis_rings(&self) -> bool {
-        self.axis_rings
-    }
-
-    fn mark_through_emf(&mut self, k: usize) -> Result<(), Self::Error> {
-        let (store, kernel, args, hook) = (self.stores[k], self.kernels[k], self.args, &mut *self.stage_hook);
-        symbi_xpu::with_device(self.devices[k], || {
-            crate::stage::fold_stage_through_emf(store, kernel, args, &mut |hp| hook(k, store, hp, args))
-        });
-        Ok(())
-    }
-
-    fn reconcile_rings(&mut self) -> Result<crate::axis_ring::RingsReconciled, Self::Error> {
-        drain_devices::<M>(self.devices);
-        Ok(crate::axis_ring::reconcile_across(self.stores))
-    }
-
-    fn curl(&mut self, k: usize, reconciled: &crate::axis_ring::RingsReconciled) -> Result<(), Self::Error> {
-        let (store, kernel, args, hook) = (self.stores[k], self.kernels[k], self.args, &mut *self.stage_hook);
-        symbi_xpu::with_device(self.devices[k], || {
-            crate::stage::fold_stage_curl(store, kernel, args, reconciled, &mut |hp| hook(k, store, hp, args))
-        });
-        Ok(())
-    }
-
-    fn derive_pole_faces(&mut self, cells: bool) -> Result<(), Self::Error> {
-        derive_pole_faces(self.stores, self.kernels, self.devices, cells);
-        Ok(())
-    }
-
-    fn mark_after_curl(&mut self, k: usize) -> Result<u64, Self::Error> {
-        let (store, kernel, args, hook) = (self.stores[k], self.kernels[k], self.args, &mut *self.stage_hook);
-        Ok(symbi_xpu::with_device(self.devices[k], || {
-            crate::stage::fold_stage_after_curl_through_mark(store, kernel, args, &mut |hp| hook(k, store, hp, args))
-        }))
-    }
-
-    fn any(&mut self, local: bool) -> Result<bool, Self::Error> {
-        Ok(local)
-    }
-
-    fn exchange_trouble(&mut self) -> Result<Vec<bool>, Self::Error> {
-        drain_devices::<M>(self.devices);
-        let received = exchange_trouble(self.stores, self.schedule, self.devices, self.transport);
-        drain_devices::<M>(self.devices);
-        Ok((0..self.stores.len())
-            .map(|i| {
-                symbi_xpu::with_device(self.devices[i], || {
-                    received[i].iter().any(|region| self.kernels[i].fofc_flags_in(self.stores[i], region) > 0)
-                })
-            })
-            .collect())
-    }
-
-    fn correct(&mut self, k: usize, cut_trouble: bool) -> Result<bool, Self::Error> {
-        let (store, kernel, args, hook) = (self.stores[k], self.kernels[k], self.args, &mut *self.stage_hook);
-        let outcome = symbi_xpu::with_device(self.devices[k], || {
-            crate::stage::fold_stage_from_correction(store, kernel, args, cut_trouble, &mut |hp| hook(k, store, hp, args))
-        });
-        Ok(outcome == crate::stage::StageOutcome::RetryStep)
-    }
-
-    fn freeze_streak(&self, k: usize) -> u32 {
-        self.kernels[k].freeze_streak()
-    }
-
-    fn set_freeze_streak(&mut self, k: usize, streak: u32) {
-        self.kernels[k].set_freeze_streak(streak);
-    }
-}
 
 /// tile `k`'s place in the whole grid for the mass-transport tracers, from the partition the tiles
 /// form and the schedule's wraps
@@ -377,7 +238,7 @@ where
 /// snapshot, the stages advance in lockstep with the troubled marks and the halos crossing the
 /// cuts, and a rejection restores every tile's fields, tracer ancestry, motion and clock with the
 /// halos exchanged again
-struct FlatRootAttempt<'a, 's, 'h, const D: usize, const DOF: usize, M, K, T>
+struct FlatRootAttempt<'a, 's, 'h, 'k, const D: usize, const DOF: usize, M, K, T>
 where
     M: MemorySpace,
     K: KernelSet<D, DOF, M, f64>,
@@ -390,7 +251,7 @@ where
     transport: &'a T,
     stage_hook: &'a mut TileStageHook<'h, D, DOF, M>,
     step: crate::driver::StepPlan<'a>,
-    has_axis_rings: bool,
+    stages: &'a mut TileStages<'k, D, DOF, M, f64, K>,
     has_discrete_tracers: bool,
     has_continuous_tracers: bool,
     motion_n: Vec<symbi_geometry::MotionState<f64>>,
@@ -403,7 +264,7 @@ where
     tracer_entry: Option<Vec<crate::tracers::TileTracerSnapshot<D>>>,
 }
 
-impl<const D: usize, const DOF: usize, M, K, T> FlatRootAttempt<'_, '_, '_, D, DOF, M, K, T>
+impl<const D: usize, const DOF: usize, M, K, T> FlatRootAttempt<'_, '_, '_, '_, D, DOF, M, K, T>
 where
     M: MemorySpace,
     K: KernelSet<D, DOF, M, f64>,
@@ -414,8 +275,8 @@ where
     fn stages(&mut self, dt: f64) -> bool {
         let (stores, kernels, devices, transport) = (&mut *self.stores, self.kernels, self.devices, self.transport);
         let (schedule, stage_hook) = (self.schedule, &mut *self.stage_hook);
-        let (has_axis_rings, has_discrete_tracers, has_continuous_tracers) =
-            (self.has_axis_rings, self.has_discrete_tracers, self.has_continuous_tracers);
+        let (has_discrete_tracers, has_continuous_tracers) =
+            (self.has_discrete_tracers, self.has_continuous_tracers);
         let a_n = &self.a_n;
         let n = stores.len();
         macro_rules! shared {
@@ -432,7 +293,7 @@ where
             }
             let sh = shared!();
             // a troubled cell marks both sides of a cut before either tile corrects its flux.
-            let agreed = tile_stage(&sh, kernels, schedule, devices, transport, &mut *stage_hook, stage.args, has_axis_rings);
+            let agreed = self.stages.advance(&sh, schedule, devices, transport, &mut *stage_hook, stage.args);
             retry = agreed.retry;
             if retry {
                 break;
@@ -525,7 +386,7 @@ where
     }
 }
 
-impl<const D: usize, const DOF: usize, M, K, T> crate::step_transaction::RootAttempt for FlatRootAttempt<'_, '_, '_, D, DOF, M, K, T>
+impl<const D: usize, const DOF: usize, M, K, T> crate::step_transaction::RootAttempt for FlatRootAttempt<'_, '_, '_, '_, D, DOF, M, K, T>
 where
     M: MemorySpace,
     K: KernelSet<D, DOF, M, f64>,
@@ -658,7 +519,7 @@ pub fn evolve_scheduled_hooked<const D: usize, const DOF: usize, M, K, T, F>(
     t_final: f64,
     interval: u64,
     transport: &T,
-    stage_hook: &mut TileStageHook<'_, D, DOF, M>,
+    stage_hook: Option<&mut TileStageHook<'_, D, DOF, M>>,
     on_primed: &mut dyn FnMut(&[&FieldStore<D, DOF, M, f64>]) -> ControlFlow<()>,
     mut on_checkpoint: F,
 ) -> crate::run_diagnostics::RunDiagnostics
@@ -727,13 +588,6 @@ where
     fn shared<'a, T>(stores: &'a [&mut T]) -> Vec<&'a T> {
         stores.iter().map(|store| &**store).collect()
     }
-    // a tile touching a pole or the R = 0 line of a 3D curvilinear grid holds axis edges whose
-    // copies the stage reconciles over the whole ring, across tiles
-    let has_axis_rings = {
-        let sh = shared(stores);
-        sh.iter().any(|s| !crate::axis_ring::axis_rings(*s).is_empty())
-    };
-
     // prime prim + ghosts (the stage entry contract), then seed the cut halos. a resumed tile
     // keeps the primitives its checkpoint stored, as the single grid's resume does
     {
@@ -746,17 +600,7 @@ where
                 kernels[i].ghost_fill(sh[i]);
             });
         }
-        drain_devices::<M>(devices);
-        exchange_grid(&sh, &schedule, devices, transport);
-                flip_polar_bands(&sh, kernels, &schedule, devices);
-        // re-fill physical boundary ghosts after the exchange. at a corner where a domain-boundary
-        // (outflow/reflect) meets a tile cut, the boundary ghost is derived from cells that include
-        // the cut halo -- only valid post-exchange. with ghost_fill before the exchange, that corner
-        // reads a stale (unexchanged) cut cell; for hydro it is harmless (uniform corners), but for
-        // mhd the edge-EMF there is spurious and poisons the RK2 corrector. no-op interior cost.
-        for i in 0..n {
-            symbi_xpu::with_device(devices[i], || kernels[i].ghost_fill(sh[i]));
-        }
+        refresh_halos(&sh, kernels, schedule, devices, transport);
         // fail loud on unphysical initial conditions, exactly like the uni-grid
         // and hierarchy drivers: without this, a bad decomposed IC marches to a
         // NaN-dt crash mid-run instead of naming the c2p failure at t = 0.
@@ -799,6 +643,16 @@ where
         }
     };
 
+    // a stage callback can observe other tiles between its calls.
+    let request = if stage_hook.is_some() {
+        crate::tile_schedule::Request::TileOrder
+    } else {
+        crate::tile_schedule::request()
+    };
+    let mut stages = TileStages::new(&shared(stores), kernels, ts.stages().len(), request);
+    let mut noop = |_: usize, _: &FieldStore<D, DOF, M, f64>, _: crate::stage::HookPoint, _: crate::stage::StageArgs| {};
+    let stage_hook = stage_hook.unwrap_or(&mut noop);
+
     // checkpoint callbacks count accepted steps since launch. the tile clocks
     // carry the absolute iteration from the restart into the halt report.
     struct Segment<T> {
@@ -833,7 +687,7 @@ where
             transport,
             stage_hook: &mut *stage_hook,
             step,
-            has_axis_rings,
+            stages: &mut stages,
             has_discrete_tracers,
             has_continuous_tracers,
             motion_n,
@@ -963,5 +817,5 @@ where
         }
         on_checkpoint(s.steps, s.time, &shared(s.stores))
     });
-    crate::run_diagnostics::RunDiagnostics { projection: Default::default(), guards: guard_scope.accepted(), halt: result.err() }
+    crate::run_diagnostics::RunDiagnostics { projection: Default::default(), guards: guard_scope.accepted(), tile_work: stages.activity(), halt: result.err() }
 }

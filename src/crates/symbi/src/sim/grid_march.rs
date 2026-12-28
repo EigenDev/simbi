@@ -11,7 +11,7 @@
 //   time and the user's cap (`driver::local_timestep`)
 // - the step transaction (`step_transaction::take_root_step`): the stage
 //   sequence of the time integrator, each stage agreed across the tiles
-//   (`decomp::tile_stage`) and followed by the halo exchange the schedule
+//   (`decomp::TileStages`) and followed by the halo exchange the schedule
 //   plans, replayed at a reduced timestep when a stage asks for a retry
 // - every tile's clock advanced by the accepted timestep
 // - the registered censuses sampled at the new clock, the tiles' exact partials
@@ -41,7 +41,7 @@ use symbi_carrier::Scalar;
 use symbi_geometry::Metric;
 use symbi_hydro::eos::Eos;
 use symbi_hydro::regime::Regime;
-use symbi_sim::decomp::{HaloTransport, LocalCopy, Schedule, Tallied, refresh_halos, tile_stage};
+use symbi_sim::decomp::{HaloTransport, LocalCopy, Schedule, Tallied, TileStages, refresh_halos};
 use symbi_sim::run_diagnostics::{MarchHalt, RunDiagnostics};
 use symbi_sim::step_transaction::{RootAttempt, take_local_step};
 use symbi_xpu::{ExecutionSpace, MemorySpace, MemoryStorage};
@@ -153,7 +153,7 @@ where
 /// the attempts of one step over the tiles: every tile's retry snapshot when the step can end
 /// in a restore, the stage sequence agreed across the cuts, and the restore of the fields, the
 /// stage clocks and the halos
-struct GridAttempt<'a, 's, R, const D: usize, const DOF: usize, M, E, S, Mem, K, T, Sc>
+struct GridAttempt<'a, 's, 'k, R, const D: usize, const DOF: usize, M, E, S, Mem, K, T, Sc>
 where
     R: Regime<Sc, D>,
     M: Metric<Sc, D> + Copy,
@@ -169,11 +169,11 @@ where
     schedule: &'a Schedule<D>,
     devices: &'a [i32],
     transport: &'a T,
-    axis_rings: bool,
+    stages: &'a mut TileStages<'k, D, DOF, Mem, Sc, K>,
     restorable: bool,
 }
 
-impl<R, const D: usize, const DOF: usize, M, E, S, Mem, K, T, Sc> GridAttempt<'_, '_, R, D, DOF, M, E, S, Mem, K, T, Sc>
+impl<R, const D: usize, const DOF: usize, M, E, S, Mem, K, T, Sc> GridAttempt<'_, '_, '_, R, D, DOF, M, E, S, Mem, K, T, Sc>
 where
     R: Regime<Sc, D>,
     M: Metric<Sc, D> + Copy,
@@ -202,7 +202,7 @@ where
             }
         }
         for stage in plan.stages(self.sims[0].dt) {
-            let agreed = tile_stage(&stores, self.kernels, self.schedule, self.devices, self.transport, &mut |_, _, _, _| {}, stage.args, self.axis_rings);
+            let agreed = self.stages.advance(&stores, self.schedule, self.devices, self.transport, &mut |_, _, _, _| {}, stage.args);
             if agreed.retry {
                 return false;
             }
@@ -215,7 +215,7 @@ where
     }
 }
 
-impl<R, const D: usize, const DOF: usize, M, E, S, Mem, K, T, Sc> RootAttempt for GridAttempt<'_, '_, R, D, DOF, M, E, S, Mem, K, T, Sc>
+impl<R, const D: usize, const DOF: usize, M, E, S, Mem, K, T, Sc> RootAttempt for GridAttempt<'_, '_, '_, R, D, DOF, M, E, S, Mem, K, T, Sc>
 where
     R: Regime<Sc, D>,
     M: Metric<Sc, D> + Copy,
@@ -351,9 +351,9 @@ where
     symbi_sim::decomp::assert_cut_axes_declare_cuts(sims.iter().map(|sim| &sim.boundaries), schedule.counts());
     // every strip of the march is booked in the halo traffic profile
     let transport = &Tallied(transport);
-    // tiles touching a pole or the R = 0 line of a 3D curvilinear grid hold axis edges whose
-    // copies each stage reconciles over the whole ring
-    let axis_rings = sims.iter().any(|sim| !symbi_sim::axis_ring::axis_rings(&sim.store).is_empty());
+    let mut stages = TileStages::new(
+        &stores_of(sims), kernels, sims[0].timestepping.stages().len(), symbi_sim::tile_schedule::request(),
+    );
     // the guard acts of the accepted steps book into this run's scope
     let guard_scope = symbi_sim::guard_ledger::open_scope();
     let mut previous_cfl = f64::NAN;
@@ -364,7 +364,7 @@ where
             .map_err(|bad| MarchHalt::invalid_estimate(iter, time, prior, bad.value))?;
         previous_cfl = agreed.raw;
         let guard = sims[0].retry_guard;
-        let mut attempt = GridAttempt { sims: &mut *sims, kernels, schedule, devices, transport, axis_rings, restorable: false };
+        let mut attempt = GridAttempt { sims: &mut *sims, kernels, schedule, devices, transport, stages: &mut stages, restorable: false };
         // the transaction restores captured attempts. an escaping panic leaves
         // the current fields available for inspection at the crash observer.
         let dt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| take_local_step(&mut attempt, &guard, agreed.dt, time)))
@@ -388,5 +388,5 @@ where
         let tiles: Vec<_> = sims.iter().map(|sim| &**sim).collect();
         observe(&tiles)
     });
-    RunDiagnostics { projection: Default::default(), guards: guard_scope.accepted(), halt: result.err() }
+    RunDiagnostics { projection: Default::default(), guards: guard_scope.accepted(), tile_work: stages.activity(), halt: result.err() }
 }
