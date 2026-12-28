@@ -95,6 +95,10 @@ where
     let mut timing = WorkerTiming::default();
     let march_start = Instant::now();
     let stages = cfg.timestepping.stages();
+    for (store, kernel) in stores.iter().zip(kernels) {
+        crate::decomp::validate_tile(store, *kernel, stages.len())
+            .map_err(|reason| fail(fabric, WorkerError::Refused(reason)))?;
+    }
     if exchange.table().stages() as usize != stages.len() || exchange.table().substeps() != 0 {
         return Err(fail(
             fabric,

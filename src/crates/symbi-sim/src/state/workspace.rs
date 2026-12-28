@@ -36,6 +36,12 @@ pub struct CtGrid {
 }
 
 impl CtGrid {
+    /// the ideal-gas parameter enters through a double-precision constructor
+    /// or through the grid EOS, which stores it in field precision.
+    pub fn poynting_gamma<Sc: Scalar>(gamma: f64) -> bool {
+        gamma == 4.0 / 3.0 || gamma == Sc::from_f64(4.0 / 3.0).to_f64()
+    }
+
     pub(crate) fn of<const D: usize, Sc: Scalar + OrderedNumeric, Mem: symbi_xpu::MemorySpace>(
         metric: &impl symbi_geometry::Metric<Sc, D>,
         eos: &impl symbi_hydro::eos::Eos<Sc>,
@@ -46,8 +52,7 @@ impl CtGrid {
                 && metric.spacetime() == symbi_geometry::Spacetime::Minkowski,
             device: Mem::IS_DEVICE_ACCESSIBLE,
             refined: false,
-            poynting_energy_flux: std::any::TypeId::of::<Sc>() == std::any::TypeId::of::<f64>()
-                && eos.gamma_for_ops() == 4.0 / 3.0,
+            poynting_energy_flux: Self::poynting_gamma::<Sc>(eos.gamma_for_ops()),
         }
     }
 }

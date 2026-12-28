@@ -87,7 +87,8 @@ where
     records::startup(launch, drained, built, connected, mine, placement.digest());
     agree_devices(&mut fabric, launch, &fault)?;
     let devices = vec![0i32; partition.n_tiles()];
-    for (sim, _) in tiles.iter_mut() {
+    for ((sim, _), &offset) in tiles.iter_mut().zip(&my_offsets) {
+        sim.geom.whole_span = Some(grid.interior_span(&sim.geom, offset));
         sim.time = cfg.start_time;
         sim.max_dt = cfg.max_dt;
         // every tile carries the registrations and records the whole grid's samples

@@ -1,32 +1,31 @@
 // =============================================================================
 // poynting.rs
 //
-// select the energy transport for a standalone grid and verify that
+// select the energy transport for a run and verify that
 // a restart carries the same method as the grid that wrote it.
 //
 // usage:
-//  let enabled = standalone(&cfg)?;
+//  let transfer = enabled(&cfg)?;
 //  check_restart(&cfg)?;
 // =============================================================================
+
+use symbi_sim::state::CtGrid;
 
 use crate::config::{Config, FieldPrecision};
 use crate::{Solver, Timestepping, bodies, field_precision_of};
 
-pub(super) fn standalone(cfg: &Config) -> Result<bool, String> {
+pub(super) fn enabled(cfg: &Config) -> Result<bool, String> {
+    let uncut = cfg.decompose.iter().all(Vec::is_empty);
     Ok(cfg.regime == "rmhd"
         && matches!(cfg.dims, 2 | 3)
         && cfg.coord_system == "cartesian"
         && cfg.spacetime == "minkowski"
         && cfg.eos_name == "ideal"
-        && cfg.gamma == 4.0 / 3.0
         && matches!(cfg.solver, Solver::Hlle | Solver::Hlld)
         && cfg.reconstruction_name == "plm"
-        && matches!(cfg.timestepping, Timestepping::Rk2 | Timestepping::Rk3)
         && !cfg!(feature = "gpu")
         && !cfg.refinement_enabled
         && cfg.refinement_regions.is_empty()
-        && cfg.n_gpus == 1
-        && cfg.decompose.iter().all(Vec::is_empty)
         && !cfg.mesh_motion
         && cfg.motion_json.is_none()
         && cfg.viscosity == 0.0
@@ -37,7 +36,21 @@ pub(super) fn standalone(cfg: &Config) -> Result<bool, String> {
         && cfg.equilibrium_json.is_none()
         && cfg.driven_exprs.is_empty()
         && cfg.perturbation_json.is_none()
-        && field_precision_of(cfg)? == FieldPrecision::Double)
+        && match cfg.timestepping {
+            Timestepping::Euler => false,
+            Timestepping::Rk2 => {
+                cfg.n_gpus == 1 && uncut && CtGrid::poynting_gamma::<f64>(cfg.gamma)
+                    && field_precision_of(cfg)? == FieldPrecision::Double
+            }
+            // checkpoints store gamma at the precision of the grid EOS.
+            Timestepping::Rk3 => {
+                (cfg.n_gpus > 1 || uncut)
+                    && match field_precision_of(cfg)? {
+                        FieldPrecision::Single => CtGrid::poynting_gamma::<f32>(cfg.gamma),
+                        FieldPrecision::Double => CtGrid::poynting_gamma::<f64>(cfg.gamma),
+                    }
+            }
+        })
 }
 
 pub(super) fn check_restart(cfg: &Config) -> Result<(), String> {

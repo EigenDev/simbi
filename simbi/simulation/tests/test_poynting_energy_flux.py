@@ -43,9 +43,9 @@ def _blast(directory, cap, **settings):
 @pytest.mark.simulation
 @pytest.mark.parametrize("solver", [Solver.HLLE, Solver.HLLD])
 @pytest.mark.parametrize("ct", [CtMethod.CONTACT, CtMethod.UCT])
-@pytest.mark.parametrize("scheme", ["rk2", "rk3"])
-def test_blast_uses_ct_energy_and_preserves_it_on_restart(tmp_path, solver, ct, scheme):
-    settings = dict(solver=solver, ct_method=ct, timestepping=scheme)
+@pytest.mark.parametrize(("scheme", "precision"), [("rk2", "f64"), ("rk3", "f64"), ("rk3", "f32")])
+def test_blast_uses_ct_energy_and_preserves_it_on_restart(tmp_path, solver, ct, scheme, precision):
+    settings = dict(solver=solver, ct_method=ct, timestepping=scheme, field_precision=precision)
     first, enabled, t_first, _ = _blast(tmp_path / "first", 1, **settings)
     assert enabled and t_first > 0
     _, enabled, time, direct = _blast(tmp_path / "direct", 2, **settings)
@@ -193,7 +193,7 @@ def test_oblique_cube_selects_ct_energy(tmp_path, solver, ct, scheme):
 @pytest.mark.simulation
 @pytest.mark.parametrize("change", [
     dict(adiabatic_index=1.5),
-    dict(field_precision="f32"),
+    dict(field_precision="f32", adiabatic_index=1.5),
     dict(decompose=[[16], []]),
     dict(reconstruction="pcm"),
     dict(resistivity=0.01),
@@ -217,3 +217,48 @@ def test_relativistic_rk3_requires_ct_energy_before_launch(tmp_path, change):
         with pytest.raises(ValueError, match="RK3.*Poynting"):
             call(problem)
     assert not list(tmp_path.rglob("*.h5"))
+
+
+@pytest.mark.simulation
+@pytest.mark.parametrize("precision", ["f32", "f64"])
+@pytest.mark.parametrize("method", [CtMethod.CONTACT, CtMethod.UCT])
+def test_rk3_blast_restarts_on_two_workers_with_the_same_face_work(tmp_path, precision, method):
+    from simbi.simulation.tests import parity_harness as ph
+    from simbi.simulation.tests.test_field_precision_launch import _same
+
+    settings = dict(timestepping="rk3", field_precision=precision, solver=Solver.HLLE, ct_method=method)
+    first, enabled, start, _ = _blast(tmp_path / "first", 1, **settings)
+    reference, retained, end, _ = _blast(tmp_path / "continuous", 2, **settings)
+    assert enabled and retained and end > start > 0
+
+    workers = ph.launch(
+        "simbi_configs/examples/srmhd/magnetic_blast.py", tmp_path / "workers", 2,
+        cuts=[[31], []], args=["--checkpoint", str(first), "--max-steps", "2"], timeout=120,
+    )
+    assert workers.exits == {0: 0, 1: 0}
+    with h5py.File(workers.final) as checkpoint:
+        meta = checkpoint["metadata"].attrs
+        assert meta["poynting_energy_flux"] and meta["timestepping"] == "rk3"
+        assert meta["solver"] == "hlle" and meta["ct_method"] == method.value
+        assert meta["field_precision"] == precision
+    _same(workers.final, reference, "one grid to two workers")
+
+
+@pytest.mark.simulation
+def test_rk3_restart_accepts_only_the_exact_field_precision_gamma(tmp_path):
+    settings = dict(timestepping="rk3", field_precision="f32")
+    first, enabled, _, _ = _blast(tmp_path / "first", 1, **settings)
+    assert enabled
+    gamma = np.float32(4 / 3)
+    with h5py.File(first) as checkpoint:
+        assert float(checkpoint["metadata"].attrs["gamma"]) == float(gamma) != 4 / 3
+    for value in (gamma, np.nextafter(gamma, np.float32(1)), np.nextafter(gamma, np.float32(2))):
+        with h5py.File(first, "r+") as checkpoint:
+            checkpoint["metadata"].attrs.modify("gamma", float(value))
+        problem = MagneticBomb(resolution=(64, 64), data_directory=tmp_path / "restart", checkpoint_file=first)
+        if value == gamma:
+            runner.validate_problem(problem)
+        else:
+            with pytest.raises(ValueError, match="poynting_energy_flux"):
+                runner.validate_problem(problem)
+    assert not list((tmp_path / "restart").rglob("*.h5"))

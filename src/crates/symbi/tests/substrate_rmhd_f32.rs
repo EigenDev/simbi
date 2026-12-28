@@ -8,8 +8,8 @@
 // per dir -> cfl -> snapshot -> godunov_euler -> post_godunov) and asserts every
 // resulting prim / cons field and the cfl dt are finite over the interior.
 //
-// this is not a physics-accuracy test (no parity vs f64); it only proves the f32
-// instantiation type-checks and the substrate kernels execute without NaN/inf.
+// the RK3 test checks the face energy flux against the electromagnetic work
+// reconstructed from single-precision edge fields in double precision.
 // =============================================================================
 
 use symbi::regimes::substrate_rmhd::RmhdSubstrateKernelSet3D;
@@ -32,17 +32,18 @@ const CFL: f32 = 0.4;
 // uniform B (div-free, trivially staggered) — exercises the magnetic terms.
 const B0: [f32; 3] = [0.3, 0.4, 0.2];
 
-fn make_sim() -> Sim {
+fn make_sim(gamma: f32, scheme: Timestepping) -> Sim {
     let n = 8usize;
     let dx = 1.0 / n as f64;
     let pi = std::f32::consts::PI;
     let amp = 0.1_f32;
     // smooth periodic hydro (|v| small) + uniform staggered B0; the prim -> cons forward map and
     // the cell-centered B are folded in by set_initial, the staggered faces by seed_faces_uniform.
-    Sim::build(Rmhd, IdealGas { gamma: GAMMA }, Cartesian)
+    Sim::build(Rmhd, IdealGas { gamma }, Cartesian)
         .cells([n, n, n])
         .spacing([dx, dx, dx])
         .boundaries(Boundaries::uniform(BoundaryType::Periodic))
+        .timestepping(scheme)
         .cfl(CFL as f64)
         .allocate()
         .expect("sim construction failed")
@@ -72,7 +73,7 @@ fn assert_finite(f: &Field<f32, 3, HostMemory>, interior: &[[isize; 3]], what: &
 
 #[test]
 fn substrate_rmhd_f32_smoke() {
-    let sim = make_sim();
+    let sim = make_sim(GAMMA, Timestepping::Rk2);
     let sub =
         RmhdSubstrateKernelSet3D::<HostMemory, f32>::new(5.0 / 3.0, 0.4, 1.0, &sim.geom.allocated);
     let interior: Vec<[isize; 3]> = sim.geom.interior.iter().collect();
@@ -118,4 +119,66 @@ fn substrate_rmhd_f32_smoke() {
     sub.c2p(&sim);
     assert_finite(&sim.fields.prim.rho, &interior, "post c2p rho");
     assert_finite(pre, &interior, "post c2p pre");
+}
+
+fn check_work(sim: &Sim) {
+    let magnetic = sim.fields.mhd.as_ref().unwrap();
+    let work = magnetic.poynting.as_ref().unwrap();
+    for normal in 0..3 {
+        let mut resolved_change = false;
+        for face in sim.geom.interior.extend(normal, 0, 1).iter() {
+            let fan = *work.face_nrg[normal].view().at(face) as f64;
+            let carried = *sim.fields.flux[normal].nrg_field().unwrap().view().at(face) as f64;
+            let mut expected = fan;
+            let mut scale = fan.abs();
+            let (uu, vv) = ((normal + 1) % 3, (normal + 2) % 3);
+            for (across, along, sign) in [(uu, vv, -1.0), (vv, uu, 1.0)] {
+                let mut next = face;
+                next[across] += 1;
+                let edge = work.efield_own[along].view();
+                let low = *edge.at(face) as f64;
+                let high = *edge.at(next) as f64;
+                let induction = *magnetic.bflux[normal][across].view().at(face) as f64;
+                let field = *work.face_mag[normal][across].view().at(face) as f64;
+                expected += (sign * 0.5 * (low + high) - induction) * field;
+                scale += (0.5 * (low.abs() + high.abs()) + induction.abs()) * field.abs();
+            }
+            // each path has at most five rounded operations from the stored
+            // operands through the two transverse products and the face sum.
+            let roundoff = 5.0 * f32::EPSILON as f64 * scale;
+            assert!(expected.is_finite() && carried.is_finite());
+            assert!((expected - carried).abs() <= roundoff, "sweep {normal} {face:?}");
+            resolved_change |= (expected - fan).abs() > 100.0 * roundoff;
+        }
+        assert!(resolved_change, "unresolved energy transfer in sweep {normal}");
+    }
+}
+
+#[test]
+fn rk3_transports_both_transverse_components_at_each_stage() {
+    use symbi::prelude::Solver;
+    use symbi_sim::stage::{fold_stage, StageOutcome};
+
+    for solver in [Solver::Hlle, Solver::Hlld] {
+        for method in [CtMethod::Contact, CtMethod::Uct] {
+            let scheme = Timestepping::Rk3;
+            let mut sim = make_sim(4.0 / 3.0, scheme);
+            let kernels = RmhdSubstrateKernelSet3D::<HostMemory, f32>::new(
+                4.0 / 3.0, CFL.into(), 1.5, &sim.geom.allocated,
+            )
+            .with_solver(solver)
+            .unwrap()
+            .ct_method(method);
+            kernels.prepare_standalone(&mut sim).unwrap();
+            sim.dt = 1.0 / 128.0;
+            kernels.c2p(&sim);
+            kernels.ghost_fill(&sim);
+            kernels.snapshot(&sim);
+            for stage in 0..3 {
+                let args = scheme.stage_args(stage, sim.dt);
+                assert_eq!(fold_stage(&sim, &kernels, args, &mut |_| {}), StageOutcome::Accepted);
+                check_work(&sim);
+            }
+        }
+    }
 }

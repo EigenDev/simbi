@@ -118,7 +118,12 @@ fn run(cuts: [Vec<usize>; 2], ct: CtMethod, ts: Timestepping, fixture: Fixture) 
                 };
                 [kind, kind]
             }));
-            tile(*ext, bnd, ts, fixture)
+            let mut sim = tile(*ext, bnd, ts, fixture);
+            if n > 1 && ts == Timestepping::Rk3 {
+                let [xx, yy] = sim.geom.interior.spaces.each_ref().map(|space| space.lo);
+                sim.geom.whole_span = Some([(xx, xx + NX as isize), (yy, yy + NY as isize)]);
+            }
+            sim
         })
         .collect();
     let kernels: Vec<_> = sims
@@ -139,7 +144,8 @@ fn run(cuts: [Vec<usize>; 2], ct: CtMethod, ts: Timestepping, fixture: Fixture) 
         let kernel_refs: Vec<_> = kernels.iter().collect();
         let schedule = Schedule::derive(counts, stores[0].geom.ng, &Topology::wrapping([true; 2]));
         let devices = vec![0i32; n];
-        evolve_scheduled(
+        let mut reached = 0.0;
+        let diagnostics = evolve_scheduled(
             &mut stores,
             &kernel_refs,
             &schedule,
@@ -149,7 +155,8 @@ fn run(cuts: [Vec<usize>; 2], ct: CtMethod, ts: Timestepping, fixture: Fixture) 
             fixture.t_final,
             1,
             &LocalCopy,
-            |_, _, stores| {
+            |_, time, stores| {
+                reached = time;
                 // flags against the x cut at CUT, in any row: the left tiles end at CUT
                 let column_flagged = |global: usize| {
                     stores.iter().zip(&extents).any(|(s, ext)| {
@@ -167,6 +174,8 @@ fn run(cuts: [Vec<usize>; 2], ct: CtMethod, ts: Timestepping, fixture: Fixture) 
                 ControlFlow::Continue(())
             },
         );
+        assert!(diagnostics.halt.is_none(), "march stopped: {:?}", diagnostics.halt);
+        assert_eq!(reached, fixture.t_final);
     }
     let (fallbacks, freezes) = fofc_stats();
 
@@ -388,4 +397,20 @@ fn moderate_uct_euler_near_cut() {
 #[test]
 fn moderate_uct_rk2_near_cut() {
     moderate_uct_parity(Timestepping::Rk2);
+}
+
+#[test]
+fn uct_rk3_corrects_the_energy_flux_across_a_cut() {
+    let fixture = Fixture { speed: 0.98, t_final: 0.06, collide: (CUT - 1 + 127) % NX };
+    assert_cut_arms_match_one_tile(
+        CtMethod::Uct, Timestepping::Rk3, fixture, &[two_tiles(), four_tiles()], "uct, rk3",
+    );
+}
+
+#[test]
+fn contact_rk3_corrects_the_energy_flux_across_a_cut() {
+    let fixture = Fixture { speed: 0.98, t_final: 0.02, collide: (CUT - 1 + 127) % NX };
+    assert_cut_arms_match_one_tile(
+        CtMethod::Contact, Timestepping::Rk3, fixture, &[two_tiles(), four_tiles()], "contact, rk3",
+    );
 }

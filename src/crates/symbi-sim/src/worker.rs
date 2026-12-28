@@ -279,15 +279,10 @@ pub fn refuse<const D: usize, const DOF: usize, M: MemorySpace, K: KernelSet<D, 
         let flat = store.geom.spacetime == symbi_geometry::Spacetime::Minkowski;
         let reason = if !flat && !curved {
             Some(format!("the {:?} spacetime", store.geom.spacetime))
-        } else if store
-            .fields
-            .mhd
-            .as_ref()
-            .is_some_and(|mhd| mhd.poynting.is_some())
+        } else if store.timestepping != Timestepping::Rk3
+            && store.fields.mhd.as_ref().is_some_and(|mhd| mhd.poynting.is_some())
         {
-            // the transfer reads corner fields and writes the energy flux in the edge phase,
-            // outside the fields the exchange carries between workers
-            Some("the poynting energy-flux transfer".to_string())
+            Some("the poynting energy-flux transfer outside RK3".to_string())
         } else if let Some((_, radius)) = crate::driver::horizon_request(store)
             && _kernels
                 .iter()

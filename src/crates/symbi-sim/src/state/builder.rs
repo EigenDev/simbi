@@ -572,7 +572,7 @@ impl std::fmt::Display for ConfigError {
                 write!(f, "config: {field} must be positive (got {value:e})")
             }
             ConfigError::Rk3ConstrainedTransport => f.write_str(
-                "config: MHD constrained transport supports Euler and RK2. RK3 requires unrefined 2D or 3D Cartesian MHD on CPU. RMHD also requires Poynting energy transport on a single f64 grid with ideal gas gamma = 4/3, PLM and HLLE or HLLD.",
+                "config: MHD constrained transport supports Euler and RK2. RK3 requires unrefined 2D or 3D Cartesian MHD on CPU. RMHD also requires Poynting energy transport with ideal gas gamma = 4/3, PLM and HLLE or HLLD.",
             ),
             ConfigError::SolverRegimeMismatch { solver, regime } => {
                 write!(
@@ -656,7 +656,16 @@ mod tests {
         let sim = grid().finish().expect("RMHD RK3");
         assert!(sim.fields.mhd.as_ref().unwrap().poynting.is_some());
         grid().allocate().expect("seedable RMHD RK3");
-        check_ct_scheme(4.0_f32 / 3.0, Timestepping::Rk3);
+        let gamma = 4.0_f32 / 3.0;
+        let sim = Plane::<Rmhd, f32>::build(Rmhd, IdealGas { gamma }, Cartesian)
+            .cells([8, 8])
+            .spacing([1.0; 2])
+            .timestepping(Timestepping::Rk3)
+            .finish()
+            .expect("single-precision RMHD RK3");
+        assert!(sim.fields.mhd.as_ref().unwrap().poynting.is_some());
+        check_ct_scheme(gamma.next_up(), Timestepping::Rk3);
+        check_ct_scheme(f64::from(gamma), Timestepping::Rk3);
     }
 
     #[test]

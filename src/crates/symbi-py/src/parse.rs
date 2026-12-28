@@ -403,7 +403,7 @@ pub(super) fn parse_config(dict: &Bound<'_, PyDict>) -> PyResult<Config> {
         gradient_bcs,
         custom_params,
     };
-    cfg.poynting_energy_flux = crate::poynting::standalone(&cfg).map_err(PyValueError::new_err)?;
+    cfg.poynting_energy_flux = crate::poynting::enabled(&cfg).map_err(PyValueError::new_err)?;
     if dict.contains("poynting_energy_flux")? {
         return Err(PyValueError::new_err("poynting_energy_flux is determined by the RMHD method"));
     }

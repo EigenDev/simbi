@@ -91,6 +91,7 @@ use symbi_xpu::ctx_sync;
 
 pub use march::{TileStageHook, evolve_scheduled_hooked, receipts_status};
 pub use stages::TileStages;
+pub(crate) use stages::validate_tile;
 
 /// move `src` over `src_region` into `dst` over `dst_region`, cell-for-cell. the two
 /// regions have identical shape (same per-axis extents); the transport pairs them by

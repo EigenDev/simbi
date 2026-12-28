@@ -61,7 +61,10 @@ where
     symbi_sim::conservation_ledger::declare_absent("a single-precision run; these receipts are booked on double-precision fields");
     let devices: Vec<i32> = (0..tiles.len() as i32).collect();
     let (mut sims, kernels): (Vec<&mut State<R, D, DOF, M, E, Sc>>, Vec<&K>) = tiles.iter_mut().map(|(sim, kernels)| (sim, &*kernels)).unzip();
-    for sim in sims.iter_mut() {
+    for (sim, &offset) in sims.iter_mut().zip(&offsets) {
+        if schedule.n_tiles() > 1 {
+            sim.geom.whole_span = Some(grid.interior_span(&sim.geom, offset));
+        }
         sim.time = cfg.start_time;
         sim.max_dt = cfg.max_dt;
         sim.retry_guard = retry_guard_of(cfg);

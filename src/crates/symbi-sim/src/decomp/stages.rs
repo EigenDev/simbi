@@ -20,6 +20,32 @@ use symbi_carrier::Scalar;
 use symbi_march::placement::{LevelSchedule, StagePlan};
 use symbi_xpu::MemorySpace;
 
+/// check the store against the stage plan before its first exchange. the
+/// store selects the energy transport and the plan selects the RK weights.
+pub(crate) fn validate_tile<const D: usize, const DOF: usize, M, Sc, K>(
+    store: &FieldStore<D, DOF, M, Sc>,
+    kernels: &K,
+    stages: usize,
+) -> Result<(), String>
+where
+    M: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+    K: KernelSet<D, DOF, M, Sc>,
+{
+    if let Some(mhd) = &store.fields.mhd {
+        let rk3 = store.timestepping == crate::state::Timestepping::Rk3;
+        if rk3 != (stages == crate::state::Timestepping::Rk3.stages().len()) {
+            return Err("RK3 constrained transport requires matching grid and driver stages".into());
+        }
+        if rk3 {
+            kernels.validate_grid(store, false).map_err(|err| err.to_string())?;
+        } else if mhd.poynting.is_some() && store.geom.whole_span.is_some() {
+            return Err("the poynting energy-flux transfer on tiles requires RK3".into());
+        }
+    }
+    Ok(())
+}
+
 /// bindings live for one level. each tile keeps its position and kernel set.
 pub struct TileStages<
     'a,
@@ -47,6 +73,9 @@ where
         stages: usize,
         request: Request,
     ) -> Self {
+        for (store, kernel) in stores.iter().zip(kernels) {
+            validate_tile(store, *kernel, stages).expect("tile time integration");
+        }
         let level = if stores
             .iter()
             .any(|store| !crate::axis_ring::axis_rings(*store).is_empty())
