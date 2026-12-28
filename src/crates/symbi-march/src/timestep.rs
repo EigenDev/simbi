@@ -62,14 +62,6 @@ pub struct AgreedTimestep {
     pub raw: f64,
 }
 
-/// why a march agreed no timestep: a candidate it cannot step on, or the collective reducing the
-/// candidates across workers failed.
-#[derive(Debug)]
-pub enum TimestepFailure<E> {
-    Invalid(InvalidCandidate),
-    Collective(E),
-}
-
 /// the minimum over local candidates, or the first invalid estimate in
 /// traversal order. a worker votes on validity before reducing the minimum.
 pub fn minimum_candidate(
@@ -114,19 +106,6 @@ pub fn local_timestep(
     Ok(AgreedTimestep::capped(raw, max_dt, remaining))
 }
 
-/// a reduction receives the validated, uncapped local minimum. all ranks
-/// apply the same caps after the reduction.
-pub fn agree_timestep<E>(
-    candidates: impl IntoIterator<Item = f64>,
-    max_dt: f64,
-    remaining: f64,
-    reduce_min: impl FnOnce(f64) -> Result<f64, E>,
-) -> Result<AgreedTimestep, TimestepFailure<E>> {
-    let local = minimum_candidate(candidates).map_err(TimestepFailure::Invalid)?;
-    let raw = reduce_min(local).map_err(TimestepFailure::Collective)?;
-    Ok(AgreedTimestep::capped(raw, max_dt, remaining))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,10 +137,6 @@ mod tests {
             assert_eq!(visited, 3);
             assert_eq!(bad.index, 2);
             assert_eq!(bad.value.to_bits(), invalid.to_bits());
-            let result = agree_timestep([0.25, invalid], 0.125, 0.0625, |_| -> Result<f64, ()> {
-                panic!("a failed estimate reached the reduction")
-            });
-            assert!(matches!(result, Err(TimestepFailure::Invalid(_))));
         }
         assert_eq!(
             minimum_candidate([]),
@@ -170,37 +145,5 @@ mod tests {
                 value: f64::INFINITY
             })
         );
-    }
-
-    #[test]
-    fn the_collective_sees_the_uncapped_local_minimum() {
-        let local = [0.5, 0.25, 0.375];
-        for (cap, remaining, expected) in [
-            (0.0, 1.0, 0.125),
-            (0.0625, 1.0, 0.0625),
-            (0.0625, 0.03125, 0.03125),
-        ] {
-            let agreed = agree_timestep(local, cap, remaining, |raw| {
-                assert_eq!(raw, 0.25);
-                Ok::<_, ()>(0.125)
-            })
-            .unwrap();
-            assert_eq!(
-                agreed,
-                AgreedTimestep {
-                    raw: 0.125,
-                    dt: expected
-                }
-            );
-            assert_eq!(
-                local_timestep([0.125, 0.5], cap, remaining).unwrap(),
-                agreed
-            );
-        }
-        let lost = agree_timestep(local, 0.0, 1.0, |_| Err("lost peer"));
-        assert!(matches!(
-            lost,
-            Err(TimestepFailure::Collective("lost peer"))
-        ));
     }
 }

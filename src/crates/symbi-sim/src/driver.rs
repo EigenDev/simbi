@@ -1,21 +1,11 @@
 // =============================================================================
 // driver.rs
 //
-// shared timestep-driver primitives that operate on `SimStateGeneric`.
-// these are not specific to the single-grid integrator — both the top-level
-// `evolve` loop (symbi) and the refinement hierarchy driver (symbi-refinement) need them, so they
-// live in the sim-state core below both drivers:
-// - check_dt — dt-livelock guard (NaN/Inf/non-positive)
-// - agree_timestep — the root timestep every march agrees on: candidates judged before any cap,
-//   the valid minimum reduced across ranks, then the final-time and user caps
-// - retry_timestep — the halved step after a rejection
-// - the SYMBI_PROFILE per-phase profiler (prof / reset_profile / report_profile)
-// - stage_tag / StepPlan — SSP Shu-Osher stage bookkeeping
-// - evolve_bodies — immersed-body diagnostics consolidation + prescribed binary motion
+// shared timestep checks, stage clocks, body motion and profiling for
+// single-grid, tiled and refined simulations.
 //
 // usage:
-//  let agreed = agree_timestep(candidates, max_dt, t_final - t, reduce_min)?;
-//  check_dt(dt, iter, time)?;
+//  let agreed = local_timestep(candidates, max_dt, t_final - t)?;
 //  prof("flux", || k.flux(sim, dd));
 // =============================================================================
 
@@ -43,7 +33,7 @@ pub fn check_dt(dt: f64, iter: u64, time: f64) -> symbi_xpu::Result<()> {
 }
 
 pub use symbi_march::timestep::{
-    AgreedTimestep, InvalidCandidate, TimestepFailure, agree_timestep, local_timestep, minimum_candidate,
+    AgreedTimestep, InvalidCandidate, local_timestep, minimum_candidate,
 };
 pub use symbi_march::{MarchEnd, Observations, Publication, advance_clock, advances_clock, march_local};
 
@@ -471,7 +461,7 @@ pub fn evolve_bodies<R: Regime<f64, D>, const D: usize, const DOF: usize, M, E, 
 #[cfg(test)]
 mod tests {
     use super::{
-        AgreedTimestep, InvalidCandidate, TimestepFailure, advance_clock, agree_timestep, check_dt,
+        AgreedTimestep, InvalidCandidate, advance_clock, local_timestep, check_dt,
         downstream_injection_weight, needs_step_snapshot, retry_timestep, StageStorage, StepPlan,
     };
 
@@ -580,45 +570,26 @@ mod tests {
     // a NaN candidate under a positive user cap is judged before the cap could replace it
     #[test]
     fn an_invalid_candidate_under_a_positive_cap_is_refused() {
-        let out = agree_timestep([0.02, f64::NAN, 0.03], 0.001, 1.0, Ok::<f64, ()>);
-        assert!(matches!(out, Err(TimestepFailure::Invalid(InvalidCandidate { index: 1, value })) if value.is_nan()));
-        let zero = agree_timestep([0.02, 0.0], 0.001, 1.0, Ok::<f64, ()>);
-        assert!(matches!(zero, Err(TimestepFailure::Invalid(InvalidCandidate { index: 1, value: 0.0 }))));
-        let none = agree_timestep(std::iter::empty::<f64>(), 0.001, 1.0, Ok::<f64, ()>);
-        assert!(matches!(none, Err(TimestepFailure::Invalid(_))));
+        let out = local_timestep([0.02, f64::NAN, 0.03], 0.001, 1.0);
+        assert!(matches!(out, Err(InvalidCandidate { index: 1, value }) if value.is_nan()));
+        let zero = local_timestep([0.02, 0.0], 0.001, 1.0);
+        assert!(matches!(zero, Err(InvalidCandidate { index: 1, value: 0.0 })));
+        let none = local_timestep(std::iter::empty::<f64>(), 0.001, 1.0);
+        assert_eq!(none, Err(InvalidCandidate { index: 0, value: f64::INFINITY }));
     }
 
     // the step is the smallest of the raw minimum, the remaining time and a positive user cap,
     // and the raw minimum is reported uncapped
     #[test]
     fn the_caps_shorten_the_step_and_leave_the_raw_minimum() {
-        let free = agree_timestep([0.03, 0.02], 0.0, 1.0, Ok::<f64, ()>).unwrap();
+        let free = local_timestep([0.03, 0.02], 0.0, 1.0).unwrap();
         assert_eq!(free, AgreedTimestep { dt: 0.02, raw: 0.02 });
-        let last = agree_timestep([0.03, 0.02], 0.0, 0.005, Ok::<f64, ()>).unwrap();
+        let last = local_timestep([0.03, 0.02], 0.0, 0.005).unwrap();
         assert_eq!(last, AgreedTimestep { dt: 0.005, raw: 0.02 });
-        let capped = agree_timestep([0.03, 0.02], 0.004, 1.0, Ok::<f64, ()>).unwrap();
+        let capped = local_timestep([0.03, 0.02], 0.004, 1.0).unwrap();
         assert_eq!(capped, AgreedTimestep { dt: 0.004, raw: 0.02 });
     }
 
-    // the collective reduces this rank's valid minimum only, and its failure is passed through
-    #[test]
-    fn the_collective_sees_the_valid_local_minimum() {
-        let mut seen = None;
-        let agreed = agree_timestep([0.03, 0.02], 0.0, 1.0, |local| {
-            seen = Some(local);
-            Ok::<f64, ()>(0.01)
-        })
-        .unwrap();
-        assert_eq!((seen, agreed), (Some(0.02), AgreedTimestep { dt: 0.01, raw: 0.01 }));
-        let mut reached = false;
-        let refused = agree_timestep([f64::NAN], 0.0, 1.0, |local| {
-            reached = true;
-            Ok::<f64, ()>(local)
-        });
-        assert!(matches!(refused, Err(TimestepFailure::Invalid(_))) && !reached, "an invalid value reached the collective");
-        let failed = agree_timestep([0.02], 0.0, 1.0, |_| Err::<f64, &str>("lost"));
-        assert!(matches!(failed, Err(TimestepFailure::Collective("lost"))));
-    }
 }
 
 #[cfg(test)]

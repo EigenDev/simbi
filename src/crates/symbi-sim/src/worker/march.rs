@@ -38,18 +38,28 @@ pub fn agree_worker_timestep<L: Link>(
     deadline: Duration,
     collectives: &mut Duration,
 ) -> Result<AgreedStep, WorkerError> {
+    vote_timestep(candidates, max_dt, remaining, |op, bits| {
+        let clock = Instant::now();
+        let result = fabric.collective(op, bits, deadline);
+        *collectives += clock.elapsed();
+        result.map_err(WorkerError::from)
+    })
+}
+
+fn vote_timestep<E>(
+    candidates: impl IntoIterator<Item = f64>,
+    max_dt: f64,
+    remaining: f64,
+    mut collective: impl FnMut(OpKind, u64) -> Result<u64, E>,
+) -> Result<AgreedStep, E> {
     let local = minimum_candidate(candidates);
-    let clock = Instant::now();
-    let any = fabric.collective(OpKind::Any, u64::from(local.is_err()), deadline);
-    *collectives += clock.elapsed();
-    let local = match (any?, local) {
+    let any = collective(OpKind::Any, u64::from(local.is_err()))?;
+    let local = match (any, local) {
         (0, Ok(value)) => value,
         (_, result) => return Ok(AgreedStep::Halt(result.err())),
     };
-    let clock = Instant::now();
-    let global = fabric.collective(OpKind::Min, local.to_bits(), deadline);
-    *collectives += clock.elapsed();
-    Ok(AgreedStep::Step(AgreedTimestep::capped(f64::from_bits(global?), max_dt, remaining)))
+    let global = collective(OpKind::Min, local.to_bits())?;
+    Ok(AgreedStep::Step(AgreedTimestep::capped(f64::from_bits(global), max_dt, remaining)))
 }
 
 /// the timestep a worker's root step enters its attempt with, or the cause of the halt every
@@ -265,6 +275,51 @@ mod tests {
     use crate::state::Timestepping;
     use crate::substrate_seam::RegimeKind;
     use symbi_fabric::{Loopback, SessionId};
+
+    #[test]
+    fn the_collective_sees_the_uncapped_local_minimum() {
+        for (values, raw, global, cap, remaining, expected) in [
+            (&[0.03, 0.02][..], 0.02_f64, 0.01_f64, 0.0, 1.0, 0.01),
+            (&[0.5, 0.25, 0.375], 0.25, 0.125, 0.0, 1.0, 0.125),
+            (&[0.5, 0.25, 0.375], 0.25, 0.125, 0.0625, 1.0, 0.0625),
+            (&[0.5, 0.25, 0.375], 0.25, 0.125, 0.0625, 0.03125, 0.03125),
+        ] {
+            let mut seen = Vec::new();
+            let result = vote_timestep(values.iter().copied(), cap, remaining, |op, bits| {
+                seen.push((op, bits));
+                Ok::<_, ()>(if op == OpKind::Any { 0 } else { global.to_bits() })
+            }).unwrap();
+            assert_eq!(seen, [(OpKind::Any, 0), (OpKind::Min, raw.to_bits())]);
+            let AgreedStep::Step(step) = result else { panic!("valid minimum refused") };
+            assert_eq!(step, AgreedTimestep { raw: global, dt: expected });
+            assert_eq!(crate::driver::local_timestep([global, 0.5], cap, remaining), Ok(step));
+        }
+    }
+
+    #[test]
+    fn a_bad_estimate_stops_every_worker_before_the_minimum() {
+        for bad in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.25] {
+            let remote = bad == 0.25;
+            let mut seen = Vec::new();
+            let result = vote_timestep([0.25, bad], 0.125, 0.0625, |op, bits| {
+                seen.push((op, bits));
+                Ok::<_, ()>(1)
+            }).unwrap();
+            assert_eq!(seen, [(OpKind::Any, u64::from(!remote))]);
+            let AgreedStep::Halt(site) = result else { panic!("invalid vote ignored") };
+            assert_eq!(site.map(|s| (s.index, s.value.to_bits())), (!remote).then_some((1, bad.to_bits())));
+        }
+    }
+
+    #[test]
+    fn each_collective_reports_a_lost_peer() {
+        for failed in [OpKind::Any, OpKind::Min] {
+            let result = vote_timestep([0.02], 0.0, 1.0, |op, _| {
+                if op == failed { Err(("lost peer", op)) } else { Ok(0) }
+            });
+            assert!(matches!(result, Err(("lost peer", op)) if op == failed));
+        }
+    }
 
     /// a resumed worker accepts a shorter retry, then either hits its absolute
     /// iteration cap or votes down an invalid candidate before the minimum.
