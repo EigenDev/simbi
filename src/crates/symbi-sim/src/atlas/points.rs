@@ -167,38 +167,6 @@ pub enum AuditAt {
 }
 
 impl ExchangePoint {
-    /// whether this point is a `Troubled` exchange on any level
-    pub fn is_troubled(self) -> bool {
-        matches!(
-            self,
-            ExchangePoint::Troubled(_)
-                | ExchangePoint::Fine { point: FinePoint::Troubled(_), .. }
-                | ExchangePoint::Nested { point: FinePoint::Troubled(_), .. }
-        )
-    }
-
-    /// whether this point is an interface audit on any level
-    pub fn is_audit(self) -> bool {
-        matches!(
-            self,
-            ExchangePoint::Audit(_)
-                | ExchangePoint::Fine { point: FinePoint::Audit(_) | FinePoint::AuditTail, .. }
-                | ExchangePoint::Nested { point: FinePoint::Audit(_) | FinePoint::AuditTail, .. }
-        )
-    }
-
-    /// whether this point belongs to a refined level
-    pub fn is_fine(self) -> bool {
-        matches!(
-            self,
-            ExchangePoint::Fine { .. }
-                | ExchangePoint::Nested { .. }
-                | ExchangePoint::NestedRestrict { .. }
-                | ExchangePoint::Seed { .. }
-                | ExchangePoint::PrimedLevel { .. }
-        )
-    }
-
     /// a stable code of the point's kind and indices for the phase table's digest: the kind in
     /// the top byte, the first index in the next 32 bits, the second in the low 16
     pub fn kind_code(self) -> u64 {

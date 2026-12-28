@@ -359,11 +359,6 @@ impl<'p, const D: usize> PlanExchange<'p, D> {
         self.sends_at(ExchangePoint::Prime)
     }
 
-    /// the transfers this worker sends to `[peer][axis]` at a `Troubled` exchange point.
-    pub fn trouble_sends_per_peer_axis(&self) -> Vec<Vec<u32>> {
-        self.sends_at(ExchangePoint::Troubled(0))
-    }
-
     /// the send counts of every phase of the table, `[byte][peer][axis]`: what this plan
     /// moves at each point under its role
     pub fn phase_counts(&self) -> Vec<Vec<Vec<u32>>> {
