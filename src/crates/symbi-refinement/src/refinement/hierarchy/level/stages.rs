@@ -127,6 +127,9 @@ where
         if outcome == symbi_sim::stage::StageOutcome::RetryStep {
             return true;
         }
+        if self.reflux_after_correction(level) {
+            self.accumulate_stage_flux(level, stage);
+        }
         {
             let l = &self.levels[level];
             symbi_sim::stage::fold_stage_excision(&[&l.state], &[&l.kernels], &mut symbi_sim::stage::SingleGridStep)
@@ -272,126 +275,136 @@ where
         state.motion.a = state.motion_at_step_entry.a;
     }
 
-    /// the phase sequence comes from the shared table (symbi-sim::stage); this driver
-    /// contributes two structural interleaves through the hook points: flux-register sampling
-    /// (on the high-order fluxes, before a fofc splice) and the coarse-fine ghost
-    /// re-prolongation. everything the hooks touch is reached by shared reference (the
-    /// registers and field writes go through interior mutability), so the fold's borrow of the
-    /// level state stays compatible.
+    /// RK3 CT can change the energy flux at the edge solve and replace
+    /// interface fluxes during first-order correction. sample the final
+    /// face values once, after the stage clears its retry check.
+    fn reflux_after_correction(&self, level: usize) -> bool {
+        let state = &self.levels[level].state;
+        state.timestepping == symbi_sim::state::Timestepping::Rk3 && state.fields.mhd.is_some()
+    }
+
+    fn accumulate_stage_flux(&self, level: usize, stage: PlannedStage) {
+        let l = &self.levels[level];
+        let StageArgs { dt, stage: ii, .. } = stage.args;
+        let weight = stage.flux_weight;
+        prof("refine_flux_reg", || {
+            // when the run declares a stationary target, that same accumulation runs a
+            // second time on that target's flux with the weight negated, so the register
+            // holds the coarse-fine mismatch of `F(Q) - F(qt)` rather than of `F(Q)`. a
+            // state sitting on the target then accumulates zero, while the two grids'
+            // reconstructions of the target itself — which differ, and which the plain
+            // register would apply to the coarse cells as a force — cancel.
+            if self.has_flux_register(level) {
+                let reg = &self.flux_registers[level];
+                if uniform_cartesian(&l.state) {
+                    if ii == 0 {
+                        reg.zero_uniform();
+                    }
+                    for dd in 0..NDIM {
+                        reg.accumulate_coarse_uniform(
+                            &l.state.fields.flux,
+                            &l.state.geom.dx,
+                            dd,
+                            weight * dt,
+                        );
+                        if let Some(m) = l.state.fields.mhd.as_ref() {
+                            if DOF > NDIM {
+                                reg.accumulate_coarse_uniform_oop(&m.bflux, &l.state.geom.dx, dd, weight * dt);
+                            }
+                        }
+                        if let Some(feq) = l.flux_eq.as_ref() {
+                            reg.accumulate_coarse_uniform(
+                                feq,
+                                &l.state.geom.dx,
+                                dd,
+                                -weight * dt,
+                            );
+                        }
+                    }
+                } else {
+                    if ii == 0 {
+                        reg.zero();
+                    }
+                    let geo = l.state.geom.block_geometry(l.state.physics.metric);
+                    for dd in 0..NDIM {
+                        reg.accumulate_coarse(
+                            &l.state.fields.flux,
+                            &geo,
+                            dd,
+                            weight * dt,
+                        );
+                        if let Some(feq) = l.flux_eq.as_ref() {
+                            reg.accumulate_coarse(feq, &geo, dd, -weight * dt);
+                        }
+                    }
+                }
+            }
+            if level > 0 {
+                let reg = &self.flux_registers[level - 1];
+                if uniform_cartesian(&l.state) {
+                    for dd in 0..NDIM {
+                        reg.accumulate_fine_uniform(
+                            &l.state.fields.flux,
+                            &l.state.geom.dx,
+                            dd,
+                            weight * dt,
+                        );
+                        if let Some(m) = l.state.fields.mhd.as_ref() {
+                            if DOF > NDIM {
+                                reg.accumulate_fine_uniform_oop(&m.bflux, &l.state.geom.dx, dd, weight * dt);
+                            }
+                        }
+                        if let Some(feq) = l.flux_eq.as_ref() {
+                            reg.accumulate_fine_uniform(
+                                feq,
+                                &l.state.geom.dx,
+                                dd,
+                                -weight * dt,
+                            );
+                        }
+                    }
+                } else {
+                    let geo = l.state.geom.block_geometry(l.state.physics.metric);
+                    for dd in 0..NDIM {
+                        reg.accumulate_fine(
+                            &l.state.fields.flux,
+                            &geo,
+                            dd,
+                            weight * dt,
+                            RATIO,
+                        );
+                        if let Some(feq) = l.flux_eq.as_ref() {
+                            reg.accumulate_fine(feq, &geo, dd, -weight * dt, RATIO);
+                        }
+                    }
+                }
+                if l.state.has_tracers() {
+                    symbi_substrate::regimes::substrate_gpu::device_sync::<Mem>();
+                    let geometry = l.state.geom.block_geometry(l.state.physics.metric);
+                    let transfers = interface_mass_transfers(
+                        &self.tracer_interfaces[level - 1],
+                        &l.state.fields.flux,
+                        &geometry,
+                        weight * dt,
+                    );
+                    self.tracer_interface_ledgers[level - 1]
+                        .borrow_mut()
+                        .extend(transfers);
+                }
+            }
+        });
+    }
+
     fn stage_hook(&self, level: usize, stage: PlannedStage, alpha0: f64) -> impl FnMut(HookPoint) + '_ {
         let has_coarser = level > 0;
-        let StageArgs { dt, ac, stage: ii, exit_fraction, .. } = stage.args;
-        let weight = stage.flux_weight;
+        let StageArgs { dt, ac, exit_fraction, .. } = stage.args;
         let this = self;
         let l = &this.levels[level];
         move |hp: HookPoint| match hp {
             HookPoint::AfterFlux => {
-                prof("refine_flux_reg", || {
-                    // when the run declares a stationary target, that same accumulation runs a
-                    // second time on that target's flux with the weight negated, so the register
-                    // holds the coarse-fine mismatch of `F(Q) - F(qt)` rather than of `F(Q)`. a
-                    // state sitting on the target then accumulates zero, while the two grids'
-                    // reconstructions of the target itself — which differ, and which the plain
-                    // register would apply to the coarse cells as a force — cancel.
-                    if this.has_flux_register(level) {
-                        let reg = &this.flux_registers[level];
-                        if uniform_cartesian(&l.state) {
-                            if ii == 0 {
-                                reg.zero_uniform();
-                            }
-                            for dd in 0..NDIM {
-                                reg.accumulate_coarse_uniform(
-                                    &l.state.fields.flux,
-                                    &l.state.geom.dx,
-                                    dd,
-                                    weight * dt,
-                                );
-                                if let Some(m) = l.state.fields.mhd.as_ref() {
-                                    if DOF > NDIM {
-                                        reg.accumulate_coarse_uniform_oop(&m.bflux, &l.state.geom.dx, dd, weight * dt);
-                                    }
-                                }
-                                if let Some(feq) = l.flux_eq.as_ref() {
-                                    reg.accumulate_coarse_uniform(
-                                        feq,
-                                        &l.state.geom.dx,
-                                        dd,
-                                        -weight * dt,
-                                    );
-                                }
-                            }
-                        } else {
-                            if ii == 0 {
-                                reg.zero();
-                            }
-                            let geo = l.state.geom.block_geometry(l.state.physics.metric);
-                            for dd in 0..NDIM {
-                                reg.accumulate_coarse(
-                                    &l.state.fields.flux,
-                                    &geo,
-                                    dd,
-                                    weight * dt,
-                                );
-                                if let Some(feq) = l.flux_eq.as_ref() {
-                                    reg.accumulate_coarse(feq, &geo, dd, -weight * dt);
-                                }
-                            }
-                        }
-                    }
-                    if has_coarser {
-                        let reg = &this.flux_registers[level - 1];
-                        if uniform_cartesian(&l.state) {
-                            for dd in 0..NDIM {
-                                reg.accumulate_fine_uniform(
-                                    &l.state.fields.flux,
-                                    &l.state.geom.dx,
-                                    dd,
-                                    weight * dt,
-                                );
-                                if let Some(m) = l.state.fields.mhd.as_ref() {
-                                    if DOF > NDIM {
-                                        reg.accumulate_fine_uniform_oop(&m.bflux, &l.state.geom.dx, dd, weight * dt);
-                                    }
-                                }
-                                if let Some(feq) = l.flux_eq.as_ref() {
-                                    reg.accumulate_fine_uniform(
-                                        feq,
-                                        &l.state.geom.dx,
-                                        dd,
-                                        -weight * dt,
-                                    );
-                                }
-                            }
-                        } else {
-                            let geo = l.state.geom.block_geometry(l.state.physics.metric);
-                            for dd in 0..NDIM {
-                                reg.accumulate_fine(
-                                    &l.state.fields.flux,
-                                    &geo,
-                                    dd,
-                                    weight * dt,
-                                    RATIO,
-                                );
-                                if let Some(feq) = l.flux_eq.as_ref() {
-                                    reg.accumulate_fine(feq, &geo, dd, -weight * dt, RATIO);
-                                }
-                            }
-                        }
-                        if l.state.has_tracers() {
-                            symbi_substrate::regimes::substrate_gpu::device_sync::<Mem>();
-                            let geometry = l.state.geom.block_geometry(l.state.physics.metric);
-                            let transfers = interface_mass_transfers(
-                                &this.tracer_interfaces[level - 1],
-                                &l.state.fields.flux,
-                                &geometry,
-                                weight * dt,
-                            );
-                            this.tracer_interface_ledgers[level - 1]
-                                .borrow_mut()
-                                .extend(transfers);
-                        }
-                    }
-                });
+                if !this.reflux_after_correction(level) {
+                    this.accumulate_stage_flux(level, stage);
+                }
             }
             HookPoint::BeforeC2p => {
                 // only the covered shell next to a coarse-fine boundary participates in the

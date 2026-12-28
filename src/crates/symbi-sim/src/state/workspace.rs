@@ -30,7 +30,6 @@ pub struct CtGrid {
     pub dimensions: usize,
     pub flat_cartesian: bool,
     pub device: bool,
-    pub refined: bool,
     /// storage eligibility at allocation, resolved energy method at dispatch.
     pub poynting_energy_flux: bool,
 }
@@ -51,7 +50,6 @@ impl CtGrid {
             flat_cartesian: metric.geometry() == symbi_geometry::Geometry::Cartesian
                 && metric.spacetime() == symbi_geometry::Spacetime::Minkowski,
             device: Mem::IS_DEVICE_ACCESSIBLE,
-            refined: false,
             poynting_energy_flux: Self::poynting_gamma::<Sc>(eos.gamma_for_ops()),
         }
     }
@@ -68,7 +66,6 @@ impl Timestepping {
             && (!matches!(grid.dimensions, 2 | 3)
                 || !grid.flat_cartesian
                 || grid.device
-                || grid.refined
                 || (self.requires_poynting(regime) && !grid.poynting_energy_flux))
         {
             return Err(super::ConfigError::Rk3ConstrainedTransport);

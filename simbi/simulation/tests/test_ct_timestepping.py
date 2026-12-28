@@ -79,6 +79,24 @@ def test_rk3_preserves_the_isothermal_precision_refusal(tmp_path, devices, monke
     assert not list(tmp_path.rglob("*.h5"))
 
 
+def _vortex(regime, dimensions):
+    from simbi.simulation.tests.fixtures.rmhd_vortex import RelativisticVortex
+    from simbi.simulation.tests.fixtures.rmhd_vortex_3d import RelativisticVortex3D
+    from simbi_configs.examples.isothermal.imhd_orszag_tang import IsothermalOrszagTang
+    from simbi_configs.examples.newtonian.nmhd_orszag_tang import NewtonianOrszagTang
+    from simbi_configs.examples.isothermal.imhd_orszag_tang_3d import IsothermalOrszagTang3D
+    from simbi_configs.examples.newtonian.nmhd_orszag_tang_3d import NewtonianOrszagTang3D
+
+    return {
+        ("rmhd", 2): RelativisticVortex,
+        ("rmhd", 3): RelativisticVortex3D,
+        ("nmhd", 2): NewtonianOrszagTang,
+        ("imhd", 2): IsothermalOrszagTang,
+        ("nmhd", 3): NewtonianOrszagTang3D,
+        ("imhd", 3): IsothermalOrszagTang3D,
+    }[regime, dimensions]
+
+
 @ph.cpu_only
 @pytest.mark.parametrize(("dimensions", "method"), [(2, "contact"), (3, "uct")])
 @pytest.mark.parametrize(
@@ -88,23 +106,10 @@ def test_rk3_preserves_the_isothermal_precision_refusal(tmp_path, devices, monke
 def test_rk3_vortex_keeps_the_discrete_divergence_across_driver_cuts(
     tmp_path, precision, regime, dimensions, method, monkeypatch, capfd
 ):
-    from simbi.simulation.tests.fixtures.rmhd_vortex import RelativisticVortex
-    from simbi.simulation.tests.fixtures.rmhd_vortex_3d import RelativisticVortex3D
     from simbi.simulation.tests.test_launch import _same_state
-    from simbi_configs.examples.isothermal.imhd_orszag_tang import IsothermalOrszagTang
-    from simbi_configs.examples.newtonian.nmhd_orszag_tang import NewtonianOrszagTang
-    from simbi_configs.examples.isothermal.imhd_orszag_tang_3d import IsothermalOrszagTang3D
-    from simbi_configs.examples.newtonian.nmhd_orszag_tang_3d import NewtonianOrszagTang3D
 
     monkeypatch.setenv("SYMBI_GPU_OVERSUBSCRIBE", "1")
-    problem_type = {
-        ("rmhd", 2): RelativisticVortex,
-        ("rmhd", 3): RelativisticVortex3D,
-        ("nmhd", 2): NewtonianOrszagTang,
-        ("imhd", 2): IsothermalOrszagTang,
-        ("nmhd", 3): NewtonianOrszagTang3D,
-        ("imhd", 3): IsothermalOrszagTang3D,
-    }[regime, dimensions]
+    problem_type = _vortex(regime, dimensions)
     cells = (24, 20, 1) if dimensions == 2 else (24, 12, 10)
     cuts = [[11], []] if dimensions == 2 else [[11], [], []]
     steps = 3
@@ -208,3 +213,134 @@ def test_rk3_energy_correction_and_retry_cross_a_worker_cut(tmp_path, precision,
     bits = int(np.float64(accepted).view(np.uint64))
     capped, _ = launch("capped", 1, f"cap:2:{bits}")
     _same_state(retried, capped, "replayed final stage")
+
+
+def _leaf_integrals(checkpoint, dimensions, regime):
+    """integrate the periodic unit box with its central half refined by two."""
+    from math import fsum
+
+    from simbi.simulation.tests.test_launch_refined import _levels
+
+    fields = _levels(checkpoint)
+    components = ["den", "m1", "m2", "m3"]
+    if regime != "imhd":
+        components.append("nrg")
+    if dimensions == 2:
+        components.append("b3")
+    totals = {}
+    for name in components:
+        coarse = fields[f"level_0/conserved/{name}"]
+        fine = fields[f"level_1/conserved/{name}"]
+        assert coarse.shape == fine.shape and coarse.ndim == dimensions
+        assert all(size % 4 == 0 for size in coarse.shape)
+        coarse[tuple(slice(size // 4, 3 * size // 4) for size in coarse.shape)] = 0
+        totals[name] = (fsum(coarse.flat) + fsum(fine.flat) / 2**dimensions) / coarse.size
+    return totals
+
+
+@ph.cpu_only
+@pytest.mark.parametrize("regime", ["nmhd", "imhd", "rmhd"])
+@pytest.mark.parametrize(("dimensions", "method"), [(2, "contact"), (3, "uct")])
+def test_refined_rk3_vortex_subcycles_and_restarts_across_a_cut(
+    tmp_path, regime, dimensions, method, monkeypatch, capfd
+):
+    from simbi.simulation.tests.test_launch_refined import _assert_same_levels
+
+    monkeypatch.setenv("SYMBI_GPU_OVERSUBSCRIBE", "1")
+    problem_type = _vortex(regime, dimensions)
+    cells = (24, 24, 1) if dimensions == 2 else (16, 16, 16)
+    cuts = [[cells[0] // 2 - 1]] + [[] for _ in range(dimensions - 1)]
+    steps = 2
+    regions = [[0.25, 0.75] * dimensions]
+
+    def march(name, count, **layout):
+        directory = tmp_path / name
+        problem = problem_type(
+            resolution=cells, data_directory=directory, timestepping="rk3", ct_method=method,
+            refinement_enabled=True, refinement_max_levels=2, refinement_ratios=[2],
+            refinement_regions=regions, **layout,
+        )
+        validate_problem(problem, compute_mode="cpu")
+        run(problem, compute_mode="cpu", max_steps=count)
+        (final,) = directory.glob("*.final.h5")
+        return final
+
+    reference = march("single", steps)
+    (initial,) = reference.parent.glob("*.000_000.h5")
+    with h5py.File(initial) as start, h5py.File(reference) as checkpoint:
+        assert start["metadata"].attrs["iteration"] == 0
+        before = _leaf_integrals(start, dimensions, regime)
+        after = _leaf_integrals(checkpoint, dimensions, regime)
+        # the unit box has order-one density, pressure and magnetic field.
+        # scale vanishing momentum and vertical flux by the same unit.
+        for name, total in before.items():
+            assert abs(after[name] - total) < 1e-12 * max(1.0, abs(total)), name
+        meta = checkpoint["metadata"].attrs
+        assert meta["timestepping"] == "rk3" and meta["ct_method"] == method
+        assert bool(meta["poynting_energy_flux"]) == (regime == "rmhd")
+        assert meta["time"] > 0
+        for level, ratio in [("level_0", 1), ("level_1", 2)]:
+            grid = checkpoint[level]
+            assert grid.attrs["time"] == meta["time"]
+            assert grid.attrs["iteration"] == ratio * steps
+            ng = int(grid["mesh"].attrs["halo_width"])
+            gas = grid["partition_0/hydro/primitives"]
+            for name in ("rho",) if regime == "imhd" else ("rho", "pre"):
+                values = gas[name][(slice(ng, -ng),) * dimensions]
+                assert np.isfinite(values).all() and np.min(values) > 0.0
+            field = grid["partition_0/hydro/magnetic"]
+            # both levels span the same number of cells in each direction.
+            divergence = np.zeros(tuple(reversed(cells[:dimensions])))
+            scale = 0.0
+            for dd in range(dimensions):
+                faces = field[f"B{dd + 1}/data"][()]
+                part = ratio * cells[dd] * np.diff(faces, axis=-1 - dd)
+                assert part.shape == divergence.shape
+                if dd == 0:
+                    assert np.max(np.abs(part)) > 1e-4
+                divergence += part
+                scale += ratio * cells[dd] * np.max(np.abs(faces))
+            assert np.max(np.abs(divergence)) < 32 * ratio * steps * np.finfo(float).eps * scale
+
+    tiles = march("tiles", steps, gpus=2, decompose=cuts)
+    assert "running 2 host tiles" in capfd.readouterr().err
+    _assert_same_levels(reference, tiles, "refined host tiles")
+    first = march("first", 1)
+    with h5py.File(first) as checkpoint:
+        assert checkpoint["level_0"].attrs["iteration"] == 1
+    # the launch supplies the refinement geometry. the checkpoint supplies
+    # the time integrator and CT method when resuming on the new partition.
+    script = tmp_path / "refined.py"
+    script.write_text(f"""
+from typing import Annotated
+from simbi import ProblemParam
+from {problem_type.__module__} import {problem_type.__name__} as Base
+
+class RefinedVortex(Base):
+    refinement_enabled: Annotated[bool, ProblemParam(True)]
+    refinement_max_levels: Annotated[int, ProblemParam(2)]
+    refinement_ratios: Annotated[list[int], ProblemParam([2])]
+    refinement_regions: Annotated[list[list[float]], ProblemParam({regions})]
+""")
+    resumed = ph.launch(
+        script, tmp_path / "workers", 2, cuts=cuts, timeout=120,
+        args=["--max-steps", str(steps), "--resolution", ",".join(map(str, cells)), "--checkpoint", str(first)],
+    )
+    assert resumed.exits == {0: 0, 1: 0}
+    _assert_same_levels(reference, resumed.final, "repartitioned restart")
+
+
+@ph.cpu_only
+@pytest.mark.parametrize("regime", ["nmhd", "rmhd"])
+def test_refined_rk3_keeps_the_double_precision_hierarchy_requirement(tmp_path, regime):
+    problem = _vortex(regime, 2)(
+        resolution=(24, 24, 1), data_directory=tmp_path, timestepping="rk3",
+        field_precision="f32", refinement_enabled=True, refinement_max_levels=2,
+        refinement_ratios=[2], refinement_regions=[[0.25, 0.75] * 2],
+    )
+    reason = "field_precision = f32 with mesh refinement"
+    with pytest.raises(ValueError, match=reason):
+        validate_problem(problem, compute_mode="cpu")
+    with pytest.raises(RuntimeError, match=reason):
+        run(problem, compute_mode="cpu", max_steps=1)
+    assert not list(tmp_path.rglob("*.h5"))

@@ -108,9 +108,7 @@ where
 /// by shared reference — field writes go through interior mutability).
 #[derive(Clone, Copy, PartialEq)]
 pub enum HookPoint {
-    /// after every flux direction, before efield: the hierarchy samples its
-    /// coarse/fine flux registers here, on the high-order fluxes, before a
-    /// fofc firing may splice them.
+    /// the high-order face fluxes before CT work and first-order correction.
     AfterFlux,
     /// after chi_update, before ghost_fill: the hierarchy re-prolongs the
     /// coarse-fine ghost band at the time of the state entering the next stage.

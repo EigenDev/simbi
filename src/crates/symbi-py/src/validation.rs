@@ -168,7 +168,6 @@ pub(super) fn validate_config_checks(cfg: &Config) -> Result<(), String> {
             dimensions: cfg.dims,
             flat_cartesian: cfg.coord_system == "cartesian" && cfg.spacetime == "minkowski",
             device: cfg!(feature = "gpu"),
-            refined: cfg.refinement_enabled || !cfg.refinement_regions.is_empty(),
             poynting_energy_flux: cfg.poynting_energy_flux,
         })
         .map_err(|err| err.to_string())?;

@@ -567,13 +567,6 @@ where
     }
 
     fn validate_grid(&self, sim: &FieldStore<D, 3, Mem, Sc>, refined: bool) -> symbi_xpu::Result<()> {
-        if refined && sim.timestepping == symbi_sim::state::Timestepping::Rk3 {
-            return Err(symbi_xpu::XpuError {
-                operation: "configure time integration",
-                code: -1,
-                detail: symbi_sim::state::ConfigError::Rk3ConstrainedTransport.to_string(),
-            });
-        }
         if !self.transfers_energy(sim) {
             return Ok(());
         }
@@ -582,7 +575,7 @@ where
             code: -1,
             detail: format!("poynting_energy_flux refuses {detail}"),
         };
-        if refined {
+        if refined && sim.timestepping != symbi_sim::state::Timestepping::Rk3 {
             return Err(refuse("a refined hierarchy"));
         }
         if let Some(reason) = self.transfer_refusal(sim) {

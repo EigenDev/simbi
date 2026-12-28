@@ -85,6 +85,10 @@ fn sink(magnetic: MagneticSpec) -> BodyCollection<f64, 2> {
 }
 
 fn adi(bodies: Option<BodyCollection<f64, 2>>) -> AdiH {
+    adi_with_scheme(bodies, Timestepping::Rk2)
+}
+
+fn adi_with_scheme(bodies: Option<BodyCollection<f64, 2>>, scheme: Timestepping) -> AdiH {
     let dx = 1.0 / N as f64;
     let k = 2.0 * std::f64::consts::PI;
     let f = face(dx);
@@ -95,6 +99,7 @@ fn adi(bodies: Option<BodyCollection<f64, 2>>) -> AdiH {
         .spacing([dx; 2])
         .boundaries(Boundaries::uniform(BoundaryType::Periodic))
         .cfl(0.3)
+        .timestepping(scheme)
         .allocate()
         .expect("root")
         .set_initial(move |[x, y]| {
@@ -117,6 +122,10 @@ fn adi(bodies: Option<BodyCollection<f64, 2>>) -> AdiH {
 }
 
 fn iso(bodies: Option<BodyCollection<f64, 2>>) -> IsoH {
+    iso_with_scheme(bodies, Timestepping::Rk2)
+}
+
+fn iso_with_scheme(bodies: Option<BodyCollection<f64, 2>>, scheme: Timestepping) -> IsoH {
     let dx = 1.0 / N as f64;
     let k = 2.0 * std::f64::consts::PI;
     let f = face(dx);
@@ -127,6 +136,7 @@ fn iso(bodies: Option<BodyCollection<f64, 2>>) -> IsoH {
         .spacing([dx; 2])
         .boundaries(Boundaries::uniform(BoundaryType::Periodic))
         .cfl(0.3)
+        .timestepping(scheme)
         .allocate()
         .expect("root")
         .set_initial(move |[x, y]| {
@@ -258,6 +268,9 @@ fn the_refined_2p5d_isothermal_operator_conserves_the_leaf_totals_and_the_vertic
     assert_transfer_invariants(coarse, fine, hier.levels[0].coverage.as_ref().unwrap(), "isothermal");
     assert!(max_div_b(coarse) < 1e-12 && max_div_b(fine) < 1e-12, "div B left machine zero");
 }
+
+#[path = "refinement_mhd_2p5d/rk3.rs"]
+mod rk3;
 
 fn face_bits<const DOF: usize>(sim: &FieldStore<2, DOF, HostMemory, f64>) -> Vec<(usize, [isize; 2])> {
     let m = sim.fields.mhd.as_ref().unwrap();

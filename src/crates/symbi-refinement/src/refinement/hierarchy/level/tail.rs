@@ -248,12 +248,6 @@ where
         symbi_substrate::census_sample::NonphysicalCells { excision_radius: self.levels[level].kernels.excision_radius() }
     }
 
-    /// emf register bookkeeping (mhd) after the stage loop: the efield buffers hold the effective
-    /// per-step EMF (post_godunov wrote the rk2 time-average in place before the single curl; euler
-    /// keeps the raw stage EMF) -- sample it into the coarse-side register (a finer level exists)
-    /// and the fine-side register (a coarser level exists). a no-op for hydro. a pure extraction
-    /// from level_step_tail so the decomposed driver can interpose a fine-level halo exchange
-    /// between the root stages and the (driver-controlled) fine subcycle.
     /// the excise pass for one level, as a pure extraction from `level_step_tail` — the same reason
     /// `level_tail_emf` is extracted: the decomposed driver builds the step itself and runs this
     /// piece of the tail on its own, apart from the finest-level pieces (viscous, horizon ledger,
@@ -280,6 +274,8 @@ where
         .unwrap_or_else(|e| panic!("level {level}: {e}"));
     }
 
+    /// the final curl leaves the RK-weighted edge field in place. each level
+    /// contributes that field once, integrated over its own step duration.
     pub fn level_tail_emf(&self, level: usize, dt: f64) {
         let has_coarser = level > 0;
         let is_mhd = self.levels[level].state.fields.mhd.is_some();

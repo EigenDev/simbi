@@ -205,7 +205,7 @@ where
             Some("single precision outside RK3".into())
         } else if tile && !rk3 {
             Some("a tile of a decomposed grid".to_string())
-        } else if !tile && (0..D).any(|ax| b.lo(ax) == BoundaryType::CoarseFine || b.hi(ax) == BoundaryType::CoarseFine) {
+        } else if !rk3 && !tile && (0..D).any(|ax| b.lo(ax) == BoundaryType::CoarseFine || b.hi(ax) == BoundaryType::CoarseFine) {
             Some("a refined level".to_string())
         } else if sim.immersed.is_some() {
             Some("an immersed body".to_string())
