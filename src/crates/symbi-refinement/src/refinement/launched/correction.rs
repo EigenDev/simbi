@@ -14,6 +14,7 @@ use symbi_geometry::Metric;
 use symbi_grid::Field;
 use symbi_hydro::regime::Regime;
 use symbi_sim::atlas::{ExchangePoint, TileId};
+use symbi_sim::collective_stage::CorrectionVote;
 use symbi_sim::decomp::{HaloTransport, drain_devices, plan_fields};
 use symbi_sim::plan_exchange::PlanExchange;
 use symbi_sim::substrate_seam::KernelSet;
@@ -256,6 +257,13 @@ where
             .map_err(|e| fail(self.fabric, e.into()))?;
         self.timing.collectives += clock.elapsed();
         Ok(any != 0)
+    }
+
+    fn agree_correction(&mut self, local: CorrectionVote) -> Result<CorrectionVote, WorkerError> {
+        let clock = Instant::now();
+        let agreed = symbi_sim::worker::agree_correction(self.fabric, local, None, self.deadline);
+        self.timing.collectives += clock.elapsed();
+        agreed.map_err(|e| fail(self.fabric, e))
     }
 
     fn exchange_trouble(&mut self) -> Result<Vec<bool>, WorkerError> {
