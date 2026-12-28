@@ -338,7 +338,7 @@ impl<const D: usize> Partition<D> {
 // row-major (axis-0 slowest) flat index over a box of size `dims`, and its inverse. the
 // tile grid uses this one convention for both construction and neighbor lookup (a `Domain`
 // is avoided here on purpose: its iter order and flat_index order differ, which is a
-// footgun for tile bookkeeping; `Domain` does its job at the cell level in `exchange_faces`).
+// footgun for tile bookkeeping; `Domain` does its job at the cell level in `exchange_faces_set`).
 pub fn flatten<const D: usize>(idx: [usize; D], dims: [usize; D]) -> usize {
     let mut f = 0;
     for a in 0..D {

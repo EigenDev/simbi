@@ -153,32 +153,6 @@ pub fn imbalance_from_stage<const NDIM: usize, const DOF: usize, Mem: MemorySpac
     Ok(residual)
 }
 
-/// the volume-weighted L1 norm of each conserved component of a residual over `domain`:
-/// `sum |R_i| V_i`, one entry per component in component order.
-///
-/// a bulk magnitude, for reporting how large an imbalance is. it is not the statistic that decides
-/// whether a target is stationary: a sum is dominated by wherever the imbalance happens to be
-/// largest, which for a target with an unresolved feature is a handful of cells that carry no
-/// information about the rest. that question is answered per cell — see
-/// `Hierarchy::target_imbalance_convergence`.
-pub fn residual_norm<const NDIM: usize, const DOF: usize, Mem: MemorySpace>(
-    residual: &ConsFieldsGeneric<NDIM, DOF, Mem>,
-    domain: &Domain<NDIM>,
-    dx: &[f64; NDIM],
-) -> Vec<f64> {
-    let volume: f64 = dx.iter().product();
-    comps(residual)
-        .into_iter()
-        .map(|field| {
-            let view = field.view();
-            domain
-                .iter()
-                .map(|c| view.at(c).abs() * volume)
-                .sum::<f64>()
-        })
-        .collect()
-}
-
 /// `dst += w * src` on every conserved component over `domain`.
 pub fn accumulate<const NDIM: usize, const DOF: usize, Mem: MemorySpace>(
     src: &ConsFieldsGeneric<NDIM, DOF, Mem>,

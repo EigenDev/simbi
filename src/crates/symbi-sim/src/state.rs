@@ -57,7 +57,7 @@ pub use sampling::{FieldDecimation, FieldKind};
 pub use workspace::{RkWorkspace, RkWorkspaceGeneric, Timestepping};
 
 /// all field storage for one partition. `NDIM` = grid dim, `DOF` = vector (momentum)
-/// component dim; the `PartitionFields<D>` alias fills `DOF = NDIM = D`.
+/// component dim.
 /// magnetic face directions follow the grid and cell components follow the vector.
 pub struct PartitionFieldsGeneric<
     const NDIM: usize,
@@ -87,10 +87,6 @@ pub struct PartitionFieldsGeneric<
     /// step. absent on a regime that evolves an energy.
     pub cs2: Option<Field<Sc, NDIM, M>>,
 }
-
-/// the natural case: vector dimension == grid dimension.
-pub type PartitionFields<const D: usize, M = DefaultMemory, Sc = f64> =
-    PartitionFieldsGeneric<D, D, M, Sc>;
 
 /// buffers, mesh geometry and clock for one partition. numerical kernels
 /// access this store using the grid dimension, vector length, memory space

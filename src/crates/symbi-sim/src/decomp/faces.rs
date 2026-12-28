@@ -27,28 +27,6 @@ use symbi_xpu::MemorySpace;
 /// each ghost strip and its source strip share global cell positions and shape; the
 /// source strip is the ghost strip shifted along `axis` to the neighbor's matching
 /// interior cells, so the transport copies them cell-for-cell.
-pub fn exchange_faces<const D: usize, const DOF: usize, M: MemorySpace, T: HaloTransport>(
-    lo: &FieldStore<D, DOF, M>,
-    hi: &FieldStore<D, DOF, M>,
-    leg: &Leg<D>,
-    reach: usize,
-    lo_dev: i32,
-    hi_dev: i32,
-    transport: &T,
-) {
-    exchange_faces_set(
-        lo,
-        hi,
-        leg,
-        reach,
-        lo_dev,
-        hi_dev,
-        transport,
-        ExchangeSet::Prim,
-    );
-    transport.complete();
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn exchange_faces_set<
     const D: usize,

@@ -8,7 +8,7 @@
 // compiles fine and runs, but silently creates a magnetic monopole at the tile boundary.
 //
 // cpu-only + 2d on purpose: 2d is the minimal constrained-transport case (one E_z edge), and a
-// host run exercises the same exchange index math (`exchange_faces`/`face_ghost_strip`) as the
+// host run exercises the same exchange index math (`exchange_faces_set`/`face_ghost_strip`) as the
 // gpu path -- so this is the fast iteration loop for the staggered exchange.
 //
 // the property under test: only the transverse bface halos need exchanging; the normal

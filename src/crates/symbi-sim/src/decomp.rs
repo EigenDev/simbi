@@ -54,7 +54,7 @@ pub use device_copy::{DeviceCopy, StagedCopy, strip_launches_by_device};
 pub use exchange::{
     Ownership, Phase, TROUBLE_REACH, exchange_grid, exchange_grid_phase, exchange_trouble,
 };
-pub use faces::{TileCuts, copy_shared_faces, exchange_faces};
+pub use faces::{TileCuts, copy_shared_faces};
 pub use fields::{
     ExchangeSet, plan_band_fields, plan_band_schema, plan_cons_fields, plan_cons_schema,
     plan_fields, plan_schema, stage_schema,
