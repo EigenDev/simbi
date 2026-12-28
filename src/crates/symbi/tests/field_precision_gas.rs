@@ -431,3 +431,55 @@ fn single_precision_plans_preserve_the_dyed_march() {
     assert_eq!(single::bits(&sim), single::bits(&control));
     assert_eq!(single::dye_bits(&sim), single::dye_bits(&control));
 }
+
+#[test]
+fn thin_tiles_keep_a_whole_sweep_late_until_one_face_fits_in_f32() {
+    use symbi::kernels::support::FaceDomain;
+    use symbi::regimes::substrate_newton::AdiabaticSubstrateKernelSet;
+    use symbi_discretize::Recon::{Plm, Ppm};
+    type Grid = SimStateGeneric<Newtonian, 2, 2, Cartesian, IdealGas<f32>, CpuSpace, HostMemory, f32>;
+
+    for (recon, radius) in [(Plm, 2), (Ppm, 3)] {
+        let narrow = 2 * radius - 1;
+        for ny in [narrow, narrow + 1] {
+            let sim = Grid::build(Newtonian, IdealGas { gamma: GAMMA as f32 }, Cartesian)
+                .cells([narrow, ny])
+                .spacing([0.125; 2])
+                .origin([0.; 2])
+                .ghosts(radius)
+                .boundaries(Boundaries::uniform(BoundaryType::Outflow))
+                .allocate().unwrap()
+                .set_initial(|[xx, yy]| {
+                    Prim::adiabatic(Density(1.0 + xx as f32), Tensor::new([0.25, 0.5]), Pressure(1.0 + yy as f32))
+                })
+                .build();
+            let store = &sim.store;
+            let kernels = AdiabaticSubstrateKernelSet::new(GAMMA, 0.4, &store.geom.allocated)
+                .reconstruction(recon);
+            let split = kernels.split_flux(store);
+            if ny == narrow {
+                assert!(split.is_none());
+                continue;
+            }
+            let split = split.expect("one interior row");
+            kernels.c2p(store);
+            kernels.ghost_fill(store);
+            for dd in 0..2 {
+                kernels.flux(store, dd);
+                let den = &store.fields.flux[dd].den;
+                let full = den.download().unwrap();
+                den.upload(&vec![f32::NAN; full.len()]).unwrap();
+                (split.interior)(store, dd);
+                let early = den.download().unwrap().iter().filter(|x| x.is_finite()).count();
+                assert_eq!(early, if dd == 0 { 0 } else { narrow });
+                (split.boundary)(store, dd);
+                let got = den.download().unwrap();
+                for face in store.geom.interior.face_domain(dd).iter() {
+                    let ii = den.domain().flat_index(face);
+                    assert!(full[ii].is_finite());
+                    assert_eq!(got[ii].to_bits(), full[ii].to_bits());
+                }
+            }
+        }
+    }
+}

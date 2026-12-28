@@ -229,3 +229,79 @@ fn a_stationary_flux_forced_onto_moving_faces_is_refused() {
     let hlle = spec(Solver::Hlle, symbi_discretize::Recon::Plm, 1.5);
     dispatch_flux_with_motion(&sim.store, pre, "adiabatic", 0, GAMMA, hlle, FaceMotion::Stationary);
 }
+
+#[test]
+fn each_face_waits_for_exactly_its_reconstruction_window() {
+    use symbi::sim::evolve::KernelSet;
+    use symbi_discretize::Recon::{Plm, Ppm};
+
+    for (recon, reach) in [(Plm, 2), (Ppm, 3)] {
+        for solver in [Solver::Hlle, Solver::Hllc] {
+            let sim = sim_2d(None, 3);
+            let store = &sim.store;
+            let kernels = AdiabaticSubstrateKernelSet::new(GAMMA, 0.4, &store.geom.allocated)
+                .with_solver(solver).unwrap().reconstruction(recon);
+            kernels.c2p(store);
+            kernels.ghost_fill(store);
+            let split = kernels.split_flux(store).expect("static ideal gas");
+            let pre = store.fields.prim.pre_field().unwrap();
+            let original = pre.download().unwrap();
+            let mut poisoned = original.clone();
+            for cell in pre.domain().iter().filter(|&cell| !store.geom.interior.contains(cell)) {
+                poisoned[pre.domain().flat_index(cell)] = f64::NAN;
+            }
+            assert!(poisoned.iter().any(|x| x.is_nan()));
+            for dd in 0..2 {
+                kernels.flux(store, dd);
+                let expected = fluxes(store, dd);
+                let flux = &store.fields.flux[dd];
+                let clear = || {
+                    for field in std::iter::once(&flux.den).chain(&flux.mom).chain(&flux.nrg) {
+                        field.upload(&vec![f64::NAN; field.domain().volume()]).unwrap();
+                    }
+                };
+                let faces = store.geom.interior.face_domain(dd);
+                let check = |early: bool| {
+                    let got = fluxes(store, dd);
+                    let mut written = 0;
+                    for face in faces.iter() {
+                        let offset = face[dd] - faces.spaces[dd].lo;
+                        let local = offset >= reach && offset <= N as isize - reach;
+                        let ii = flux.den.domain().flat_index(face);
+                        for (actual, full) in got.iter().zip(&expected) {
+                            assert!(full[ii].is_finite());
+                            if early == local {
+                                assert_eq!(actual[ii].to_bits(), full[ii].to_bits(), "axis {dd}, {face:?}");
+                            } else {
+                                assert!(actual[ii].is_nan(), "second owner of {face:?} on axis {dd}");
+                            }
+                        }
+                        written += usize::from(early == local);
+                    }
+                    assert!(written > 0 && written < faces.volume());
+                };
+                clear();
+                pre.upload(&poisoned).unwrap();
+                (split.interior)(store, dd);
+                check(true);
+                pre.upload(&original).unwrap();
+                clear();
+                (split.boundary)(store, dd);
+                check(false);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_split_sweep_requires_stationary_plain_faces_and_sufficient_ghosts() {
+    use symbi::sim::evolve::KernelSet;
+    let mut sim = sim_2d(None, 2);
+    let kernels = || AdiabaticSubstrateKernelSet::new(GAMMA, 0.4, &sim.store.geom.allocated);
+    assert!(kernels().split_flux(&sim.store).is_some());
+    assert!(kernels().well_balanced_reconstruction(true).split_flux(&sim.store).is_none());
+    assert!(kernels().with_outward_walls([[true; 2]; 3]).split_flux(&sim.store).is_none());
+    assert!(kernels().reconstruction(symbi_discretize::Recon::Ppm).split_flux(&sim.store).is_none());
+    sim.store.motion.a_dot = 0.1;
+    assert!(kernels().split_flux(&sim.store).is_none());
+}

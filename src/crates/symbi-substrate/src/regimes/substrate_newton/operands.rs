@@ -40,6 +40,65 @@ impl AdiabaticStageRead {
         self.outward_walls(sim, dir);
     }
 
+    /// face i reads cells [i - reach, i + reach) along its sweep axis.
+    /// contracting the face interval keeps every transverse row intact.
+    pub(super) fn split_flux<Mem, Sc, const D: usize, const DOF: usize>(
+        self,
+        sim: &FieldStore<D, DOF, Mem, Sc>,
+        reach: usize,
+    ) -> Option<symbi_sim::substrate_seam::SplitFlux<D, DOF, Mem, Sc>>
+    where
+        Mem: MemoryStorage + Sync,
+        Sc: Scalar + OrderedNumeric,
+    {
+        use crate::kernels::support::FaceDomain;
+        use crate::regimes::substrate_kernels::{dispatch_flux_on, stationary_flux_applies};
+        use symbi_algebra::Domain;
+        use symbi_discretize::coords::FaceMotion;
+        use symbi_sim::substrate_seam::{FluxApart, SplitFlux};
+
+        let cells = &sim.geom.interior;
+        if !Mem::IS_HOST_RESIDENT || Mem::IS_DEVICE_ACCESSIBLE
+            || sim.geom.coords != symbi_geometry::Geometry::Cartesian
+            || sim.motion_law.is_some() || sim.motion.homologous || sim.immersed.is_some()
+            || self.outward_only_walls.iter().flatten().any(|&on| on)
+            || reach == 0 || sim.geom.ng < reach
+            || (0..D).any(|dd| !stationary_flux_applies(sim, "adiabatic", dd, self.spec))
+        {
+            return None;
+        }
+        let mut boundary = std::array::from_fn(|_| Vec::new());
+        let interior = std::array::from_fn(|dd| {
+            let faces = cells.face_domain(dd);
+            if faces.spaces[dd].size() <= 2 * reach {
+                boundary[dd].push(faces);
+                return Vec::new();
+            }
+            let inner = faces.contract_axis(dd, reach as isize);
+            boundary[dd] = faces.guillotine_difference(&inner);
+            vec![inner]
+        });
+        if interior.iter().all(Vec::is_empty) {
+            return None;
+        }
+        let bind = |regions: [Vec<Domain<D>>; D]| -> FluxApart<D, DOF, Mem, Sc> {
+            let spaces = cells.spaces.clone();
+            Box::new(move |store, dd| {
+                assert_eq!(store.geom.interior.spaces, spaces);
+                assert!(store.geom.ng >= reach);
+                if regions[dd].is_empty() {
+                    return;
+                }
+                let pre = store.fields.prim.pre_field().expect("Newtonian requires prim.pre");
+                dispatch_flux_on(
+                    store, pre, "adiabatic", dd, self.gamma, self.spec,
+                    FaceMotion::Stationary, &regions[dd],
+                );
+            })
+        };
+        Some(SplitFlux { interior: bind(interior), boundary: bind(boundary) })
+    }
+
     /// the outward-only walls on grid axis `dir`, over the face flux just computed
     pub fn outward_walls<Mem, Sc, const D: usize, const DOF: usize>(&self, sim: &FieldStore<D, DOF, Mem, Sc>, dir: usize)
     where

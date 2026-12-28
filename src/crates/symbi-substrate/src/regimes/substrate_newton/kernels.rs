@@ -43,6 +43,17 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
         Some(Box::new(move |sim, dir| read.flux(sim, dir)))
     }
 
+    fn split_flux(&self, sim: &FieldStore<D, DOF, Mem, Sc>) -> Option<symbi_sim::substrate_seam::SplitFlux<D, DOF, Mem, Sc>> {
+        use symbi_sim::stage::FieldSet;
+        use symbi_sim::stage_readiness::{Part, Version};
+        let inputs = self.flux_inputs(sim)?;
+        if inputs.iter().any(|input| input.field != FieldSet::PRIM || input.version != Version::StageEntry) {
+            return None;
+        }
+        let reach = inputs.iter().find(|input| input.part == Part::Halo)?.reach;
+        self.stage_read().split_flux(sim, usize::from(reach))
+    }
+
     fn flux_inputs(&self, sim: &FieldStore<D, DOF, Mem, Sc>) -> Option<Vec<symbi_sim::stage_readiness::StageInput>> {
         use crate::regimes::substrate_kernels::{face_flux_kernel_name, face_motion, stage_inputs};
         let spec = self.flux_spec();

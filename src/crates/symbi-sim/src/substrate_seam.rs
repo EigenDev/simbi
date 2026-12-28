@@ -75,6 +75,13 @@ impl EnergyPartitionSums {
 pub type FluxApart<const NDIM: usize, const DOF: usize, Mem, Sc> =
     Box<dyn Fn(&FieldStore<NDIM, DOF, Mem, Sc>, usize) + Send + Sync>;
 
+/// two disjoint sweeps over a fixed tile. the interior sweep reads recovered
+/// cells alone. the boundary sweep completes every face after halo refresh.
+pub struct SplitFlux<const D: usize, const DOF: usize, Mem: MemoryStorage, Sc: Scalar + OrderedNumeric> {
+    pub interior: FluxApart<D, DOF, Mem, Sc>,
+    pub boundary: FluxApart<D, DOF, Mem, Sc>,
+}
+
 /// a kernel set's conserved update of a store from its face fluxes, `(store, dt, a0, ac)`,
 /// callable from any thread
 pub type UpdateApart<const NDIM: usize, const DOF: usize, Mem, Sc> =
@@ -110,6 +117,12 @@ where
     /// than the one holding this set: the same operation, bit for bit. `None` where the flux
     /// reads state this set alone holds
     fn flux_apart(&self) -> Option<FluxApart<NDIM, DOF, Mem, Sc>> {
+        None
+    }
+
+    /// bind the two sweeps when the opening primitives and the tile geometry
+    /// determine every face operand throughout a halo exchange.
+    fn split_flux(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>) -> Option<SplitFlux<NDIM, DOF, Mem, Sc>> {
         None
     }
 

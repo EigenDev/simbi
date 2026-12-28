@@ -241,6 +241,25 @@ pub fn dispatch_flux_with_motion<const D: usize, const DOF: usize, Mem, Sc>(
     Mem: MemoryStorage + Sync,
     Sc: Scalar + OrderedNumeric,
 {
+    let face = sim.geom.interior.face_domain(dir);
+    dispatch_flux_on(sim, pre, prefix, dir, primary, spec, face_motion, &[face]);
+}
+
+/// bind a sweep once for all of its disjoint face regions.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_flux_on<const D: usize, const DOF: usize, Mem, Sc>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
+    pre: &Field<Sc, D, Mem>,
+    prefix: &str,
+    dir: usize,
+    primary: f64,
+    spec: FluxSpec,
+    face_motion: symbi_discretize::coords::FaceMotion,
+    faces: &[symbi_algebra::Domain<D>],
+) where
+    Mem: MemoryStorage + Sync,
+    Sc: Scalar + OrderedNumeric,
+{
     assert!(
         face_motion == symbi_discretize::coords::FaceMotion::Moving
             || stationary_flux_applies(sim, prefix, dir, spec),
@@ -305,7 +324,6 @@ pub fn dispatch_flux_with_motion<const D: usize, const DOF: usize, Mem, Sc>(
     // (every non-MHD substrate set validates `Solver::valid_for` before storing `solver`, and the
     // iso path here hardcodes HLLE), so a `dispatch_flux` reaching here off MHD already carries an
     // MHD-free solver and the check is settled upstream.
-    let face = sim.geom.interior.face_domain(dir);
     let name = face_flux_kernel_name(sim, prefix, dir, spec, face_motion);
     // scalars by name: the regime's `primary` (bound to `gamma`; iso passes ISO_GAMMA) + the
     // regime-generic `theta` (the theta-MC limiter compression; theta == 1 -> plain minmod).
@@ -387,13 +405,7 @@ pub fn dispatch_flux_with_motion<const D: usize, const DOF: usize, Mem, Sc>(
             }
         }
     });
-    // PoC: drive the flux dispatch over a `BlockGrid` cover of the face domain
-    // (env `SYMBI_FLUX_BLOCK`), one launch per block. the blocks
-    // partition `face` (the proven law), and the flux is a pure function of the
-    // prim stencil per face cell, so every face flux is computed exactly once with
-    // identical inputs -> bit-identical to the single dispatch. this validates the
-    // block primitive on the real hydro path, generically: dispatch_flux is the one
-    // path every regime shares on a uni-grid SimState and on each smr level alike.
-    // the shared auto block policy is applied inside dispatch_named (universal).
-    dispatch_named(sim, pre, None, dir, &name, &face, &[], &scalars);
+    for face in faces {
+        dispatch_named(sim, pre, None, dir, &name, face, &[], &scalars);
+    }
 }
