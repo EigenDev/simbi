@@ -29,7 +29,30 @@ use symbi_sim::driver::{StageStorage, StepPlan, advance_state_clock, local_times
 pub struct CoupledHierarchy<'a> {
     tree: &'a mut Tree,
     stages: Composite,
-    subcycling: bool,
+    schedule: Schedule,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Schedule {
+    Synchronized,
+    Subcycled,
+    SubcycledWithFallback,
+}
+
+impl Schedule {
+    // after d dyadic intervals and m common steps, level ll has
+    // m + 2^ll d updates. the first two counts determine d and m.
+    fn iterations(self, h: &Tree, ll: usize) -> Option<u64> {
+        let root = h.levels[0].state.iteration;
+        let dyadic = match self {
+            Self::Synchronized => return Some(root),
+            Self::Subcycled => root,
+            Self::SubcycledWithFallback => h.levels[1].state.iteration.checked_sub(root)?,
+        };
+        let common = root.checked_sub(dyadic)?;
+        let ratio = 1_u64.checked_shl(ll as u32)?;
+        common.checked_add(dyadic.checked_mul(ratio)?)
+    }
 }
 
 struct Composite {
@@ -39,7 +62,7 @@ struct Composite {
     predicted: bool,
 }
 
-fn validate(tree: &Tree, subcycling: bool) -> symbi_xpu::Result<()> {
+fn validate(tree: &Tree, schedule: Schedule) -> symbi_xpu::Result<()> {
     if tree.levels.len() < 2 || tree.crash.is_some() {
         return Err(refusal("requires a live hierarchy with a refined level"));
     }
@@ -59,14 +82,9 @@ fn validate(tree: &Tree, subcycling: bool) -> symbi_xpu::Result<()> {
         } else {
             BoundaryType::CoarseFine
         };
-        let steps_per_root = if subcycling {
-            1_u64.checked_shl(ll as u32)
-        } else {
-            Some(1)
-        };
         if !s.time.is_finite()
             || s.time != root.time
-            || steps_per_root.and_then(|n| root.iteration.checked_mul(n)) != Some(s.iteration)
+            || schedule.iterations(tree, ll) != Some(s.iteration)
             || s.timestepping != Timestepping::Rk3
             || s.geom.coords != symbi_geometry::Geometry::Cartesian
             || s.geom.maps.is_some()
@@ -143,7 +161,7 @@ fn validate(tree: &Tree, subcycling: bool) -> symbi_xpu::Result<()> {
 impl<'a> CoupledHierarchy<'a> {
     /// advance every level at the smallest CFL timestep.
     pub fn new(tree: &'a mut Tree) -> symbi_xpu::Result<Self> {
-        Self::build(tree, false)
+        Self::build(tree, Schedule::Synchronized)
     }
 
     /// take two child steps for each parent step. the last stage applies
@@ -154,11 +172,19 @@ impl<'a> CoupledHierarchy<'a> {
     /// any failed history or correction retries the entire root interval.
     /// a resumed level's iteration must equal twice its parent's.
     pub fn subcycled(tree: &'a mut Tree) -> symbi_xpu::Result<Self> {
-        Self::build(tree, true)
+        Self::build(tree, Schedule::Subcycled)
     }
 
-    fn build(tree: &'a mut Tree, subcycling: bool) -> symbi_xpu::Result<Self> {
-        validate(tree, subcycling)?;
+    /// use dyadic prediction where available. a missing history on any
+    /// level restores the entry and runs the whole tree at the finest
+    /// cadence with native RK3 transfers. each new interval tries prediction
+    /// again. a stage failure still rejects the entire interval.
+    pub fn subcycled_with_fallback(tree: &'a mut Tree) -> symbi_xpu::Result<Self> {
+        Self::build(tree, Schedule::SubcycledWithFallback)
+    }
+
+    fn build(tree: &'a mut Tree, schedule: Schedule) -> symbi_xpu::Result<Self> {
+        validate(tree, schedule)?;
         let work = tree
             .levels
             .iter()
@@ -178,7 +204,7 @@ impl<'a> CoupledHierarchy<'a> {
         tree.prime();
         Ok(Self {
             tree,
-            subcycling,
+            schedule,
             stages: Composite {
                 work,
                 buffers,
@@ -187,7 +213,8 @@ impl<'a> CoupledHierarchy<'a> {
             },
         })
     }
-    /// counts of complete root intervals and rejected attempts.
+    /// counts of complete root intervals and rejected attempts. an ordinary
+    /// interval counts once here. each level counts its actual RK3 steps.
     pub fn counts(&self) -> PredictionCounts {
         self.stages.work[0].counts
     }
@@ -205,7 +232,7 @@ impl<'a> CoupledHierarchy<'a> {
             let root = &self.tree.levels[0].state;
             let stages = &mut self.stages;
             let remaining = stop - root.time;
-            let agreed = if self.subcycling {
+            let agreed = if self.schedule != Schedule::Synchronized {
                 local_timestep(
                     self.tree
                         .level_cfl_candidates()
@@ -224,13 +251,17 @@ impl<'a> CoupledHierarchy<'a> {
             let dt = agreed
                 .map_err(|bad| refusal(&format!("invalid level timestep {}", bad.value)))?
                 .dt;
-            if self.subcycling {
-                stages.subcycle(self.tree, dt)?;
+            if self.schedule != Schedule::Synchronized {
+                stages.subcycle(
+                    self.tree,
+                    dt,
+                    self.schedule == Schedule::SubcycledWithFallback,
+                )?;
                 continue;
             }
             let report = self
                 .tree
-                .try_synchronized_interval(dt, |h, dt| stages.attempt(h, dt));
+                .try_synchronized_interval(dt, |h, dt| stages.attempt(h, dt, true));
             stages.work[0].counts.retries += u64::from(report.rejected);
             let accepted = report
                 .into_result()
@@ -246,13 +277,14 @@ impl<'a> CoupledHierarchy<'a> {
 }
 
 impl Composite {
-    fn attempt(&mut self, h: &mut Tree, dt: f64) -> bool {
-        for ll in 0..h.levels.len() {
+    fn attempt(&mut self, h: &mut Tree, dt: f64, predict: bool) -> bool {
+        for (ll, w) in self.work.iter_mut().enumerate() {
+            w.corrected = false;
             h.level_step_begin(ll, dt);
         }
         let plan = StepPlan::new(Timestepping::Rk3.stages(), StageStorage::ReuseStepEntry);
         for stage in plan.stages(dt) {
-            if !self.run(h, stage.args) {
+            if !self.run(h, stage.args, predict) {
                 return false;
             }
             h.sync_all_fine_to_coarse();
@@ -270,19 +302,20 @@ impl Composite {
         true
     }
 
-    fn run(&mut self, h: &Tree, args: StageArgs) -> bool {
+    fn run(&mut self, h: &Tree, args: StageArgs, predict: bool) -> bool {
         let due: Vec<_> = h
             .levels
             .iter()
             .map(|l| fold_stage_before_update(&l.state, &l.kernels, args, None, &mut |_| {}))
             .collect();
-        self.predicted =
-            args.stage == 2 && forecast(h, &mut self.work, &self.buffers, args.dt).is_some();
+        self.predicted = predict
+            && args.stage == 2
+            && forecast(h, &mut self.work, &self.buffers, args.dt).is_some();
         if !self.predicted {
             for (boundary, pair) in self.boundaries.iter().zip(h.levels.windows(2)).rev() {
                 boundary.exchange(&pair[0].state, &pair[1].state);
             }
-            if args.stage < 2 {
+            if predict && args.stage < 2 {
                 for (w, l) in self.work.iter_mut().zip(&h.levels) {
                     w.transfer(&l.state, args);
                 }

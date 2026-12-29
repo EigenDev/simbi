@@ -15,6 +15,7 @@ use symbi_hydro::regime::Regime;
 use symbi_sim::driver::{advance_state_clock, local_timestep, prof};
 use symbi_sim::hydro_ops::scan_c2p_errors;
 use symbi_sim::run_diagnostics::MarchHalt;
+use symbi_sim::step_transaction::{IntervalDecision, IntervalPass};
 use symbi_sim::step_transaction::{RootAttempt, StepHalt, take_local_step};
 use symbi_sim::substrate_seam::KernelSet;
 use symbi_xpu::{ExecutionSpace, MemorySpace};
@@ -318,6 +319,19 @@ where
         candidate: f64,
         mut stages: impl FnMut(&mut Self, f64) -> bool,
     ) -> symbi_sim::step_transaction::RootStepReport {
+        self.try_interval_with_replay(candidate, |h, dt, _| {
+            if stages(h, dt) { IntervalDecision::Complete } else { IntervalDecision::Reject }
+        })
+    }
+
+    /// start the primary pass at every new dt. an unavailable plan
+    /// restores the entry and runs the alternate pass once at that dt.
+    /// a rejection or an unavailable alternate rejects the interval.
+    pub fn try_interval_with_replay(
+        &mut self,
+        candidate: f64,
+        mut stages: impl FnMut(&mut Self, f64, IntervalPass) -> IntervalDecision,
+    ) -> symbi_sim::step_transaction::RootStepReport {
         use symbi_sim::step_transaction::{RootStep, RootStepReport};
         if self.levels.is_empty()
             || self.levels.iter().any(|level| !level.kernels.rollback_snapshot_is_complete(&level.state))
@@ -500,7 +514,7 @@ where
     hier: &'h mut Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>,
     restorable: bool,
     sidecars: Option<HierarchyRetrySidecars<NDIM>>,
-    synchronized: Option<&'h mut dyn FnMut(&mut Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>, f64) -> bool>,
+    synchronized: Option<&'h mut dyn FnMut(&mut Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>, f64, IntervalPass) -> IntervalDecision>,
 }
 
 impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K> RootAttempt
@@ -536,7 +550,15 @@ where
 
     fn run(&mut self, dt: f64) -> Result<bool, Self::Error> {
         if let Some(stages) = &mut self.synchronized {
-            return Ok(stages(self.hier, dt));
+            match stages(self.hier, dt, IntervalPass::Primary) {
+                IntervalDecision::Complete => return Ok(true),
+                IntervalDecision::Reject => return Ok(false),
+                IntervalDecision::Unavailable => {}
+            }
+            symbi_sim::step_transaction::restore_entry(self)?;
+            self.capture(dt, true)?;
+            let stages = self.synchronized.as_mut().expect("the interval owns the stage plan");
+            return Ok(stages(self.hier, dt, IntervalPass::Alternate) == IntervalDecision::Complete);
         }
         // a slip-enabled draining body runs the palindromic D-M-H-M-D coupled step in place of the
         // plain RK march; the capture above (taken before the first D) is the boundary its retry

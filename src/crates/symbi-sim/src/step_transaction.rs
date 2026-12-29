@@ -194,6 +194,30 @@ impl RootStepReport {
     }
 }
 
+/// the first pass starts at each proposed dt, including every reduced retry.
+/// the alternate pass starts at the same dt after restoring the entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntervalPass {
+    Primary,
+    Alternate,
+}
+
+/// a missing forecast permits one alternate pass. a rejected physical
+/// stage always goes to the root retry guard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntervalDecision {
+    Complete,
+    Unavailable,
+    Reject,
+}
+
+/// abandon the pending ledger entries together with the fields of a
+/// restorable attempt. a different stage plan can restart at this entry.
+pub fn restore_entry<A: RootAttempt>(attempt: &mut A) -> Result<(), A::Error> {
+    discard_pending();
+    attempt.restore()
+}
+
 fn discard_pending() {
     if crate::conservation_ledger::scope_is_open() {
         crate::conservation_ledger::step_discard();
@@ -262,8 +286,7 @@ fn run_attempts<A: RootAttempt>(
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| attempt.run(dt))) {
                 Ok(completed) => completed?,
                 Err(payload) => {
-                    discard_pending();
-                    attempt.restore()?;
+                    restore_entry(attempt)?;
                     return Ok(RootStep::Halted(StepHalt::Unrecoverable { detail: panic_message(&*payload) }));
                 }
             }
@@ -282,8 +305,7 @@ fn run_attempts<A: RootAttempt>(
             panic!("an inadmissible stage on a step with no retry entry at dt = {dt:e}: {}", evidence.join("; "));
         }
         let refused = ledger.reject(guard, dt, evidence).err();
-        discard_pending();
-        attempt.restore()?;
+        restore_entry(attempt)?;
         if let Some(failure) = refused {
             return Ok(RootStep::Halted(StepHalt::Guard(failure)));
         }
@@ -294,8 +316,7 @@ fn run_attempts<A: RootAttempt>(
     }
     let mut streak = attempt.severe_streak();
     if let Err(failure) = accept(guard, &mut streak, ledger, dt) {
-        discard_pending();
-        attempt.restore()?;
+        restore_entry(attempt)?;
         return Ok(RootStep::Halted(StepHalt::Guard(failure)));
     }
     attempt.set_severe_streak(streak);

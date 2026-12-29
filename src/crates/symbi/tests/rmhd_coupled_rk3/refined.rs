@@ -7,6 +7,7 @@
 
 use super::*;
 
+mod entropy;
 mod subcycle;
 use symbi::regimes::substrate_rmhd::RmhdSubstrateKernelSet;
 use symbi::sim::evolve::CoupledHierarchy;

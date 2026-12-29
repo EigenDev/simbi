@@ -7,6 +7,8 @@
 //   cargo test -p symbi --test rmhd_coupled_rk3 subcycle
 // =============================================================================
 use super::*;
+#[path = "discontinuity.rs"]
+mod discontinuity;
 
 #[test]
 fn each_child_takes_two_steps_per_parent_and_shares_its_transfer() {
@@ -244,6 +246,12 @@ fn subcycling_and_synchronization_converge_to_the_same_leaf_solution() {
 }
 
 fn pressure_jump(dd: usize) -> Tree {
+    jump_data(dd, 2., 0.)
+}
+fn jump_data(dd: usize, high: f64, speed: f64) -> Tree {
+    jump_hierarchy(dd, high, speed, 1)
+}
+fn jump_hierarchy(dd: usize, high: f64, speed: f64, depth: usize) -> Tree {
     let field = [0.25, -0.125, 0.0625];
     let left = [-0.25, -0.125];
     let grid = Sim::build(Rmhd, IdealGas { gamma: 4. / 3. }, Cartesian)
@@ -256,9 +264,13 @@ fn pressure_jump(dd: usize) -> Tree {
         .allocate()
         .unwrap()
         .set_initial(|coord| {
-            let p = if coord[dd] < left[dd] { 2. } else { 1. };
+            let p = if coord[dd] < left[dd] { high } else { 1. };
             MhdPrim::new(
-                Prim::adiabatic(Density(1.), Tensor::new([0.; 3]), Pressure(p)),
+                Prim::adiabatic(
+                    Density(1.),
+                    Tensor::new(std::array::from_fn(|ii| if ii == dd { speed } else { 0. })),
+                    Pressure(p),
+                ),
                 Tensor::new(field),
             )
         })
@@ -266,11 +278,18 @@ fn pressure_jump(dd: usize) -> Tree {
         .build();
     let kernels = |s: &Sim| K::new(4. / 3., 0.3, 1.5, &s.geom.allocated);
     let base = kernels(&grid);
-    let regions = [RefinementRegion {
-        x_lo: left,
-        x_hi: [0.125, 1. / 6.],
-    }];
-    let h = Hierarchy::with_refinement(grid, base, &regions, ProlongOrder::Ppm, kernels).unwrap();
+    let regions = [
+        RefinementRegion {
+            x_lo: left,
+            x_hi: [0.125, 1. / 6.],
+        },
+        RefinementRegion {
+            x_lo: [-1. / 6., -1. / 24.],
+            x_hi: [1. / 24., 1. / 12.],
+        },
+    ];
+    let h = Hierarchy::with_refinement(grid, base, &regions[..depth], ProlongOrder::Ppm, kernels)
+        .unwrap();
     h.seed_fine_from_coarse().unwrap();
     h
 }
