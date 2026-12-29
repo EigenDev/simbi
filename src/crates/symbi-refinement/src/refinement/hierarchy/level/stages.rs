@@ -10,7 +10,7 @@
 use super::{
     Boundaries, ExecutionSpace, Hierarchy, HookPoint, KernelSet, MemorySpace, Metric,
     PlannedStage, PrimStencil, RATIO, Regime, StageArgs, StageCollective, StageMark,
-    StageStorage, StepPlan, bind_stage_motion, copy_field_region, equilibrium_accumulate,
+    StageStorage, StepPlan, advance_clock, bind_stage_motion, copy_field_region, equilibrium_accumulate,
     interface_mass_transfers, prof, restore_cons_region, save_prim_old, uniform_cartesian,
 };
 
@@ -91,6 +91,16 @@ where
     /// marks the beginning of this stage's interface transfers in the tracer ledger.
     pub fn level_stage_through_mark(&mut self, level: usize, ii: usize, dt: f64, alpha0: f64) -> StageMark {
         let stage = self.step_plan(level).stage(ii, dt);
+        if ii == 0 {
+            // the closing child shares its parent's rounded endpoint.
+            // each ancestor has planned its clock before its children start.
+            let state = &self.levels[level].state;
+            let mut next = advance_clock(state.time, state.iteration, dt);
+            if level > 0 && alpha0 == (RATIO - 1) as f64 / RATIO as f64 {
+                next.0 = self.levels[level - 1].next_clock.0;
+            }
+            self.levels[level].next_clock = next;
+        }
         let state = &mut self.levels[level].state;
         let a_n = state.motion_at_step_entry.a;
         bind_stage_motion(state, stage, a_n);

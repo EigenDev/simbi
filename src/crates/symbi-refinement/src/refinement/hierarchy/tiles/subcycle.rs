@@ -138,7 +138,7 @@ where
             spawn_decomposed_continuous(tiles, &fg.order, level);
             for (k, &i) in fg.order.iter().enumerate() {
                 phase_probe::set_tile(i);
-                symbi_xpu::with_device(fg.devices[k], || tiles[i].finish_level_tail_post(level, fine_dt));
+                symbi_xpu::with_device(fg.devices[k], || tiles[i].finish_level_tail_post(level));
             }
         } else {
             for (k, &i) in fg.order.iter().enumerate() {

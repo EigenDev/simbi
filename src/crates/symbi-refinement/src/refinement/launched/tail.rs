@@ -56,7 +56,7 @@ where
     spawn_level_continuous(tiles, held, atlas, level, fabric, deadline)
         .map_err(|e| fail(fabric, e.into()))?;
     for &k in &mine {
-        with_device(device(k), || tiles[k].finish_level_tail_post(level, dt));
+        with_device(device(k), || tiles[k].finish_level_tail_post(level));
     }
     Ok(())
 }

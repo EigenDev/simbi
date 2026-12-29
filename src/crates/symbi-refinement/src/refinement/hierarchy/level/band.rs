@@ -9,7 +9,7 @@
 
 use super::{
     BandSeam, BandSide, BoundaryType, Domain, ExecutionSpace, Field, Hierarchy, KernelSet,
-    LevelData, MemorySpace, Metric, RATIO, Regime, Space, advance_clock, band_seam,
+    LevelData, MemorySpace, Metric, RATIO, Regime, Space, band_seam,
     index_offsets, phase_probe, prof, rewrite_band_seam,
 };
 
@@ -207,13 +207,5 @@ where
         let off = coarse.state.geom.index_offset[ax];
         let band = (seam.band.spaces[ax].lo + off, seam.band.spaces[ax].hi + off);
         phase_probe::band(stage, level, (ax, seam.high, reference + off, band), seam_text, scalars, lattice(coarse, &coarse_region), lattice(fine, &fine_region));
-    }
-
-    /// advance this level's clock (fine levels only; the root clock is the driver's). pure extraction.
-    pub(super) fn level_clock(&mut self, level: usize, dt: f64) {
-        if level > 0 {
-            let s = &mut self.levels[level].state;
-            (s.time, s.iteration) = advance_clock(s.time, s.iteration, dt);
-        }
     }
 }

@@ -204,6 +204,8 @@ where
 {
     pub state: SimStateGeneric<R, NDIM, DOF, M, E, S, Mem>,
     pub kernels: K,
+    /// the endpoint of this attempt, recomputed at stage entry on every retry.
+    next_clock: (f64, u64),
     /// primitives at this level's step start, for the time-interpolated
     /// coarse-fine ghost prolongation of the finer level. None on the finest.
     pub prim_old: Option<PrimFieldsGeneric<NDIM, DOF, Mem>>,

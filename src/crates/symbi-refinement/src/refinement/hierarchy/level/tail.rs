@@ -8,7 +8,7 @@
 // =============================================================================
 
 use super::{
-    ExecutionSpace, Hierarchy, KernelSet, MemorySpace, Metric, Regime, advance_clock,
+    ExecutionSpace, Hierarchy, KernelSet, MemorySpace, Metric, Regime,
     book_horizon_receipt, horizon_partial_of, horizon_request, phase_probe, prof,
 };
 
@@ -165,7 +165,7 @@ where
                     .state
                     .geom
                     .block_geometry(self.levels[level].state.physics.metric);
-                let crossing_time = self.levels[level].state.time + dt;
+                let crossing_time = self.levels[level].next_clock.0;
                 symbi_sim::tracers::advance_accretion_transport_store(
                     &mut self.levels[level].state.store,
                     &geometry,
@@ -191,7 +191,7 @@ where
             self.advance_level_continuous_tracers(level, dt);
             self.spawn_level_continuous_injection(level);
         }
-        self.finish_level_tail_post(level, dt);
+        self.finish_level_tail_post(level);
     }
 
     /// hold the boundary injection the level's stages booked until its continuous tracers have
@@ -203,7 +203,7 @@ where
 
     /// the step tail after the continuous tracers advanced and spawned: their crossing into the
     /// sinks, the per-level censuses and the level clock
-    pub(crate) fn finish_level_tail_post(&mut self, level: usize, dt: f64) {
+    pub(crate) fn finish_level_tail_post(&mut self, level: usize) {
         if self.levels[level].state.continuous_tracers.is_some() {
             if let Some(density_before) = self.continuous_accretion.remove(&level) {
                 let layout = self.tracer_layout(level);
@@ -211,7 +211,7 @@ where
                     .state
                     .geom
                     .block_geometry(self.levels[level].state.physics.metric);
-                let crossing_time = self.levels[level].state.time + dt;
+                let crossing_time = self.levels[level].next_clock.0;
                 symbi_sim::tracers::advance_continuous_accretion_transport_store(
                     &mut self.levels[level].state.store,
                     &geometry,
@@ -222,10 +222,12 @@ where
                 .unwrap_or_else(|detail| panic!("continuous tracer accretion transport: {detail}"));
             }
         }
-        // the level's rows carry the clock of the state they hold, the end of this substep; the
-        // root's own clock advances at the root step's tail, by the same sum
-        let end = advance_clock(self.levels[level].state.time, 0, dt).0;
-        self.level_clock(level, dt);
+        // the root driver publishes its clock after all levels have returned.
+        let (end, iteration) = self.levels[level].next_clock;
+        if level > 0 {
+            let state = &mut self.levels[level].state;
+            (state.time, state.iteration) = (end, iteration);
+        }
         self.sample_per_level_censuses(level, end);
         if level + 1 == self.run_levels() {
             phase_probe::sample("tail", level, &self.levels[level].state);

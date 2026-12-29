@@ -64,6 +64,7 @@ where
         let mut whole_coverages: Vec<Domain<NDIM>> = Vec::with_capacity(regions.len());
         let root_ng = coarse.geom.ng;
         let mut levels = vec![LevelData {
+            next_clock: (0.0, 0),
             state: coarse,
             kernels: coarse_kernels,
             prim_old: None,
@@ -492,6 +493,7 @@ where
                 this_spans
             });
             levels.push(LevelData {
+                next_clock: (0.0, 0),
                 state: fine,
                 kernels,
                 prim_old: None,

@@ -295,3 +295,23 @@ fn corrected_balance(scheme: Timestepping, level: usize) {
         assert!(max_div_b(&grid.state) < 1e-12);
     }
 }
+
+#[test]
+fn two_rounded_half_steps_publish_the_parent_endpoint_even_after_retry() {
+    let first: f64 = 0.001;
+    let last: f64 = 0.00005;
+    let end = first + last;
+    assert_ne!(first + last / 2.0 + last / 2.0, end);
+    for scheme in [Timestepping::Euler, Timestepping::Rk2, Timestepping::Rk3] {
+        let mut hier = relativistic_with_scheme(Solver::Hlld, CtMethod::Uct, scheme);
+        hier.step_root_with_dt(first);
+        hier.reject_fine_once_at(1, 1, scheme.stages().len() - 1);
+        hier.step_root_with_dt(2.0 * last);
+        assert!(!hier.forced_fine_rejection_pending());
+        for (index, level) in hier.levels.iter().enumerate() {
+            assert_eq!(level.state.iteration, 2 << index);
+            assert_eq!(level.state.dt, last / (1 << index) as f64);
+            assert_eq!(level.state.time, end, "{scheme:?} level {index}");
+        }
+    }
+}

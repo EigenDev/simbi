@@ -842,3 +842,20 @@ fn nested_stencil_boxes_match_the_built_stencils() {
         assert_eq!(held, stencils, "{label}: {held} nested stencils");
     }
 }
+
+#[test]
+fn nested_closing_substeps_inherit_the_same_root_endpoint() {
+    let mut hier = build_single(kset);
+    assert_eq!(hier.levels.len(), 3);
+    let first: f64 = 0.001;
+    let last: f64 = 0.00005;
+    let end = first + last;
+    assert_ne!(first + last / 2.0 + last / 2.0, end);
+    hier.step_root_with_dt(first);
+    hier.step_root_with_dt(last);
+    for (index, level) in hier.levels.iter().enumerate() {
+        assert_eq!(level.state.time, end);
+        assert_eq!(level.state.iteration, 2 << index);
+        assert_eq!(level.state.dt, last / (1 << index) as f64);
+    }
+}

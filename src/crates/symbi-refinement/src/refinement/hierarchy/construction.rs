@@ -35,6 +35,7 @@ where
             std::array::from_fn(|aa| state.geom.interior.spaces[aa].size());
         Hierarchy {
             levels: vec![LevelData {
+                next_clock: (0.0, 0),
                 state,
                 kernels,
                 prim_old: None,
