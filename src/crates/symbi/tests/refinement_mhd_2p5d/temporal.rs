@@ -25,11 +25,12 @@ enum Schedule {
     Synchronized(ProlongOrder),
     AffineRk3,
     IntegratedRk3(PpmIntegral),
+    Multirate,
 }
 
 const END: f64 = 1.0 / 128.0;
 
-fn energy_bands(scheme: Timestepping, steps: usize, schedule: Schedule) -> [Vec<f64>; 2] {
+fn energy_bands(scheme: Timestepping, steps: usize, schedule: Schedule) -> [Vec<f64>; 3] {
     // zero reconstruction slopes and one-sided fans isolate the
     // ghost transfer from the slope limiter in the face solver.
     let k = std::f64::consts::TAU;
@@ -43,7 +44,7 @@ fn energy_bands(scheme: Timestepping, steps: usize, schedule: Schedule) -> [Vec<
     // the common PPM seed holds the spatial initial data fixed across schedules.
     let order = match schedule {
         Schedule::Subcycled(order) | Schedule::Synchronized(order) => order,
-        Schedule::AffineRk3 | Schedule::IntegratedRk3(_) => {
+        Schedule::Multirate | Schedule::AffineRk3 | Schedule::IntegratedRk3(_) => {
             assert_eq!(scheme, Timestepping::Rk3);
             ProlongOrder::Ppm
         }
@@ -61,6 +62,10 @@ fn energy_bands(scheme: Timestepping, steps: usize, schedule: Schedule) -> [Vec<
     let mut nonlinearity = 0.0_f64;
     for ii in 1..=steps {
         let fine_steps = match schedule {
+            Schedule::Multirate => {
+                largest_change = largest_change.max(synchronized::pair(&mut hier, dt));
+                2 * ii
+            }
             Schedule::Subcycled(_) => {
                 hier.step_root_with_dt(dt);
                 2 * ii
@@ -102,7 +107,7 @@ fn energy_bands(scheme: Timestepping, steps: usize, schedule: Schedule) -> [Vec<
         // midpoints to roundoff (below 1e-14 on the first step).
         assert!(nonlinearity > 1e-12, "PPM stayed affine: {nonlinearity}");
     }
-    if matches!(schedule, Schedule::IntegratedRk3(_)) {
+    if matches!(schedule, Schedule::Multirate | Schedule::IntegratedRk3(_)) {
         assert!(
             largest_change > 1e-12,
             "PPM correction stayed at roundoff: {largest_change}"
@@ -130,7 +135,32 @@ fn energy_bands(scheme: Timestepping, steps: usize, schedule: Schedule) -> [Vec<
     }
     assert_eq!(bands[0].len(), N * N - (N - 4).pow(2));
     assert_eq!(bands[1].len(), (N - 14).pow(2));
-    bands
+    let parent = &hier.levels[0];
+    let field = parent.state.fields.cons.nrg_field().unwrap();
+    let values = parent
+        .state
+        .geom
+        .interior
+        .iter()
+        .filter(|&p| !parent.coverage.as_ref().unwrap().contains(p))
+        .map(|p| *field.at(p))
+        .collect::<Vec<_>>();
+    assert_eq!(values.len(), N * N - (N / 2).pow(2));
+    let [interface, bulk] = bands;
+    [interface, bulk, values]
+}
+
+fn mean_difference(left: &[f64], right: &[f64]) -> f64 {
+    assert_eq!(left.len(), right.len());
+    assert!(!left.is_empty());
+    let mean = left
+        .iter()
+        .zip(right)
+        .map(|(a, b)| (a - b).abs())
+        .sum::<f64>()
+        / left.len() as f64;
+    assert!(mean.is_finite() && mean > 0.0);
+    mean
 }
 
 /// differences between successive halvings in the interface and bulk bands.
@@ -142,16 +172,7 @@ fn differences(scheme: Timestepping, schedule: Schedule, steps: &[usize]) -> [Ve
     std::array::from_fn(|band| {
         let errors: Vec<_> = runs
             .windows(2)
-            .map(|pair| {
-                let coarse = &pair[0][band];
-                let fine = &pair[1][band];
-                coarse
-                    .iter()
-                    .zip(fine)
-                    .map(|(a, b)| (a - b).abs())
-                    .sum::<f64>()
-                    / coarse.len() as f64
-            })
+            .map(|pair| mean_difference(&pair[0][band], &pair[1][band]))
             .collect();
         assert_eq!(errors.len(), steps.len() - 1);
         assert!(errors.iter().all(|d| d.is_finite() && *d > 0.0));
@@ -281,4 +302,37 @@ fn check_ppm_order(method: PpmIntegral) {
     let [boundary, bulk] = differences(Timestepping::Rk3, Schedule::IntegratedRk3(method), &steps);
     check_order(&boundary, 3.0);
     check_order(&bulk, 3.0);
+}
+
+#[test]
+fn paired_fine_steps_keep_third_order_at_the_interface() {
+    let scheme = Timestepping::Rk3;
+    let mut previous: Option<[Vec<f64>; 3]> = None;
+    let mut halving: [Vec<f64>; 3] = std::array::from_fn(|_| Vec::new());
+    let mut reference = [Vec::new(), Vec::new()];
+    for steps in [2, 4, 8, 16, 32, 64, 128, 256] {
+        let paired = energy_bands(scheme, steps, Schedule::Multirate);
+        if let Some(prior) = previous {
+            for band in 0..3 {
+                halving[band].push(mean_difference(&prior[band], &paired[band]));
+            }
+        }
+        if steps <= 32 {
+            // the fine interior follows the reference to roundoff.
+            // compare the fine boundary and the uncovered coarse grid.
+            let full = energy_bands(
+                scheme,
+                2 * steps,
+                Schedule::IntegratedRk3(PpmIntegral::Events),
+            );
+            for (errors, band) in reference.iter_mut().zip([0, 2]) {
+                errors.push(mean_difference(&paired[band], &full[band]));
+            }
+        }
+        previous = Some(paired);
+    }
+    println!("multirate halving {halving:?}, synchronized differences {reference:?}");
+    for errors in halving.iter().chain(&reference) {
+        check_order(errors, 3.0);
+    }
 }

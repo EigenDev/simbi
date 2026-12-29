@@ -25,9 +25,40 @@ mod quadrature;
 
 type Store = FieldStore<2, 3, HostMemory, f64>;
 
-/// both grids hold the same stage time. restriction supplies the covered
-/// parent values before prolongation supplies the next fine stencil.
+#[path = "multirate.rs"]
+mod multirate;
+
+pub(super) fn pair(hier: &mut Rel, dt: f64) -> f64 {
+    let mut fans = multirate::Coarse::default();
+    let mut largest = 0.0_f64;
+    assert_eq!(hier.levels[0].state.timestepping, Timestepping::Rk3);
+    for _ in 0..2 {
+        let change = advance(
+            hier,
+            0.5 * dt,
+            Schedule::IntegratedRk3(PpmIntegral::Events),
+            Some(&mut fans),
+        );
+        largest = largest.max(change);
+    }
+    fans.check();
+    hier.levels[0].state.dt = dt;
+    advance_state_clock(&mut hier.levels[0].state, dt);
+    largest
+}
+
 pub(super) fn step(hier: &mut Rel, dt: f64, schedule: Schedule) -> f64 {
+    advance(hier, dt, schedule, None)
+}
+
+/// both grids use the same stage increments. restriction supplies the covered
+/// parent values before prolongation supplies the next fine stencil.
+fn advance(
+    hier: &mut Rel,
+    dt: f64,
+    schedule: Schedule,
+    mut pair: Option<&mut multirate::Coarse>,
+) -> f64 {
     let scheme = hier.levels[0].state.timestepping;
     let plan = StepPlan::new(scheme.stages(), StageStorage::ReuseStepEntry);
     let before = totals(hier);
@@ -48,6 +79,7 @@ pub(super) fn step(hier: &mut Rel, dt: f64, schedule: Schedule) -> f64 {
                 _ => unreachable!(),
             }
         }
+        let mut parent_flux = pair.as_mut().map(|fans| fans.supply(hier, args.stage));
         let grids = &hier.levels;
         let stores = grids
             .iter()
@@ -56,21 +88,19 @@ pub(super) fn step(hier: &mut Rel, dt: f64, schedule: Schedule) -> f64 {
         let due: Vec<_> = grids
             .iter()
             .map(|grid| {
-                fold_stage_before_update(&grid.state, &grid.kernels, args, None, &mut |_| {})
+                fold_stage_before_update(
+                    &grid.state,
+                    &grid.kernels,
+                    args,
+                    parent_flux.take(),
+                    &mut |_| {},
+                )
             })
             .collect();
         let coverage = grids[0].coverage.as_ref().unwrap();
         if matches!(schedule, Schedule::AffineRk3 | Schedule::IntegratedRk3(_)) {
             for store in &stores {
-                let magnetic = store.fields.mhd.as_ref().unwrap();
-                for dd in 0..2 {
-                    for face in store.geom.interior.extend(dd, 0, 1).iter() {
-                        assert!(
-                            *magnetic.wave_speed_l[dd].at(face) > 0.0,
-                            "two-sided fan at {face:?}"
-                        );
-                    }
-                }
+                require_one_sided(store);
             }
         }
         checked_exchange(stores[0], stores[1], coverage);
@@ -119,10 +149,22 @@ pub(super) fn step(hier: &mut Rel, dt: f64, schedule: Schedule) -> f64 {
             );
         }
     }
-    for grid in &mut hier.levels {
+    for grid in hier.levels.iter_mut().skip(usize::from(pair.is_some())) {
         advance_state_clock(&mut grid.state, dt);
     }
     largest
+}
+
+fn require_one_sided(store: &Store) {
+    let magnetic = store.fields.mhd.as_ref().unwrap();
+    for dd in 0..2 {
+        for face in store.geom.interior.extend(dd, 0, 1).iter() {
+            assert!(
+                *magnetic.wave_speed_l[dd].at(face) > 0.0,
+                "two-sided fan at {face:?}"
+            );
+        }
+    }
 }
 
 /// a Cartesian interface face covers two fine faces along its tangent.
