@@ -8,6 +8,8 @@
 //   let mut plan = CoupledHierarchy::new(&mut hierarchy)?;
 //   plan.advance_to(stop)?;
 // =============================================================================
+mod worker;
+pub use worker::CoupledWorker;
 mod partition;
 mod subcycle;
 pub use partition::CoupledTiles;

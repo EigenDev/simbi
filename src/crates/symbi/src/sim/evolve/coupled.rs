@@ -9,6 +9,7 @@
 //   plan.advance_to(stop)?;
 // =============================================================================
 
+mod exchange;
 mod fan;
 mod forecast;
 mod geometry;
@@ -26,7 +27,7 @@ use crate::prelude::Solver;
 use crate::regimes::substrate_rmhd::RmhdSubstrateKernelSet;
 use crate::sim::state::*;
 use geometry::{Pair, Q};
-pub use hierarchy::{CoupledHierarchy, CoupledTiles};
+pub use hierarchy::{CoupledHierarchy, CoupledTiles, CoupledWorker};
 use symbi_geometry::Cartesian;
 use symbi_hydro::{eos::IdealGas, rmhd::Rmhd};
 use symbi_sim::stage::{

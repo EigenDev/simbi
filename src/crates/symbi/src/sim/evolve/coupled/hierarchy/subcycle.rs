@@ -9,6 +9,7 @@
 //   CoupledHierarchy::subcycled(&mut hierarchy)?.advance_to(stop)?;
 // =============================================================================
 use super::super::{
+    exchange::{Solves, Team},
     forecast::{Patch, Window},
     history::{self, Child, History, Rim},
 };
@@ -29,8 +30,25 @@ fn stage(ii: usize, dt: f64) -> StageArgs {
 enum Failure {
     Unavailable,
     Rejected,
+    Transport(symbi_xpu::XpuError),
     Clock,
     Cfl { level: usize, limit: f64, dt: f64 },
+}
+
+impl From<symbi_xpu::XpuError> for Failure {
+    fn from(e: symbi_xpu::XpuError) -> Self {
+        Self::Transport(e)
+    }
+}
+
+// every participant joins the verdict before entering another exchange.
+// a root-only worker contributes success to each absent level.
+fn agreed(team: &mut Team, local: Result<(), Failure>) -> Result<(), Failure> {
+    if team.all(local.is_ok())? {
+        Ok(())
+    } else {
+        local.and(Err(Failure::Rejected))
+    }
 }
 
 // the root agreement already covers every first local step. after
@@ -61,13 +79,24 @@ impl Composite {
         dt: f64,
         fallback: bool,
     ) -> symbi_xpu::Result<()> {
+        self.advance_interval(h, dt, fallback, &mut Team::Local)
+    }
+
+    pub(super) fn advance_interval(
+        &mut self,
+        h: &mut [Tree],
+        dt: f64,
+        fallback: bool,
+        team: &mut Team,
+    ) -> symbi_xpu::Result<()> {
         for w in &mut self.work {
             w.save_carry();
         }
         let mut repeated = false;
         let mut selected = IntervalPass::Primary;
         let mut failure = None;
-        let report = Tree::try_collective_interval(h, dt, |h, dt, pass| {
+        let distributed = team.distributed();
+        let mut run = |h: &mut [Tree], dt, pass| {
             if repeated {
                 for w in &mut self.work {
                     w.restore_carry();
@@ -76,16 +105,34 @@ impl Composite {
             repeated = true;
             selected = pass;
             let result = match pass {
-                IntervalPass::Primary => self.dyadic_interval(h, dt),
-                IntervalPass::Alternate => self.native_interval(h, dt),
+                IntervalPass::Primary => self.dyadic_interval(h, dt, team),
+                IntervalPass::Alternate => self.native_interval(h, dt, team),
             };
+            if let Err(Failure::Transport(e)) = result {
+                return Err(e);
+            }
             failure = result.err();
-            match failure {
+            Ok(match failure {
                 None => IntervalDecision::Complete,
                 Some(Failure::Unavailable) if fallback => IntervalDecision::Unavailable,
                 Some(_) => IntervalDecision::Reject,
+            })
+        };
+        let report = if distributed {
+            match Tree::try_worker_interval(h, dt, run) {
+                Ok(report) => report,
+                Err(e) => {
+                    for w in &mut self.work {
+                        w.restore_carry();
+                    }
+                    return Err(e);
+                }
             }
-        });
+        } else {
+            Tree::try_collective_interval(h, dt, |h, dt, pass| {
+                run(h, dt, pass).expect("local exchange")
+            })
+        };
         self.work[0].counts.retries += u64::from(report.rejected);
         match report.into_result() {
             Ok(_) => {
@@ -117,6 +164,7 @@ impl Composite {
                         "requires admissible two-sided histories on every level".into()
                     }
                     Some(Failure::Rejected) => "requires admissible stages on every level".into(),
+                    Some(Failure::Transport(e)) => return Err(e),
                     None => "root transaction halted".into(),
                 };
                 Err(refusal(&format!("{plan}: {cause}. {}", halt.detail())))
@@ -124,24 +172,25 @@ impl Composite {
         }
     }
 
-    fn dyadic_interval(&mut self, h: &mut [Tree], dt: f64) -> Result<(), Failure> {
+    fn dyadic_interval(&mut self, h: &mut [Tree], dt: f64, team: &mut Team) -> Result<(), Failure> {
         let patch = Patch {
             base: 0,
             dt,
             parent: None,
             buffers: &self.buffers,
         };
-        let stop = h[0].levels[0].state.time + dt;
-        patch.begin(h, &mut self.work, &self.boundaries)?;
-        patch.finish(h, &mut self.work, &self.boundaries, stop)?;
-        self.refresh(h);
+        let start = h[0].levels[0].state.time;
+        let stop = start + dt;
+        patch.begin(h, &mut self.work, &self.boundaries, team)?;
+        patch.finish(h, &mut self.work, &self.boundaries, start, stop, team)?;
+        self.refresh_team(h, team)?;
         Ok(())
     }
 
     // the candidate is in root units. each common step must respect
     // the local CFL at its own entry. anchor times to the root entry
     // so that the last step lands on the original interval endpoint.
-    fn native_interval(&mut self, h: &mut [Tree], dt: f64) -> Result<(), Failure> {
+    fn native_interval(&mut self, h: &mut [Tree], dt: f64, team: &mut Team) -> Result<(), Failure> {
         let start = h[0].levels[0].state.time;
         let count = 1_u64 << (self.work.len() - 1);
         let step = dt / count as f64;
@@ -150,9 +199,12 @@ impl Composite {
             if end <= h[0].levels[0].state.time {
                 return Err(Failure::Clock);
             }
+            let entry = h.iter().try_for_each(|tile| {
+                (0..tile.levels.len()).try_for_each(|ll| check_entry(tile, ll, step, ii > 1))
+            });
+            agreed(team, entry)?;
             for tile in &mut *h {
                 for ll in 0..tile.levels.len() {
-                    check_entry(tile, ll, step, ii > 1)?;
                     tile.level_step_begin(ll, step);
                 }
             }
@@ -166,9 +218,9 @@ impl Composite {
                 buffers: &self.buffers,
             };
             for ss in 0..3 {
-                patch.shared_stage(h, &mut self.work, &self.boundaries, Some(ss))?;
+                patch.shared_stage(h, &mut self.work, &self.boundaries, Some(ss), team)?;
                 for ll in (0..self.boundaries.len()).rev() {
-                    self.buffers[ll].restrict(h)?;
+                    self.buffers[ll].restrict(h, team)?;
                 }
             }
             for level in h.iter_mut().flat_map(|tile| &mut tile.levels) {
@@ -176,21 +228,21 @@ impl Composite {
                 level.state.time = end;
             }
         }
-        self.refresh(h);
+        self.refresh_team(h, team)?;
         Ok(())
     }
 }
 
 impl super::Buffer {
-    fn restrict(&self, tiles: &[Tree]) -> Result<(), Failure> {
+    fn restrict(&self, tiles: &[Tree], team: &mut Team) -> Result<(), Failure> {
         let ll = self.layout.level;
         for h in tiles {
             if h.levels.len() > ll + 1 {
                 h.sync_fine_to_coarse(ll);
             }
         }
-        self.layout.reconcile(tiles, false);
-        self.check(tiles)
+        self.layout.restrict_faces(tiles, false, team)?;
+        agreed(team, self.check(tiles))
     }
 
     fn check(&self, tiles: &[Tree]) -> Result<(), Failure> {
@@ -210,15 +262,25 @@ impl Patch<'_> {
         h: &mut [Tree],
         work: &mut [Workspace],
         seams: &[Interface],
+        team: &mut Team,
     ) -> Result<(), Failure> {
         let mut dt = self.dt;
-        for (ll, buf) in self.buffers.iter().enumerate().skip(self.base) {
-            for &ii in &buf.layout.active {
-                check_entry(&h[ii], ll, dt, self.base > 0)?;
-            }
-            dt *= 0.5;
-        }
-        self.shared_stage(h, work, seams, None)
+        let entry = self
+            .buffers
+            .iter()
+            .enumerate()
+            .skip(self.base)
+            .try_for_each(|(ll, buf)| {
+                let status = buf
+                    .layout
+                    .active
+                    .iter()
+                    .try_for_each(|&ii| check_entry(&h[ii], ll, dt, self.base > 0));
+                dt *= 0.5;
+                status
+            });
+        agreed(team, entry)?;
+        self.shared_stage(h, work, seams, None, team)
     }
 
     // at a shared left endpoint the levels own dyadic timesteps.
@@ -229,6 +291,7 @@ impl Patch<'_> {
         work: &mut [Workspace],
         seams: &[Interface],
         common: Option<usize>,
+        team: &mut Team,
     ) -> Result<(), Failure> {
         self.fill(0.);
         let mut due = Vec::new();
@@ -237,10 +300,9 @@ impl Patch<'_> {
             let buf = &self.buffers[ll];
             if ll > self.base {
                 let parent = &self.buffers[ll - 1];
-                parent.gather(h, &seams[ll - 1].footprint);
                 parent.prolong(buf);
             }
-            buf.scatter(h);
+            buf.exchange(h, team, seams.get(ll).map_or(&[][..], |s| &s.footprint))?;
             let args = stage(common.unwrap_or(0), dt);
             let mut updates = Vec::with_capacity(buf.layout.active.len());
             for &ii in &buf.layout.active {
@@ -264,13 +326,13 @@ impl Patch<'_> {
         for ll in (self.base..seams.len()).rev() {
             let parent = &self.buffers[ll].layout;
             let fine = &self.buffers[ll + 1].layout;
-            seams[ll].exchange(h, parent, fine);
+            seams[ll].share(h, parent, fine, team)?;
         }
         let mut clean = true;
         for ((buf, w), (args, updates)) in self.buffers[self.base..].iter().zip(work).zip(due) {
             let map = &buf.layout;
             if common.is_none() {
-                w.capture(args, map.dx, |c| map.at(h, c));
+                w.collect(args, map, h, team)?;
             }
             for (&ii, update) in map.active.iter().zip(updates) {
                 let l = &h[ii].levels[map.level];
@@ -280,7 +342,7 @@ impl Patch<'_> {
                     && l.kernels.recovery_status(&l.state) == 0;
             }
         }
-        clean.then_some(()).ok_or(Failure::Rejected)
+        team.all(clean)?.then_some(()).ok_or(Failure::Rejected)
     }
 
     fn finish(
@@ -288,7 +350,9 @@ impl Patch<'_> {
         h: &mut [Tree],
         work: &mut [Workspace],
         seams: &[Interface],
+        start: f64,
         stop: f64,
+        team: &mut Team,
     ) -> Result<History, Failure> {
         let ll = self.base;
         let buf = &self.buffers[ll];
@@ -297,7 +361,11 @@ impl Patch<'_> {
             .parent
             .map(|window| window.ghosts(work[0].mesh))
             .unwrap_or_default();
-        let prediction = self.predict(work, 1, &ghosts).ok_or(Failure::Unavailable)?;
+        let prediction = self.predict(work, 1, &ghosts, team)?;
+        if !team.all(prediction.is_some())? {
+            return Err(Failure::Unavailable);
+        }
+        let prediction = prediction.unwrap();
         let (w, finer) = work.split_first_mut().expect("active patch owns a level");
         let path = [&w.nodes[0][..], &prediction.mid[0], &prediction.end[0]];
         let spans = if finer.is_empty() {
@@ -315,23 +383,40 @@ impl Patch<'_> {
                     half: half_index,
                 }),
             };
-            let mid = h[map.active[0]].levels[ll].state.time + half;
+            let mid = start + half;
             if mid >= stop {
                 return Err(Failure::Clock);
             }
-            let first = Rim::take(child(0).finish(h, finer, seams, mid)?, &seams[ll]);
-            child(1).begin(h, finer, seams)?;
-            let second = Rim::take(child(1).finish(h, finer, seams, stop)?, &seams[ll]);
+            let first = Rim::take(
+                child(0).finish(h, finer, seams, start, mid, team)?,
+                &seams[ll],
+            );
+            child(1).begin(h, finer, seams, team)?;
+            let second = Rim::take(
+                child(1).finish(h, finer, seams, mid, stop, team)?,
+                &seams[ll],
+            );
             Some([first, second])
         };
         let prev = prediction.first[0].view(prediction.first.get(1));
         let child = spans.as_ref().map(|r| Child::Halves(r.each_ref()));
         let scale = self.dt / map.dx;
-        let history = history::build_history(path, w.mesh, &ghosts, Some(prev), child, scale)
-            .ok_or(Failure::Unavailable)?;
+        let history = history::build_history(
+            path,
+            w.mesh,
+            &ghosts,
+            Some(prev),
+            child,
+            scale,
+            Solves::on(map, team),
+        )?;
+        if !team.all(history.is_some())? {
+            return Err(Failure::Unavailable);
+        }
+        let history = history.unwrap();
         for (ss, time) in [(1, 1.), (2, 0.5)] {
             self.fill(time);
-            buf.scatter(h);
+            buf.exchange(h, team, &[])?;
             let args = stage(ss, self.dt);
             let due: Vec<_> = map
                 .active
@@ -342,9 +427,10 @@ impl Patch<'_> {
                 })
                 .collect();
             if ss == 1 {
-                w.capture(args, map.dx, |c| map.at(h, c));
+                w.collect(args, map, h, team)?;
             } else {
-                w.prepare(|c| map.at(h, c), history.with_child(child))
+                let w_resolved = w.resolve(map, h, team, history.with_child(child))?;
+                team.all(w_resolved)?
                     .then_some(())
                     .ok_or(Failure::Unavailable)?;
                 for &ii in &map.active {
@@ -365,12 +451,12 @@ impl Patch<'_> {
                     && !w.corrected
                     && l.kernels.recovery_status(&l.state) == 0;
             }
-            if !clean {
+            if !team.all(clean)? {
                 return Err(Failure::Rejected);
             }
         }
         if child.is_some() {
-            buf.restrict(h)?;
+            buf.restrict(h, team)?;
         }
         for &ii in &map.active {
             let s = &mut h[ii].levels[ll].state;

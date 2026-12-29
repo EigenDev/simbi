@@ -7,6 +7,7 @@
 // usage:
 //   cargo test -p symbi --test rmhd_coupled_rk3 refined::tiles
 // =============================================================================
+mod workers;
 use super::*;
 use symbi::sim::decomp::{LocalCopy, Partition, unflatten};
 use symbi::sim::evolve::CoupledTiles;
@@ -74,10 +75,34 @@ fn nested(case: Profile, cuts: [Vec<usize>; 2], depth: usize) -> (Vec<Tree>, Par
 }
 
 fn equal(tiles: &[Tree], reference: &Tree) {
+    for (level, count) in reference.levels.iter().zip(equal_owned(tiles, reference)) {
+        assert_eq!(count, level.state.geom.interior.iter().count());
+    }
+}
+
+fn equal_owned(tiles: &[Tree], reference: &Tree) -> Vec<usize> {
+    let mut counts = Vec::new();
     for (ll, level) in reference.levels.iter().enumerate() {
         let s = &level.state;
         let expected: std::collections::HashMap<_, _> =
             s.geom.interior.iter().zip(snapshot(s)).collect();
+        let recovered = |g: &Sim, c| {
+            let p = &g.fields.prim;
+            let m = g.fields.mhd.as_ref().unwrap();
+            [
+                p.rho.at(c),
+                p.pre_field().unwrap().at(c),
+                p.vel[0].at(c),
+                p.vel[1].at(c),
+                p.vel[2].at(c),
+                m.bcell[0].at(c),
+                m.bcell[1].at(c),
+            ]
+            .map(|v| {
+                assert!(v.is_finite());
+                v.to_bits()
+            })
+        };
         let mut seen = std::collections::HashSet::new();
         for h in tiles {
             let Some(l) = h.levels.get(ll) else {
@@ -88,6 +113,12 @@ fn equal(tiles: &[Tree], reference: &Tree) {
             let global = |c: [isize; 2]| std::array::from_fn(|dd| c[dd] + t.geom.index_offset[dd]);
             for (c, row) in t.geom.interior.iter().zip(snapshot(t)) {
                 assert!(seen.insert(global(c)));
+                assert_eq!(
+                    recovered(t, c),
+                    recovered(s, global(c)),
+                    "recovery at level {ll} cell {:?}",
+                    global(c)
+                );
                 assert_eq!(
                     row.map(f64::to_bits),
                     expected[&global(c)].map(f64::to_bits),
@@ -147,8 +178,9 @@ fn equal(tiles: &[Tree], reference: &Tree) {
                 }
             }
         }
-        assert_eq!(seen.len(), expected.len());
+        counts.push(seen.len());
     }
+    counts
 }
 
 #[test]

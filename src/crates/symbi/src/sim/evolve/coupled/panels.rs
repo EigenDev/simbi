@@ -136,18 +136,77 @@ impl<const W: usize> Trace<W> {
             left = samples[2];
             l = r;
         }
+        Some(Self::from_parts(base, parts, start, first, [0.; W]))
+    }
+    fn from_parts(
+        base: [f64; W],
+        parts: Vec<Piece<W>>,
+        start: [f64; W],
+        first: [f64; W],
+        add: [f64; W],
+    ) -> Self {
         // match both the final integral and the mean of the cumulative path.
         let a = std::array::from_fn(|ii| 6. * first[ii] - 2. * start[ii]);
         let b = std::array::from_fn(|ii| 3. * start[ii] - 6. * first[ii]);
-        Some(Self {
+        Self {
             parts,
             base,
             mean: std::array::from_fn(|ii| base[ii] + start[ii]),
             a,
             b,
-            add: [0.; W],
-        })
+            add,
+        }
     }
+
+    // successive right endpoints and nodal departures determine both
+    // prefix integrals. rebuild them in the original order on the reader.
+    pub(super) fn word_count(&self) -> usize {
+        2 * W + (1 + 3 * W) * self.parts.len()
+    }
+
+    pub(super) fn words(&self) -> impl Iterator<Item = u64> + '_ {
+        self.base
+            .iter()
+            .chain(&self.add)
+            .copied()
+            .chain(self.parts.iter().flat_map(|part| {
+                std::iter::once(part.r).chain(part.samples.as_flattened().iter().copied())
+            }))
+            .map(f64::to_bits)
+    }
+
+    pub(super) fn from_words(words: &[u64]) -> Option<Self> {
+        let data = words.get(2 * W..)?;
+        if data.is_empty() || data.len() % (1 + 3 * W) != 0 {
+            return None;
+        }
+        let read = |offset: usize| std::array::from_fn(|kk| f64::from_bits(words[offset + kk]));
+        let mut start = [0.; W];
+        let mut first = start;
+        let mut l = 0.;
+        let mut parts = Vec::with_capacity(data.len() / (1 + 3 * W));
+        for row in data.chunks_exact(1 + 3 * W) {
+            let r = f64::from_bits(row[0]);
+            if !(l < r && r <= 1.) {
+                return None;
+            }
+            let samples = std::array::from_fn(|ii| {
+                std::array::from_fn(|kk| f64::from_bits(row[1 + ii * W + kk]))
+            });
+            let part = Piece {
+                l,
+                r,
+                start,
+                first,
+                samples,
+            };
+            (start, first) = part.prefix(r);
+            parts.push(part);
+            l = r;
+        }
+        (l == 1.).then(|| Self::from_parts(read(0), parts, start, first, read(W)))
+    }
+
     pub(super) fn breaks(&self) -> impl Iterator<Item = f64> + '_ {
         self.parts.iter().skip(1).map(|part| part.l)
     }
@@ -182,6 +241,33 @@ pub(super) enum Time {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exchanged_trace_preserves_knots_values_and_prefixes() {
+        for open in [false, true] {
+            let mut trace = Trace::integrate(
+                &[0.125, 0.375, 0.625],
+                |t| Some([(t + 0.3).sin(), -0.7 * t * t]),
+                open,
+            )
+            .unwrap();
+            trace.add = [0.25, -0.5];
+            let words: Vec<_> = trace.words().collect();
+            assert_eq!(words.len(), trace.word_count());
+            assert!(Trace::<2>::from_words(&words[1..]).is_none());
+            let copy = Trace::from_words(&words).unwrap();
+            assert!(copy.breaks().eq(trace.breaks()));
+            for ii in 0..=32 {
+                let t = ii as f64 / 32.;
+                assert_eq!(copy.at(t).map(f64::to_bits), trace.at(t).map(f64::to_bits));
+                for time in [Time::Mid, Time::Full, Time::Error(t)] {
+                    assert_eq!(
+                        copy.get(time).map(f64::to_bits),
+                        trace.get(time).map(f64::to_bits)
+                    );
+                }
+            }
+        }
+    }
     #[test]
     fn roots_include_both_switches_and_exclude_tangencies() {
         let mut cuts = Vec::new();

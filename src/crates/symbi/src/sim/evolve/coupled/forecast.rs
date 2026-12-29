@@ -10,6 +10,7 @@
 // =============================================================================
 use super::{
     Tree, Workspace,
+    exchange::{Solves, Team},
     fan::Point,
     geometry::recover,
     ghost::Ghosts,
@@ -198,16 +199,27 @@ impl Patch<'_> {
     // synchronized stages supply their recovered Euler nodes directly.
     // an active subcycle projects the common entry slopes over its own
     // interval and restricts the scratch fields before recovery.
-    pub fn predict(self, work: &[Workspace], count: usize, ghosts: &Ghosts) -> Option<Prediction> {
+    pub fn predict(
+        self,
+        work: &[Workspace],
+        count: usize,
+        ghosts: &Ghosts,
+        team: &mut Team,
+    ) -> symbi_xpu::Result<Option<Prediction>> {
         let width = self.buffers.len() - self.base;
         let euler = if self.parent.is_some() || count < width {
-            Some(self.nodes(work, 1., width, |_, w| w)?)
+            let nodes = self.nodes(work, 1., width, |_, w| w);
+            if !team.all(nodes.is_some())? {
+                return Ok(None);
+            }
+            nodes
         } else {
             None
         };
         let level = |ii: usize| &work[ii];
         let end = |ii: usize| euler.as_ref().map_or(&level(ii).nodes[1], |rows| &rows[ii]);
-        let mut first = histories(width, |ii, child| {
+        let mut first = Vec::with_capacity(width);
+        for ii in (0..width).rev() {
             let w = level(ii);
             let parent;
             let ghost = if ii == 0 {
@@ -218,17 +230,35 @@ impl Patch<'_> {
                 &parent
             };
             let scale = self.dt / self.buffers[self.base + ii].layout.dx;
-            history::trial(&w.nodes[0], end(ii), w.mesh, scale, child, ghost)
-        })?;
+            let solves = Solves::on(&self.buffers[self.base + ii].layout, team);
+            let Some(h) = history::trial(
+                &w.nodes[0],
+                end(ii),
+                w.mesh,
+                scale,
+                first.last(),
+                ghost,
+                solves,
+            )?
+            else {
+                return Ok(None);
+            };
+            first.push(h);
+        }
+        first.reverse();
         let nodes = |t, time| {
             self.nodes(work, t, count, |ii, _| {
                 first[ii].view(first.get(ii + 1)).at(time)
             })
         };
-        let mid = nodes(0.5, Time::Mid)?;
-        let end = nodes(1., Time::Full)?;
+        let Some(mid) = nodes(0.5, Time::Mid) else {
+            return Ok(None);
+        };
+        let Some(end) = nodes(1., Time::Full) else {
+            return Ok(None);
+        };
         first.truncate(count + 1);
-        Some(Prediction { first, mid, end })
+        Ok(Some(Prediction { first, mid, end }))
     }
 }
 
@@ -236,19 +266,6 @@ pub(super) struct Prediction {
     pub first: Vec<History>,
     pub mid: Vec<Vec<Point>>,
     pub end: Vec<Vec<Point>>,
-}
-
-fn histories(
-    count: usize,
-    mut build: impl FnMut(usize, Option<&History>) -> Option<History>,
-) -> Option<Vec<History>> {
-    let mut levels = Vec::with_capacity(count);
-    for ll in (0..count).rev() {
-        let history = build(ll, levels.last())?;
-        levels.push(history);
-    }
-    levels.reverse();
-    Some(levels)
 }
 
 pub(super) fn forecast(
@@ -268,7 +285,9 @@ pub(super) fn forecast(
         mut first,
         mid,
         end,
-    } = patch.predict(work, work.len(), &Ghosts::default())?;
+    } = patch
+        .predict(work, work.len(), &Ghosts::default(), &mut Team::Local)
+        .expect("resident history")?;
     // consume provisional histories from the finest level inward. each
     // parent needs only the two histories of its immediate child.
     let mut trial_child = None;
@@ -293,7 +312,9 @@ pub(super) fn forecast(
             Some(prev.view(trial_child.as_ref())),
             child.as_ref().map(history::Child::Single),
             scale(ll),
-        )?;
+            Solves::Resident,
+        )
+        .expect("resident history")?;
         w.prepare(|c| (&h.levels[ll].state, c), history.view(child.as_ref()))
             .then_some(())?;
         trial_child = Some(prev);

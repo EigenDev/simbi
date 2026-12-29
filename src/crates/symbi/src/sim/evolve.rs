@@ -13,7 +13,7 @@
 // =============================================================================
 
 mod coupled;
-pub use coupled::{CoupledHierarchy, CoupledRk3, CoupledTiles, PredictionCounts};
+pub use coupled::{CoupledHierarchy, CoupledRk3, CoupledTiles, CoupledWorker, PredictionCounts};
 
 mod attempt;
 use attempt::{Ordinary, Stages, step};

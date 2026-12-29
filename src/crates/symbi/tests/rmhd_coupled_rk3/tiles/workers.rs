@@ -1,0 +1,427 @@
+// =============================================================================
+// workers.rs
+//
+// compare disjoint TCP workers with a single periodic hierarchy. inject a
+// late fine-stage failure and check both the halted and replayed endpoints.
+//
+// usage:
+//   cargo test -p symbi --test rmhd_coupled_rk3 tiles::workers
+// =============================================================================
+use super::*;
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+use symbi::sim::evolve::CoupledWorker;
+use symbi_fabric::rendezvous::{Identity, Rendezvous, connect};
+use symbi_fabric::{Digest, Element, Fabric, TcpLink, WorkerId};
+use symbi_fabric::{FabricError, Header, Kind, Link, OpKind, SessionId};
+
+const ROLE: &str = "SYMBI_COUPLED_RANK";
+const WAIT: Duration = Duration::from_secs(30);
+
+struct Children(Vec<Child>);
+impl Drop for Children {
+    fn drop(&mut self) {
+        for child in &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn launch(count: usize) {
+    let mut children = Children(Vec::new());
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    for rr in 0..count {
+        children.0.push(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(ROLE, rr.to_string())
+                .env("SYMBI_COUPLED_SIZE", count.to_string())
+                .env("SYMBI_COUPLED_ADDR", addr.to_string())
+                .env("RAYON_NUM_THREADS", "2")
+                .spawn()
+                .unwrap(),
+        );
+    }
+    let start = Instant::now();
+    for child in &mut children.0 {
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "worker {status}");
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(150),
+                "collective stalled"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+fn session(rank: usize, count: usize) -> (TcpLink, SessionId) {
+    let me = WorkerId(rank as u32);
+    let rv = Rendezvous {
+        me,
+        coordinator: std::env::var("SYMBI_COUPLED_ADDR")
+            .unwrap()
+            .parse()
+            .unwrap(),
+        announce: None,
+        bind: Some("127.0.0.1".parse().unwrap()),
+        advertise: None,
+        startup: WAIT,
+        identity: Identity {
+            credential: 1234,
+            build_id: "coupled".into(),
+            config_digest: Digest(1),
+            plan_digest: Digest(2),
+            placement_digest: Digest(3),
+            phase_table_digest: Digest(4),
+            ng: 5,
+            workers: count as u32,
+            block_credit: 1,
+            field_element: Element::F64,
+        },
+    };
+    connect(&rv, 65536).unwrap()
+}
+
+#[test]
+fn collective_intervals() {
+    let Ok(rank) = std::env::var(ROLE) else {
+        launch(3);
+        launch(2);
+        return;
+    };
+    let rank = rank.parse::<usize>().unwrap();
+    let size = std::env::var("SYMBI_COUPLED_SIZE")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (link, id) = session(rank, size);
+    let mut net = Fabric::new(
+        link,
+        WorkerId(rank as u32),
+        id,
+        size,
+        2,
+        &[],
+        vec![vec![0; 2]; size],
+    );
+    let dt = END / 16.;
+    for case in [Profile::Moving, Profile::Jet, Profile::Constant] {
+        let fallback = matches!(case, Profile::Jet);
+        let limited = matches!(case, Profile::Constant);
+        let (cuts, owners, depth) = if size == 3 {
+            ([vec![4, 9], vec![]], vec![0, 1, 2], 1)
+        } else if fallback {
+            ([vec![4, 9], vec![]], vec![1, 0, 1], 1)
+        } else {
+            ([vec![8], vec![8]], vec![1, 0, 0, 1], 2)
+        };
+        let (mut all, p) = nested(case, cuts, depth);
+        let limit = if limited {
+            all[2].levels[1].kernels.cfl_number = 0.01;
+            let value = all[2].root_cfl_dt();
+            assert!(value > 0. && all[0].root_cfl_dt() > 1.5 * value);
+            value
+        } else {
+            dt
+        };
+        let ids: Vec<_> = (0..all.len()).filter(|&ii| owners[ii] == rank).collect();
+        let mut held: Vec<_> = all
+            .into_iter()
+            .zip(owners)
+            .filter_map(|(h, rr)| (rr == rank).then_some(h))
+            .collect();
+        assert!(held.len() < p.n_tiles());
+        if size == 3 && rank == 0 {
+            assert_eq!(held[0].levels.len(), 1);
+        }
+        if fallback {
+            for tile in &mut held {
+                tile.levels[0].state.retry_guard.max_rejections = 0;
+            }
+        }
+        if limited {
+            if rank == 0 {
+                held[0].levels[0].state.retry_guard.max_rejections += 1;
+            }
+            let err = CoupledWorker::subcycled_with_fallback(&mut held, &ids, &p, &mut net, WAIT)
+                .err()
+                .expect("guard disagreement admitted");
+            assert!(err.detail.contains("step policy"), "{err}");
+            if rank == 0 {
+                held[0].levels[0].state.retry_guard.max_rejections -= 1;
+            }
+            let tamper = |h: &Tree, delta: f64| {
+                let s = &h.levels[0].state;
+                let face = &s.fields.mhd.as_ref().unwrap().bface[0];
+                let c = [s.geom.interior.spaces[0].hi, 1];
+                let x = *face.at(c);
+                face.set(c, delta);
+                x
+            };
+            let saved = (rank == 0).then(|| tamper(&held[0], 1e3));
+            let err = CoupledWorker::subcycled_with_fallback(&mut held, &ids, &p, &mut net, WAIT)
+                .err()
+                .expect("inconsistent face admitted");
+            assert!(err.detail.contains("shared magnetic face"), "{err}");
+            if let Some(value) = saved {
+                assert_eq!(tamper(&held[0], value), 1e3);
+            }
+        }
+        let mut plan =
+            CoupledWorker::subcycled_with_fallback(&mut held, &ids, &p, &mut net, WAIT).unwrap();
+        if fallback && size == 3 {
+            let state = &plan.states()[0].levels[0].state;
+            assert_eq!(
+                state
+                    .geom
+                    .interior
+                    .iter()
+                    .any(|c| *state.fields.prim.vel[0].at(c) > 0.7),
+                rank == 0
+            );
+        }
+        let mut reference = build(case, depth);
+        let initial = totals(&reference);
+        let mut local = CoupledHierarchy::subcycled_with_fallback(&mut reference).unwrap();
+        let compare = |plan: &CoupledWorker<'_, TcpLink>, h: &Tree| {
+            let counts = equal_owned(plan.states(), h);
+            assert!(counts[0] > 0);
+            for (ll, n) in counts.iter().enumerate() {
+                assert_eq!(
+                    *n,
+                    plan.states()
+                        .iter()
+                        .filter_map(|tile| tile.levels.get(ll))
+                        .map(|l| l.state.geom.interior.iter().count())
+                        .sum::<usize>()
+                );
+            }
+        };
+        compare(&plan, local.state());
+        if limited {
+            let err = plan
+                .advance_to(if rank == 0 { 0. } else { limit })
+                .unwrap_err();
+            assert!(err.detail.contains("common finite target"));
+            compare(&plan, local.state());
+            plan.advance_to(1.5 * limit).unwrap();
+            local.advance_to(limit).unwrap();
+            local.advance_to(1.5 * limit).unwrap();
+            assert_eq!(plan.counts().predicted, 2);
+            compare(&plan, local.state());
+            continue;
+        }
+        if !fallback {
+            plan.advance_to(dt).unwrap();
+            local.advance_to(dt).unwrap();
+            compare(&plan, local.state());
+        }
+        let forced = ids.iter().position(|&id| id == 2);
+        if let Some(ii) = forced {
+            let fine = &plan.states()[ii].levels[1].state;
+            let cell = fine.geom.interior.iter().next().unwrap();
+            if fallback {
+                *fine.workspace.troubled_once.lock().unwrap() = Some((1, 2, cell, false));
+            } else {
+                assert_eq!(fine.iteration, 2);
+                fine.workspace
+                    .unrecoverable_once
+                    .lock()
+                    .unwrap()
+                    .push((3, 2, cell, false));
+            }
+        }
+        let stop = if fallback { 2. * dt } else { 3. * dt };
+        if fallback {
+            let err = plan.advance_to(stop).unwrap_err();
+            assert!(err.detail.contains("synchronized fallback"), "{err}");
+            assert_eq!(
+                plan.counts(),
+                PredictionCounts {
+                    retries: 1,
+                    ..Default::default()
+                }
+            );
+            compare(&plan, local.state());
+        } else {
+            local.advance_to(2. * dt).unwrap();
+        }
+        plan.advance_to(stop).unwrap();
+        if let Some(ii) = forced {
+            let w = &plan.states()[ii].levels[1].state.workspace;
+            if fallback {
+                assert!(w.troubled_once.lock().unwrap().unwrap().3);
+            } else {
+                assert!(w.unrecoverable_once.lock().unwrap()[0].3);
+            }
+        }
+        local.advance_to(stop).unwrap();
+        assert_eq!(
+            plan.counts(),
+            PredictionCounts {
+                retries: 1,
+                ..local.counts()
+            }
+        );
+        compare(&plan, local.state());
+        check_steps(
+            local.state(),
+            initial,
+            stop,
+            if fallback { 2 } else { 3 },
+            if fallback { 1 } else { 2 },
+        );
+        // a marked, recoverable fine cell can pass the subsequent
+        // restriction check. its stage vote must still force a replay.
+        if !fallback && size == 3 {
+            if let Some(ii) = forced {
+                let fine = &plan.states()[ii].levels[1].state;
+                assert_eq!(fine.iteration, 6);
+                let cell = fine.geom.interior.iter().next().unwrap();
+                *fine.workspace.troubled_once.lock().unwrap() = Some((7, 2, cell, false));
+            }
+            plan.advance_to(5. * dt).unwrap();
+            if let Some(ii) = forced {
+                assert!(
+                    plan.states()[ii].levels[1]
+                        .state
+                        .workspace
+                        .troubled_once
+                        .lock()
+                        .unwrap()
+                        .unwrap()
+                        .3
+                );
+            }
+            assert_eq!(
+                plan.counts(),
+                PredictionCounts {
+                    predicted: 5,
+                    retries: 2,
+                    ..Default::default()
+                }
+            );
+            local.advance_to(4. * dt).unwrap();
+            local.advance_to(5. * dt).unwrap();
+            compare(&plan, local.state());
+            check_steps(local.state(), initial, 5. * dt, 5, 2);
+        }
+    }
+    net.finish(WAIT).unwrap();
+}
+
+// interrupt the first affirmative failure vote on the noncoordinator.
+// the fine owner has reached the second fine corrector at this vote.
+struct Interrupted(TcpLink);
+impl Link for Interrupted {
+    fn send(
+        &self,
+        from: WorkerId,
+        to: WorkerId,
+        header: Header,
+        payload: &[u8],
+    ) -> Result<(), FabricError> {
+        if header.kind == Kind::Contribute
+            && payload.first() == Some(&(OpKind::Any as u8))
+            && payload[1..] == 1u64.to_le_bytes()
+        {
+            return Err(FabricError::protocol(to, "interrupted rejection vote"));
+        }
+        self.0.send(from, to, header, payload)
+    }
+    fn poll(
+        &self,
+        me: WorkerId,
+        payload: &mut Vec<u8>,
+    ) -> Result<Option<(WorkerId, Header)>, FabricError> {
+        self.0.poll(me, payload)
+    }
+    fn ready(&self, to: WorkerId) -> bool {
+        self.0.ready(to)
+    }
+    fn ready_for(&self, to: WorkerId, len: usize) -> bool {
+        self.0.ready_for(to, len)
+    }
+    fn drive(&self, me: WorkerId) -> Result<(), FabricError> {
+        self.0.drive(me)
+    }
+    fn max_payload(&self) -> usize {
+        self.0.max_payload()
+    }
+    fn outbound_pending(&self) -> bool {
+        self.0.outbound_pending()
+    }
+    fn flush_writes(&self) -> Result<(), FabricError> {
+        self.0.flush_writes()
+    }
+    fn bytes_moved(&self) -> u64 {
+        self.0.bytes_moved()
+    }
+}
+
+#[test]
+fn interrupted_vote_restores_both_workers() {
+    let Ok(rank) = std::env::var(ROLE) else {
+        return launch(2);
+    };
+    let rank = rank.parse::<usize>().unwrap();
+    let (link, id) = session(rank, 2);
+    let mut net = Fabric::new(
+        Interrupted(link),
+        WorkerId(rank as u32),
+        id,
+        2,
+        2,
+        &[],
+        vec![vec![0; 2]; 2],
+    );
+    let (mut all, p) = pieces(Profile::Moving, [vec![8], vec![]]);
+    let mut resident = [all.remove(rank)];
+    drop(all);
+    let mut plan =
+        CoupledWorker::subcycled_with_fallback(&mut resident, &[rank], &p, &mut net, WAIT).unwrap();
+    if rank == 1 {
+        let fine = &plan.states()[0].levels[1].state;
+        let cell = fine.geom.interior.iter().next().unwrap();
+        fine.workspace
+            .unrecoverable_once
+            .lock()
+            .unwrap()
+            .push((1, 2, cell, false));
+    }
+    let err = plan.advance_to(END / 8.).unwrap_err();
+    assert!(err.detail.contains("interrupted rejection vote"), "{err}");
+    if rank == 1 {
+        assert!(
+            plan.states()[0].levels[1]
+                .state
+                .workspace
+                .unrecoverable_once
+                .lock()
+                .unwrap()[0]
+                .3
+        );
+    }
+    assert_eq!(plan.counts(), PredictionCounts::default());
+    let reference = build(Profile::Moving, 1);
+    let counts = equal_owned(plan.states(), &reference);
+    assert!(counts.into_iter().all(|n| n > 0));
+    assert!(
+        plan.advance_to(END / 8.)
+            .unwrap_err()
+            .detail
+            .contains("exchange ended")
+    );
+}

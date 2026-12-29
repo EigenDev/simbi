@@ -1,13 +1,14 @@
 // =============================================================================
 // partition.rs
 //
-// a shared-memory plan for periodic Cartesian hierarchies. each physical
+// a tile plan for periodic Cartesian hierarchies. each physical
 // level has one predictor and a set of independently allocated tile states.
 // a cut may coincide with the boundary of the refined rectangle.
 //
 // usage:
 //   let mut plan = CoupledTiles::subcycled_with_fallback(tiles, &partition)?;
 // =============================================================================
+use super::super::exchange::Team;
 use super::{
     Buffer, Composite, Interface, Layout, PredictionCounts, Schedule, Tree, Workspace,
     local_timestep, refusal, validate,
@@ -19,9 +20,13 @@ use symbi_sim::substrate_seam::KernelSet;
 impl Composite {
     pub(super) fn bind(tiles: &[Tree]) -> symbi_xpu::Result<Self> {
         let depth = tiles.iter().map(|h| h.levels.len()).max().unwrap();
-        let mut layouts = (0..depth)
+        let layouts = (0..depth)
             .map(|ll| Layout::bind(tiles, ll))
             .collect::<symbi_xpu::Result<Vec<_>>>()?;
+        Self::from_layouts(layouts)
+    }
+    pub(super) fn from_layouts(mut layouts: Vec<Layout>) -> symbi_xpu::Result<Self> {
+        let depth = layouts.len();
         let mut boundaries = Vec::new();
         for ll in 1..depth {
             let mut spaces = layouts[ll].cells.spaces.clone();
@@ -52,16 +57,96 @@ impl Composite {
         })
     }
 
-    pub(super) fn refresh(&self, tiles: &[Tree]) {
+    pub(super) fn prime(&self, tiles: &[Tree], team: &mut Team) -> symbi_xpu::Result<()> {
+        for b in &self.buffers {
+            b.layout.verify(tiles, team)?;
+        }
+        for h in tiles {
+            h.prime_magnetic_faces();
+        }
+        for buf in self.buffers.iter().rev() {
+            buf.layout.restrict_faces(tiles, true, team)?;
+        }
+        let mut valid = true;
+        for level in tiles.iter().flat_map(|h| &h.levels) {
+            level.kernels.c2p(&level.state);
+            valid &= level.kernels.recovery_status(&level.state) == 0;
+        }
+        if !team.all(valid)? {
+            return Err(refusal("requires recoverable tile seeds"));
+        }
+        self.refresh_team(tiles, team)
+    }
+
+    pub(super) fn advance_tiles(
+        &mut self,
+        tiles: &mut [Tree],
+        stop: f64,
+        team: &mut Team,
+    ) -> symbi_xpu::Result<()> {
+        while tiles[0].levels[0].state.time < stop {
+            let root = &tiles[0].levels[0].state;
+            let limits = tiles
+                .iter()
+                .flat_map(|h| h.level_cfl_candidates().into_iter().map(|(_, dt)| dt));
+            let local = local_timestep(limits, root.max_dt, stop - root.time);
+            if !team.all(local.is_ok())? {
+                return Err(match local {
+                    Err(bad) => refusal(&format!("invalid tile timestep {}", bad.value)),
+                    Ok(_) => refusal("invalid timestep on peer"),
+                });
+            }
+            let mut dt = local.unwrap().dt;
+            if let Team::Workers(net) = team {
+                dt = f64::from_bits(net.reduce(symbi_fabric::OpKind::Min, dt.to_bits())?);
+            }
+            if let Err(e) = self.advance_interval(tiles, dt, true, team) {
+                if !team.failed() {
+                    self.refresh_team(tiles, team)?;
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn refresh_team(&self, tiles: &[Tree], team: &mut Team) -> symbi_xpu::Result<()> {
         for (ll, buf) in self.buffers.iter().enumerate() {
             if ll > 0 {
-                let parent = &self.buffers[ll - 1];
-                parent.gather(tiles, &self.boundaries[ll - 1].footprint);
-                parent.prolong(buf);
+                self.buffers[ll - 1].prolong(buf);
             }
-            buf.scatter(tiles);
+            let footprint = self.boundaries.get(ll).map_or(&[][..], |b| &b.footprint);
+            buf.exchange(tiles, team, footprint)?;
         }
+        Ok(())
     }
+}
+
+pub(super) const DEPTH: usize = 3;
+pub(super) fn validate_tile(
+    h: &Tree,
+    id: usize,
+    partition: &Partition<2>,
+) -> symbi_xpu::Result<()> {
+    let counts = partition.counts();
+    let schedule = Schedule::SubcycledWithFallback;
+    validate(h, schedule, counts)?;
+    let root = &h.levels[0].state;
+    let ext = partition.tile_extents(unflatten(id, counts));
+    if h.levels.len() > DEPTH
+        || root.geom.index_offset != ext.map(|(lo, _)| lo as isize)
+        || root.geom.interior.shape() != ext.map(|(_, len)| len)
+        || root.geom.interior.spaces.iter().any(|a| a.lo != 0)
+        || h.levels.iter().enumerate().any(|(ll, l)| {
+            l.state.geom.index_offset != root.geom.index_offset.map(|x| x * (1 << ll))
+                || l.state.geom.x_lo != root.geom.x_lo
+                || (h.levels.len() > 1 && schedule.iterations(h, ll) != Some(l.state.iteration))
+        })
+    {
+        return Err(refusal(
+            "requires aligned tiles with common clocks and at most three levels",
+        ));
+    }
+    Ok(())
 }
 
 /// nested Cartesian CPU RMHD, with periodic tile exchange across
@@ -80,14 +165,13 @@ impl<'a> CoupledTiles<'a> {
         tiles: &'a mut [Tree],
         partition: &Partition<2>,
     ) -> symbi_xpu::Result<Self> {
-        let counts = partition.counts();
         if tiles.len() < 2 || tiles.len() != partition.n_tiles() {
             return Err(refusal(
                 "requires one hierarchy per tile of a split partition",
             ));
         }
-        for h in &*tiles {
-            validate(h, Schedule::SubcycledWithFallback, counts)?;
+        for (id, h) in tiles.iter().enumerate() {
+            validate_tile(h, id, partition)?;
         }
         let reference = tiles
             .iter()
@@ -95,14 +179,9 @@ impl<'a> CoupledTiles<'a> {
             .filter(|h| h.levels.len() > 1)
             .ok_or_else(|| refusal("requires a refined tile"))?;
         let root = &reference.levels[0].state;
-        for (ii, h) in tiles.iter().enumerate() {
+        for h in &*tiles {
             let s = &h.levels[0].state;
-            let ext = partition.tile_extents(unflatten(ii, counts));
-            if h.levels.len() > 3
-                || s.geom.index_offset != ext.map(|(lo, _)| lo as isize)
-                || s.geom.interior.shape() != ext.map(|(_, len)| len)
-                || s.geom.interior.spaces.iter().any(|a| a.lo != 0)
-                || s.geom.x_lo != root.geom.x_lo
+            if s.geom.x_lo != root.geom.x_lo
                 || s.geom.dx != root.geom.dx
                 || s.time != root.time
                 || s.retry_guard != root.retry_guard
@@ -111,8 +190,6 @@ impl<'a> CoupledTiles<'a> {
                 || h.levels.iter().enumerate().any(|(ll, l)| {
                     Schedule::SubcycledWithFallback.iterations(reference, ll)
                         != Some(l.state.iteration)
-                        || l.state.geom.index_offset != s.geom.index_offset.map(|x| x * (1 << ll))
-                        || l.state.geom.x_lo != root.geom.x_lo
                 })
             {
                 return Err(refusal(
@@ -121,24 +198,7 @@ impl<'a> CoupledTiles<'a> {
             }
         }
         let stages = Composite::bind(tiles)?;
-        for b in &stages.buffers {
-            b.layout.check_faces(tiles)?;
-        }
-        for h in &*tiles {
-            h.prime_magnetic_faces();
-        }
-        for buf in stages.buffers.iter().rev() {
-            buf.layout.reconcile(tiles, true);
-        }
-        for h in &*tiles {
-            for l in &h.levels {
-                l.kernels.c2p(&l.state);
-                if l.kernels.recovery_status(&l.state) != 0 {
-                    return Err(refusal("requires recoverable tile seeds"));
-                }
-            }
-        }
-        stages.refresh(tiles);
+        stages.prime(tiles, &mut Team::Local)?;
         Ok(Self { tiles, stages })
     }
 
@@ -155,20 +215,7 @@ impl<'a> CoupledTiles<'a> {
                 "requires a finite target at or after the current time",
             ));
         }
-        while self.tiles[0].levels[0].state.time < stop {
-            let root = &self.tiles[0].levels[0].state;
-            let limits = self
-                .tiles
-                .iter()
-                .flat_map(|h| h.level_cfl_candidates().into_iter().map(|(_, dt)| dt));
-            let dt = local_timestep(limits, root.max_dt, stop - root.time)
-                .map_err(|bad| refusal(&format!("invalid tile timestep {}", bad.value)))?
-                .dt;
-            if let Err(e) = self.stages.subcycle(self.tiles, dt, true) {
-                self.stages.refresh(self.tiles);
-                return Err(e);
-            }
-        }
-        Ok(())
+        self.stages
+            .advance_tiles(self.tiles, stop, &mut Team::Local)
     }
 }

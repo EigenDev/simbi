@@ -6,11 +6,11 @@
 mod seam;
 pub(super) use seam::{Child, Rim};
 
+use super::exchange::Solves;
 use super::fan::{Fan, Path, Point, read, solve};
 use super::geometry::{Pair, Q, U, recover, tangent};
 use super::mesh::Mesh;
 use super::panels::{Time, Trace, interpolate, sorted};
-use rayon::prelude::*;
 use symbi_discretize::constrained_transport::{continuous_contact_emf, lab_density};
 
 // one circulation and four oriented contributions to face work. integrate
@@ -203,76 +203,77 @@ pub(super) fn build_history(
     prev: Option<View<'_>>,
     child: Option<Child<'_>>,
     scale: f64,
-) -> Option<History> {
+    mut solves: Solves,
+) -> symbi_xpu::Result<Option<History>> {
     // an indexed collection preserves lattice order. each solve owns its
     // knots and quadrature. the edge pass reads completed face traces.
-    let faces = (0..2 * mesh.size)
-        .into_par_iter()
-        .map(|ii| {
-            let dd = ii / (mesh.size);
-            if !mesh.face(ii, true) {
-                return Some(None);
-            }
-            let path = Path(
-                nodes.map(|row| read(row, ii, mesh)),
-                [-2, -1, 0, 1].map(|jump| ghosts.get(mesh.neighbor(ii, dd, jump))),
-            );
-            let mut cuts = path.partitions(dd);
-            if prev.is_none() {
-                cuts.push(0.5);
-                sorted(&mut cuts);
-            }
-            let mut tr = Trace::integrate(
-                &cuts,
-                |t| {
-                    let (q, w) = path.sample(t, dd).interface(dd);
-                    solve(dd, q, w)
-                },
-                false,
-            )?;
-            if let Some(h) = prev {
-                tr.add = path.adjust(dd, &cuts, |jj, t| {
-                    let k = mesh.neighbor(ii, dd, jj as isize - 2);
-                    h.residual(k, t, scale, nodes[1][k].q)
-                })?;
-            }
-            Some(Some(tr))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let edges = (0..mesh.size)
-        .into_par_iter()
-        .map(|ii| {
-            if !mesh.corner(ii) {
-                return Some(None);
-            }
-            let ids = mesh.at_edge(ii);
-            let shared = child.and_then(|h| h.corner(mesh.cell(ii)));
-            let mut cuts = Vec::new();
-            for jj in ids {
-                cuts.extend(faces[jj].as_ref().unwrap().breaks());
-            }
-            if let Some(e) = shared {
-                e.cuts(&mut cuts);
-            }
+    let Some(faces) = solves.integrate(2 * mesh.size, |ii| {
+        let dd = ii / (mesh.size);
+        if !mesh.face(ii, true) {
+            return Some(None);
+        }
+        let path = Path(
+            nodes.map(|row| read(row, ii, mesh)),
+            [-2, -1, 0, 1].map(|jump| ghosts.get(mesh.neighbor(ii, dd, jump))),
+        );
+        let mut cuts = path.partitions(dd);
+        if prev.is_none() {
+            cuts.push(0.5);
             sorted(&mut cuts);
-            let cells = mesh
-                .adj(ii)
-                .map(|jj| (nodes.map(|r| r[jj].q), ghosts.get(jj)));
-            let tr = Trace::integrate(
-                &cuts,
-                |t| {
-                    corner(
-                        cells.map(|(p, g)| g.map_or_else(|| interpolate(p, t), |g| g.sample(t))),
-                        ids.map(|jj| faces[jj].as_ref().unwrap().at(t)),
-                        shared.map(|e| e.sample(t)),
-                    )
-                },
-                true,
-            )?;
-            Some(Some(tr))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(History { mesh, faces, edges })
+        }
+        let mut tr = Trace::integrate(
+            &cuts,
+            |t| {
+                let (q, w) = path.sample(t, dd).interface(dd);
+                solve(dd, q, w)
+            },
+            false,
+        )?;
+        if let Some(h) = prev {
+            tr.add = path.adjust(dd, &cuts, |jj, t| {
+                let k = mesh.neighbor(ii, dd, jj as isize - 2);
+                h.residual(k, t, scale, nodes[1][k].q)
+            })?;
+        }
+        Some(Some(tr))
+    })?
+    else {
+        return Ok(None);
+    };
+    let Some(edges) = solves.integrate(mesh.size, |ii| {
+        if !mesh.corner(ii) {
+            return Some(None);
+        }
+        let ids = mesh.at_edge(ii);
+        let shared = child.and_then(|h| h.corner(mesh.cell(ii)));
+        let mut cuts = Vec::new();
+        for jj in ids {
+            cuts.extend(faces[jj].as_ref().unwrap().breaks());
+        }
+        if let Some(e) = shared {
+            e.cuts(&mut cuts);
+        }
+        sorted(&mut cuts);
+        let cells = mesh
+            .adj(ii)
+            .map(|jj| (nodes.map(|r| r[jj].q), ghosts.get(jj)));
+        let tr = Trace::integrate(
+            &cuts,
+            |t| {
+                corner(
+                    cells.map(|(p, g)| g.map_or_else(|| interpolate(p, t), |g| g.sample(t))),
+                    ids.map(|jj| faces[jj].as_ref().unwrap().at(t)),
+                    shared.map(|e| e.sample(t)),
+                )
+            },
+            true,
+        )?;
+        Some(Some(tr))
+    })?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(History { mesh, faces, edges }))
 }
 
 // the entry and Euler states give an affine trial path in physical time.
@@ -285,7 +286,16 @@ pub(super) fn predict(
     mesh: Mesh,
     scale: f64,
 ) -> Option<History> {
-    let first = trial(nodes, euler, mesh, scale, None, &Default::default())?;
+    let first = trial(
+        nodes,
+        euler,
+        mesh,
+        scale,
+        None,
+        &Default::default(),
+        Solves::Resident,
+    )
+    .expect("resident history")?;
     let view = first.view(None);
     let mid = points(view.at(Time::Mid), start, scale)?;
     let end = points(view, start, scale)?;
@@ -296,7 +306,9 @@ pub(super) fn predict(
         Some(view),
         None,
         scale,
+        Solves::Resident,
     )
+    .expect("resident history")
 }
 pub(super) fn trial(
     nodes: &[Point],
@@ -305,7 +317,8 @@ pub(super) fn trial(
     scale: f64,
     child: Option<&History>,
     ghosts: &super::ghost::Ghosts,
-) -> Option<History> {
+    solves: Solves,
+) -> symbi_xpu::Result<Option<History>> {
     let mid: Vec<_> = nodes
         .iter()
         .zip(euler)
@@ -326,5 +339,6 @@ pub(super) fn trial(
         None,
         child.map(Child::Single),
         scale,
+        solves,
     )
 }

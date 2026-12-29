@@ -8,11 +8,13 @@
 //   call transfer after the EMF phase, then accumulate after the gas update.
 // =============================================================================
 use super::{
-    PredictionCounts, StageArgs, Store,
+    PredictionCounts, StageArgs, Store, Tree,
+    exchange::Team,
     fan::Point,
     geometry::{Q, U},
     history::{View, predict},
     mesh::Mesh,
+    tiles::Layout,
 };
 
 fn stored(s: &Store, c: [isize; 2], ii: usize, mesh: Mesh) -> Q {
@@ -86,6 +88,35 @@ pub(super) fn set_flux(s: &Store, dd: usize, c: [isize; 2], v: U) {
     s.fields.mhd.as_ref().unwrap().bflux[dd][2].set(c, v[5]);
 }
 
+// one canonical sample contains the entry, the recovered node, the
+// corner EMF and both six-component face transfers in axis order.
+type Sample = [f64; 35];
+fn sample(s: &Store, c: [isize; 2], ii: usize, mesh: Mesh, entry: bool) -> Sample {
+    let mut row = [0.; 35];
+    if entry {
+        row[..8].copy_from_slice(&stored(s, c, ii, mesh));
+    }
+    let p = input(s, c, ii, mesh);
+    row[8..16].copy_from_slice(&p.q);
+    row[16..18].copy_from_slice(&p.b);
+    row[18..22].copy_from_slice(p.w.as_flattened());
+    if mesh.corner(ii) {
+        row[22] = *s.fields.mhd.as_ref().unwrap().efield[0].at(c);
+    }
+    for dd in 0..2 {
+        if mesh.face(ii + dd * mesh.size, false) {
+            row[23 + dd * 6..29 + dd * 6].copy_from_slice(&flux(s, dd, c));
+        }
+    }
+    row
+}
+
+fn induction(s: &Store, c: [isize; 2], dd: usize) -> [f64; 2] {
+    let m = s.fields.mhd.as_ref().unwrap();
+    let p = m.poynting.as_ref().unwrap();
+    [*m.bflux[dd][1 - dd].at(c), *p.face_mag[dd][1 - dd].at(c)]
+}
+
 pub(super) struct Workspace {
     pub(super) mesh: Mesh,
     pub(super) start: Vec<Q>,
@@ -147,12 +178,36 @@ impl Workspace {
         at: impl Fn([isize; 2]) -> (&'a Store, [isize; 2]),
     ) {
         let mesh = self.mesh;
+        self.read_samples(args, dx, |ii| {
+            let (s, c) = at(mesh.cell(ii));
+            sample(s, c, ii, mesh, args.stage == 0)
+        });
+    }
+
+    pub(super) fn collect(
+        &mut self,
+        args: StageArgs,
+        map: &Layout,
+        tiles: &[Tree],
+        team: &mut Team,
+    ) -> symbi_xpu::Result<()> {
+        if !team.distributed() {
+            self.capture(args, map.dx, |c| map.at(tiles, c));
+            return Ok(());
+        }
+        let mesh = self.mesh;
+        let rows = team.rows(mesh.size, |ii| {
+            let (s, c) = map.local(tiles, mesh.cell(ii))?;
+            Some(sample(s, c, ii, mesh, args.stage == 0))
+        })?;
+        self.read_samples(args, map.dx, |ii| rows[ii]);
+        Ok(())
+    }
+
+    fn read_samples(&mut self, args: StageArgs, dx: f64, read: impl Fn(usize) -> Sample) {
+        let mesh = self.mesh;
         if args.stage == 0 {
             self.start.clear();
-            self.start.extend((0..mesh.size).map(|ii| {
-                let (s, c) = at(mesh.cell(ii));
-                stored(s, c, ii, mesh)
-            }));
             self.corrected = false;
         }
         if self.corrected {
@@ -161,26 +216,27 @@ impl Workspace {
         debug_assert!(args.stage < 2);
         let points = &mut self.nodes[args.stage];
         points.clear();
-        points.extend((0..mesh.size).map(|ii| {
-            let (s, c) = at(mesh.cell(ii));
-            input(s, c, ii, mesh)
-        }));
-
         let join = |x: f64, y: f64| if args.stage == 0 { y } else { 0.25 * (x + y) };
-        for (ii, e) in self.edges.iter_mut().enumerate() {
-            if !mesh.corner(ii) {
-                continue;
+        for ii in 0..mesh.size {
+            let row = read(ii);
+            if args.stage == 0 {
+                self.start.push(row[..8].try_into().unwrap());
             }
-            let (s, c) = at(mesh.cell(ii));
-            *e = join(*e, *s.fields.mhd.as_ref().unwrap().efield[0].at(c));
-        }
-        for (ii, f) in self.faces.iter_mut().enumerate() {
-            if !mesh.face(ii, false) {
-                continue;
+            points.push(Point {
+                q: row[8..16].try_into().unwrap(),
+                b: [row[16], row[17]],
+                w: [[row[18], row[19]], [row[20], row[21]]],
+            });
+            if mesh.corner(ii) {
+                self.edges[ii] = join(self.edges[ii], row[22]);
             }
-            let (s, c) = at(mesh.cell(ii));
-            let a = flux(s, ii / mesh.size, c);
-            *f = std::array::from_fn(|jj| join(f[jj], a[jj]));
+            for dd in 0..2 {
+                let id = ii + dd * mesh.size;
+                if mesh.face(id, false) {
+                    let f = &mut self.faces[id];
+                    *f = std::array::from_fn(|kk| join(f[kk], row[23 + 6 * dd + kk]));
+                }
+            }
         }
         // retain the first two conservative increments before the
         // forecast replaces the face scratch in the last stage.
@@ -212,6 +268,36 @@ impl Workspace {
         mean: View<'_>,
     ) -> bool {
         let mesh = self.mesh;
+        self.correct(mean, |ii, dd| {
+            let (s, c) = at(mesh.cell(ii));
+            induction(s, c, dd)
+        })
+    }
+
+    pub(super) fn resolve(
+        &mut self,
+        map: &Layout,
+        tiles: &[Tree],
+        team: &mut Team,
+        mean: View<'_>,
+    ) -> symbi_xpu::Result<bool> {
+        if !team.distributed() {
+            return Ok(self.prepare(|c| map.at(tiles, c), mean));
+        }
+        let mesh = self.mesh;
+        let rows = team.rows(2 * mesh.size, |ii| {
+            let (s, c) = map.local(tiles, mesh.cell(ii))?;
+            Some(if mesh.face(ii, false) {
+                induction(s, c, ii / mesh.size)
+            } else {
+                [0.; 2]
+            })
+        })?;
+        Ok(self.correct(mean, |ii, dd| rows[ii + dd * mesh.size]))
+    }
+
+    fn correct(&mut self, mean: View<'_>, read: impl Fn(usize, usize) -> [f64; 2]) -> bool {
+        let mesh = self.mesh;
 
         for (ii, edge) in self.edges.iter_mut().enumerate() {
             if !mesh.corner(ii) {
@@ -229,9 +315,7 @@ impl Workspace {
             }
             let dd = ii / mesh.size;
             let jj = ii % mesh.size;
-            let (s, c) = at(mesh.cell(jj));
-            let m = s.fields.mhd.as_ref().unwrap();
-            let p = m.poynting.as_ref().unwrap();
+            let [flux, resolved] = read(jj, dd);
             let avg = mean.flux(ii);
             *f = std::array::from_fn(|kk| 1.5 * avg[kk] - f[kk]);
             // the intercept includes the covariance of EMF and resolved
@@ -239,7 +323,7 @@ impl Workspace {
             // in mean EMF times the standing face's resolved field.
             let emf = 0.5 * (self.edges[jj] + self.edges[mesh.above(jj, 1 - dd)]);
             let oriented = if dd == 0 { -emf } else { emf };
-            let change = (oriented - m.bflux[dd][1 - dd].at(c)) * p.face_mag[dd][1 - dd].at(c);
+            let change = (oriented - flux) * resolved;
             self.intercept[ii] = f[1] - change;
             f[1] = self.intercept[ii] + change;
             if !f.iter().all(|x| x.is_finite()) {
