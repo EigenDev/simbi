@@ -636,7 +636,13 @@ where
         if self.transfers_energy(sim) {
             inputs.push(own(FieldSet::RIEMANN_FACE, Version::After(PhaseKind::Flux)));
         }
-        if self.edge_ct_method() == CtMethod::Uct {
+        let continuous = crate::regimes::mhd_substrate::continuous_contact::<D>(
+            self.solver,
+            Self::kernel_prefix(),
+            &spacetime_slug(crate::regimes::mhd_substrate::transport_metric(&sim.geom)),
+            mhd_geom_suffix(sim.geom.coords, &sim.geom.axes),
+        );
+        if self.edge_ct_method() == CtMethod::Uct || continuous {
             inputs.push(own(FieldSet::WAVE_SPEEDS, Version::After(PhaseKind::WaveSpeeds)));
         }
         Some(inputs)

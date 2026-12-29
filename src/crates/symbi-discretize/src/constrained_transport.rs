@@ -8,6 +8,8 @@
 //   let edges = Face { normal: Axis::Z, at: [0; 3] }.boundary();
 // =============================================================================
 
+mod contact;
+pub use contact::{continuous_contact_emf, lab_density};
 pub(crate) mod emf;
 pub(crate) mod fan;
 

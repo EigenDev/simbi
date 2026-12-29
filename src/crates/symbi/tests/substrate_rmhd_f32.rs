@@ -182,3 +182,61 @@ fn rk3_transports_both_transverse_components_at_each_stage() {
         }
     }
 }
+
+#[path = "support/continuous_contact.rs"]
+mod continuous_contact;
+
+#[test]
+fn the_single_precision_edge_uses_the_same_fans() {
+    use std::f64::consts::PI;
+    use symbi::prelude::Solver;
+    use symbi::regimes::substrate_rmhd::RmhdSubstrateKernelSet;
+
+    const N: usize = 16;
+    const GAMMA: f64 = 4. / 3.;
+    const THETA: f64 = 1.5;
+    const CFL: f64 = 0.3;
+    type Grid = SimStateGeneric<Rmhd, 2, 3, Cartesian, IdealGas<f32>, CpuSpace, HostMemory, f32>;
+    let h = 1. / N as f64;
+    let b = |dd: usize, x: f64, y: f64| {
+        [-0.5 * (2. * PI * y).sin(), 0.5 * (4. * PI * x).sin()][dd] as f32
+    };
+    let sim = Grid::build(
+        Rmhd,
+        IdealGas {
+            gamma: GAMMA as f32,
+        },
+        Cartesian,
+    )
+    .cells([N; 2])
+    .spacing([h; 2])
+    .boundaries(Boundaries::uniform(BoundaryType::Periodic))
+    .cfl(CFL)
+    .timestepping(Timestepping::Rk3)
+    .allocate()
+    .unwrap()
+    .set_initial(|[x, y]| {
+        MhdPrim::new(
+            Prim::adiabatic(
+                Density(1.),
+                Tensor::new([
+                    (-0.2 * (2. * PI * y).sin()) as f32,
+                    (0.2 * (2. * PI * x).sin()) as f32,
+                    0.,
+                ]),
+                Pressure(1.),
+            ),
+            Tensor::new([b(0, x, y), b(1, x, y), 0.]),
+        )
+    })
+    .seed_faces(|dd, [x, y]| b(dd, x, y))
+    .build();
+    let k =
+        RmhdSubstrateKernelSet::<HostMemory, f32, 2>::new(GAMMA, CFL, THETA, &sim.geom.allocated)
+            .with_solver(Solver::Hlle)
+            .unwrap()
+            .ct_method(CtMethod::Contact);
+    k.c2p(&sim);
+    k.ghost_fill(&sim);
+    continuous_contact::check(&sim, &k, f32::EPSILON as f64);
+}

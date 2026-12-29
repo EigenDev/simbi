@@ -21,6 +21,11 @@ use symbi_ir::{CtCellCt, CtEdgeCt, CtFaceCt, CtScratch, FieldBind, ScalarRef, Tr
 use symbi_sim::state::{CtMethod, FieldStore};
 use symbi_xpu::MemorySpace;
 
+/// flat relativistic HLLE supplies the four two-wave fans of the continuous blend.
+pub(crate) fn continuous_contact<const D: usize>(solver: Solver, prefix: &str, st: &str, sfx: &str) -> bool {
+    D == 2 && prefix == "rmhd" && st.is_empty() && sfx.is_empty() && matches!(solver, Solver::Hlle)
+}
+
 /// the AOT name of the corner edge-EMF kernel `efield` dispatches for edge `name_k`: the
 /// constrained-transport method, the gas Riemann solver (the UCT coefficient family), the regime
 /// prefix, the spacetime slug `st` and the chart suffix `sfx` all ride the name.
@@ -49,6 +54,9 @@ fn edge_emf_kernel_name<const D: usize>(
         // the roundoff of its mass flux
         CtMethod::Contact if sfx.is_empty() && matches!(prefix, "nmhd" | "imhd") => {
             format!("{prefix}_edge_emf_{D}d_{}", name_k)
+        }
+        CtMethod::Contact if continuous_contact::<D>(solver, prefix, st, sfx) => {
+            format!("rmhd_edge_emf_continuous_{D}d_{name_k}")
         }
         CtMethod::Contact => format!("rmhd_edge_emf_{D}d_{}", name_k),
         // UCT EMF family follows the gas solver: HLLD gas -> the five-wave HLLD EMF (the genuine

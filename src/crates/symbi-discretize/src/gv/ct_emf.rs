@@ -26,7 +26,7 @@ pub use cell_field::{
     imhd_bcell_from_bface_gv, rmhd_bcell_from_bface_gr_gv, rmhd_bcell_from_bface_gv,
     rmhd_poynting_transfer_gv,
 };
-pub use contact::{imhd_edge_emf_gv, nmhd_edge_emf_gv, rmhd_edge_emf_gv};
+pub use contact::{imhd_edge_emf_gv, nmhd_edge_emf_gv, rmhd_continuous_edge_gv, rmhd_edge_emf_gv};
 pub use contact_gr::{rmhd_edge_emf_gr_3d_gv, rmhd_edge_emf_gr_gv};
 pub use curl::{
     rmhd_ct_curl_2d_dir_gv, rmhd_ct_curl_2d_sph_gr_gv, rmhd_ct_curl_2d_sph_gv,

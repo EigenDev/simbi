@@ -650,3 +650,108 @@ fn assert_cell_energy(sim: &Sim, ts: Timestepping, stage: usize) {
 
 #[path = "rmhd_poynting_transfer/rk3.rs"]
 mod rk3;
+
+#[test]
+fn magnetic_twist_responds_continuously_to_a_uniform_drift() {
+    fn step(drift: f64) -> Vec<[f64; 3]> {
+        let h = 1.0 / N as f64;
+        let dt = 1.0 / 512.0;
+        let field = |[x, y]: [f64; 2]| {
+            [
+                0.4 - 0.15 * (2.0 * PI * y).sin(),
+                -0.2 + 0.12 * (4.0 * PI * x).cos(),
+                0.0,
+            ]
+        };
+        let mut sim = Sim::build(Rmhd, IdealGas { gamma: GAMMA }, Cartesian)
+            .cells([N, N])
+            .origin([-0.5; 2])
+            .spacing([h, h])
+            .boundaries(Boundaries::uniform(BoundaryType::Periodic))
+            .cfl(CFL)
+            .timestepping(Timestepping::Rk3)
+            .allocate()
+            .unwrap()
+            .set_initial(|x| {
+                MhdPrim::new(
+                    Prim::adiabatic(
+                        Density(1.0),
+                        Tensor::new([drift, 0.5 * drift, 0.0]),
+                        Pressure(1.0),
+                    ),
+                    Tensor::new(field(x)),
+                )
+            })
+            .seed_faces(|dd, x| field(x)[dd])
+            .build();
+        let domain = sim.geom.allocated.clone();
+        sim.fields
+            .mhd
+            .as_mut()
+            .unwrap()
+            .alloc_poynting(&domain)
+            .unwrap();
+        let k = kernels(&sim, true);
+        assert!(
+            sim.geom
+                .interior
+                .iter()
+                .all(|c| drift * sim.fields.cons.mom[0].at(c) > 0.0)
+        );
+        evolve(&mut sim, &k, dt).unwrap();
+        assert_eq!((sim.iteration, sim.time), (1, dt));
+        assert_eq!(k.recovery_status(&sim), 0);
+        let m = sim.fields.mhd.as_ref().unwrap();
+        sim.geom
+            .interior
+            .iter()
+            .map(|c| {
+                [
+                    *sim.fields.cons.nrg_field().unwrap().at(c),
+                    *m.bface[0].at(c),
+                    *m.bface[1].at(c),
+                ]
+            })
+            .collect()
+    }
+    let response = |exponent| {
+        let v = 2.0f64.powi(exponent);
+        let a = step(v);
+        let b = step(-v);
+        assert_eq!((a.len(), b.len()), (N * N, N * N));
+        let mut peak = [0.0f64; 3];
+        for (l, r) in a.iter().zip(b) {
+            for jj in 0..3 {
+                let diff = (l[jj] - r[jj]).abs();
+                assert!(diff.is_finite());
+                peak[jj] = peak[jj].max(diff);
+            }
+        }
+        peak
+    };
+    // a drift reduction of 2^40 separates a finite limiting jump from a
+    // continuous response even with a large safety margin for roundoff.
+    let coarse = response(-20);
+    let fine = response(-60);
+    assert!(coarse.iter().all(|x| *x > 1e-10), "inert twist {coarse:?}");
+    assert!(
+        fine.iter().zip(coarse).all(|(x, y)| *x * 1024.0 < y),
+        "drift gap {coarse:?} -> {fine:?}"
+    );
+}
+
+#[path = "support/continuous_contact.rs"]
+mod continuous_contact;
+
+// evaluate the four directional blends directly from face data. the
+// transition width uses the geometric mean of lab densities and each
+// direction's outer signal speeds. vary the third velocity independently.
+#[test]
+fn continuous_edge_matches_the_four_local_fans() {
+    let ts = Timestepping::Rk3;
+    let mut s = build(ts);
+    let k = kernels(&s, true);
+    let sim = open_stage(&mut s, &k, ts, 0);
+
+    continuous_contact::check(sim, &k, f64::EPSILON);
+}

@@ -34,6 +34,43 @@ pub fn rmhd_edge_emf_gv(ndim: usize, g1: usize, g2: usize) -> KernelProgram {
     })
 }
 
+/// continuous contact transport on a flat relativistic Cartesian plane.
+/// the four adjacent fans use the same outer signal speeds as their fluxes.
+pub fn rmhd_continuous_edge_gv() -> KernelProgram {
+    use super::EmfFace::{XNorth, XSouth, YEast, YWest};
+    use crate::constrained_transport::{continuous_contact_emf, lab_density};
+    trace_kernel(|cx| {
+        let (face, cell, mass) = contact_edge_inputs(cx, 2, 0, 1);
+        let offsets = edge_corner_offsets(2, 0, 1);
+        let corners = offsets.each_ref().map(Vec::as_slice);
+        let density = corners.map(|at| {
+            let rho = gv_field_at(cx, "edge_rho", CtCellCt::Rho, 2, at);
+            let velocity = [
+                ("edge_vp1", PlaneComp::P1),
+                ("edge_vp2", PlaneComp::P2),
+                ("edge_vout", PlaneComp::Out),
+            ].map(|(key, pc)| gv_field_at(cx, key, CtCellCt::Vel(pc), 2, at));
+            lab_density(rho, velocity)
+        });
+        let speeds = [XNorth, XSouth, YEast, YWest].map(|face| {
+            let (l, r, side) = face.normal(
+                ("edge_wsl1", "edge_wsr1", Transverse::A),
+                ("edge_wsl2", "edge_wsr2", Transverse::B),
+            );
+            let pair = face.cells(corners);
+            let [a, b] = pair.map(|at| gv_field_at(cx, l, CtFaceCt::WaveL(side), 2, at));
+            let [c, d] = pair.map(|at| gv_field_at(cx, r, CtFaceCt::WaveR(side), 2, at));
+            [a.min(b), c.max(d)]
+        });
+        let emf = continuous_contact_emf(face, cell, mass, density, speeds);
+        vec![KernelWrite::new(
+            CtWireName::Emf.render(),
+            CtEdgeCt::Emf,
+            emf.node(),
+        )]
+    })
+}
+
 /// the contact formula's inputs at one edge: the face EMFs [n, s, e, w], the corner-cell EMFs
 /// [ne, nw, se, sw] and the face mass fluxes [n, s, e, w]. the n and s faces are normal to grid
 /// axis `g1`, between the west and east cells of the upper and lower rows; the e and w faces are

@@ -193,6 +193,10 @@ pub(super) fn gen_rmhd_face_flux_3d(out_dir: &str, dir: u8) {
 // same component-agnostic kernel serves every geometry (cyl r-z routes components {0,2} onto grid
 // axes {0,1}). the runtime binds vel_p1/bcell_p1/... to the in-plane components via ct_edges(axes).
 pub(super) fn gen_rmhd_edge_emf(out_dir: &str, name_k: u8, ndim: u8, g1: usize, g2: usize) {
+    if ndim == 2 && name_k == 2 {
+        let program = symbi_discretize::gv::rmhd_continuous_edge_gv();
+        emit_gv(out_dir, "rmhd_edge_emf_continuous_2d_2", ndim, &program);
+    }
     let program = rmhd_edge_emf_gv(ndim as usize, g1, g2);
     emit_gv(
         out_dir,

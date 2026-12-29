@@ -36,13 +36,10 @@ pub(crate) fn contact_emf<S: Scalar>(
     dflux: [S; 4],
     band: Option<[S; 4]>,
 ) -> S {
-    let [en, es, ee, ew] = face_e;
-    let [ene, enw, ese, esw] = cell_e;
     let [fnf, fs, fe, fw] = dflux;
     let two = S::from_f64(2.0);
     let flux_scale = fnf.abs().max(fs.abs()).max(fe.abs()).max(fw.abs());
     let eps = S::from_f64(32.0 * f64::EPSILON) * flux_scale;
-    let eavg = S::from_f64(0.25) * ((es + en) + (ew + ee));
     let soft = |f: S, resolved_above: Option<S>, a: S, b: S| {
         let denominator = f.abs() + eps;
         let nonzero = denominator.cmp_gt(S::ZERO);
@@ -54,14 +51,23 @@ pub(crate) fn contact_emf<S: Scalar>(
         };
         S::from_f64(0.5) * ((a + b) + s * (a - b))
     };
-    let [band_n, band_s, band_e, band_w] = match band {
-        Some(b) => b.map(Some),
-        None => [None; 4],
-    };
-    let de_jl = soft(fw, band_w, two * (es - esw), two * (en - enw)); // west
-    let de_jr = soft(fe, band_e, two * (ese - es), two * (ene - en)); // east
-    let de_kl = soft(fs, band_s, two * (ew - esw), two * (ee - ese)); // south
-    let de_kr = soft(fnf, band_n, two * (enw - ew), two * (ene - ee)); // north
+    let bands = band.map(|b| b.map(Some)).unwrap_or([None; 4]);
+    contact_stencil(face_e, cell_e, two, |ii, a, b| soft(dflux[ii], bands[ii], a, b))
+}
+
+pub(super) fn contact_stencil<S: Scalar>(
+    face_e: [S; 4],
+    cell_e: [S; 4],
+    two: S,
+    blend: impl Fn(usize, S, S) -> S,
+) -> S {
+    let [en, es, ee, ew] = face_e;
+    let [ene, enw, ese, esw] = cell_e;
+    let eavg = S::from_f64(0.25) * ((es + en) + (ew + ee));
+    let de_jl = blend(3, two * (es - esw), two * (en - enw)); // west
+    let de_jr = blend(2, two * (ese - es), two * (ene - en)); // east
+    let de_kl = blend(1, two * (ew - esw), two * (ee - ese)); // south
+    let de_kr = blend(0, two * (enw - ew), two * (ene - ee)); // north
     eavg + S::from_f64(0.125) * ((de_jl - de_jr) + (de_kl - de_kr))
 }
 
