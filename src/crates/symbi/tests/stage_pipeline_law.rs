@@ -644,6 +644,7 @@ fn fluxes_and_updates_made_ahead_keep_each_stores_stage_sequence() {
                 let updates_of = |sets: &[Recorder]| sets.iter().map(|set| set.log.lock().unwrap().iter().filter(|call| *call == "godunov_stage").count()).collect::<Vec<_>>();
                 let face_snapshots_of = |sets: &[Recorder]| sets.iter().map(|set| *set.face_snapshots.lock().unwrap()).collect::<Vec<_>>();
                 // the stage's write audit is armed in a debug build from its first span to its last
+                #[cfg(debug_assertions)]
                 let audited = |stores: &[&Store]| stores.iter().map(|store| store.workspace.stage_writes.lock().unwrap().is_some()).collect::<Vec<_>>();
                 let mut after_update = Vec::new();
                 if updates_ahead {
@@ -666,7 +667,8 @@ fn fluxes_and_updates_made_ahead_keep_each_stores_stage_sequence() {
                     assert_eq!(after_update.len(), 3, "every store is updated");
                     assert_eq!(updates_of(&sets), vec![1; 3], "each store is updated once");
                     assert!(sets.iter().all(|set| set.log.lock().unwrap().last().is_some_and(|call| call == "godunov_stage")), "a phase past the update ran with the updates");
-                    assert_eq!(audited(&stores), vec![cfg!(debug_assertions); 3], "the stage's write audit stands across the update");
+                    #[cfg(debug_assertions)]
+                    assert_eq!(audited(&stores), vec![true; 3], "the stage's write audit stands across the update");
                 }
                 if recoveries_ahead {
                     let due: Vec<_> = stores
@@ -693,10 +695,12 @@ fn fluxes_and_updates_made_ahead_keep_each_stores_stage_sequence() {
                         None => fold_stage_through_mark(*store, set, args, &mut |point: HookPoint| hooks.push((kk, label(point)))),
                     };
                 }
-                assert_eq!(audited(&stores), vec![cfg!(debug_assertions); 3], "the stage's write audit stands through the mark");
+                #[cfg(debug_assertions)]
+                assert_eq!(audited(&stores), vec![true; 3], "the stage's write audit stands through the mark");
                 for (kk, (store, set)) in stores.iter().zip(&sets).enumerate() {
                     let _ = fold_stage_from_correction(*store, set, args, false, &mut |point: HookPoint| hooks.push((kk, label(point))));
                 }
+                #[cfg(debug_assertions)]
                 assert_eq!(audited(&stores), vec![false; 3], "the stage's write audit closes with the stage");
                 assert_eq!(updates_of(&sets), vec![1; 3], "each store is updated once over the stage");
                 assert_eq!(face_snapshots_of(&sets), vec![usize::from(fofc); 3], "each store captures the correction's face input once over the stage");
@@ -908,9 +912,11 @@ fn a_store_updated_apart_resumes_under_the_audit_its_stage_opened() {
     for on_owner in [false, true] {
         let (tile, set) = primed();
         let store: &Store = &tile;
+        #[cfg(debug_assertions)]
         let written = || store.workspace.stage_writes.lock().unwrap().clone();
         let mut points = Vec::new();
         let due = fold_stage_before_update(store, &set, args, None, &mut |point: HookPoint| points.push(point == HookPoint::AfterFlux));
+        #[cfg(debug_assertions)]
         let early = written();
         let after = if on_owner {
             due.apply(store, &set, args)
@@ -919,12 +925,14 @@ fn a_store_updated_apart_resumes_under_the_audit_its_stage_opened() {
             fold_updates_ahead(&[store], &[update], args, vec![due]).pop().expect("one store, one resume")
         };
         let _ = fold_stage_through_mark_from(store, &set, args, MadeApart::Update(after), &mut |point: HookPoint| points.push(point == HookPoint::AfterFlux));
+        #[cfg(debug_assertions)]
         let late = written();
         let _ = fold_stage_from_correction(store, &set, args, false, &mut |_: HookPoint| {});
         // the hook fired after the flux in the first span and at its later points past the update
         assert_eq!(points.first(), Some(&true), "the span before the update fired {points:?}");
         assert!(points.len() > 1 && points[1..].iter().all(|after_flux| !after_flux), "the span past the update fired {points:?}");
-        if cfg!(debug_assertions) {
+        #[cfg(debug_assertions)]
+        {
             let (early, late) = (early.expect("the audit is armed before the update"), late.expect("the audit is armed past the update"));
             assert!(!early.is_empty(), "the span before the update wrote no audited buffer; the comparison is empty");
             assert!(early.is_subset(&late), "the audit past the update lost the writes made before it");
@@ -1017,7 +1025,9 @@ fn recoveries_finishing_out_of_order_report_each_stores_failure_in_store_order()
             let due: Vec<_> = fluxed.into_iter().enumerate().map(|(kk, flux)| fold_stage_before_update(stores[kk], &sets[kk], args, Some(flux), &mut |point| plant(kk, point))).collect();
             // the buffers each store's stage has written so far, as its write audit holds them
             // in a debug build
+            #[cfg(debug_assertions)]
             let written = |kk: usize| stores[kk].workspace.stage_writes.lock().unwrap().clone();
+            #[cfg(debug_assertions)]
             let before_update: Vec<_> = (0..3).map(written).collect();
             let updates: Vec<_> = sets.iter().map(|set| KernelSet::<2, 2, HostMemory, f64>::godunov_apart(set).expect("the update")).collect();
             let owed: Vec<_> = fold_updates_ahead(&stores, &updates, args, due)
@@ -1026,7 +1036,8 @@ fn recoveries_finishing_out_of_order_report_each_stores_failure_in_store_order()
                 .map(|(kk, after)| fold_stage_before_recovery(stores[kk], &sets[kk], args, after, &mut |point| plant(kk, point)))
                 .collect();
             // one audit spans the update: the span past it still holds what the span before it wrote
-            if cfg!(debug_assertions) {
+            #[cfg(debug_assertions)]
+            {
                 for kk in 0..3 {
                     let (early, late) = (before_update[kk].clone().expect("the audit is armed before the update"), written(kk).expect("the audit is armed past the update"));
                     assert!(!early.is_empty(), "store {kk}: the span before the update wrote no audited buffer; the comparison is empty");
