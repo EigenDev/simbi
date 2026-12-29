@@ -40,10 +40,10 @@ pub(super) fn step(hier: &mut Rel, dt: f64, schedule: Schedule) -> f64 {
     let mut largest = 0.0_f64;
     for stage in plan.stages(dt) {
         let args = stage.args;
-        if let Schedule::IntegratedRk3(intervals) = schedule {
+        if let Schedule::IntegratedRk3(method) = schedule {
             match args.stage {
                 0 => {}
-                1 => correction = Some(quadrature::measure(hier, intervals)),
+                1 => correction = Some(quadrature::measure(hier, method)),
                 2 => largest = correction.take().unwrap().apply(hier),
                 _ => unreachable!(),
             }

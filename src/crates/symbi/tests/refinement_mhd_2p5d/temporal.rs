@@ -14,11 +14,17 @@ use super::*;
 mod synchronized;
 
 #[derive(Clone, Copy, Debug)]
+enum PpmIntegral {
+    Simpson(usize),
+    Events,
+}
+
+#[derive(Clone, Copy, Debug)]
 enum Schedule {
     Subcycled(ProlongOrder),
     Synchronized(ProlongOrder),
     AffineRk3,
-    IntegratedRk3(usize),
+    IntegratedRk3(PpmIntegral),
 }
 
 const END: f64 = 1.0 / 128.0;
@@ -260,11 +266,19 @@ fn affine_rk3_keeps_all_six_leaf_balances_through_512_steps() {
 
 #[test]
 fn integrated_ppm_recovers_third_order_at_the_synchronized_interface() {
+    // doubling from 32 to 64 Simpson subintervals resolves the limiter
+    // switches on this ladder. the 32/64/128 order rises from 2.898 to 2.916.
+    check_ppm_order(PpmIntegral::Simpson(64));
+}
+
+#[test]
+fn limiter_events_recover_third_order_at_the_synchronized_interface() {
+    check_ppm_order(PpmIntegral::Events);
+}
+
+fn check_ppm_order(method: PpmIntegral) {
     let steps = [2, 4, 8, 16, 32, 64, 128, 256, 512];
-    // composite Simpson quadrature resolves the limiter switches on
-    // this stencil. doubling from 32 to 64 subintervals changes the
-    // 32/64/128 boundary order from 2.898 to 2.916.
-    let [boundary, bulk] = differences(Timestepping::Rk3, Schedule::IntegratedRk3(64), &steps);
+    let [boundary, bulk] = differences(Timestepping::Rk3, Schedule::IntegratedRk3(method), &steps);
     check_order(&boundary, 3.0);
     check_order(&bulk, 3.0);
 }
