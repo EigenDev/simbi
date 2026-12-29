@@ -12,6 +12,9 @@
 use super::*;
 use symbi_sim::stage::{FluxAhead, fold_fluxes_ahead};
 
+#[path = "shear.rs"]
+mod shear;
+
 type ScalarField = Field<f64, 2, HostMemory>;
 type Values = Vec<Vec<f64>>;
 
@@ -61,6 +64,17 @@ fn recover(hier: &Rel) -> Result<(), u8> {
     Ok(())
 }
 
+fn require_physical_primitives(store: &Store) {
+    let prim = &store.fields.prim;
+    let pressure = prim.pre_field().unwrap();
+    for cell in store.geom.interior.iter() {
+        let rho = *prim.rho.at(cell);
+        let p = *pressure.at(cell);
+        let speed2 = (0..3).map(|kk| prim.vel[kk].at(cell).powi(2)).sum::<f64>();
+        assert!(rho.is_finite() && rho > 0. && p.is_finite() && p > 0. && speed2 < 1.);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Coarse {
     previous: Values,
@@ -97,6 +111,8 @@ impl Coarse {
             Ok(())
         };
         if result.is_ok() {
+            assert_eq!(root.kernels.recovery_status(store), 0);
+            require_physical_primitives(store);
             root.kernels.wave_speeds(store);
             let samples = std::array::from_fn(|dd| {
                 root.kernels.flux(store, dd);
@@ -131,6 +147,10 @@ impl Coarse {
         }
         let faces = interpolate(&self.fans, row);
         let store = &hier.levels[0].state.store;
+        Some(Self::install(store, faces))
+    }
+
+    fn install(store: &Store, faces: [Values; 2]) -> FluxAhead {
         let ready = fold_fluxes_ahead(
             &[store],
             &[Box::new(move |store, dd| {
@@ -148,7 +168,7 @@ impl Coarse {
                     .extend(fields.into_iter().map(|field| field as *const _ as usize));
             })],
         );
-        Some(ready.into_iter().next().unwrap())
+        ready.into_iter().next().unwrap()
     }
 
     pub(super) fn check_refusal(self, row: usize) {
@@ -230,7 +250,7 @@ fn paired_quadrature_reproduces_stage_times_and_the_coarse_rk_weights() {
 
 #[test]
 fn moving_contact_recovers_from_a_forced_bad_midpoint_at_the_half_step() {
-    use contact::{constant_field_exchange, seed, snapshot};
+    use contact::seed;
 
     let cell = [16, 16];
     let mut paired = seed(cell);
@@ -242,7 +262,7 @@ fn moving_contact_recovers_from_a_forced_bad_midpoint_at_the_half_step() {
             dt,
             Schedule::IntegratedRk3(PpmIntegral::Events),
             cache,
-            constant_field_exchange,
+            verify_shared_fluxes,
         );
     };
 

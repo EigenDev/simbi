@@ -70,6 +70,31 @@ fn advance(
     mut pair: Option<&mut multirate::Coarse>,
     exchange: Exchange,
 ) -> f64 {
+    let change = try_stages(hier, dt, schedule, exchange, |hier, stage| {
+        pair.as_mut().and_then(|fans| fans.supply(hier, stage))
+    })
+    .expect("the synchronized reference requires clean stages");
+    for grid in hier.levels.iter_mut().skip(usize::from(pair.is_some())) {
+        advance_state_clock(&mut grid.state, dt);
+    }
+    change
+}
+
+#[derive(Debug, PartialEq)]
+struct Marked {
+    level: usize,
+    stage: usize,
+    cells: u64,
+}
+
+/// stop at the first mark with the candidate fields available for inspection.
+fn try_stages(
+    hier: &mut Rel,
+    dt: f64,
+    schedule: Schedule,
+    exchange: Exchange,
+    mut supply: impl FnMut(&Rel, usize) -> Option<symbi_sim::stage::FluxAhead>,
+) -> Result<f64, Marked> {
     let scheme = hier.levels[0].state.timestepping;
     let plan = StepPlan::new(scheme.stages(), StageStorage::ReuseStepEntry);
     let before = totals(hier);
@@ -90,7 +115,7 @@ fn advance(
                 _ => unreachable!(),
             }
         }
-        let mut parent_flux = pair.as_mut().and_then(|fans| fans.supply(hier, args.stage));
+        let mut parent_flux = supply(hier, args.stage);
         let grids = &hier.levels;
         let stores = grids
             .iter()
@@ -115,7 +140,7 @@ fn advance(
             }
         }
         exchange(stores[0], stores[1], coverage);
-        for (grid, update) in grids.iter().zip(due) {
+        for (level, (grid, update)) in grids.iter().zip(due).enumerate() {
             let after = if matches!(schedule, Schedule::AffineRk3 | Schedule::IntegratedRk3(_))
                 && args.stage == 2
             {
@@ -138,7 +163,13 @@ fn advance(
                 MadeApart::Update(after),
                 &mut |_| {},
             );
-            assert_eq!(marked, 0, "the smooth reference requires clean stages");
+            if marked != 0 {
+                return Err(Marked {
+                    level,
+                    stage: args.stage,
+                    cells: marked,
+                });
+            }
             assert_eq!(
                 fold_stage_from_correction(&grid.state, &grid.kernels, args, false, &mut |_| {}),
                 StageOutcome::Accepted
@@ -160,10 +191,55 @@ fn advance(
             );
         }
     }
-    for grid in hier.levels.iter_mut().skip(usize::from(pair.is_some())) {
-        advance_state_clock(&mut grid.state, dt);
+    Ok(largest)
+}
+
+fn verify_shared_fluxes(coarse: &Store, fine: &Store, cov: &Domain<2>) {
+    // each coincident face and edge must carry the prescribed fine transport.
+    share_interface(coarse, fine, cov);
+    let coarse_e = &coarse.fields.mhd.as_ref().unwrap().efield[0];
+    let fine_e = &fine.fields.mhd.as_ref().unwrap().efield[0];
+    let far = cov.spaces.each_ref().map(|axis| axis.hi);
+    assert_eq!(*coarse_e.at(far), *fine_e.at(far.map(|v| 2 * v)));
+    for dd in 0..2 {
+        let parent = fluxes(coarse, dd);
+        let child = fluxes(fine, dd);
+        interface(cov, dd, |face, lo, hi| {
+            assert_eq!(*coarse_e.at(face), *fine_e.at(lo));
+            for (c, f) in parent.iter().zip(&child) {
+                assert_eq!(*c.at(face), 0.5 * (f.at(lo) + f.at(hi)));
+            }
+        });
     }
-    largest
+}
+
+fn snapshot(hier: &Rel) -> Vec<u64> {
+    let mut data = Vec::new();
+    let bits = |value: f64| {
+        assert!(value.is_finite());
+        value.to_bits()
+    };
+    for grid in &hier.levels {
+        let store = &grid.state;
+        let m = store.fields.mhd.as_ref().unwrap();
+        let mut cell = store.fields.cons.exchange_fields();
+        cell.extend(store.fields.prim.exchange_fields());
+        cell.extend(m.bcell.b.iter());
+        for field in cell {
+            data.extend(store.geom.interior.iter().map(|p| bits(*field.at(p))));
+        }
+        for dd in 0..2 {
+            data.extend(
+                store
+                    .geom
+                    .interior
+                    .extend(dd, 0, 1)
+                    .iter()
+                    .map(|p| bits(*m.bface[dd].at(p))),
+            );
+        }
+    }
+    data
 }
 
 fn require_one_sided(store: &Store) {
