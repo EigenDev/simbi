@@ -41,7 +41,7 @@ impl Composite {
                 }
             }
             let cov = Domain::new(spaces);
-            boundaries.push(Interface::new(&cov));
+            boundaries.push(Interface::new(&cov, &layouts[ll - 1]));
             layouts[ll - 1].coverage = Some(cov);
         }
         super::super::routes::bind(&mut layouts);

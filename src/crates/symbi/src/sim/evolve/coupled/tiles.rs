@@ -10,7 +10,7 @@
 //   let layout = Layout::bind(tiles, level)?;
 // =============================================================================
 use super::routes::Routes;
-use super::{KernelSet, Store, Tree, exchange::Team, forecast::Buffer, mesh::Mesh, refusal};
+use super::{KernelSet, Store, Tree, buffer::Buffer, exchange::Team, mesh::Mesh, refusal};
 use symbi_algebra::Domain;
 use symbi_fabric::WorkerId;
 use symbi_grid::Field;
@@ -33,13 +33,13 @@ pub(super) struct Layout {
     pub mesh: Mesh,
     pub active: Vec<usize>,
     pub level: usize,
-    owner: Vec<usize>,
+    divisions: [Vec<isize>; 2],
+    owners: Vec<(usize, WorkerId)>,
     offsets: Vec<Cell>,
     cuts: Vec<(usize, Cell)>,
     pub regions: Vec<(WorkerId, Domain<2>)>,
     pub worker: Option<WorkerId>,
     pub routes: Routes,
-    ranks: Vec<WorkerId>,
 }
 
 impl Layout {
@@ -98,57 +98,74 @@ impl Layout {
         let cells = Domain::new(limits);
         let mesh = Mesh::from_domain(&cells, ll > 0);
         let active = regions.iter().filter_map(|(ii, _, _)| *ii).collect();
-        let mut owner = Vec::new();
-        let mut cuts = Vec::new();
-        let distributed = worker.is_some();
-        let mut ranks = if distributed {
-            vec![WorkerId(0); mesh.size]
-        } else {
-            vec![]
-        };
-        if distributed || offsets.len() > 1 {
-            // distinguish uncovered cells from cells resident on a peer.
-            const GAP: usize = usize::MAX - 1;
-            owner.resize(mesh.size, GAP);
-            for (ii, rank, domain) in regions {
-                for c in domain.iter() {
-                    let slot = &mut owner[mesh.index(c)];
-                    if *slot != GAP {
+        // each rectangle of the partition has one owner. the same
+        // lookup covers cells, cuts and the clamped outer halo.
+        let divisions = [0, 1].map(|dd| {
+            let mut edges = regions
+                .iter()
+                .flat_map(|(_, _, d)| {
+                    let s = &d.spaces[dd];
+                    [s.lo, s.hi]
+                })
+                .collect::<Vec<_>>();
+            edges.sort_unstable();
+            edges.dedup();
+            edges
+        });
+        let pitch = divisions[0].len() - 1;
+        let mut owners = vec![None; pitch * (divisions[1].len() - 1)];
+        for (id, rank, d) in regions {
+            let [xs, ys] = [0, 1].map(|dd| {
+                let edge = |x| divisions[dd].binary_search(&x).unwrap();
+                edge(d.spaces[dd].lo)..edge(d.spaces[dd].hi)
+            });
+            if xs.is_empty() || ys.is_empty() {
+                return Err(refusal("requires nonempty coupled tiles"));
+            }
+            for yy in ys {
+                for xx in xs.clone() {
+                    let slot = &mut owners[yy * pitch + xx];
+                    if slot.replace((id.unwrap_or(usize::MAX), *rank)).is_some() {
                         return Err(refusal("overlapping coupled tiles"));
                     }
-                    if distributed {
-                        ranks[mesh.index(c)] = *rank;
-                    }
-                    *slot = ii.unwrap_or(usize::MAX);
                 }
-                if distributed {
-                    for dd in 0..2 {
-                        let mut strip = domain.spaces.clone();
-                        strip[dd].lo = strip[dd].hi;
-                        strip[dd].hi += 1;
-                        cuts.extend(Domain::new(strip).iter().map(|c| (dd, c)));
-                    }
-                }
-            }
-            if cells.iter().any(|c| owner[mesh.index(c)] == GAP) {
-                return Err(refusal("requires a complete rectangular level"));
             }
         }
-        Ok(Self {
+        let owners = owners
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| refusal("requires a complete rectangular level"))?;
+        let mut map = Self {
             cells,
             coverage: None,
             dx,
             mesh,
             active,
             level: ll,
-            owner,
+            divisions,
+            owners,
             offsets,
-            cuts,
+            cuts: Vec::new(),
             worker,
-            ranks,
             routes: Routes::default(),
             regions: regions.iter().map(|(_, rr, d)| (*rr, d.clone())).collect(),
-        })
+        };
+        if let Some(me) = worker {
+            // both endpoints visit shared cuts in partition order.
+            for (_, rank, domain) in regions {
+                for dd in 0..2 {
+                    let mut strip = domain.spaces.clone();
+                    strip[dd].lo = strip[dd].hi;
+                    strip[dd].hi += 1;
+                    for c in Domain::new(strip).iter() {
+                        if *rank == me || map.rank(mesh.cell(mesh.index(c))) == me {
+                            map.cuts.push((dd, c));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(map)
     }
 
     pub fn touches(&self, face: usize) -> bool {
@@ -175,21 +192,20 @@ impl Layout {
         self.offsets[ii]
     }
 
-    fn owner(&self, c: Cell) -> usize {
-        if self.owner.is_empty() {
-            return 0;
-        }
-        self.owner[self.anchor(c)]
+    pub(super) fn owner(&self, c: Cell) -> usize {
+        self.placement(c).0
     }
+
     pub fn rank(&self, c: Cell) -> WorkerId {
-        self.ranks[self.anchor(c)]
+        self.placement(c).1
     }
-    fn anchor(&self, c: Cell) -> usize {
-        let anchor = std::array::from_fn(|dd| {
-            let s = &self.cells.spaces[dd];
-            c[dd].clamp(s.lo, s.hi - 1)
+
+    fn placement(&self, c: Cell) -> (usize, WorkerId) {
+        let [x, y] = [0, 1].map(|dd| {
+            let edges = &self.divisions[dd];
+            edges[1..edges.len() - 1].partition_point(|&lo| lo <= c[dd])
         });
-        self.mesh.index(anchor)
+        self.owners[y * (self.divisions[0].len() - 1) + x]
     }
 
     fn address<'a>(&self, tiles: &'a [Tree], ii: usize, c: Cell) -> (&'a Store, Cell) {
@@ -326,7 +342,7 @@ impl Layout {
         let Some(cov) = &self.coverage else {
             return Ok(());
         };
-        if self.owner.is_empty() {
+        if self.worker.is_none() && self.offsets.len() == 1 {
             return Ok(());
         }
         let shared = self.shared(cov);
@@ -406,10 +422,10 @@ impl Buffer {
         let route = self.layout.sharing(cov, &sites);
         for (ii, [value]) in team.rows(sites.len(), &route, |ii| {
             let (dd, c) = sites[ii];
-            Some([*self.faces[dd].at(c)])
+            Some([*self.at(Layout::donor(cov, dd, c)).0.faces[dd].at(c)])
         })? {
             let (dd, c) = sites[ii];
-            self.faces[dd].set(c, value);
+            self.copies(c, |b, at| b.faces[dd].set(at, value));
         }
         Ok(())
     }
@@ -417,12 +433,13 @@ impl Buffer {
     pub fn gather(&self, tiles: &[Tree], footprint: &[Cell]) {
         for &c in footprint {
             let (s, index) = self.layout.at(tiles, c);
-            for (dst, src) in self.fields.iter().zip(primitives(s)) {
+            let block = self.at(c).0;
+            for (dst, src) in block.fields.iter().zip(primitives(s)) {
                 dst.set(c, *src.at(index));
             }
             let m = s.fields.mhd.as_ref().unwrap();
             for dd in 0..2 {
-                self.faces[dd].set(c, *m.bface[dd].at(index));
+                block.faces[dd].set(c, *m.bface[dd].at(index));
             }
         }
     }
@@ -451,16 +468,18 @@ impl Buffer {
             })?;
             for (ii, row) in rows {
                 let c = mesh.cell(ii);
-                if self.layout.cells.contains(c) {
-                    for (f, x) in self.fields.iter().zip(row) {
-                        f.set(c, x);
+                self.copies(c, |block, site| {
+                    if self.layout.cells.contains(c) {
+                        for (f, x) in block.fields.iter().zip(row) {
+                            f.set(site, x);
+                        }
                     }
-                }
-                for dd in 0..2 {
-                    if self.layout.cells.extend(dd, 0, 1).contains(c) {
-                        self.faces[dd].set(c, row[8 + dd]);
+                    for dd in 0..2 {
+                        if self.layout.cells.extend(dd, 0, 1).contains(c) {
+                            block.faces[dd].set(site, row[8 + dd]);
+                        }
                     }
-                }
+                });
             }
         } else {
             self.gather(tiles, footprint);
@@ -493,7 +512,8 @@ impl Buffer {
                             out.set(c, *field.at(index));
                         }
                     } else {
-                        for (out, field) in dst.into_iter().zip(&self.fields) {
+                        let (block, site) = self.at(site);
+                        for (out, field) in dst.into_iter().zip(&block.fields) {
                             out.set(c, *field.at(site));
                         }
                     }
@@ -509,12 +529,68 @@ impl Buffer {
                             let (src, index) = map.at(tiles, site);
                             *src.fields.mhd.as_ref().unwrap().bface[dd].at(index)
                         } else {
-                            *self.faces[dd].at(site)
+                            let (block, site) = self.at(site);
+                            *block.faces[dd].at(site)
                         };
                         dst.set(c, value);
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use symbi_algebra::Space;
+    #[test]
+    fn partition_coordinates_preserve_parallel_cuts_and_detect_bad_coverage() {
+        let tile = |id: Option<usize>, x0, x1, y0, y1| {
+            (
+                id,
+                WorkerId(if id.is_some() { 1 } else { 0 }),
+                Domain::new([
+                    Space {
+                        name: "x",
+                        lo: x0,
+                        hi: x1,
+                    },
+                    Space {
+                        name: "y",
+                        lo: y0,
+                        hi: y1,
+                    },
+                ]),
+            )
+        };
+        let bind = |split| {
+            Layout::regions(
+                1,
+                1.,
+                vec![[0; 2]; 2],
+                &[
+                    tile(Some(1), 8, 5000, 4, 32),
+                    tile(None, 8, 100, 32, 9000),
+                    tile(Some(0), split, 5000, 32, 9000),
+                ],
+                Some(WorkerId(1)),
+            )
+        };
+        let map = bind(100).unwrap();
+        assert_eq!(map.owners.len(), 4);
+        assert_eq!(map.owner([4999, 31]), 1);
+        assert_eq!(map.owner([100, 32]), 0);
+        assert_eq!(map.owner([5001, 9001]), 0);
+        assert_eq!(map.owner([7, 9000]), usize::MAX);
+        assert_eq!(map.rank([99, 32]), WorkerId(0));
+        assert!(bind(99).err().unwrap().detail.contains("overlapping"));
+        assert!(
+            bind(101)
+                .err()
+                .unwrap()
+                .detail
+                .contains("complete rectangular")
+        );
     }
 }

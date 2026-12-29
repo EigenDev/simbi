@@ -9,6 +9,7 @@
 //   plan.advance_to(stop)?;
 // =============================================================================
 
+mod buffer;
 mod exchange;
 mod fan;
 mod forecast;

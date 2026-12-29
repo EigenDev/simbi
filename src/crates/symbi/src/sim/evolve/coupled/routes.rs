@@ -125,36 +125,51 @@ impl Layout {
     fn histories(&self, plan: &mut Routes, mut finer: Option<(&Layout, &mut Routes)>) {
         let m = self.mesh;
         let me = self.worker.unwrap();
-        for ii in 0..m.size {
-            let to = self.source(ii);
-            if m.interior(ii) {
-                self.residual(plan, &mut finer, ii, to);
-                for dd in 0..2 {
-                    for jj in [ii, m.above(ii, dd)] {
-                        plan.induction
-                            .request(me, self.source(jj), to, jj + dd * m.size);
-                        if to == me {
-                            plan.corners.extend([jj, m.above(jj, 1 - dd)]);
+        // a face reads up to two adjacent residuals along its normal.
+        // each residual reaches one more face and the bounding corners.
+        let outer = self.cells.extend(0, -2, 2).extend(1, -2, 2);
+        for (rank, domain) in &self.regions {
+            if *rank != me {
+                continue;
+            }
+            let reach = domain.extend(0, -3, 3).extend(1, -3, 3);
+            let reach = if self.level == 0 {
+                reach
+            } else {
+                reach.intersect(&outer)
+            };
+            for c in reach.iter() {
+                let ii = m.index(c);
+                let to = self.source(ii);
+                if m.interior(ii) {
+                    self.residual(plan, &mut finer, ii, to);
+                    for dd in 0..2 {
+                        for jj in [ii, m.above(ii, dd)] {
+                            plan.induction
+                                .request(me, self.source(jj), to, jj + dd * m.size);
+                            if to == me {
+                                plan.corners.extend([jj, m.above(jj, 1 - dd)]);
+                            }
                         }
                     }
                 }
-            }
-            if m.corner(ii) {
-                for face in m.at_edge(ii) {
-                    plan.faces.request(me, self.source(face), to, face);
-                }
-                if let Some((child, routes)) = &mut finer {
-                    if let Some(edge) = child.mesh.coincident(m.cell(ii)) {
-                        child.edge(routes, edge, to);
+                if m.corner(ii) {
+                    for face in m.at_edge(ii) {
+                        plan.faces.request(me, self.source(face), to, face);
+                    }
+                    if let Some((child, routes)) = &mut finer {
+                        if let Some(edge) = child.mesh.coincident(m.cell(ii)) {
+                            child.edge(routes, edge, to);
+                        }
                     }
                 }
-            }
-            for dd in 0..2 {
-                if m.face(ii + dd * m.size, true) {
-                    for jump in [-2, -1, 0, 1] {
-                        let jj = m.neighbor(ii, dd, jump);
-                        if self.source(jj) != to {
-                            self.residual(plan, &mut finer, jj, to);
+                for dd in 0..2 {
+                    if m.face(ii + dd * m.size, true) {
+                        for jump in [-2, -1, 0, 1] {
+                            let jj = m.neighbor(ii, dd, jump);
+                            if self.source(jj) != to {
+                                self.residual(plan, &mut finer, jj, to);
+                            }
                         }
                     }
                 }
@@ -174,25 +189,28 @@ impl Layout {
                 }
                 plan.restrictions.push(Domain::new(box_));
             }
-            for c in domain.extend(0, -2, 2).extend(1, -2, 2).iter() {
-                let ii = m.index(c);
-                let from = self.source(ii);
-                plan.samples.request(me, from, *rank, ii);
-                if domain.contains(c) {
-                    continue;
-                }
-                if m.interior(ii) || (0..2).any(|dd| m.face(ii + dd * m.size, false)) {
-                    plan.halo.request(me, from, *rank, ii);
-                }
-                if !m.interior(ii) {
-                    let (parent, routes) = coarse.as_mut().unwrap();
-                    let [x, y] = c.map(|v| v.div_euclid(2));
-                    for xx in x - 2..=x + 2 {
-                        for yy in y - 2..=y + 2 {
-                            let jj = parent.mesh.index([xx, yy]);
-                            let donor = parent.source(jj);
-                            routes.samples.request(me, donor, *rank, jj);
-                            routes.halo.request(me, donor, *rank, jj);
+            if *rank == me {
+                plan.samples.local.extend(domain.iter().map(|c| m.index(c)));
+            }
+            let padded = domain.extend(0, -2, 2).extend(1, -2, 2);
+            for strip in padded.guillotine_difference(domain) {
+                for c in strip.iter() {
+                    let ii = m.index(c);
+                    let from = self.source(ii);
+                    plan.samples.request(me, from, *rank, ii);
+                    if m.interior(ii) || (0..2).any(|dd| m.face(ii + dd * m.size, false)) {
+                        plan.halo.request(me, from, *rank, ii);
+                    }
+                    if !m.interior(ii) {
+                        let (parent, routes) = coarse.as_mut().unwrap();
+                        let [x, y] = c.map(|v| v.div_euclid(2));
+                        for xx in x - 2..=x + 2 {
+                            for yy in y - 2..=y + 2 {
+                                let jj = parent.mesh.index([xx, yy]);
+                                let donor = parent.source(jj);
+                                routes.samples.request(me, donor, *rank, jj);
+                                routes.halo.request(me, donor, *rank, jj);
+                            }
                         }
                     }
                 }
@@ -288,6 +306,13 @@ mod tests {
             assert_eq!(plan.edges.local.len(), 16 * 16);
             assert_eq!(inbound(&plan.faces), 7 * 16);
             assert_eq!(inbound(&plan.edges), 4 * 16);
+            let buf =
+                super::super::buffer::Buffer::new(layouts.into_iter().next().unwrap()).unwrap();
+            let cells = buf.scratch_cells();
+            assert!(
+                cells <= 22 * 22,
+                "{size} workers allocate {cells} scratch cells each"
+            );
         }
     }
 
@@ -309,6 +334,27 @@ mod tests {
             .unwrap();
             let mut levels = [root, fine];
             bind(&mut levels);
+            let seam = super::super::interface::Interface::new(
+                &Domain::new([
+                    Space {
+                        name: "i",
+                        lo: 32,
+                        hi: 40,
+                    },
+                    Space {
+                        name: "j",
+                        lo: 4,
+                        hi: 12,
+                    },
+                ]),
+                &levels[0],
+            );
+            if rr == 0 {
+                assert!(seam.footprint.is_empty() && seam.corners.is_empty());
+                assert!(seam.normal.iter().all(Vec::is_empty));
+            } else {
+                assert!(!seam.footprint.is_empty() && !seam.corners.is_empty());
+            }
             let fine = &levels[1];
             let plan = &fine.routes;
             if rr < 2 {
@@ -339,6 +385,9 @@ mod tests {
                     16
                 );
             }
+            let buf =
+                super::super::buffer::Buffer::new(levels.into_iter().last().unwrap()).unwrap();
+            assert_eq!(buf.scratch_cells(), if rr == 2 { 22 * 22 } else { 0 });
         }
     }
 }

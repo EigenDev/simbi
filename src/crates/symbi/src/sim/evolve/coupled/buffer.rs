@@ -1,0 +1,238 @@
+// =============================================================================
+// buffer.rs
+//
+// forecast fields in level coordinates for the restriction and prolongation
+// kernels. each worker stores its own rectangles plus the parent PPM reach.
+// periodic halo addresses refer to the same sample as their interior image.
+//
+// usage:
+//   let buffer = Buffer::new(layout)?;
+// =============================================================================
+use super::{Workspace, exchange::Team, geometry::recover, history::Transfers, tiles::Layout};
+use std::collections::HashMap;
+use symbi_algebra::Domain;
+use symbi_grid::Field;
+use symbi_refinement::refinement::transfer::{
+    bface_cf_halo_slabs, cf_ghost_slabs, prolong_face_field, prolong_field, restrict_bface,
+    restrict_cell_field,
+};
+use symbi_sim::state::{BfaceFields, Boundaries, BoundaryType};
+use symbi_xpu::{HostMemory, Result};
+
+type Cell = [isize; 2];
+
+pub(super) struct Block {
+    tile: usize,
+    cells: Domain<2>,
+    ghosts: Vec<Domain<2>>,
+    transverse: [Vec<Domain<2>>; 2],
+    pub fields: Vec<Field<f64, 2, HostMemory>>,
+    pub faces: BfaceFields<2, HostMemory>,
+}
+
+impl Block {
+    fn new(tile: usize, cells: Domain<2>, layout: &Layout) -> Result<Self> {
+        let boundaries = Boundaries::uniform(BoundaryType::CoarseFine);
+        let padded = |d: &Domain<2>, n: isize| d.extend(0, -n, n).extend(1, -n, n);
+        let halo = padded(&cells, 2);
+        let local = |slabs: Vec<Domain<2>>| {
+            slabs
+                .into_iter()
+                .filter(|s| s.overlaps(&halo))
+                .map(|s| s.intersect(&halo))
+                .collect()
+        };
+        let global = &layout.cells;
+        let ghosts = local(cf_ghost_slabs(&padded(global, 2), global, &boundaries));
+        let transverse = [0, 1].map(|dd| local(bface_cf_halo_slabs(global, &boundaries, dd)));
+        // two fine ghost cells span one parent cell. PPM reads two more.
+        let d = padded(&cells, 3);
+        Ok(Self {
+            tile,
+            cells,
+            ghosts,
+            transverse,
+            fields: (0..8).map(|_| Field::zeros(&d)).collect::<Result<_>>()?,
+            faces: BfaceFields {
+                b: [
+                    Field::zeros(&d.extend(0, 0, 1))?,
+                    Field::zeros(&d.extend(1, 0, 1))?,
+                ],
+            },
+        })
+    }
+
+    pub fn row(&self, c: Cell) -> [f64; 10] {
+        std::array::from_fn(|kk| {
+            if kk < 8 {
+                *self.fields[kk].at(c)
+            } else {
+                *self.faces[kk - 8].at(c)
+            }
+        })
+    }
+
+    fn restrict(&self, parent: &Self, region: &Domain<2>) {
+        for (src, dst) in self.fields.iter().zip(&parent.fields).take(6) {
+            restrict_cell_field(src, dst, region);
+        }
+        restrict_bface(&self.faces, &parent.faces, region);
+    }
+
+    fn prolong(&self, dst: &Self) {
+        let order = symbi_refinement::refinement::ProlongOrder::Ppm;
+        for slab in &dst.ghosts {
+            for (src, dst) in self.fields.iter().zip(&dst.fields) {
+                prolong_field(src, src, dst, slab, order, 1.);
+            }
+        }
+        for dd in 0..2 {
+            for slab in &dst.transverse[dd] {
+                prolong_face_field(dd, &self.faces.b, &self.faces.b, &dst.faces[dd], slab, 1.);
+            }
+        }
+    }
+}
+
+pub(super) struct Buffer {
+    pub layout: Layout,
+    blocks: Vec<Block>,
+    // global sample index to tile-local halo copies, including periodic images
+    halos: HashMap<usize, Vec<(usize, Cell)>>,
+}
+
+impl Buffer {
+    pub fn new(layout: Layout) -> Result<Self> {
+        let mut halos: HashMap<_, Vec<_>> = HashMap::new();
+        let mut blocks = Vec::new();
+        if let Some(me) = layout.worker {
+            let mesh = layout.mesh;
+            let outer = layout.cells.extend(0, -2, 2).extend(1, -2, 2);
+            for (rank, cells) in &layout.regions {
+                if *rank != me {
+                    continue;
+                }
+                let ii = blocks.len();
+                let block = Block::new(layout.active[ii], cells.clone(), &layout)?;
+                for c in block.fields[0].domain().iter() {
+                    if !cells.contains(c) && (layout.level == 0 || outer.contains(c)) {
+                        halos.entry(mesh.index(c)).or_default().push((ii, c));
+                    }
+                }
+                blocks.push(block);
+            }
+        } else {
+            blocks.push(Block::new(0, layout.cells.clone(), &layout)?);
+        }
+        Ok(Self {
+            layout,
+            blocks,
+            halos,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn scratch_cells(&self) -> usize {
+        self.blocks
+            .iter()
+            .map(|b| b.fields[0].domain().volume())
+            .sum()
+    }
+
+    fn block(&self, tile: usize) -> &Block {
+        self.blocks.iter().find(|b| b.tile == tile).unwrap()
+    }
+
+    pub fn at(&self, c: Cell) -> (&Block, Cell) {
+        if self.layout.worker.is_none() {
+            return (&self.blocks[0], c);
+        }
+        let tile = self.layout.owner(c);
+        if tile != usize::MAX {
+            return (self.block(tile), c);
+        }
+        let (ii, site) = self.halos[&self.layout.mesh.index(c)][0];
+        (&self.blocks[ii], site)
+    }
+
+    pub fn copies(&self, c: Cell, mut set: impl FnMut(&Block, Cell)) {
+        if self.layout.worker.is_none() {
+            set(&self.blocks[0], c);
+            return;
+        }
+        if self.layout.cells.contains(c) {
+            let tile = self.layout.owner(c);
+            if tile != usize::MAX {
+                set(self.block(tile), c);
+            }
+        }
+        if let Some(aliases) = self.halos.get(&self.layout.mesh.index(c)) {
+            for &(ii, site) in aliases {
+                set(&self.blocks[ii], site);
+            }
+        }
+    }
+
+    pub fn set(&self, c: Cell, row: [f64; 10]) {
+        self.copies(c, |b, site| {
+            for (field, x) in b.fields.iter().zip(row) {
+                field.set(site, x);
+            }
+            for dd in 0..2 {
+                b.faces[dd].set(site, row[8 + dd]);
+            }
+        });
+    }
+
+    pub fn advance(&self, w: &Workspace, view: impl Transfers, scale: f64) {
+        for b in &self.blocks {
+            for c in b.cells.iter() {
+                let ii = w.mesh.index(c);
+                for (kk, delta) in view.inc(ii, scale).into_iter().enumerate() {
+                    b.fields[kk].set(c, w.start[ii][kk] + delta);
+                }
+            }
+            for dd in 0..2 {
+                for c in b.cells.extend(dd, 0, 1).iter() {
+                    let ii = w.mesh.index(c);
+                    b.faces[dd].set(c, w.start[ii][6 + dd] + view.magnetic(ii, dd, scale));
+                }
+            }
+        }
+    }
+
+    pub fn primitives(&self) -> Option<()> {
+        for block in &self.blocks {
+            for c in block.cells.iter() {
+                let b = [0, 1].map(|dd| {
+                    let mut high = c;
+                    high[dd] += 1;
+                    0.5 * (block.faces[dd].at(c) + block.faces[dd].at(high))
+                });
+                let q = recover(std::array::from_fn(|kk| *block.fields[kk].at(c)), b)?;
+                for (field, x) in block.fields.iter().zip(q) {
+                    field.set(c, x);
+                }
+            }
+        }
+        Some(())
+    }
+
+    pub fn prolong(&self, dst: &Buffer) {
+        for child in &dst.blocks {
+            self.block(child.tile).prolong(child);
+        }
+    }
+
+    pub fn restrict_from(&self, child: &Buffer, cov: &Domain<2>, team: &mut Team) -> Result<()> {
+        if team.distributed() {
+            for (b, domain) in child.blocks.iter().zip(&child.layout.routes.restrictions) {
+                b.restrict(self.block(b.tile), domain);
+            }
+            self.restricted_faces(team, cov)?;
+        } else {
+            child.blocks[0].restrict(&self.blocks[0], cov);
+        }
+        Ok(())
+    }
+}

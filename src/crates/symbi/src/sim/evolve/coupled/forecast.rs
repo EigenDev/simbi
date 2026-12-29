@@ -10,129 +10,13 @@
 // =============================================================================
 use super::{
     Tree, Workspace,
+    buffer::Buffer,
     exchange::{Solves, Team},
     fan::{Nodes, Point},
-    geometry::recover,
     ghost::Ghosts,
     history::{self, History, Transfers},
     panels::Time,
-    tiles::Layout,
 };
-use symbi_algebra::Domain;
-use symbi_grid::Field;
-use symbi_refinement::refinement::transfer::{
-    bface_cf_halo_slabs, cf_ghost_slabs, prolong_face_field, prolong_field, restrict_bface,
-    restrict_cell_field,
-};
-use symbi_sim::state::{BfaceFields, Boundaries, BoundaryType};
-use symbi_xpu::HostMemory;
-
-pub(super) struct Buffer {
-    ghosts: Vec<Domain<2>>,
-    transverse: [Vec<Domain<2>>; 2],
-    pub(super) layout: Layout,
-    pub(super) fields: Vec<Field<f64, 2, HostMemory>>,
-    pub(super) faces: BfaceFields<2, HostMemory>,
-}
-
-impl Buffer {
-    pub(super) fn new(layout: Layout) -> symbi_xpu::Result<Self> {
-        let d = &layout.cells.extend(0, -2, 2).extend(1, -2, 2);
-        // the shared prolongation kernels use level coordinates. clip their
-        // output to the portions of the perimeter read by resident tiles.
-        let local = |slabs: Vec<Domain<2>>| {
-            if let Some(me) = layout.worker {
-                let mut pieces = Vec::new();
-                for (rank, domain) in &layout.regions {
-                    if me != *rank {
-                        continue;
-                    }
-                    let padded = domain.extend(0, -2, 2).extend(1, -2, 2);
-                    for slab in &slabs {
-                        if slab.overlaps(&padded) {
-                            pieces.push(slab.intersect(&padded));
-                        }
-                    }
-                }
-                pieces
-            } else {
-                slabs
-            }
-        };
-        let boundaries = Boundaries::uniform(BoundaryType::CoarseFine);
-        let ghosts = local(cf_ghost_slabs(d, &layout.cells, &boundaries));
-        let transverse =
-            [0, 1].map(|dd| local(bface_cf_halo_slabs(&layout.cells, &boundaries, dd)));
-        let fields = (0..8)
-            .map(|_| Field::zeros(d))
-            .collect::<symbi_xpu::Result<_>>()?;
-        Ok(Self {
-            ghosts,
-            transverse,
-            layout,
-            fields,
-            faces: BfaceFields {
-                b: [
-                    Field::zeros(&d.extend(0, 0, 1))?,
-                    Field::zeros(&d.extend(1, 0, 1))?,
-                ],
-            },
-        })
-    }
-
-    fn advance(&self, w: &Workspace, view: impl Transfers, scale: f64) {
-        let mesh = w.mesh;
-        for ii in w.start.keys() {
-            let c = mesh.cell(ii);
-            if mesh.interior(ii) && self.layout.owns(ii) {
-                for (kk, delta) in view.inc(ii, scale).into_iter().enumerate() {
-                    self.fields[kk].set(c, w.start[ii][kk] + delta);
-                }
-            }
-            for dd in 0..2 {
-                if mesh.face(ii + dd * mesh.size, false) && self.layout.touches(ii + dd * mesh.size)
-                {
-                    self.faces[dd].set(c, w.start[ii][6 + dd] + view.magnetic(ii, dd, scale));
-                }
-            }
-        }
-    }
-
-    fn primitives(&self, w: &Workspace) -> Option<()> {
-        let mesh = w.mesh;
-        for ii in w.start.keys() {
-            let c = mesh.cell(ii);
-            if !mesh.interior(ii) || !self.layout.owns(ii) {
-                continue;
-            }
-            let b = [0, 1].map(|dd| {
-                // the periodic mesh stores the high boundary at its low index.
-                let high = mesh.cell(mesh.above(mesh.index(c), dd));
-                0.5 * (self.faces[dd].at(c) + self.faces[dd].at(high))
-            });
-            let q = recover(std::array::from_fn(|kk| *self.fields[kk].at(c)), b)?;
-            for (field, x) in self.fields.iter().zip(q) {
-                field.set(c, x);
-            }
-        }
-        Some(())
-    }
-
-    pub(super) fn prolong(&self, dst: &Buffer) {
-        let order = symbi_refinement::refinement::ProlongOrder::Ppm;
-        for slab in &dst.ghosts {
-            for (src, dst) in self.fields.iter().zip(&dst.fields) {
-                prolong_field(src, src, dst, slab, order, 1.);
-            }
-        }
-        for dd in 0..2 {
-            for slab in &dst.transverse[dd] {
-                prolong_face_field(dd, &self.faces.b, &self.faces.b, &dst.faces[dd], slab, 1.);
-            }
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct Window<'a> {
     pub mesh: super::mesh::Mesh,
@@ -160,13 +44,11 @@ impl Window<'_> {
                 continue;
             }
             let q = super::panels::interpolate(self.path.map(|row| row[ii].q), z);
-            for (field, v) in buffer.fields.iter().zip(q) {
-                field.set(c, v);
-            }
             let b = super::panels::interpolate(self.path.map(|row| row[ii].b), z);
-            for (dd, v) in b.into_iter().enumerate() {
-                buffer.faces[dd].set(c, v);
-            }
+            buffer.set(
+                c,
+                std::array::from_fn(|kk| if kk < 8 { q[kk] } else { b[kk - 8] }),
+            );
         }
     }
 }
@@ -203,20 +85,7 @@ impl Patch<'_> {
             buf.advance(w, source(ll - self.base, w), self.dt / buf.layout.dx);
             if let Some(cov) = &buf.layout.coverage {
                 let child = &buffers[ll + 1];
-                let restrict = |domain: &symbi_algebra::Domain<2>| {
-                    for (src, dst) in child.fields.iter().zip(&buf.fields).take(6) {
-                        restrict_cell_field(src, dst, domain);
-                    }
-                    restrict_bface(&child.faces, &buf.faces, domain);
-                };
-                if team.distributed() {
-                    for domain in &child.layout.routes.restrictions {
-                        restrict(domain);
-                    }
-                    buf.restricted_faces(team, cov)?;
-                } else {
-                    restrict(cov);
-                }
+                buf.restrict_from(child, cov, team)?;
             }
         }
         self.fill(time);
@@ -224,42 +93,26 @@ impl Patch<'_> {
         for ll in self.base..self.base + count {
             let buf = &buffers[ll];
             let mesh = buf.layout.mesh;
-            if !team.all(buf.primitives(&work[ll - self.base]).is_some())? {
+            if !team.all(buf.primitives().is_some())? {
                 return Ok(None);
             }
             if ll > self.base {
                 buffers[ll - 1].prolong(buf);
             }
-            let point = |ii| {
-                let c = mesh.cell(ii);
-                Point::new(
-                    std::array::from_fn(|kk| *buf.fields[kk].at(c)),
-                    [0, 1].map(|dd| *buf.faces[dd].at(c)),
-                )
+            let row = |ii| {
+                let (block, c) = buf.at(mesh.cell(ii));
+                block.row(c)
             };
             if team.distributed() {
-                let rows = team.rows::<10>(mesh.size, &buf.layout.routes.samples, |ii| {
-                    let c = mesh.cell(ii);
-                    Some(std::array::from_fn(|kk| {
-                        if kk < 8 {
-                            *buf.fields[kk].at(c)
-                        } else {
-                            *buf.faces[kk - 8].at(c)
-                        }
-                    }))
-                })?;
-
-                for (ii, row) in rows {
-                    let c = mesh.cell(ii);
-                    for (field, v) in buf.fields.iter().zip(row) {
-                        field.set(c, v);
-                    }
-                    for dd in 0..2 {
-                        buf.faces[dd].set(c, row[8 + dd]);
-                    }
+                let rows = team.rows(mesh.size, &buf.layout.routes.samples, |ii| Some(row(ii)))?;
+                for (ii, values) in rows {
+                    buf.set(mesh.cell(ii), values);
                 }
             }
-            projected.push(work[ll - self.base].nodes[0].map(|ii, _| point(ii)));
+            projected.push(work[ll - self.base].nodes[0].map(|ii, _| {
+                let r = row(ii);
+                Point::new(std::array::from_fn(|kk| r[kk]), [r[8], r[9]])
+            }));
         }
         Ok(Some(projected))
     }

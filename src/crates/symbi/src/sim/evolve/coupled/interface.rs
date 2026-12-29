@@ -26,21 +26,28 @@ pub(super) struct Interface {
 }
 
 impl Interface {
-    pub fn new(coverage: &Domain<2>) -> Self {
+    pub fn new(coverage: &Domain<2>, parent: &Layout) -> Self {
+        // a fine ghost pair spans one coarse row. PPM and the
+        // residual stencils reach two further parent cells.
+        let apron = |d: &Domain<2>| d.extend(0, -3, 3).extend(1, -3, 3);
+        let local: Vec<_> = parent
+            .regions
+            .iter()
+            .filter(|(rank, _)| parent.worker == Some(*rank))
+            .map(|(_, d)| apron(d))
+            .collect();
+        let needed = |c: &Cell| parent.worker.is_none() || local.iter().any(|d| d.contains(*c));
+        let outer = apron(coverage);
+        let strips = if coverage.shape().into_iter().all(|n| n > 4) {
+            outer.guillotine_difference(&coverage.extend(0, 2, -2).extend(1, 2, -2))
+        } else {
+            vec![outer]
+        };
         let mut result = Self {
-            // a fine ghost pair spans one coarse row. the PPM stencil
-            // reaches two more rows on either side of that row.
-            footprint: coverage
-                .extend(0, -3, 3)
-                .extend(1, -3, 3)
+            footprint: strips
                 .iter()
-                .filter(|c| {
-                    coverage
-                        .spaces
-                        .iter()
-                        .zip(c)
-                        .any(|(s, &x)| x < s.lo + 2 || x >= s.hi - 2)
-                })
+                .flat_map(|slab| slab.iter())
+                .filter(needed)
                 .collect(),
             corners: vec![],
             normal: Default::default(),
@@ -54,17 +61,19 @@ impl Interface {
                 for jj in tangent.lo..=tangent.hi {
                     let mut c = [side; 2];
                     c[tt] = jj;
-                    if dd == 0 || (jj != tangent.lo && jj != tangent.hi) {
+                    if needed(&c) && (dd == 0 || (jj != tangent.lo && jj != tangent.hi)) {
                         result.corners.push(c);
                     }
-                    if jj < tangent.hi {
+                    if needed(&c) && jj < tangent.hi {
                         result.normal[dd].push(c);
                     }
                     // one adjacent face extends away from the patch.
                     if side == normal.lo {
                         c[dd] -= 1;
                     }
-                    result.transverse[tt].push(c);
+                    if needed(&c) {
+                        result.transverse[tt].push(c);
+                    }
                 }
             }
         }
