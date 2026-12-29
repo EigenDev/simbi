@@ -1,3 +1,4 @@
+from .session import SourceKernel, SourceSession, SourceSnapshot
 from .census import BinAxis, Cadence, Census, linear_edges, log_edges
 from .equilibrium import (
     Equilibrium,
@@ -70,6 +71,9 @@ from .dag_expression import (
 )
 
 __all__ = [
+    "SourceKernel",
+    "SourceSession",
+    "SourceSnapshot",
     "Equilibrium",
     "gradient",
     "isentropic_atmosphere",

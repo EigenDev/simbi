@@ -30,6 +30,7 @@ mod run_checks;
 mod run_stack;
 mod seed_agreement;
 mod seed_scope;
+mod source_plan;
 mod sources;
 mod tracers;
 mod validation;
@@ -484,6 +485,7 @@ fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(device_launch_count, m)?)?;
     m.add_function(wrap_pyfunction!(halo_strip_count, m)?)?;
     m.add_function(wrap_pyfunction!(device_identity, m)?)?;
+    m.add_class::<source_plan::SourcePlan>()?;
     m.add_class::<NativeRunDiagnostics>()?;
     m.add_class::<NativeProjectionDiagnostics>()?;
     m.add_class::<NativeGuardDiagnostics>()?;
