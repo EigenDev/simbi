@@ -12,8 +12,8 @@
 //
 // the endpoint moves f64 bit patterns under transfer ids and never sees a
 // field or a region. `Link` is the byte-frame carrier beneath it: the in-process
-// `Loopback` here, the socket mesh in `tcp`. every buffer the endpoint owns is
-// allocated at construction and holds its size for the session; the phase
+// `Loopback` here, the socket mesh in `tcp`. fixed halo buffers are
+// allocated at construction and hold their size for the session; the phase
 // bookkeeping reuses its vectors, so open, progress, close, and finish allocate
 // nothing.
 //
@@ -41,6 +41,8 @@ pub use counts::{PhaseCounts, PhaseCountsBuilder, PASS_KINDS};
 
 mod link;
 pub use link::{Link, Loopback};
+
+mod neighbors;
 
 mod progress;
 
@@ -237,6 +239,7 @@ pub struct Fabric<L: Link> {
     link: L,
     grants: GrantTable,
     slots: Vec<Slot>,
+    neighbors: bool,
     /// the number of transfers this worker sends to `[peer][axis]` at an exchange point with
     /// no entry in `point_sends`
     sends_per_peer_axis: Vec<Vec<u32>>,
@@ -295,6 +298,7 @@ impl<L: Link> Fabric<L> {
             axes,
             link,
             grants: GrantTable::new(workers, axes),
+            neighbors: false,
             slots: lens
                 .iter()
                 .map(|&len| Slot {
@@ -455,7 +459,7 @@ impl<L: Link> Fabric<L> {
         self.stats
     }
 
-    /// the bytes this endpoint holds in buffers: fixed for the session.
+    /// the active value bytes across the halo buffers.
     pub fn buffer_bytes(&self) -> usize {
         self.slots
             .iter()
