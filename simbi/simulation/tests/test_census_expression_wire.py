@@ -254,6 +254,7 @@ def test_preflight_rejects_mismatched_labels() -> None:
 
 # ---- the full crossing: python registration -> rust lowering ---------------------------
 
+@pytest.mark.simulation
 def test_a_registered_census_lowers_in_the_backend() -> None:
     # the whole wire in one step: a Census built from expressions, serialized, and
     # compiled by the rust backend. this is what proves the python emitter and the
@@ -276,6 +277,7 @@ def test_a_registered_census_lowers_in_the_backend() -> None:
     backend.validate_simulation(sim_info=payload)
 
 
+@pytest.mark.simulation
 def test_the_backend_rejects_a_census_it_cannot_lower() -> None:
     # an expression outside the lowerable set must be refused at setup, naming the
     # registration, rather than failing at the first sample.
@@ -297,6 +299,7 @@ def test_the_backend_rejects_a_census_it_cannot_lower() -> None:
         backend.validate_simulation(sim_info=payload)
 
 
+@pytest.mark.simulation
 def test_the_backend_rejects_a_duplicate_census_name() -> None:
     # the name is the checkpoint group. the rust side refuses a collision even if a
     # config assembled the list without going through the runner preflight.

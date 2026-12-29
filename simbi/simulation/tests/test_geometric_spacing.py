@@ -106,6 +106,7 @@ def test_mesh_config_reconstructs_independent_geometric_axes():
 
 
 @pytest.mark.parametrize(("axis", "ratio"), [(2, 1.04), (3, 0.96)])
+@pytest.mark.simulation
 def test_transverse_geometric_axis_evolves_and_round_trips(
     axis, ratio, tmp_path: Path
 ):

@@ -13,7 +13,6 @@ import h5py
 import numpy as np
 import pytest
 
-import simbi.libs.cpu_ext as backend
 from simbi.simulation.runner import run, to_execution_dict
 from simbi.types import TracerScheme
 from simbi_configs.examples.newtonian.decomposed_tabulated_geometric import (
@@ -95,11 +94,15 @@ def test_traced_kh_initial_state_is_repeatable():
 
 
 @pytest.mark.parametrize("factory", EXAMPLE_FACTORIES)
+@pytest.mark.simulation
 def test_canonical_example_passes_rust_preflight(factory):
+    import simbi.libs.cpu_ext as backend
+
     backend.validate_simulation(sim_info=to_execution_dict(factory()))
 
 
 @pytest.mark.parametrize("factory", EXAMPLE_FACTORIES)
+@pytest.mark.simulation
 def test_canonical_example_advances_one_production_step(factory, tmp_path: Path):
     problem = factory(data_directory=tmp_path / factory.__name__)
 

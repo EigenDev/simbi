@@ -15,7 +15,6 @@ from typing import Annotated
 import pytest
 
 import simbi.expression as expr
-import simbi.libs.cpu_ext as backend
 from simbi import ProblemParam
 from simbi.simulation import runner
 from simbi.simulation.runner import to_execution_dict
@@ -52,6 +51,7 @@ def test_validate_problem_calls_rust_preflight(monkeypatch, capsys) -> None:
     assert "validation passed" in capsys.readouterr().out
 
 
+@pytest.mark.simulation
 def test_validate_problem_writes_no_output_directory(tmp_path) -> None:
     output = tmp_path / "must-not-exist"
     runner.validate_problem(SodProblem(data_directory=str(output)))
@@ -66,7 +66,10 @@ def test_execution_dict_records_the_exact_config_source() -> None:
     assert payload["config_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
 
 
+@pytest.mark.simulation
 def test_rust_preflight_rejects_bare_source_payload() -> None:
+    import simbi.libs.cpu_ext as backend
+
     payload = to_execution_dict(SodProblem())
     payload["source_expressions"] = [{"outputs": [0], "nodes": []}]
 
@@ -74,7 +77,10 @@ def test_rust_preflight_rejects_bare_source_payload() -> None:
         backend.validate_simulation(sim_info=payload)
 
 
+@pytest.mark.simulation
 def test_rust_preflight_rejects_bare_boundary_payload() -> None:
+    import simbi.libs.cpu_ext as backend
+
     payload = to_execution_dict(SodProblem())
     payload["boundary_conditions"][0] = "dynamic"
     payload["bx1_inner_expressions"] = {"outputs": [0], "nodes": []}
@@ -188,7 +194,10 @@ def test_expression_validation_accepts_cartesian_enum_for_rotating_frame() -> No
     runner._validate_expression_payloads(payload)
 
 
+@pytest.mark.simulation
 def test_rust_preflight_accepts_tabulated_source_payload() -> None:
+    import simbi.libs.cpu_ext as backend
+
     graph = expr.ExprGraph()
     radius = expr.variable("x1", graph)
     acceleration = expr.tabulated_1d(

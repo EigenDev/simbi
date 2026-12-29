@@ -301,6 +301,7 @@ def test_validation_refuses_a_width_the_rows_contradict_from_the_row_it_already_
 
 
 @pytest.mark.parametrize(("outputs", "row"), [(4, ROW_OF_TWO), (5, ROW_OF_THREE)])
+@pytest.mark.simulation
 def test_validation_passes_the_width_the_rows_take(tmp_path: Path, capsys, outputs: int, row: tuple[float, ...]) -> None:
     plane, _ = _counting_plane(outputs, row)
     runner.validate_problem(plane(data_directory=str(tmp_path / "out")))
