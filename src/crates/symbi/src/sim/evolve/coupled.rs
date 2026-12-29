@@ -18,6 +18,7 @@ mod history;
 mod interface;
 mod mesh;
 mod panels;
+mod tiles;
 mod transfer;
 
 use super::{KernelSet, NoDepletion, Recording, march};
@@ -25,7 +26,7 @@ use crate::prelude::Solver;
 use crate::regimes::substrate_rmhd::RmhdSubstrateKernelSet;
 use crate::sim::state::*;
 use geometry::{Pair, Q};
-pub use hierarchy::CoupledHierarchy;
+pub use hierarchy::{CoupledHierarchy, CoupledTiles};
 use symbi_geometry::Cartesian;
 use symbi_hydro::{eos::IdealGas, rmhd::Rmhd};
 use symbi_sim::stage::{
@@ -163,7 +164,7 @@ impl super::Stages<2, 3, HostMemory, Kernels> for Workspace {
     fn run(&mut self, s: &Store, k: &Kernels, args: StageArgs) -> StageOutcome {
         let due = fold_stage_before_update(s, k, args, None, &mut |_| {});
         let predicted = self.transfer(s, args);
-        let result = self.finish(s, k, args, due, predicted);
+        let result = self.finish(s, k, args, due, predicted.then_some([0; 2]));
         if result == StageOutcome::RetryStep {
             self.counts.retries += 1;
         } else if args.stage == 2 {
@@ -184,11 +185,11 @@ impl Workspace {
         k: &Kernels,
         args: StageArgs,
         due: symbi_sim::stage::UpdateDue,
-        predicted: bool,
+        correction: Option<[isize; 2]>,
     ) -> StageOutcome {
         let after = due.apply(s, k, args);
-        if predicted {
-            self.accumulate(s, args);
+        if let Some(offset) = correction {
+            self.accumulate(s, args, offset);
         }
         let marks = fold_stage_through_mark_from(s, k, args, MadeApart::Update(after), &mut |_| {});
         self.corrected |= marks > 0;

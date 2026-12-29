@@ -15,8 +15,7 @@ use super::{
     mesh::Mesh,
 };
 
-fn stored(s: &Store, ii: usize, mesh: Mesh) -> Q {
-    let c = mesh.cell(ii);
+fn stored(s: &Store, c: [isize; 2], ii: usize, mesh: Mesh) -> Q {
     let u = &s.fields.cons;
     let m = s.fields.mhd.as_ref().unwrap();
     // gas is cell-centered. each staggered component owns one
@@ -41,8 +40,7 @@ fn stored(s: &Store, ii: usize, mesh: Mesh) -> Q {
         q[7],
     ]
 }
-fn input(s: &Store, ii: usize, mesh: Mesh) -> Point {
-    let c = mesh.cell(ii);
+fn input(s: &Store, c: [isize; 2], ii: usize, mesh: Mesh) -> Point {
     let p = &s.fields.prim;
     let m = s.fields.mhd.as_ref().unwrap();
     let q = [
@@ -66,7 +64,7 @@ fn input(s: &Store, ii: usize, mesh: Mesh) -> Point {
     Point { q, b, w }
 }
 
-fn flux(s: &Store, dd: usize, c: [isize; 2]) -> U {
+pub(super) fn flux(s: &Store, dd: usize, c: [isize; 2]) -> U {
     let f = &s.fields.flux[dd];
     [
         *f.den.at(c),
@@ -76,6 +74,16 @@ fn flux(s: &Store, dd: usize, c: [isize; 2]) -> U {
         *f.mom[2].at(c),
         *s.fields.mhd.as_ref().unwrap().bflux[dd][2].at(c),
     ]
+}
+
+pub(super) fn set_flux(s: &Store, dd: usize, c: [isize; 2], v: U) {
+    let f = &s.fields.flux[dd];
+    f.den.set(c, v[0]);
+    f.nrg_field().unwrap().set(c, v[1]);
+    for kk in 0..3 {
+        f.mom[kk].set(c, v[2 + kk]);
+    }
+    s.fields.mhd.as_ref().unwrap().bflux[dd][2].set(c, v[5]);
 }
 
 pub(super) struct Workspace {
@@ -114,72 +122,97 @@ impl Workspace {
 
     pub(super) fn transfer(&mut self, s: &Store, args: StageArgs) -> bool {
         let mesh = self.mesh;
-        if args.stage == 0 {
-            self.start.clear();
-            self.start
-                .extend((0..mesh.size).map(|ii| stored(s, ii, mesh)));
-            self.corrected = false;
-        }
-        if self.corrected {
+        if args.stage < 2 {
+            self.capture(args, s.geom.dx[0], |c| (s, c));
             return false;
         }
-        if args.stage < 2 {
-            let points = &mut self.nodes[args.stage];
-            points.clear();
-            points.extend((0..mesh.size).map(|ii| input(s, ii, mesh)));
-            let emf = &s.fields.mhd.as_ref().unwrap().efield[0];
-            let join = |x: f64, y: f64| if args.stage == 0 { y } else { 0.25 * (x + y) };
-            for (ii, e) in self.edges.iter_mut().enumerate() {
-                if !mesh.corner(ii) {
-                    continue;
-                }
-                *e = join(*e, *emf.at(mesh.cell(ii)));
-            }
-            for (ii, f) in self.faces.iter_mut().enumerate() {
-                if !mesh.face(ii, false) {
-                    continue;
-                }
-                let a = flux(s, ii / mesh.size, mesh.cell(ii));
-                *f = std::array::from_fn(|jj| join(f[jj], a[jj]));
-            }
-            // retain the first two conservative increments before the
-            // forecast replaces the face scratch in the last stage.
-            if args.stage == 0 {
-                return false;
-            }
-            let scale = args.dt / s.geom.dx[0];
-            for (ii, du) in self.pending.iter_mut().enumerate() {
-                if !mesh.interior(ii) {
-                    continue;
-                }
-                *du = std::array::from_fn(|kk| {
-                    let difference = |dd: usize| {
-                        let base = dd * mesh.size;
-                        self.faces[base + ii][kk] - self.faces[base + mesh.above(ii, dd)][kk]
-                    };
-                    scale * difference(0) + scale * difference(1)
-                });
-            }
+        if self.corrected {
             return false;
         }
         let [a, b] = &self.nodes;
         let Some(mean) = predict(a, b, &self.start, mesh, args.dt / s.geom.dx[0]) else {
             return false;
         };
-        if !self.prepare(s, mean.view(None)) {
+        if !self.prepare(|c| (s, c), mean.view(None)) {
             return false;
         }
-        self.install(s);
+        self.install(s, [0; 2]);
         true
+    }
+
+    pub(super) fn capture<'a>(
+        &mut self,
+        args: StageArgs,
+        dx: f64,
+        at: impl Fn([isize; 2]) -> (&'a Store, [isize; 2]),
+    ) {
+        let mesh = self.mesh;
+        if args.stage == 0 {
+            self.start.clear();
+            self.start.extend((0..mesh.size).map(|ii| {
+                let (s, c) = at(mesh.cell(ii));
+                stored(s, c, ii, mesh)
+            }));
+            self.corrected = false;
+        }
+        if self.corrected {
+            return;
+        }
+        debug_assert!(args.stage < 2);
+        let points = &mut self.nodes[args.stage];
+        points.clear();
+        points.extend((0..mesh.size).map(|ii| {
+            let (s, c) = at(mesh.cell(ii));
+            input(s, c, ii, mesh)
+        }));
+
+        let join = |x: f64, y: f64| if args.stage == 0 { y } else { 0.25 * (x + y) };
+        for (ii, e) in self.edges.iter_mut().enumerate() {
+            if !mesh.corner(ii) {
+                continue;
+            }
+            let (s, c) = at(mesh.cell(ii));
+            *e = join(*e, *s.fields.mhd.as_ref().unwrap().efield[0].at(c));
+        }
+        for (ii, f) in self.faces.iter_mut().enumerate() {
+            if !mesh.face(ii, false) {
+                continue;
+            }
+            let (s, c) = at(mesh.cell(ii));
+            let a = flux(s, ii / mesh.size, c);
+            *f = std::array::from_fn(|jj| join(f[jj], a[jj]));
+        }
+        // retain the first two conservative increments before the
+        // forecast replaces the face scratch in the last stage.
+        if args.stage == 0 {
+            return;
+        }
+        let scale = args.dt / dx;
+        for (ii, du) in self.pending.iter_mut().enumerate() {
+            if !mesh.interior(ii) {
+                continue;
+            }
+            *du = std::array::from_fn(|kk| {
+                let difference = |dd: usize| {
+                    let base = dd * mesh.size;
+                    self.faces[base + ii][kk] - self.faces[base + mesh.above(ii, dd)][kk]
+                };
+                scale * difference(0) + scale * difference(1)
+            });
+        }
+        return;
     }
 
     // with RK3 weights (1,1,4)/6 the last sample is 3/2 times the
     // forecast mean minus a quarter of each earlier transfer. prepare
     // every slot before publishing any change to the stage fields.
-    pub(super) fn prepare(&mut self, s: &Store, mean: View<'_>) -> bool {
+    pub(super) fn prepare<'a>(
+        &mut self,
+        at: impl Fn([isize; 2]) -> (&'a Store, [isize; 2]),
+        mean: View<'_>,
+    ) -> bool {
         let mesh = self.mesh;
-        let m = s.fields.mhd.as_ref().unwrap();
-        let p = m.poynting.as_ref().unwrap();
+
         for (ii, edge) in self.edges.iter_mut().enumerate() {
             if !mesh.corner(ii) {
                 continue;
@@ -196,7 +229,9 @@ impl Workspace {
             }
             let dd = ii / mesh.size;
             let jj = ii % mesh.size;
-            let c = mesh.cell(jj);
+            let (s, c) = at(mesh.cell(jj));
+            let m = s.fields.mhd.as_ref().unwrap();
+            let p = m.poynting.as_ref().unwrap();
             let avg = mean.flux(ii);
             *f = std::array::from_fn(|kk| 1.5 * avg[kk] - f[kk]);
             // the intercept includes the covariance of EMF and resolved
@@ -214,12 +249,12 @@ impl Workspace {
         true
     }
 
-    pub(super) fn install(&self, s: &Store) {
+    pub(super) fn install(&self, s: &Store, offset: [isize; 2]) {
         let mesh = self.mesh;
         let m = s.fields.mhd.as_ref().unwrap();
         let p = m.poynting.as_ref().unwrap();
         for c in s.geom.interior.extend(0, 0, 1).extend(1, 0, 1).iter() {
-            let ii = mesh.index(c);
+            let ii = mesh.index(std::array::from_fn(|dd| c[dd] + offset[dd]));
             m.efield[0].set(c, self.edges[ii]);
             p.efield_own[0].set(c, self.edges[ii]);
             for dd in 0..2 {
@@ -227,22 +262,15 @@ impl Workspace {
                     continue;
                 }
                 let jj = ii + dd * mesh.size;
-                let v = self.faces[jj];
-                let f = &s.fields.flux[dd];
                 p.face_nrg[dd].set(c, self.intercept[jj]);
-                f.den.set(c, v[0]);
-                f.nrg_field().unwrap().set(c, v[1]);
-                for kk in 0..3 {
-                    f.mom[kk].set(c, v[2 + kk]);
-                }
-                m.bflux[dd][2].set(c, v[5]);
+                set_flux(s, dd, c, self.faces[jj]);
             }
         }
     }
 
     // compensate the addition to the step entry. a rejected attempt
     // overwrites scratch only. the face curl remains owned by CT.
-    pub(super) fn accumulate(&mut self, s: &Store, args: StageArgs) {
+    pub(super) fn accumulate(&mut self, s: &Store, args: StageArgs, offset: [isize; 2]) {
         let mesh = self.mesh;
         let m = s.fields.mhd.as_ref().unwrap();
         let u = &s.fields.cons;
@@ -255,11 +283,8 @@ impl Workspace {
             &m.bcell[2],
         ];
         let scale = args.dt / s.geom.dx[0];
-        for ii in 0..mesh.size {
-            if !mesh.interior(ii) {
-                continue;
-            }
-            let c = mesh.cell(ii);
+        for c in s.geom.interior.iter() {
+            let ii = mesh.index(std::array::from_fn(|dd| c[dd] + offset[dd]));
             for (kk, field) in fields.iter().enumerate() {
                 let mut value = self.pending[ii][kk];
                 for dd in 0..2 {

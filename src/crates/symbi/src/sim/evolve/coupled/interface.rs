@@ -5,9 +5,13 @@
 // parent curl and fine subfaces set the parent's conservative transfer.
 //
 // usage:
-//   Interface::new(coverage).exchange(parent, child)
+//   interface.exchange(tiles, parent_layout, child_layout)
 // =============================================================================
-use super::Store;
+use super::{
+    Tree,
+    tiles::Layout,
+    transfer::{flux, set_flux},
+};
 use symbi_algebra::Domain;
 use symbi_discretize::constrained_transport::{Axis, Face, Induction};
 
@@ -66,20 +70,34 @@ impl Interface {
         result
     }
 
-    pub fn exchange(&self, parent: &Store, child: &Store) {
-        let coarse = parent.fields.mhd.as_ref().unwrap();
-        let fine = child.fields.mhd.as_ref().unwrap();
-        let p = coarse.poynting.as_ref().unwrap();
-        for &c in &self.corners {
-            let e = *fine.efield[0].at(c.map(|x| 2 * x));
-            coarse.efield[0].set(c, e);
-            p.efield_own[0].set(c, e);
+    pub fn exchange(&self, tiles: &[Tree], parent: &Layout, child: &Layout) {
+        for &site in &self.corners {
+            let (s, fine) = child.at(tiles, site.map(|x| 2 * x));
+            let e = *s.fields.mhd.as_ref().unwrap().efield[0].at(fine);
+            let [x, y] = site;
+            parent.visit(
+                tiles,
+                site,
+                [site, [x - 1, y], [x, y - 1], [x - 1, y - 1]],
+                |store, c| {
+                    let coarse = store.fields.mhd.as_ref().unwrap();
+                    coarse.efield[0].set(c, e);
+                    coarse.poynting.as_ref().unwrap().efield_own[0].set(c, e);
+                },
+            );
         }
         for normal in [Axis::X, Axis::Y] {
             let dd = normal.index();
+            let adjacent = |site: Cell| {
+                let mut below = site;
+                below[dd] -= 1;
+                [site, below]
+            };
             let face = Face { normal, at: [0; 3] };
-            let energy = parent.fields.flux[dd].nrg_field().unwrap();
-            for &c in &self.transverse[dd] {
+            for &site in &self.transverse[dd] {
+                let (store, c) = parent.at(tiles, site);
+                let coarse = store.fields.mhd.as_ref().unwrap();
+                let p = coarse.poynting.as_ref().unwrap();
                 let f = face.compatible_energy_flux(
                     2,
                     *p.face_nrg[dd].at(c),
@@ -92,19 +110,20 @@ impl Interface {
                         resolved: *p.face_mag[dd][axis.index()].at(c),
                     },
                 );
-                energy.set(c, f);
+                parent.visit(tiles, site, adjacent(site), |dst, c| {
+                    dst.fields.flux[dd].nrg_field().unwrap().set(c, f)
+                });
             }
-            let mut dst = parent.fields.flux[dd].exchange_fields();
-            let mut src = child.fields.flux[dd].exchange_fields();
-            dst.push(&coarse.bflux[dd][2]);
-            src.push(&fine.bflux[dd][2]);
-            for &c in &self.normal[dd] {
-                let lo = c.map(|x| 2 * x);
+            for &site in &self.normal[dd] {
+                let (s, lo) = child.at(tiles, site.map(|x| 2 * x));
                 let mut hi = lo;
                 hi[1 - dd] += 1;
-                for (to, from) in dst.iter().zip(&src) {
-                    to.set(c, 0.5 * (from.at(lo) + from.at(hi)));
-                }
+                let a = flux(s, dd, lo);
+                let b = flux(s, dd, hi);
+                let mean = std::array::from_fn(|kk| 0.5 * (a[kk] + b[kk]));
+                parent.visit(tiles, site, adjacent(site), |dst, c| {
+                    set_flux(dst, dd, c, mean)
+                });
             }
         }
     }

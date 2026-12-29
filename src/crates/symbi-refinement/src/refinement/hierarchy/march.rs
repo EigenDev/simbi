@@ -162,7 +162,9 @@ where
         self.priming = false;
     }
 
-    fn init_levels_body(&mut self) {
+    /// restrict the initial staggered field from the leaves inward.
+    /// the caller owns primitive recovery and halo exchange on each level.
+    pub fn prime_magnetic_faces(&self) {
         for ll in (0..self.levels.len().saturating_sub(1)).rev() {
             if self.levels[ll].state.fields.mhd.is_none() {
                 continue;
@@ -179,6 +181,10 @@ where
             self.restrict_faces_into(ll);
             bcell_from_bface_region(cmhd, coarse.state.fields.cons.nrg_field(), cov);
         }
+    }
+
+    fn init_levels_body(&mut self) {
+        self.prime_magnetic_faces();
         for ll in 0..self.levels.len() {
             let lvl = &self.levels[ll];
             lvl.kernels.c2p(&lvl.state);
@@ -332,10 +338,25 @@ where
         candidate: f64,
         mut stages: impl FnMut(&mut Self, f64, IntervalPass) -> IntervalDecision,
     ) -> symbi_sim::step_transaction::RootStepReport {
+        Self::try_collective_interval(std::slice::from_mut(self), candidate, |tiles, dt, pass| {
+            stages(&mut tiles[0], dt, pass)
+        })
+    }
+
+    /// run a single attempt transaction over all participating hierarchies.
+    /// the stage driver supplies one collective decision and owns cut halos
+    /// on every pass. each tile retains its own field and sidecar snapshots.
+    pub fn try_collective_interval(
+        tiles: &mut [Self],
+        candidate: f64,
+        mut stages: impl FnMut(&mut [Self], f64, IntervalPass) -> IntervalDecision,
+    ) -> symbi_sim::step_transaction::RootStepReport {
         use symbi_sim::step_transaction::{RootStep, RootStepReport};
-        if self.levels.is_empty()
-            || self.levels.iter().any(|level| !level.kernels.rollback_snapshot_is_complete(&level.state))
-        {
+        if tiles.is_empty() || tiles.iter().any(|h| {
+            h.levels.is_empty() || h.levels.iter().any(|level| {
+                !level.kernels.rollback_snapshot_is_complete(&level.state)
+            })
+        }) {
             return RootStepReport {
                 step: RootStep::Halted(StepHalt::Unrecoverable {
                     detail: "synchronized interval requires a root and complete level snapshots".into(),
@@ -343,10 +364,22 @@ where
                 rejected: 0,
             };
         }
-        let root = &self.levels[0].state;
+        let root = &tiles[0].levels[0].state;
         let (time, guard) = (root.time, root.retry_guard);
-        let mut attempt = SingleRootAttempt {
-            hier: self,
+        if tiles[1..].iter().any(|h| {
+            let s = &h.levels[0].state;
+            s.time != time || s.iteration != root.iteration
+                || s.retry_guard != guard || s.severe_streak != root.severe_streak
+        }) {
+            return RootStepReport {
+                step: RootStep::Halted(StepHalt::Unrecoverable {
+                    detail: "collective interval requires a common root clock and retry guard".into(),
+                }),
+                rejected: 0,
+            };
+        }
+        let mut attempt = HierarchyAttempt {
+            tiles,
             restorable: false,
             sidecars: None,
             synchronized: Some(&mut stages),
@@ -366,8 +399,8 @@ where
         self.establish_decision_exclusion();
         let time = self.levels[0].state.time;
         let guard = self.levels[0].state.retry_guard;
-        let mut attempt = SingleRootAttempt {
-            hier: self,
+        let mut attempt = HierarchyAttempt {
+            tiles: std::slice::from_mut(self),
             restorable: false,
             sidecars: None,
             synchronized: None,
@@ -502,7 +535,7 @@ where
 /// the attempts of one hierarchy's root step: every level's retry snapshot when the step can be
 /// rejected, the finer levels' attempt entry, and the host side-cars (tracers, bodies, motion,
 /// clocks, censuses) captured at the first attempt
-struct SingleRootAttempt<'h, R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>
+struct HierarchyAttempt<'h, R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>
 where
     R: Regime<f64, NDIM> + Copy,
     M: Metric<f64, NDIM> + Copy + Send + Sync,
@@ -511,14 +544,15 @@ where
     Mem: MemorySpace + Sync,
     K: KernelSet<NDIM, DOF, Mem, f64>,
 {
-    hier: &'h mut Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>,
+    tiles: &'h mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
     restorable: bool,
-    sidecars: Option<HierarchyRetrySidecars<NDIM>>,
-    synchronized: Option<&'h mut dyn FnMut(&mut Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>, f64, IntervalPass) -> IntervalDecision>,
+    // keep the single hierarchy snapshot inline and allocate only for peer tiles.
+    sidecars: Option<(HierarchyRetrySidecars<NDIM>, Vec<HierarchyRetrySidecars<NDIM>>)>,
+    synchronized: Option<&'h mut dyn FnMut(&mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>], f64, IntervalPass) -> IntervalDecision>,
 }
 
 impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K> RootAttempt
-    for SingleRootAttempt<'_, R, NDIM, DOF, M, E, S, Mem, K>
+    for HierarchyAttempt<'_, R, NDIM, DOF, M, E, S, Mem, K>
 where
     R: Regime<f64, NDIM> + Copy,
     M: Metric<f64, NDIM> + Copy + Send + Sync,
@@ -530,27 +564,29 @@ where
     type Error = std::convert::Infallible;
 
     fn rejectable(&mut self) -> bool {
-        self.synchronized.is_some() || self.hier.root_step_rejectable()
+        self.synchronized.is_some() || self.tiles[0].root_step_rejectable()
     }
 
     fn capture(&mut self, _dt: f64, restorable: bool) -> Result<(), Self::Error> {
-        let hier = &mut *self.hier;
-        if self.sidecars.is_none() {
-            self.sidecars = Some(hier.snapshot_retry_sidecars());
-        }
+        self.sidecars.get_or_insert_with(|| {
+            let mut snapshots = self.tiles.iter().map(Hierarchy::snapshot_retry_sidecars);
+            (snapshots.next().expect("a root tile"), snapshots.collect())
+        });
         self.restorable = restorable;
-        if restorable {
-            for level in &hier.levels {
-                level.kernels.snapshot_retry(&level.state);
+        for hier in &*self.tiles {
+            if restorable {
+                for level in &hier.levels {
+                    level.kernels.snapshot_retry(&level.state);
+                }
             }
+            hier.snapshot_attempt_entry();
         }
-        hier.snapshot_attempt_entry();
         Ok(())
     }
 
     fn run(&mut self, dt: f64) -> Result<bool, Self::Error> {
         if let Some(stages) = &mut self.synchronized {
-            match stages(self.hier, dt, IntervalPass::Primary) {
+            match stages(self.tiles, dt, IntervalPass::Primary) {
                 IntervalDecision::Complete => return Ok(true),
                 IntervalDecision::Reject => return Ok(false),
                 IntervalDecision::Unavailable => {}
@@ -558,15 +594,15 @@ where
             symbi_sim::step_transaction::restore_entry(self)?;
             self.capture(dt, true)?;
             let stages = self.synchronized.as_mut().expect("the interval owns the stage plan");
-            return Ok(stages(self.hier, dt, IntervalPass::Alternate) == IntervalDecision::Complete);
+            return Ok(stages(self.tiles, dt, IntervalPass::Alternate) == IntervalDecision::Complete);
         }
         // a slip-enabled draining body runs the palindromic D-M-H-M-D coupled step in place of the
         // plain RK march; the capture above (taken before the first D) is the boundary its retry
         // restores to. a body with no magnetic slip keeps the ordinary advance bit-for-bit.
-        let failed = if self.hier.finest_has_magnetic_slip() {
-            self.hier.advance_slip_coupled_step(0, dt, 0.0)
+        let failed = if self.tiles[0].finest_has_magnetic_slip() {
+            self.tiles[0].advance_slip_coupled_step(0, dt, 0.0)
         } else {
-            self.hier.advance_level(0, dt, 0.0)
+            self.tiles[0].advance_level(0, dt, 0.0)
         };
         Ok(!failed)
     }
@@ -574,7 +610,7 @@ where
     fn evidence(&mut self, rejections: u32) -> Vec<String> {
         // the rejection counts against this root attempt, a fine substep's included
         let mut evidence = Vec::new();
-        for (ll, level) in self.hier.levels.iter().enumerate() {
+        for (ll, level) in self.tiles.iter().flat_map(|h| h.levels.iter().enumerate()) {
             evidence.extend(symbi_sim::retry_guard::take_evidence(
                 &level.state,
                 &format!("level {ll}"),
@@ -589,20 +625,19 @@ where
             self.restorable,
             "a root step restored from an incomplete capture"
         );
-        let hier = &mut *self.hier;
-        for level in &hier.levels {
-            level.kernels.restore_step(&level.state);
-        }
-        hier.restore_attempt_entry();
-        hier.restore_retry_sidecars(
-            self.sidecars
-                .as_ref()
-                .expect("the first attempt captured the side-cars"),
-        );
-        if self.synchronized.is_some() {
-            for ll in 1..hier.levels.len() {
-                hier.prolong_cf(ll, 1.);
-                hier.fill_physical_ghosts(ll);
+        let (first, rest) = self.sidecars.as_ref().expect("the first attempt captured the sidecars");
+        let local = self.tiles.len() == 1;
+        for (hier, snapshot) in self.tiles.iter_mut().zip(std::iter::once(first).chain(rest)) {
+            for level in &hier.levels {
+                level.kernels.restore_step(&level.state);
+            }
+            hier.restore_attempt_entry();
+            hier.restore_retry_sidecars(snapshot);
+            if self.synchronized.is_some() && local {
+                for ll in 1..hier.levels.len() {
+                    hier.prolong_cf(ll, 1.);
+                    hier.fill_physical_ghosts(ll);
+                }
             }
         }
         Ok(())
@@ -611,18 +646,18 @@ where
     fn contains_panics(&self) -> bool {
         // a panicked attempt ends at its restored entry only where the restore is complete: every
         // level's fields by its kernels, every side-car by the hierarchy
-        self.hier
-            .levels
-            .iter()
+        self.tiles.iter().flat_map(|h| &h.levels)
             .all(|level| level.kernels.field_rollback_is_complete(&level.state))
     }
 
     fn severe_streak(&mut self) -> u32 {
-        self.hier.levels[0].state.severe_streak
+        self.tiles[0].levels[0].state.severe_streak
     }
 
     fn set_severe_streak(&mut self, streak: u32) {
-        self.hier.levels[0].state.severe_streak = streak;
+        for hier in &mut *self.tiles {
+            hier.levels[0].state.severe_streak = streak;
+        }
     }
 }
 

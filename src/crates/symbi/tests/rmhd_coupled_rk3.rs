@@ -31,9 +31,27 @@ enum Profile {
     Twist,
     Shear,
     Wind,
+    Jet,
     Constant,
 }
 fn seed(n: usize, case: Profile) -> Sim {
+    seed_patch(
+        n,
+        case,
+        [n; 2],
+        [0; 2],
+        Boundaries::uniform(BoundaryType::Periodic),
+        2,
+    )
+}
+fn seed_patch(
+    n: usize,
+    case: Profile,
+    cells: [usize; 2],
+    offset: [isize; 2],
+    boundaries: Boundaries<2>,
+    ghosts: usize,
+) -> Sim {
     let h = 1. / n as f64;
     let profile = |x: f64, y: f64| {
         let vx = 0.003 + 0.015 * (TAU * y).sin();
@@ -62,14 +80,17 @@ fn seed(n: usize, case: Profile) -> Sim {
                 0.,
             ],
             Profile::Wind => [0.95, 0., 0., 0., 0.],
+            Profile::Jet => [if x < -0.25 { 0.8 } else { 0. }, 0., 0.25, -0.125, 0.0625],
             Profile::Constant => [0.03, -0.04, 0.25, -0.125, 0.0625],
         }
     };
     Sim::build(Rmhd, IdealGas { gamma: 4. / 3. }, Cartesian)
-        .cells([n; 2])
+        .cells(cells)
+        .index_offset(offset)
+        .ghosts(ghosts)
         .origin([-0.5; 2])
         .spacing([h; 2])
-        .boundaries(Boundaries::uniform(BoundaryType::Periodic))
+        .boundaries(boundaries)
         .cfl(0.3)
         .timestepping(Timestepping::Rk3)
         .allocate()

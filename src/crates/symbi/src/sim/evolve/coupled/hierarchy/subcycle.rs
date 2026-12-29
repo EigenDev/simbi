@@ -57,7 +57,7 @@ fn check_entry(h: &Tree, ll: usize, dt: f64, refresh: bool) -> Result<(), Failur
 impl Composite {
     pub(super) fn subcycle(
         &mut self,
-        h: &mut Tree,
+        h: &mut [Tree],
         dt: f64,
         fallback: bool,
     ) -> symbi_xpu::Result<()> {
@@ -67,7 +67,7 @@ impl Composite {
         let mut repeated = false;
         let mut selected = IntervalPass::Primary;
         let mut failure = None;
-        let report = h.try_interval_with_replay(dt, |h, dt, pass| {
+        let report = Tree::try_collective_interval(h, dt, |h, dt, pass| {
             if repeated {
                 for w in &mut self.work {
                     w.restore_carry();
@@ -124,45 +124,80 @@ impl Composite {
         }
     }
 
-    fn dyadic_interval(&mut self, h: &mut Tree, dt: f64) -> Result<(), Failure> {
+    fn dyadic_interval(&mut self, h: &mut [Tree], dt: f64) -> Result<(), Failure> {
         let patch = Patch {
             base: 0,
             dt,
             parent: None,
             buffers: &self.buffers,
         };
-        let stop = h.levels[0].state.time + dt;
+        let stop = h[0].levels[0].state.time + dt;
         patch.begin(h, &mut self.work, &self.boundaries)?;
         patch.finish(h, &mut self.work, &self.boundaries, stop)?;
-        for ll in 1..h.levels.len() {
-            h.prolong_cf(ll, 1.);
-            h.fill_physical_ghosts(ll);
-        }
+        self.refresh(h);
         Ok(())
     }
 
     // the candidate is in root units. each common step must respect
     // the local CFL at its own entry. anchor times to the root entry
     // so that the last step lands on the original interval endpoint.
-    fn native_interval(&mut self, h: &mut Tree, dt: f64) -> Result<(), Failure> {
-        let start = h.levels[0].state.time;
-        let count = 1_u64 << (h.levels.len() - 1);
+    fn native_interval(&mut self, h: &mut [Tree], dt: f64) -> Result<(), Failure> {
+        let start = h[0].levels[0].state.time;
+        let count = 1_u64 << (self.work.len() - 1);
         let step = dt / count as f64;
         for ii in 1..=count {
-            let time = h.levels[0].state.time;
             let end = start + ii as f64 * step;
-            if end <= time {
+            if end <= h[0].levels[0].state.time {
                 return Err(Failure::Clock);
             }
-            for ll in 0..h.levels.len() {
-                check_entry(h, ll, step, ii > 1)?;
+            for tile in &mut *h {
+                for ll in 0..tile.levels.len() {
+                    check_entry(tile, ll, step, ii > 1)?;
+                    tile.level_step_begin(ll, step);
+                }
             }
-            if !self.attempt(h, step, false) {
-                return Err(Failure::Rejected);
+            for w in &mut self.work {
+                w.corrected = false;
             }
-            for level in &mut h.levels {
+            let patch = Patch {
+                base: 0,
+                dt: step,
+                parent: None,
+                buffers: &self.buffers,
+            };
+            for ss in 0..3 {
+                patch.shared_stage(h, &mut self.work, &self.boundaries, Some(ss))?;
+                for ll in (0..self.boundaries.len()).rev() {
+                    self.buffers[ll].restrict(h)?;
+                }
+            }
+            for level in h.iter_mut().flat_map(|tile| &mut tile.levels) {
                 advance_state_clock(&mut level.state, step);
                 level.state.time = end;
+            }
+        }
+        self.refresh(h);
+        Ok(())
+    }
+}
+
+impl super::Buffer {
+    fn restrict(&self, tiles: &[Tree]) -> Result<(), Failure> {
+        let ll = self.layout.level;
+        for h in tiles {
+            if h.levels.len() > ll + 1 {
+                h.sync_fine_to_coarse(ll);
+            }
+        }
+        self.layout.reconcile(tiles, false);
+        self.check(tiles)
+    }
+
+    fn check(&self, tiles: &[Tree]) -> Result<(), Failure> {
+        for &ii in &self.layout.active {
+            let l = &tiles[ii].levels[self.layout.level];
+            if l.kernels.recovery_status(&l.state) != 0 {
+                return Err(Failure::Rejected);
             }
         }
         Ok(())
@@ -170,66 +205,99 @@ impl Composite {
 }
 
 impl Patch<'_> {
-    // all descendants share this left endpoint. their stage weights
-    // belong to their own intervals, even at a common flux evaluation.
     fn begin(
         self,
-        h: &mut Tree,
+        h: &mut [Tree],
         work: &mut [Workspace],
         seams: &[Interface],
     ) -> Result<(), Failure> {
-        // check every clock before opening the first stage.
         let mut dt = self.dt;
-        for ll in self.base..h.levels.len() {
-            check_entry(h, ll, dt, self.base > 0)?;
+        for (ll, buf) in self.buffers.iter().enumerate().skip(self.base) {
+            for &ii in &buf.layout.active {
+                check_entry(&h[ii], ll, dt, self.base > 0)?;
+            }
             dt *= 0.5;
         }
-        self.fill(h, 0., None).ok_or(Failure::Unavailable)?;
-        let mut due = Vec::with_capacity(work.len());
+        self.shared_stage(h, work, seams, None)
+    }
+
+    // at a shared left endpoint the levels own dyadic timesteps.
+    // a replay instead takes every native stage at the same cadence.
+    fn shared_stage(
+        self,
+        h: &mut [Tree],
+        work: &mut [Workspace],
+        seams: &[Interface],
+        common: Option<usize>,
+    ) -> Result<(), Failure> {
+        self.fill(0.);
+        let mut due = Vec::new();
         let mut dt = self.dt;
-        for ll in self.base..h.levels.len() {
+        for ll in self.base..self.buffers.len() {
+            let buf = &self.buffers[ll];
             if ll > self.base {
-                h.prolong_cf(ll, 1.);
+                let parent = &self.buffers[ll - 1];
+                parent.gather(h, &seams[ll - 1].footprint);
+                parent.prolong(buf);
             }
-            h.fill_physical_ghosts(ll);
-            h.level_step_begin(ll, dt);
-            let l = &h.levels[ll];
-            let args = stage(0, dt);
-            due.push((
-                args,
-                fold_stage_before_update(&l.state, &l.kernels, args, None, &mut |_| {}),
-            ));
-            dt *= 0.5;
+            buf.scatter(h);
+            let args = stage(common.unwrap_or(0), dt);
+            let mut updates = Vec::with_capacity(buf.layout.active.len());
+            for &ii in &buf.layout.active {
+                if common.is_none() {
+                    h[ii].level_step_begin(ll, dt);
+                }
+                let l = &h[ii].levels[ll];
+                updates.push(fold_stage_before_update(
+                    &l.state,
+                    &l.kernels,
+                    args,
+                    None,
+                    &mut |_| {},
+                ));
+            }
+            due.push((args, updates));
+            if common.is_none() {
+                dt *= 0.5;
+            }
         }
         for ll in (self.base..seams.len()).rev() {
-            seams[ll].exchange(&h.levels[ll].state, &h.levels[ll + 1].state);
+            let parent = &self.buffers[ll].layout;
+            let fine = &self.buffers[ll + 1].layout;
+            seams[ll].exchange(h, parent, fine);
         }
         let mut clean = true;
-        for ((l, w), (args, update)) in h.levels[self.base..].iter().zip(work).zip(due) {
-            w.transfer(&l.state, args);
-            let outcome = w.finish(&l.state, &l.kernels, args, update, false);
-            clean &= !w.corrected
-                && outcome == StageOutcome::Accepted
-                && l.kernels.recovery_status(&l.state) == 0;
+        for ((buf, w), (args, updates)) in self.buffers[self.base..].iter().zip(work).zip(due) {
+            let map = &buf.layout;
+            if common.is_none() {
+                w.capture(args, map.dx, |c| map.at(h, c));
+            }
+            for (&ii, update) in map.active.iter().zip(updates) {
+                let l = &h[ii].levels[map.level];
+                let outcome = w.finish(&l.state, &l.kernels, args, update, None);
+                clean &= !w.corrected
+                    && outcome == StageOutcome::Accepted
+                    && l.kernels.recovery_status(&l.state) == 0;
+            }
         }
         clean.then_some(()).ok_or(Failure::Rejected)
     }
 
     fn finish(
         self,
-        h: &mut Tree,
+        h: &mut [Tree],
         work: &mut [Workspace],
         seams: &[Interface],
         stop: f64,
     ) -> Result<History, Failure> {
         let ll = self.base;
+        let buf = &self.buffers[ll];
+        let map = &buf.layout;
         let ghosts = self
             .parent
             .map(|window| window.ghosts(work[0].mesh))
             .unwrap_or_default();
-        let prediction = self
-            .predict(h, work, 1, &ghosts)
-            .ok_or(Failure::Unavailable)?;
+        let prediction = self.predict(work, 1, &ghosts).ok_or(Failure::Unavailable)?;
         let (w, finer) = work.split_first_mut().expect("active patch owns a level");
         let path = [&w.nodes[0][..], &prediction.mid[0], &prediction.end[0]];
         let spans = if finer.is_empty() {
@@ -247,7 +315,7 @@ impl Patch<'_> {
                     half: half_index,
                 }),
             };
-            let mid = h.levels[ll].state.time + half;
+            let mid = h[map.active[0]].levels[ll].state.time + half;
             if mid >= stop {
                 return Err(Failure::Clock);
             }
@@ -258,42 +326,57 @@ impl Patch<'_> {
         };
         let prev = prediction.first[0].view(prediction.first.get(1));
         let child = spans.as_ref().map(|r| Child::Halves(r.each_ref()));
-        let scale = self.dt / h.levels[ll].state.geom.dx[0];
+        let scale = self.dt / map.dx;
         let history = history::build_history(path, w.mesh, &ghosts, Some(prev), child, scale)
             .ok_or(Failure::Unavailable)?;
-        let l = &h.levels[ll];
-        let s = &l.state;
-        for (ii, time) in [(1, 1.), (2, 0.5)] {
-            self.fill(h, time, None).ok_or(Failure::Unavailable)?;
-            h.fill_physical_ghosts(ll);
-            let args = stage(ii, self.dt);
-            let due = fold_stage_before_update(s, &l.kernels, args, None, &mut |_| {});
-            if ii == 1 {
-                w.transfer(s, args);
+        for (ss, time) in [(1, 1.), (2, 0.5)] {
+            self.fill(time);
+            buf.scatter(h);
+            let args = stage(ss, self.dt);
+            let due: Vec<_> = map
+                .active
+                .iter()
+                .map(|&ii| {
+                    let l = &h[ii].levels[ll];
+                    fold_stage_before_update(&l.state, &l.kernels, args, None, &mut |_| {})
+                })
+                .collect();
+            if ss == 1 {
+                w.capture(args, map.dx, |c| map.at(h, c));
             } else {
-                w.prepare(s, history.with_child(child))
+                w.prepare(|c| map.at(h, c), history.with_child(child))
                     .then_some(())
                     .ok_or(Failure::Unavailable)?;
-                w.install(s);
+                for &ii in &map.active {
+                    w.install(&h[ii].levels[ll].state, map.offset(ii));
+                }
             }
-            if w.finish(s, &l.kernels, args, due, ii == 2) != StageOutcome::Accepted
-                || w.corrected
-                || l.kernels.recovery_status(s) != 0
-            {
+            let mut clean = true;
+            for (&ii, update) in map.active.iter().zip(due) {
+                let l = &h[ii].levels[ll];
+                let outcome = w.finish(
+                    &l.state,
+                    &l.kernels,
+                    args,
+                    update,
+                    (ss == 2).then(|| map.offset(ii)),
+                );
+                clean &= outcome == StageOutcome::Accepted
+                    && !w.corrected
+                    && l.kernels.recovery_status(&l.state) == 0;
+            }
+            if !clean {
                 return Err(Failure::Rejected);
             }
         }
         if child.is_some() {
-            h.sync_fine_to_coarse(ll);
-            if l.kernels.recovery_status(s) != 0 {
-                return Err(Failure::Rejected);
-            }
+            buf.restrict(h)?;
         }
-        // the root transaction owns these clocks and the carry until
-        // every sibling and the sustained-reduction guard have accepted.
-        let s = &mut h.levels[ll].state;
-        advance_state_clock(s, self.dt);
-        s.time = stop;
+        for &ii in &map.active {
+            let s = &mut h[ii].levels[ll].state;
+            advance_state_clock(s, self.dt);
+            s.time = stop;
+        }
         w.advance_carry();
         Ok(history)
     }

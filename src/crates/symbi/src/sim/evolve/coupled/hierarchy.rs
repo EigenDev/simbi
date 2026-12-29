@@ -8,15 +8,17 @@
 //   let mut plan = CoupledHierarchy::new(&mut hierarchy)?;
 //   plan.advance_to(stop)?;
 // =============================================================================
+mod partition;
 mod subcycle;
+pub use partition::CoupledTiles;
 
 use super::{
     BoundaryType, CtMethod, EOS, KernelSet, PredictionCounts, Solver, StageArgs, StageOutcome,
     THETA, Timestepping, Tree, Workspace, fold_stage_before_update,
     forecast::{Buffer, forecast},
     interface::Interface,
-    mesh::Mesh,
     refusal,
+    tiles::Layout,
 };
 use symbi_sim::driver::{StageStorage, StepPlan, advance_state_clock, local_timestep};
 
@@ -62,14 +64,17 @@ struct Composite {
     predicted: bool,
 }
 
-fn validate(tree: &Tree, schedule: Schedule) -> symbi_xpu::Result<()> {
-    if tree.levels.len() < 2 || tree.crash.is_some() {
+fn validate(tree: &Tree, schedule: Schedule, cuts: [usize; 2]) -> symbi_xpu::Result<()> {
+    let tiled = cuts != [1; 2];
+    if tree.levels.is_empty() || (!tiled && tree.levels.len() < 2) || tree.crash.is_some() {
         return Err(refusal("requires a live hierarchy with a refined level"));
     }
-    if !matches!(
-        tree.prolong_order,
-        symbi_refinement::refinement::ProlongOrder::Ppm
-    ) {
+    if tree.levels.len() > 1
+        && !matches!(
+            tree.prolong_order,
+            symbi_refinement::refinement::ProlongOrder::Ppm
+        )
+    {
         return Err(refusal("requires PPM interpolation on refined boundaries"));
     }
     let root = &tree.levels[0].state;
@@ -77,22 +82,25 @@ fn validate(tree: &Tree, schedule: Schedule) -> symbi_xpu::Result<()> {
         let s = &level.state;
         let k = &level.kernels;
         let dx = s.geom.dx;
-        let boundary = if ll == 0 {
-            BoundaryType::Periodic
-        } else {
-            BoundaryType::CoarseFine
+        let boundary = |dd: usize| {
+            if ll == 0 && cuts[dd] == 1 {
+                BoundaryType::Periodic
+            } else {
+                BoundaryType::CoarseFine
+            }
         };
         if !s.time.is_finite()
             || s.time != root.time
-            || schedule.iterations(tree, ll) != Some(s.iteration)
+            || (!tiled && schedule.iterations(tree, ll) != Some(s.iteration))
             || s.timestepping != Timestepping::Rk3
             || s.geom.coords != symbi_geometry::Geometry::Cartesian
             || s.geom.maps.is_some()
-            || s.geom.whole_span.is_some()
+            || (!tiled && s.geom.whole_span.is_some())
+            || s.geom.ng < 2
             || dx[0] != dx[1]
             || !dx[0].is_finite()
             || dx[0] <= 0.
-            || s.boundaries.0.iter().flatten().any(|b| *b != boundary)
+            || (0..2).any(|dd| s.boundaries.0[dd] != [boundary(dd); 2])
             || level.prim_stencil.is_some()
             || level.face_stencil.is_some()
         {
@@ -142,8 +150,7 @@ fn validate(tree: &Tree, schedule: Schedule) -> symbi_xpu::Result<()> {
                 let domain = &parent.state.geom.interior.spaces[dd];
                 let patch = &cov.spaces[dd];
                 let fine = &s.geom.interior.spaces[dd];
-                if patch.lo - domain.lo < 3
-                    || domain.hi - patch.hi < 3
+                if (!tiled && (patch.lo - domain.lo < 3 || domain.hi - patch.hi < 3))
                     || fine.lo != 2 * patch.lo
                     || fine.hi != 2 * patch.hi
                     || dx[dd] * 2. != parent.state.geom.dx[dd]
@@ -184,33 +191,13 @@ impl<'a> CoupledHierarchy<'a> {
     }
 
     fn build(tree: &'a mut Tree, schedule: Schedule) -> symbi_xpu::Result<Self> {
-        validate(tree, schedule)?;
-        let work = tree
-            .levels
-            .iter()
-            .enumerate()
-            .map(|(ll, l)| Workspace::new(Mesh::new(&l.state, ll > 0)))
-            .collect();
-        let buffers = tree
-            .levels
-            .iter()
-            .map(|l| Buffer::new(&l.state))
-            .collect::<symbi_xpu::Result<_>>()?;
-        let boundaries = tree
-            .levels
-            .iter()
-            .filter_map(|l| l.coverage.as_ref().map(Interface::new))
-            .collect();
+        validate(tree, schedule, [1; 2])?;
+        let stages = Composite::bind(std::slice::from_ref(tree))?;
         tree.prime();
         Ok(Self {
             tree,
             schedule,
-            stages: Composite {
-                work,
-                buffers,
-                boundaries,
-                predicted: false,
-            },
+            stages,
         })
     }
     /// counts of complete root intervals and rejected attempts. an ordinary
@@ -253,7 +240,7 @@ impl<'a> CoupledHierarchy<'a> {
                 .dt;
             if self.schedule != Schedule::Synchronized {
                 stages.subcycle(
-                    self.tree,
+                    std::slice::from_mut(self.tree),
                     dt,
                     self.schedule == Schedule::SubcycledWithFallback,
                 )?;
@@ -312,8 +299,8 @@ impl Composite {
             && args.stage == 2
             && forecast(h, &mut self.work, &self.buffers, args.dt).is_some();
         if !self.predicted {
-            for (boundary, pair) in self.boundaries.iter().zip(h.levels.windows(2)).rev() {
-                boundary.exchange(&pair[0].state, &pair[1].state);
+            for (boundary, pair) in self.boundaries.iter().zip(self.buffers.windows(2)).rev() {
+                boundary.exchange(std::slice::from_ref(h), &pair[0].layout, &pair[1].layout);
             }
             if predict && args.stage < 2 {
                 for (w, l) in self.work.iter_mut().zip(&h.levels) {
@@ -323,7 +310,13 @@ impl Composite {
         }
         let mut clean = true;
         for ((level, w), update) in h.levels.iter().zip(&mut self.work).zip(due) {
-            let outcome = w.finish(&level.state, &level.kernels, args, update, self.predicted);
+            let outcome = w.finish(
+                &level.state,
+                &level.kernels,
+                args,
+                update,
+                self.predicted.then_some([0; 2]),
+            );
             clean &= !w.corrected && outcome == StageOutcome::Accepted;
         }
         clean

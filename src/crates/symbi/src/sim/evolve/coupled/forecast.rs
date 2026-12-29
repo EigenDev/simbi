@@ -9,33 +9,36 @@
 //   forecast(hierarchy, work, buffers, dt)
 // =============================================================================
 use super::{
-    Store, Tree, Workspace,
+    Tree, Workspace,
     fan::Point,
     geometry::recover,
     ghost::Ghosts,
     history::{self, History, Transfers},
     panels::Time,
+    tiles::Layout,
 };
 use symbi_grid::Field;
 use symbi_refinement::refinement::transfer::{
     bface_cf_halo_slabs, cf_ghost_slabs, prolong_face_field, prolong_field, restrict_bface,
     restrict_cell_field,
 };
-use symbi_sim::state::BfaceFields;
+use symbi_sim::state::{BfaceFields, Boundaries, BoundaryType};
 use symbi_xpu::HostMemory;
 
 pub(super) struct Buffer {
-    fields: Vec<Field<f64, 2, HostMemory>>,
-    faces: BfaceFields<2, HostMemory>,
+    pub(super) layout: Layout,
+    pub(super) fields: Vec<Field<f64, 2, HostMemory>>,
+    pub(super) faces: BfaceFields<2, HostMemory>,
 }
 
 impl Buffer {
-    pub(super) fn new(s: &Store) -> symbi_xpu::Result<Self> {
-        let d = &s.geom.allocated;
+    pub(super) fn new(layout: Layout) -> symbi_xpu::Result<Self> {
+        let d = &layout.cells.extend(0, -2, 2).extend(1, -2, 2);
         let fields = (0..8)
             .map(|_| Field::zeros(d))
             .collect::<symbi_xpu::Result<_>>()?;
         Ok(Self {
+            layout,
             fields,
             faces: BfaceFields {
                 b: [
@@ -63,8 +66,8 @@ impl Buffer {
         }
     }
 
-    fn primitives(&self, s: &Store, mesh: super::mesh::Mesh) -> Option<()> {
-        for c in s.geom.interior.iter() {
+    fn primitives(&self, mesh: super::mesh::Mesh) -> Option<()> {
+        for c in self.layout.cells.iter() {
             let b = [0, 1].map(|dd| {
                 // the periodic mesh stores the high boundary at its low index.
                 let high = mesh.cell(mesh.above(mesh.index(c), dd));
@@ -78,44 +81,21 @@ impl Buffer {
         Some(())
     }
 
-    fn prolong(
-        &self,
-        dst: Option<&Buffer>,
-        s: &Store,
-        order: symbi_refinement::refinement::ProlongOrder,
-    ) -> Option<()> {
-        let gas = &s.fields.prim;
-        let m = s.fields.mhd.as_ref()?;
-        let (fields, faces) = if let Some(b) = dst {
-            (std::array::from_fn(|kk| &b.fields[kk]), &b.faces)
-        } else {
-            (
-                [
-                    &gas.rho,
-                    gas.pre_field()?,
-                    &gas.vel[0],
-                    &gas.vel[1],
-                    &gas.vel[2],
-                    &m.bcell[0],
-                    &m.bcell[1],
-                    &m.bcell[2],
-                ],
-                &m.bface,
-            )
-        };
-        let cells = &s.geom.interior;
+    pub(super) fn prolong(&self, dst: &Buffer) {
+        let order = symbi_refinement::refinement::ProlongOrder::Ppm;
+        let cells = &dst.layout.cells;
+        let boundaries = Boundaries::uniform(BoundaryType::CoarseFine);
         let padded = cells.extend(0, -2, 2).extend(1, -2, 2);
-        for slab in cf_ghost_slabs(&padded, cells, &s.boundaries) {
-            for (src, dst) in self.fields.iter().zip(fields) {
+        for slab in cf_ghost_slabs(&padded, cells, &boundaries) {
+            for (src, dst) in self.fields.iter().zip(&dst.fields) {
                 prolong_field(src, src, dst, &slab, order, 1.);
             }
         }
         for dd in 0..2 {
-            for slab in bface_cf_halo_slabs(cells, &s.boundaries, dd) {
-                prolong_face_field(dd, &self.faces.b, &self.faces.b, &faces[dd], &slab, 1.);
+            for slab in bface_cf_halo_slabs(cells, &boundaries, dd) {
+                prolong_face_field(dd, &self.faces.b, &self.faces.b, &dst.faces[dd], &slab, 1.);
             }
         }
-        Some(())
     }
 }
 
@@ -161,36 +141,29 @@ pub(super) struct Patch<'a> {
     pub buffers: &'a [Buffer],
 }
 impl Patch<'_> {
-    pub fn fill(self, h: &Tree, time: f64, dst: Option<&Buffer>) -> Option<()> {
+    pub fn fill(self, time: f64) {
         if let Some(window) = self.parent {
             let buf = &self.buffers[self.base - 1];
             window.sample(buf, time);
-            buf.prolong(dst, &h.levels[self.base].state, h.prolong_order)?;
+            buf.prolong(&self.buffers[self.base]);
         }
-        Some(())
     }
 
     // descend through conservative restriction, then recover and
     // interpolate only the levels whose paths will be sampled.
     fn nodes<'a, T: Transfers>(
         self,
-        h: &Tree,
         work: &'a [Workspace],
         time: f64,
         count: usize,
         source: impl Fn(usize, &'a Workspace) -> T,
     ) -> Option<Vec<Vec<Point>>> {
         let buffers = self.buffers;
-        for ll in (self.base..h.levels.len()).rev() {
-            let level = &h.levels[ll];
+        for ll in (self.base..self.buffers.len()).rev() {
             let buf = &buffers[ll];
             let w = &work[ll - self.base];
-            buf.advance(
-                w,
-                source(ll - self.base, w),
-                self.dt / level.state.geom.dx[0],
-            );
-            if let Some(cov) = &level.coverage {
+            buf.advance(w, source(ll - self.base, w), self.dt / buf.layout.dx);
+            if let Some(cov) = &buf.layout.coverage {
                 let child = &buffers[ll + 1];
                 for (src, dst) in child.fields.iter().zip(&buf.fields).take(6) {
                     restrict_cell_field(src, dst, cov);
@@ -198,15 +171,14 @@ impl Patch<'_> {
                 restrict_bface(&child.faces, &buf.faces, cov);
             }
         }
-        self.fill(h, time, Some(&buffers[self.base]))?;
+        self.fill(time);
         (self.base..self.base + count)
             .map(|ll| {
-                let s = &h.levels[ll].state;
                 let buf = &buffers[ll];
                 let mesh = work[ll - self.base].mesh;
-                buf.primitives(s, mesh)?;
+                buf.primitives(mesh)?;
                 if ll > self.base {
-                    buffers[ll - 1].prolong(Some(buf), s, h.prolong_order)?;
+                    buffers[ll - 1].prolong(buf);
                 }
                 Some(
                     (0..mesh.size)
@@ -226,16 +198,10 @@ impl Patch<'_> {
     // synchronized stages supply their recovered Euler nodes directly.
     // an active subcycle projects the common entry slopes over its own
     // interval and restricts the scratch fields before recovery.
-    pub fn predict(
-        self,
-        h: &Tree,
-        work: &[Workspace],
-        count: usize,
-        ghosts: &Ghosts,
-    ) -> Option<Prediction> {
-        let width = h.levels.len() - self.base;
+    pub fn predict(self, work: &[Workspace], count: usize, ghosts: &Ghosts) -> Option<Prediction> {
+        let width = self.buffers.len() - self.base;
         let euler = if self.parent.is_some() || count < width {
-            Some(self.nodes(h, work, 1., width, |_, w| w)?)
+            Some(self.nodes(work, 1., width, |_, w| w)?)
         } else {
             None
         };
@@ -251,11 +217,11 @@ impl Patch<'_> {
                 parent = Ghosts::chord(coarse.mesh, [&coarse.nodes[0], end(ii - 1)], w.mesh);
                 &parent
             };
-            let scale = self.dt / h.levels[self.base + ii].state.geom.dx[0];
+            let scale = self.dt / self.buffers[self.base + ii].layout.dx;
             history::trial(&w.nodes[0], end(ii), w.mesh, scale, child, ghost)
         })?;
         let nodes = |t, time| {
-            self.nodes(h, work, t, count, |ii, _| {
+            self.nodes(work, t, count, |ii, _| {
                 first[ii].view(first.get(ii + 1)).at(time)
             })
         };
@@ -302,7 +268,7 @@ pub(super) fn forecast(
         mut first,
         mid,
         end,
-    } = patch.predict(h, work, work.len(), &Ghosts::default())?;
+    } = patch.predict(work, work.len(), &Ghosts::default())?;
     // consume provisional histories from the finest level inward. each
     // parent needs only the two histories of its immediate child.
     let mut trial_child = None;
@@ -328,7 +294,7 @@ pub(super) fn forecast(
             child.as_ref().map(history::Child::Single),
             scale(ll),
         )?;
-        w.prepare(&h.levels[ll].state, history.view(child.as_ref()))
+        w.prepare(|c| (&h.levels[ll].state, c), history.view(child.as_ref()))
             .then_some(())?;
         trial_child = Some(prev);
         child = Some(history);
@@ -336,7 +302,7 @@ pub(super) fn forecast(
     // publication is atomic across levels. any failed forecast leaves
     // every native corrector available for a synchronized ordinary step.
     for (w, level) in work.iter().zip(&h.levels) {
-        w.install(&level.state);
+        w.install(&level.state, [0; 2]);
     }
     Some(())
 }

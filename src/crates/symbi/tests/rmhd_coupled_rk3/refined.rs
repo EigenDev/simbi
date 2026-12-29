@@ -9,6 +9,7 @@ use super::*;
 
 mod entropy;
 mod subcycle;
+mod tiles;
 use symbi::regimes::substrate_rmhd::RmhdSubstrateKernelSet;
 use symbi::sim::evolve::CoupledHierarchy;
 use symbi::sim::refinement::{Hierarchy, ProlongOrder, RefinementRegion};
