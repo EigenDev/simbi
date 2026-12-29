@@ -7,7 +7,7 @@
 //   cargo check -p symbi-jit
 // =============================================================================
 
-use super::JITModule;
+use super::CodeMemory;
 
 // =============================================================================
 // stencil kernels: JIT a scalarized kernel — cell loads + `FieldLoadAt`
@@ -20,7 +20,7 @@ use super::JITModule;
 pub struct CompiledKernel {
     // safety: same as `CompiledFn` — the module is kept only to keep the code mapped; the entry
     // is a stateless code pointer, sound to call concurrently for disjoint cells.
-    pub(super) _module: JITModule,
+    pub(super) _module: CodeMemory,
     pub(super) cell: unsafe extern "C" fn(
         *const i64,        // coord [ndim]
         *const i64,        // lo [ndim]   (shared layout)

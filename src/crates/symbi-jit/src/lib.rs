@@ -98,13 +98,27 @@ impl std::fmt::Display for JitError {
 
 impl std::error::Error for JitError {}
 
+// cranelift transfers the lifetime of finalized code to the caller.
+// each compilation owns one module, including during fallible lowering.
+struct CodeMemory(Option<JITModule>);
+
+impl Drop for CodeMemory {
+    fn drop(&mut self) {
+        if let Some(module) = self.0.take() {
+            // safety: entry pointers are private to the owning function
+            // or kernel. calls borrow that owner until every worker joins.
+            unsafe { module.free_memory() }
+        }
+    }
+}
+
 /// a JIT-compiled `LoweredFn`. owns the `JITModule` (keeps the code mapped) + the native
 /// entry point `fn(inputs: *const f64, outputs: *mut f64)`.
 pub struct CompiledFn {
     // safety: the module is kept only to keep the finalized code memory mapped; after
     // `finalize_definitions` it is read-only and never touched again. the entry point is a
     // bare code pointer (no state), so it is sound to call from many threads concurrently.
-    _module: JITModule,
+    _module: CodeMemory,
     func: unsafe extern "C" fn(*const f64, *mut f64),
     n_in: usize,
     n_out: usize,
@@ -173,7 +187,8 @@ pub fn compile(lowered: &LoweredFn) -> Result<CompiledFn, JitError> {
     for (name, _, ptr) in shim_table() {
         jb.symbol(*name, *ptr);
     }
-    let mut module = JITModule::new(jb);
+    let mut memory = CodeMemory(Some(JITModule::new(jb)));
+    let module = memory.0.as_mut().unwrap();
     let ptr_ty = module.target_config().pointer_type();
 
     // declare every shim as an imported function; cache FuncId by method name.
@@ -262,7 +277,7 @@ pub fn compile(lowered: &LoweredFn) -> Result<CompiledFn, JitError> {
     let func: unsafe extern "C" fn(*const f64, *mut f64) = unsafe { std::mem::transmute(code) };
 
     Ok(CompiledFn {
-        _module: module,
+        _module: memory,
         func,
         n_in,
         n_out,

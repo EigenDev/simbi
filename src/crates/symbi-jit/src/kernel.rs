@@ -12,7 +12,7 @@ use cranelift_codegen::settings;
 use cranelift_codegen::ir::InstBuilder;
 use cranelift_module::Module;
 use super::{
-    AbiParam, CompiledKernel, FuncId, FunctionBuilder, FunctionBuilderContext, HashMap,
+    AbiParam, CodeMemory, CompiledKernel, FuncId, FunctionBuilder, FunctionBuilderContext, HashMap,
     JITBuilder, JITModule, JitError, Linkage, LocalSlot, MemFlags, ScalarExpr, Signature,
     StencilCtx, Value, collect_let_defs, emit_flat_index, shim_table, shim_table_f32,
     translate_expr, translate_stmts, types,
@@ -96,7 +96,8 @@ pub fn compile_kernel_prec(
     for (name, _, ptr) in shims {
         jb.symbol(*name, *ptr);
     }
-    let mut module = JITModule::new(jb);
+    let mut memory = CodeMemory(Some(JITModule::new(jb)));
+    let module = memory.0.as_mut().unwrap();
     let ptr_ty = module.target_config().pointer_type();
     let psz = ptr_ty.bytes() as i32;
 
@@ -250,7 +251,7 @@ pub fn compile_kernel_prec(
     };
 
     Ok(CompiledKernel {
-        _module: module,
+        _module: memory,
         cell,
         ndim,
         n_in,
