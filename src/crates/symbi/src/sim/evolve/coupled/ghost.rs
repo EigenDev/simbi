@@ -9,7 +9,7 @@
 //   split each fine PLM stencil at the knots of its ghost trajectories.
 // =============================================================================
 use super::{
-    fan::Point,
+    fan::Nodes,
     mesh::Mesh,
     panels::{quadratic, roots},
 };
@@ -96,7 +96,7 @@ impl Interval {
 }
 
 #[derive(Default)]
-pub(super) struct Ghosts(Vec<Option<Box<Ghost>>>);
+pub(super) struct Ghosts(std::collections::HashMap<usize, Ghost>);
 
 #[derive(Default)]
 pub(super) struct Ghost {
@@ -118,36 +118,43 @@ impl Ghost {
 
 impl Ghosts {
     pub fn get(&self, ii: usize) -> Option<&Ghost> {
-        self.0.get(ii).and_then(|g| g.as_deref())
+        self.0.get(&ii)
     }
     // the parent chord is affine in time. limiting its prolongation
     // introduces knots even on the provisional pass.
-    pub fn chord(parent: Mesh, nodes: [&[Point]; 2], mesh: Mesh) -> Self {
-        Self::from_stencil(parent, mesh, |ii, kk| {
+    pub fn chord(
+        parent: Mesh,
+        nodes: [&Nodes; 2],
+        mesh: Mesh,
+        sites: impl Iterator<Item = usize>,
+    ) -> Self {
+        Self::from_stencil(parent, mesh, sites, |ii, kk| {
             let a = nodes[0][ii].q[kk];
             let b = nodes[1][ii].q[kk];
             [a, 0.5 * (a + b), b]
         })
     }
 
-    pub fn build(parent: Mesh, nodes: [&[Point]; 3], mesh: Mesh) -> Self {
-        Self::from_stencil(parent, mesh, |ii, kk| nodes.map(|node| node[ii].q[kk]))
+    pub fn build(parent: Mesh, nodes: [&Nodes; 3], mesh: Mesh) -> Self {
+        Self::from_stencil(parent, mesh, 0..mesh.size, |ii, kk| {
+            nodes.map(|node| node[ii].q[kk])
+        })
     }
 
     pub(super) fn from_stencil(
         parent: Mesh,
         mesh: Mesh,
+        sites: impl Iterator<Item = usize>,
         samples: impl Fn(usize, usize) -> [f64; 3],
     ) -> Self {
-        let mut traces = Vec::with_capacity(mesh.size);
+        let mut traces = std::collections::HashMap::new();
         let mut span = Interval {
             start: 0.,
             end: 1.,
             cuts: Vec::new(),
         };
-        for ii in 0..mesh.size {
+        for ii in sites {
             if mesh.interior(ii) {
-                traces.push(None);
                 continue;
             }
             let c = mesh.cell(ii);
@@ -174,13 +181,9 @@ impl Ghosts {
                     span.start = span.end;
                 }
             }
-            traces.push(
-                ghost
-                    .parts
-                    .iter()
-                    .any(|p| p.len() > 1)
-                    .then(|| Box::new(ghost)),
-            );
+            if ghost.parts.iter().any(|p| p.len() > 1) {
+                traces.insert(ii, ghost);
+            }
         }
         Self(traces)
     }
@@ -188,6 +191,7 @@ impl Ghosts {
 
 #[cfg(test)]
 mod tests {
+    use super::super::fan::Point;
     use super::*;
     use symbi_algebra::{Domain, Space};
     use symbi_grid::Field;
@@ -236,7 +240,8 @@ mod tests {
                     })
                     .collect::<Vec<_>>()
             });
-            let ghosts = Ghosts::build(parent, rows.each_ref().map(Vec::as_slice), child);
+            let rows = rows.map(Nodes::all);
+            let ghosts = Ghosts::build(parent, rows.each_ref(), child);
             let src = Field::<f64, 2, HostMemory>::zeros(&domain).unwrap();
             let dst = Field::zeros(&halo).unwrap();
             let samples = [0., 0.5, 1.].map(|t| {

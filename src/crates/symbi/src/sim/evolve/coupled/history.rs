@@ -6,8 +6,8 @@
 mod seam;
 pub(super) use seam::{Child, Rim};
 
-use super::exchange::Solves;
-use super::fan::{Fan, Path, Point, read, solve};
+use super::exchange::{Solves, Traces};
+use super::fan::{Fan, Nodes, Path, Point, read, solve};
 use super::geometry::{Pair, Q, U, recover, tangent};
 use super::mesh::Mesh;
 use super::panels::{Time, Trace, interpolate, sorted};
@@ -52,8 +52,8 @@ fn curl(dd: usize, l: f64, r: f64) -> f64 {
 
 pub(super) struct History {
     mesh: Mesh,
-    faces: Vec<Option<Trace<10>>>,
-    edges: Vec<Option<Trace<5>>>,
+    faces: Traces<10>,
+    edges: Traces<5>,
 }
 
 // the child owns the common normal flux, including its two corner
@@ -77,7 +77,7 @@ impl History {
         }
     }
     fn edge(&self, ii: usize) -> &Trace<5> {
-        self.edges[ii].as_ref().unwrap()
+        self.edges.at(ii)
     }
 }
 impl View<'_> {
@@ -103,7 +103,7 @@ impl View<'_> {
             }
         }
         complete(
-            self.own.faces[face].as_ref().unwrap().get(self.time),
+            self.own.faces.at(face).get(self.time),
             self.edge(ii),
             self.edge(mesh.above(ii, 1 - dd)),
             dd,
@@ -170,7 +170,7 @@ impl Transfers for &super::Workspace {
     }
 }
 
-fn points(grid: View<'_>, start: &[Q], scale: f64) -> Option<Vec<Point>> {
+fn points(grid: View<'_>, start: &[Q], scale: f64) -> Option<Nodes> {
     let mesh = grid.own.mesh;
     let next: Vec<Q> = start
         .iter()
@@ -194,10 +194,11 @@ fn points(grid: View<'_>, start: &[Q], scale: f64) -> Option<Vec<Point>> {
             let q = recover(std::array::from_fn(|kk| r[kk]), b)?;
             Some(Point::new(q, [r[6], r[7]]))
         })
-        .collect()
+        .collect::<Option<Vec<_>>>()
+        .map(Nodes::all)
 }
 pub(super) fn build_history(
-    nodes: [&[Point]; 3],
+    nodes: [&Nodes; 3],
     mesh: Mesh,
     ghosts: &super::ghost::Ghosts,
     prev: Option<View<'_>>,
@@ -207,69 +208,77 @@ pub(super) fn build_history(
 ) -> symbi_xpu::Result<Option<History>> {
     // an indexed collection preserves lattice order. each solve owns its
     // knots and quadrature. the edge pass reads completed face traces.
-    let Some(faces) = solves.integrate(2 * mesh.size, |ii| {
-        let dd = ii / (mesh.size);
-        if !mesh.face(ii, true) {
-            return Some(None);
-        }
-        let path = Path(
-            nodes.map(|row| read(row, ii, mesh)),
-            [-2, -1, 0, 1].map(|jump| ghosts.get(mesh.neighbor(ii, dd, jump))),
-        );
-        let mut cuts = path.partitions(dd);
-        if prev.is_none() {
-            cuts.push(0.5);
-            sorted(&mut cuts);
-        }
-        let mut tr = Trace::integrate(
-            &cuts,
-            |t| {
-                let (q, w) = path.sample(t, dd).interface(dd);
-                solve(dd, q, w)
-            },
-            false,
-        )?;
-        if let Some(h) = prev {
-            tr.add = path.adjust(dd, &cuts, |jj, t| {
-                let k = mesh.neighbor(ii, dd, jj as isize - 2);
-                h.residual(k, t, scale, nodes[1][k].q)
-            })?;
-        }
-        Some(Some(tr))
-    })?
+    let Some(faces) = solves.integrate(
+        2 * mesh.size,
+        |plan| &plan.faces,
+        |ii| {
+            let dd = ii / (mesh.size);
+            if !mesh.face(ii, true) {
+                return Some(None);
+            }
+            let path = Path(
+                nodes.map(|row| read(row, ii, mesh)),
+                [-2, -1, 0, 1].map(|jump| ghosts.get(mesh.neighbor(ii, dd, jump))),
+            );
+            let mut cuts = path.partitions(dd);
+            if prev.is_none() {
+                cuts.push(0.5);
+                sorted(&mut cuts);
+            }
+            let mut tr = Trace::integrate(
+                &cuts,
+                |t| {
+                    let (q, w) = path.sample(t, dd).interface(dd);
+                    solve(dd, q, w)
+                },
+                false,
+            )?;
+            if let Some(h) = prev {
+                tr.add = path.adjust(dd, &cuts, |jj, t| {
+                    let k = mesh.neighbor(ii, dd, jj as isize - 2);
+                    h.residual(k, t, scale, nodes[1][k].q)
+                })?;
+            }
+            Some(Some(tr))
+        },
+    )?
     else {
         return Ok(None);
     };
-    let Some(edges) = solves.integrate(mesh.size, |ii| {
-        if !mesh.corner(ii) {
-            return Some(None);
-        }
-        let ids = mesh.at_edge(ii);
-        let shared = child.and_then(|h| h.corner(mesh.cell(ii)));
-        let mut cuts = Vec::new();
-        for jj in ids {
-            cuts.extend(faces[jj].as_ref().unwrap().breaks());
-        }
-        if let Some(e) = shared {
-            e.cuts(&mut cuts);
-        }
-        sorted(&mut cuts);
-        let cells = mesh
-            .adj(ii)
-            .map(|jj| (nodes.map(|r| r[jj].q), ghosts.get(jj)));
-        let tr = Trace::integrate(
-            &cuts,
-            |t| {
-                corner(
-                    cells.map(|(p, g)| g.map_or_else(|| interpolate(p, t), |g| g.sample(t))),
-                    ids.map(|jj| faces[jj].as_ref().unwrap().at(t)),
-                    shared.map(|e| e.sample(t)),
-                )
-            },
-            true,
-        )?;
-        Some(Some(tr))
-    })?
+    let Some(edges) = solves.integrate(
+        mesh.size,
+        |plan| &plan.edges,
+        |ii| {
+            if !mesh.corner(ii) {
+                return Some(None);
+            }
+            let ids = mesh.at_edge(ii);
+            let shared = child.and_then(|h| h.corner(mesh.cell(ii)));
+            let mut cuts = Vec::new();
+            for jj in ids {
+                cuts.extend(faces.at(jj).breaks());
+            }
+            if let Some(e) = shared {
+                e.cuts(&mut cuts);
+            }
+            sorted(&mut cuts);
+            let cells = mesh
+                .adj(ii)
+                .map(|jj| (nodes.map(|r| r[jj].q), ghosts.get(jj)));
+            let tr = Trace::integrate(
+                &cuts,
+                |t| {
+                    corner(
+                        cells.map(|(p, g)| g.map_or_else(|| interpolate(p, t), |g| g.sample(t))),
+                        ids.map(|jj| faces.at(jj).at(t)),
+                        shared.map(|e| e.sample(t)),
+                    )
+                },
+                true,
+            )?;
+            Some(Some(tr))
+        },
+    )?
     else {
         return Ok(None);
     };
@@ -280,8 +289,8 @@ pub(super) fn build_history(
 // integrate its shared transfers, recover at half and full time, then use
 // the first history to correct the switch times along the quadratic path.
 pub(super) fn predict(
-    nodes: &[Point],
-    euler: &[Point],
+    nodes: &Nodes,
+    euler: &Nodes,
     start: &[Q],
     mesh: Mesh,
     scale: f64,
@@ -311,26 +320,23 @@ pub(super) fn predict(
     .expect("resident history")
 }
 pub(super) fn trial(
-    nodes: &[Point],
-    euler: &[Point],
+    nodes: &Nodes,
+    euler: &Nodes,
     mesh: Mesh,
     scale: f64,
     child: Option<&History>,
     ghosts: &super::ghost::Ghosts,
     solves: Solves,
 ) -> symbi_xpu::Result<Option<History>> {
-    let mid: Vec<_> = nodes
-        .iter()
-        .zip(euler)
-        .map(|(a, b)| {
-            let pair = |x: Pair, y: Pair| std::array::from_fn(|kk| 0.5 * (x[kk] + y[kk]));
-            Point {
-                q: std::array::from_fn(|kk| 0.5 * (a.q[kk] + b.q[kk])),
-                b: pair(a.b, b.b),
-                w: std::array::from_fn(|dd| pair(a.w[dd], b.w[dd])),
-            }
-        })
-        .collect();
+    let mid = nodes.map(|ii, a| {
+        let b = &euler[ii];
+        let pair = |x: Pair, y: Pair| std::array::from_fn(|kk| 0.5 * (x[kk] + y[kk]));
+        Point {
+            q: std::array::from_fn(|kk| 0.5 * (a.q[kk] + b.q[kk])),
+            b: pair(a.b, b.b),
+            w: std::array::from_fn(|dd| pair(a.w[dd], b.w[dd])),
+        }
+    });
 
     build_history(
         [nodes, &mid, euler],

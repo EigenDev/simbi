@@ -10,10 +10,11 @@
 use super::{
     PredictionCounts, StageArgs, Store, Tree,
     exchange::Team,
-    fan::Point,
+    fan::{Nodes, Point},
     geometry::{Q, U},
     history::{View, predict},
     mesh::Mesh,
+    storage::{Rows, Sites},
     tiles::Layout,
 };
 
@@ -119,14 +120,14 @@ fn induction(s: &Store, c: [isize; 2], dd: usize) -> [f64; 2] {
 
 pub(super) struct Workspace {
     pub(super) mesh: Mesh,
-    pub(super) start: Vec<Q>,
-    pub(super) nodes: [Vec<Point>; 2],
-    pub(super) faces: Vec<U>,
-    pub(super) edges: Vec<f64>,
-    intercept: Vec<f64>,
-    carry: Vec<U>,
-    entry_carry: Vec<U>,
-    pending: Vec<U>,
+    pub(super) start: Rows<Q>,
+    pub(super) nodes: [Nodes; 2],
+    pub(super) faces: Rows<U>,
+    pub(super) edges: Rows<f64>,
+    intercept: Rows<f64>,
+    carry: Rows<U>,
+    entry_carry: Rows<U>,
+    pending: Rows<U>,
     pub(super) corrected: bool,
     pub(super) predicted: bool,
     pub(super) counts: PredictionCounts,
@@ -134,17 +135,22 @@ pub(super) struct Workspace {
 
 impl Workspace {
     pub(super) fn new(mesh: Mesh) -> Self {
-        let size = mesh.size;
+        Self::bind(mesh, Sites::all(mesh.size))
+    }
+    pub(super) fn on(layout: &Layout) -> Self {
+        Self::bind(layout.mesh, Sites::on(layout))
+    }
+    fn bind(mesh: Mesh, sites: Sites) -> Self {
         Self {
             mesh,
-            start: Vec::with_capacity(size),
-            nodes: std::array::from_fn(|_| Vec::with_capacity(size)),
-            faces: vec![[0.; 6]; size * 2],
-            edges: vec![0.; size],
-            intercept: vec![0.; size * 2],
-            entry_carry: Vec::new(),
-            carry: vec![[0.; 6]; size],
-            pending: vec![[0.; 6]; size],
+            start: sites.allocate(1),
+            nodes: std::array::from_fn(|_| sites.allocate(1)),
+            faces: sites.allocate(2),
+            edges: sites.allocate(1),
+            intercept: sites.allocate(2),
+            entry_carry: sites.allocate(0),
+            carry: sites.allocate(1),
+            pending: sites.allocate(1),
             corrected: false,
             predicted: false,
             counts: PredictionCounts::default(),
@@ -161,7 +167,7 @@ impl Workspace {
             return false;
         }
         let [a, b] = &self.nodes;
-        let Some(mean) = predict(a, b, &self.start, mesh, args.dt / s.geom.dx[0]) else {
+        let Some(mean) = predict(a, b, self.start.resident(), mesh, args.dt / s.geom.dx[0]) else {
             return false;
         };
         if !self.prepare(|c| (s, c), mean.view(None)) {
@@ -178,10 +184,15 @@ impl Workspace {
         at: impl Fn([isize; 2]) -> (&'a Store, [isize; 2]),
     ) {
         let mesh = self.mesh;
-        self.read_samples(args, dx, |ii| {
-            let (s, c) = at(mesh.cell(ii));
-            sample(s, c, ii, mesh, args.stage == 0)
-        });
+        self.read_samples(
+            args,
+            dx,
+            None,
+            (0..mesh.size).map(|ii| {
+                let (s, c) = at(mesh.cell(ii));
+                (ii, sample(s, c, ii, mesh, args.stage == 0))
+            }),
+        );
     }
 
     pub(super) fn collect(
@@ -196,18 +207,23 @@ impl Workspace {
             return Ok(());
         }
         let mesh = self.mesh;
-        let rows = team.rows(mesh.size, |ii| {
+        let rows = team.rows(mesh.size, &map.routes.samples, |ii| {
             let (s, c) = map.local(tiles, mesh.cell(ii))?;
             Some(sample(s, c, ii, mesh, args.stage == 0))
         })?;
-        self.read_samples(args, map.dx, |ii| rows[ii]);
+        self.read_samples(args, map.dx, Some(map), rows);
         Ok(())
     }
 
-    fn read_samples(&mut self, args: StageArgs, dx: f64, read: impl Fn(usize) -> Sample) {
+    fn read_samples(
+        &mut self,
+        args: StageArgs,
+        dx: f64,
+        map: Option<&Layout>,
+        rows: impl IntoIterator<Item = (usize, Sample)>,
+    ) {
         let mesh = self.mesh;
         if args.stage == 0 {
-            self.start.clear();
             self.corrected = false;
         }
         if self.corrected {
@@ -215,18 +231,16 @@ impl Workspace {
         }
         debug_assert!(args.stage < 2);
         let points = &mut self.nodes[args.stage];
-        points.clear();
         let join = |x: f64, y: f64| if args.stage == 0 { y } else { 0.25 * (x + y) };
-        for ii in 0..mesh.size {
-            let row = read(ii);
+        for (ii, row) in rows {
             if args.stage == 0 {
-                self.start.push(row[..8].try_into().unwrap());
+                self.start[ii] = row[..8].try_into().unwrap();
             }
-            points.push(Point {
+            points[ii] = Point {
                 q: row[8..16].try_into().unwrap(),
                 b: [row[16], row[17]],
                 w: [[row[18], row[19]], [row[20], row[21]]],
-            });
+            };
             if mesh.corner(ii) {
                 self.edges[ii] = join(self.edges[ii], row[22]);
             }
@@ -244,8 +258,8 @@ impl Workspace {
             return;
         }
         let scale = args.dt / dx;
-        for (ii, du) in self.pending.iter_mut().enumerate() {
-            if !mesh.interior(ii) {
+        for (ii, du) in self.pending.iter_mut() {
+            if !mesh.interior(ii) || map.is_some_and(|m| !m.owns(ii)) {
                 continue;
             }
             *du = std::array::from_fn(|kk| {
@@ -268,7 +282,7 @@ impl Workspace {
         mean: View<'_>,
     ) -> bool {
         let mesh = self.mesh;
-        self.correct(mean, |ii, dd| {
+        self.correct(mean, None, |ii, dd| {
             let (s, c) = at(mesh.cell(ii));
             induction(s, c, dd)
         })
@@ -285,7 +299,7 @@ impl Workspace {
             return Ok(self.prepare(|c| map.at(tiles, c), mean));
         }
         let mesh = self.mesh;
-        let rows = team.rows(2 * mesh.size, |ii| {
+        let rows = team.rows(2 * mesh.size, &map.routes.induction, |ii| {
             let (s, c) = map.local(tiles, mesh.cell(ii))?;
             Some(if mesh.face(ii, false) {
                 induction(s, c, ii / mesh.size)
@@ -293,14 +307,20 @@ impl Workspace {
                 [0.; 2]
             })
         })?;
-        Ok(self.correct(mean, |ii, dd| rows[ii + dd * mesh.size]))
+        let rows: std::collections::HashMap<_, _> = rows.into_iter().collect();
+        Ok(self.correct(mean, Some(map), |ii, dd| rows[&(ii + dd * mesh.size)]))
     }
 
-    fn correct(&mut self, mean: View<'_>, read: impl Fn(usize, usize) -> [f64; 2]) -> bool {
+    fn correct(
+        &mut self,
+        mean: View<'_>,
+        map: Option<&Layout>,
+        read: impl Fn(usize, usize) -> [f64; 2],
+    ) -> bool {
         let mesh = self.mesh;
 
-        for (ii, edge) in self.edges.iter_mut().enumerate() {
-            if !mesh.corner(ii) {
+        for (ii, edge) in self.edges.iter_mut() {
+            if !mesh.corner(ii) || map.is_some_and(|m| !m.routes.corners.contains(&ii)) {
                 continue;
             }
             let e = mean.edge(ii);
@@ -309,8 +329,8 @@ impl Workspace {
                 return false;
             }
         }
-        for (ii, f) in self.faces.iter_mut().enumerate() {
-            if !mesh.face(ii, false) {
+        for (ii, f) in self.faces.iter_mut() {
+            if !mesh.face(ii, false) || map.is_some_and(|m| !m.touches(ii)) {
                 continue;
             }
             let dd = ii / mesh.size;

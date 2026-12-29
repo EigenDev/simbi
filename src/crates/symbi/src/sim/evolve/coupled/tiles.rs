@@ -9,8 +9,10 @@
 // usage:
 //   let layout = Layout::bind(tiles, level)?;
 // =============================================================================
+use super::routes::Routes;
 use super::{KernelSet, Store, Tree, exchange::Team, forecast::Buffer, mesh::Mesh, refusal};
 use symbi_algebra::Domain;
+use symbi_fabric::WorkerId;
 use symbi_grid::Field;
 use symbi_refinement::refinement::transfer::{
     bcell_from_bface_region, bface_cf_halo_slabs, cf_ghost_slabs,
@@ -34,7 +36,10 @@ pub(super) struct Layout {
     owner: Vec<usize>,
     offsets: Vec<Cell>,
     cuts: Vec<(usize, Cell)>,
-    halos: Vec<Cell>,
+    pub regions: Vec<(WorkerId, Domain<2>)>,
+    pub worker: Option<WorkerId>,
+    pub routes: Routes,
+    ranks: Vec<WorkerId>,
 }
 
 impl Layout {
@@ -71,20 +76,20 @@ impl Layout {
         }
         let regions = active
             .iter()
-            .map(|&ii| (Some(ii), Domain::new(bounds(ii))))
+            .map(|&ii| (Some(ii), WorkerId(0), Domain::new(bounds(ii))))
             .collect::<Vec<_>>();
-        Self::regions(ll, dx, offsets, &regions, false)
+        Self::regions(ll, dx, offsets, &regions, None)
     }
 
     pub fn regions(
         ll: usize,
         dx: f64,
         offsets: Vec<Cell>,
-        regions: &[(Option<usize>, Domain<2>)],
-        distributed: bool,
+        regions: &[(Option<usize>, WorkerId, Domain<2>)],
+        worker: Option<WorkerId>,
     ) -> symbi_xpu::Result<Self> {
-        let mut limits = regions[0].1.spaces.clone();
-        for (_, domain) in regions {
+        let mut limits = regions[0].2.spaces.clone();
+        for (_, _, domain) in regions {
             for (s, t) in limits.iter_mut().zip(&domain.spaces) {
                 s.lo = s.lo.min(t.lo);
                 s.hi = s.hi.max(t.hi);
@@ -92,19 +97,27 @@ impl Layout {
         }
         let cells = Domain::new(limits);
         let mesh = Mesh::from_domain(&cells, ll > 0);
-        let active = regions.iter().filter_map(|(ii, _)| *ii).collect();
+        let active = regions.iter().filter_map(|(ii, _, _)| *ii).collect();
         let mut owner = Vec::new();
         let mut cuts = Vec::new();
-        let mut halos = Vec::new();
+        let distributed = worker.is_some();
+        let mut ranks = if distributed {
+            vec![WorkerId(0); mesh.size]
+        } else {
+            vec![]
+        };
         if distributed || offsets.len() > 1 {
             // distinguish uncovered cells from cells resident on a peer.
             const GAP: usize = usize::MAX - 1;
             owner.resize(mesh.size, GAP);
-            for (ii, domain) in regions {
+            for (ii, rank, domain) in regions {
                 for c in domain.iter() {
                     let slot = &mut owner[mesh.index(c)];
                     if *slot != GAP {
                         return Err(refusal("overlapping coupled tiles"));
+                    }
+                    if distributed {
+                        ranks[mesh.index(c)] = *rank;
                     }
                     *slot = ii.unwrap_or(usize::MAX);
                 }
@@ -115,23 +128,11 @@ impl Layout {
                         strip[dd].hi += 1;
                         cuts.extend(Domain::new(strip).iter().map(|c| (dd, c)));
                     }
-                    for c in domain.extend(0, -2, 2).extend(1, -2, 2).iter() {
-                        if !domain.contains(c) {
-                            let site = if ll == 0 { mesh.cell(mesh.index(c)) } else { c };
-                            if cells.contains(site)
-                                || (0..2).any(|dd| cells.extend(dd, 0, 1).contains(site))
-                            {
-                                halos.push(site);
-                            }
-                        }
-                    }
                 }
             }
             if cells.iter().any(|c| owner[mesh.index(c)] == GAP) {
                 return Err(refusal("requires a complete rectangular level"));
             }
-            halos.sort_unstable();
-            halos.dedup();
         }
         Ok(Self {
             cells,
@@ -143,8 +144,22 @@ impl Layout {
             owner,
             offsets,
             cuts,
-            halos,
+            worker,
+            ranks,
+            routes: Routes::default(),
+            regions: regions.iter().map(|(_, rr, d)| (*rr, d.clone())).collect(),
         })
+    }
+
+    pub fn touches(&self, face: usize) -> bool {
+        self.worker.is_none()
+            || self.routes.induction.local.contains(&face)
+            || self
+                .routes
+                .induction
+                .peers
+                .values()
+                .any(|p| p.receive.contains(&face))
     }
 
     pub fn owns(&self, ii: usize) -> bool {
@@ -164,11 +179,17 @@ impl Layout {
         if self.owner.is_empty() {
             return 0;
         }
+        self.owner[self.anchor(c)]
+    }
+    pub fn rank(&self, c: Cell) -> WorkerId {
+        self.ranks[self.anchor(c)]
+    }
+    fn anchor(&self, c: Cell) -> usize {
         let anchor = std::array::from_fn(|dd| {
             let s = &self.cells.spaces[dd];
             c[dd].clamp(s.lo, s.hi - 1)
         });
-        self.owner[self.mesh.index(anchor)]
+        self.mesh.index(anchor)
     }
 
     fn address<'a>(&self, tiles: &'a [Tree], ii: usize, c: Cell) -> (&'a Store, Cell) {
@@ -204,19 +225,33 @@ impl Layout {
     // normal components have two owners in storage. verify both copies
     // before restriction replaces a covered face with its finer mean.
     pub fn verify(&self, tiles: &[Tree], team: &mut Team) -> symbi_xpu::Result<()> {
-        let other = team.rows(self.cuts.len(), |kk| {
-            let (dd, site) = self.cuts[kk];
-            let peer = if self.level == 0 {
-                self.mesh.cell(self.mesh.index(site))
-            } else {
-                site
-            };
-            let (s, c) = self.local(tiles, peer)?;
-            Some([*s.fields.mhd.as_ref().unwrap().bface[dd].at(c)])
-        })?;
+        let other = team.rows(
+            self.cuts.len(),
+            &self.direct(self.cuts.len(), |kk| {
+                let (dd, site) = self.cuts[kk];
+                let mut left = site;
+                left[dd] -= 1;
+                (
+                    self.rank(self.mesh.cell(self.mesh.index(site))),
+                    [self.rank(left)],
+                )
+            }),
+            |kk| {
+                let (dd, site) = self.cuts[kk];
+                let peer = if self.level == 0 {
+                    self.mesh.cell(self.mesh.index(site))
+                } else {
+                    site
+                };
+                let (s, c) = self.local(tiles, peer)?;
+                Some([*s.fields.mhd.as_ref().unwrap().bface[dd].at(c)])
+            },
+        )?;
         let mut bad = None;
-        let values: std::collections::HashMap<_, _> =
-            self.cuts.iter().copied().zip(other).collect();
+        let values: std::collections::HashMap<_, _> = other
+            .into_iter()
+            .map(|(ii, row)| (self.cuts[ii], row))
+            .collect();
         for &ii in &self.active {
             let s = &tiles[ii].levels[self.level].state;
             let local = &s.fields.mhd.as_ref().unwrap().bface;
@@ -253,6 +288,33 @@ impl Layout {
         }
     }
 
+    fn donor(cov: &Domain<2>, dd: usize, mut c: Cell) -> Cell {
+        if c[dd] == cov.spaces[dd].hi {
+            c[dd] -= 1;
+        }
+        c
+    }
+
+    fn shared(&self, cov: &Domain<2>) -> Vec<(usize, Cell)> {
+        self.cuts
+            .iter()
+            .copied()
+            .filter(|&(dd, c)| cov.contains(Self::donor(cov, dd, c)))
+            .collect()
+    }
+
+    fn sharing(&self, cov: &Domain<2>, sites: &[(usize, Cell)]) -> super::routes::Route {
+        self.direct(sites.len(), |kk| {
+            let (dd, c) = sites[kk];
+            let mut left = c;
+            left[dd] -= 1;
+            (
+                self.rank(Self::donor(cov, dd, c)),
+                [self.rank(c), self.rank(left)],
+            )
+        })
+    }
+
     // restriction publishes its boundary face to the adjoining coarse cell,
     // including a tile whose own hierarchy ends at this level.
     pub fn restrict_faces(
@@ -267,19 +329,9 @@ impl Layout {
         if self.owner.is_empty() {
             return Ok(());
         }
-        let donor = |dd: usize, mut site: Cell| {
-            if site[dd] == cov.spaces[dd].hi {
-                site[dd] -= 1;
-            }
-            site
-        };
-        let shared: Vec<_> = self
-            .cuts
-            .iter()
-            .copied()
-            .filter(|&(dd, c)| cov.contains(donor(dd, c)))
-            .collect();
-        let rows = team.rows(shared.len(), |kk| {
+        let shared = self.shared(cov);
+        let donor = |dd, site| Self::donor(cov, dd, site);
+        let rows = team.rows(shared.len(), &self.sharing(cov, &shared), |kk| {
             let (dd, site) = shared[kk];
             let jj = self.owner(donor(dd, site));
             if jj == usize::MAX {
@@ -288,7 +340,10 @@ impl Layout {
             let (s, c) = self.address(tiles, jj, site);
             Some([*s.fields.mhd.as_ref().unwrap().bface[dd].at(c)])
         })?;
-        let values: std::collections::HashMap<_, _> = shared.into_iter().zip(rows).collect();
+        let values: std::collections::HashMap<_, _> = rows
+            .into_iter()
+            .map(|(ii, row)| (shared[ii], row))
+            .collect();
         for &ii in &self.active {
             let level = &tiles[ii].levels[self.level];
             let s = &level.state;
@@ -346,6 +401,19 @@ fn primitives(s: &Store) -> [&Field<f64, 2, HostMemory>; 8] {
 }
 
 impl Buffer {
+    pub fn restricted_faces(&self, team: &mut Team, cov: &Domain<2>) -> symbi_xpu::Result<()> {
+        let sites = self.layout.shared(cov);
+        let route = self.layout.sharing(cov, &sites);
+        for (ii, [value]) in team.rows(sites.len(), &route, |ii| {
+            let (dd, c) = sites[ii];
+            Some([*self.faces[dd].at(c)])
+        })? {
+            let (dd, c) = sites[ii];
+            self.faces[dd].set(c, value);
+        }
+        Ok(())
+    }
+
     pub fn gather(&self, tiles: &[Tree], footprint: &[Cell]) {
         for &c in footprint {
             let (s, index) = self.layout.at(tiles, c);
@@ -366,16 +434,9 @@ impl Buffer {
         footprint: &[Cell],
     ) -> symbi_xpu::Result<()> {
         if team.distributed() {
-            let sites = &self.layout.halos;
-            let site = |ii: usize| {
-                if ii < sites.len() {
-                    sites[ii]
-                } else {
-                    footprint[ii - sites.len()]
-                }
-            };
-            let rows = team.rows::<10>(sites.len() + footprint.len(), |ii| {
-                let at = site(ii);
+            let mesh = self.layout.mesh;
+            let rows = team.rows::<10>(mesh.size, &self.layout.routes.halo, |ii| {
+                let at = mesh.cell(ii);
                 let (s, c) = self.layout.local(tiles, at)?;
                 let mut row = [0.; 10];
                 if self.layout.cells.contains(at) {
@@ -388,8 +449,8 @@ impl Buffer {
                 }
                 Some(row)
             })?;
-            for (ii, row) in rows.into_iter().enumerate() {
-                let c = site(ii);
+            for (ii, row) in rows {
+                let c = mesh.cell(ii);
                 if self.layout.cells.contains(c) {
                     for (f, x) in self.fields.iter().zip(row) {
                         f.set(c, x);

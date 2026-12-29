@@ -32,7 +32,7 @@ pub(super) fn state(q: Q) -> Option<MhdPrim<f64, 3>> {
         )
     })
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Point {
     pub(super) q: Q,
     pub(super) b: Pair,
@@ -53,7 +53,8 @@ pub(super) struct Stencil {
     normal: f64,
     w: [Pair; 2],
 }
-pub(super) fn read(points: &[Point], ii: usize, mesh: super::mesh::Mesh) -> Stencil {
+pub(super) type Nodes = super::storage::Rows<Point>;
+pub(super) fn read(points: &Nodes, ii: usize, mesh: super::mesh::Mesh) -> Stencil {
     let dd = ii / mesh.size;
     let cells = [-2, -1, 0, 1].map(|shift| points[mesh.neighbor(ii, dd, shift)]);
     Stencil {

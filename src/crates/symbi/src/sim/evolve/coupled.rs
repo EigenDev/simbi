@@ -19,6 +19,8 @@ mod history;
 mod interface;
 mod mesh;
 mod panels;
+mod routes;
+mod storage;
 mod tiles;
 mod transfer;
 

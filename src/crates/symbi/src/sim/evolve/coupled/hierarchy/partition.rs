@@ -44,7 +44,8 @@ impl Composite {
             boundaries.push(Interface::new(&cov));
             layouts[ll - 1].coverage = Some(cov);
         }
-        let work = layouts.iter().map(|l| Workspace::new(l.mesh)).collect();
+        super::super::routes::bind(&mut layouts);
+        let work = layouts.iter().map(Workspace::on).collect();
         let buffers = layouts
             .into_iter()
             .map(Buffer::new)

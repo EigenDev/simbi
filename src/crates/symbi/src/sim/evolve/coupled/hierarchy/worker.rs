@@ -20,8 +20,8 @@ use symbi_sim::decomp::{Partition, unflatten};
 use symbi_xpu::Result;
 
 /// a fabric session over a periodic partition. native stages and rollback
-/// snapshots reside with their owners. workers assemble common immutable
-/// prediction inputs in level coordinates. each resident hierarchy includes
+/// snapshots reside with their owners. workers exchange stencil and interface
+/// histories directly with their readers. each resident hierarchy includes
 /// the descendants of its root tile.
 pub struct CoupledWorker<'a, L: Link> {
     tiles: &'a mut [Tree],
@@ -29,13 +29,13 @@ pub struct CoupledWorker<'a, L: Link> {
     net: Network<'a, L>,
 }
 
-const HEADER: usize = 12;
+const HEADER: usize = 13;
 const LEVEL: usize = 5;
 const WIDTH: usize = HEADER + DEPTH * LEVEL;
 
 // the first word distinguishes an absent tile from a zero-valued field.
 // positions use the common root frame and include both ends of each box.
-fn description(tree: &Tree) -> [u64; WIDTH] {
+fn description(tree: &Tree, me: WorkerId) -> [u64; WIDTH] {
     let s = &tree.levels[0].state;
     let g = s.retry_guard;
     let mut row = [0; WIDTH];
@@ -52,6 +52,7 @@ fn description(tree: &Tree) -> [u64; WIDTH] {
         s.severe_streak as u64,
         s.iteration,
         s.geom.ng as u64,
+        me.0 as u64,
     ]);
     for (ll, l) in tree.levels.iter().enumerate() {
         let base = HEADER + ll * LEVEL;
@@ -71,6 +72,7 @@ fn bind(
     ids: &[usize],
     partition: &Partition<2>,
     net: &mut dyn Exchange,
+    me: WorkerId,
 ) -> Result<Composite> {
     let n = partition.n_tiles();
     let counts = partition.counts();
@@ -88,7 +90,7 @@ fn bind(
             }
             validate_tile(h, id, partition)?;
             entries.extend(
-                description(h)
+                description(h, me)
                     .into_iter()
                     .enumerate()
                     .map(|(kk, x)| ((id * WIDTH + kk) as u64, x)),
@@ -110,7 +112,7 @@ fn bind(
     }
     let compatible = rows.clone().enumerate().all(|(id, r)| {
         let ext = partition.tile_extents(unflatten(id, counts));
-        r[1..HEADER] == reference[1..HEADER]
+        r[1..HEADER - 1] == reference[1..HEADER - 1]
             && (0..2).all(|dd| {
                 r[HEADER + 1 + dd * 2] == ext[dd].0 as u64
                     && r[HEADER + 2 + dd * 2] == (ext[dd].0 + ext[dd].1) as u64
@@ -140,6 +142,7 @@ fn bind(
                     let base = HEADER + ll * LEVEL;
                     (
                         held[id],
+                        WorkerId(r[HEADER - 1] as u32),
                         Domain::new(std::array::from_fn(|dd| Space {
                             name: ["i", "j"][dd],
                             lo: r[base + 1 + dd * 2] as isize,
@@ -153,7 +156,7 @@ fn bind(
                 f64::from_bits(reference[2]) / (1 << ll) as f64,
                 offsets,
                 &regions,
-                true,
+                Some(me),
             )
         })
         .collect::<Result<Vec<_>>>()?;
@@ -172,12 +175,16 @@ impl<'a, L: Link> CoupledWorker<'a, L> {
         fabric: &'a mut Fabric<L>,
         timeout: Duration,
     ) -> Result<Self> {
+        let me = fabric.me();
+        fabric
+            .enable_neighbors()
+            .map_err(|err| refusal(&err.to_string()))?;
         let mut net = Network {
             fabric,
             timeout,
             failed: false,
         };
-        let stages = bind(tiles, ids, partition, &mut net)?;
+        let stages = bind(tiles, ids, partition, &mut net, me)?;
         Ok(Self { tiles, stages, net })
     }
     pub fn states(&self) -> &[Tree] {

@@ -82,11 +82,22 @@ impl Interface {
         child: &Layout,
         team: &mut Team,
     ) -> symbi_xpu::Result<()> {
-        let corners = team.rows(self.corners.len(), |ii| {
-            let (s, fine) = child.local(tiles, self.corners[ii].map(|x| 2 * x))?;
-            Some([*s.fields.mhd.as_ref().unwrap().efield[0].at(fine)])
-        })?;
-        for (&site, [e]) in self.corners.iter().zip(corners) {
+        let corners = team.rows(
+            self.corners.len(),
+            &parent.direct(self.corners.len(), |ii| {
+                let [x, y] = self.corners[ii];
+                (
+                    child.rank([2 * x, 2 * y]),
+                    [[x, y], [x - 1, y], [x, y - 1], [x - 1, y - 1]].map(|c| parent.rank(c)),
+                )
+            }),
+            |ii| {
+                let (s, fine) = child.local(tiles, self.corners[ii].map(|x| 2 * x))?;
+                Some([*s.fields.mhd.as_ref().unwrap().efield[0].at(fine)])
+            },
+        )?;
+        for (ii, [e]) in corners {
+            let site = self.corners[ii];
             let [x, y] = site;
             parent.visit(
                 tiles,
@@ -107,38 +118,57 @@ impl Interface {
                 [site, below]
             };
             let face = Face { normal, at: [0; 3] };
-            let transverse = team.rows(self.transverse[dd].len(), |ii| {
-                let (store, c) = parent.local(tiles, self.transverse[dd][ii])?;
-                let coarse = store.fields.mhd.as_ref().unwrap();
-                let p = coarse.poynting.as_ref().unwrap();
-                let f = face.compatible_energy_flux(
-                    2,
-                    *p.face_nrg[dd].at(c),
-                    |edge| {
-                        *coarse.efield[0]
-                            .at([c[0] + edge.at[0] as isize, c[1] + edge.at[1] as isize])
-                    },
-                    |axis| Induction {
-                        flux: *coarse.bflux[dd][axis.index()].at(c),
-                        resolved: *p.face_mag[dd][axis.index()].at(c),
-                    },
-                );
-                Some([f])
-            })?;
-            for (&site, [f]) in self.transverse[dd].iter().zip(transverse) {
+            let transverse = team.rows(
+                self.transverse[dd].len(),
+                &parent.direct(self.transverse[dd].len(), |ii| {
+                    let c = self.transverse[dd][ii];
+                    (parent.rank(c), adjacent(c).map(|s| parent.rank(s)))
+                }),
+                |ii| {
+                    let (store, c) = parent.local(tiles, self.transverse[dd][ii])?;
+                    let coarse = store.fields.mhd.as_ref().unwrap();
+                    let p = coarse.poynting.as_ref().unwrap();
+                    let f = face.compatible_energy_flux(
+                        2,
+                        *p.face_nrg[dd].at(c),
+                        |edge| {
+                            *coarse.efield[0]
+                                .at([c[0] + edge.at[0] as isize, c[1] + edge.at[1] as isize])
+                        },
+                        |axis| Induction {
+                            flux: *coarse.bflux[dd][axis.index()].at(c),
+                            resolved: *p.face_mag[dd][axis.index()].at(c),
+                        },
+                    );
+                    Some([f])
+                },
+            )?;
+            for (ii, [f]) in transverse {
+                let site = self.transverse[dd][ii];
                 parent.visit(tiles, site, adjacent(site), |dst, c| {
                     dst.fields.flux[dd].nrg_field().unwrap().set(c, f)
                 });
             }
-            let normal = team.rows::<6>(self.normal[dd].len(), |ii| {
-                let (s, lo) = child.local(tiles, self.normal[dd][ii].map(|x| 2 * x))?;
-                let mut hi = lo;
-                hi[1 - dd] += 1;
-                let a = flux(s, dd, lo);
-                let b = flux(s, dd, hi);
-                Some(std::array::from_fn(|kk| 0.5 * (a[kk] + b[kk])))
-            })?;
-            for (&site, mean) in self.normal[dd].iter().zip(normal) {
+            let normal = team.rows::<6>(
+                self.normal[dd].len(),
+                &parent.direct(self.normal[dd].len(), |ii| {
+                    let c = self.normal[dd][ii];
+                    (
+                        child.rank(c.map(|x| 2 * x)),
+                        adjacent(c).map(|s| parent.rank(s)),
+                    )
+                }),
+                |ii| {
+                    let (s, lo) = child.local(tiles, self.normal[dd][ii].map(|x| 2 * x))?;
+                    let mut hi = lo;
+                    hi[1 - dd] += 1;
+                    let a = flux(s, dd, lo);
+                    let b = flux(s, dd, hi);
+                    Some(std::array::from_fn(|kk| 0.5 * (a[kk] + b[kk])))
+                },
+            )?;
+            for (ii, mean) in normal {
+                let site = self.normal[dd][ii];
                 parent.visit(tiles, site, adjacent(site), |dst, c| {
                     set_flux(dst, dd, c, mean)
                 });

@@ -11,13 +11,14 @@
 use super::{
     Tree, Workspace,
     exchange::{Solves, Team},
-    fan::Point,
+    fan::{Nodes, Point},
     geometry::recover,
     ghost::Ghosts,
     history::{self, History, Transfers},
     panels::Time,
     tiles::Layout,
 };
+use symbi_algebra::Domain;
 use symbi_grid::Field;
 use symbi_refinement::refinement::transfer::{
     bface_cf_halo_slabs, cf_ghost_slabs, prolong_face_field, prolong_field, restrict_bface,
@@ -27,6 +28,8 @@ use symbi_sim::state::{BfaceFields, Boundaries, BoundaryType};
 use symbi_xpu::HostMemory;
 
 pub(super) struct Buffer {
+    ghosts: Vec<Domain<2>>,
+    transverse: [Vec<Domain<2>>; 2],
     pub(super) layout: Layout,
     pub(super) fields: Vec<Field<f64, 2, HostMemory>>,
     pub(super) faces: BfaceFields<2, HostMemory>,
@@ -35,10 +38,37 @@ pub(super) struct Buffer {
 impl Buffer {
     pub(super) fn new(layout: Layout) -> symbi_xpu::Result<Self> {
         let d = &layout.cells.extend(0, -2, 2).extend(1, -2, 2);
+        // the shared prolongation kernels use level coordinates. clip their
+        // output to the portions of the perimeter read by resident tiles.
+        let local = |slabs: Vec<Domain<2>>| {
+            if let Some(me) = layout.worker {
+                let mut pieces = Vec::new();
+                for (rank, domain) in &layout.regions {
+                    if me != *rank {
+                        continue;
+                    }
+                    let padded = domain.extend(0, -2, 2).extend(1, -2, 2);
+                    for slab in &slabs {
+                        if slab.overlaps(&padded) {
+                            pieces.push(slab.intersect(&padded));
+                        }
+                    }
+                }
+                pieces
+            } else {
+                slabs
+            }
+        };
+        let boundaries = Boundaries::uniform(BoundaryType::CoarseFine);
+        let ghosts = local(cf_ghost_slabs(d, &layout.cells, &boundaries));
+        let transverse =
+            [0, 1].map(|dd| local(bface_cf_halo_slabs(&layout.cells, &boundaries, dd)));
         let fields = (0..8)
             .map(|_| Field::zeros(d))
             .collect::<symbi_xpu::Result<_>>()?;
         Ok(Self {
+            ghosts,
+            transverse,
             layout,
             fields,
             faces: BfaceFields {
@@ -52,23 +82,29 @@ impl Buffer {
 
     fn advance(&self, w: &Workspace, view: impl Transfers, scale: f64) {
         let mesh = w.mesh;
-        for ii in 0..mesh.size {
+        for ii in w.start.keys() {
             let c = mesh.cell(ii);
-            if mesh.interior(ii) {
+            if mesh.interior(ii) && self.layout.owns(ii) {
                 for (kk, delta) in view.inc(ii, scale).into_iter().enumerate() {
                     self.fields[kk].set(c, w.start[ii][kk] + delta);
                 }
             }
             for dd in 0..2 {
-                if mesh.face(ii + dd * mesh.size, false) {
+                if mesh.face(ii + dd * mesh.size, false) && self.layout.touches(ii + dd * mesh.size)
+                {
                     self.faces[dd].set(c, w.start[ii][6 + dd] + view.magnetic(ii, dd, scale));
                 }
             }
         }
     }
 
-    fn primitives(&self, mesh: super::mesh::Mesh) -> Option<()> {
-        for c in self.layout.cells.iter() {
+    fn primitives(&self, w: &Workspace) -> Option<()> {
+        let mesh = w.mesh;
+        for ii in w.start.keys() {
+            let c = mesh.cell(ii);
+            if !mesh.interior(ii) || !self.layout.owns(ii) {
+                continue;
+            }
             let b = [0, 1].map(|dd| {
                 // the periodic mesh stores the high boundary at its low index.
                 let high = mesh.cell(mesh.above(mesh.index(c), dd));
@@ -84,17 +120,14 @@ impl Buffer {
 
     pub(super) fn prolong(&self, dst: &Buffer) {
         let order = symbi_refinement::refinement::ProlongOrder::Ppm;
-        let cells = &dst.layout.cells;
-        let boundaries = Boundaries::uniform(BoundaryType::CoarseFine);
-        let padded = cells.extend(0, -2, 2).extend(1, -2, 2);
-        for slab in cf_ghost_slabs(&padded, cells, &boundaries) {
+        for slab in &dst.ghosts {
             for (src, dst) in self.fields.iter().zip(&dst.fields) {
-                prolong_field(src, src, dst, &slab, order, 1.);
+                prolong_field(src, src, dst, slab, order, 1.);
             }
         }
         for dd in 0..2 {
-            for slab in bface_cf_halo_slabs(cells, &boundaries, dd) {
-                prolong_face_field(dd, &self.faces.b, &self.faces.b, &dst.faces[dd], &slab, 1.);
+            for slab in &dst.transverse[dd] {
+                prolong_face_field(dd, &self.faces.b, &self.faces.b, &dst.faces[dd], slab, 1.);
             }
         }
     }
@@ -103,13 +136,13 @@ impl Buffer {
 #[derive(Clone, Copy)]
 pub(super) struct Window<'a> {
     pub mesh: super::mesh::Mesh,
-    pub path: [&'a [Point]; 3],
+    pub path: [&'a Nodes; 3],
     pub footprint: &'a [[isize; 2]],
     pub half: usize,
 }
 impl Window<'_> {
-    pub fn ghosts(self, mesh: super::mesh::Mesh) -> Ghosts {
-        Ghosts::from_stencil(self.mesh, mesh, |ii, kk| {
+    pub fn ghosts(self, w: &Workspace) -> Ghosts {
+        Ghosts::from_stencil(self.mesh, w.mesh, w.start.keys(), |ii, kk| {
             let q = self.path.map(|row| row[ii].q[kk]);
             [0., 0.5, 1.].map(|t| {
                 super::panels::interpolate(q.map(|v| [v]), 0.5 * (self.half as f64 + t))[0]
@@ -123,6 +156,9 @@ impl Window<'_> {
         let z = 0.5 * (self.half as f64 + t);
         for &c in self.footprint {
             let ii = self.mesh.index(c);
+            if !self.path[0].contains(ii) {
+                continue;
+            }
             let q = super::panels::interpolate(self.path.map(|row| row[ii].q), z);
             for (field, v) in buffer.fields.iter().zip(q) {
                 field.set(c, v);
@@ -157,8 +193,9 @@ impl Patch<'_> {
         work: &'a [Workspace],
         time: f64,
         count: usize,
+        team: &mut Team,
         source: impl Fn(usize, &'a Workspace) -> T,
-    ) -> Option<Vec<Vec<Point>>> {
+    ) -> symbi_xpu::Result<Option<Vec<Nodes>>> {
         let buffers = self.buffers;
         for ll in (self.base..self.buffers.len()).rev() {
             let buf = &buffers[ll];
@@ -166,34 +203,65 @@ impl Patch<'_> {
             buf.advance(w, source(ll - self.base, w), self.dt / buf.layout.dx);
             if let Some(cov) = &buf.layout.coverage {
                 let child = &buffers[ll + 1];
-                for (src, dst) in child.fields.iter().zip(&buf.fields).take(6) {
-                    restrict_cell_field(src, dst, cov);
+                let restrict = |domain: &symbi_algebra::Domain<2>| {
+                    for (src, dst) in child.fields.iter().zip(&buf.fields).take(6) {
+                        restrict_cell_field(src, dst, domain);
+                    }
+                    restrict_bface(&child.faces, &buf.faces, domain);
+                };
+                if team.distributed() {
+                    for domain in &child.layout.routes.restrictions {
+                        restrict(domain);
+                    }
+                    buf.restricted_faces(team, cov)?;
+                } else {
+                    restrict(cov);
                 }
-                restrict_bface(&child.faces, &buf.faces, cov);
             }
         }
         self.fill(time);
-        (self.base..self.base + count)
-            .map(|ll| {
-                let buf = &buffers[ll];
-                let mesh = work[ll - self.base].mesh;
-                buf.primitives(mesh)?;
-                if ll > self.base {
-                    buffers[ll - 1].prolong(buf);
-                }
-                Some(
-                    (0..mesh.size)
-                        .map(|ii| {
-                            let c = mesh.cell(ii);
-                            Point::new(
-                                std::array::from_fn(|kk| *buf.fields[kk].at(c)),
-                                [0, 1].map(|dd| *buf.faces[dd].at(c)),
-                            )
-                        })
-                        .collect(),
+        let mut projected = Vec::with_capacity(count);
+        for ll in self.base..self.base + count {
+            let buf = &buffers[ll];
+            let mesh = buf.layout.mesh;
+            if !team.all(buf.primitives(&work[ll - self.base]).is_some())? {
+                return Ok(None);
+            }
+            if ll > self.base {
+                buffers[ll - 1].prolong(buf);
+            }
+            let point = |ii| {
+                let c = mesh.cell(ii);
+                Point::new(
+                    std::array::from_fn(|kk| *buf.fields[kk].at(c)),
+                    [0, 1].map(|dd| *buf.faces[dd].at(c)),
                 )
-            })
-            .collect()
+            };
+            if team.distributed() {
+                let rows = team.rows::<10>(mesh.size, &buf.layout.routes.samples, |ii| {
+                    let c = mesh.cell(ii);
+                    Some(std::array::from_fn(|kk| {
+                        if kk < 8 {
+                            *buf.fields[kk].at(c)
+                        } else {
+                            *buf.faces[kk - 8].at(c)
+                        }
+                    }))
+                })?;
+
+                for (ii, row) in rows {
+                    let c = mesh.cell(ii);
+                    for (field, v) in buf.fields.iter().zip(row) {
+                        field.set(c, v);
+                    }
+                    for dd in 0..2 {
+                        buf.faces[dd].set(c, row[8 + dd]);
+                    }
+                }
+            }
+            projected.push(work[ll - self.base].nodes[0].map(|ii, _| point(ii)));
+        }
+        Ok(Some(projected))
     }
 
     // synchronized stages supply their recovered Euler nodes directly.
@@ -208,11 +276,10 @@ impl Patch<'_> {
     ) -> symbi_xpu::Result<Option<Prediction>> {
         let width = self.buffers.len() - self.base;
         let euler = if self.parent.is_some() || count < width {
-            let nodes = self.nodes(work, 1., width, |_, w| w);
-            if !team.all(nodes.is_some())? {
+            let Some(nodes) = self.nodes(work, 1., width, team, |_, w| w)? else {
                 return Ok(None);
-            }
-            nodes
+            };
+            Some(nodes)
         } else {
             None
         };
@@ -226,7 +293,12 @@ impl Patch<'_> {
                 ghosts
             } else {
                 let coarse = level(ii - 1);
-                parent = Ghosts::chord(coarse.mesh, [&coarse.nodes[0], end(ii - 1)], w.mesh);
+                parent = Ghosts::chord(
+                    coarse.mesh,
+                    [&coarse.nodes[0], end(ii - 1)],
+                    w.mesh,
+                    w.start.keys(),
+                );
                 &parent
             };
             let scale = self.dt / self.buffers[self.base + ii].layout.dx;
@@ -246,15 +318,15 @@ impl Patch<'_> {
             first.push(h);
         }
         first.reverse();
-        let nodes = |t, time| {
-            self.nodes(work, t, count, |ii, _| {
+        let mut nodes = |t, time| {
+            self.nodes(work, t, count, team, |ii, _| {
                 first[ii].view(first.get(ii + 1)).at(time)
             })
         };
-        let Some(mid) = nodes(0.5, Time::Mid) else {
+        let Some(mid) = nodes(0.5, Time::Mid)? else {
             return Ok(None);
         };
-        let Some(end) = nodes(1., Time::Full) else {
+        let Some(end) = nodes(1., Time::Full)? else {
             return Ok(None);
         };
         first.truncate(count + 1);
@@ -264,8 +336,8 @@ impl Patch<'_> {
 
 pub(super) struct Prediction {
     pub first: Vec<History>,
-    pub mid: Vec<Vec<Point>>,
-    pub end: Vec<Vec<Point>>,
+    pub mid: Vec<Nodes>,
+    pub end: Vec<Nodes>,
 }
 
 pub(super) fn forecast(

@@ -1,16 +1,17 @@
 // =============================================================================
 // exchange.rs
 //
-// collective decisions and uniquely owned rows of level data. assembly
-// carries the original bits in mesh order across the fabric's bounded frames.
+// collective decisions and directed stencil reads. paired workers
+// agree on mesh order at bind time and transfer only the values.
 //
 // usage:
 //   let clean = team.all(local_clean)?;
 // =============================================================================
-use super::{panels::Trace, refusal, tiles::Layout};
+use super::{panels::Trace, refusal, routes::Route, tiles::Layout};
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::time::Duration;
-use symbi_fabric::{Fabric, FabricError, Link, OpKind};
+use symbi_fabric::{Fabric, FabricError, Link, OpKind, WorkerId};
 use symbi_xpu::Result;
 
 pub(super) struct Network<'a, L: Link> {
@@ -21,21 +22,27 @@ pub(super) struct Network<'a, L: Link> {
 
 pub(super) trait Exchange {
     fn failed(&self) -> bool;
+    fn abort(&mut self, detail: &str) -> symbi_xpu::XpuError;
+    fn exchange(&mut self, packets: &mut [(WorkerId, Vec<u64>)]) -> Result<()>;
     fn assemble(&mut self, len: u64, words: &[(u64, u64)]) -> Result<Vec<u64>>;
     fn reduce(&mut self, op: OpKind, value: u64) -> Result<u64>;
 }
 
 impl<L: Link> Network<'_, L> {
     fn checked<T>(&mut self, value: std::result::Result<T, FabricError>) -> Result<T> {
-        value.map_err(|err| {
-            self.failed = true;
-            let detail = format!("worker exchange failed: {err}");
-            self.fabric.abort(&detail);
-            refusal(&detail)
-        })
+        value.map_err(|err| self.abort(&format!("worker exchange failed: {err}")))
     }
 }
 impl<L: Link> Exchange for Network<'_, L> {
+    fn exchange(&mut self, packets: &mut [(WorkerId, Vec<u64>)]) -> Result<()> {
+        let result = self.fabric.exchange_words(packets, self.timeout);
+        self.checked(result)
+    }
+    fn abort(&mut self, detail: &str) -> symbi_xpu::XpuError {
+        self.failed = true;
+        self.fabric.abort(detail);
+        refusal(detail)
+    }
     fn failed(&self) -> bool {
         self.failed
     }
@@ -71,36 +78,70 @@ impl Team<'_> {
         }
     }
 
-    // the level map establishes exactly one donor for every row, including
-    // an exterior face located at the high end of a refined patch.
     pub fn rows<const N: usize>(
         &mut self,
         len: usize,
+        route: &Route,
         read: impl Fn(usize) -> Option<[f64; N]>,
-    ) -> Result<Vec<[f64; N]>> {
-        if len == 0 {
-            return Ok(Vec::new());
-        }
+    ) -> Result<Vec<(usize, [f64; N])>> {
         let Self::Workers(net) = self else {
             return Ok((0..len)
-                .map(|ii| read(ii).expect("resident site"))
+                .map(|ii| (ii, read(ii).expect("resident site")))
                 .collect());
         };
-        let mut entries = Vec::new();
-        for ii in 0..len {
-            if let Some(row) = read(ii) {
-                entries.extend(
-                    row.into_iter()
-                        .enumerate()
-                        .map(|(kk, x)| ((N * ii + kk) as u64, x.to_bits())),
-                );
-            }
+        let mut rows = Vec::with_capacity(route.local.len());
+        for &ii in &route.local {
+            rows.push((
+                ii,
+                read(ii).ok_or_else(|| net.abort("missing local stencil donor"))?,
+            ));
         }
-        let words = net.assemble((N * len) as u64, &entries)?;
-        Ok(words
-            .chunks_exact(N)
-            .map(|r| std::array::from_fn(|kk| f64::from_bits(r[kk])))
-            .collect())
+        let mut packets: Vec<_> = route
+            .peers
+            .iter()
+            .map(|(&peer, link)| {
+                let mut words = Vec::with_capacity(link.send.len() * N);
+                for &ii in &link.send {
+                    let pos = rows.binary_search_by_key(&ii, |row| row.0).unwrap();
+                    words.extend(rows[pos].1.map(f64::to_bits));
+                }
+                (peer, words)
+            })
+            .collect();
+        net.exchange(&mut packets)?;
+        for (peer, words) in packets {
+            let ids = &route.peers[&peer].receive;
+            if words.len() != ids.len() * N {
+                return Err(net.abort("invalid stencil packet length"));
+            }
+            rows.extend(
+                ids.iter()
+                    .zip(words.chunks_exact(N))
+                    .map(|(&ii, r)| (ii, std::array::from_fn(|kk| f64::from_bits(r[kk])))),
+            );
+        }
+        Ok(rows)
+    }
+}
+
+pub(super) enum Traces<const N: usize> {
+    Resident(Vec<Option<Trace<N>>>),
+    Sharded(HashMap<usize, Trace<N>>),
+}
+impl<const N: usize> Traces<N> {
+    pub fn at(&self, ii: usize) -> &Trace<N> {
+        match self {
+            Self::Resident(rows) => rows[ii].as_ref().unwrap(),
+            Self::Sharded(rows) => rows
+                .get(&ii)
+                .unwrap_or_else(|| panic!("missing {N}-component trace at {ii}")),
+        }
+    }
+    pub fn take(&mut self, ii: usize) -> Option<Trace<N>> {
+        match self {
+            Self::Resident(rows) => rows[ii].take(),
+            Self::Sharded(rows) => rows.remove(&ii),
+        }
     }
 }
 
@@ -120,57 +161,52 @@ impl<'a> Solves<'a> {
     pub fn integrate<const N: usize>(
         &mut self,
         len: usize,
+        route: impl Fn(&super::routes::Routes) -> &Route,
         solve: impl Fn(usize) -> Option<Option<Trace<N>>> + Sync,
-    ) -> Result<Option<Vec<Option<Trace<N>>>>> {
+    ) -> Result<Option<Traces<N>>> {
         let Self::Sharded(map, net) = self else {
-            return Ok((0..len).into_par_iter().map(&solve).collect());
+            let rows: Option<Vec<_>> = (0..len).into_par_iter().map(&solve).collect();
+            return Ok(rows.map(Traces::Resident));
         };
-        let map = *map;
-        let local: Option<Vec<_>> = (0..len)
-            .into_par_iter()
-            .map(|ii| if map.owns(ii) { solve(ii) } else { Some(None) })
+        let plan = route(&map.routes);
+        let computed: Option<Vec<_>> = plan
+            .local
+            .par_iter()
+            .map(|&ii| solve(ii)?.map(|tr| (ii, tr)))
             .collect();
-        if !Team::Workers(*net).all(local.is_some())? {
+        if !Team::Workers(*net).all(computed.is_some())? {
             return Ok(None);
         }
-        let mut rows = local.unwrap();
-        let counts: Vec<_> = rows
+        let mut rows: HashMap<_, _> = computed.unwrap().into_iter().collect();
+        let mut packets: Vec<_> = plan
+            .peers
             .iter()
-            .enumerate()
-            .filter_map(|(ii, row)| {
-                map.owns(ii)
-                    .then(|| (ii as u64, row.as_ref().map_or(0, Trace::word_count) as u64))
+            .map(|(&peer, link)| {
+                let mut words = Vec::new();
+                for ii in &link.send {
+                    let trace = &rows[ii];
+                    words.push(trace.word_count() as u64);
+                    words.extend(trace.words());
+                }
+                (peer, words)
             })
             .collect();
-        let sizes = net.assemble(len as u64, &counts)?;
-        let mut entries = Vec::new();
-        let mut total = 0;
-        for (row, &size) in rows.iter().zip(&sizes) {
-            if let Some(trace) = row {
-                entries.extend(
-                    trace
-                        .words()
-                        .enumerate()
-                        .map(|(kk, w)| (total + kk as u64, w)),
-                );
+        net.exchange(&mut packets)?;
+        for (peer, words) in packets {
+            let mut rest = words.as_slice();
+            let mut bad = || net.abort("invalid peer trace payload");
+            for &ii in &plan.peers[&peer].receive {
+                let (&n, data) = rest.split_first().ok_or_else(&mut bad)?;
+                let (trace, tail) = data
+                    .split_at_checked(usize::try_from(n).map_err(|_| bad())?)
+                    .ok_or_else(&mut bad)?;
+                rows.insert(ii, Trace::from_words(trace).ok_or_else(&mut bad)?);
+                rest = tail;
             }
-            total = total
-                .checked_add(size)
-                .filter(|_| size != symbi_fabric::ABSENT)
-                .ok_or_else(|| refusal("missing or oversized worker trace"))?;
-        }
-        let words = net.assemble(total, &entries)?;
-        let mut offset = 0;
-        for (row, size) in rows.iter_mut().zip(sizes) {
-            let end = offset + size as usize;
-            if size > 0 && row.is_none() {
-                *row = Some(
-                    Trace::from_words(&words[offset..end])
-                        .ok_or_else(|| refusal("invalid worker trace"))?,
-                );
+            if !rest.is_empty() {
+                return Err(bad());
             }
-            offset = end;
         }
-        Ok(Some(rows))
+        Ok(Some(Traces::Sharded(rows)))
     }
 }

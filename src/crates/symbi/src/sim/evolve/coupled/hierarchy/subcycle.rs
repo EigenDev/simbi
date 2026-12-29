@@ -359,7 +359,7 @@ impl Patch<'_> {
         let map = &buf.layout;
         let ghosts = self
             .parent
-            .map(|window| window.ghosts(work[0].mesh))
+            .map(|window| window.ghosts(&work[0]))
             .unwrap_or_default();
         let prediction = self.predict(work, 1, &ghosts, team)?;
         if !team.all(prediction.is_some())? {
@@ -367,7 +367,7 @@ impl Patch<'_> {
         }
         let prediction = prediction.unwrap();
         let (w, finer) = work.split_first_mut().expect("active patch owns a level");
-        let path = [&w.nodes[0][..], &prediction.mid[0], &prediction.end[0]];
+        let path = [&w.nodes[0], &prediction.mid[0], &prediction.end[0]];
         let spans = if finer.is_empty() {
             None
         } else {
@@ -390,11 +390,13 @@ impl Patch<'_> {
             let first = Rim::take(
                 child(0).finish(h, finer, seams, start, mid, team)?,
                 &seams[ll],
+                &self.buffers[ll + 1].layout,
             );
             child(1).begin(h, finer, seams, team)?;
             let second = Rim::take(
                 child(1).finish(h, finer, seams, mid, stop, team)?,
                 &seams[ll],
+                &self.buffers[ll + 1].layout,
             );
             Some([first, second])
         };

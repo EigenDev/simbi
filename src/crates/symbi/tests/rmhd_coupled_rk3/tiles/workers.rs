@@ -319,13 +319,21 @@ fn collective_intervals() {
             check_steps(local.state(), initial, 5. * dt, 5, 2);
         }
     }
+    assert!(
+        net.stats().halo_payload_bytes_sent > 0,
+        "worker sent no peer data"
+    );
     net.finish(WAIT).unwrap();
 }
 
-// interrupt the first affirmative failure vote on the noncoordinator.
-// the fine owner has reached the second fine corrector at this vote.
-struct Interrupted(TcpLink);
-impl Link for Interrupted {
+enum Probe {
+    // the fine owner reaches its second fine corrector before this vote.
+    Interrupt,
+    TruncatedTrace,
+    Ring(std::cell::Cell<u32>),
+}
+struct Observed(TcpLink, Probe);
+impl Link for Observed {
     fn send(
         &self,
         from: WorkerId,
@@ -333,7 +341,30 @@ impl Link for Interrupted {
         header: Header,
         payload: &[u8],
     ) -> Result<(), FabricError> {
-        if header.kind == Kind::Contribute
+        if let Probe::Ring(mask) = &self.1 {
+            if header.kind == Kind::Halo {
+                assert_eq!(
+                    from.0.abs_diff(to.0) % 2,
+                    1,
+                    "opposite slab received stencil data"
+                );
+                mask.set(mask.get() | 1 << to.0);
+            }
+        } else if matches!(self.1, Probe::TruncatedTrace) {
+            // the first full window in this partition carries variable
+            // face traces. invalidate its leading record length only.
+            if from.0 == 1
+                && header.kind == Kind::Halo
+                && header.epoch.point == 1
+                && payload.len() == 65536
+            {
+                let mut bytes = payload.to_vec();
+                let n = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+                assert!(n >= 51 && (n - 20) % 31 == 0);
+                bytes[..8].fill(0);
+                return self.0.send(from, to, header, &bytes);
+            }
+        } else if header.kind == Kind::Contribute
             && payload.first() == Some(&(OpKind::Any as u8))
             && payload[1..] == 1u64.to_le_bytes()
         {
@@ -373,13 +404,21 @@ impl Link for Interrupted {
 
 #[test]
 fn interrupted_vote_restores_both_workers() {
+    interrupted(Probe::Interrupt, "interrupted rejection vote");
+}
+#[test]
+fn malformed_history_aborts_peers_and_restores_both_workers() {
+    interrupted(Probe::TruncatedTrace, "invalid peer trace payload");
+}
+fn interrupted(probe: Probe, reason: &str) {
+    let vote = matches!(probe, Probe::Interrupt);
     let Ok(rank) = std::env::var(ROLE) else {
         return launch(2);
     };
     let rank = rank.parse::<usize>().unwrap();
     let (link, id) = session(rank, 2);
     let mut net = Fabric::new(
-        Interrupted(link),
+        Observed(link, probe),
         WorkerId(rank as u32),
         id,
         2,
@@ -392,7 +431,7 @@ fn interrupted_vote_restores_both_workers() {
     drop(all);
     let mut plan =
         CoupledWorker::subcycled_with_fallback(&mut resident, &[rank], &p, &mut net, WAIT).unwrap();
-    if rank == 1 {
+    if vote && rank == 1 {
         let fine = &plan.states()[0].levels[1].state;
         let cell = fine.geom.interior.iter().next().unwrap();
         fine.workspace
@@ -402,8 +441,8 @@ fn interrupted_vote_restores_both_workers() {
             .push((1, 2, cell, false));
     }
     let err = plan.advance_to(END / 8.).unwrap_err();
-    assert!(err.detail.contains("interrupted rejection vote"), "{err}");
-    if rank == 1 {
+    assert!(err.detail.contains(reason), "{err}");
+    if vote && rank == 1 {
         assert!(
             plan.states()[0].levels[1]
                 .state
@@ -424,4 +463,53 @@ fn interrupted_vote_restores_both_workers() {
             .detail
             .contains("exchange ended")
     );
+}
+
+#[test]
+fn periodic_slabs_contact_only_adjacent_workers() {
+    let Ok(rank) = std::env::var(ROLE) else {
+        return launch(4);
+    };
+    let rank = rank.parse::<usize>().unwrap();
+    let (link, id) = session(rank, 4);
+    let mut net = Fabric::new(
+        Observed(link, Probe::Ring(Default::default())),
+        WorkerId(rank as u32),
+        id,
+        4,
+        2,
+        &[],
+        vec![vec![0; 2]; 4],
+    );
+    let (mut all, p) = pieces(Profile::Moving, [vec![4, 8, 12], vec![]]);
+    let mut held = [all.remove(rank)];
+    drop(all);
+    assert_eq!(
+        held[0].levels.len(),
+        if matches!(rank, 1 | 2) { 2 } else { 1 }
+    );
+    let mut reference = build(Profile::Moving, 1);
+    let initial = totals(&reference);
+    let stop = END / 16.;
+    {
+        let mut plan =
+            CoupledWorker::subcycled_with_fallback(&mut held, &[rank], &p, &mut net, WAIT).unwrap();
+        let mut local = CoupledHierarchy::subcycled_with_fallback(&mut reference).unwrap();
+        plan.advance_to(stop).unwrap();
+        local.advance_to(stop).unwrap();
+        assert_eq!(plan.counts().predicted, 1);
+        check_steps(local.state(), initial, stop, 1, 2);
+        let cells = equal_owned(plan.states(), local.state());
+        assert_eq!(cells[0], 4 * 16);
+        assert_eq!(cells[1], if matches!(rank, 1 | 2) { 8 * 12 } else { 0 });
+    }
+    let Probe::Ring(mask) = &net.link().1 else {
+        unreachable!()
+    };
+    assert_eq!(mask.get(), if rank % 2 == 0 { 0b1010 } else { 0b0101 });
+    eprintln!(
+        "slab {rank}: {} peer payload bytes",
+        net.stats().halo_payload_bytes_sent
+    );
+    net.finish(WAIT).unwrap();
 }

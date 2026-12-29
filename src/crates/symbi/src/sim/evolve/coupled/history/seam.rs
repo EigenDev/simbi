@@ -20,21 +20,26 @@ pub(in super::super) struct Rim {
 }
 
 impl Rim {
-    pub(in super::super) fn take(mut h: History, seam: &Interface) -> Self {
+    pub(in super::super) fn take(
+        mut h: History,
+        seam: &Interface,
+        map: &super::super::tiles::Layout,
+    ) -> Self {
         // inner patches have three cells of clearance. a perimeter face
         // and both its endpoints therefore belong to this level.
         let normal = std::array::from_fn(|dd| {
             seam.normal[dd]
                 .iter()
+                .filter(|c| map.worker.is_none() || map.routes.rim[dd].contains(*c))
                 .map(|&c| (c, Child::Single(&h).normal(c, dd, Time::Full).unwrap()))
                 .collect()
         });
         let corners = seam
             .corners
             .iter()
-            .map(|&c| {
+            .filter_map(|&c| {
                 let ii = h.mesh.coincident(c).unwrap();
-                (c, h.edges[ii].take().unwrap())
+                Some((c, h.edges.take(ii)?))
             })
             .collect();
         Self {
