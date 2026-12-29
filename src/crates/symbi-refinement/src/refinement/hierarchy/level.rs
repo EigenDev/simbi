@@ -78,13 +78,10 @@ where
 {
     /// advance one level by dt, then subcycle the finer level, restrict, and
     /// reflux. `alpha0` is this level's substep start as a fraction of the
-    /// parent's step; 0.0 on the root. the coarse-fine ghosts are
-    /// stage-correct in time: the prolong feeding stage k reconstructs at the
-    /// shu-osher stage time `alpha0 + c_k / RATIO` (see
-    /// StepPlan), which restores second-order temporal coupling
-    /// at the interface — substep-start-frozen ghosts measurably collapse the
-    /// boundary to first order. the stage loop mirrors sim/evolve.rs::step, and a
-    /// 1-level hierarchy reproduces it bit-for-bit.
+    /// parent's step, with zero on the root. fine ghosts at stage k use
+    /// the parent endpoints interpolated at `alpha0 + c_k / RATIO`.
+    /// the parent endpoint precedes reflux. at fixed spatial resolution
+    /// this mismatch can leave first-order time error near the interface.
     pub(super) fn advance_level(&mut self, level: usize, dt: f64, alpha0: f64) -> bool {
         self.level_step_begin(level, dt);
         phase_probe::sample("begin", level, &self.levels[level].state);

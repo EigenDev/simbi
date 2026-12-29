@@ -20,11 +20,27 @@ fn relativistic(solver: Solver, method: CtMethod) -> Rel {
 }
 
 fn relativistic_with_scheme(solver: Solver, method: CtMethod, scheme: Timestepping) -> Rel {
+    let k = std::f64::consts::TAU;
+    periodic_hierarchy(solver, method, scheme, 1.5, move |[x, y]| {
+        [0.2 * (k * y).sin(), 0.1 + 0.2 * (k * x).cos(), 0.07]
+    })
+}
+
+#[path = "temporal.rs"]
+mod temporal;
+
+fn periodic_hierarchy(
+    solver: Solver,
+    method: CtMethod,
+    scheme: Timestepping,
+    theta: f64,
+    velocity: impl Fn([f64; 2]) -> [f64; 3],
+) -> Rel {
     let gamma = 4.0 / 3.0;
     let dx = 1.0 / N as f64;
     let k = std::f64::consts::TAU;
     let kernels = |s: &Gas| {
-        Kernels::new(gamma, 0.3, 1.5, &s.geom.allocated)
+        Kernels::new(gamma, 0.3, theta, &s.geom.allocated)
             .with_solver(solver)
             .unwrap()
             .ct_method(method)
@@ -48,10 +64,8 @@ fn relativistic_with_scheme(solver: Solver, method: CtMethod, scheme: Timesteppi
         .allocate()
         .unwrap()
         .set_initial(move |point| {
-            let [x, y] = point;
-            let velocity = Tensor::new([0.2 * (k * y).sin(), 0.1 + 0.2 * (k * x).cos(), 0.07]);
             MhdPrim::new(
-                Prim::adiabatic(Density(1.0), velocity, Pressure(1.0)),
+                Prim::adiabatic(Density(1.0), Tensor::new(velocity(point)), Pressure(1.0)),
                 Tensor::new(field(point)),
             )
         })
@@ -254,14 +268,15 @@ fn check_replay(scheme: Timestepping) {
 #[path = "../support/forced_reflux.rs"]
 mod forced_reflux;
 
+fn totals(hier: &Rel) -> [f64; 6] {
+    leaf_totals(&[
+        (&hier.levels[0].state, hier.levels[0].coverage.as_ref()),
+        (&hier.levels[1].state, None),
+    ])
+}
+
 fn corrected_balance(scheme: Timestepping, level: usize) {
     let mut hier = relativistic_with_scheme(Solver::Hlle, CtMethod::Contact, scheme);
-    let totals = |h: &Rel| {
-        leaf_totals(&[
-            (&h.levels[0].state, h.levels[0].coverage.as_ref()),
-            (&h.levels[1].state, None),
-        ])
-    };
     let before = totals(&hier);
     forced_reflux::corrected_step(&mut hier, DT, level, [8, 11]);
     assert_transfer_invariants(
