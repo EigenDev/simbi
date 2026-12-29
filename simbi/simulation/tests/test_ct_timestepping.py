@@ -239,10 +239,12 @@ def _leaf_integrals(checkpoint, dimensions, regime):
 
 
 @ph.cpu_only
-@pytest.mark.parametrize("regime", ["nmhd", "imhd", "rmhd"])
+@pytest.mark.parametrize(("regime", "reconstruction"), [
+    ("nmhd", "plm"), ("imhd", "plm"), ("rmhd", "plm"), ("rmhd", "pcm"),
+])
 @pytest.mark.parametrize(("dimensions", "method"), [(2, "contact"), (3, "uct")])
 def test_refined_rk3_vortex_subcycles_and_restarts_across_a_cut(
-    tmp_path, regime, dimensions, method, monkeypatch, capfd
+    tmp_path, regime, dimensions, method, monkeypatch, capfd, reconstruction
 ):
     from simbi.simulation.tests.test_launch_refined import _assert_same_levels
 
@@ -258,7 +260,7 @@ def test_refined_rk3_vortex_subcycles_and_restarts_across_a_cut(
         problem = problem_type(
             resolution=cells, data_directory=directory, timestepping="rk3", ct_method=method,
             refinement_enabled=True, refinement_max_levels=2, refinement_ratios=[2],
-            refinement_regions=regions, **layout,
+            refinement_regions=regions, reconstruction=reconstruction, **layout,
         )
         validate_problem(problem, compute_mode="cpu")
         run(problem, compute_mode="cpu", max_steps=count)
@@ -277,6 +279,7 @@ def test_refined_rk3_vortex_subcycles_and_restarts_across_a_cut(
             assert abs(after[name] - total) < 1e-12 * max(1.0, abs(total)), name
         meta = checkpoint["metadata"].attrs
         assert meta["timestepping"] == "rk3" and meta["ct_method"] == method
+        assert meta["reconstruction"] == reconstruction
         assert bool(meta["poynting_energy_flux"]) == (regime == "rmhd")
         assert meta["time"] > 0
         for level, ratio in [("level_0", 1), ("level_1", 2)]:
@@ -327,6 +330,8 @@ class RefinedVortex(Base):
         args=["--max-steps", str(steps), "--resolution", ",".join(map(str, cells)), "--checkpoint", str(first)],
     )
     assert resumed.exits == {0: 0, 1: 0}
+    with h5py.File(resumed.final) as checkpoint:
+        assert checkpoint["metadata"].attrs["reconstruction"] == reconstruction
     _assert_same_levels(reference, resumed.final, "repartitioned restart")
 
 

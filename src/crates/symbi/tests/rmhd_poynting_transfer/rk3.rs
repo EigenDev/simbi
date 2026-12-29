@@ -21,9 +21,9 @@ fn disagrees_with_flux(sim: &Sim, edges: &dyn Fn([isize; 2]) -> (f64, f64)) -> b
         .any(|face| (face.rule - face.carried).abs() > ROUNDING * face.scale)
 }
 
-fn check_step(solver: Solver, method: CtMethod, correct: bool) {
+fn check_step(solver: Solver, method: CtMethod, theta: f64, correct: bool) {
     let mut grid = fixture(TS, false);
-    let k = Kernels::new(GAMMA, CFL, THETA, &grid.geom.allocated)
+    let k = Kernels::new(GAMMA, CFL, theta, &grid.geom.allocated)
         .with_solver(solver)
         .unwrap()
         .ct_method(method);
@@ -127,9 +127,19 @@ fn instantaneous_work_and_integrated_curl_agree_on_every_stage() {
     for solver in [Solver::Hlle, Solver::Hlld] {
         for ct in [CtMethod::Contact, CtMethod::Uct] {
             for corrected in [false, true] {
-                check_step(solver, ct, corrected);
+                check_step(solver, ct, THETA, corrected);
             }
         }
+    }
+}
+
+#[test]
+fn piecewise_constant_faces_use_each_stages_own_work() {
+    for ct in [CtMethod::Contact, CtMethod::Uct] {
+        check_step(Solver::Hlle, ct, 0.0, false);
+        check_step(Solver::Hlld, ct, 0.0, false);
+        // the first-order replacement switches HLLD to the two-wave fan.
+        check_step(Solver::Hlld, ct, 0.0, true);
     }
 }
 

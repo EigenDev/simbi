@@ -43,11 +43,20 @@ def _blast(directory, cap, **settings):
 @pytest.mark.simulation
 @pytest.mark.parametrize("solver", [Solver.HLLE, Solver.HLLD])
 @pytest.mark.parametrize("ct", [CtMethod.CONTACT, CtMethod.UCT])
-@pytest.mark.parametrize(("scheme", "precision"), [("rk2", "f64"), ("rk3", "f64"), ("rk3", "f32")])
-def test_blast_uses_ct_energy_and_preserves_it_on_restart(tmp_path, solver, ct, scheme, precision):
-    settings = dict(solver=solver, ct_method=ct, timestepping=scheme, field_precision=precision)
+@pytest.mark.parametrize(("scheme", "precision", "reconstruction"), [
+    ("rk2", "f64", "plm"),
+    ("rk3", "f64", "plm"), ("rk3", "f32", "plm"),
+    ("rk3", "f64", "pcm"), ("rk3", "f32", "pcm"),
+])
+def test_blast_uses_ct_energy_and_preserves_it_on_restart(tmp_path, solver, ct, scheme, precision, reconstruction):
+    settings = dict(solver=solver, ct_method=ct, timestepping=scheme,
+                    field_precision=precision, reconstruction=reconstruction)
     first, enabled, t_first, _ = _blast(tmp_path / "first", 1, **settings)
     assert enabled and t_first > 0
+    with h5py.File(first) as checkpoint:
+        meta = checkpoint["metadata"].attrs
+        assert meta["reconstruction"] == reconstruction
+        assert meta["solver"] == solver.value and meta["ct_method"] == ct.value
     _, enabled, time, direct = _blast(tmp_path / "direct", 2, **settings)
     runner.validate_problem(MagneticBomb(checkpoint_file=first, resolution=(64, 64), **settings))
     _, retained, resumed_time, resumed = _blast(tmp_path / "resume", 2, checkpoint_file=first, **settings)
@@ -55,6 +64,9 @@ def test_blast_uses_ct_energy_and_preserves_it_on_restart(tmp_path, solver, ct, 
     assert resumed_time == time > t_first
     for name in direct:
         assert direct[name].tobytes() == resumed[name].tobytes(), name
+    if reconstruction == "pcm":
+        _, _, _, linear = _blast(tmp_path / "linear", 2, **{**settings, "reconstruction": "plm"})
+        assert not np.array_equal(direct["rho"], linear["rho"])
 
 
 @pytest.mark.simulation
@@ -195,7 +207,7 @@ def test_oblique_cube_selects_ct_energy(tmp_path, solver, ct, scheme):
     dict(adiabatic_index=1.5),
     dict(field_precision="f32", adiabatic_index=1.5),
     dict(decompose=[[16], []]),
-    dict(reconstruction="pcm"),
+    dict(reconstruction="ppm"),
     dict(resistivity=0.01),
     dict(solver=Solver.HLLC),
 ])

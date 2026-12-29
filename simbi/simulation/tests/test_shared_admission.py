@@ -158,7 +158,7 @@ MHD = {"regime": "nmhd", "res": [16, 16, 1], "row": [1.0, 0.1, 0.0, 0.0, 1.0]}
 # name: (settings, refusal every driver names)
 REFUSED = {
     "rk3-refined-rmhd": ({**MHD, "regime": "rmhd", "time": "rk3", "regions": [[0.25, 0.75, 0.25, 0.75]]}, "Poynting energy transport with ideal gas gamma = 4/3"),
-    "rk3-mhd": ({**MHD, "regime": "rmhd", "time": "rk3"}, "MHD constrained transport supports Euler and RK2. RK3 requires 2D or 3D Cartesian MHD on CPU. RMHD also requires Poynting energy transport with ideal gas gamma = 4/3, PLM and HLLE or HLLD."),
+    "rk3-mhd": ({**MHD, "regime": "rmhd", "time": "rk3"}, "MHD constrained transport supports Euler and RK2. RK3 requires 2D or 3D Cartesian MHD on CPU. RMHD also requires Poynting energy transport with ideal gas gamma = 4/3, PCM or PLM, and HLLE or HLLD."),
     "hllc-plus-mhd": ({**MHD, "solver": "hllc_plus"}, "solver 'hllc_plus' has no flux for the 'nmhd' regime"),
     "bonded-mhd": ({**MHD, "bonded": True}, "bonded_assembly (2 fragments) is wired for newtonian/isothermal hydro; got regime 'nmhd'"),
     "bonded-rhd": ({"regime": "rhd", "bonded": True}, "bonded_assembly (2 fragments) is wired for newtonian/isothermal hydro; got regime 'rhd'"),

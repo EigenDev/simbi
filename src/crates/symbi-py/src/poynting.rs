@@ -22,7 +22,6 @@ pub(super) fn enabled(cfg: &Config) -> Result<bool, String> {
         && cfg.spacetime == "minkowski"
         && cfg.eos_name == "ideal"
         && matches!(cfg.solver, Solver::Hlle | Solver::Hlld)
-        && cfg.reconstruction_name == "plm"
         && !cfg!(feature = "gpu")
         && !cfg.mesh_motion
         && cfg.motion_json.is_none()
@@ -37,7 +36,8 @@ pub(super) fn enabled(cfg: &Config) -> Result<bool, String> {
         && match cfg.timestepping {
             Timestepping::Euler => false,
             Timestepping::Rk2 => {
-                !cfg.refinement_enabled
+                cfg.reconstruction_name == "plm"
+                    && !cfg.refinement_enabled
                     && cfg.refinement_regions.is_empty()
                     && cfg.n_gpus == 1
                     && uncut
@@ -46,7 +46,8 @@ pub(super) fn enabled(cfg: &Config) -> Result<bool, String> {
             }
             // checkpoints store gamma at the precision of the grid EOS.
             Timestepping::Rk3 => {
-                (cfg.n_gpus > 1 || uncut)
+                matches!(cfg.reconstruction_name.as_str(), "pcm" | "plm")
+                    && (cfg.n_gpus > 1 || uncut)
                     && match field_precision_of(cfg)? {
                         FieldPrecision::Single => CtGrid::poynting_gamma::<f32>(cfg.gamma),
                         FieldPrecision::Double => CtGrid::poynting_gamma::<f64>(cfg.gamma),

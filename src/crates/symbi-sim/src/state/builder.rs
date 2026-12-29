@@ -572,7 +572,7 @@ impl std::fmt::Display for ConfigError {
                 write!(f, "config: {field} must be positive (got {value:e})")
             }
             ConfigError::Rk3ConstrainedTransport => f.write_str(
-                "config: MHD constrained transport supports Euler and RK2. RK3 requires 2D or 3D Cartesian MHD on CPU. RMHD also requires Poynting energy transport with ideal gas gamma = 4/3, PLM and HLLE or HLLD.",
+                "config: MHD constrained transport supports Euler and RK2. RK3 requires 2D or 3D Cartesian MHD on CPU. RMHD also requires Poynting energy transport with ideal gas gamma = 4/3, PCM or PLM, and HLLE or HLLD.",
             ),
             ConfigError::SolverRegimeMismatch { solver, regime } => {
                 write!(
