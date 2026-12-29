@@ -25,10 +25,20 @@ mod quadrature;
 
 type Store = FieldStore<2, 3, HostMemory, f64>;
 
+#[path = "contact.rs"]
+mod contact;
 #[path = "multirate.rs"]
 mod multirate;
 
+type Exchange = fn(&Store, &Store, &Domain<2>);
+
 pub(super) fn pair(hier: &mut Rel, dt: f64) -> f64 {
+    let (largest, fans) = paired_stages(hier, dt, checked_exchange);
+    fans.check();
+    largest
+}
+
+fn paired_stages(hier: &mut Rel, dt: f64, exchange: Exchange) -> (f64, multirate::Coarse) {
     let mut fans = multirate::Coarse::default();
     let mut largest = 0.0_f64;
     assert_eq!(hier.levels[0].state.timestepping, Timestepping::Rk3);
@@ -38,17 +48,17 @@ pub(super) fn pair(hier: &mut Rel, dt: f64) -> f64 {
             0.5 * dt,
             Schedule::IntegratedRk3(PpmIntegral::Events),
             Some(&mut fans),
+            exchange,
         );
         largest = largest.max(change);
     }
-    fans.check();
     hier.levels[0].state.dt = dt;
     advance_state_clock(&mut hier.levels[0].state, dt);
-    largest
+    (largest, fans)
 }
 
 pub(super) fn step(hier: &mut Rel, dt: f64, schedule: Schedule) -> f64 {
-    advance(hier, dt, schedule, None)
+    advance(hier, dt, schedule, None, checked_exchange)
 }
 
 /// both grids use the same stage increments. restriction supplies the covered
@@ -58,6 +68,7 @@ fn advance(
     dt: f64,
     schedule: Schedule,
     mut pair: Option<&mut multirate::Coarse>,
+    exchange: Exchange,
 ) -> f64 {
     let scheme = hier.levels[0].state.timestepping;
     let plan = StepPlan::new(scheme.stages(), StageStorage::ReuseStepEntry);
@@ -79,7 +90,7 @@ fn advance(
                 _ => unreachable!(),
             }
         }
-        let mut parent_flux = pair.as_mut().map(|fans| fans.supply(hier, args.stage));
+        let mut parent_flux = pair.as_mut().and_then(|fans| fans.supply(hier, args.stage));
         let grids = &hier.levels;
         let stores = grids
             .iter()
@@ -103,7 +114,7 @@ fn advance(
                 require_one_sided(store);
             }
         }
-        checked_exchange(stores[0], stores[1], coverage);
+        exchange(stores[0], stores[1], coverage);
         for (grid, update) in grids.iter().zip(due) {
             let after = if matches!(schedule, Schedule::AffineRk3 | Schedule::IntegratedRk3(_))
                 && args.stage == 2
@@ -208,7 +219,7 @@ fn fluxes(grid: &Store, dd: usize) -> Vec<&Field<f64, 2, HostMemory>> {
 
 /// share each coincident corner before either grid accumulates its EMF
 /// history. faces along the interface take the fine energy transport too.
-fn share_interface(coarse: &Store, fine: &Store, cov: &Domain<2>) {
+fn share_interface(coarse: &Store, fine: &Store, cov: &Domain<2>) -> (bool, [[bool; 6]; 2]) {
     let cm = coarse.fields.mhd.as_ref().unwrap();
     let fm = fine.fields.mhd.as_ref().unwrap();
     let mut changed_edge = false;
@@ -222,10 +233,7 @@ fn share_interface(coarse: &Store, fine: &Store, cov: &Domain<2>) {
             }
         }
     }
-    assert!(
-        changed_edge,
-        "identical edge fields would hide the EMF exchange"
-    );
+    let mut by_axis = [[false; 6]; 2];
     if cm.poynting.is_some() {
         rebuild_energy(coarse);
     }
@@ -241,11 +249,9 @@ fn share_interface(coarse: &Store, fine: &Store, cov: &Domain<2>) {
                 c.set(face, mean);
             }
         });
-        assert!(
-            changed.into_iter().all(|v| v),
-            "unexercised flux on axis {dd}: {changed:?}"
-        );
+        by_axis[dd] = changed;
     }
+    (changed_edge, by_axis)
 }
 
 /// a shared corner also affects energy on coarse faces pointing away
@@ -288,7 +294,18 @@ fn checked_exchange(coarse: &Store, fine: &Store, cov: &Domain<2>) {
     });
     let energy = |dd: usize| *coarse.fields.flux[dd].nrg_field().unwrap().at(faces[dd]);
     let before = [0, 1].map(energy);
-    share_interface(coarse, fine, cov);
+    let (changed_edge, by_axis) = share_interface(coarse, fine, cov);
+    assert!(
+        changed_edge,
+        "identical edge fields would hide the EMF exchange"
+    );
+    for (dd, changed) in by_axis.into_iter().enumerate() {
+        assert!(
+            changed.into_iter().all(|v| v),
+            "unexercised flux on axis {dd}: {changed:?}"
+        );
+    }
+
     if let Some(p) = &m.poynting {
         assert_eq!(*p.efield_own[0].at(corner), new);
         for (dd, sign) in [-1.0, 1.0].into_iter().enumerate() {

@@ -1,8 +1,8 @@
 // =============================================================================
 // multirate.rs
 //
-// three coarse Riemann evaluations supply the six stages of two fine
-// SSP-RK3 steps in the smooth periodic Cartesian reference.
+// three coarse Riemann evaluations supply two fine SSP-RK3 steps.
+// a rejected projection switches the remaining stages to direct solves.
 //
 // usage:
 //   let mut fans = Coarse::default();
@@ -48,12 +48,17 @@ fn write(fields: &[&ScalarField], data: &Values) {
     }
 }
 
-fn recover(hier: &Rel) {
+fn recover(hier: &Rel) -> Result<(), u8> {
     let root = &hier.levels[0];
     root.kernels.c2p(&root.state);
-    assert_eq!(root.kernels.recovery_status(&root.state), 0);
+    assert!(root.state.composite_ownership.decision_excluded.is_none());
+    let status = root.kernels.recovery_status(&root.state);
+    if status != 0 {
+        return Err(status);
+    }
     hier.fill_physical_ghosts(0);
     assert!(max_div_b(&root.state) < 1e-12);
+    Ok(())
 }
 
 #[derive(Default)]
@@ -61,54 +66,72 @@ pub(super) struct Coarse {
     previous: Values,
     fans: Vec<[Values; 2]>,
     rows: usize,
+    refused: Option<(usize, u8)>,
 }
 
 impl Coarse {
+    const SAMPLES: [usize; 3] = [0, 1, 3];
+
     // A is the step entry, B the first half-step Euler predictor and
     // D the completed first half. restriction is linear on these fields.
-    fn evaluate(&mut self, hier: &Rel) {
+    fn evaluate(&mut self, hier: &Rel) -> Result<(), u8> {
         let root = &hier.levels[0];
         let store = &root.state;
         let fields = conserved_and_magnetic(store);
         let live = read(&fields);
-        if !self.previous.is_empty() {
+        let projected = !self.previous.is_empty();
+        let result = if projected {
             assert_eq!(fields.len(), self.previous.len());
             // 2B - A is the full Euler predictor. 2D - B has the
             // midpoint and curvature of the third coarse RK stage.
             for ((field, current), prior) in fields.iter().zip(&live).zip(&self.previous) {
-                let projected: Vec<_> = current
+                let values: Vec<_> = current
                     .iter()
                     .zip(prior)
                     .map(|(x, y)| x + (x - y))
                     .collect();
-                field.upload(&projected).unwrap();
+                field.upload(&values).unwrap();
             }
-            recover(hier);
+            recover(hier)
+        } else {
+            Ok(())
+        };
+        if result.is_ok() {
+            root.kernels.wave_speeds(store);
+            let samples = std::array::from_fn(|dd| {
+                root.kernels.flux(store, dd);
+                read(&face_fields(store, dd))
+            });
+            require_one_sided(store);
+            self.fans.push(samples);
         }
-        root.kernels.wave_speeds(store);
-        let samples = std::array::from_fn(|dd| {
-            root.kernels.flux(store, dd);
-            read(&face_fields(store, dd))
-        });
-        require_one_sided(store);
-        self.fans.push(samples);
-        if !self.previous.is_empty() {
+        if projected {
+            // both outcomes resume on the live conserved and primitive fields.
             write(&fields, &live);
-            recover(hier);
+            recover(hier).expect("the accepted live state must recover");
         }
         self.previous = live;
+        result
     }
 
-    pub(super) fn supply(&mut self, hier: &Rel, stage: usize) -> FluxAhead {
+    pub(super) fn supply(&mut self, hier: &Rel, stage: usize) -> Option<FluxAhead> {
         let row = self.rows;
         assert_eq!(row % 3, stage);
         self.rows += 1;
-        if matches!(row, 0 | 1 | 3) {
-            self.evaluate(hier);
+        // a missing sample invalidates the remaining interpolation rows.
+        // returning None delegates the parent flux to the live stage.
+        if self.refused.is_some() {
+            return None;
+        }
+        if Self::SAMPLES.contains(&row) {
+            if let Err(status) = self.evaluate(hier) {
+                self.refused = Some((row, status));
+                return None;
+            }
         }
         let faces = interpolate(&self.fans, row);
         let store = &hier.levels[0].state.store;
-        fold_fluxes_ahead(
+        let ready = fold_fluxes_ahead(
             &[store],
             &[Box::new(move |store, dd| {
                 let fields = face_fields(store, dd);
@@ -124,12 +147,22 @@ impl Coarse {
                     .unwrap()
                     .extend(fields.into_iter().map(|field| field as *const _ as usize));
             })],
-        )
-        .pop()
-        .unwrap()
+        );
+        Some(ready.into_iter().next().unwrap())
+    }
+
+    pub(super) fn check_refusal(self, row: usize) {
+        use symbi_hydro::c2p_result::ErrorCode;
+        assert_eq!(self.refused, Some((row, ErrorCode::INVALID_PRIMITIVE.0)));
+        assert_eq!(self.rows, 6);
+        assert_eq!(
+            self.fans.len(),
+            Self::SAMPLES.iter().filter(|&&sample| sample < row).count()
+        );
     }
 
     pub(super) fn check(self) {
+        assert_eq!(self.refused, None);
         assert_eq!((self.fans.len(), self.rows), (3, 6));
     }
 }
@@ -193,4 +226,43 @@ fn paired_quadrature_reproduces_stage_times_and_the_coarse_rk_weights() {
         }
     }
     assert_eq!(total, [2., 2., 8.]);
+}
+
+#[test]
+fn moving_contact_recovers_from_a_forced_bad_midpoint_at_the_half_step() {
+    use contact::{constant_field_exchange, seed, snapshot};
+
+    let cell = [16, 16];
+    let mut paired = seed(cell);
+    let mut direct = seed(cell);
+    let dt = 0.16 * paired.levels[0].state.geom.dx[0];
+    let half = |hier: &mut Rel, cache: Option<&mut Coarse>| {
+        advance(
+            hier,
+            dt,
+            Schedule::IntegratedRk3(PpmIntegral::Events),
+            cache,
+            constant_field_exchange,
+        );
+    };
+
+    // both histories end at D after one successful interpolated half.
+    let mut cache = Coarse::default();
+    half(&mut paired, Some(&mut cache));
+    half(&mut direct, Some(&mut Coarse::default()));
+    assert_eq!((cache.rows, cache.fans.len(), cache.refused), (3, 2, None));
+    assert!(snapshot(&paired) == snapshot(&direct));
+
+    // change only the stored predictor so 2D - B has negative density.
+    let den = &paired.levels[0].state.fields.cons.den;
+    let index = den.domain().flat_index(cell);
+    assert!(*den.at(cell) > 0.);
+    cache.previous[0][index] = 3.0 * den.at(cell);
+    half(&mut paired, Some(&mut cache));
+    half(&mut direct, None);
+    cache.check_refusal(3);
+    assert!(
+        snapshot(&paired) == snapshot(&direct),
+        "second half differs from direct evaluation at D"
+    );
 }

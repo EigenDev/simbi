@@ -36,15 +36,7 @@ fn periodic_hierarchy(
     theta: f64,
     velocity: impl Fn([f64; 2]) -> [f64; 3],
 ) -> Rel {
-    let gamma = 4.0 / 3.0;
-    let dx = 1.0 / N as f64;
     let k = std::f64::consts::TAU;
-    let kernels = |s: &Gas| {
-        Kernels::new(gamma, 0.3, theta, &s.geom.allocated)
-            .with_solver(solver)
-            .unwrap()
-            .ct_method(method)
-    };
     // a face component varies only across its transverse axis. the offset
     // breaks reflection symmetry between opposite sides of the fine box.
     let field = move |[x, y]: [f64; 2]| {
@@ -53,6 +45,27 @@ fn periodic_hierarchy(
             0.4 * (k * x + 0.3).sin(),
             vertical(x, y),
         ]
+    };
+    periodic_seed(solver, method, scheme, theta, 1.0, 1.0, velocity, field)
+}
+
+fn periodic_seed(
+    solver: Solver,
+    method: CtMethod,
+    scheme: Timestepping,
+    theta: f64,
+    density: f64,
+    pressure: f64,
+    velocity: impl Fn([f64; 2]) -> [f64; 3],
+    field: impl Fn([f64; 2]) -> [f64; 3] + Copy,
+) -> Rel {
+    let gamma = 4.0 / 3.0;
+    let dx = 1.0 / N as f64;
+    let kernels = |s: &Gas| {
+        Kernels::new(gamma, 0.3, theta, &s.geom.allocated)
+            .with_solver(solver)
+            .unwrap()
+            .ct_method(method)
     };
     let coarse = Gas::build(Rmhd, IdealGas { gamma }, Cartesian)
         .cells([N; 2])
@@ -65,7 +78,11 @@ fn periodic_hierarchy(
         .unwrap()
         .set_initial(move |point| {
             MhdPrim::new(
-                Prim::adiabatic(Density(1.0), Tensor::new(velocity(point)), Pressure(1.0)),
+                Prim::adiabatic(
+                    Density(density),
+                    Tensor::new(velocity(point)),
+                    Pressure(pressure),
+                ),
                 Tensor::new(field(point)),
             )
         })
