@@ -17,6 +17,7 @@ mod synchronized;
 enum Schedule {
     Subcycled(ProlongOrder),
     Synchronized(ProlongOrder),
+    AffineRk3,
 }
 
 const END: f64 = 1.0 / 128.0;
@@ -32,9 +33,14 @@ fn energy_bands(scheme: Timestepping, steps: usize, schedule: Schedule) -> [Vec<
             0.0,
         ]
     });
-    // use the identical PPM seed in all runs. only the transfer to
-    // the ghost cells of the advancing fine grid varies.
-    let (Schedule::Subcycled(order) | Schedule::Synchronized(order)) = schedule;
+    // the common PPM seed holds the spatial initial data fixed across schedules.
+    let order = match schedule {
+        Schedule::Subcycled(order) | Schedule::Synchronized(order) => order,
+        Schedule::AffineRk3 => {
+            assert_eq!(scheme, Timestepping::Rk3);
+            ProlongOrder::Ppm
+        }
+    };
     if order != hier.prolong_order {
         hier.prolong_order = order;
         hier.prolong_cf(1, 1.0);
@@ -51,8 +57,8 @@ fn energy_bands(scheme: Timestepping, steps: usize, schedule: Schedule) -> [Vec<
                 hier.step_root_with_dt(dt);
                 2 * ii
             }
-            Schedule::Synchronized(_) => {
-                synchronized::step(&mut hier, dt);
+            Schedule::Synchronized(_) | Schedule::AffineRk3 => {
+                synchronized::step(&mut hier, dt, schedule);
                 if test_switch {
                     nonlinearity = nonlinearity.max(midpoint_residual(&hier));
                 }
@@ -234,4 +240,12 @@ fn midpoint_residual(hier: &Rel) -> f64 {
             diff
         })
         .fold(0.0, f64::max)
+}
+
+#[test]
+fn affine_rk3_keeps_all_six_leaf_balances_through_512_steps() {
+    // the two rounded binary64 weights sum to 1 - 2^-54 in exact
+    // arithmetic. with total energy near 36 the systematic term alone
+    // reaches 1e-12 over 512 steps at fixed physical time.
+    energy_bands(Timestepping::Rk3, 512, Schedule::AffineRk3);
 }

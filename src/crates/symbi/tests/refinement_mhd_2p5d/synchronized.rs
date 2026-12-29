@@ -18,11 +18,14 @@ use symbi_sim::stage::{
 };
 use symbi_sim::substrate_seam::KernelSet;
 
+#[path = "blend.rs"]
+mod blend;
+
 type Store = FieldStore<2, 3, HostMemory, f64>;
 
 /// both grids hold the same stage time. restriction supplies the covered
 /// parent values before prolongation supplies the next fine stencil.
-pub(super) fn step(hier: &mut Rel, dt: f64) {
+pub(super) fn step(hier: &mut Rel, dt: f64, schedule: Schedule) {
     let scheme = hier.levels[0].state.timestepping;
     let plan = StepPlan::new(scheme.stages(), StageStorage::ReuseStepEntry);
     let before = totals(hier);
@@ -45,9 +48,34 @@ pub(super) fn step(hier: &mut Rel, dt: f64) {
             })
             .collect();
         let coverage = grids[0].coverage.as_ref().unwrap();
+        if matches!(schedule, Schedule::AffineRk3) {
+            for store in &stores {
+                let magnetic = store.fields.mhd.as_ref().unwrap();
+                for dd in 0..2 {
+                    for face in store.geom.interior.extend(dd, 0, 1).iter() {
+                        assert!(
+                            *magnetic.wave_speed_l[dd].at(face) > 0.0,
+                            "two-sided fan at {face:?}"
+                        );
+                    }
+                }
+            }
+        }
         checked_exchange(stores[0], stores[1], coverage);
         for (grid, update) in grids.iter().zip(due) {
-            let after = update.apply(&grid.state, &grid.kernels, args);
+            let after = if matches!(schedule, Schedule::AffineRk3) && args.stage == 2 {
+                // separate the forward Euler update from the final blend.
+                // the CT curl consumes the original stage weights.
+                assert_eq!((args.a0, args.ac), (1.0 / 3.0, 2.0 / 3.0));
+                let mut euler = args;
+                euler.a0 = 0.0;
+                euler.ac = 1.0;
+                let after = update.apply(&grid.state, &grid.kernels, euler);
+                blend::finish(&grid.state);
+                after
+            } else {
+                update.apply(&grid.state, &grid.kernels, args)
+            };
             let marked = fold_stage_through_mark_from(
                 &grid.state,
                 &grid.kernels,
@@ -222,7 +250,7 @@ fn synchronized_rk3_preserves_the_composite_balance_for_both_edge_methods() {
     ] {
         let mut hier = relativistic(solver, method);
         for _ in 0..2 {
-            step(&mut hier, DT);
+            step(&mut hier, DT, Schedule::Synchronized(ProlongOrder::Ppm));
         }
         let [parent, child] = &hier.levels[..] else {
             unreachable!()
