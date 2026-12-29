@@ -195,6 +195,7 @@ fn max_div_b(sim: &FieldStore<2, 3, HostMemory, f64>) -> f64 {
     for c in sim.geom.interior.iter() {
         let (ix, iy) = ([c[0] + 1, c[1]], [c[0], c[1] + 1]);
         let div = (*m.bface[0].at(ix) - *m.bface[0].at(c)) / sim.geom.dx[0] + (*m.bface[1].at(iy) - *m.bface[1].at(c)) / sim.geom.dx[1];
+        assert!(div.is_finite(), "nonfinite divergence at {c:?}");
         worst = worst.max(div.abs());
     }
     worst

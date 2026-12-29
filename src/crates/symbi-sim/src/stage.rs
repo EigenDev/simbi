@@ -4,13 +4,10 @@
 // execute the spans of the shared RK schedule on a field store. the schedule
 // sets the phase order and the handoffs for operators run across several tiles.
 //
-// driver-specific structure enters only through `HookPoint` callbacks fired
-// between phases with no field borrow held: the hierarchy accumulates its
-// coarse/fine flux registers AfterFlux (sampling the high-order fluxes before
-// fofc may splice them), removes a declared stationary target's discrete
-// imbalance BeforeC2p, and re-prolongs coarse-fine ghosts BeforeGhostFill;
-// the decomposed loop's halo exchange + second ghost fill happen outside the
-// fold (after it, per stage), which is its documented sequence delta.
+// the hierarchy removes a stationary target's discrete imbalance at
+// BeforeC2p and prolongs coarse-fine ghosts at BeforeGhostFill. it samples
+// the final interface fluxes when the stage clears correction. decomposed
+// drivers exchange halos and refresh physical ghosts after each stage.
 //
 // usage:
 //  fold_stage(sim, kernels,

@@ -235,10 +235,8 @@ where
                         prof("flux", || kernels.flux(sim, dd));
                     }
                 }
-                // the interface dye flux belongs to this phase, not the dye update: the
-                // coarse-fine registers sample every stored flux at the hook below, so a dye
-                // flux written later would be sampled one phase stale and reflux the wrong
-                // mismatch.
+                // dye follows the face mass flux. a first-order correction
+                // rebuilds both before the hierarchy samples the interface.
                 prof("chi_flux", || kernels.chi_flux(sim));
                 apply_unrecoverable(sim, args.stage, HookPoint::AfterFlux);
                 hook(HookPoint::AfterFlux);

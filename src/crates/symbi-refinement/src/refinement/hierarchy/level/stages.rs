@@ -87,9 +87,8 @@ where
     /// the stage's phases up to the conserved-to-primitive recovery and the troubled-cell mark.
     /// a decomposed level exchanges the marks across its cuts before
     /// `level_stage_from_correction`, so a clean tile learns of trouble against its cut and
-    /// both tiles take the same corrected flux on the shared face. the receipt start is the
-    /// tracer interface ledger's length as the stage opened, ahead of the transfers this
-    /// stage's flux sampling appended, which the correction half's tail applies.
+    /// both tiles take the same corrected flux on the shared face. the receipt start
+    /// marks the beginning of this stage's interface transfers in the tracer ledger.
     pub fn level_stage_through_mark(&mut self, level: usize, ii: usize, dt: f64, alpha0: f64) -> StageMark {
         let stage = self.step_plan(level).stage(ii, dt);
         let state = &mut self.levels[level].state;
@@ -127,9 +126,7 @@ where
         if outcome == symbi_sim::stage::StageOutcome::RetryStep {
             return true;
         }
-        if self.reflux_after_correction(level) {
-            self.accumulate_stage_flux(level, stage);
-        }
+        self.accumulate_stage_flux(level, stage);
         {
             let l = &self.levels[level];
             symbi_sim::stage::fold_stage_excision(&[&l.state], &[&l.kernels], &mut symbi_sim::stage::SingleGridStep)
@@ -275,14 +272,8 @@ where
         state.motion.a = state.motion_at_step_entry.a;
     }
 
-    /// RK3 CT can change the energy flux at the edge solve and replace
-    /// interface fluxes during first-order correction. sample the final
-    /// face values once, after the stage clears its retry check.
-    fn reflux_after_correction(&self, level: usize) -> bool {
-        let state = &self.levels[level].state;
-        state.timestepping == symbi_sim::state::Timestepping::Rk3 && state.fields.mhd.is_some()
-    }
-
+    /// integrate the flux used by the stage, including CT energy transport,
+    /// first-order replacements and the dye carried by the final mass flux.
     fn accumulate_stage_flux(&self, level: usize, stage: PlannedStage) {
         let l = &self.levels[level];
         let StageArgs { dt, stage: ii, .. } = stage.args;
@@ -401,11 +392,7 @@ where
         let this = self;
         let l = &this.levels[level];
         move |hp: HookPoint| match hp {
-            HookPoint::AfterFlux => {
-                if !this.reflux_after_correction(level) {
-                    this.accumulate_stage_flux(level, stage);
-                }
-            }
+            HookPoint::AfterFlux => {}
             HookPoint::BeforeC2p => {
                 // only the covered shell next to a coarse-fine boundary participates in the
                 // composite update: it supplies stage-time prolongation data and the coarse face

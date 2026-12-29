@@ -55,12 +55,13 @@ fn kset(sim: &Sim) -> AdiabaticSubstrateKernelSet<HostMemory, f64, 1> {
     AdiabaticSubstrateKernelSet::new(GAMMA, CFL, &sim.geom.allocated)
 }
 
-fn coarse_sim() -> Sim {
+fn coarse_sim(scheme: Timestepping) -> Sim {
     Sim::build(Newtonian, IdealGas { gamma: GAMMA }, Cartesian)
         .cells([N])
         .spacing([1.0 / N as f64])
         .boundaries(Boundaries::uniform(BoundaryType::Periodic))
         .cfl(CFL)
+        .timestepping(scheme)
         .allocate()
         .expect("sim")
         .set_initial(|_| Prim::adiabatic(Density(1.0), Tensor::new([V]), Pressure(1.0)))
@@ -122,7 +123,7 @@ fn fine_dye(hier: &Hier) -> f64 {
 }
 
 fn refined() -> Hier {
-    let coarse = coarse_sim();
+    let coarse = coarse_sim(Timestepping::Rk2);
     let ck = kset(&coarse);
     let regions = [RefinementRegion {
         x_lo: [PATCH_LO],
@@ -179,4 +180,42 @@ fn dye_is_conserved_across_a_refinement_interface() {
         "composite dye drifted by {drift:e} across the refinement interface \
          (before {before}, after {after})"
     );
+}
+
+#[path = "support/forced_reflux.rs"]
+mod forced_reflux;
+
+fn corrected_balance(scheme: Timestepping, level: usize) {
+    let root = coarse_sim(scheme);
+    root.seed_cells(|[x]| {
+        let wave = 0.1 * (std::f64::consts::TAU * x).sin();
+        Prim::adiabatic(Density(1.0 + wave), Tensor::new([V]), Pressure(1.0 + wave))
+    });
+    let kernels = kset(&root);
+    let region = RefinementRegion { x_lo: [PATCH_LO], x_hi: [PATCH_HI] };
+    let mut hier = Hierarchy::with_refinement(root, kernels, &[region], ProlongOrder::Ppm, kset).unwrap();
+    hier.seed_fine_from_coarse().unwrap();
+    for grid in &hier.levels {
+        let state = &grid.state;
+        let dye = state.fields.cons.chi_field().unwrap().view_mut();
+        let concentration = state.fields.prim.chi_field().unwrap().view_mut();
+        for cell in state.geom.allocated.iter() {
+            dye.set(cell, 0.25 * state.fields.cons.den.at(cell));
+            concentration.set(cell, 0.25);
+        }
+    }
+    hier.prime();
+    let before = composite_dye(&hier);
+    assert!(before > 0.0);
+    forced_reflux::corrected_step(&mut hier, 0.001, level, [(N as f64 * PATCH_LO) as isize]);
+    let drift = composite_dye(&hier) - before;
+    assert!(drift.abs() < 1e-12, "{scheme:?} level {level}: dye drift {drift}");
+    for grid in &hier.levels {
+        let state = &grid.state;
+        let dye = state.fields.cons.chi_field().unwrap().view();
+        for cell in state.geom.interior.iter() {
+            let error = *dye.at(cell) - 0.25 * state.fields.cons.den.at(cell);
+            assert!(error.abs() < 1e-12, "{scheme:?} level {level}: concentration at {cell:?} drifted by {error}");
+        }
+    }
 }

@@ -1,7 +1,8 @@
 // =============================================================================
 // rk3.rs
 //
-// periodic leaf balances after two fine steps per coarse RK3 step.
+// periodic leaf balances after two fine steps per coarse step,
+// with Euler and RK2 controls for the corrected face flux.
 // usage: cargo test -p symbi --test refinement_mhd_2p5d rk3
 // =============================================================================
 
@@ -15,6 +16,10 @@ type Kernels = RmhdSubstrateKernelSet<HostMemory, f64, 2>;
 type Rel = Hierarchy<Rmhd, 2, 3, Cartesian, IdealGas<f64>, CpuSpace, HostMemory, Kernels>;
 
 fn relativistic(solver: Solver, method: CtMethod) -> Rel {
+    relativistic_with_scheme(solver, method, Timestepping::Rk3)
+}
+
+fn relativistic_with_scheme(solver: Solver, method: CtMethod, scheme: Timestepping) -> Rel {
     let gamma = 4.0 / 3.0;
     let dx = 1.0 / N as f64;
     let k = std::f64::consts::TAU;
@@ -39,7 +44,7 @@ fn relativistic(solver: Solver, method: CtMethod) -> Rel {
         .spacing([dx; 2])
         .boundaries(Boundaries::uniform(BoundaryType::Periodic))
         .cfl(0.3)
-        .timestepping(Timestepping::Rk3)
+        .timestepping(scheme)
         .allocate()
         .unwrap()
         .set_initial(move |point| {
@@ -153,11 +158,26 @@ fn newtonian_reflux_preserves_both_closures() {
 
 #[test]
 fn a_corrected_interface_books_the_final_face_flux_at_each_stage_weight() {
-    let mut hier = relativistic(Solver::Hlle, CtMethod::Contact);
+    // the weights integrate each stage's face flux over a root step.
+    for (scheme, weights) in [
+        (Timestepping::Euler, &[1.0][..]),
+        (Timestepping::Rk2, &[0.5, 0.5]),
+        (Timestepping::Rk3, &[1.0 / 6.0, 1.0 / 6.0, 2.0 / 3.0]),
+    ] {
+        check_register(scheme, weights);
+    }
+}
+
+fn check_register(scheme: Timestepping, weights: &[f64]) {
+    let mut hier = relativistic_with_scheme(Solver::Hlle, CtMethod::Contact, scheme);
+    assert_eq!(
+        weights.len(),
+        hier.levels[0].state.timestepping.stages().len()
+    );
     let cell = [8, 11];
     let mut integral = [0.0; 2];
     hier.level_step_begin(0, DT);
-    for (ii, weight) in [1.0 / 6.0, 1.0 / 6.0, 2.0 / 3.0].into_iter().enumerate() {
+    for (ii, &weight) in weights.iter().enumerate() {
         let mark = hier.level_stage_through_mark(0, ii, DT, 0.0);
         assert_eq!(mark.troubled, 0);
         let sample = |h: &Rel| {
@@ -193,9 +213,15 @@ fn a_corrected_interface_books_the_final_face_flux_at_each_stage_weight() {
 
 #[test]
 fn rejection_at_the_last_fine_stage_replays_the_whole_hierarchy() {
-    let build = || relativistic(Solver::Hlld, CtMethod::Uct);
+    for scheme in [Timestepping::Euler, Timestepping::Rk2, Timestepping::Rk3] {
+        check_replay(scheme);
+    }
+}
+
+fn check_replay(scheme: Timestepping) {
+    let build = || relativistic_with_scheme(Solver::Hlld, CtMethod::Uct, scheme);
     let mut replay = build();
-    replay.reject_fine_once_at(0, 1, 2);
+    replay.reject_fine_once_at(0, 1, scheme.stages().len() - 1);
     replay.step_root_with_dt(2.0 * DT);
     assert!(!replay.forced_fine_rejection_pending());
     assert_eq!(replay.levels[0].state.time, DT);
@@ -222,5 +248,35 @@ fn rejection_at_the_last_fine_stage_replays_the_whole_hierarchy() {
             bits
         };
         assert!(state(&aa.state) == state(&bb.state));
+    }
+}
+
+#[path = "../support/forced_reflux.rs"]
+mod forced_reflux;
+
+fn corrected_balance(scheme: Timestepping, level: usize) {
+    let mut hier = relativistic_with_scheme(Solver::Hlle, CtMethod::Contact, scheme);
+    let totals = |h: &Rel| {
+        leaf_totals(&[
+            (&h.levels[0].state, h.levels[0].coverage.as_ref()),
+            (&h.levels[1].state, None),
+        ])
+    };
+    let before = totals(&hier);
+    forced_reflux::corrected_step(&mut hier, DT, level, [8, 11]);
+    assert_transfer_invariants(
+        &hier.levels[0].state,
+        &hier.levels[1].state,
+        hier.levels[0].coverage.as_ref().unwrap(),
+        "corrected interface",
+    );
+    let after = totals(&hier);
+    let drift = std::array::from_fn::<_, 6, _>(|ii| after[ii] - before[ii]);
+    assert!(
+        drift.iter().all(|v| v.abs() < 1e-12),
+        "{scheme:?} level {level}: {drift:?}"
+    );
+    for grid in &hier.levels {
+        assert!(max_div_b(&grid.state) < 1e-12);
     }
 }
