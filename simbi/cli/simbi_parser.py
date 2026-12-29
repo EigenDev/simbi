@@ -23,7 +23,6 @@ class SimbiParser(BaseParser):
             usage="%(prog)s <command> <input> [options]",
             description="relativistic magneto-gas dynamics simulation framework",
             formatter_class=HelpFormatter,
-            add_help=False,
         )
         self.add_argument("--version", action=PrintVersionAction)
         self.subparsers = self.add_subparsers(

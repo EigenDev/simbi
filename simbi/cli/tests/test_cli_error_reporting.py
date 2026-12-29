@@ -18,6 +18,16 @@ def _parse(argv):
     return parser.parse_known_args(argv)
 
 
+@pytest.mark.parametrize("flag", ["-h", "--help"])
+def test_top_level_help_lists_commands_and_exits_successfully(flag, capsys):
+    with pytest.raises(SystemExit) as exc:
+        _parse([flag])
+    assert exc.value.code == 0
+    streams = capsys.readouterr()
+    assert "run" in streams.out and "launch" in streams.out
+    assert not streams.err
+
+
 def test_unregistered_command_exits_2_without_hanging(capsys):
     # `simbi touch` recursed error -> help -> error forever; it must now exit 2
     # promptly with the real message.
