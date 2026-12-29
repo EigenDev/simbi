@@ -310,8 +310,9 @@ where
     /// a common interval across the hierarchy. the supplied stage sequence
     /// returns true when every level succeeds. the shared root transaction
     /// restores all levels together and owns the retry clock and guard.
-    /// the callback advances fields only and repeats with a smaller
-    /// timestep on rejection. the caller publishes clocks on acceptance.
+    /// the callback may advance local clocks for nested substeps. the
+    /// transaction restores those clocks with the fields on rejection.
+    /// the caller publishes the common endpoint on acceptance.
     pub fn try_synchronized_interval(
         &mut self,
         candidate: f64,

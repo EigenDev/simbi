@@ -3,6 +3,9 @@
 // integrate the common electric field and the compatible energy on four faces.
 // usage: assemble each corner from north, south, east and west traces.
 // =============================================================================
+mod seam;
+pub(super) use seam::{Child, Rim};
+
 use super::fan::{Fan, Path, Point, read, solve};
 use super::geometry::{Pair, Q, U, recover, tangent};
 use super::mesh::Mesh;
@@ -58,11 +61,14 @@ pub(super) struct History {
 #[derive(Clone, Copy)]
 pub(super) struct View<'a> {
     own: &'a History,
-    child: Option<&'a History>,
+    child: Option<Child<'a>>,
     time: Time,
 }
 impl History {
     pub(super) fn view<'a>(&'a self, child: Option<&'a History>) -> View<'a> {
+        self.with_child(child.map(Child::Single))
+    }
+    pub(super) fn with_child<'a>(&'a self, child: Option<Child<'a>>) -> View<'a> {
         View {
             own: self,
             child,
@@ -80,8 +86,8 @@ impl View<'_> {
     pub(super) fn edge(self, ii: usize) -> Edge {
         let mut result = self.own.edge(ii).get(self.time);
         if let Some(child) = self.child {
-            if let Some(jj) = child.mesh.coincident(self.own.mesh.cell(ii)) {
-                result[0] = child.edge(jj).get(self.time)[0];
+            if let Some(edge) = child.corner(self.own.mesh.cell(ii)) {
+                result[0] = edge.mean(self.time);
             }
         }
         result
@@ -91,10 +97,8 @@ impl View<'_> {
         let ii = face % mesh.size;
         let dd = face / mesh.size;
         if let Some(child) = self.child {
-            if let Some(ids) = child.mesh.children(mesh.cell(ii), dd) {
-                let fine = child.view(None).at(self.time);
-                let [lo, hi] = ids.map(|jj| fine.flux(jj));
-                return std::array::from_fn(|kk| 0.5 * (lo[kk] + hi[kk]));
+            if let Some(f) = child.normal(mesh.cell(ii), dd, self.time) {
+                return f;
             }
         }
         complete(
@@ -103,26 +107,6 @@ impl View<'_> {
             self.edge(mesh.above(ii, 1 - dd)),
             dd,
         )
-    }
-    pub(super) fn magnetic(self, ii: usize, dd: usize, scale: f64) -> f64 {
-        scale
-            * curl(
-                dd,
-                self.edge(ii)[0],
-                self.edge(self.own.mesh.above(ii, 1 - dd))[0],
-            )
-    }
-    pub(super) fn inc(self, ii: usize, scale: f64) -> U {
-        let mesh = self.own.mesh;
-        let mut du = [0.; 6];
-        for dd in 0..2 {
-            let lo = self.flux(dd * mesh.size + ii);
-            let hi = self.flux(dd * mesh.size + mesh.above(ii, dd));
-            for kk in 0..6 {
-                du[kk] += scale * (lo[kk] - hi[kk]);
-            }
-        }
-        du
     }
     fn residual(self, ii: usize, t: f64, scale: f64, q: Q) -> Q {
         let mesh = self.own.mesh;
@@ -138,6 +122,53 @@ impl View<'_> {
         tangent(q, error.inc(ii, scale), db)
     }
 }
+// both the entry slope and a temporal prefix use the same finite-volume
+// divergence and staggered curl.
+pub(super) trait Transfers: Copy {
+    fn mesh(self) -> Mesh;
+    fn emf(self, ii: usize) -> f64;
+    fn flux(self, face: usize) -> U;
+    fn magnetic(self, ii: usize, dd: usize, scale: f64) -> f64 {
+        scale * curl(dd, self.emf(ii), self.emf(self.mesh().above(ii, 1 - dd)))
+    }
+    fn inc(self, ii: usize, scale: f64) -> U {
+        let mesh = self.mesh();
+        let mut du = [0.; 6];
+        for dd in 0..2 {
+            let lo = self.flux(dd * mesh.size + ii);
+            let hi = self.flux(dd * mesh.size + mesh.above(ii, dd));
+            for kk in 0..6 {
+                du[kk] += scale * (lo[kk] - hi[kk]);
+            }
+        }
+        du
+    }
+}
+
+impl Transfers for View<'_> {
+    fn mesh(self) -> Mesh {
+        self.own.mesh
+    }
+    fn emf(self, ii: usize) -> f64 {
+        self.edge(ii)[0]
+    }
+    fn flux(self, face: usize) -> U {
+        self.flux(face)
+    }
+}
+
+impl Transfers for &super::Workspace {
+    fn mesh(self) -> Mesh {
+        self.mesh
+    }
+    fn emf(self, ii: usize) -> f64 {
+        self.edges[ii]
+    }
+    fn flux(self, face: usize) -> U {
+        self.faces[face]
+    }
+}
+
 fn points(grid: View<'_>, start: &[Q], scale: f64) -> Option<Vec<Point>> {
     let mesh = grid.own.mesh;
     let next: Vec<Q> = start
@@ -169,7 +200,7 @@ pub(super) fn build_history(
     mesh: Mesh,
     ghosts: &super::ghost::Ghosts,
     prev: Option<View<'_>>,
-    child: Option<&History>,
+    child: Option<Child<'_>>,
     scale: f64,
 ) -> Option<History> {
     let mut faces = Vec::with_capacity(2 * mesh.size);
@@ -211,13 +242,13 @@ pub(super) fn build_history(
             continue;
         }
         let ids = mesh.at_edge(ii);
-        let shared = child.and_then(|h| h.mesh.coincident(mesh.cell(ii)).map(|jj| h.edge(jj)));
+        let shared = child.and_then(|h| h.corner(mesh.cell(ii)));
         let mut cuts = Vec::new();
         for jj in ids {
             cuts.extend(faces[jj].as_ref().unwrap().breaks());
         }
         if let Some(e) = shared {
-            cuts.extend(e.breaks());
+            e.cuts(&mut cuts);
         }
         sorted(&mut cuts);
         let cells = mesh
@@ -229,7 +260,7 @@ pub(super) fn build_history(
                 corner(
                     cells.map(|(p, g)| g.map_or_else(|| interpolate(p, t), |g| g.sample(t))),
                     ids.map(|jj| faces[jj].as_ref().unwrap().at(t)),
-                    shared.map(|e| e.at(t)[0]),
+                    shared.map(|e| e.sample(t)),
                 )
             },
             true,
@@ -283,5 +314,12 @@ pub(super) fn trial(
         })
         .collect();
 
-    build_history([nodes, &mid, euler], mesh, ghosts, None, child, scale)
+    build_history(
+        [nodes, &mid, euler],
+        mesh,
+        ghosts,
+        None,
+        child.map(Child::Single),
+        scale,
+    )
 }

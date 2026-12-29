@@ -122,7 +122,7 @@ impl Ghosts {
     }
     // the parent chord is affine in time. limiting its prolongation
     // introduces knots even on the provisional pass.
-    pub fn chord(parent: Mesh, nodes: &[Vec<Point>; 2], mesh: Mesh) -> Self {
+    pub fn chord(parent: Mesh, nodes: [&[Point]; 2], mesh: Mesh) -> Self {
         Self::from_stencil(parent, mesh, |ii, kk| {
             let a = nodes[0][ii].q[kk];
             let b = nodes[1][ii].q[kk];
@@ -134,7 +134,11 @@ impl Ghosts {
         Self::from_stencil(parent, mesh, |ii, kk| nodes.map(|node| node[ii].q[kk]))
     }
 
-    fn from_stencil(parent: Mesh, mesh: Mesh, samples: impl Fn(usize, usize) -> [f64; 3]) -> Self {
+    pub(super) fn from_stencil(
+        parent: Mesh,
+        mesh: Mesh,
+        samples: impl Fn(usize, usize) -> [f64; 3],
+    ) -> Self {
         let mut traces = Vec::with_capacity(mesh.size);
         let mut span = Interval {
             start: 0.,

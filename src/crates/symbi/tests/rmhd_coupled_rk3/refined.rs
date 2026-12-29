@@ -6,6 +6,8 @@
 // =============================================================================
 
 use super::*;
+
+mod subcycle;
 use symbi::regimes::substrate_rmhd::RmhdSubstrateKernelSet;
 use symbi::sim::evolve::CoupledHierarchy;
 use symbi::sim::refinement::{Hierarchy, ProlongOrder, RefinementRegion};
@@ -53,8 +55,15 @@ fn totals(h: &Tree) -> [f64; 6] {
 }
 
 fn check(h: &Tree, initial: [f64; 6], time: f64, steps: u64) {
-    for level in &h.levels {
-        assert_eq!((level.state.time, level.state.iteration), (time, steps));
+    check_steps(h, initial, time, steps, 1);
+}
+
+fn check_steps(h: &Tree, initial: [f64; 6], time: f64, steps: u64, ratio: u64) {
+    for (ll, level) in h.levels.iter().enumerate() {
+        assert_eq!(
+            (level.state.time, level.state.iteration),
+            (time, steps * ratio.pow(ll as u32))
+        );
     }
     for (ii, (a, b)) in initial.into_iter().zip(totals(h)).enumerate() {
         assert!((a - b).abs() < 1e-12, "leaf slot {ii}: {a} -> {b}");
@@ -136,15 +145,15 @@ fn rejected_fine_step_replays_the_entire_composite_and_its_carry() {
 
 #[test]
 fn boundary_bands_converge_at_third_order_in_time() {
-    temporal_ladder(1, [32, 52]);
+    temporal_ladder(1, [32, 52], 1);
 }
 
 #[test]
 fn inner_boundary_bands_converge_at_third_order_in_time() {
-    temporal_ladder(2, [28, 44]);
+    temporal_ladder(2, [28, 44], 1);
 }
 
-fn temporal_ladder(depth: usize, band_cells: [usize; 2]) {
+fn temporal_ladder(depth: usize, band_cells: [usize; 2], ratio: u64) {
     for profile in [Profile::Moving, Profile::Twist] {
         let mut prior = None::<[Vec<Row>; 2]>;
         let mut deltas = None::<[[f64; 8]; 2]>;
@@ -153,7 +162,12 @@ fn temporal_ladder(depth: usize, band_cells: [usize; 2]) {
             let mut h = build(profile, depth);
             let initial = totals(&h);
             h.levels[0].state.max_dt = END / steps as f64;
-            let mut plan = CoupledHierarchy::new(&mut h).unwrap();
+            let mut plan = match ratio {
+                1 => CoupledHierarchy::new(&mut h),
+                2 => CoupledHierarchy::subcycled(&mut h),
+                _ => unreachable!(),
+            }
+            .unwrap();
             plan.advance_to(END).unwrap();
             assert_eq!(
                 plan.counts(),
@@ -162,7 +176,7 @@ fn temporal_ladder(depth: usize, band_cells: [usize; 2]) {
                     ..Default::default()
                 }
             );
-            check(plan.state(), initial, END, steps);
+            check_steps(plan.state(), initial, END, steps, ratio);
             let h = plan.state();
             let band: [Vec<Row>; 2] = std::array::from_fn(|ll| {
                 let s = &h.levels[depth - 1 + ll].state;

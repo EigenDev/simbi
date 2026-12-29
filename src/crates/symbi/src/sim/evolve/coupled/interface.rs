@@ -14,14 +14,29 @@ use symbi_discretize::constrained_transport::{Axis, Face, Induction};
 type Cell = [isize; 2];
 
 pub(super) struct Interface {
-    corners: Vec<Cell>,
-    normal: [Vec<Cell>; 2],
+    pub(super) footprint: Vec<Cell>,
+    pub(super) corners: Vec<Cell>,
+    pub(super) normal: [Vec<Cell>; 2],
     transverse: [Vec<Cell>; 2],
 }
 
 impl Interface {
     pub fn new(coverage: &Domain<2>) -> Self {
         let mut result = Self {
+            // a fine ghost pair spans one coarse row. the PPM stencil
+            // reaches two more rows on either side of that row.
+            footprint: coverage
+                .extend(0, -3, 3)
+                .extend(1, -3, 3)
+                .iter()
+                .filter(|c| {
+                    coverage
+                        .spaces
+                        .iter()
+                        .zip(c)
+                        .any(|(s, &x)| x < s.lo + 2 || x >= s.hi - 2)
+                })
+                .collect(),
             corners: vec![],
             normal: Default::default(),
             transverse: Default::default(),

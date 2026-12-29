@@ -86,6 +86,7 @@ pub(super) struct Workspace {
     pub(super) edges: Vec<f64>,
     intercept: Vec<f64>,
     carry: Vec<U>,
+    entry_carry: Vec<U>,
     pending: Vec<U>,
     pub(super) corrected: bool,
     pub(super) predicted: bool,
@@ -102,6 +103,7 @@ impl Workspace {
             faces: vec![[0.; 6]; size * 2],
             edges: vec![0.; size],
             intercept: vec![0.; size * 2],
+            entry_carry: Vec::new(),
             carry: vec![[0.; 6]; size],
             pending: vec![[0.; 6]; size],
             corrected: false,
@@ -274,9 +276,19 @@ impl Workspace {
         }
     }
 
+    pub(super) fn save_carry(&mut self) {
+        self.entry_carry.clone_from(&self.carry);
+    }
+    pub(super) fn restore_carry(&mut self) {
+        self.carry.clone_from(&self.entry_carry);
+    }
+    pub(super) fn advance_carry(&mut self) {
+        std::mem::swap(&mut self.pending, &mut self.carry);
+    }
+
     pub(super) fn commit(&mut self) {
         if self.predicted && !self.corrected {
-            std::mem::swap(&mut self.pending, &mut self.carry);
+            self.advance_carry();
             self.counts.predicted += 1;
         } else {
             self.carry.fill([0.; 6]);

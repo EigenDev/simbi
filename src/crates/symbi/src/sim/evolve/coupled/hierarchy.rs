@@ -8,6 +8,8 @@
 //   let mut plan = CoupledHierarchy::new(&mut hierarchy)?;
 //   plan.advance_to(stop)?;
 // =============================================================================
+mod subcycle;
+
 use super::{
     BoundaryType, CtMethod, EOS, KernelSet, PredictionCounts, Solver, StageArgs, StageOutcome,
     THETA, Timestepping, Tree, Workspace, fold_stage_before_update,
@@ -18,8 +20,7 @@ use super::{
 };
 use symbi_sim::driver::{StageStorage, StepPlan, advance_state_clock, local_timestep};
 
-/// synchronized prediction on one nested patch per level. every level takes
-/// the same timestep. the smallest CFL candidate wins. a mark anywhere
+/// coupled prediction on one nested patch per level. a mark anywhere
 /// rejects the interval so that a local repair stays private to that attempt.
 /// the plan retains the compensation between calls to advance_to.
 /// the grids use Cartesian f64 CPU RMHD with the same gas, solver and
@@ -28,6 +29,7 @@ use symbi_sim::driver::{StageStorage, StepPlan, advance_state_clock, local_times
 pub struct CoupledHierarchy<'a> {
     tree: &'a mut Tree,
     stages: Composite,
+    subcycling: bool,
 }
 
 struct Composite {
@@ -37,7 +39,7 @@ struct Composite {
     predicted: bool,
 }
 
-fn validate(tree: &Tree) -> symbi_xpu::Result<()> {
+fn validate(tree: &Tree, subcycling: bool) -> symbi_xpu::Result<()> {
     if tree.levels.len() < 2 || tree.crash.is_some() {
         return Err(refusal("requires a live hierarchy with a refined level"));
     }
@@ -57,9 +59,14 @@ fn validate(tree: &Tree) -> symbi_xpu::Result<()> {
         } else {
             BoundaryType::CoarseFine
         };
+        let steps_per_root = if subcycling {
+            1_u64.checked_shl(ll as u32)
+        } else {
+            Some(1)
+        };
         if !s.time.is_finite()
             || s.time != root.time
-            || s.iteration != root.iteration
+            || steps_per_root.and_then(|n| root.iteration.checked_mul(n)) != Some(s.iteration)
             || s.timestepping != Timestepping::Rk3
             || s.geom.coords != symbi_geometry::Geometry::Cartesian
             || s.geom.maps.is_some()
@@ -134,8 +141,24 @@ fn validate(tree: &Tree) -> symbi_xpu::Result<()> {
 }
 
 impl<'a> CoupledHierarchy<'a> {
+    /// advance every level at the smallest CFL timestep.
     pub fn new(tree: &'a mut Tree) -> symbi_xpu::Result<Self> {
-        validate(tree)?;
+        Self::build(tree, false)
+    }
+
+    /// take two child steps for each parent step. the last stage applies
+    /// the shared space-time flux and curl. every local step requires
+    /// two-sided fans and admissible provisional states. the root CFL
+    /// uses each level's local limit in root units. the trial on each
+    /// subtree samples descendant slopes over its parent's full interval.
+    /// any failed history or correction retries the entire root interval.
+    /// a resumed level's iteration must equal twice its parent's.
+    pub fn subcycled(tree: &'a mut Tree) -> symbi_xpu::Result<Self> {
+        Self::build(tree, true)
+    }
+
+    fn build(tree: &'a mut Tree, subcycling: bool) -> symbi_xpu::Result<Self> {
+        validate(tree, subcycling)?;
         let work = tree
             .levels
             .iter()
@@ -155,6 +178,7 @@ impl<'a> CoupledHierarchy<'a> {
         tree.prime();
         Ok(Self {
             tree,
+            subcycling,
             stages: Composite {
                 work,
                 buffers,
@@ -163,6 +187,7 @@ impl<'a> CoupledHierarchy<'a> {
             },
         })
     }
+    /// counts of complete root intervals and rejected attempts.
     pub fn counts(&self) -> PredictionCounts {
         self.stages.work[0].counts
     }
@@ -178,14 +203,31 @@ impl<'a> CoupledHierarchy<'a> {
         }
         while self.tree.levels[0].state.time < stop {
             let root = &self.tree.levels[0].state;
-            let dt = local_timestep(
-                self.tree.levels.iter().map(|l| l.kernels.cfl(&l.state)),
-                root.max_dt,
-                stop - root.time,
-            )
-            .map_err(|bad| refusal(&format!("invalid level timestep {}", bad.value)))?
-            .dt;
             let stages = &mut self.stages;
+            let remaining = stop - root.time;
+            let agreed = if self.subcycling {
+                local_timestep(
+                    self.tree
+                        .level_cfl_candidates()
+                        .into_iter()
+                        .map(|(_, dt)| dt),
+                    root.max_dt,
+                    remaining,
+                )
+            } else {
+                local_timestep(
+                    self.tree.levels.iter().map(|l| l.kernels.cfl(&l.state)),
+                    root.max_dt,
+                    remaining,
+                )
+            };
+            let dt = agreed
+                .map_err(|bad| refusal(&format!("invalid level timestep {}", bad.value)))?
+                .dt;
+            if self.subcycling {
+                stages.subcycle(self.tree, dt)?;
+                continue;
+            }
             let report = self
                 .tree
                 .try_synchronized_interval(dt, |h, dt| stages.attempt(h, dt));
