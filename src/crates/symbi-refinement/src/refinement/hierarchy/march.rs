@@ -307,6 +307,41 @@ where
             || self.finest_has_magnetic_slip()
     }
 
+    /// a common interval across the hierarchy. the supplied stage sequence
+    /// returns true when every level succeeds. the shared root transaction
+    /// restores all levels together and owns the retry clock and guard.
+    /// the callback advances fields only and repeats with a smaller
+    /// timestep on rejection. the caller publishes clocks on acceptance.
+    pub fn try_synchronized_interval(
+        &mut self,
+        candidate: f64,
+        mut stages: impl FnMut(&mut Self, f64) -> bool,
+    ) -> symbi_sim::step_transaction::RootStepReport {
+        use symbi_sim::step_transaction::{RootStep, RootStepReport};
+        if self.levels.is_empty()
+            || self.levels.iter().any(|level| !level.kernels.rollback_snapshot_is_complete(&level.state))
+        {
+            return RootStepReport {
+                step: RootStep::Halted(StepHalt::Unrecoverable {
+                    detail: "synchronized interval requires a root and complete level snapshots".into(),
+                }),
+                rejected: 0,
+            };
+        }
+        let root = &self.levels[0].state;
+        let (time, guard) = (root.time, root.retry_guard);
+        let mut attempt = SingleRootAttempt {
+            hier: self,
+            restorable: false,
+            sidecars: None,
+            synchronized: Some(&mut stages),
+        };
+        let Ok(report) = symbi_sim::step_transaction::take_root_step_report(
+            &mut attempt, &guard, candidate, time,
+        );
+        report
+    }
+
     /// one root step at an already-selected dt: the shared step transaction over this
     /// hierarchy's attempt, then the accepted-step tail (tracer migration, census, clock and
     /// motion, body feedback). a step the retry guard or the timestep floor ends restores the
@@ -320,6 +355,7 @@ where
             hier: self,
             restorable: false,
             sidecars: None,
+            synchronized: None,
         };
         let dt = match take_local_step(&mut attempt, &guard, candidate, time) {
             Ok(dt) => dt,
@@ -463,6 +499,7 @@ where
     hier: &'h mut Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>,
     restorable: bool,
     sidecars: Option<HierarchyRetrySidecars<NDIM>>,
+    synchronized: Option<&'h mut dyn FnMut(&mut Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>, f64) -> bool>,
 }
 
 impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K> RootAttempt
@@ -478,7 +515,7 @@ where
     type Error = std::convert::Infallible;
 
     fn rejectable(&mut self) -> bool {
-        self.hier.root_step_rejectable()
+        self.synchronized.is_some() || self.hier.root_step_rejectable()
     }
 
     fn capture(&mut self, _dt: f64, restorable: bool) -> Result<(), Self::Error> {
@@ -497,6 +534,9 @@ where
     }
 
     fn run(&mut self, dt: f64) -> Result<bool, Self::Error> {
+        if let Some(stages) = &mut self.synchronized {
+            return Ok(stages(self.hier, dt));
+        }
         // a slip-enabled draining body runs the palindromic D-M-H-M-D coupled step in place of the
         // plain RK march; the capture above (taken before the first D) is the boundary its retry
         // restores to. a body with no magnetic slip keeps the ordinary advance bit-for-bit.
@@ -536,6 +576,12 @@ where
                 .as_ref()
                 .expect("the first attempt captured the side-cars"),
         );
+        if self.synchronized.is_some() {
+            for ll in 1..hier.levels.len() {
+                hier.prolong_cf(ll, 1.);
+                hier.fill_physical_ghosts(ll);
+            }
+        }
         Ok(())
     }
 

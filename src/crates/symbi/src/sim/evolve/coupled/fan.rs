@@ -3,7 +3,7 @@
 // resolve each face once on its PLM and speed donor partition.
 // usage: construct a trace from the three predicted primitive nodes.
 // =============================================================================
-use super::geometry::{Pair, Q, neighbor, waves};
+use super::geometry::{Pair, Q, waves};
 use super::panels::{interpolate, quadratic, roots, sector_cuts, sorted};
 use super::{EOS, THETA, valid};
 use symbi_algebra::{FaceNormal, Normalized, Physical, Tensor};
@@ -53,9 +53,9 @@ pub(super) struct Stencil {
     normal: f64,
     w: [Pair; 2],
 }
-pub(super) fn read(points: &[Point], ii: usize, n: usize) -> Stencil {
-    let dd = ii / (n * n);
-    let cells = [-2, -1, 0, 1].map(|shift| points[neighbor(ii, dd, shift, n)]);
+pub(super) fn read(points: &[Point], ii: usize, mesh: super::mesh::Mesh) -> Stencil {
+    let dd = ii / mesh.size;
+    let cells = [-2, -1, 0, 1].map(|shift| points[mesh.neighbor(ii, dd, shift)]);
     Stencil {
         q: cells.map(|v| v.q),
         normal: cells[2].b[dd],
@@ -127,8 +127,48 @@ pub(super) fn solve(dd: usize, [l, r]: [Q; 2], [lo, hi]: Pair) -> Option<Fan> {
     ])
     .filter(|x| x.iter().all(|y| y.is_finite()))
 }
-pub(super) struct Path(pub(super) [Stencil; 3]);
-impl Path {
+pub(super) struct Path<'a>(
+    pub(super) [Stencil; 3],
+    pub(super) [Option<&'a super::ghost::Ghost>; 4],
+);
+impl Path<'_> {
+    pub(super) fn sample(&self, t: f64, dd: usize) -> Stencil {
+        let mut s = self.at(t);
+        for (ii, ghost) in self.1.iter().enumerate() {
+            if let Some(g) = ghost {
+                s.q[ii] = g.sample(t);
+                if ii == 1 || ii == 2 {
+                    s.w[ii - 1] = waves(s.q[ii], dd);
+                }
+            }
+        }
+        s
+    }
+    pub(super) fn partitions(&self, dd: usize) -> Vec<f64> {
+        let mut knots = Vec::new();
+        for g in self.1.iter().flatten() {
+            g.cuts(&mut knots);
+        }
+        if knots.is_empty() {
+            return self.cuts(dd);
+        }
+        super::panels::sorted(&mut knots);
+        let mut cuts = knots.clone();
+        let mut l = 0.;
+        for r in knots.into_iter().chain([1.]) {
+            let segment = Path([l, 0.5 * (l + r), r].map(|t| self.sample(t, dd)), [None; 4]);
+            cuts.extend(
+                segment
+                    .cuts(dd)
+                    .into_iter()
+                    .map(|x| l + (r - l) * x)
+                    .filter(|&x| x > l && x < r),
+            );
+            l = r;
+        }
+        super::panels::sorted(&mut cuts);
+        cuts
+    }
     pub(super) fn at(&self, t: f64) -> Stencil {
         Stencil {
             q: std::array::from_fn(|ii| interpolate(self.0.map(|v| v.q[ii]), t)),
@@ -166,7 +206,7 @@ impl Path {
         let mut used = false;
         let mid = self.0[1];
         for right in cuts.iter().copied().chain([1.]) {
-            let next = self.at((left + right) * 0.5).branches();
+            let next = self.sample((left + right) * 0.5, dd).branches();
             if let Some(old) = prev {
                 let old: [usize; 18] = old;
                 let mut memo = [None; 4];

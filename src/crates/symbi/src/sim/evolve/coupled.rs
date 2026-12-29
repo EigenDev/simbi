@@ -1,7 +1,7 @@
 // =============================================================================
 // coupled.rs
 //
-// single-grid RMHD predictor for gas, face induction and corner work over
+// coupled RMHD predictor for gas, face induction and corner work over
 // one RK3 interval. the ordinary step transaction owns CFL, retries and time.
 //
 // usage:
@@ -10,8 +10,13 @@
 // =============================================================================
 
 mod fan;
+mod forecast;
 mod geometry;
+mod ghost;
+mod hierarchy;
 mod history;
+mod interface;
+mod mesh;
 mod panels;
 mod transfer;
 
@@ -20,6 +25,7 @@ use crate::prelude::Solver;
 use crate::regimes::substrate_rmhd::RmhdSubstrateKernelSet;
 use crate::sim::state::*;
 use geometry::{Pair, Q};
+pub use hierarchy::CoupledHierarchy;
 use symbi_geometry::Cartesian;
 use symbi_hydro::{eos::IdealGas, rmhd::Rmhd};
 use symbi_sim::stage::{
@@ -29,6 +35,16 @@ use symbi_sim::stage::{
 use symbi_xpu::{CpuSpace, HostMemory, XpuError};
 use transfer::Workspace;
 
+type Tree = symbi_refinement::refinement::Hierarchy<
+    Rmhd,
+    2,
+    3,
+    Cartesian,
+    IdealGas<f64>,
+    CpuSpace,
+    HostMemory,
+    Kernels,
+>;
 type Sim = SimStateGeneric<Rmhd, 2, 3, Cartesian, IdealGas<f64>, CpuSpace, HostMemory>;
 type Store = FieldStore<2, 3, HostMemory, f64>;
 type Kernels = RmhdSubstrateKernelSet<HostMemory, f64, 2>;
@@ -101,24 +117,7 @@ impl<'a> CoupledRk3<'a> {
                 "requires one periodic uniform Cartesian square of at least four cells per side",
             ));
         }
-        if sim.has_passive_scalar()
-            || sim.has_tracers()
-            || sim.has_bodies()
-            || sim.fields.source.is_some()
-            || sim.motion_law.is_some()
-            || sim.motion.a != 1.
-            || sim.motion.a_dot != 0.
-        {
-            return Err(refusal(
-                "requires stationary source-free RMHD without dye, tracers or bodies",
-            ));
-        }
-        if !sim.fields.mhd.as_ref().is_some_and(|m| {
-            m.bface_initialized
-                .load(std::sync::atomic::Ordering::Relaxed)
-        }) {
-            return Err(refusal("requires seeded staggered magnetic fields"));
-        }
+        validate_gas(sim)?;
         let kernels = Kernels::new(EOS.gamma, sim.cfl, THETA, &sim.geom.allocated)
             .with_solver(Solver::Hlle)
             .map_err(|e| refusal(&e.to_string()))?
@@ -126,10 +125,11 @@ impl<'a> CoupledRk3<'a> {
             .with_poynting_energy_flux()
             .map_err(|e| refusal(&e))?;
         kernels.validate_grid(sim, false)?;
+        let mesh = mesh::Mesh::new(sim, false);
         Ok(Self {
             sim,
             kernels,
-            work: Workspace::new(n),
+            work: Workspace::new(mesh),
         })
     }
     pub fn state(&self) -> &Sim {
@@ -163,16 +163,7 @@ impl super::Stages<2, 3, HostMemory, Kernels> for Workspace {
     fn run(&mut self, s: &Store, k: &Kernels, args: StageArgs) -> StageOutcome {
         let due = fold_stage_before_update(s, k, args, None, &mut |_| {});
         let predicted = self.transfer(s, args);
-        let after = due.apply(s, k, args);
-        if predicted {
-            self.accumulate(s, args);
-        }
-        let marks = fold_stage_through_mark_from(s, k, args, MadeApart::Update(after), &mut |_| {});
-        self.corrected |= marks > 0;
-        let result = fold_stage_from_correction(s, k, args, false, &mut |_| {});
-        if symbi_sim::conservation_ledger::scope_is_open() {
-            symbi_sim::conservation_ledger::close_stage();
-        }
+        let result = self.finish(s, k, args, due, predicted);
         if result == StageOutcome::RetryStep {
             self.counts.retries += 1;
         } else if args.stage == 2 {
@@ -184,4 +175,49 @@ impl super::Stages<2, 3, HostMemory, Kernels> for Workspace {
     fn accept(&mut self) {
         self.commit();
     }
+}
+
+impl Workspace {
+    fn finish(
+        &mut self,
+        s: &Store,
+        k: &Kernels,
+        args: StageArgs,
+        due: symbi_sim::stage::UpdateDue,
+        predicted: bool,
+    ) -> StageOutcome {
+        let after = due.apply(s, k, args);
+        if predicted {
+            self.accumulate(s, args);
+        }
+        let marks = fold_stage_through_mark_from(s, k, args, MadeApart::Update(after), &mut |_| {});
+        self.corrected |= marks > 0;
+        let result = fold_stage_from_correction(s, k, args, false, &mut |_| {});
+        if symbi_sim::conservation_ledger::scope_is_open() {
+            symbi_sim::conservation_ledger::close_stage();
+        }
+        result
+    }
+}
+
+fn validate_gas(sim: &Sim) -> symbi_xpu::Result<()> {
+    if sim.has_passive_scalar()
+        || sim.has_tracers()
+        || sim.has_bodies()
+        || sim.fields.source.is_some()
+        || sim.motion_law.is_some()
+        || sim.motion.a != 1.
+        || sim.motion.a_dot != 0.
+    {
+        return Err(refusal(
+            "requires stationary source-free RMHD without dye, tracers or bodies",
+        ));
+    }
+    if !sim.fields.mhd.as_ref().is_some_and(|m| {
+        m.bface_initialized
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }) {
+        return Err(refusal("requires seeded staggered magnetic fields"));
+    }
+    Ok(())
 }

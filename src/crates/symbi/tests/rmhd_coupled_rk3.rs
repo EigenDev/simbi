@@ -31,6 +31,7 @@ enum Profile {
     Twist,
     Shear,
     Wind,
+    Constant,
 }
 fn seed(n: usize, case: Profile) -> Sim {
     let h = 1. / n as f64;
@@ -61,6 +62,7 @@ fn seed(n: usize, case: Profile) -> Sim {
                 0.,
             ],
             Profile::Wind => [0.95, 0., 0., 0., 0.],
+            Profile::Constant => [0.03, -0.04, 0.25, -0.125, 0.0625],
         }
     };
     Sim::build(Rmhd, IdealGas { gamma: 4. / 3. }, Cartesian)
@@ -372,3 +374,6 @@ fn a_guard_halt_discards_pending_prediction() {
         }
     );
 }
+
+#[path = "rmhd_coupled_rk3/refined.rs"]
+mod refined;

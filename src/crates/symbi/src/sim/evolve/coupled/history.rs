@@ -4,27 +4,30 @@
 // usage: assemble each corner from north, south, east and west traces.
 // =============================================================================
 use super::fan::{Fan, Path, Point, read, solve};
-use super::geometry::{Pair, Q, U, above, adj, at_edge, neighbor, recover, tangent};
+use super::geometry::{Pair, Q, U, recover, tangent};
+use super::mesh::Mesh;
 use super::panels::{Time, Trace, interpolate, sorted};
 use symbi_discretize::constrained_transport::{continuous_contact_emf, lab_density};
 
 // one circulation and four oriented contributions to face work. integrate
 // the product before averaging so the field and EMF can evolve together.
 type Edge = [f64; 5];
-fn corner(q: [Q; 4], fans: [Fan; 4]) -> Option<Edge> {
+fn corner(q: [Q; 4], fans: [Fan; 4], shared: Option<f64>) -> Option<Edge> {
     if !q.iter().all(super::valid) || !fans.iter().all(|v| v[8] < 0. && v[9] > 0.) {
         return None;
     }
     let cells = q.map(|p| p[3] * p[5] - p[2] * p[6]);
     let den = q.map(|p| lab_density(p[0], [p[2], p[3], p[4]]));
     let ef = std::array::from_fn(|ii| if ii < 2 { -fans[ii][6] } else { fans[ii][6] });
-    let e = continuous_contact_emf(
-        ef,
-        cells,
-        fans.map(|f| f[0]),
-        den,
-        fans.map(|f| [f[8], f[9]]),
-    );
+    let e = shared.unwrap_or_else(|| {
+        continuous_contact_emf(
+            ef,
+            cells,
+            fans.map(|f| f[0]),
+            den,
+            fans.map(|f| [f[8], f[9]]),
+        )
+    });
     Some(std::array::from_fn(|kk| {
         if kk == 0 {
             e
@@ -35,11 +38,6 @@ fn corner(q: [Q; 4], fans: [Fan; 4]) -> Option<Edge> {
     }))
     .filter(|v| v.iter().all(|x| x.is_finite()))
 }
-pub(super) struct Grid {
-    n: usize,
-    faces: Vec<Fan>,
-    pub(super) edges: Vec<Edge>,
-}
 fn complete(mut f: Fan, l: Edge, r: Edge, dd: usize) -> U {
     f[1] += 0.5 * (l[1 + 2 * dd] + r[2 + 2 * dd]);
     std::array::from_fn(|kk| f[kk])
@@ -47,102 +45,145 @@ fn complete(mut f: Fan, l: Edge, r: Edge, dd: usize) -> U {
 fn curl(dd: usize, l: f64, r: f64) -> f64 {
     if dd == 0 { l - r } else { r - l }
 }
-impl Grid {
-    pub(super) fn flux(&self, face: usize) -> U {
-        let ii = face % (self.n * self.n);
-        let dd = face / (self.n * self.n);
+
+pub(super) struct History {
+    mesh: Mesh,
+    faces: Vec<Option<Trace<10>>>,
+    edges: Vec<Option<Trace<5>>>,
+}
+
+// the child owns the common normal flux, including its two corner
+// work terms. a coincident parent edge uses the child's circulation
+// and its own four fan histories for the transverse face work.
+#[derive(Clone, Copy)]
+pub(super) struct View<'a> {
+    own: &'a History,
+    child: Option<&'a History>,
+    time: Time,
+}
+impl History {
+    pub(super) fn view<'a>(&'a self, child: Option<&'a History>) -> View<'a> {
+        View {
+            own: self,
+            child,
+            time: Time::Full,
+        }
+    }
+    fn edge(&self, ii: usize) -> &Trace<5> {
+        self.edges[ii].as_ref().unwrap()
+    }
+}
+impl View<'_> {
+    pub(super) fn at(self, time: Time) -> Self {
+        Self { time, ..self }
+    }
+    pub(super) fn edge(self, ii: usize) -> Edge {
+        let mut result = self.own.edge(ii).get(self.time);
+        if let Some(child) = self.child {
+            if let Some(jj) = child.mesh.coincident(self.own.mesh.cell(ii)) {
+                result[0] = child.edge(jj).get(self.time)[0];
+            }
+        }
+        result
+    }
+    pub(super) fn flux(self, face: usize) -> U {
+        let mesh = self.own.mesh;
+        let ii = face % mesh.size;
+        let dd = face / mesh.size;
+        if let Some(child) = self.child {
+            if let Some(ids) = child.mesh.children(mesh.cell(ii), dd) {
+                let fine = child.view(None).at(self.time);
+                let [lo, hi] = ids.map(|jj| fine.flux(jj));
+                return std::array::from_fn(|kk| 0.5 * (lo[kk] + hi[kk]));
+            }
+        }
         complete(
-            self.faces[face],
-            self.edges[ii],
-            self.edges[above(ii, 1 - dd, self.n)],
+            self.own.faces[face].as_ref().unwrap().get(self.time),
+            self.edge(ii),
+            self.edge(mesh.above(ii, 1 - dd)),
             dd,
         )
     }
-    fn inc(&self, ii: usize, scale: f64) -> Q {
-        let mut du = [0.; 8];
-        let n = self.n;
+    pub(super) fn magnetic(self, ii: usize, dd: usize, scale: f64) -> f64 {
+        scale
+            * curl(
+                dd,
+                self.edge(ii)[0],
+                self.edge(self.own.mesh.above(ii, 1 - dd))[0],
+            )
+    }
+    pub(super) fn inc(self, ii: usize, scale: f64) -> U {
+        let mesh = self.own.mesh;
+        let mut du = [0.; 6];
         for dd in 0..2 {
-            let lo = self.flux(dd * n * n + ii);
-            let hi = self.flux(dd * n * n + above(ii, dd, n));
+            let lo = self.flux(dd * mesh.size + ii);
+            let hi = self.flux(dd * mesh.size + mesh.above(ii, dd));
             for kk in 0..6 {
                 du[kk] += scale * (lo[kk] - hi[kk]);
             }
-            du[6 + dd] = scale * curl(dd, self.edges[ii][0], self.edges[above(ii, 1 - dd, n)][0]);
         }
         du
     }
-}
-struct History {
-    n: usize,
-    faces: Vec<Trace<10>>,
-    edges: Vec<Trace<5>>,
-}
-impl History {
-    fn get(&self, time: Time) -> Grid {
-        Grid {
-            n: self.n,
-            faces: self.faces.iter().map(|t| t.get(time)).collect(),
-            edges: self.edges.iter().map(|t| t.get(time)).collect(),
+    fn residual(self, ii: usize, t: f64, scale: f64, q: Q) -> Q {
+        let mesh = self.own.mesh;
+        // ghost values are prescribed by the parent's three prolonged
+        // samples. only evolved cells have an independent flux residual.
+        if !mesh.interior(ii) {
+            return [0.; 8];
         }
-    }
-    fn residual(&self, ii: usize, t: f64, scale: f64, q: Q) -> Q {
-        let time = Time::Error(t);
-        let n = self.n;
-        let edges = [
-            ii,
-            above(ii, 0, n),
-            above(ii, 1, n),
-            above(above(ii, 0, n), 1, n),
-        ]
-        .map(|jj| self.edges[jj].get(time));
-        let mut du = [0.; 6];
-        let mut db = [0.; 2];
-        for dd in 0..2 {
-            let f = |jj: usize| self.faces[dd * n * n + jj].get(time);
-            let l = complete(f(ii), edges[0], edges[2 - dd], dd);
-            let r = complete(f(above(ii, dd, n)), edges[1 + dd], edges[3], dd);
-            for kk in 0..6 {
-                du[kk] += scale * (l[kk] - r[kk]);
-            }
-            db[dd] = 0.5
-                * scale
-                * (curl(dd, edges[0][0], edges[2 - dd][0])
-                    + curl(dd, edges[1 + dd][0], edges[3][0]));
-        }
-        tangent(q, du, db)
+        let error = self.at(Time::Error(t));
+        let db = [0, 1].map(|dd| {
+            0.5 * (error.magnetic(ii, dd, scale) + error.magnetic(mesh.above(ii, dd), dd, scale))
+        });
+        tangent(q, error.inc(ii, scale), db)
     }
 }
-fn points(grid: &Grid, start: &[Q], scale: f64) -> Option<Vec<Point>> {
-    let n = grid.n;
+fn points(grid: View<'_>, start: &[Q], scale: f64) -> Option<Vec<Point>> {
+    let mesh = grid.own.mesh;
     let next: Vec<Q> = start
         .iter()
         .enumerate()
         .map(|(ii, a)| {
-            let inc = grid.inc(ii, scale);
-            std::array::from_fn(|kk| a[kk] + inc[kk])
+            let du = grid.inc(ii, scale);
+            std::array::from_fn(|kk| {
+                a[kk]
+                    + if kk < 6 {
+                        du[kk]
+                    } else {
+                        grid.magnetic(ii, kk - 6, scale)
+                    }
+            })
         })
         .collect();
-
     next.iter()
         .enumerate()
         .map(|(ii, r)| {
-            let b = [0, 1].map(|dd| 0.5 * (r[6 + dd] + next[above(ii, dd, n)][6 + dd]));
+            let b = [0, 1].map(|dd| 0.5 * (r[6 + dd] + next[mesh.above(ii, dd)][6 + dd]));
             let q = recover(std::array::from_fn(|kk| r[kk]), b)?;
             Some(Point::new(q, [r[6], r[7]]))
         })
         .collect()
 }
-fn build_history(
+pub(super) fn build_history(
     nodes: [&[Point]; 3],
-    n: usize,
-    prev: Option<&History>,
+    mesh: Mesh,
+    ghosts: &super::ghost::Ghosts,
+    prev: Option<View<'_>>,
+    child: Option<&History>,
     scale: f64,
 ) -> Option<History> {
-    let mut faces = Vec::with_capacity(2 * n * n);
-    for ii in 0..2 * n * n {
-        let dd = ii / (n * n);
-        let path = Path(nodes.map(|row| read(row, ii, n)));
-        let mut cuts = path.cuts(dd);
+    let mut faces = Vec::with_capacity(2 * mesh.size);
+    for ii in 0..2 * mesh.size {
+        let dd = ii / (mesh.size);
+        if !mesh.face(ii, true) {
+            faces.push(None);
+            continue;
+        }
+        let path = Path(
+            nodes.map(|row| read(row, ii, mesh)),
+            [-2, -1, 0, 1].map(|jump| ghosts.get(mesh.neighbor(ii, dd, jump))),
+        );
+        let mut cuts = path.partitions(dd);
         if prev.is_none() {
             cuts.push(0.5);
             sorted(&mut cuts);
@@ -150,41 +191,52 @@ fn build_history(
         let mut tr = Trace::integrate(
             &cuts,
             |t| {
-                let (q, w) = path.at(t).interface(dd);
+                let (q, w) = path.sample(t, dd).interface(dd);
                 solve(dd, q, w)
             },
             false,
         )?;
         if let Some(h) = prev {
             tr.add = path.adjust(dd, &cuts, |jj, t| {
-                let k = neighbor(ii, dd, jj as isize - 2, n);
+                let k = mesh.neighbor(ii, dd, jj as isize - 2);
                 h.residual(k, t, scale, nodes[1][k].q)
             })?;
         }
-        faces.push(tr);
+        faces.push(Some(tr));
     }
-    let mut edges = Vec::with_capacity(n * n);
-    for ii in 0..n * n {
-        let ids = at_edge(ii, n);
+    let mut edges = Vec::with_capacity(mesh.size);
+    for ii in 0..mesh.size {
+        if !mesh.corner(ii) {
+            edges.push(None);
+            continue;
+        }
+        let ids = mesh.at_edge(ii);
+        let shared = child.and_then(|h| h.mesh.coincident(mesh.cell(ii)).map(|jj| h.edge(jj)));
         let mut cuts = Vec::new();
         for jj in ids {
-            cuts.extend(faces[jj].breaks());
+            cuts.extend(faces[jj].as_ref().unwrap().breaks());
+        }
+        if let Some(e) = shared {
+            cuts.extend(e.breaks());
         }
         sorted(&mut cuts);
-        let cells = adj(ii, n).map(|jj| nodes.map(|r| r[jj].q));
+        let cells = mesh
+            .adj(ii)
+            .map(|jj| (nodes.map(|r| r[jj].q), ghosts.get(jj)));
         let tr = Trace::integrate(
             &cuts,
             |t| {
                 corner(
-                    cells.map(|p| interpolate(p, t)),
-                    ids.map(|jj| faces[jj].at(t)),
+                    cells.map(|(p, g)| g.map_or_else(|| interpolate(p, t), |g| g.sample(t))),
+                    ids.map(|jj| faces[jj].as_ref().unwrap().at(t)),
+                    shared.map(|e| e.at(t)[0]),
                 )
             },
             true,
         )?;
-        edges.push(tr);
+        edges.push(Some(tr));
     }
-    Some(History { n, faces, edges })
+    Some(History { mesh, faces, edges })
 }
 
 // the entry and Euler states give an affine trial path in physical time.
@@ -194,9 +246,30 @@ pub(super) fn predict(
     nodes: &[Point],
     euler: &[Point],
     start: &[Q],
-    n: usize,
+    mesh: Mesh,
     scale: f64,
-) -> Option<Grid> {
+) -> Option<History> {
+    let first = trial(nodes, euler, mesh, scale, None, &Default::default())?;
+    let view = first.view(None);
+    let mid = points(view.at(Time::Mid), start, scale)?;
+    let end = points(view, start, scale)?;
+    build_history(
+        [nodes, &mid, &end],
+        mesh,
+        &Default::default(),
+        Some(view),
+        None,
+        scale,
+    )
+}
+pub(super) fn trial(
+    nodes: &[Point],
+    euler: &[Point],
+    mesh: Mesh,
+    scale: f64,
+    child: Option<&History>,
+    ghosts: &super::ghost::Ghosts,
+) -> Option<History> {
     let mid: Vec<_> = nodes
         .iter()
         .zip(euler)
@@ -210,8 +283,5 @@ pub(super) fn predict(
         })
         .collect();
 
-    let first = build_history([nodes, &mid, euler], n, None, scale)?;
-    let mid = points(&first.get(Time::Mid), start, scale)?;
-    let end = points(&first.get(Time::Full), start, scale)?;
-    Some(build_history([nodes, &mid, &end], n, Some(&first), scale)?.get(Time::Full))
+    build_history([nodes, &mid, euler], mesh, ghosts, None, child, scale)
 }

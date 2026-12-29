@@ -1,6 +1,6 @@
 // =============================================================================
 // geometry.rs
-// periodic indexing and ideal RMHD tangent map at fixed grid orientation.
+// ideal RMHD tangent map at fixed grid orientation.
 // usage: evaluate a cell from its two staggered means.
 // =============================================================================
 use super::{EOS, valid};
@@ -13,7 +13,7 @@ use symbi_hydro::{
     state::Cons,
 };
 
-// cell positions use x-fastest periodic storage. the primitive and conserved
+// cell positions use x-fastest storage. the primitive and conserved
 // vectors share the order density, thermodynamic slot and three velocities
 // or momenta. the primitive tail is B_x, B_y, B_z. the evolved cell tail
 // is B_z with the two staggered low-face values stored separately.
@@ -21,35 +21,6 @@ pub(super) type Pair = [f64; 2];
 pub(super) type Q = [f64; 8];
 pub(super) type U = [f64; 6];
 type V = [f64; 3];
-
-pub(super) fn cell(ii: usize, n: usize) -> [isize; 2] {
-    [(ii % n) as isize, ((ii / n) % n) as isize]
-}
-pub(super) fn neighbor(ii: usize, dd: usize, jump: isize, n: usize) -> usize {
-    let x = cell(ii, n);
-    let jj = (x[dd] + jump).rem_euclid(n as isize) as usize;
-    if dd == 0 {
-        ii / n % n * n + jj
-    } else {
-        jj * n + ii % n
-    }
-}
-pub(super) fn above(ii: usize, dd: usize, n: usize) -> usize {
-    neighbor(ii, dd, 1, n)
-}
-pub(super) fn at_edge(ii: usize, n: usize) -> [usize; 4] {
-    let count = n * n;
-    [
-        ii,
-        neighbor(ii, 1, -1, n),
-        ii + count,
-        neighbor(ii, 0, -1, n) + count,
-    ]
-}
-pub(super) fn adj(ii: usize, n: usize) -> [usize; 4] {
-    let l = neighbor(ii, 0, -1, n);
-    [ii, l, neighbor(ii, 1, -1, n), neighbor(l, 1, -1, n)]
-}
 
 pub(super) fn recover([d, e, x, y, z, bz]: U, b: Pair) -> Option<Q> {
     let u = MhdCons::new(
