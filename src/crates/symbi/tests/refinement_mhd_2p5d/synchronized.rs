@@ -13,8 +13,8 @@ use symbi_algebra::Domain;
 use symbi_discretize::constrained_transport::{Axis, Face, Induction};
 use symbi_sim::driver::{StageStorage, StepPlan, advance_state_clock};
 use symbi_sim::stage::{
-    MadeApart, StageOutcome, fold_stage_before_update, fold_stage_from_correction,
-    fold_stage_through_mark_from,
+    FluxAhead, HookPoint, MadeApart, StageArgs, StageOutcome, fold_stage_before_update,
+    fold_stage_from_correction, fold_stage_through_mark_from,
 };
 use symbi_sim::substrate_seam::KernelSet;
 
@@ -29,6 +29,9 @@ type Store = FieldStore<2, 3, HostMemory, f64>;
 mod contact;
 #[path = "multirate.rs"]
 mod multirate;
+
+#[path = "correction.rs"]
+mod correction;
 
 type Exchange = fn(&Store, &Store, &Domain<2>);
 
@@ -93,7 +96,29 @@ fn try_stages(
     dt: f64,
     schedule: Schedule,
     exchange: Exchange,
-    mut supply: impl FnMut(&Rel, usize) -> Option<symbi_sim::stage::FluxAhead>,
+    mut supply: impl FnMut(&Rel, usize) -> Option<FluxAhead>,
+) -> Result<f64, Marked> {
+    let affine = matches!(schedule, Schedule::AffineRk3 | Schedule::IntegratedRk3(_));
+    march_stages(hier, dt, schedule, |hier, args| {
+        let marks = candidate(
+            hier,
+            args,
+            affine,
+            exchange,
+            supply(hier, args.stage),
+            None,
+            |_, _, _| {},
+        );
+        require_clean(marks, args.stage)
+    })
+}
+
+/// publish only after the shared update has passed both recovery scans.
+fn march_stages(
+    hier: &mut Rel,
+    dt: f64,
+    schedule: Schedule,
+    mut update: impl FnMut(&Rel, StageArgs) -> Result<(), Marked>,
 ) -> Result<f64, Marked> {
     let scheme = hier.levels[0].state.timestepping;
     let plan = StepPlan::new(scheme.stages(), StageStorage::ReuseStepEntry);
@@ -115,66 +140,16 @@ fn try_stages(
                 _ => unreachable!(),
             }
         }
-        let mut parent_flux = supply(hier, args.stage);
+        update(hier, args)?;
         let grids = &hier.levels;
-        let stores = grids
-            .iter()
-            .map(|grid| &grid.state.store)
-            .collect::<Vec<_>>();
-        let due: Vec<_> = grids
-            .iter()
-            .map(|grid| {
-                fold_stage_before_update(
-                    &grid.state,
-                    &grid.kernels,
-                    args,
-                    parent_flux.take(),
-                    &mut |_| {},
-                )
-            })
-            .collect();
-        let coverage = grids[0].coverage.as_ref().unwrap();
-        if matches!(schedule, Schedule::AffineRk3 | Schedule::IntegratedRk3(_)) {
-            for store in &stores {
-                require_one_sided(store);
-            }
-        }
-        exchange(stores[0], stores[1], coverage);
-        for (level, (grid, update)) in grids.iter().zip(due).enumerate() {
-            let after = if matches!(schedule, Schedule::AffineRk3 | Schedule::IntegratedRk3(_))
-                && args.stage == 2
-            {
-                // separate the forward Euler update from the final blend.
-                // the CT curl consumes the original stage weights.
-                assert_eq!((args.a0, args.ac), (1.0 / 3.0, 2.0 / 3.0));
-                let mut euler = args;
-                euler.a0 = 0.0;
-                euler.ac = 1.0;
-                let after = update.apply(&grid.state, &grid.kernels, euler);
-                blend::finish(&grid.state);
-                after
-            } else {
-                update.apply(&grid.state, &grid.kernels, args)
-            };
-            let marked = fold_stage_through_mark_from(
-                &grid.state,
-                &grid.kernels,
-                args,
-                MadeApart::Update(after),
-                &mut |_| {},
-            );
-            if marked != 0 {
-                return Err(Marked {
-                    level,
-                    stage: args.stage,
-                    cells: marked,
-                });
-            }
+        for grid in grids {
             assert_eq!(
                 fold_stage_from_correction(&grid.state, &grid.kernels, args, false, &mut |_| {}),
                 StageOutcome::Accepted
             );
         }
+        let stores = [&grids[0].state.store, &grids[1].state.store];
+        let coverage = grids[0].coverage.as_ref().unwrap();
         check_curl(stores[0], stores[1], coverage);
         hier.sync_fine_to_coarse(0);
         hier.prolong_cf(1, 1.0);
@@ -192,6 +167,81 @@ fn try_stages(
         }
     }
     Ok(largest)
+}
+
+fn require_clean(marks: [u64; 2], stage: usize) -> Result<(), Marked> {
+    for (level, cells) in marks.into_iter().enumerate() {
+        if cells != 0 {
+            return Err(Marked {
+                level,
+                stage,
+                cells,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// both candidates consume shared transport before either level closes the stage.
+fn candidate(
+    hier: &Rel,
+    args: StageArgs,
+    affine: bool,
+    exchange: Exchange,
+    mut parent_flux: Option<FluxAhead>,
+    low: Option<&[Kernels; 2]>,
+    mut hook: impl FnMut(HookPoint, usize, &Store),
+) -> [u64; 2] {
+    let grids = &hier.levels;
+    let stores = grids
+        .iter()
+        .map(|grid| &grid.state.store)
+        .collect::<Vec<_>>();
+    let due: Vec<_> = grids
+        .iter()
+        .enumerate()
+        .map(|(level, grid)| {
+            let kernels = low.map_or(&grid.kernels, |first| &first[level]);
+            fold_stage_before_update(
+                &grid.state,
+                kernels,
+                args,
+                parent_flux.take(),
+                &mut |point| hook(point, level, &grid.state),
+            )
+        })
+        .collect();
+    let coverage = grids[0].coverage.as_ref().unwrap();
+    if affine {
+        for store in &stores {
+            require_one_sided(store);
+        }
+    }
+    exchange(stores[0], stores[1], coverage);
+    let mut marks = [0; 2];
+    for (level, (grid, update)) in grids.iter().zip(due).enumerate() {
+        let after = if affine && args.stage == 2 {
+            // separate the forward Euler update from the final blend.
+            // the CT curl consumes the original stage weights.
+            assert_eq!((args.a0, args.ac), (1.0 / 3.0, 2.0 / 3.0));
+            let mut euler = args;
+            euler.a0 = 0.0;
+            euler.ac = 1.0;
+            let after = update.apply(&grid.state, &grid.kernels, euler);
+            blend::finish(&grid.state);
+            after
+        } else {
+            update.apply(&grid.state, &grid.kernels, args)
+        };
+        marks[level] = fold_stage_through_mark_from(
+            &grid.state,
+            &grid.kernels,
+            args,
+            MadeApart::Update(after),
+            &mut |point| hook(point, level, &grid.state),
+        );
+    }
+    marks
 }
 
 fn verify_shared_fluxes(coarse: &Store, fine: &Store, cov: &Domain<2>) {

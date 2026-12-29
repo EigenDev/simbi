@@ -12,34 +12,41 @@ use super::*;
 use symbi_hydro::c2p_result::ErrorCode;
 
 // at this spacing the shear moves one quarter cell per parent interval.
-const H: f64 = 1. / 48.;
+pub(in super::super) const H: f64 = 1. / 48.;
 const COLUMN: isize = 30;
 const SCHEDULE: Schedule = Schedule::IntegratedRk3(PpmIntegral::Events);
 
 fn shear(b: f64) -> Rel {
+    let hier = strip(b, 26);
+    assert!(hier.levels[0].coverage.as_ref().unwrap().spaces[0].hi <= 26);
+    hier
+}
+
+pub(in super::super) fn strip(b: f64, start: isize) -> Rel {
+    pressure_strip(b, start, 5e-8)
+}
+pub(in super::super) fn pressure_strip(b: f64, start: isize, pressure: f64) -> Rel {
     let hier = periodic_seed(
         Solver::Hlle,
         CtMethod::Contact,
         Timestepping::Rk3,
         2.,
         1.,
-        5e-8,
-        |[x, _]| {
+        pressure,
+        move |[x, _]| {
             let column = ((x + 0.5) * N as f64).floor() as isize;
-            let vz = match column {
-                26 => -0.03,
-                27 => 0.04,
-                28 => 0.02,
-                29 | 30 => 0.01,
+            let vz = match column - start {
+                0 => -0.03,
+                1 => 0.04,
+                2 => 0.02,
+                3 | 4 => 0.01,
                 _ => 0.,
             };
             [0.375, 0.25, vz]
         },
         move |_| [b, 2. * b, b],
     );
-    let root = &hier.levels[0];
     assert_eq!(N, 32);
-    assert!(root.coverage.as_ref().unwrap().spaces[0].hi <= 26);
     for (ll, grid) in hier.levels.iter().enumerate() {
         assert!(H / (1 << ll) as f64 <= grid.kernels.cfl(&grid.state));
         assert_eq!(grid.kernels.recovery_status(&grid.state), 0);
@@ -50,7 +57,7 @@ fn shear(b: f64) -> Rel {
 // for any subluminal test velocity v, the fluid energy exceeds
 // D sqrt(1-v^2) + v.S_fluid. completing the square in the electric field
 // gives the magnetic lower bound below. choose v = S / sqrt(D^2 + S^2).
-fn slack(store: &Store, cell: [isize; 2]) -> f64 {
+pub(in super::super) fn slack(store: &Store, cell: [isize; 2]) -> f64 {
     let u = &store.fields.cons;
     let d = *u.den.at(cell);
     let e = d + u.nrg_field().unwrap().at(cell);

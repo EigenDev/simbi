@@ -13,12 +13,12 @@ use super::*;
 use symbi_sim::stage::{FluxAhead, fold_fluxes_ahead};
 
 #[path = "shear.rs"]
-mod shear;
+pub(super) mod shear;
 
-type ScalarField = Field<f64, 2, HostMemory>;
-type Values = Vec<Vec<f64>>;
+pub(super) type ScalarField = Field<f64, 2, HostMemory>;
+pub(super) type Values = Vec<Vec<f64>>;
 
-fn conserved_and_magnetic(store: &Store) -> Vec<&ScalarField> {
+pub(super) fn conserved_and_magnetic(store: &Store) -> Vec<&ScalarField> {
     let m = store.fields.mhd.as_ref().unwrap();
     let mut fields = store.fields.cons.exchange_fields();
     fields.extend(m.bcell.b.iter());
@@ -26,7 +26,7 @@ fn conserved_and_magnetic(store: &Store) -> Vec<&ScalarField> {
     fields
 }
 
-fn face_fields(store: &Store, dd: usize) -> Vec<&ScalarField> {
+pub(super) fn face_fields(store: &Store, dd: usize) -> Vec<&ScalarField> {
     let m = store.fields.mhd.as_ref().unwrap();
     let p = m.poynting.as_ref().unwrap();
     let mut fields = store.fields.flux[dd].exchange_fields();
@@ -37,14 +37,14 @@ fn face_fields(store: &Store, dd: usize) -> Vec<&ScalarField> {
     fields
 }
 
-fn read(fields: &[&ScalarField]) -> Values {
+pub(super) fn read(fields: &[&ScalarField]) -> Values {
     fields
         .iter()
         .map(|field| field.download().unwrap())
         .collect()
 }
 
-fn write(fields: &[&ScalarField], data: &Values) {
+pub(super) fn write(fields: &[&ScalarField], data: &Values) {
     assert_eq!(fields.len(), data.len());
     for (field, values) in fields.iter().zip(data) {
         field.upload(values).unwrap();
