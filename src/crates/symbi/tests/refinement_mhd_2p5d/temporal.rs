@@ -10,11 +10,20 @@
 
 use super::*;
 
+#[path = "synchronized.rs"]
+mod synchronized;
+
+#[derive(Clone, Copy, Debug)]
+enum Schedule {
+    Subcycled(ProlongOrder),
+    Synchronized(ProlongOrder),
+}
+
 const END: f64 = 1.0 / 128.0;
 
-fn energy_bands(scheme: Timestepping, steps: usize) -> [Vec<f64>; 2] {
-    // piecewise constant reconstruction and a one-sided fan keep the
-    // spatial stencil smooth even when characteristic speed bounds cross.
+fn energy_bands(scheme: Timestepping, steps: usize, schedule: Schedule) -> [Vec<f64>; 2] {
+    // zero reconstruction slopes and one-sided fans isolate the
+    // ghost transfer from the slope limiter in the face solver.
     let k = std::f64::consts::TAU;
     let mut hier = periodic_hierarchy(Solver::Hlle, CtMethod::Contact, scheme, 0.0, |[x, y]| {
         [
@@ -23,10 +32,35 @@ fn energy_bands(scheme: Timestepping, steps: usize) -> [Vec<f64>; 2] {
             0.0,
         ]
     });
+    // use the identical PPM seed in all runs. only the transfer to
+    // the ghost cells of the advancing fine grid varies.
+    let (Schedule::Subcycled(order) | Schedule::Synchronized(order)) = schedule;
+    if order != hier.prolong_order {
+        hier.prolong_order = order;
+        hier.prolong_cf(1, 1.0);
+        hier.fill_physical_ghosts(1);
+    }
     let initial = totals(&hier);
     let dt = END / steps as f64;
+    let test_switch = matches!(schedule, Schedule::Synchronized(ProlongOrder::Ppm))
+        && scheme == Timestepping::Rk3;
+    let mut nonlinearity = 0.0_f64;
     for ii in 1..=steps {
-        hier.step_root_with_dt(dt);
+        let fine_steps = match schedule {
+            Schedule::Subcycled(_) => {
+                hier.step_root_with_dt(dt);
+                2 * ii
+            }
+            Schedule::Synchronized(_) => {
+                synchronized::step(&mut hier, dt);
+                if test_switch {
+                    nonlinearity = nonlinearity.max(midpoint_residual(&hier));
+                }
+                ii
+            }
+        };
+        assert_eq!(hier.levels[0].state.iteration, ii as u64);
+        assert_eq!(hier.levels[1].state.iteration, fine_steps as u64);
         for grid in &hier.levels {
             let state = &grid.state;
             assert_eq!(state.time, ii as f64 * dt);
@@ -48,6 +82,11 @@ fn energy_bands(scheme: Timestepping, steps: usize) -> [Vec<f64>; 2] {
                 "{scheme:?} step {ii} slot {slot}: {start} -> {end}"
             );
         }
+    }
+    if test_switch {
+        // the primitives are order one. one affine branch reproduces
+        // midpoints to roundoff (below 1e-14 on the first step).
+        assert!(nonlinearity > 1e-12, "PPM stayed affine: {nonlinearity}");
     }
     let fine = &hier.levels[1].state;
     assert_eq!(fine.time, END);
@@ -74,40 +113,125 @@ fn energy_bands(scheme: Timestepping, steps: usize) -> [Vec<f64>; 2] {
     bands
 }
 
+/// differences between successive halvings in the interface and bulk bands.
+fn differences(scheme: Timestepping, schedule: Schedule, steps: &[usize]) -> [Vec<f64>; 2] {
+    let runs: Vec<_> = steps
+        .iter()
+        .map(|&nn| energy_bands(scheme, nn, schedule))
+        .collect();
+    std::array::from_fn(|band| {
+        let errors: Vec<_> = runs
+            .windows(2)
+            .map(|pair| {
+                let coarse = &pair[0][band];
+                let fine = &pair[1][band];
+                coarse
+                    .iter()
+                    .zip(fine)
+                    .map(|(a, b)| (a - b).abs())
+                    .sum::<f64>()
+                    / coarse.len() as f64
+            })
+            .collect();
+        assert_eq!(errors.len(), steps.len() - 1);
+        assert!(errors.iter().all(|d| d.is_finite() && *d > 0.0));
+        println!("{schedule:?} {scheme:?} band {band}: {errors:?}");
+        errors
+    })
+}
+
+fn check_order(errors: &[f64], order: f64) {
+    assert!(errors.len() >= 4);
+    // allow a tenth of an order for finite-step effects.
+    for pair in errors.windows(2) {
+        let observed = (pair[0] / pair[1]).log2();
+        assert!(
+            observed > order - 0.1,
+            "expected {order}, observed {observed}, {errors:?}"
+        );
+    }
+}
+
+const STEPS: [usize; 5] = [2, 4, 8, 16, 32];
+const SCHEMES: [(Timestepping, f64); 3] = [
+    (Timestepping::Euler, 1.0),
+    (Timestepping::Rk2, 2.0),
+    (Timestepping::Rk3, 3.0),
+];
+
 #[test]
 fn subcycled_energy_converges_in_the_bulk_and_at_the_interface() {
-    for (scheme, bulk_order) in [
-        (Timestepping::Euler, 1.0),
-        (Timestepping::Rk2, 2.0),
-        (Timestepping::Rk3, 3.0),
-    ] {
-        let runs = [2, 4, 8, 16, 32].map(|steps| energy_bands(scheme, steps));
-        // the provisional parent feeds fine ghosts ahead of reflux.
-        // the outer two layers can carry a first-order time residual.
-        for (band, order) in [1.0, bulk_order].into_iter().enumerate() {
-            let differences: Vec<_> = runs
-                .windows(2)
-                .map(|pair| {
-                    let coarse = &pair[0][band];
-                    let fine = &pair[1][band];
-                    coarse
-                        .iter()
-                        .zip(fine)
-                        .map(|(a, b)| (a - b).abs())
-                        .sum::<f64>()
-                        / coarse.len() as f64
-                })
-                .collect();
-            assert!(differences.iter().all(|d| d.is_finite() && *d > 0.0));
-            // allow a tenth of an order for finite-step effects. the
-            // largest observed shortfall on this ladder was 0.010.
-            for pair in differences.windows(2) {
-                let observed = (pair[0] / pair[1]).log2();
-                assert!(
-                    observed > order - 0.1,
-                    "{scheme:?} band {band}: {observed}, {differences:?}"
-                );
-            }
+    for transfer in [ProlongOrder::Ppm, ProlongOrder::Pcm, ProlongOrder::Plm] {
+        for (scheme, order) in SCHEMES {
+            let [boundary, bulk] = differences(scheme, Schedule::Subcycled(transfer), &STEPS);
+            // the provisional parent feeds fine ghosts ahead of reflux.
+            // the outer two layers can carry a first-order time residual.
+            check_order(&boundary, 1.0);
+            check_order(&bulk, order);
         }
     }
+}
+
+#[test]
+fn synchronized_energy_keeps_the_time_order_with_constant_and_linear_ghosts() {
+    for transfer in [ProlongOrder::Pcm, ProlongOrder::Plm] {
+        for (scheme, order) in SCHEMES {
+            let [boundary, bulk] = differences(scheme, Schedule::Synchronized(transfer), &STEPS);
+            check_order(&boundary, order);
+            check_order(&bulk, order);
+        }
+    }
+}
+
+#[test]
+fn synchronized_ppm_crosses_limiter_branches_at_the_fine_boundary() {
+    let schedule = Schedule::Synchronized(ProlongOrder::Ppm);
+    let [first, bulk] = differences(Timestepping::Euler, schedule, &STEPS);
+    check_order(&first, 1.0);
+    check_order(&bulk, 1.0);
+    let [second, bulk] = differences(Timestepping::Rk2, schedule, &[2, 4, 8, 16, 32, 64]);
+    check_order(&second, 2.0);
+    check_order(&bulk, 2.0);
+    let [third, bulk] = differences(Timestepping::Rk3, schedule, &STEPS);
+    check_order(&bulk, 3.0);
+
+    // the piecewise linear PPM map switches branches in the incoming
+    // stencil. a kink in the rate can contribute a local O(dt^2) error.
+    // here RK3 boundary orders are 2.74, 2.68 and 2.42. compare every
+    // halving with RK2 using twice as many steps on this same stencil.
+    for (ii, &error) in third.iter().enumerate() {
+        assert!(error < second[ii + 1], "RK3 {third:?}, RK2 {second:?}");
+    }
+}
+
+/// sample incoming ghosts along the line between the step's two parent
+/// snapshots. restore the physical fill after the endpoint sample.
+fn midpoint_residual(hier: &Rel) -> f64 {
+    let fine = &hier.levels[1].state;
+    let sample = |alpha| {
+        hier.prolong_cf(1, alpha);
+        let mut values = Vec::new();
+        for field in fine.fields.prim.exchange_fields() {
+            for dd in 0..2 {
+                for mut cell in fine.geom.interior.iter() {
+                    if cell[dd] == fine.geom.interior.spaces[dd].lo {
+                        cell[dd] -= 1;
+                        values.push(*field.at(cell));
+                    }
+                }
+            }
+        }
+        values
+    };
+    let [old, half, new] = [0.0, 0.5, 1.0].map(sample);
+    hier.fill_physical_ghosts(1);
+    old.into_iter()
+        .zip(half)
+        .zip(new)
+        .map(|((a, b), c)| {
+            let diff = (b - 0.5 * (a + c)).abs();
+            assert!(diff.is_finite());
+            diff
+        })
+        .fold(0.0, f64::max)
 }

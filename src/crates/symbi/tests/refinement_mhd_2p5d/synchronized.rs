@@ -1,0 +1,238 @@
+// =============================================================================
+// synchronized.rs
+//
+// common-step reference for two periodic Cartesian RMHD levels. both levels
+// consume shared interface fluxes and corner fields at every explicit stage.
+//
+// usage:
+//   cargo test -p symbi --test refinement_mhd_2p5d synchronized
+// =============================================================================
+
+use super::*;
+use symbi_algebra::Domain;
+use symbi_discretize::constrained_transport::{Axis, Face, Induction};
+use symbi_sim::driver::{StageStorage, StepPlan, advance_state_clock};
+use symbi_sim::stage::{
+    MadeApart, StageOutcome, fold_stage_before_update, fold_stage_from_correction,
+    fold_stage_through_mark_from,
+};
+use symbi_sim::substrate_seam::KernelSet;
+
+type Store = FieldStore<2, 3, HostMemory, f64>;
+
+/// both grids hold the same stage time. restriction supplies the covered
+/// parent values before prolongation supplies the next fine stencil.
+pub(super) fn step(hier: &mut Rel, dt: f64) {
+    let scheme = hier.levels[0].state.timestepping;
+    let plan = StepPlan::new(scheme.stages(), StageStorage::ReuseStepEntry);
+    let before = totals(hier);
+    assert_eq!(hier.levels.len(), 2);
+    for ll in 0..2 {
+        assert_eq!(hier.levels[ll].state.timestepping, scheme);
+        hier.level_step_begin(ll, dt);
+    }
+    for stage in plan.stages(dt) {
+        let args = stage.args;
+        let grids = &hier.levels;
+        let stores = grids
+            .iter()
+            .map(|grid| &grid.state.store)
+            .collect::<Vec<_>>();
+        let due: Vec<_> = grids
+            .iter()
+            .map(|grid| {
+                fold_stage_before_update(&grid.state, &grid.kernels, args, None, &mut |_| {})
+            })
+            .collect();
+        let coverage = grids[0].coverage.as_ref().unwrap();
+        checked_exchange(stores[0], stores[1], coverage);
+        for (grid, update) in grids.iter().zip(due) {
+            let after = update.apply(&grid.state, &grid.kernels, args);
+            let marked = fold_stage_through_mark_from(
+                &grid.state,
+                &grid.kernels,
+                args,
+                MadeApart::Update(after),
+                &mut |_| {},
+            );
+            assert_eq!(marked, 0, "the smooth reference requires clean stages");
+            assert_eq!(
+                fold_stage_from_correction(&grid.state, &grid.kernels, args, false, &mut |_| {}),
+                StageOutcome::Accepted
+            );
+        }
+        check_curl(stores[0], stores[1], coverage);
+        hier.sync_fine_to_coarse(0);
+        hier.prolong_cf(1, 1.0);
+        hier.fill_physical_ghosts(1);
+        for grid in grids {
+            assert_eq!(grid.kernels.recovery_status(&grid.state), 0);
+            assert!(max_div_b(&grid.state) < 1e-12);
+        }
+        for (slot, (start, end)) in before.into_iter().zip(totals(hier)).enumerate() {
+            assert!(
+                (end - start).abs() < 1e-12,
+                "{scheme:?} stage {:?} slot {slot}: {start} -> {end}",
+                args.stage
+            );
+        }
+    }
+    for grid in &mut hier.levels {
+        advance_state_clock(&mut grid.state, dt);
+    }
+}
+
+/// a Cartesian interface face covers two fine faces along its tangent.
+fn interface(
+    cov: &Domain<2>,
+    dd: usize,
+    mut visit: impl FnMut([isize; 2], [isize; 2], [isize; 2]),
+) {
+    let tangent = 1 - dd;
+    let normal = &cov.spaces[dd];
+    for side in [normal.lo, normal.hi] {
+        for ii in cov.spaces[tangent].lo..cov.spaces[tangent].hi {
+            let mut face = [side; 2];
+            face[tangent] = ii;
+            let lo = face.map(|v| 2 * v);
+            let mut hi = lo;
+            hi[tangent] += 1;
+            visit(face, lo, hi);
+        }
+    }
+}
+
+/// the composite curl must already have advanced the shared normal faces
+/// consistently when the restriction replaces the parent's covered data.
+fn check_curl(coarse: &Store, fine: &Store, cov: &Domain<2>) {
+    let cm = coarse.fields.mhd.as_ref().unwrap();
+    let fm = fine.fields.mhd.as_ref().unwrap();
+    for dd in 0..2 {
+        interface(cov, dd, |face, lo, hi| {
+            let mean = 0.5 * (fm.bface[dd].at(lo) + fm.bface[dd].at(hi));
+            assert!((cm.bface[dd].at(face) - mean).abs() < 1e-12);
+        });
+    }
+}
+
+fn fluxes(grid: &Store, dd: usize) -> Vec<&Field<f64, 2, HostMemory>> {
+    let mut flux = grid.fields.flux[dd].exchange_fields();
+    flux.push(&grid.fields.mhd.as_ref().unwrap().bflux[dd][2]);
+    flux
+}
+
+/// share each coincident corner before either grid accumulates its EMF
+/// history. faces along the interface take the fine energy transport too.
+fn share_interface(coarse: &Store, fine: &Store, cov: &Domain<2>) {
+    let cm = coarse.fields.mhd.as_ref().unwrap();
+    let fm = fine.fields.mhd.as_ref().unwrap();
+    let mut changed_edge = false;
+    for corner in cov.extend(0, 0, 1).extend(1, 0, 1).iter() {
+        if (0..2).any(|dd| [cov.spaces[dd].lo, cov.spaces[dd].hi].contains(&corner[dd])) {
+            let emf = *fm.efield[0].at(corner.map(|v| 2 * v));
+            changed_edge |= emf != *cm.efield[0].at(corner);
+            cm.efield[0].set(corner, emf);
+            if let Some(p) = &cm.poynting {
+                p.efield_own[0].set(corner, emf);
+            }
+        }
+    }
+    assert!(
+        changed_edge,
+        "identical edge fields would hide the EMF exchange"
+    );
+    if cm.poynting.is_some() {
+        rebuild_energy(coarse);
+    }
+    for dd in 0..2 {
+        let parent = fluxes(coarse, dd);
+        let child = fluxes(fine, dd);
+        assert_eq!((parent.len(), child.len()), (6, 6));
+        let mut changed = [false; 6];
+        interface(cov, dd, |face, lo, hi| {
+            for (ii, (c, f)) in parent.iter().zip(&child).enumerate() {
+                let mean = 0.5 * (f.at(lo) + f.at(hi));
+                changed[ii] |= mean != *c.at(face);
+                c.set(face, mean);
+            }
+        });
+        assert!(
+            changed.into_iter().all(|v| v),
+            "unexercised flux on axis {dd}: {changed:?}"
+        );
+    }
+}
+
+/// a shared corner also affects energy on coarse faces pointing away
+/// from the patch. recompute from the saved fan using the traced face law.
+fn rebuild_energy(coarse: &Store) {
+    let m = coarse.fields.mhd.as_ref().unwrap();
+    let p = m.poynting.as_ref().unwrap();
+    for normal in [Axis::X, Axis::Y] {
+        let dd = normal.index();
+        let face = Face { normal, at: [0; 3] };
+        let energy = coarse.fields.flux[dd].nrg_field().unwrap();
+        for cell in coarse.geom.interior.extend(dd, 0, 1).iter() {
+            let value = face.compatible_energy_flux(
+                2,
+                *p.face_nrg[dd].at(cell),
+                |edge| {
+                    *m.efield[0].at([cell[0] + edge.at[0] as isize, cell[1] + edge.at[1] as isize])
+                },
+                |axis| Induction {
+                    flux: *m.bflux[dd][axis.index()].at(cell),
+                    resolved: *p.face_mag[dd][axis.index()].at(cell),
+                },
+            );
+            energy.set(cell, value);
+        }
+    }
+}
+
+/// the two exterior faces ending at the low corner each see one new
+/// endpoint. their energy changes by opposite orientations of B* dE / 2.
+fn checked_exchange(coarse: &Store, fine: &Store, cov: &Domain<2>) {
+    let m = coarse.fields.mhd.as_ref().unwrap();
+    let corner = cov.spaces.each_ref().map(|s| s.lo);
+    let new = *fine.fields.mhd.as_ref().unwrap().efield[0].at(corner.map(|v| 2 * v));
+    let delta = new - *m.efield[0].at(corner);
+    let faces = [0, 1].map(|dd| {
+        let mut face = corner;
+        face[1 - dd] -= 1;
+        face
+    });
+    let energy = |dd: usize| *coarse.fields.flux[dd].nrg_field().unwrap().at(faces[dd]);
+    let before = [0, 1].map(energy);
+    share_interface(coarse, fine, cov);
+    if let Some(p) = &m.poynting {
+        assert_eq!(*p.efield_own[0].at(corner), new);
+        for (dd, sign) in [-1.0, 1.0].into_iter().enumerate() {
+            let change = sign * 0.5 * delta * p.face_mag[dd][1 - dd].at(faces[dd]);
+            assert!(change.abs() > 1e-12);
+            assert!((energy(dd) - before[dd] - change).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn synchronized_rk3_preserves_the_composite_balance_for_both_edge_methods() {
+    for (solver, method) in [
+        (Solver::Hlle, CtMethod::Contact),
+        (Solver::Hlld, CtMethod::Uct),
+    ] {
+        let mut hier = relativistic(solver, method);
+        for _ in 0..2 {
+            step(&mut hier, DT);
+        }
+        let [parent, child] = &hier.levels[..] else {
+            unreachable!()
+        };
+        assert_eq!((parent.state.time, child.state.time), (2.0 * DT, 2.0 * DT));
+        assert_transfer_invariants(
+            &parent.state,
+            &child.state,
+            parent.coverage.as_ref().unwrap(),
+            "synchronized RK3",
+        );
+    }
+}
