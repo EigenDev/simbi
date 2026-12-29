@@ -261,7 +261,7 @@ where
 /// the first span of a stage whose conserved update is made apart: every phase before the
 /// update, the flux phase's hook and scheduled fault included. `flux` is what
 /// `fold_fluxes_ahead` left for a store fluxed apart, and the span then takes the fluxes as
-/// they stand. the store is then owed its update, which `fold_updates_ahead` makes.
+/// they stand. apply the pending update locally or in a batch.
 pub fn fold_stage_before_update<const D: usize, const DOF: usize, Mem, Sc, K>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
     kernels: &K,
@@ -283,6 +283,25 @@ where
     };
     let _ = fold_span(sim, kernels, args, span, hook, supplied);
     UpdateDue { store: store_id(sim) }
+}
+
+impl UpdateDue {
+    /// apply the pending update on its owning thread once the face fluxes agree.
+    pub fn apply<const D: usize, const DOF: usize, Mem, Sc, K>(
+        self,
+        sim: &FieldStore<D, DOF, Mem, Sc>,
+        kernels: &K,
+        args: StageArgs,
+    ) -> AfterUpdate
+    where
+        Mem: MemoryStorage,
+        Sc: Scalar + OrderedNumeric,
+        K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
+    {
+        assert_eq!(self.store, store_id(sim), "the update belongs to the store that opened the stage");
+        prof("godunov_stage", || kernels.godunov_stage(sim, args.dt, args.a0, args.ac));
+        AfterUpdate { store: self.store }
+    }
 }
 
 /// the conserved update of one stage on every store, one store to a pool thread, after

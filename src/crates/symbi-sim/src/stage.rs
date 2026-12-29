@@ -144,14 +144,14 @@ pub enum StageOutcome {
 }
 
 /// a store folded through every phase before its conserved update (`fold_stage_before_update`):
-/// the update is due on it, once. `fold_updates_ahead` takes it.
+/// `UpdateDue::apply` consumes it locally and `fold_updates_ahead` consumes it in a batch.
 #[must_use = "a store folded up to its update is owed the update"]
 #[derive(Debug)]
 pub struct UpdateDue {
     store: usize,
 }
 
-/// a store whose conserved update was made apart (`fold_updates_ahead`): its stage resumes at
+/// a store whose conserved update was made apart. its stage resumes at
 /// the phase after the update, once. `fold_stage_through_mark_from` or
 /// `fold_stage_before_recovery` takes it.
 #[must_use = "a store updated apart is owed the rest of its stage"]

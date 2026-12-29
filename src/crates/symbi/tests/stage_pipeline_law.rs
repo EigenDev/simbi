@@ -905,26 +905,47 @@ fn a_store_updated_apart_resumes_under_the_audit_its_stage_opened() {
     let _ = fold_stage_from_correction(&*whole_tile, &whole_set, args, false, &mut |_: HookPoint| {});
     assert_ne!(state(&whole_tile), entry, "the stage left the store as it entered; the comparison is empty");
 
-    let (tile, set) = primed();
-    let store: &Store = &tile;
-    let written = || store.workspace.stage_writes.lock().unwrap().clone();
-    let mut points = Vec::new();
-    let due = vec![fold_stage_before_update(store, &set, args, None, &mut |point: HookPoint| points.push(point == HookPoint::AfterFlux))];
-    let early = written();
-    let update = KernelSet::<2, 2, HostMemory, f64>::godunov_apart(&set).expect("the adiabatic set hands its update over");
-    let after = fold_updates_ahead(&[store], &[update], args, due).pop().expect("one store, one resume");
-    let _ = fold_stage_through_mark_from(store, &set, args, MadeApart::Update(after), &mut |point: HookPoint| points.push(point == HookPoint::AfterFlux));
-    let late = written();
-    let _ = fold_stage_from_correction(store, &set, args, false, &mut |_: HookPoint| {});
-    // the hook fired after the flux in the first span and at its later points past the update
-    assert_eq!(points.first(), Some(&true), "the span before the update fired {points:?}");
-    assert!(points.len() > 1 && points[1..].iter().all(|after_flux| !after_flux), "the span past the update fired {points:?}");
-    if cfg!(debug_assertions) {
-        let (early, late) = (early.expect("the audit is armed before the update"), late.expect("the audit is armed past the update"));
-        assert!(!early.is_empty(), "the span before the update wrote no audited buffer; the comparison is empty");
-        assert!(early.is_subset(&late), "the audit past the update lost the writes made before it");
+    for on_owner in [false, true] {
+        let (tile, set) = primed();
+        let store: &Store = &tile;
+        let written = || store.workspace.stage_writes.lock().unwrap().clone();
+        let mut points = Vec::new();
+        let due = fold_stage_before_update(store, &set, args, None, &mut |point: HookPoint| points.push(point == HookPoint::AfterFlux));
+        let early = written();
+        let after = if on_owner {
+            due.apply(store, &set, args)
+        } else {
+            let update = KernelSet::<2, 2, HostMemory, f64>::godunov_apart(&set).expect("the adiabatic set hands its update over");
+            fold_updates_ahead(&[store], &[update], args, vec![due]).pop().expect("one store, one resume")
+        };
+        let _ = fold_stage_through_mark_from(store, &set, args, MadeApart::Update(after), &mut |point: HookPoint| points.push(point == HookPoint::AfterFlux));
+        let late = written();
+        let _ = fold_stage_from_correction(store, &set, args, false, &mut |_: HookPoint| {});
+        // the hook fired after the flux in the first span and at its later points past the update
+        assert_eq!(points.first(), Some(&true), "the span before the update fired {points:?}");
+        assert!(points.len() > 1 && points[1..].iter().all(|after_flux| !after_flux), "the span past the update fired {points:?}");
+        if cfg!(debug_assertions) {
+            let (early, late) = (early.expect("the audit is armed before the update"), late.expect("the audit is armed past the update"));
+            assert!(!early.is_empty(), "the span before the update wrote no audited buffer; the comparison is empty");
+            assert!(early.is_subset(&late), "the audit past the update lost the writes made before it");
+        }
+        assert_eq!(state(store), state(&whole_tile), "the store updated apart ends on other bits than the stage folded in one span");
     }
-    assert_eq!(state(store), state(&whole_tile), "the store updated apart ends on other bits than the stage folded in one span");
+}
+
+#[test]
+#[should_panic(expected = "the update belongs to the store that opened the stage")]
+fn a_pending_update_refuses_another_store() {
+    use symbi::regimes::substrate_newton::AdiabaticSubstrateKernelSet;
+    use symbi_sim::stage::{StageArgs, fold_stage_before_update};
+    let tile = flow_tile(1);
+    let other = flow_tile(2);
+    let set = AdiabaticSubstrateKernelSet::<HostMemory, f64, 2>::new(GAMMA, 0.4, &tile.geom.allocated);
+    set.c2p(&tile);
+    set.ghost_fill(&tile);
+    let args = StageArgs::equilibrium_probe(5.0e-4);
+    let due = fold_stage_before_update(&tile, &set, args, None, &mut |_| {});
+    let _ = due.apply(&other, &set, args);
 }
 
 /// two of three stores each carry a conserved energy their recovery refuses: written by the

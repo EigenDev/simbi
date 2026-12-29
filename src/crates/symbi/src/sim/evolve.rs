@@ -12,8 +12,11 @@
 //   evolve(&mut sim, &kernels, t_final)?;
 // =============================================================================
 
+mod coupled;
+pub use coupled::{CoupledRk3, PredictionCounts};
+
 mod attempt;
-use attempt::step;
+use attempt::{Ordinary, Stages, step};
 
 mod diagnostics;
 pub(crate) use diagnostics::c2p_status;
@@ -95,7 +98,13 @@ pub fn step_once<R, const D: usize, const DOF: usize, M, E, S, Mem>(
     // the per-step driver opens no projection-ledger scope; its callers advance
     // the clock and own the step boundary, so a projection here books nothing.
     let (guard, time) = (sim.retry_guard, sim.time);
-    let mut attempt = GridAttempt { sim, kernels, restorable: false, freezes: None };
+    let mut attempt = GridAttempt {
+        sim,
+        kernels,
+        restorable: false,
+        freezes: None,
+        stage: &mut Ordinary,
+    };
     if let Err(halt) = take_local_step(&mut attempt, &guard, dt, time) {
         panic!("{}", halt.detail());
     }
@@ -103,7 +112,7 @@ pub fn step_once<R, const D: usize, const DOF: usize, M, E, S, Mem>(
 
 /// the attempts of one standalone single-grid step: the retry snapshot when the step can end in
 /// a restore, the stage sequence, and the restore of the fields, clock and tracer transport
-struct GridAttempt<'s, 'k, R, const D: usize, const DOF: usize, M, E, S, Mem, K>
+struct GridAttempt<'s, 'k, R, const D: usize, const DOF: usize, M, E, S, Mem, K, F>
 where
     R: Regime<f64, D>,
     M: Metric<f64, D> + Copy,
@@ -111,14 +120,16 @@ where
     S: ExecutionSpace,
     Mem: MemoryStorage,
     K: KernelSet<D, DOF, Mem, f64>,
+    F: Stages<D, DOF, Mem, K>,
 {
     sim: &'s mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
     kernels: &'k K,
+    stage: &'s mut F,
     restorable: bool,
     freezes: Option<&'s mut StageFreezes>,
 }
 
-impl<R, const D: usize, const DOF: usize, M, E, S, Mem, K> RootAttempt for GridAttempt<'_, '_, R, D, DOF, M, E, S, Mem, K>
+impl<R, const D: usize, const DOF: usize, M, E, S, Mem, K, F> RootAttempt for GridAttempt<'_, '_, R, D, DOF, M, E, S, Mem, K, F>
 where
     R: Regime<f64, D>,
     M: Metric<f64, D> + Copy,
@@ -126,6 +137,7 @@ where
     S: ExecutionSpace,
     Mem: MemoryStorage,
     K: KernelSet<D, DOF, Mem, f64>,
+    F: Stages<D, DOF, Mem, K>,
 {
     type Error = std::convert::Infallible;
 
@@ -146,7 +158,7 @@ where
     }
 
     fn run(&mut self, _dt: f64) -> Result<bool, Self::Error> {
-        Ok(!step(self.sim, self.kernels, self.freezes.as_deref_mut()))
+        Ok(!step(self.sim, self.kernels, self.freezes.as_deref_mut(), self.stage))
     }
 
     fn evidence(&mut self, rejections: u32) -> Vec<String> {
@@ -190,7 +202,10 @@ where
     S: ExecutionSpace,
     Mem: MemoryStorage + Sync,
 {
-    march(sim, kernels, t_final, interval, callback, None::<Recording<'_, NoDepletion>>)
+    march(
+        sim, kernels, t_final, interval, callback,
+        None::<Recording<'_, NoDepletion>>, &mut Ordinary,
+    )
 }
 
 /// book each accepted step and its depletion conditions using the ordinary CFL step.
@@ -243,16 +258,17 @@ where
     }
     let _guards = symbi_sim::guard_ledger::open_scope();
     let recording = Recording { record, drains, policy, taken: 0, freezes: StageFreezes::default() };
-    march(sim, kernels, t_final, u64::MAX, |_| {}, Some(recording))
+    march(sim, kernels, t_final, u64::MAX, |_| {}, Some(recording), &mut Ordinary)
 }
 
-fn march<R, const D: usize, const DOF: usize, M, E, S, Mem, P>(
+fn march<R, const D: usize, const DOF: usize, M, E, S, Mem, P, K>(
     sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
-    kernels: &impl KernelSet<D, DOF, Mem, f64>,
+    kernels: &K,
     t_final: f64,
     interval: u64,
     mut callback: impl FnMut(&SimStateGeneric<R, D, DOF, M, E, S, Mem>),
     mut recording: Option<Recording<'_, P>>,
+    stage: &mut impl Stages<D, DOF, Mem, K>,
 ) -> symbi_xpu::Result<()>
 where
     R: Regime<f64, D>,
@@ -261,6 +277,7 @@ where
     S: ExecutionSpace,
     Mem: MemoryStorage + Sync,
     P: DepletionSource<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, f64>,
 {
     kernels.prepare_standalone(sim)?;
     // mesh motion is supported for single-grid hydro: homologous expansion on any geometry
@@ -409,7 +426,13 @@ where
         // to the callback
         let (guard, time) = (sim.retry_guard, sim.time);
         let freezes = recording.as_mut().map(|recording| &mut recording.freezes);
-        let mut attempt = GridAttempt { sim: &mut *sim, kernels, restorable: false, freezes };
+        let mut attempt = GridAttempt {
+            sim: &mut *sim,
+            kernels,
+            restorable: false,
+            freezes,
+            stage: &mut *stage,
+        };
         let Ok(report) = take_root_step_report(&mut attempt, &guard, agreed.dt, time);
         let rejected = report.rejected;
         let dt = report.into_result().map_err(|halt| {
@@ -420,6 +443,7 @@ where
             };
             symbi_xpu::XpuError { operation: "evolve", code: -1, detail }
         })?;
+        stage.accept();
         if let (Some(recording), Some((candidates, conditions))) = (recording.as_mut(), limits) {
             let stages = sim.timestepping.stages().len();
             recording.record.book(StepRecord {
@@ -601,10 +625,6 @@ where
 // feeds; the MHD CT fields `efield` / `post_godunov` touch) is real but kept
 // outside the checked set; those orderings are fixed by the pipeline below.
 // =============================================================================
-
-// the stage table + fold live in symbi-sim::stage (the sequence every
-// driver folds); this driver keeps only per-step scaffolding.
-use symbi_sim::stage::fold_stage;
 
 // =============================================================================
 // tests

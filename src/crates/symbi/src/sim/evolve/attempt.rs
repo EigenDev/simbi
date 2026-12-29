@@ -8,14 +8,44 @@
 // =============================================================================
 
 use super::{
-    Eos, ExecutionSpace, KernelSet, MemoryStorage, Metric, Regime, SimStateGeneric,
-    StageFreezes, StageStorage, StepPlan, bind_stage_motion, fold_stage, prof,
+    Eos, ExecutionSpace, FieldStore, KernelSet, MemoryStorage, Metric, Regime, SimStateGeneric,
+    StageFreezes, StageStorage, StepPlan, bind_stage_motion, prof,
 };
 
-pub(super) fn step<R, const D: usize, const DOF: usize, M, E, S, Mem>(
+use symbi_sim::stage::{StageArgs, StageOutcome, fold_stage};
+
+// stage-local scratch becomes persistent only after the root guard
+// accepts the whole step. an abandoned attempt can reuse the scratch.
+pub(super) trait Stages<const D: usize, const DOF: usize, Mem: MemoryStorage, K> {
+    fn run(
+        &mut self,
+        store: &FieldStore<D, DOF, Mem, f64>,
+        kernels: &K,
+        args: StageArgs,
+    ) -> StageOutcome;
+    fn accept(&mut self) {}
+}
+
+pub(super) struct Ordinary;
+
+impl<const D: usize, const DOF: usize, Mem: MemoryStorage, K: KernelSet<D, DOF, Mem, f64>>
+    Stages<D, DOF, Mem, K> for Ordinary
+{
+    fn run(
+        &mut self,
+        store: &FieldStore<D, DOF, Mem, f64>,
+        kernels: &K,
+        args: StageArgs,
+    ) -> StageOutcome {
+        fold_stage(store, kernels, args, &mut |_| {})
+    }
+}
+
+pub(super) fn step<R, const D: usize, const DOF: usize, M, E, S, Mem, K>(
     sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
-    k: &impl KernelSet<D, DOF, Mem, f64>,
+    k: &K,
     mut freezes: Option<&mut StageFreezes>,
+    stages: &mut impl Stages<D, DOF, Mem, K>,
 ) -> bool
 where
     R: Regime<f64, D>,
@@ -23,6 +53,7 @@ where
     E: Eos<f64>,
     S: ExecutionSpace,
     Mem: MemoryStorage,
+    K: KernelSet<D, DOF, Mem, f64>,
 {
     let plan = StepPlan::new(sim.timestepping.stages(), StageStorage::ReuseStepEntry);
     // snapshot u^n once for multi-stage schemes (RK2/RK3 corrector reads it with a0>0).
@@ -67,12 +98,7 @@ where
         // nothing has touched cons since, so u_n already holds the stage input. flag it and skip the
         // `snapshot_stage` copy — `stage_input()` binds u_n for this stage. forward-Euler (n == 1)
         // takes no snapshot, so u_n is stale there and the copy stands.
-        let outcome = fold_stage(
-            &*sim,
-            k,
-            planned.args,
-            &mut |_| {},
-        );
+        let outcome = stages.run(&sim.store, k, planned.args);
         if outcome == symbi_sim::stage::StageOutcome::RetryStep {
             sim.motion = motion_n;
             return true;
