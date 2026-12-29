@@ -121,3 +121,29 @@ def test_analysis_short_series(monkeypatch, capsys, tmp_path):
     rc = _run_analysis([path], monkeypatch)
     assert rc == 2
     assert "too short" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("mode", ["cpu", "gpu"])
+def test_run_requires_a_live_backend(mode, monkeypatch, capsys, tmp_path):
+    import sys
+    from pathlib import Path
+
+    from simbi.cli.__main__ import main
+    from simbi.simulation import runner
+
+    calls = []
+
+    def absent(selected):
+        calls.append(selected)
+        return None
+
+    config = Path("simbi_configs/examples/newtonian/sod.py").resolve()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(runner, "_load_backend", absent)
+    monkeypatch.setattr(sys, "argv", ["simbi", "run", str(config), "--mode", mode])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert calls == [mode]
+    assert exc.value.code == 2
+    assert f"{mode} backend" in capsys.readouterr().err
+    assert not list(tmp_path.rglob("*.h5"))

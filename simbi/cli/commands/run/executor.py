@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Optional, Sequence
 
 from simbi.simulation import SimbiProblem, run
+from simbi.simulation.problem import ConfigError
 from simbi.simulation.runner import validate_problem
 
 
@@ -92,8 +93,6 @@ def run_config(args: Namespace, argv: Optional[Sequence[str]] = None) -> None:
     problem_classes = _discover_problem_classes(script)
 
     if not problem_classes:
-        from simbi.simulation.problem import ConfigError
-
         raise ConfigError(
             f"no SimbiProblem subclasses found in {script}. "
             "ensure your config defines a class that inherits from SimbiProblem."
@@ -146,11 +145,15 @@ def run_config(args: Namespace, argv: Optional[Sequence[str]] = None) -> None:
 
         # run the simulation. no preamble: the live dashboard is a self-contained
         # full-screen tool that owns the terminal for the duration of the run.
-        run(
+        result = run(
             problem,
             compute_mode=args.compute_mode,
             live_monitor=getattr(args, "live_monitor", False),
         )
+        if result is None:
+            raise ConfigError(
+                f"the {args.compute_mode} backend is required to run a simulation"
+            )
 
 
 def _configure_environment(args: Namespace) -> None:
