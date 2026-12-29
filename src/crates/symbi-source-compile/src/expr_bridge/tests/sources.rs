@@ -375,3 +375,18 @@ fn inject_on_relativistic_is_accepted() {
         ["den", "mom", "nrg"]
     );
 }
+
+#[test]
+fn source_output_and_region_indices_must_address_the_authored_graph() {
+    let source = cfg_from(
+        r#"{"kind":"cooling","dim":1,"outputs":[0],"params":[],
+            "vocabulary":{"reads":[],"params":[]},"nodes":[{"op":"CONSTANT","value":2.0}]}"#,
+    );
+    let mut bad = source.clone();
+    bad.outputs[0] = 1;
+    assert!(expect_err(&bad, &NEWTONIAN_SPEC).contains("output node 1"));
+    bad = source.clone();
+    bad.region = Some(3);
+    assert!(expect_err(&bad, &NEWTONIAN_SPEC).contains("output node 3"));
+    assert!(build_user_source(&source, &NEWTONIAN_SPEC).is_ok());
+}

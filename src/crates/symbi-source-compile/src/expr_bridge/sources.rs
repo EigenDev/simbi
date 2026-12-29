@@ -30,7 +30,10 @@ pub fn build_user_source_with_law(
     spec: &symbi_hydro::regime_spec::RegimeSpec,
     law: Option<&symbi_hydro::state_law::StateLaw>,
 ) -> Result<AdmittedSources, String> {
-    lower_user_source(cfg, spec, law, 0)
+    if !(1..=3).contains(&cfg.dim) {
+        return Err(format!("source dimension {} is outside 1..=3", cfg.dim));
+    }
+    lower_user_source(cfg, spec, law)
 }
 
 /// the state reads a kind's conservation-law lift introduces around the user's field, fixed
@@ -113,9 +116,8 @@ fn lower_user_source(
     cfg: &symbi_expr::SourceConfig,
     spec: &symbi_hydro::regime_spec::RegimeSpec,
     law: Option<&symbi_hydro::state_law::StateLaw>,
-    first_parameter: usize,
 ) -> Result<AdmittedSources, String> {
-    let vocabulary = configured_vocabulary(cfg, spec, first_parameter)?;
+    let vocabulary = configured_vocabulary(cfg, spec, 0)?;
     let lowered = lower_user_field(cfg, spec, law)?;
     for (target, built) in &lowered {
         let slot = SourceTarget::slot_name(target)
@@ -181,16 +183,14 @@ fn lower_user_field(
             ));
         }
     }
-    let nodes = symbi_expr::nodes_from_descs(&cfg.nodes).map_err(|e| format!("dag load: {e}"))?;
     // lower the field once. if a region mask is declared, lower it as an extra output in the same
     // graph (so chi shares the field's leaves), then peel it off as the mask factor.
     let mut lower_outputs = cfg.outputs.clone();
     if let Some(r) = cfg.region {
         lower_outputs.push(r);
     }
-    // constant-power strength reduction (symbi_expr::strength): `x ** (-2.0)` in a
-    // user config becomes a multiply/divide chain, replacing a per-cell libm pow.
-    let (nodes, lower_outputs) = symbi_expr::strength_reduce(&nodes, &lower_outputs);
+    let (nodes, lower_outputs) = symbi_expr::load::load_program(&cfg.nodes, &lower_outputs)
+        .map_err(|e| format!("dag load: {e}"))?;
     // lower once, with the region chi (when declared) as a trailing extra
     // output sharing the field's leaves; each kind arm below strips it back
     // off and multiplies its maskable output range by chi.
@@ -419,28 +419,20 @@ pub fn build_user_sources(
     build_user_sources_with_law(configs, spec, None)
 }
 
-/// lower an ordered collection against `law`; see `build_user_source_with_law`. each
-/// source's contributions pass the door under its own declaration (its numbered scalars
-/// start at the collection's running offset) before same-target contributions are summed.
+/// admit each term with local parameter numbers, then compose the
+/// collection in declaration order using the shared parameter layout.
 pub fn build_user_sources_with_law(
     configs: &[symbi_expr::SourceConfig],
     spec: &symbi_hydro::regime_spec::RegimeSpec,
     law: Option<&symbi_hydro::state_law::StateLaw>,
 ) -> Result<(AdmittedSources, Vec<f64>), String> {
-    let mut params = Vec::new();
-    let mut lowered = Vec::new();
-
-    for config in configs {
-        let first_parameter = params.len();
-        let mut config = config.clone();
-        for node in &mut config.nodes {
-            if let Some(index) = &mut node.param_idx {
-                *index += first_parameter;
-            }
-        }
-        params.extend_from_slice(&config.params);
-        lowered.extend(lower_user_source(&config, spec, law, first_parameter)?.into_pairs());
-    }
-
-    Ok((AdmittedSources::sum_targets(lowered)?, params))
+    let terms = configs
+        .iter()
+        .map(|config| build_user_source_with_law(config, spec, law))
+        .collect::<Result<Vec<_>, _>>()?;
+    AdmittedSources::compose_numbered(
+        terms
+            .iter()
+            .zip(configs.iter().map(|cfg| cfg.params.as_slice())),
+    )
 }

@@ -211,20 +211,22 @@ pub(super) fn lower_configured_sources(
     spec: &symbi_hydro::RegimeSpec,
     law: Option<&symbi_hydro::state_law::StateLaw>,
 ) -> Result<(symbi_source_compile::AdmittedSources, Vec<f64>), String> {
-    let configs = source_jsons
-        .iter()
-        .map(|source| {
-            let config = symbi_source_compile::SourceConfig::from_json(&source.json)
-                .map_err(|error| format!("{} parse: {error}", source.origin))?;
-            symbi_source_compile::expr_bridge::build_user_source_with_law(&config, spec, law)
-                .map_err(|error| format!("{} lower: {error}", source.origin))?;
-            Ok(config)
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    let (built, params) =
-        symbi_source_compile::expr_bridge::build_user_sources_with_law(&configs, spec, law)
-            .map_err(|error| format!("source expression lower: {error}"))?;
-    Ok((built, params))
+    let mut terms = Vec::with_capacity(source_jsons.len());
+    let mut dimension = None;
+    for source in source_jsons {
+        let config = symbi_source_compile::SourceConfig::from_json(&source.json)
+            .map_err(|error| format!("{} parse: {error}", source.origin))?;
+        if config.dim != *dimension.get_or_insert(config.dim) {
+            return Err(format!("{} has a different source dimension", source.origin));
+        }
+        let built = symbi_source_compile::expr_bridge::build_user_source_with_law(&config, spec, law)
+            .map_err(|error| format!("{} lower: {error}", source.origin))?;
+        terms.push((built, config.params));
+    }
+    symbi_source_compile::AdmittedSources::compose_numbered(
+        terms.iter().map(|(built, values)| (built, values.as_slice())),
+    )
+    .map_err(|error| format!("source expression lower: {error}"))
 }
 
 #[cfg(test)]

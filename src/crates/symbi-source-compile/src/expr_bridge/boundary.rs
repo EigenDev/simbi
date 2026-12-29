@@ -114,8 +114,8 @@ pub fn build_boundary_dag(
     cfg: &symbi_expr::SourceConfig,
     spec: &symbi_hydro::regime_spec::RegimeSpec,
 ) -> Result<BoundaryPrescription, String> {
-    let nodes = symbi_expr::nodes_from_descs(&cfg.nodes).map_err(|e| format!("dag load: {e}"))?;
-    let (nodes, reduced_outputs) = symbi_expr::strength_reduce(&nodes, &cfg.outputs);
+    let (nodes, reduced_outputs) = symbi_expr::load::load_program(&cfg.nodes, &cfg.outputs)
+        .map_err(|e| format!("dag load: {e}"))?;
     let d = cfg.dim;
     // MHD prescribes the cell-B vector too. the out-of-plane component (B_phi in a 2.5D
     // axisymmetric grid: cell-centered, flux-evolved) is the safe toroidal case — div-free

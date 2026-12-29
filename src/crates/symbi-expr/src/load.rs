@@ -22,6 +22,10 @@ use crate::op::Op;
 /// error type for expression loading.
 #[derive(Debug)]
 pub enum LoadError {
+    InvalidOutput {
+        index: usize,
+        num_nodes: usize,
+    },
     UnknownOp(String),
     MissingField {
         node: usize,
@@ -47,6 +51,12 @@ pub enum LoadError {
 impl std::fmt::Display for LoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
+            LoadError::InvalidOutput { index, num_nodes } => {
+                write!(
+                    f,
+                    "output node {index} is past the end of a {num_nodes}-node dag"
+                )
+            }
             LoadError::UnknownOp(op) => write!(f, "unknown op: {}", op),
             LoadError::MissingField { node, field } => {
                 write!(f, "node {}: missing field '{}'", node, field)
@@ -172,6 +182,24 @@ impl NodeDesc {
     }
 }
 
+/// validate every edge and root in the original index space before
+/// strength reduction rewrites the graph and renumbers the outputs.
+pub fn load_program(
+    descriptors: &[NodeDesc],
+    outputs: &[usize],
+) -> Result<(Vec<Node>, Vec<usize>), LoadError> {
+    let nodes = nodes_from_descs(descriptors)?;
+    for &index in outputs {
+        if index >= nodes.len() {
+            return Err(LoadError::InvalidOutput {
+                index,
+                num_nodes: nodes.len(),
+            });
+        }
+    }
+    Ok(crate::strength::strength_reduce(&nodes, outputs))
+}
+
 /// load an expression from serialized node descriptors.
 ///
 /// each node in `node_descs` references other nodes by index. the
@@ -182,10 +210,7 @@ pub fn load_expression(
     output_indices: &[usize],
     params: &[f64],
 ) -> Result<Expression, LoadError> {
-    let nodes = nodes_from_descs(node_descs)?;
-    // constant-power strength reduction — the same rewrite the ir bridge applies, so the
-    // f64 reference vm and the lowered kernel evaluate identical arithmetic.
-    let (nodes, output_indices) = crate::strength::strength_reduce(&nodes, output_indices);
+    let (nodes, output_indices) = load_program(node_descs, output_indices)?;
     let mut expr = Expression::from_nodes(&nodes, &output_indices);
     if !params.is_empty() {
         expr.set_params(params);

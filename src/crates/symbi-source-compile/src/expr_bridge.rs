@@ -124,21 +124,8 @@ pub fn build_census_expressions(cfg: &symbi_expr::CensusConfig) -> Result<Census
             cfg.value_names.len()
         ));
     }
-    let nodes = symbi_expr::nodes_from_descs(&cfg.nodes)
+    let (nodes, outputs) = symbi_expr::load::load_program(&cfg.nodes, &cfg.output_nodes())
         .map_err(|e| format!("census '{}': dag load: {e}", cfg.name))?;
-    let outputs = cfg.output_nodes();
-    for &o in &outputs {
-        if o >= nodes.len() {
-            return Err(format!(
-                "census '{}': output node {o} is past the end of a {}-node dag",
-                cfg.name,
-                nodes.len()
-            ));
-        }
-    }
-    // constant-power strength reduction: `r ** (-2.0)` becomes a multiply/divide chain,
-    // replacing a per-cell libm pow in a kernel that runs over every leaf cell.
-    let (nodes, outputs) = symbi_expr::strength_reduce(&nodes, &outputs);
     lower_dag_to_program(&nodes, &outputs)
         .map(CensusProgram)
         .map_err(|e| format!("census '{}': bridge: {e:?}", cfg.name))

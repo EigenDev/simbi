@@ -80,6 +80,9 @@ fn rebase(program: &SourceProgram, first: usize, count: usize) -> Result<SourceP
             Ok(numbered(first, index))
         })
         .collect::<Result<Vec<_>, String>>()?;
+    if names == program.params() {
+        return Ok(program.clone());
+    }
     Ok(SourceProgram::trace(|cx| {
         let inputs = program
             .params()
