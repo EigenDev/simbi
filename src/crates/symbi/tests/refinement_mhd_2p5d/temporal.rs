@@ -18,6 +18,7 @@ enum Schedule {
     Subcycled(ProlongOrder),
     Synchronized(ProlongOrder),
     AffineRk3,
+    IntegratedRk3(usize),
 }
 
 const END: f64 = 1.0 / 128.0;
@@ -36,7 +37,7 @@ fn energy_bands(scheme: Timestepping, steps: usize, schedule: Schedule) -> [Vec<
     // the common PPM seed holds the spatial initial data fixed across schedules.
     let order = match schedule {
         Schedule::Subcycled(order) | Schedule::Synchronized(order) => order,
-        Schedule::AffineRk3 => {
+        Schedule::AffineRk3 | Schedule::IntegratedRk3(_) => {
             assert_eq!(scheme, Timestepping::Rk3);
             ProlongOrder::Ppm
         }
@@ -50,6 +51,7 @@ fn energy_bands(scheme: Timestepping, steps: usize, schedule: Schedule) -> [Vec<
     let dt = END / steps as f64;
     let test_switch = matches!(schedule, Schedule::Synchronized(ProlongOrder::Ppm))
         && scheme == Timestepping::Rk3;
+    let mut largest_change = 0.0_f64;
     let mut nonlinearity = 0.0_f64;
     for ii in 1..=steps {
         let fine_steps = match schedule {
@@ -57,8 +59,8 @@ fn energy_bands(scheme: Timestepping, steps: usize, schedule: Schedule) -> [Vec<
                 hier.step_root_with_dt(dt);
                 2 * ii
             }
-            Schedule::Synchronized(_) | Schedule::AffineRk3 => {
-                synchronized::step(&mut hier, dt, schedule);
+            Schedule::Synchronized(_) | Schedule::AffineRk3 | Schedule::IntegratedRk3(_) => {
+                largest_change = largest_change.max(synchronized::step(&mut hier, dt, schedule));
                 if test_switch {
                     nonlinearity = nonlinearity.max(midpoint_residual(&hier));
                 }
@@ -93,6 +95,12 @@ fn energy_bands(scheme: Timestepping, steps: usize, schedule: Schedule) -> [Vec<
         // the primitives are order one. one affine branch reproduces
         // midpoints to roundoff (below 1e-14 on the first step).
         assert!(nonlinearity > 1e-12, "PPM stayed affine: {nonlinearity}");
+    }
+    if matches!(schedule, Schedule::IntegratedRk3(_)) {
+        assert!(
+            largest_change > 1e-12,
+            "PPM correction stayed at roundoff: {largest_change}"
+        );
     }
     let fine = &hier.levels[1].state;
     assert_eq!(fine.time, END);
@@ -248,4 +256,15 @@ fn affine_rk3_keeps_all_six_leaf_balances_through_512_steps() {
     // arithmetic. with total energy near 36 the systematic term alone
     // reaches 1e-12 over 512 steps at fixed physical time.
     energy_bands(Timestepping::Rk3, 512, Schedule::AffineRk3);
+}
+
+#[test]
+fn integrated_ppm_recovers_third_order_at_the_synchronized_interface() {
+    let steps = [2, 4, 8, 16, 32, 64, 128, 256, 512];
+    // composite Simpson quadrature resolves the limiter switches on
+    // this stencil. doubling from 32 to 64 subintervals changes the
+    // 32/64/128 boundary order from 2.898 to 2.916.
+    let [boundary, bulk] = differences(Timestepping::Rk3, Schedule::IntegratedRk3(64), &steps);
+    check_order(&boundary, 3.0);
+    check_order(&bulk, 3.0);
 }

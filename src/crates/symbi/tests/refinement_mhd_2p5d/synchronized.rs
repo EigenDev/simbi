@@ -20,12 +20,14 @@ use symbi_sim::substrate_seam::KernelSet;
 
 #[path = "blend.rs"]
 mod blend;
+#[path = "quadrature.rs"]
+mod quadrature;
 
 type Store = FieldStore<2, 3, HostMemory, f64>;
 
 /// both grids hold the same stage time. restriction supplies the covered
 /// parent values before prolongation supplies the next fine stencil.
-pub(super) fn step(hier: &mut Rel, dt: f64, schedule: Schedule) {
+pub(super) fn step(hier: &mut Rel, dt: f64, schedule: Schedule) -> f64 {
     let scheme = hier.levels[0].state.timestepping;
     let plan = StepPlan::new(scheme.stages(), StageStorage::ReuseStepEntry);
     let before = totals(hier);
@@ -34,8 +36,18 @@ pub(super) fn step(hier: &mut Rel, dt: f64, schedule: Schedule) {
         assert_eq!(hier.levels[ll].state.timestepping, scheme);
         hier.level_step_begin(ll, dt);
     }
+    let mut correction = None;
+    let mut largest = 0.0_f64;
     for stage in plan.stages(dt) {
         let args = stage.args;
+        if let Schedule::IntegratedRk3(intervals) = schedule {
+            match args.stage {
+                0 => {}
+                1 => correction = Some(quadrature::measure(hier, intervals)),
+                2 => largest = correction.take().unwrap().apply(hier),
+                _ => unreachable!(),
+            }
+        }
         let grids = &hier.levels;
         let stores = grids
             .iter()
@@ -48,7 +60,7 @@ pub(super) fn step(hier: &mut Rel, dt: f64, schedule: Schedule) {
             })
             .collect();
         let coverage = grids[0].coverage.as_ref().unwrap();
-        if matches!(schedule, Schedule::AffineRk3) {
+        if matches!(schedule, Schedule::AffineRk3 | Schedule::IntegratedRk3(_)) {
             for store in &stores {
                 let magnetic = store.fields.mhd.as_ref().unwrap();
                 for dd in 0..2 {
@@ -63,7 +75,9 @@ pub(super) fn step(hier: &mut Rel, dt: f64, schedule: Schedule) {
         }
         checked_exchange(stores[0], stores[1], coverage);
         for (grid, update) in grids.iter().zip(due) {
-            let after = if matches!(schedule, Schedule::AffineRk3) && args.stage == 2 {
+            let after = if matches!(schedule, Schedule::AffineRk3 | Schedule::IntegratedRk3(_))
+                && args.stage == 2
+            {
                 // separate the forward Euler update from the final blend.
                 // the CT curl consumes the original stage weights.
                 assert_eq!((args.a0, args.ac), (1.0 / 3.0, 2.0 / 3.0));
@@ -108,6 +122,7 @@ pub(super) fn step(hier: &mut Rel, dt: f64, schedule: Schedule) {
     for grid in &mut hier.levels {
         advance_state_clock(&mut grid.state, dt);
     }
+    largest
 }
 
 /// a Cartesian interface face covers two fine faces along its tangent.
