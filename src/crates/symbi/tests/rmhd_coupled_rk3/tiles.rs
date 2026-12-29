@@ -81,6 +81,12 @@ fn equal(tiles: &[Tree], reference: &Tree) {
 }
 
 fn equal_owned(tiles: &[Tree], reference: &Tree) -> Vec<usize> {
+    equal_state(tiles, reference, true)
+}
+
+// checkpoints store the accepted state. face transfers and corner
+// fields are scratch values of the last completed corrector.
+fn equal_state(tiles: &[Tree], reference: &Tree, transfers_live: bool) -> Vec<usize> {
     let mut counts = Vec::new();
     for (ll, level) in reference.levels.iter().enumerate() {
         let s = &level.state;
@@ -128,7 +134,7 @@ fn equal_owned(tiles: &[Tree], reference: &Tree) -> Vec<usize> {
             }
             // the parent corrector includes two child windows. compare each
             // level with its corresponding corrector at the same local time.
-            if s.iteration > 0 {
+            if transfers_live && s.iteration > 0 {
                 for c in t.geom.interior.extend(0, 0, 1).extend(1, 0, 1).iter() {
                     let edge = |g: &Sim, i| {
                         g.fields
@@ -165,7 +171,7 @@ fn equal_owned(tiles: &[Tree], reference: &Tree) -> Vec<usize> {
                     .map(|x| x.to_bits())
                 };
                 for c in t.geom.interior.extend(dd, 0, 1).iter() {
-                    if s.iteration > 0 {
+                    if transfers_live && s.iteration > 0 {
                         assert_eq!(
                             transfers(t, c),
                             transfers(s, global(c)),

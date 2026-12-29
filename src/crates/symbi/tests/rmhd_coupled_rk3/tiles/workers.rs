@@ -42,6 +42,7 @@ fn launch(count: usize) {
                     std::thread::current().name().unwrap(),
                     "--nocapture",
                 ])
+                .env("SYMBI_TEST_GROUP", std::process::id().to_string())
                 .env(ROLE, rr.to_string())
                 .env("SYMBI_COUPLED_SIZE", count.to_string())
                 .env("SYMBI_COUPLED_ADDR", addr.to_string())
@@ -324,6 +325,92 @@ fn collective_intervals() {
         "worker sent no peer data"
     );
     net.finish(WAIT).unwrap();
+}
+
+#[test]
+fn restart_on_swapped_owners_rebuilds_the_interlevel_stencils() {
+    let Ok(rank) = std::env::var(ROLE) else {
+        launch(2);
+        return;
+    };
+    let rank = rank.parse::<usize>().unwrap();
+    let (link, id) = session(rank, 2);
+    let mut net = Fabric::new(
+        link,
+        WorkerId(rank as u32),
+        id,
+        2,
+        2,
+        &[],
+        vec![vec![0; 2]; 2],
+    );
+    let group = std::env::var("SYMBI_TEST_GROUP").unwrap();
+    let file = |ii| std::env::temp_dir().join(format!("symbi_coupled_{group}_{ii}.h5"));
+    let profile = Profile::Moving;
+    let take = |owner| {
+        let (trees, p) = nested(profile, [vec![8], vec![8]], 2);
+        let (ids, held): (Vec<_>, Vec<_>) = trees
+            .into_iter()
+            .enumerate()
+            .filter(|(ii, _)| [1, 0, 0, 1][*ii] == owner)
+            .unzip();
+        (ids, held, p)
+    };
+    let dt = END / 16.;
+    let mut reference = build(profile, 2);
+    let initial = totals(&reference);
+    let mut local = CoupledHierarchy::subcycled_with_fallback(&mut reference).unwrap();
+    local.advance_to(dt).unwrap();
+    let original = {
+        let (ids, mut held, p) = take(rank);
+        let mut plan =
+            CoupledWorker::subcycled_with_fallback(&mut held, &ids, &p, &mut net, WAIT).unwrap();
+        plan.advance_to(dt).unwrap();
+        assert_eq!(plan.counts().predicted, 1);
+        equal_owned(plan.states(), local.state());
+        for (kk, &ii) in ids.iter().enumerate() {
+            plan.write_tile_checkpoint(kk, file(ii).to_str().unwrap())
+                .unwrap();
+        }
+        ids
+    };
+    net.collective(OpKind::Any, 0, WAIT).unwrap();
+    let (ids, held, p) = take(1 - rank);
+    assert_eq!(ids.len(), 2);
+    assert!(ids.iter().all(|ii| !original.contains(ii)));
+    let names: Vec<_> = ids.iter().map(|&ii| file(ii)).collect();
+    let paths: Vec<_> = names.iter().map(|path| path.to_str().unwrap()).collect();
+    let mut misplaced = paths.clone();
+    if rank == 0 {
+        misplaced.swap(0, 1);
+    }
+    let error = CoupledWorker::restart(take(1 - rank).1, &ids, &misplaced, &p, &mut net, WAIT)
+        .err()
+        .expect("wrong tile file accepted");
+    if rank == 0 {
+        assert!(
+            error.detail.contains("invalid RK3 carry") || error.detail.contains("level"),
+            "{error}"
+        );
+    } else {
+        assert!(error.detail.contains("peer refused"), "{error}");
+    }
+    let mut plan = CoupledWorker::restart(held, &ids, &paths, &p, &mut net, WAIT).unwrap();
+    equal_state(plan.states(), local.state(), false);
+    plan.advance_to(2. * dt).unwrap();
+    local.advance_to(2. * dt).unwrap();
+    assert_eq!(plan.counts().predicted, 1);
+    assert!(
+        equal_owned(plan.states(), local.state())
+            .into_iter()
+            .all(|n| n > 0)
+    );
+    check_steps(local.state(), initial, 2. * dt, 2, 2);
+    drop(plan);
+    net.finish(WAIT).unwrap();
+    for ii in ids {
+        std::fs::remove_file(file(ii)).unwrap();
+    }
 }
 
 enum Probe {

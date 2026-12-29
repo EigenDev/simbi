@@ -326,6 +326,20 @@ where
     written
 }
 
+/// read all components of an integrator dataset at their stored precision.
+pub fn read_step_array(path: &str, name: &str, shape: &[usize]) -> Result<Vec<f64>> {
+    let path = Path::new(path);
+    let actual = symbi_io::dataset_shape(path, name)?;
+    if actual != shape {
+        return Err(IoError::ShapeMismatch {
+            path: name.into(),
+            expected: shape.to_vec(),
+            actual,
+        });
+    }
+    symbi_io::read_slab(path, name, &vec![0; shape.len()], shape)
+}
+
 /// write every level of a hierarchy, each held whole by one state, into one file: `levels[0]`
 /// is the coarse level and authors the global metadata.
 ///
@@ -335,6 +349,27 @@ pub fn write_hierarchy_checkpoint<R, const D: usize, const DOF: usize, M, E, S, 
     levels: &[&SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>],
     path: &str,
     extras: &Metadata,
+) -> Result<()>
+where
+    R: Regime<Sc, D, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF>,
+    M: Metric<Sc, D> + Metric<Sc, DOF> + Copy,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy>,
+    S: ExecutionSpace,
+    Mem: MemorySpace,
+    Sc: FieldScalar,
+    <R as Regime<Sc, DOF>>::Cons: symbi_hydro::state::SeedableCons<Sc, DOF>,
+    <R as Regime<Sc, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, DOF>,
+{
+    write_hierarchy_checkpoint_with(levels, path, extras, |_| Ok(()))
+}
+
+/// append integrator state to the same temporary file as the physical
+/// fields. a failed append discards the temporary and restores the halos.
+pub fn write_hierarchy_checkpoint_with<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc>(
+    levels: &[&SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>],
+    path: &str,
+    extras: &Metadata,
+    finish: impl FnOnce(&mut symbi_io::Hdf5Stream) -> Result<()>,
 ) -> Result<()>
 where
     R: Regime<Sc, D, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF>,
@@ -357,11 +392,13 @@ where
         .collect();
     let tiles: Vec<LevelTiles<'_, D, DOF, Mem, Sc>> =
         levels.iter().map(|s| LevelTiles::whole(&s.store)).collect();
-    let written = write_partitioned_checkpoint::<R, D, DOF, Mem, Sc>(
+    let written = stream::write_with::<R, D, DOF, Mem, Sc>(
         &PhysicsIdentity::of(levels[0]),
         &tiles,
         path,
         extras,
+        staging_budget_cells(),
+        finish,
     );
     for ((s, halo), primitives) in levels.iter().zip(&saved).zip(&withheld) {
         s.store.restore_checkpoint_halo(halo);

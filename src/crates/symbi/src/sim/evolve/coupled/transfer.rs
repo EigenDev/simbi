@@ -125,7 +125,7 @@ pub(super) struct Workspace {
     pub(super) faces: Rows<U>,
     pub(super) edges: Rows<f64>,
     intercept: Rows<f64>,
-    carry: Rows<U>,
+    pub(super) carry: Rows<U>,
     entry_carry: Rows<U>,
     pending: Rows<U>,
     pub(super) corrected: bool,

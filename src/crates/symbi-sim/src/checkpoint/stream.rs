@@ -69,6 +69,22 @@ where
     Mem: MemorySpace,
     Sc: FieldScalar,
 {
+    write_with::<R, D, DOF, Mem, Sc>(identity, levels, path, extras, budget, |_| Ok(()))
+}
+
+pub(super) fn write_with<R, const D: usize, const DOF: usize, Mem, Sc>(
+    identity: &PhysicsIdentity,
+    levels: &[LevelTiles<'_, D, DOF, Mem, Sc>],
+    path: &str,
+    extras: &Metadata,
+    budget: usize,
+    finish: impl FnOnce(&mut Hdf5Stream) -> Result<()>,
+) -> Result<()>
+where
+    R: Regime<Sc, D>,
+    Mem: MemorySpace,
+    Sc: FieldScalar,
+{
     let mut stream = CheckpointStream::open::<R, D, DOF, Mem, Sc>(
         identity, levels, path, extras, budget, None, None,
     )?;
@@ -80,6 +96,7 @@ where
             owned_blocks::<R, D, DOF, Mem, Sc>(idx, tile, &level.grid, budget, &mut sink)?;
         }
     }
+    finish(&mut stream.stream)?;
     stream.publish()
 }
 

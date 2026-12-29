@@ -10,6 +10,8 @@
 //       tiles, ids, &partition, &mut fabric, timeout)?;
 //   plan.advance_to(stop)?;
 // =============================================================================
+mod restart;
+
 use super::super::exchange::{Exchange, Network, Team};
 use super::partition::{DEPTH, validate_tile};
 use super::{Composite, Layout, PredictionCounts, Tree, refusal};
@@ -24,9 +26,32 @@ use symbi_xpu::Result;
 /// histories directly with their readers. each resident hierarchy includes
 /// the descendants of its root tile.
 pub struct CoupledWorker<'a, L: Link> {
-    tiles: &'a mut [Tree],
+    tiles: Tiles<'a>,
     stages: Composite,
     net: Network<'a, L>,
+}
+
+// a restart consumes fresh stores. a failed load discards the
+// entire candidate and leaves any live hierarchy with its caller.
+enum Tiles<'a> {
+    Borrowed(&'a mut [Tree]),
+    Restored(Vec<Tree>),
+}
+
+impl Tiles<'_> {
+    fn states(&self) -> &[Tree] {
+        match self {
+            Self::Borrowed(tiles) => tiles,
+            Self::Restored(tiles) => tiles,
+        }
+    }
+
+    fn states_mut(&mut self) -> &mut [Tree] {
+        match self {
+            Self::Borrowed(tiles) => tiles,
+            Self::Restored(tiles) => tiles,
+        }
+    }
 }
 
 const HEADER: usize = 13;
@@ -175,6 +200,16 @@ impl<'a, L: Link> CoupledWorker<'a, L> {
         fabric: &'a mut Fabric<L>,
         timeout: Duration,
     ) -> Result<Self> {
+        Self::open(Tiles::Borrowed(tiles), ids, partition, fabric, timeout)
+    }
+
+    fn open(
+        tiles: Tiles<'a>,
+        ids: &[usize],
+        partition: &Partition<2>,
+        fabric: &'a mut Fabric<L>,
+        timeout: Duration,
+    ) -> Result<Self> {
         let me = fabric.me();
         fabric
             .enable_neighbors()
@@ -184,11 +219,11 @@ impl<'a, L: Link> CoupledWorker<'a, L> {
             timeout,
             failed: false,
         };
-        let stages = bind(tiles, ids, partition, &mut net, me)?;
+        let stages = bind(tiles.states(), ids, partition, &mut net, me)?;
         Ok(Self { tiles, stages, net })
     }
     pub fn states(&self) -> &[Tree] {
-        self.tiles
+        self.tiles.states()
     }
     pub fn counts(&self) -> PredictionCounts {
         self.stages.work[0].counts
@@ -206,7 +241,7 @@ impl<'a, L: Link> CoupledWorker<'a, L> {
         };
         let target = net.assemble(1, entries)?[0];
         let valid = stop.is_finite()
-            && stop >= self.tiles[0].levels[0].state.time
+            && stop >= self.tiles.states()[0].levels[0].state.time
             && stop.to_bits() == target;
         if !Team::Workers(net).all(valid)? {
             return Err(refusal(
@@ -214,6 +249,6 @@ impl<'a, L: Link> CoupledWorker<'a, L> {
             ));
         }
         self.stages
-            .advance_tiles(self.tiles, stop, &mut Team::Workers(net))
+            .advance_tiles(self.tiles.states_mut(), stop, &mut Team::Workers(net))
     }
 }
