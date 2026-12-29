@@ -77,6 +77,7 @@ fn require_physical_primitives(store: &Store) {
 
 #[derive(Default)]
 pub(super) struct Coarse {
+    fan: Fan,
     previous: Values,
     fans: Vec<[Values; 2]>,
     rows: usize,
@@ -84,6 +85,13 @@ pub(super) struct Coarse {
 }
 
 impl Coarse {
+    pub(super) fn new(fan: Fan) -> Self {
+        Self {
+            fan,
+            ..Default::default()
+        }
+    }
+
     const SAMPLES: [usize; 3] = [0, 1, 3];
 
     // A is the step entry, B the first half-step Euler predictor and
@@ -118,7 +126,7 @@ impl Coarse {
                 root.kernels.flux(store, dd);
                 read(&face_fields(store, dd))
             });
-            require_one_sided(store);
+            self.fan.check(store);
             self.fans.push(samples);
         }
         if projected {

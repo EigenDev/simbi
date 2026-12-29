@@ -30,6 +30,10 @@ mod contact;
 #[path = "multirate.rs"]
 mod multirate;
 
+#[path = "fan.rs"]
+mod fan;
+use fan::Fan;
+
 #[path = "correction.rs"]
 mod correction;
 
@@ -103,7 +107,7 @@ fn try_stages(
         let marks = candidate(
             hier,
             args,
-            affine,
+            affine.then_some(Fan::Right),
             exchange,
             supply(hier, args.stage),
             None,
@@ -111,6 +115,40 @@ fn try_stages(
         );
         require_clean(marks, args.stage)
     })
+}
+
+/// both grids pass the two half steps before publishing the root endpoint.
+fn march_pair(
+    hier: &mut Rel,
+    h: f64,
+    mut update: impl FnMut(&Rel, StageArgs) -> Result<(), Marked>,
+) -> Result<f64, Marked> {
+    assert_eq!(hier.levels.len(), 2);
+    for grid in &hier.levels {
+        assert_eq!(grid.state.timestepping, Timestepping::Rk3);
+        assert_eq!(grid.kernels.solver, Solver::Hlle);
+        assert_eq!(grid.kernels.ct_method, CtMethod::Contact);
+        assert_eq!(grid.state.time, hier.levels[0].state.time);
+    }
+    let start = hier.levels[0].state.time;
+    let half = start + 0.5 * h;
+    assert!(half > start && start + h > half);
+    assert!(start.is_finite() && (start + h).is_finite());
+    let mut largest = 0.0_f64;
+    for _ in 0..2 {
+        largest = largest.max(march_stages(
+            hier,
+            0.5 * h,
+            Schedule::IntegratedRk3(PpmIntegral::Events),
+            &mut update,
+        )?);
+        advance_state_clock(&mut hier.levels[1].state, 0.5 * h);
+    }
+    hier.levels[0].state.dt = h;
+    advance_state_clock(&mut hier.levels[0].state, h);
+    // the closing fine step publishes its parent's once-rounded endpoint.
+    hier.levels[1].state.time = hier.levels[0].state.time;
+    Ok(largest)
 }
 
 /// publish only after the shared update has passed both recovery scans.
@@ -186,7 +224,7 @@ fn require_clean(marks: [u64; 2], stage: usize) -> Result<(), Marked> {
 fn candidate(
     hier: &Rel,
     args: StageArgs,
-    affine: bool,
+    affine: Option<Fan>,
     exchange: Exchange,
     mut parent_flux: Option<FluxAhead>,
     low: Option<&[Kernels; 2]>,
@@ -212,15 +250,15 @@ fn candidate(
         })
         .collect();
     let coverage = grids[0].coverage.as_ref().unwrap();
-    if affine {
+    if let Some(fan) = affine {
         for store in &stores {
-            require_one_sided(store);
+            fan.check(store);
         }
     }
     exchange(stores[0], stores[1], coverage);
     let mut marks = [0; 2];
     for (level, (grid, update)) in grids.iter().zip(due).enumerate() {
-        let after = if affine && args.stage == 2 {
+        let after = if affine.is_some() && args.stage == 2 {
             // separate the forward Euler update from the final blend.
             // the CT curl consumes the original stage weights.
             assert_eq!((args.a0, args.ac), (1.0 / 3.0, 2.0 / 3.0));

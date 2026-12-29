@@ -113,6 +113,10 @@ fn energy_bands(scheme: Timestepping, steps: usize, schedule: Schedule) -> [Vec<
             "PPM correction stayed at roundoff: {largest_change}"
         );
     }
+    endpoint_energy(&hier)
+}
+
+fn endpoint_energy(hier: &Rel) -> [Vec<f64>; 3] {
     let fine = &hier.levels[1].state;
     assert_eq!(fine.time, END);
     let domain = &fine.geom.interior;

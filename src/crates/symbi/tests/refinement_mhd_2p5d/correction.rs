@@ -2,7 +2,7 @@
 // correction.rs
 //
 // synchronized correction of a marked parent or fine RK3 candidate.
-// the periodic Cartesian reference uses one-sided HLLE and contact CT.
+// the periodic Cartesian reference uses HLLE and contact CT.
 //
 // usage:
 //   cargo test -p symbi --test refinement_mhd_2p5d synchronized_correction
@@ -19,6 +19,7 @@ mod paired_retry;
 
 #[derive(Default, Debug)]
 struct Attempt {
+    fan: Fan,
     rows: usize,
     supplied: usize,
     fault: Fault,
@@ -103,7 +104,7 @@ fn marked_faces(hier: &Rel, counts: [u64; 2]) -> Faces {
 }
 
 /// splice raw transport before the corner solve and Poynting work.
-fn splice(store: &Store, level: usize, faces: &Faces, high: &[Values; 2]) {
+fn splice(store: &Store, level: usize, faces: &Faces, high: &[Values; 2], fan: Fan) {
     for dd in 0..2 {
         let fields = face_fields(store, dd);
         assert_eq!(fields.len(), high[dd].len());
@@ -114,6 +115,12 @@ fn splice(store: &Store, level: usize, faces: &Faces, high: &[Values; 2]) {
                     field.set(face, values[domain.flat_index(face)]);
                 }
             }
+        }
+        if fan == Fan::TwoSided {
+            for &face in &faces[level][dd] {
+                fan::first_order(store, dd, face);
+            }
+            continue;
         }
         // a right-going first-order fan transports the upstream rest
         // density times the normal component of the four-velocity.
@@ -153,7 +160,7 @@ impl Attempt {
         let marks = candidate(
             hier,
             args,
-            true,
+            Some(self.fan),
             verify_shared_fluxes,
             flux,
             None,
@@ -187,13 +194,13 @@ impl Attempt {
         let redo = candidate(
             hier,
             args,
-            true,
+            Some(self.fan),
             verify_shared_fluxes,
             None,
             Some(&low),
             |point, ll, s| {
                 if point == HookPoint::AfterFlux {
-                    splice(s, ll, &faces, &high[ll]);
+                    splice(s, ll, &faces, &high[ll], self.fan);
                 } else if point == HookPoint::BeforeC2p {
                     inject(self.fault.corrected, row, ll, s);
                 }
@@ -202,32 +209,10 @@ impl Attempt {
         require_clean(redo, args.stage)
     }
 }
+
 fn interval(hier: &mut Rel, h: f64, attempt: &mut Attempt) -> Result<(), Marked> {
-    assert_eq!(hier.levels.len(), 2);
-    for grid in &hier.levels {
-        assert_eq!(grid.state.timestepping, Timestepping::Rk3);
-        assert_eq!(grid.kernels.solver, Solver::Hlle);
-        assert_eq!(grid.kernels.ct_method, CtMethod::Contact);
-        assert_eq!(grid.state.time, hier.levels[0].state.time);
-    }
-    let start = hier.levels[0].state.time;
-    let half = start + 0.5 * h;
-    assert!(half > start && start + h > half);
-    assert!(start.is_finite() && (start + h).is_finite());
-    let mut cache = multirate::Coarse::default();
-    for _ in 0..2 {
-        march_stages(
-            hier,
-            0.5 * h,
-            Schedule::IntegratedRk3(PpmIntegral::Events),
-            |hier, args| attempt.stage(hier, args, &mut cache),
-        )?;
-        advance_state_clock(&mut hier.levels[1].state, 0.5 * h);
-    }
-    hier.levels[0].state.dt = h;
-    advance_state_clock(&mut hier.levels[0].state, h);
-    // the closing fine step publishes its parent's once-rounded endpoint.
-    hier.levels[1].state.time = hier.levels[0].state.time;
+    let mut cache = multirate::Coarse::new(attempt.fan);
+    march_pair(hier, h, |hier, args| attempt.stage(hier, args, &mut cache))?;
     Ok(())
 }
 
@@ -280,13 +265,24 @@ fn simultaneous_marks_share_a_redo_and_end_signed_sampling() {
 }
 
 fn smooth_seed() -> Rel {
+    seed(Fan::Right, 1.5)
+}
+
+fn seed(fan: Fan, theta: f64) -> Rel {
     let k = std::f64::consts::TAU;
     periodic_hierarchy(
         Solver::Hlle,
         CtMethod::Contact,
         Timestepping::Rk3,
-        1.5,
-        |[x, y]| {
+        theta,
+        move |[x, y]| {
+            if fan == Fan::TwoSided {
+                return [
+                    0.2 + 0.015 * (k * y).sin() + 0.05 * (k * x).cos(),
+                    0.15 + 0.015 * (k * x).cos(),
+                    0.,
+                ];
+            }
             [
                 0.66 + 0.015 * (k * y).sin(),
                 0.66 + 0.015 * (k * x).cos(),
@@ -296,9 +292,10 @@ fn smooth_seed() -> Rel {
     )
 }
 
-fn smooth(mark: Option<(usize, [isize; 2])>, expected: &[(usize, [u64; 2])]) -> Rel {
-    let mut hier = smooth_seed();
+fn smooth(fan: Fan, mark: Option<(usize, [isize; 2])>, expected: &[(usize, [u64; 2])]) -> Rel {
+    let mut hier = seed(fan, 1.5);
     let mut attempt = Attempt {
+        fan,
         fault: Fault {
             candidate: mark,
             ..Default::default()
@@ -315,9 +312,18 @@ fn smooth(mark: Option<(usize, [isize; 2])>, expected: &[(usize, [u64; 2])]) -> 
 
 #[test]
 fn either_side_corrects_both_subfaces_before_the_curl() {
-    let clean = smooth(None, &[]);
-    let coarse = smooth(Some((0, [7, 16])), &[(5, [1, 0])]);
-    let fine = smooth(Some((1, [16, 32])), &[(5, [0, 1])]);
+    check_subfaces(Fan::Right);
+}
+
+#[test]
+fn two_sided_hlle_rebuilds_the_interface() {
+    check_subfaces(Fan::TwoSided);
+}
+
+fn check_subfaces(fan: Fan) {
+    let clean = smooth(fan, None, &[]);
+    let coarse = smooth(fan, Some((0, [7, 16])), &[(5, [1, 0])]);
+    let fine = smooth(fan, Some((1, [16, 32])), &[(5, [0, 1])]);
     let mass = |hier: &Rel, jj| *hier.levels[1].state.fields.flux[0].den.at([16, jj]);
     for jj in [32, 33] {
         assert!((mass(&clean, jj) - mass(&fine, jj)).abs() > 1e-4);

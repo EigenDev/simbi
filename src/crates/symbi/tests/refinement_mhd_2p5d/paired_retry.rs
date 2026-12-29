@@ -59,7 +59,7 @@ struct History {
     accepted: Option<Attempt>,
 }
 
-fn run(hier: &mut Rel, mut h: f64, retries: usize, mut fault: Fault) -> History {
+fn run(fan: Fan, hier: &mut Rel, mut h: f64, retries: usize, mut fault: Fault) -> History {
     let clocks = hier.snapshot_retry_sidecars();
     let entry: Vec<_> = hier
         .levels
@@ -69,6 +69,7 @@ fn run(hier: &mut Rel, mut h: f64, retries: usize, mut fault: Fault) -> History 
     let mut history = History::default();
     loop {
         let mut attempt = Attempt {
+            fan,
             fault: std::mem::take(&mut fault),
             ..Default::default()
         };
@@ -130,7 +131,7 @@ fn late_failure_rolls_back_both_levels_even_on_exhaustion() {
             corrected: Some((ll, cell)),
         };
         for budget in 0..=1 {
-            let history = run(&mut hier, H, budget, fault);
+            let history = run(Fan::Right, &mut hier, H, budget, fault);
             assert_eq!(history.rejected.len(), 1);
             let (failed, mark) = &history.rejected[0];
             assert_eq!(failed.rows, 6);
@@ -164,12 +165,13 @@ fn late_failure_rolls_back_both_levels_even_on_exhaustion() {
 
 #[test]
 fn exhausted_retry_preserves_a_live_magnetic_history() {
-    let mut hier = smooth(None, &[]);
+    let mut hier = smooth(Fan::Right, None, &[]);
     let entry = bits(&hier);
     let edge = |s: &Store| *s.fields.mhd.as_ref().unwrap().efield_n[0].at([8, 16]);
     let saved = edge(&hier.levels[0].state);
     assert!(saved.abs() > 1e-4);
     let history = run(
+        Fan::Right,
         &mut hier,
         1. / 512.,
         0,
@@ -200,7 +202,7 @@ fn a_clean_pair_matches_the_uncorrected_reference_bitwise() {
     let h = 1. / 512.;
     let (_, fans) = paired_stages(&mut clean, h, verify_shared_fluxes);
     fans.check();
-    let history = run(&mut recorded, h, 1, Fault::default());
+    let history = run(Fan::Right, &mut recorded, h, 1, Fault::default());
     assert!(history.rejected.is_empty());
     let accepted = history.accepted.unwrap();
     assert_eq!(accepted.supplied, 6);
@@ -210,18 +212,44 @@ fn a_clean_pair_matches_the_uncorrected_reference_bitwise() {
 
 #[test]
 fn halving_at_nonzero_time_publishes_the_parent_endpoint() {
+    retry_clock(Fan::Right);
+}
+
+#[test]
+fn two_sided_hlle_restores_both_levels_on_retry() {
+    retry_clock(Fan::TwoSided);
+}
+
+fn retry_clock(fan: Fan) {
     let first = 0.001;
     let last = 0.00005;
     let end = first + last;
     assert_ne!(first + last / 2. + last / 2., end);
-    let mut clean = smooth_seed();
-    let mut retried = smooth_seed();
+    let mut clean = seed(fan, 1.5);
+    let mut retried = seed(fan, 1.5);
     let before = totals(&clean);
     for hier in [&mut clean, &mut retried] {
-        interval(hier, first, &mut Attempt::default()).unwrap();
+        interval(
+            hier,
+            first,
+            &mut Attempt {
+                fan,
+                ..Default::default()
+            },
+        )
+        .unwrap();
     }
-    interval(&mut clean, last, &mut Attempt::default()).unwrap();
+    interval(
+        &mut clean,
+        last,
+        &mut Attempt {
+            fan,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let history = run(
+        fan,
         &mut retried,
         2. * last,
         1,

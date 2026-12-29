@@ -36,17 +36,27 @@ fn periodic_hierarchy(
     theta: f64,
     velocity: impl Fn([f64; 2]) -> [f64; 3],
 ) -> Rel {
+    periodic_seed(
+        solver,
+        method,
+        scheme,
+        theta,
+        1.,
+        1.,
+        velocity,
+        periodic_field,
+    )
+}
+
+fn periodic_field([x, y]: [f64; 2]) -> [f64; 3] {
     let k = std::f64::consts::TAU;
     // a face component varies only across its transverse axis. the offset
     // breaks reflection symmetry between opposite sides of the fine box.
-    let field = move |[x, y]: [f64; 2]| {
-        [
-            0.3 * (k * y).cos(),
-            0.4 * (k * x + 0.3).sin(),
-            vertical(x, y),
-        ]
-    };
-    periodic_seed(solver, method, scheme, theta, 1.0, 1.0, velocity, field)
+    [
+        0.3 * (k * y).cos(),
+        0.4 * (k * x + 0.3).sin(),
+        vertical(x, y),
+    ]
 }
 
 fn periodic_seed(
