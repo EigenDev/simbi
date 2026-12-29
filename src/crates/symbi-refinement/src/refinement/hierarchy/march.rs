@@ -351,18 +351,42 @@ where
         candidate: f64,
         mut stages: impl FnMut(&mut [Self], f64, IntervalPass) -> IntervalDecision,
     ) -> symbi_sim::step_transaction::RootStepReport {
+        let local_halos = tiles.len() == 1;
+        let Ok(report) = Self::interval(tiles, candidate, local_halos, |tiles, dt, pass| {
+            Ok::<_, std::convert::Infallible>(stages(tiles, dt, pass))
+        });
+        report
+    }
+
+    /// each worker supplies its resident hierarchies. the stage driver owns
+    /// halo exchange even on a worker with a single resident tile. a failed
+    /// transport restores the interval entry and ends the transaction.
+    pub fn try_worker_interval<F>(
+        tiles: &mut [Self],
+        candidate: f64,
+        stages: impl FnMut(&mut [Self], f64, IntervalPass) -> Result<IntervalDecision, F>,
+    ) -> Result<symbi_sim::step_transaction::RootStepReport, F> {
+        Self::interval(tiles, candidate, false, stages)
+    }
+
+    fn interval<F>(
+        tiles: &mut [Self],
+        candidate: f64,
+        local_halos: bool,
+        mut stages: impl FnMut(&mut [Self], f64, IntervalPass) -> Result<IntervalDecision, F>,
+    ) -> Result<symbi_sim::step_transaction::RootStepReport, F> {
         use symbi_sim::step_transaction::{RootStep, RootStepReport};
         if tiles.is_empty() || tiles.iter().any(|h| {
             h.levels.is_empty() || h.levels.iter().any(|level| {
                 !level.kernels.rollback_snapshot_is_complete(&level.state)
             })
         }) {
-            return RootStepReport {
+            return Ok(RootStepReport {
                 step: RootStep::Halted(StepHalt::Unrecoverable {
                     detail: "synchronized interval requires a root and complete level snapshots".into(),
                 }),
                 rejected: 0,
-            };
+            });
         }
         let root = &tiles[0].levels[0].state;
         let (time, guard) = (root.time, root.retry_guard);
@@ -371,23 +395,21 @@ where
             s.time != time || s.iteration != root.iteration
                 || s.retry_guard != guard || s.severe_streak != root.severe_streak
         }) {
-            return RootStepReport {
+            return Ok(RootStepReport {
                 step: RootStep::Halted(StepHalt::Unrecoverable {
                     detail: "collective interval requires a common root clock and retry guard".into(),
                 }),
                 rejected: 0,
-            };
+            });
         }
         let mut attempt = HierarchyAttempt {
             tiles,
             restorable: false,
             sidecars: None,
             synchronized: Some(&mut stages),
+            local_halos,
         };
-        let Ok(report) = symbi_sim::step_transaction::take_root_step_report(
-            &mut attempt, &guard, candidate, time,
-        );
-        report
+        symbi_sim::step_transaction::take_root_step_report(&mut attempt, &guard, candidate, time)
     }
 
     /// one root step at an already-selected dt: the shared step transaction over this
@@ -404,6 +426,7 @@ where
             restorable: false,
             sidecars: None,
             synchronized: None,
+            local_halos: true,
         };
         let dt = match take_local_step(&mut attempt, &guard, candidate, time) {
             Ok(dt) => dt,
@@ -535,7 +558,7 @@ where
 /// the attempts of one hierarchy's root step: every level's retry snapshot when the step can be
 /// rejected, the finer levels' attempt entry, and the host side-cars (tracers, bodies, motion,
 /// clocks, censuses) captured at the first attempt
-struct HierarchyAttempt<'h, R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>
+struct HierarchyAttempt<'h, R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, F>
 where
     R: Regime<f64, NDIM> + Copy,
     M: Metric<f64, NDIM> + Copy + Send + Sync,
@@ -548,11 +571,12 @@ where
     restorable: bool,
     // keep the single hierarchy snapshot inline and allocate only for peer tiles.
     sidecars: Option<(HierarchyRetrySidecars<NDIM>, Vec<HierarchyRetrySidecars<NDIM>>)>,
-    synchronized: Option<&'h mut dyn FnMut(&mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>], f64, IntervalPass) -> IntervalDecision>,
+    local_halos: bool,
+    synchronized: Option<&'h mut dyn FnMut(&mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>], f64, IntervalPass) -> Result<IntervalDecision, F>>,
 }
 
-impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K> RootAttempt
-    for HierarchyAttempt<'_, R, NDIM, DOF, M, E, S, Mem, K>
+impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, F> RootAttempt
+    for HierarchyAttempt<'_, R, NDIM, DOF, M, E, S, Mem, K, F>
 where
     R: Regime<f64, NDIM> + Copy,
     M: Metric<f64, NDIM> + Copy + Send + Sync,
@@ -561,7 +585,7 @@ where
     Mem: MemorySpace + Sync,
     K: KernelSet<NDIM, DOF, Mem, f64>,
 {
-    type Error = std::convert::Infallible;
+    type Error = F;
 
     fn rejectable(&mut self) -> bool {
         self.synchronized.is_some() || self.tiles[0].root_step_rejectable()
@@ -586,15 +610,17 @@ where
 
     fn run(&mut self, dt: f64) -> Result<bool, Self::Error> {
         if let Some(stages) = &mut self.synchronized {
-            match stages(self.tiles, dt, IntervalPass::Primary) {
-                IntervalDecision::Complete => return Ok(true),
-                IntervalDecision::Reject => return Ok(false),
-                IntervalDecision::Unavailable => {}
+            let mut result = stages(self.tiles, dt, IntervalPass::Primary);
+            if matches!(result, Ok(IntervalDecision::Unavailable)) {
+                symbi_sim::step_transaction::restore_entry(self)?;
+                self.capture(dt, true)?;
+                let stages = self.synchronized.as_mut().expect("the interval owns the stage plan");
+                result = stages(self.tiles, dt, IntervalPass::Alternate);
             }
-            symbi_sim::step_transaction::restore_entry(self)?;
-            self.capture(dt, true)?;
-            let stages = self.synchronized.as_mut().expect("the interval owns the stage plan");
-            return Ok(stages(self.tiles, dt, IntervalPass::Alternate) == IntervalDecision::Complete);
+            if result.is_err() {
+                symbi_sim::step_transaction::restore_entry(self)?;
+            }
+            return result.map(|decision| decision == IntervalDecision::Complete);
         }
         // a slip-enabled draining body runs the palindromic D-M-H-M-D coupled step in place of the
         // plain RK march; the capture above (taken before the first D) is the boundary its retry
@@ -626,7 +652,7 @@ where
             "a root step restored from an incomplete capture"
         );
         let (first, rest) = self.sidecars.as_ref().expect("the first attempt captured the sidecars");
-        let local = self.tiles.len() == 1;
+        let local = self.local_halos;
         for (hier, snapshot) in self.tiles.iter_mut().zip(std::iter::once(first).chain(rest)) {
             for level in &hier.levels {
                 level.kernels.restore_step(&level.state);
