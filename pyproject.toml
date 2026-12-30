@@ -4,12 +4,11 @@ build-backend = "maturin"
 
 [project]
 name = "simbi"
-version = "0.9.0"
+version = "0.10.0.dev0"
 authors = [
-    {name = "Marcus DuPont"},
-    {email = "marcus.dupont@princeton.edu"}
+    {name = "Marcus DuPont", email = "marcus.dupont@princeton.edu"}
 ]
-description = "Python module to solve relativistic (magneto)hydrodynamics with a rust backend"
+description = "Finite-volume astrophysical hydrodynamics and magnetohydrodynamics with a Rust backend"
 readme = "README.md"
 requires-python = ">=3.13"
 keywords = ["physics", "relativity"]
@@ -18,7 +17,6 @@ license-files = ["LICENSE"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Rust",
-    "Operating System :: OS Independent",
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
     "Topic :: Scientific/Engineering :: Astronomy",
@@ -29,9 +27,8 @@ dependencies = [
     "matplotlib",
     "pillow>=13.0.0",
     "astropy",
-    "halo",
     "rich",
-    "pydantic",
+    "pydantic>=2",
     "scipy>=1.15.3",
 ]
 
@@ -39,11 +36,8 @@ dependencies = [
 visual = ["cmasher"]
 cli = ["rich-argparse"]
 
-# dev tooling installed by `uv sync` (PEP 735). maturin is the BUILD tool that `./dev.py
-# install` (maturin develop) needs in the venv; it is also in [build-system] requires for
-# `pip install .` / wheel builds. patchelf is needed only on linux — maturin shells out to it
-# to set the extension's RPATH (the .so links external libs: hdf5, and libcuda/libnvrtc on gpu);
-# macos uses the built-in install_name_tool instead. neither is a runtime dependency.
+# uv sync supplies maturin for editable builds. on Linux, patchelf sets
+# the extension's RPATH. macOS supplies install_name_tool.
 [dependency-groups]
 dev = [
     "maturin>=1.7,<2",
@@ -58,7 +52,7 @@ simbi = "simbi.cli.__main__:main"
 
 [project.urls]
 repository    = "https://github.com/EigenDev/simbi"
-documentation = "https://github.com/EigenDev/simbi"
+documentation = "https://github.com/EigenDev/simbi/blob/HEAD/book/SUMMARY.md"
 
 # =============================================================================
 # maturin: build the symbi-py pyo3 crate -> simbi/libs/cpu_ext, bundle the simbi
@@ -73,22 +67,18 @@ documentation = "https://github.com/EigenDev/simbi"
 manifest-path = "src/crates/symbi-py/Cargo.toml"
 python-source = "."
 module-name = "simbi.libs.cpu_ext"
-# skip auditwheel repair on wheel builds. repair vendors libhdf5, libcuda, and
-# libnvrtc into the wheel with hash-renamed sonames behind a `simbi.libs` rpath.
-# that bundles libcuda, which must resolve to the host driver at runtime, and it
-# leaves the bundle dir unplaced for this source layout, so the extension fails to
-# import. users already have hdf5 and the cuda driver (see the readme requirements),
-# so a wheel that links the system libraries is correct and matches `maturin develop`.
+# GPU wheels resolve the driver and runtime compiler on the host. auditwheel
+# repair can bundle libcuda and redirect the loader away from the host driver.
+# symbi-io builds the bundled HDF5 library statically.
 skip-auditwheel = true
 
 [tool.pytest.ini_options]
-# the default run is the fast pure-python logic suite. grid-evolving tests are
-# auto-tagged `simulation` (see simbi/conftest.py) and filtered out here; run
-# them with `pytest -m simulation`, or the whole suite with `pytest -m ""`.
+# the default run selects ordinary tests. select backend checks and bounded
+# solver runs with `pytest -m simulation`, or the whole suite with `pytest -m ""`.
 testpaths = ["simbi"]
 addopts = "-m 'not simulation'"
 markers = [
-    "simulation: evolves a real grid through the built rust cpu_ext backend; excluded from the default run",
+    "simulation: requires the selected native backend for validation or execution",
 ]
 # A WARNING IS A FAILURE. the suite runs at zero warnings, and the way it stays
 # there is that a new one stops the run rather than scrolling past. the two that
