@@ -188,8 +188,8 @@ where
         }
     }
 
-    /// RK3 tiles reconstruct the same interface work from their shared ghost
-    /// stencil. a coarse-fine boundary on a single grid belongs to refinement.
+    /// adjacent tiles reconstruct the same interface work from their shared
+    /// ghost stencil. a refined hierarchy also needs stage-weighted reflux.
     pub(super) fn poynting_refusal(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> Option<String> {
         use symbi_sim::state::{BoundaryType, Timestepping};
         let b = &sim.boundaries;
@@ -203,8 +203,6 @@ where
             Some(format!("the {:?} chart", sim.geom.coords))
         } else if !rk3 && std::any::TypeId::of::<Sc>() != std::any::TypeId::of::<f64>() {
             Some("single precision outside RK3".into())
-        } else if tile && !rk3 {
-            Some("a tile of a decomposed grid".to_string())
         } else if !rk3 && !tile && (0..D).any(|ax| b.lo(ax) == BoundaryType::CoarseFine || b.hi(ax) == BoundaryType::CoarseFine) {
             Some("a refined level".to_string())
         } else if sim.immersed.is_some() {

@@ -75,9 +75,8 @@ pub(super) fn launch_worker(
     };
     cfg.n_gpus = params.owner.len();
     cfg.decompose = cuts;
-    // the layout, not the config's device count, sets the tiles; each worker runs on the host
-    cfg.poynting_energy_flux = cfg.timestepping == crate::Timestepping::Rk3
-        && crate::poynting::enabled(&cfg).map_err(PyValueError::new_err)?;
+    // resolve the energy method against the launcher's actual partition.
+    cfg.poynting_energy_flux = crate::poynting::enabled(&cfg).map_err(PyValueError::new_err)?;
     validate_config_checks(&cfg).map_err(PyValueError::new_err)?;
     // a run outside the scope of the run, of the tiled march or of the launch is refused here,
     // under the name those checks give it after the seed, with no row of the initial state

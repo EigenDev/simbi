@@ -37,11 +37,10 @@ where
         if rk3 != (stages == crate::state::Timestepping::Rk3.stages().len()) {
             return Err("RK3 constrained transport requires matching grid and driver stages".into());
         }
-        if rk3 {
-            kernels.validate_grid(store, false).map_err(|err| err.to_string())?;
-        } else if mhd.poynting.is_some() && store.geom.whole_span.is_some() {
-            return Err("the poynting energy-flux transfer on tiles requires RK3".into());
+        if mhd.poynting.is_some() && stages != store.timestepping.stages().len() {
+            return Err("CT energy transport requires matching grid and driver stages".into());
         }
+        kernels.validate_grid(store, false).map_err(|err| err.to_string())?;
     }
     Ok(())
 }

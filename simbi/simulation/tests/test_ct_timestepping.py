@@ -100,11 +100,14 @@ def _vortex(regime, dimensions):
 @ph.cpu_only
 @pytest.mark.parametrize(("dimensions", "method"), [(2, "contact"), (3, "uct")])
 @pytest.mark.parametrize(
-    ("regime", "precision"),
-    [("nmhd", "f32"), ("nmhd", "f64"), ("imhd", "f64"), ("rmhd", "f32"), ("rmhd", "f64")],
+    ("regime", "precision", "scheme"),
+    [
+        ("nmhd", "f32", "rk3"), ("nmhd", "f64", "rk3"), ("imhd", "f64", "rk3"),
+        ("rmhd", "f32", "rk3"), ("rmhd", "f64", "rk3"), ("rmhd", "f64", "rk2"),
+    ],
 )
-def test_rk3_vortex_keeps_the_discrete_divergence_across_driver_cuts(
-    tmp_path, precision, regime, dimensions, method, monkeypatch, capfd
+def test_vortex_keeps_the_discrete_divergence_across_driver_cuts(
+    tmp_path, precision, regime, dimensions, method, scheme, monkeypatch, capfd
 ):
     from simbi.simulation.tests.test_launch import _same_state
 
@@ -120,7 +123,7 @@ def test_rk3_vortex_keeps_the_discrete_divergence_across_driver_cuts(
             resolution=cells,
             ct_method=method,
             data_directory=directory,
-            timestepping="rk3",
+            timestepping=scheme,
             field_precision=precision,
             **layout,
         )
@@ -136,14 +139,14 @@ def test_rk3_vortex_keeps_the_discrete_divergence_across_driver_cuts(
     launched = ph.launch(
         script, tmp_path / "workers", 2, cuts=cuts, timeout=120,
         args=["--max-steps", str(steps), "--resolution", ",".join(map(str, cells)), "--ct-method", method,
-              "--timestepping", "rk3", "--field-precision", precision],
+              "--timestepping", scheme, "--field-precision", precision],
     )
     assert launched.exits == {0: 0, 1: 0}
     paths.append(launched.final)
     for path in paths:
         with h5py.File(path, "r") as checkpoint:
             meta = checkpoint["metadata"].attrs
-            assert meta["timestepping"] == "rk3" and meta["field_precision"] == precision
+            assert meta["timestepping"] == scheme and meta["field_precision"] == precision
             assert meta["iteration"] == steps and meta["time"] > 0
             field = checkpoint["level_0/partition_0/hydro/magnetic"]
             assert meta["solver"] == "hlld" and meta["ct_method"] == method
@@ -170,13 +173,13 @@ def test_rk3_vortex_keeps_the_discrete_divergence_across_driver_cuts(
                 scale += cells[dd] * np.max(np.abs(faces))
             assert np.max(np.abs(divergence)) < 16 * steps * np.finfo(dtype).eps * scale
     for path in paths[1:]:
-        _same_state(path, paths[0], f"{regime} RK3 {precision}")
+        _same_state(path, paths[0], f"{regime} {scheme} {precision}")
 
 
 @ph.cpu_only
-@pytest.mark.parametrize("precision", ["f32", "f64"])
+@pytest.mark.parametrize(("scheme", "precision", "last_stage"), [("rk2", "f64", 1), ("rk3", "f32", 2), ("rk3", "f64", 2)])
 @pytest.mark.parametrize("method", ["contact", "uct"])
-def test_rk3_energy_correction_and_retry_cross_a_worker_cut(tmp_path, precision, method):
+def test_energy_correction_and_retry_cross_a_worker_cut(tmp_path, scheme, precision, last_stage, method):
     from simbi.simulation.tests.test_launch import _same_state
 
     def launch(name, workers, fault=None):
@@ -184,21 +187,21 @@ def test_rk3_energy_correction_and_retry_cross_a_worker_cut(tmp_path, precision,
             "simbi/simulation/tests/fixtures/rmhd_vortex.py", tmp_path / name, workers,
             cuts=[[11], []] if workers == 2 else [[], []],
             args=["--max-steps", "3", "--resolution", "24,20,1", "--ct-method", method,
-                  "--timestepping", "rk3", "--field-precision", precision],
+                  "--timestepping", scheme, "--field-precision", precision],
             env=ph.environment(fault), timeout=120,
         )
         retries = int(bool(fault and fault.startswith("reject:")))
         assert result.reports() == {rank: (3, retries) for rank in range(workers)}
         with h5py.File(result.final) as checkpoint:
             meta = checkpoint["metadata"].attrs
-            assert meta["poynting_energy_flux"] and meta["timestepping"] == "rk3"
+            assert meta["poynting_energy_flux"] and meta["timestepping"] == scheme
             assert meta["field_precision"] == precision and meta["ct_method"] == method
             level = checkpoint["level_0"]
             return result.final, float(level.attrs["dt"])
 
     clean, full = launch("clean", 1)
     # the final stage marks the last cell of the left tile.
-    fault = "trouble:2:2:10:7"
+    fault = f"trouble:2:{last_stage}:10:7"
     one, _ = launch("marked", 1, fault)
     cut, _ = launch("neighbor", 2, fault)
     with h5py.File(clean) as base, h5py.File(one) as corrected:
@@ -208,7 +211,7 @@ def test_rk3_energy_correction_and_retry_cross_a_worker_cut(tmp_path, precision,
         assert base[key][neighbor] != corrected[key][neighbor]
     _same_state(cut, one, "corrected shared face")
 
-    retried, accepted = launch("retry", 2, "reject:1:2:2")
+    retried, accepted = launch("retry", 2, f"reject:1:2:{last_stage}")
     assert 0 < accepted == full / 2
     bits = int(np.float64(accepted).view(np.uint64))
     capped, _ = launch("capped", 1, f"cap:2:{bits}")

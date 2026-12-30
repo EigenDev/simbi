@@ -147,9 +147,9 @@ macro_rules! magnetized_gas_tiles {
                 .seed_faces_indexed(&magnetic[0..$d])
                 .build();
             // the immersed bodies and their shaped walls, every tile holding the whole set
-            let sim = if !bodies::carries_bodies(cfg) { sim } else { assembly::attach_bodies_and_shapes!(sim, cfg, $d) };
+            let mut sim = if !bodies::carries_bodies(cfg) { sim } else { assembly::attach_bodies_and_shapes!(sim, cfg, $d) };
             let settings = kernels::KernelSettings::of(cfg, <$regime as Regime<f64, $d>>::SPEC);
-            let sub = kernels::mhd_kernels(sim.substrate(), &settings, kernels::LevelRole::Root).map_err(|e| format!("tile {flat}: {e}"))?;
+            let sub = kernels::mhd_root(sim.substrate(), &mut sim.store, &settings).map_err(|e| format!("tile {flat}: {e}"))?;
             tiles.push((sim, sub));
         }
         if cfg.seeds_tracers() {

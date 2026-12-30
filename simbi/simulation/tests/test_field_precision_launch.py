@@ -198,6 +198,12 @@ def test_a_corrected_face_crosses_the_worker_cut_and_the_partition_changes_on_re
     # a fresh launch on the two workers
     _launch(script, tmp_path / "launched", layout, *flags)
     _same(_only(tmp_path / "launched", "*final*.h5"), whole, f"{precision}: the two workers against the whole grid")
+    # the same energy transport must be active on both sides of the handoff
+    for path in (marks[0], _only(tmp_path / "launched", "*final*.h5")):
+        with h5py.File(path, "r") as checkpoint:
+            meta = checkpoint["metadata"].attrs
+            assert meta["timestepping"] == "rk2" and meta["field_precision"] == precision
+            assert bool(meta["poynting_energy_flux"]) == (precision == "f64")
     # whole grid -> two workers -> whole grid, each from the checkpoint the one before wrote
     done = _launch(script, tmp_path / "onto-workers", layout, "--checkpoint", str(marks[0]))
     handed = _scheduled(tmp_path / "onto-workers")

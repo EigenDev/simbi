@@ -13,6 +13,7 @@ use symbi::prelude::{
     MemorySpace, RhdSubstrateKernelSet, Solver, TaubMathews,
 };
 use symbi::regimes::substrate_kernels::GradientBc;
+use symbi::regimes::substrate_mhd::MhdSubstrateKernelSet;
 use symbi_hydro::regime::Regime;
 use symbi_sim::state::CtMethod;
 use symbi_sim::substrate_seam::{WithExcision, WithResistivity, WithViscosity};
@@ -32,6 +33,7 @@ pub(super) struct KernelSettings<'c> {
     eos: symbi::EosArm,
     solver: Solver,
     ct_method: CtMethod,
+    poynting_energy_flux: bool,
     azimuthal_shear: Option<symbi_hydro::viscous::AzimuthalShear>,
     outward_walls: [[bool; 2]; 3],
     viscosity: f64,
@@ -55,6 +57,7 @@ impl<'c> KernelSettings<'c> {
             eos: build_eos(cfg),
             solver: cfg.solver,
             ct_method: cfg.ct_method,
+            poynting_energy_flux: cfg.poynting_energy_flux,
             azimuthal_shear: cfg.azimuthal_shear,
             outward_walls: cfg.outward_only_walls,
             viscosity: cfg.viscosity,
@@ -167,14 +170,32 @@ pub(super) fn iso_kernels<const D: usize>(
     Ok(attach_gradient_walls(ks, settings.gradient_walls, |ks, wall| ks.with_gradient_boundary(wall).0))
 }
 
+/// bind the selected energy method and its face storage together on a
+/// whole grid or a tile. RK3 grids already own this storage at allocation.
+pub(super) fn mhd_root<R: Regime<f64, D>, const D: usize>(
+    sub: MhdSubstrateKernelSet<R, DefaultMemory, f64, D>,
+    store: &mut symbi_sim::state::FieldStore<D, 3, DefaultMemory, f64>,
+    settings: &KernelSettings,
+) -> Result<MhdSubstrateKernelSet<R, DefaultMemory, f64, D>, String> {
+    let kernels = mhd_kernels(sub, settings, LevelRole::Root)?;
+    if settings.poynting_energy_flux {
+        let kernels = kernels.with_poynting_energy_flux()?;
+        let fields = store.fields.mhd.as_mut().ok_or("CT energy requires magnetic fields")?;
+        fields.alloc_poynting(&store.geom.allocated).map_err(|err| err.to_string())?;
+        Ok(kernels)
+    } else {
+        Ok(kernels)
+    }
+}
+
 /// the kernel set of one level of a magnetized run (newtonian, relativistic or isothermal MHD): the
 /// limiter, the solver and the CT method, viscosity and alpha, resistivity, the excision on the
 /// root, then the user sources and the driven boundaries in their id order.
 pub(super) fn mhd_kernels<R: Regime<f64, D>, const D: usize>(
-    sub: symbi::regimes::substrate_mhd::MhdSubstrateKernelSet<R, DefaultMemory, f64, D>,
+    sub: MhdSubstrateKernelSet<R, DefaultMemory, f64, D>,
     settings: &KernelSettings,
     role: LevelRole,
-) -> Result<symbi::regimes::substrate_mhd::MhdSubstrateKernelSet<R, DefaultMemory, f64, D>, String> {
+) -> Result<MhdSubstrateKernelSet<R, DefaultMemory, f64, D>, String> {
     let ks = sub
         .theta(settings.theta)
         .with_solver(settings.solver)
@@ -338,6 +359,7 @@ mod kernel_construction_tests {
             eos: symbi::EosArm::IdealGamma,
             solver: Solver::Hllc,
             ct_method: CtMethod::Uct,
+            poynting_energy_flux: false,
             azimuthal_shear: None,
             outward_walls: [[false; 2]; 3],
             viscosity: 2.0e-3,

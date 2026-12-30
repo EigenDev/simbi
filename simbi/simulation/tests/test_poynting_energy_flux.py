@@ -87,6 +87,16 @@ def test_a_checkpoint_with_a_different_energy_method_refuses_restart(tmp_path, m
             call(problem)
     assert not list((tmp_path / "switch").rglob("*.h5"))
 
+    from simbi.simulation.tests import parity_harness as ph
+
+    workers = ph.launch(
+        "simbi_configs/examples/srmhd/magnetic_blast.py", tmp_path / "workers", 2,
+        cuts=[[31], []], args=["--checkpoint", str(first), "--max-steps", "2"],
+        timeout=120, expect_ok=False,
+    )
+    assert workers.returncode != 0 and not workers.files
+    assert "poynting_energy_flux = false" in workers.stderr
+
 
 @pytest.mark.simulation
 @pytest.mark.parametrize("change", [
@@ -232,13 +242,13 @@ def test_relativistic_rk3_requires_ct_energy_before_launch(tmp_path, change):
 
 
 @pytest.mark.simulation
-@pytest.mark.parametrize("precision", ["f32", "f64"])
+@pytest.mark.parametrize(("scheme", "precision"), [("rk2", "f64"), ("rk3", "f32"), ("rk3", "f64")])
 @pytest.mark.parametrize("method", [CtMethod.CONTACT, CtMethod.UCT])
-def test_rk3_blast_restarts_on_two_workers_with_the_same_face_work(tmp_path, precision, method):
+def test_blast_restarts_on_two_workers_with_the_same_face_work(tmp_path, scheme, precision, method):
     from simbi.simulation.tests import parity_harness as ph
     from simbi.simulation.tests.test_field_precision_launch import _same
 
-    settings = dict(timestepping="rk3", field_precision=precision, solver=Solver.HLLE, ct_method=method)
+    settings = dict(timestepping=scheme, field_precision=precision, solver=Solver.HLLE, ct_method=method)
     first, enabled, start, _ = _blast(tmp_path / "first", 1, **settings)
     reference, retained, end, _ = _blast(tmp_path / "continuous", 2, **settings)
     assert enabled and retained and end > start > 0
@@ -250,7 +260,7 @@ def test_rk3_blast_restarts_on_two_workers_with_the_same_face_work(tmp_path, pre
     assert workers.exits == {0: 0, 1: 0}
     with h5py.File(workers.final) as checkpoint:
         meta = checkpoint["metadata"].attrs
-        assert meta["poynting_energy_flux"] and meta["timestepping"] == "rk3"
+        assert meta["poynting_energy_flux"] and meta["timestepping"] == scheme
         assert meta["solver"] == "hlle" and meta["ct_method"] == method.value
         assert meta["field_precision"] == precision
     _same(workers.final, reference, "one grid to two workers")
