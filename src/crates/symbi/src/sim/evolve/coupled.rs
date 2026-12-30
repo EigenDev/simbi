@@ -19,7 +19,9 @@ mod hierarchy;
 mod history;
 mod interface;
 mod mesh;
+mod packets;
 mod panels;
+mod projection;
 mod routes;
 mod storage;
 mod tiles;
@@ -29,7 +31,7 @@ use super::{KernelSet, NoDepletion, Recording, march};
 use crate::prelude::Solver;
 use crate::regimes::substrate_rmhd::RmhdSubstrateKernelSet;
 use crate::sim::state::*;
-use geometry::{Pair, Q};
+use geometry::{Pair, Primitive};
 pub use hierarchy::{CoupledHierarchy, CoupledTiles, CoupledWorker};
 use symbi_geometry::Cartesian;
 use symbi_hydro::{eos::IdealGas, rmhd::Rmhd};
@@ -56,7 +58,7 @@ type Kernels = RmhdSubstrateKernelSet<HostMemory, f64, 2>;
 const EOS: IdealGas<f64> = IdealGas { gamma: 4. / 3. };
 const THETA: f64 = 1.5;
 
-fn valid(q: &Q) -> bool {
+fn valid(q: &Primitive) -> bool {
     q.iter().all(|x| x.is_finite())
         && q[0] > 0.
         && q[1] > 0.
@@ -134,7 +136,7 @@ impl<'a> CoupledRk3<'a> {
         Ok(Self {
             sim,
             kernels,
-            work: Workspace::new(mesh),
+            work: Workspace::new(mesh)?,
         })
     }
     pub fn state(&self) -> &Sim {

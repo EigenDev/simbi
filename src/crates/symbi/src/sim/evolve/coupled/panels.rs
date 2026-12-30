@@ -81,6 +81,29 @@ impl<const W: usize> Piece<W> {
         (u, v)
     }
 }
+/// ordered evaluation points for a continuous face or a piecewise corner.
+/// a closed panel reuses its left sample from the preceding right endpoint.
+#[derive(Clone, Copy)]
+pub(super) enum Rule {
+    Closed,
+    Open,
+}
+impl Rule {
+    pub fn times(self, cuts: &[f64]) -> impl Iterator<Item = f64> + '_ {
+        let mut left = 0.;
+        std::iter::once(0.).chain(cuts.iter().copied().chain([1.]).flat_map(move |right| {
+            let mid = (left + right) * 0.5;
+            let offset = (right - left) * 0.5 * 0.6f64.sqrt();
+            left = right;
+            match self {
+                Self::Closed => [Some(mid), Some(right), None],
+                Self::Open => [Some(mid - offset), Some(mid), Some(mid + offset)],
+            }
+            .into_iter()
+            .flatten()
+        }))
+    }
+}
 pub(super) struct Trace<const W: usize> {
     parts: Vec<Piece<W>>,
     base: [f64; W],
@@ -90,29 +113,38 @@ pub(super) struct Trace<const W: usize> {
     pub(super) add: [f64; W],
 }
 impl<const W: usize> Trace<W> {
+    #[cfg(test)]
     pub(super) fn integrate(
         cuts: &[f64],
         f: impl Fn(f64) -> Option<[f64; W]>,
         open: bool,
     ) -> Option<Self> {
+        let rule = if open { Rule::Open } else { Rule::Closed };
+        let values = rule.times(cuts).map(f).collect::<Option<Vec<_>>>()?;
+        Self::from_samples(cuts, rule, &mut values.into_iter())
+    }
+
+    pub(super) fn from_samples(
+        cuts: &[f64],
+        rule: Rule,
+        values: &mut impl Iterator<Item = [f64; W]>,
+    ) -> Option<Self> {
         let mut parts = Vec::with_capacity(cuts.len() + 1);
-        let base = f(0.)?;
+        let base = values.next()?;
         let mut start = [0.; W];
         let mut first = start;
         let mut l = 0.;
         let mut left = start;
-        let delta = |t| {
-            let v = f(t)?;
+        let mut delta = || {
+            let v = values.next()?;
             Some(std::array::from_fn(|ii| v[ii] - base[ii]))
         };
         for r in cuts.iter().copied().chain([1.]) {
             assert!(r > l && r <= 1.);
-            let mid = (l + r) * 0.5;
-            let samples = if open {
+            let samples = if matches!(rule, Rule::Open) {
                 // the three interior Gauss samples preserve the integral and first moment.
                 let c = 0.6f64.sqrt();
-                let off = (r - l) * 0.5 * c;
-                let [a, b, d] = [delta(mid - off)?, delta(mid)?, delta(mid + off)?];
+                let [a, b, d] = [delta()?, delta()?, delta()?];
                 let edge = |sign: f64| {
                     std::array::from_fn(|kk| {
                         b[kk]
@@ -122,7 +154,7 @@ impl<const W: usize> Trace<W> {
                 };
                 [edge(-1.), b, edge(1.)]
             } else {
-                [left, delta(mid)?, delta(r)?]
+                [left, delta()?, delta()?]
             };
             let p = Piece {
                 l,

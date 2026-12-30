@@ -1,0 +1,241 @@
+// =============================================================================
+// sampled.rs
+//
+// independent RMHD face and corner samples at prescribed quadrature times.
+// the caller supplies the reconstructed states and the signed fan bounds.
+// an inherited circulation comes from the coincident fine corner.
+//
+// usage:
+//   let program = SampleKernel::FanX.trace();
+// =============================================================================
+use crate::constrained_transport::{continuous_contact_emf, lab_density};
+use symbi_algebra::{FaceNormal, Normalized, Physical, Tensor};
+use symbi_carrier::Scalar;
+use symbi_hydro::{
+    Density, EnergySlot, Pressure,
+    eos::IdealGas,
+    mhd_state::MhdPrim,
+    riemann::{hlle_state_with_speeds, hlle_with_speeds},
+    rmhd::Rmhd,
+    state::Prim,
+};
+use symbi_ir::{FieldBind, Gv, KernelProgram, KernelWrite, TraceCx, trace_kernel};
+
+/// a single lane holds an independent sample, so the same kernels cover
+/// nonuniform panel counts, interface corrections and mesh partitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleKernel {
+    FanX,
+    FanY,
+    Corner,
+    Reconstruct,
+    Tangent,
+}
+
+impl SampleKernel {
+    pub const ALL: [Self; 5] = [
+        Self::FanX,
+        Self::FanY,
+        Self::Corner,
+        Self::Reconstruct,
+        Self::Tangent,
+    ];
+
+    pub fn shape(self) -> (usize, usize) {
+        match self {
+            Self::FanX | Self::FanY => (18, 8),
+            Self::Corner => (46, 5),
+            Self::Reconstruct => (32, 16),
+            Self::Tangent => (16, 8),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::FanX => "rmhd_sample_fan_x",
+            Self::FanY => "rmhd_sample_fan_y",
+            Self::Corner => "rmhd_sample_corner",
+            Self::Reconstruct => "rmhd_sample_plm",
+            Self::Tangent => "rmhd_sample_tangent",
+        }
+    }
+
+    pub fn trace(self) -> KernelProgram {
+        trace_kernel(|cx| match self {
+            Self::FanX | Self::FanY => {
+                let axis = usize::from(self == Self::FanY);
+                let gamma = cx.scalar("gamma");
+                writes(resolve(axis, gamma, inputs(cx)))
+            }
+            Self::Corner => writes(circulation(inputs(cx))),
+            Self::Reconstruct => writes(reconstruct(cx.scalar("theta"), inputs(cx))),
+            Self::Tangent => writes(response(cx.scalar("gamma"), inputs(cx))),
+        })
+    }
+}
+
+/// the ordered columns have one spelling on both sides of the kernel ABI.
+pub fn input(ii: usize) -> FieldBind {
+    FieldBind::scratch(format!("sample_in_{ii}"))
+}
+
+pub fn output(ii: usize) -> FieldBind {
+    FieldBind::scratch(format!("sample_out_{ii}"))
+}
+
+fn inputs<'t, const N: usize>(cx: TraceCx<'t>) -> [Gv<'t>; N] {
+    std::array::from_fn(|ii| cx.field(&format!("sample_in_{ii}"), input(ii)))
+}
+
+fn writes<const N: usize>(values: [Gv<'_>; N]) -> Vec<KernelWrite> {
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(ii, value)| KernelWrite::new(format!("sample_out_{ii}"), output(ii), value.node()))
+        .collect()
+}
+
+/// two physical states in density, pressure, velocity, magnetic order,
+/// then the interpolated lower and upper speeds of the same fan.
+pub fn face_row<S: Copy>([left, right]: [[S; 8]; 2], [lo, hi]: [S; 2]) -> [S; 18] {
+    let [dl, pl, ul, vl, wl, xl, yl, zl] = left;
+    let [dr, pr, ur, vr, wr, xr, yr, zr] = right;
+    [
+        dl, pl, ul, vl, wl, xl, yl, zl, dr, pr, ur, vr, wr, xr, yr, zr, lo, hi,
+    ]
+}
+
+fn resolve<S: Scalar>(axis: usize, gamma: S, row: [S; 18]) -> [S; 8] {
+    let state = |start: usize| {
+        let [rho, p, u, v, w, x, y, z] = std::array::from_fn(|ii| row[start + ii]);
+        MhdPrim::new(
+            Prim::adiabatic(Density(rho), Tensor::new([u, v, w]), Pressure(p)),
+            Tensor::new([x, y, z]),
+        )
+    };
+    let eos = IdealGas { gamma };
+    let normal: Normalized<Physical<S, 3>> = Normalized::axis(axis);
+    let (left, right, lo, hi) = (state(0), state(8), row[16], row[17]);
+    let flux = hlle_with_speeds(&Rmhd, &eos, &left, &right, &normal, S::ZERO, lo, hi);
+    let field = hlle_state_with_speeds(&Rmhd, &eos, &left, &right, &normal, S::ZERO, lo, hi);
+    [
+        flux.den(),
+        flux.nrg().value(),
+        flux.mom()[0],
+        flux.mom()[1],
+        flux.mom()[2],
+        flux.mag()[2],
+        flux.mag()[1 - axis],
+        field.mag()[1 - axis],
+    ]
+}
+
+/// each of the four positions supplies the cell data needed by the contact
+/// stencil and the mass flux, induction pair and speeds of its incident fan.
+pub fn corner_row<S: Scalar>(cells: [[S; 8]; 4], fans: [[S; 10]; 4], shared: Option<S>) -> [S; 46] {
+    let mut row = [S::ZERO; 46];
+    for (slot, (cell, fan)) in row[..44]
+        .chunks_exact_mut(11)
+        .zip(cells.into_iter().zip(fans))
+    {
+        let [rho, _, vx, vy, vz, bx, by, _] = cell;
+        let [mass, _, _, _, _, _, flux, resolved, lo, hi] = fan;
+        slot.copy_from_slice(&[rho, vx, vy, vz, bx, by, mass, flux, resolved, lo, hi]);
+    }
+    if let Some(emf) = shared {
+        row[44] = S::ONE;
+        row[45] = emf;
+    }
+    row
+}
+
+fn circulation<S: Scalar>(row: [S; 46]) -> [S; 5] {
+    let cells: [[_; 11]; 4] = std::array::from_fn(|ii| std::array::from_fn(|jj| row[11 * ii + jj]));
+    let orient = |ii: usize, value: S| if ii < 2 { -value } else { value };
+    let electric = continuous_contact_emf(
+        std::array::from_fn(|ii| orient(ii, cells[ii][7])),
+        cells.map(|[_, vx, vy, _, bx, by, ..]| vy * bx - vx * by),
+        cells.map(|values| values[6]),
+        cells.map(|[rho, vx, vy, vz, ..]| lab_density(rho, [vx, vy, vz])),
+        cells.map(|values| [values[9], values[10]]),
+    );
+    let emf = S::select(row[44].cmp_gt(S::ZERO), row[45], electric);
+    let work = |ii: usize| (orient(ii, emf) - cells[ii][7]) * cells[ii][8];
+    [emf, work(0), work(1), work(2), work(3)]
+}
+
+/// the two states straddle the same face. the staggered field fixes
+/// their common normal component when assembling the fan.
+fn reconstruct<S: Scalar>(theta: S, row: [S; 32]) -> [S; 16] {
+    let pairs: [_; 8] = std::array::from_fn(|kk| {
+        crate::reconstruction::plm(std::array::from_fn(|jj| row[8 * jj + kk]), theta)
+    });
+    std::array::from_fn(|kk| if kk < 8 { pairs[kk].0 } else { pairs[kk - 8].1 })
+}
+
+pub fn tangent_row<S: Copy>(q: [S; 8], du: [S; 6], db: [S; 2]) -> [S; 16] {
+    let mut row = [q[0]; 16];
+    row[..8].copy_from_slice(&q);
+    row[8..14].copy_from_slice(&du);
+    row[14..].copy_from_slice(&db);
+    row
+}
+
+fn response<S: Scalar>(gamma: S, row: [S; 16]) -> [S; 8] {
+    tangent(
+        gamma,
+        std::array::from_fn(|ii| row[ii]),
+        std::array::from_fn(|ii| row[ii + 8]),
+        [row[14], row[15]],
+    )
+}
+
+fn dot<S: Scalar>(a: [S; 3], b: [S; 3]) -> S {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+// differentiate the ideal RMHD inverse with respect to the gas update,
+// the cell B_z flux and the two face means from the integrated curl.
+// eliminating dv and dp gives one scalar equation for dZ, Z = rho h W^2.
+pub fn tangent<S: Scalar>(
+    gamma: S,
+    [rho, p, u, v, w, x, y, bb]: [S; 8],
+    [d, tau, sx, sy, sz, bz]: [S; 6],
+    [bx, by]: [S; 2],
+) -> [S; 8] {
+    let b = [x, y, bb];
+    let vel = [u, v, w];
+    let ds = [sx, sy, sz];
+    let db = [bx, by, bz];
+    let a = S::ONE - dot(vel, vel);
+    let c = gamma / (gamma - S::ONE);
+    let z = (rho + c * p) / a;
+    let bs = dot(b, b);
+    let vb = dot(vel, b);
+    let bd = dot(b, db);
+    let vd = dot(vel, db);
+    // invert (Z+B^2) I - B B^T for the constant and dZ terms.
+    let inv = |r: [S; 3]| -> [S; 3] {
+        let m = dot(b, r) / z;
+        std::array::from_fn(|ii| (r[ii] + b[ii] * m) / (z + bs))
+    };
+    let start = inv(std::array::from_fn(|ii| {
+        ds[ii] - S::TWO * bd * vel[ii] + vd * b[ii] + vb * db[ii]
+    }));
+    let gain = inv(vel);
+    let magnetic: [S; 3] = std::array::from_fn(|ii| bs * vel[ii] - vb * b[ii]);
+    let pressure = (S::TWO - a) * bd - vb * vd - (tau + d);
+    let l: [S; 3] = std::array::from_fn(|ii| (S::TWO * z - rho / a) * vel[ii] + c * magnetic[ii]);
+    let dz = -(a.sqrt() * d + c * pressure + dot(l, start)) / (c - a - dot(l, gain));
+    let dv: [S; 3] = std::array::from_fn(|ii| start[ii] - gain[ii] * dz);
+    let dp = dz + pressure + dot(magnetic, dv);
+    [
+        a.sqrt() * d - rho / a * dot(vel, dv),
+        dp,
+        dv[0],
+        dv[1],
+        dv[2],
+        db[0],
+        db[1],
+        db[2],
+    ]
+}

@@ -7,7 +7,7 @@
 //
 // usage:
 //   let sites = Sites::on(layout);
-//   let entry = sites.allocate::<Q>(1);
+//   let entry = sites.allocate::<Staggered>(1);
 // =============================================================================
 use super::tiles::Layout;
 use std::{
@@ -98,6 +98,9 @@ impl<T> Rows<T> {
             sites: Sites::all(data.len()),
             data,
         }
+    }
+    pub fn local_rows(&mut self) -> &mut [T] {
+        &mut self.data
     }
     pub fn resident(&self) -> &[T] {
         assert!(self.sites.local.is_none());

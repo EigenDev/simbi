@@ -63,3 +63,44 @@ fn aot_dim_generic_rhd_2d_blobs_render() {
     renders(RHD_FACE_FLUX_2D_0_IR, "rhd_face_flux_2d_0");
     renders(RHD_GODUNOV_STAGE_2D_IR, "rhd_godunov_stage_2d");
 }
+#[test]
+fn predictor_lanes_keep_the_same_device_interface_in_both_precisions() {
+    use symbi_ir::emit::{Precision, Target};
+    for name in [
+        "rmhd_c2p_2d",
+        "rmhd_wave_speeds_cell_2d",
+        "rmhd_sample_fan_x",
+        "rmhd_sample_fan_y",
+        "rmhd_sample_corner",
+        "rmhd_sample_plm",
+        "rmhd_sample_tangent",
+    ] {
+        let ir = symbi_aot::ir_by_name(name).expect("missing RMHD forecast operator");
+        let layout = |target, precision| {
+            let descriptor = symbi_ir::render_from_ir(ir, target, precision);
+            assert_eq!(descriptor.kernel_name, name);
+            assert!(descriptor.source.contains("__global__"));
+            assert!(descriptor.source.contains(name));
+            let fields: Vec<_> = descriptor
+                .field_bindings
+                .into_iter()
+                .map(|port| (port.field, port.buffer_index, port.is_output))
+                .collect();
+            assert!(fields.iter().any(|p| p.2));
+            assert!(fields.iter().any(|p| !p.2));
+            (fields, descriptor.param_names, descriptor.scalar_is_int)
+        };
+        let reference = layout(Target::Cuda, Precision::F64);
+        for (target, precision) in [
+            (Target::Cuda, Precision::F32),
+            (Target::Hip, Precision::F64),
+            (Target::Hip, Precision::F32),
+        ] {
+            assert_eq!(
+                reference,
+                layout(target, precision),
+                "{name} {target:?} {precision:?}"
+            );
+        }
+    }
+}

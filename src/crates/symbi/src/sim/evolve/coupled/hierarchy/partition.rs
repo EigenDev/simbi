@@ -45,7 +45,10 @@ impl Composite {
             layouts[ll - 1].coverage = Some(cov);
         }
         super::super::routes::bind(&mut layouts);
-        let work = layouts.iter().map(Workspace::on).collect();
+        let work = layouts
+            .iter()
+            .map(Workspace::on)
+            .collect::<symbi_xpu::Result<_>>()?;
         let buffers = layouts
             .into_iter()
             .map(Buffer::new)

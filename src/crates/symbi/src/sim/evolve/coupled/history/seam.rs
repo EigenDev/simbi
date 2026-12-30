@@ -8,14 +8,14 @@
 //   Child::Halves([&first, &second]) supplies the parent corrector.
 // =============================================================================
 use super::super::interface::Interface;
-use super::{History, Time, Trace, U};
+use super::{Conserved, History, Time, Trace};
 use std::collections::HashMap;
 
 type Cell = [isize; 2];
 
 pub(in super::super) struct Rim {
     mesh: super::Mesh,
-    normal: [HashMap<Cell, U>; 2],
+    normal: [HashMap<Cell, Conserved>; 2],
     corners: HashMap<Cell, Trace<5>>,
 }
 
@@ -56,7 +56,7 @@ pub(in super::super) enum Child<'a> {
     Halves([&'a Rim; 2]),
 }
 impl<'a> Child<'a> {
-    pub(super) fn normal(self, c: Cell, dd: usize, time: Time) -> Option<U> {
+    pub(super) fn normal(self, c: Cell, dd: usize, time: Time) -> Option<Conserved> {
         let [a, b] = match self {
             Self::Single(h) => {
                 let fine = h.view(None).at(time);

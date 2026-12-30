@@ -11,14 +11,14 @@ use super::{
     PredictionCounts, StageArgs, Store, Tree,
     exchange::Team,
     fan::{Nodes, Point},
-    geometry::{Q, U},
+    geometry::{Conserved, Staggered},
     history::{View, predict},
     mesh::Mesh,
     storage::{Rows, Sites},
     tiles::Layout,
 };
 
-fn stored(s: &Store, c: [isize; 2], ii: usize, mesh: Mesh) -> Q {
+fn stored(s: &Store, c: [isize; 2], ii: usize, mesh: Mesh) -> Staggered {
     let u = &s.fields.cons;
     let m = s.fields.mhd.as_ref().unwrap();
     // gas is cell-centered. each staggered component owns one
@@ -67,7 +67,7 @@ fn input(s: &Store, c: [isize; 2], ii: usize, mesh: Mesh) -> Point {
     Point { q, b, w }
 }
 
-pub(super) fn flux(s: &Store, dd: usize, c: [isize; 2]) -> U {
+pub(super) fn flux(s: &Store, dd: usize, c: [isize; 2]) -> Conserved {
     let f = &s.fields.flux[dd];
     [
         *f.den.at(c),
@@ -79,7 +79,7 @@ pub(super) fn flux(s: &Store, dd: usize, c: [isize; 2]) -> U {
     ]
 }
 
-pub(super) fn set_flux(s: &Store, dd: usize, c: [isize; 2], v: U) {
+pub(super) fn set_flux(s: &Store, dd: usize, c: [isize; 2], v: Conserved) {
     let f = &s.fields.flux[dd];
     f.den.set(c, v[0]);
     f.nrg_field().unwrap().set(c, v[1]);
@@ -120,28 +120,32 @@ fn induction(s: &Store, c: [isize; 2], dd: usize) -> [f64; 2] {
 
 pub(super) struct Workspace {
     pub(super) mesh: Mesh,
-    pub(super) start: Rows<Q>,
+    pub(super) start: Rows<Staggered>,
+    pub(super) packets: super::packets::Packets,
+    pub(super) projection: super::projection::Projection,
     pub(super) nodes: [Nodes; 2],
-    pub(super) faces: Rows<U>,
+    pub(super) faces: Rows<Conserved>,
     pub(super) edges: Rows<f64>,
     intercept: Rows<f64>,
-    pub(super) carry: Rows<U>,
-    entry_carry: Rows<U>,
-    pending: Rows<U>,
+    pub(super) carry: Rows<Conserved>,
+    entry_carry: Rows<Conserved>,
+    pending: Rows<Conserved>,
     pub(super) corrected: bool,
     pub(super) predicted: bool,
     pub(super) counts: PredictionCounts,
 }
 
 impl Workspace {
-    pub(super) fn new(mesh: Mesh) -> Self {
+    pub(super) fn new(mesh: Mesh) -> symbi_xpu::Result<Self> {
         Self::bind(mesh, Sites::all(mesh.size))
     }
-    pub(super) fn on(layout: &Layout) -> Self {
+    pub(super) fn on(layout: &Layout) -> symbi_xpu::Result<Self> {
         Self::bind(layout.mesh, Sites::on(layout))
     }
-    fn bind(mesh: Mesh, sites: Sites) -> Self {
-        Self {
+    fn bind(mesh: Mesh, sites: Sites) -> symbi_xpu::Result<Self> {
+        Ok(Self {
+            packets: super::packets::Packets::new(sites.count())?,
+            projection: super::projection::Projection::new(sites.count())?,
             mesh,
             start: sites.allocate(1),
             nodes: std::array::from_fn(|_| sites.allocate(1)),
@@ -154,7 +158,7 @@ impl Workspace {
             corrected: false,
             predicted: false,
             counts: PredictionCounts::default(),
-        }
+        })
     }
 
     pub(super) fn transfer(&mut self, s: &Store, args: StageArgs) -> bool {
@@ -167,7 +171,15 @@ impl Workspace {
             return false;
         }
         let [a, b] = &self.nodes;
-        let Some(mean) = predict(a, b, self.start.resident(), mesh, args.dt / s.geom.dx[0]) else {
+        let Some(mean) = predict(
+            a,
+            b,
+            self.start.resident(),
+            mesh,
+            args.dt / s.geom.dx[0],
+            &self.projection,
+            &self.packets,
+        ) else {
             return false;
         };
         if !self.prepare(|c| (s, c), mean.view(None)) {

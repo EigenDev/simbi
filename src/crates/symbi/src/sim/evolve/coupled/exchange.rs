@@ -7,8 +7,8 @@
 // usage:
 //   let clean = team.all(local_clean)?;
 // =============================================================================
+use super::packets::{Lane, Packets};
 use super::{panels::Trace, refusal, routes::Route, tiles::Layout};
-use rayon::prelude::*;
 use std::collections::HashMap;
 use std::time::Duration;
 use symbi_fabric::{Fabric, FabricError, Link, OpKind, WorkerId};
@@ -148,36 +148,39 @@ impl<const N: usize> Traces<N> {
 // a face solve belongs to its high-side cell. after the face exchange,
 // each corner reads four completed histories, including remote knots.
 pub(super) enum Solves<'a> {
-    Resident,
-    Sharded(&'a Layout, &'a mut dyn Exchange),
+    Resident(&'a Packets),
+    Sharded(&'a Layout, &'a mut dyn Exchange, &'a Packets),
 }
 impl<'a> Solves<'a> {
-    pub fn on(map: &'a Layout, team: &'a mut Team) -> Self {
+    pub fn on(map: &'a Layout, team: &'a mut Team, packets: &'a Packets) -> Self {
         match team {
-            Team::Local => Self::Resident,
-            Team::Workers(net) => Self::Sharded(map, *net),
+            Team::Local => Self::Resident(packets),
+            Team::Workers(net) => Self::Sharded(map, *net, packets),
         }
     }
     pub fn integrate<const N: usize>(
         &mut self,
         len: usize,
         route: impl Fn(&super::routes::Routes) -> &Route,
-        solve: impl Fn(usize) -> Option<Option<Trace<N>>> + Sync,
+        solve: impl Fn(&mut Lane<'_>, &[usize]) -> Option<Vec<Option<Trace<N>>>> + Sync,
     ) -> Result<Option<Traces<N>>> {
-        let Self::Sharded(map, net) = self else {
-            let rows: Option<Vec<_>> = (0..len).into_par_iter().map(&solve).collect();
-            return Ok(rows.map(Traces::Resident));
+        let (map, net, packets) = match self {
+            Self::Resident(packets) => {
+                return Ok(packets.integrate(len, |ii| ii, solve).map(Traces::Resident));
+            }
+            Self::Sharded(map, net, packets) => (map, net, packets),
         };
         let plan = route(&map.routes);
-        let computed: Option<Vec<_>> = plan
-            .local
-            .par_iter()
-            .map(|&ii| solve(ii)?.map(|tr| (ii, tr)))
-            .collect();
+        let local: Vec<_> = plan.local.iter().copied().collect();
+        let computed = packets.integrate(local.len(), |ii| local[ii], solve);
         if !Team::Workers(*net).all(computed.is_some())? {
             return Ok(None);
         }
-        let mut rows: HashMap<_, _> = computed.unwrap().into_iter().collect();
+        let mut rows: HashMap<_, _> = local
+            .into_iter()
+            .zip(computed.unwrap())
+            .filter_map(|(ii, tr)| tr.map(|t| (ii, t)))
+            .collect();
         let mut packets: Vec<_> = plan
             .peers
             .iter()

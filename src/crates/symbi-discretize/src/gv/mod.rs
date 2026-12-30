@@ -18,6 +18,7 @@
 
 mod fields;
 mod ports;
+pub mod sampled;
 pub(crate) use fields::{gv_load_at, ct_field, ct_field_at, gv_field_at};
 
 mod reconstruction;

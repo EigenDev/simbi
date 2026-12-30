@@ -93,7 +93,8 @@ impl Patch<'_> {
         for ll in self.base..self.base + count {
             let buf = &buffers[ll];
             let mesh = buf.layout.mesh;
-            if !team.all(buf.primitives().is_some())? {
+            let projection = &work[ll - self.base].projection;
+            if !team.all(buf.primitives(projection).is_some())? {
                 return Ok(None);
             }
             if ll > self.base {
@@ -109,10 +110,16 @@ impl Patch<'_> {
                     buf.set(mesh.cell(ii), values);
                 }
             }
-            projected.push(work[ll - self.base].nodes[0].map(|ii, _| {
+            let mut points = work[ll - self.base].nodes[0].map(|ii, _| {
                 let r = row(ii);
-                Point::new(std::array::from_fn(|kk| r[kk]), [r[8], r[9]])
-            }));
+                Point {
+                    q: std::array::from_fn(|kk| r[kk]),
+                    b: [r[8], r[9]],
+                    ..Default::default()
+                }
+            });
+            projection.speeds(points.local_rows());
+            projected.push(points);
         }
         Ok(Some(projected))
     }
@@ -155,7 +162,7 @@ impl Patch<'_> {
                 &parent
             };
             let scale = self.dt / self.buffers[self.base + ii].layout.dx;
-            let solves = Solves::on(&self.buffers[self.base + ii].layout, team);
+            let solves = Solves::on(&self.buffers[self.base + ii].layout, team, &w.packets);
             let Some(h) = history::trial(
                 &w.nodes[0],
                 end(ii),
@@ -237,7 +244,7 @@ pub(super) fn forecast(
             Some(prev.view(trial_child.as_ref())),
             child.as_ref().map(history::Child::Single),
             scale(ll),
-            Solves::Resident,
+            Solves::Resident(&w.packets),
         )
         .expect("resident history")?;
         w.prepare(|c| (&h.levels[ll].state, c), history.view(child.as_ref()))

@@ -3,20 +3,23 @@
 // integrate the common electric field and the compatible energy on four faces.
 // usage: assemble each corner from north, south, east and west traces.
 // =============================================================================
+mod sampling;
 mod seam;
 pub(super) use seam::{Child, Rim};
 
 use super::exchange::{Solves, Traces};
-use super::fan::{Fan, Nodes, Path, Point, read, solve};
-use super::geometry::{Pair, Q, U, recover, tangent};
+use super::fan::{Fan, Nodes, Point};
+use super::geometry::{Conserved, Pair, Primitive, Staggered};
 use super::mesh::Mesh;
-use super::panels::{Time, Trace, interpolate, sorted};
+use super::panels::{Time, Trace};
+#[cfg(test)]
 use symbi_discretize::constrained_transport::{continuous_contact_emf, lab_density};
 
 // one circulation and four oriented contributions to face work. integrate
 // the product before averaging so the field and EMF can evolve together.
 type Edge = [f64; 5];
-fn corner(q: [Q; 4], fans: [Fan; 4], shared: Option<f64>) -> Option<Edge> {
+#[cfg(test)]
+pub(super) fn corner(q: [Primitive; 4], fans: [Fan; 4], shared: Option<f64>) -> Option<Edge> {
     if !q.iter().all(super::valid) || !fans.iter().all(|v| v[8] < 0. && v[9] > 0.) {
         return None;
     }
@@ -42,7 +45,7 @@ fn corner(q: [Q; 4], fans: [Fan; 4], shared: Option<f64>) -> Option<Edge> {
     }))
     .filter(|v| v.iter().all(|x| x.is_finite()))
 }
-fn complete(mut f: Fan, l: Edge, r: Edge, dd: usize) -> U {
+fn complete(mut f: Fan, l: Edge, r: Edge, dd: usize) -> Conserved {
     f[1] += 0.5 * (l[1 + 2 * dd] + r[2 + 2 * dd]);
     std::array::from_fn(|kk| f[kk])
 }
@@ -93,7 +96,7 @@ impl View<'_> {
         }
         result
     }
-    pub(super) fn flux(self, face: usize) -> U {
+    pub(super) fn flux(self, face: usize) -> Conserved {
         let mesh = self.own.mesh;
         let ii = face % mesh.size;
         let dd = face / mesh.size;
@@ -109,18 +112,22 @@ impl View<'_> {
             dd,
         )
     }
-    fn residual(self, ii: usize, t: f64, scale: f64, q: Q) -> Q {
+    fn residual(self, ii: usize, t: f64, scale: f64, q: Primitive) -> Option<[f64; 16]> {
         let mesh = self.own.mesh;
         // ghost values are prescribed by the parent's three prolonged
         // samples. only evolved cells have an independent flux residual.
         if !mesh.interior(ii) {
-            return [0.; 8];
+            return None;
         }
         let error = self.at(Time::Error(t));
         let db = [0, 1].map(|dd| {
             0.5 * (error.magnetic(ii, dd, scale) + error.magnetic(mesh.above(ii, dd), dd, scale))
         });
-        tangent(q, error.inc(ii, scale), db)
+        Some(symbi_discretize::gv::sampled::tangent_row(
+            q,
+            error.inc(ii, scale),
+            db,
+        ))
     }
 }
 // both the entry slope and a temporal prefix use the same finite-volume
@@ -128,11 +135,11 @@ impl View<'_> {
 pub(super) trait Transfers: Copy {
     fn mesh(self) -> Mesh;
     fn emf(self, ii: usize) -> f64;
-    fn flux(self, face: usize) -> U;
+    fn flux(self, face: usize) -> Conserved;
     fn magnetic(self, ii: usize, dd: usize, scale: f64) -> f64 {
         scale * curl(dd, self.emf(ii), self.emf(self.mesh().above(ii, 1 - dd)))
     }
-    fn inc(self, ii: usize, scale: f64) -> U {
+    fn inc(self, ii: usize, scale: f64) -> Conserved {
         let mesh = self.mesh();
         let mut du = [0.; 6];
         for dd in 0..2 {
@@ -153,7 +160,7 @@ impl Transfers for View<'_> {
     fn emf(self, ii: usize) -> f64 {
         self.edge(ii)[0]
     }
-    fn flux(self, face: usize) -> U {
+    fn flux(self, face: usize) -> Conserved {
         self.flux(face)
     }
 }
@@ -165,14 +172,19 @@ impl Transfers for &super::Workspace {
     fn emf(self, ii: usize) -> f64 {
         self.edges[ii]
     }
-    fn flux(self, face: usize) -> U {
+    fn flux(self, face: usize) -> Conserved {
         self.faces[face]
     }
 }
 
-fn points(grid: View<'_>, start: &[Q], scale: f64) -> Option<Nodes> {
+fn points(
+    grid: View<'_>,
+    start: &[Staggered],
+    scale: f64,
+    projection: &super::projection::Projection,
+) -> Option<Nodes> {
     let mesh = grid.own.mesh;
-    let next: Vec<Q> = start
+    let next: Vec<Staggered> = start
         .iter()
         .enumerate()
         .map(|(ii, a)| {
@@ -187,15 +199,21 @@ fn points(grid: View<'_>, start: &[Q], scale: f64) -> Option<Nodes> {
             })
         })
         .collect();
-    next.iter()
-        .enumerate()
-        .map(|(ii, r)| {
+    let mut result = vec![Point::default(); next.len()];
+    projection.recover(
+        next.len(),
+        |ii| {
+            let r = &next[ii];
             let b = [0, 1].map(|dd| 0.5 * (r[6 + dd] + next[mesh.above(ii, dd)][6 + dd]));
-            let q = recover(std::array::from_fn(|kk| r[kk]), b)?;
-            Some(Point::new(q, [r[6], r[7]]))
-        })
-        .collect::<Option<Vec<_>>>()
-        .map(Nodes::all)
+            (std::array::from_fn(|kk| r[kk]), b)
+        },
+        |ii, q| {
+            result[ii].q = q;
+            result[ii].b = [next[ii][6], next[ii][7]];
+        },
+    )?;
+    projection.speeds(&mut result);
+    Some(Nodes::all(result))
 }
 pub(super) fn build_history(
     nodes: [&Nodes; 3],
@@ -208,39 +226,15 @@ pub(super) fn build_history(
 ) -> symbi_xpu::Result<Option<History>> {
     // an indexed collection preserves lattice order. each solve owns its
     // knots and quadrature. the edge pass reads completed face traces.
+    let samples = sampling::Samples {
+        nodes,
+        mesh,
+        ghosts,
+    };
     let Some(faces) = solves.integrate(
         2 * mesh.size,
         |plan| &plan.faces,
-        |ii| {
-            let dd = ii / (mesh.size);
-            if !mesh.face(ii, true) {
-                return Some(None);
-            }
-            let path = Path(
-                nodes.map(|row| read(row, ii, mesh)),
-                [-2, -1, 0, 1].map(|jump| ghosts.get(mesh.neighbor(ii, dd, jump))),
-            );
-            let mut cuts = path.partitions(dd);
-            if prev.is_none() {
-                cuts.push(0.5);
-                sorted(&mut cuts);
-            }
-            let mut tr = Trace::integrate(
-                &cuts,
-                |t| {
-                    let (q, w) = path.sample(t, dd).interface(dd);
-                    solve(dd, q, w)
-                },
-                false,
-            )?;
-            if let Some(h) = prev {
-                tr.add = path.adjust(dd, &cuts, |jj, t| {
-                    let k = mesh.neighbor(ii, dd, jj as isize - 2);
-                    h.residual(k, t, scale, nodes[1][k].q)
-                })?;
-            }
-            Some(Some(tr))
-        },
+        |lane, ids| samples.faces(lane, ids, prev, scale),
     )?
     else {
         return Ok(None);
@@ -248,36 +242,7 @@ pub(super) fn build_history(
     let Some(edges) = solves.integrate(
         mesh.size,
         |plan| &plan.edges,
-        |ii| {
-            if !mesh.corner(ii) {
-                return Some(None);
-            }
-            let ids = mesh.at_edge(ii);
-            let shared = child.and_then(|h| h.corner(mesh.cell(ii)));
-            let mut cuts = Vec::new();
-            for jj in ids {
-                cuts.extend(faces.at(jj).breaks());
-            }
-            if let Some(e) = shared {
-                e.cuts(&mut cuts);
-            }
-            sorted(&mut cuts);
-            let cells = mesh
-                .adj(ii)
-                .map(|jj| (nodes.map(|r| r[jj].q), ghosts.get(jj)));
-            let tr = Trace::integrate(
-                &cuts,
-                |t| {
-                    corner(
-                        cells.map(|(p, g)| g.map_or_else(|| interpolate(p, t), |g| g.sample(t))),
-                        ids.map(|jj| faces.at(jj).at(t)),
-                        shared.map(|e| e.sample(t)),
-                    )
-                },
-                true,
-            )?;
-            Some(Some(tr))
-        },
+        |lane, ids| samples.edges(lane, ids, &faces, child),
     )?
     else {
         return Ok(None);
@@ -291,9 +256,11 @@ pub(super) fn build_history(
 pub(super) fn predict(
     nodes: &Nodes,
     euler: &Nodes,
-    start: &[Q],
+    start: &[Staggered],
     mesh: Mesh,
     scale: f64,
+    projection: &super::projection::Projection,
+    packets: &super::packets::Packets,
 ) -> Option<History> {
     let first = trial(
         nodes,
@@ -302,12 +269,12 @@ pub(super) fn predict(
         scale,
         None,
         &Default::default(),
-        Solves::Resident,
+        Solves::Resident(packets),
     )
     .expect("resident history")?;
     let view = first.view(None);
-    let mid = points(view.at(Time::Mid), start, scale)?;
-    let end = points(view, start, scale)?;
+    let mid = points(view.at(Time::Mid), start, scale, projection)?;
+    let end = points(view, start, scale, projection)?;
     build_history(
         [nodes, &mid, &end],
         mesh,
@@ -315,7 +282,7 @@ pub(super) fn predict(
         Some(view),
         None,
         scale,
-        Solves::Resident,
+        Solves::Resident(packets),
     )
     .expect("resident history")
 }

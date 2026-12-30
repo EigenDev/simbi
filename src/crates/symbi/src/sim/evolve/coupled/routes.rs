@@ -273,7 +273,7 @@ mod tests {
             bind(&mut layouts);
             let map = &layouts[0];
             let plan = &map.routes;
-            let workspace = Workspace::on(map);
+            let workspace = Workspace::on(map).unwrap();
             let sites = 20 * 16;
             assert_eq!(Sites::on(map).count(), sites);
             assert_eq!(workspace.start.keys().count(), sites);

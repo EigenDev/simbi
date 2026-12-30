@@ -8,7 +8,7 @@
 // usage:
 //   let buffer = Buffer::new(layout)?;
 // =============================================================================
-use super::{Workspace, exchange::Team, geometry::recover, history::Transfers, tiles::Layout};
+use super::{Workspace, exchange::Team, history::Transfers, projection::Projection, tiles::Layout};
 use std::collections::HashMap;
 use symbi_algebra::Domain;
 use symbi_grid::Field;
@@ -201,19 +201,26 @@ impl Buffer {
         }
     }
 
-    pub fn primitives(&self) -> Option<()> {
+    pub fn primitives(&self, projection: &Projection) -> Option<()> {
         for block in &self.blocks {
-            for c in block.cells.iter() {
-                let b = [0, 1].map(|dd| {
-                    let mut high = c;
-                    high[dd] += 1;
-                    0.5 * (block.faces[dd].at(c) + block.faces[dd].at(high))
-                });
-                let q = recover(std::array::from_fn(|kk| *block.fields[kk].at(c)), b)?;
-                for (field, x) in block.fields.iter().zip(q) {
-                    field.set(c, x);
-                }
-            }
+            projection.recover(
+                block.cells.volume(),
+                |ii| {
+                    let c = block.cells.unflatten(ii);
+                    let b = [0, 1].map(|dd| {
+                        let mut high = c;
+                        high[dd] += 1;
+                        0.5 * (block.faces[dd].at(c) + block.faces[dd].at(high))
+                    });
+                    (std::array::from_fn(|kk| *block.fields[kk].at(c)), b)
+                },
+                |ii, q| {
+                    let c = block.cells.unflatten(ii);
+                    for (field, x) in block.fields.iter().zip(q) {
+                        field.set(c, x);
+                    }
+                },
+            )?;
         }
         Some(())
     }

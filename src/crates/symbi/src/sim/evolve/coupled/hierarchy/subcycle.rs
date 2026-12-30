@@ -410,7 +410,7 @@ impl Patch<'_> {
             Some(prev),
             child,
             scale,
-            Solves::on(map, team),
+            Solves::on(map, team, &w.packets),
         )?;
         if !team.all(history.is_some())? {
             return Err(Failure::Unavailable);

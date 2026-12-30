@@ -104,7 +104,7 @@ pub(super) struct Ghost {
 }
 
 impl Ghost {
-    pub fn sample(&self, t: f64) -> super::Q {
+    pub fn sample(&self, t: f64) -> super::Primitive {
         self.parts
             .each_ref()
             .map(|p| quadratic(p[p.partition_point(|(r, _)| *r < t)].1.0, t))

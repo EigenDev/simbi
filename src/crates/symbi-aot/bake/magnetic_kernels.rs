@@ -23,6 +23,9 @@ use super::{
 };
 
 pub(super) fn emit(out_dir: &str) {
+    for op in symbi_discretize::gv::sampled::SampleKernel::ALL {
+        emit_gv(out_dir, op.name(), 1, &op.trace());
+    }
     // RMHD (relativistic MHD): the KKC false-position c2p (100-step bracket), the
     // quartic-wave-speed HLLE flux, and the constrained-transport curl B-update.
     // the deepest substrate regime — iterative c2p + transcendental quartic + a
