@@ -141,8 +141,7 @@ fn penalize_drain_midpoint_impl<E: EnergyModel>(coords: Coords, ndim: usize, dof
         // effective rate reproducing the factor f is -ln(f)/(chi dt); the guard keeps chi = 0 an exact
         // no-op (f = 1, inv_tau = 0).
         let f = symbi_ib::drain::event_split_drain_factor(den, chi, dt, cs, b_sq, inv_cd_dx, lambda_ff);
-        let tiny = Gv::from_f64(1e-300);
-        let inv_tau_eff = (Gv::ZERO - f.max(tiny).ln()) / (chi * dt).max(tiny);
+        let inv_tau_eff = effective_rate(f, chi, dt);
 
         let kin = BodyKin::<Gv, 3> {
             u_solid: Tensor::zeros(),
@@ -306,4 +305,24 @@ fn penalize_drain_impl<E: EnergyModel>(
     // everything the reduction needs (dispatch may clip to it).
     let kernel = kernel.with_derived_support(&writes);
     KernelProgram::new(kernel, writes)
+}
+
+/// recover the relaxation rate whose exponential applies the midpoint factor.
+fn effective_rate<S: Scalar>(factor: S, coverage: S, dt: S) -> S {
+    let tiny = symbi_ib::drain::drain_guard::<S>();
+    (S::ZERO - factor.max(tiny).ln()) / (coverage * dt).max(tiny)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_rate;
+
+    #[test]
+    fn drain_rate_preserves_uncovered_cells_and_limits_a_zero_factor() {
+        assert_eq!(effective_rate(1.0f32, 0.0, 0.5), 0.0);
+        assert_eq!(effective_rate(1.0f64, 0.0, 0.5), 0.0);
+        assert_eq!(effective_rate(0.0f32, 1.0, 1.0), -f32::MIN_POSITIVE.ln());
+        assert_eq!(effective_rate(0.0f64, 1.0, 1.0), -1e-300f64.ln());
+        assert_eq!(effective_rate(0.5f32, 0.5, 0.5), -0.5f32.ln() / 0.25);
+    }
 }

@@ -72,6 +72,13 @@ pub fn local_drain_rate<S: Scalar>(cs: S, b_sq: S, den: S, inv_cd_dx: S, mass: S
     spherical_drain_rate(sound_rate, mass, r_acc)
 }
 
+/// positive lower bound shared by the drain crossing time and
+/// the conversion from its exponential factor to a relaxation rate.
+#[inline]
+pub fn drain_guard<S: Scalar>() -> S {
+    S::from_f64(1e-300).max(S::min_positive())
+}
+
 /// the second-order material-drain factor over a masked step, exact across the acoustic/free-fall
 /// branch crossing. the drain rate `lambda(rho) = max(lambda_ff, sqrt(cs^2 + b2/rho) inv_cd_dx)` has a
 /// constant free-fall arm and an acoustic arm that stiffens as the density drains, so a cell entering
@@ -92,7 +99,7 @@ pub fn event_split_drain_factor<S: Scalar>(
     inv_cd_dx: S,
     lambda_ff: S,
 ) -> S {
-    let eps = S::from_f64(1e-300);
+    let eps = drain_guard::<S>();
     // the mask rescales time: the masked step of length h is chi h of the unmasked drain flow.
     let t_total = chi * h;
     // the crossing satisfies sqrt(cs^2 + c_a2) inv_cd_dx = lambda_ff, i.e. c_a2 = (lambda_ff/inv_cd_dx)^2
@@ -188,6 +195,19 @@ pub fn drain_body_cell<S: Scalar, const D: usize, E: EnergyModel>(
 #[cfg(test)]
 mod event_split_drain_tests {
     use super::event_split_drain_factor;
+
+    #[test]
+    fn drain_crossing_time_has_a_positive_log_argument_and_denominator() {
+        let guard = super::drain_guard::<f32>();
+        assert!(guard.ln().is_finite());
+        assert!(guard.recip().is_finite());
+        assert_eq!(guard, f32::MIN_POSITIVE);
+        assert_eq!(super::drain_guard::<f64>(), 1e-300);
+        for (sound, free_fall) in [(0.0, 1.0), (1.0, 0.0), (1.0, 1.0)] {
+            let factor = event_split_drain_factor(1.0f32, 1.0, 0.5, sound, 0.0, 1.0, free_fall);
+            assert_eq!(factor, (-0.5_f32).exp());
+        }
+    }
 
     // the drain rate lambda(rho) = max( sqrt(cs^2 + b2/rho) inv_cd_dx, lambda_ff ): the acoustic arm
     // stiffens as rho drains (the Alfven term |B|^2/rho rises), the free-fall arm is constant, and the

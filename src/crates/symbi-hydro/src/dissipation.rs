@@ -98,13 +98,21 @@ pub fn shear_weight<S: Scalar>(pressure_ratio: S, mach: S) -> S {
     // `ln 1 = 0` and `exp 0 = 1`, and at `mach = 0` (a subsonic region) the product is zero
     // and the exponential is one, so each returns a weight of exactly zero and the shear
     // viscosity is absent bit-for-bit rather than to rounding.
-    let base = pressure_ratio.max(S::from_f64(f64::MIN_POSITIVE));
+    let base = pressure_ratio.max(S::min_positive());
     S::ONE - (mach * base.ln()).exp()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_mach_keeps_a_zero_weight_when_the_pressure_ratio_underflows() {
+        let ratio = f32::MIN_POSITIVE / f32::MAX;
+        assert_eq!(ratio, 0.0);
+        assert_eq!(shear_weight(ratio, 0.0), 0.0);
+        assert_eq!(shear_weight(f64::from(ratio), 0.0), 0.0);
+    }
 
     /// the shear weight switches the transverse viscosity off exactly, not to rounding, in
     /// the two regimes where it must be absent: smooth flow (a unit pressure ratio) and a

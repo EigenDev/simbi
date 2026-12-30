@@ -153,7 +153,7 @@ impl<S: Scalar> LocalEquilibrium<S> {
     #[inline]
     pub fn pressure_at(&self, phi: S) -> S {
         let raw = self.pre_ref + self.rho_ref * (self.weight * (self.phi_ref - phi));
-        raw.max(S::from_f64(f64::MIN_POSITIVE))
+        raw.max(S::min_positive())
     }
 
     /// both components at once.
@@ -313,6 +313,13 @@ pub fn plain_face<S: Scalar>(q: [S; 3], theta: S, sign: S) -> S {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_precision_extrapolation_stays_positive() {
+        let equilibrium = LocalEquilibrium::through(1.0f32, 0.5, 0.0);
+        assert_eq!(equilibrium.pressure_at(0.25), 0.25);
+        assert_eq!(equilibrium.pressure_at(10.0), f32::MIN_POSITIVE);
+    }
 
     #[test]
     fn the_profile_reproduces_its_own_cell_bit_exactly() {

@@ -184,6 +184,15 @@ pub trait Scalar:
     /// four.
     const FOUR: Self;
 
+    /// smallest positive normal number in the field format. the comparison
+    /// stays inside the trace so the selected field width determines the value.
+    #[inline]
+    fn min_positive() -> Self {
+        let wide = Self::from_f64(f64::MIN_POSITIVE);
+        let narrow = Self::from_f64(f64::from(f32::MIN_POSITIVE));
+        Self::select(wide.cmp_gt(Self::ZERO), wide, narrow)
+    }
+
     // ── method-form alias of `Numeric::ZERO` / `Numeric::one` (ergonomics) ─
     #[inline]
     fn zero() -> Self {
