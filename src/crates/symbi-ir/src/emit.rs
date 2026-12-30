@@ -275,3 +275,16 @@ pub enum ReductionOp {
     Min,
     Max,
 }
+
+impl ReductionOp {
+    /// the neutral value for empty bins and inactive lanes, representable
+    /// exactly in both field precisions.
+    pub fn identity(self) -> f64 {
+        match self {
+            Self::Add => 0.0,
+            Self::Mul => 1.0,
+            Self::Min => f64::INFINITY,
+            Self::Max => f64::NEG_INFINITY,
+        }
+    }
+}

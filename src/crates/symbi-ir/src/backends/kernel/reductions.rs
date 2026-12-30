@@ -10,36 +10,28 @@
 use crate::emit;
 use super::{KernelDescriptor, Precision, ReductionOp, Target};
 
-// the NVRTC-safe identity + combine for a grid reduction at `precision`. min/max
-// use the inline ternary: fmin/fmax live in <math.h>, which NVRTC leaves out (the
-// same gap an infinity literal in a flux kernel falls into), and the ternary matches
-// the CPU carrier's min/max semantics. the identities are plain finite literals,
-// keeping the infinity macro out of the emitted source.
-fn reduction_identity_combine(
-    op: ReductionOp,
-    precision: Precision,
-) -> (&'static str, fn(&str, &str) -> String) {
-    let f32 = matches!(precision, Precision::F32);
-    match op {
-        ReductionOp::Add => (if f32 { "0.0f" } else { "0.0" }, |a, b| {
-            format!("({a} + {b})")
-        }),
-        ReductionOp::Mul => (if f32 { "1.0f" } else { "1.0" }, |a, b| {
-            format!("({a} * {b})")
-        }),
-        // sentinels safely beyond any physical value, and finite, since NVRTC leaves
-        // the infinity macro out. min/max propagate NaN so a poisoned cell surfaces at
-        // the host dt guard ([[feedback_no_silent_floors]]); the bare ternary
-        // `a < b ? a : b` silently drops a NaN operand (NaN compares false). `x != x`
-        // is the NVRTC-safe NaN test (isnan lives in <math.h>), matching the host fold
-        // in `substrate_gpu::host_identity_combine`.
-        ReductionOp::Min => (if f32 { "1.0e38f" } else { "1.0e308" }, |a, b| {
-            format!("(({a} != {a}) ? {a} : (({b} != {b}) ? {b} : ({a} < {b} ? {a} : {b})))")
-        }),
-        ReductionOp::Max => (if f32 { "-1.0e38f" } else { "-1.0e308" }, |a, b| {
-            format!("(({a} != {a}) ? {a} : (({b} != {b}) ? {b} : ({a} > {b} ? {a} : {b})))")
-        }),
-    }
+/// use the scalar emitter's header-free IEEE constants for CUDA and HIP.
+fn reduction_identity(op: ReductionOp, precision: Precision) -> String {
+    let value = match precision {
+        Precision::F32 => crate::ConstValue::F32(op.identity() as f32),
+        Precision::F64 => crate::ConstValue::F64(op.identity()),
+    };
+    let mut literal = String::new();
+    crate::backends::cuda::emit_expr(&mut literal, &crate::ScalarExpr::Const(value));
+    literal
+}
+
+/// the self-comparisons propagate a NaN from either operand to the timestep guard.
+fn reduction_combine(op: ReductionOp, left: &str, right: &str) -> String {
+    let ordering = match op {
+        ReductionOp::Add => return format!("({left} + {right})"),
+        ReductionOp::Mul => return format!("({left} * {right})"),
+        ReductionOp::Min => "<",
+        ReductionOp::Max => ">",
+    };
+    format!(
+        "(({left} != {left}) ? {left} : (({right} != {right}) ? {right} : ({left} {ordering} {right} ? {left} : {right})))"
+    )
 }
 
 /// the block size for grid reductions — threads per block, also the `sdata` length.
@@ -106,8 +98,7 @@ fn segmented_atomic_helpers(op: ReductionOp, precision: Precision) -> String {
             "__longlong_as_double",
         )
     };
-    let (_, combine) = reduction_identity_combine(op, precision);
-    let combined = combine("cur", "v");
+    let combined = reduction_combine(op, "cur", "v");
     // the cas retries until the slot's bits are the ones this thread computed from the value
     // it read, so every racing update is folded in. the combine is the same NaN-propagating
     // ternary the block reduction and the host fold use.
@@ -174,7 +165,7 @@ pub fn render_field_segmented_reduction(
     );
 
     let ty = precision.c_type();
-    let (identity, _) = reduction_identity_combine(op, precision);
+    let identity = reduction_identity(op, precision);
     let privatize = segmented_privatizes(n_segments, n_values, precision);
     let n_slots = n_segments * n_values;
     let seg_buf = n_values;
@@ -331,7 +322,7 @@ pub fn render_field_reduction(
         "render_field_reduction: ndim must be 1..=3 (got {ndim})"
     );
     let ty = precision.c_type();
-    let (identity, combine) = reduction_identity_combine(op, precision);
+    let identity = reduction_identity(op, precision);
     let mut out = String::new();
     out.push_str(emit::header(Target::Cuda));
     // single View struct definition — same shape as the kernel emitters use.
@@ -407,7 +398,7 @@ pub fn render_field_reduction(
     out.push_str("    for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {\n");
     out.push_str(&format!(
         "        if (tid < s) {{ sdata[tid] = {}; }}\n",
-        combine("sdata[tid]", "sdata[tid + s]")
+        reduction_combine(op, "sdata[tid]", "sdata[tid + s]")
     ));
     out.push_str("        __syncthreads();\n");
     out.push_str("    }\n");

@@ -105,3 +105,36 @@ fn a_tile_rounded_before_the_merge_depends_on_the_partition_and_the_exact_sum_do
     let reference = (count(0) - count(1)) * 1e16 + count(2) + count(3) + count(4);
     assert_eq!(total.to_bits(), reference.to_bits(), "the exact total {total} against the counted {reference}");
 }
+
+/// a single occupied lane leaves every other lane and a whole bin at the
+/// identity. both must preserve the data even at the endpoints of the type.
+#[test]
+fn a_partial_block_preserves_extrema_and_an_empty_bin() {
+    use symbi_algebra::{Domain, Space};
+    use symbi_aot::{OrderedNumeric, Scalar};
+    use symbi_exec::engine::{field_reduce, field_segmented_reduce};
+    use symbi_grid::Field;
+    use symbi_ir::emit::ReductionOp;
+    use symbi_xpu::DefaultMemory;
+
+    fn check<Sc: Scalar + OrderedNumeric>(largest: Sc) {
+        let window = Domain::new([Space { name: "x".into(), lo: 0, hi: 1 }]);
+        let bin = Field::<Sc, 1, DefaultMemory>::zeros(&window).unwrap();
+        let field = Field::<Sc, 1, DefaultMemory>::zeros(&window).unwrap();
+        for (op, identity) in [
+            (ReductionOp::Min, f64::INFINITY),
+            (ReductionOp::Max, f64::NEG_INFINITY),
+        ] {
+            for sample in [largest.to_f64().copysign(identity), identity] {
+                field.set([0], Sc::from_f64(sample));
+                assert_eq!(field_reduce(&field, &window, op), sample);
+                let result = field_segmented_reduce(&[&field], &bin, &window, 2, op);
+                assert_eq!(result.dropped, 0);
+                assert_eq!(result.values, [sample, identity]);
+            }
+        }
+    }
+
+    check(f32::MAX);
+    check(f64::MAX);
+}

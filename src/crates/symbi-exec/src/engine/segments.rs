@@ -241,22 +241,20 @@ pub fn field_segmented_sum_exact<Sc: Scalar + OrderedNumeric, Mem: MemorySpace, 
     (acc, dropped)
 }
 
-/// the host (f64) identity + combine for a reduction op — the CPU algebra mirroring
-/// the device's `reduction_identity_combine`.
+/// host partials use the same identity as the per-block device reduction.
+/// a poisoned cell propagates through both extrema to the timestep guard.
 pub(super) fn host_identity_combine(op: ReductionOp) -> (f64, fn(f64, f64) -> f64) {
-    // propagate a single NaN through min and max so the timestep agreement rejects it.
-    // add/mul propagate NaN natively (a + NaN == NaN). `x != x` is the branchless
-    // NaN test; it mirrors the CUDA in-block combine in `reduction_identity_combine`.
-    match op {
-        ReductionOp::Add => (0.0, |a, b| a + b),
-        ReductionOp::Mul => (1.0, |a, b| a * b),
-        ReductionOp::Min => (f64::INFINITY, |a, b| {
-            if a != a || b != b { f64::NAN } else { a.min(b) }
-        }),
-        ReductionOp::Max => (f64::NEG_INFINITY, |a, b| {
-            if a != a || b != b { f64::NAN } else { a.max(b) }
-        }),
-    }
+    let combine: fn(f64, f64) -> f64 = match op {
+        ReductionOp::Add => |left, right| left + right,
+        ReductionOp::Mul => |left, right| left * right,
+        ReductionOp::Min => |left, right| {
+            if left.is_nan() || right.is_nan() { f64::NAN } else { left.min(right) }
+        },
+        ReductionOp::Max => |left, right| {
+            if left.is_nan() || right.is_nan() { f64::NAN } else { left.max(right) }
+        },
+    };
+    (op.identity(), combine)
 }
 
 /// one reduction-scratch slot per logical device, each holding a grow-only managed block

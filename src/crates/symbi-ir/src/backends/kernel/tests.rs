@@ -324,12 +324,12 @@ fn field_reduction_max_3d_is_nvrtc_safe_block_reduce() {
     assert!(s.contains("__shared__ double sdata[256];"));
     assert!(s.contains("partials[blockIdx.x] = sdata[0];"));
     // max via the inline ternary (fmax lives in <math.h>, which NVRTC leaves
-    // out); the identity is a finite literal.
+    // out). idle lanes carry the exact IEEE identity.
     assert!(
         s.contains("sdata[tid] > sdata[tid + s] ? sdata[tid] : sdata[tid + s]"),
         "src:\n{s}"
     );
-    assert!(s.contains("double val = -1.0e308;"));
+    assert!(s.contains("double val = (-__longlong_as_double(0x7ff0000000000000LL));"));
     assert!(!s.contains("fmax"), "must not use fmax (NVRTC-unsafe): {s}");
     assert!(
         !s.contains("INFINITY"),
@@ -434,7 +434,7 @@ fn segmented_reduction_min_uses_a_nan_propagating_cas() {
     assert!(s.contains("__double_as_longlong"), "src:\n{s}");
     assert!(s.contains("(cur != cur)"), "src:\n{s}");
     assert!(!s.contains("INFINITY"), "src:\n{s}");
-    assert!(s.contains("acc[i] = 1.0e308;"), "src:\n{s}");
+    assert!(s.contains("acc[i] = __longlong_as_double(0x7ff0000000000000LL);"), "src:\n{s}");
 }
 
 #[test]
@@ -489,12 +489,12 @@ fn field_reduction_ops_and_precisions() {
     );
     let min = render_field_reduction("min1", 1, Precision::F64, ReductionOp::Min);
     assert!(
-        min.source.contains("double val = 1.0e308;")
+        min.source.contains("double val = __longlong_as_double(0x7ff0000000000000LL);")
             && min.source.contains("< sdata[tid + s] ?")
     );
     let maxf = render_field_reduction("maxf1", 1, Precision::F32, ReductionOp::Max);
     assert!(
-        maxf.source.contains("float val = -1.0e38f;"),
+        maxf.source.contains("float val = (-__int_as_float(0x7f800000));"),
         "src:\n{}",
         maxf.source
     );
