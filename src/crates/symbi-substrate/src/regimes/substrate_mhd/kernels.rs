@@ -579,7 +579,7 @@ where
             code: -1,
             detail: format!("poynting_energy_flux refuses {detail}"),
         };
-        if Mem::IS_DEVICE_ACCESSIBLE && refined {
+        if Mem::IS_DEVICE_ACCESSIBLE && refined && self.energy_transport != super::EnergyTransport::CoupledInterfaces {
             return Err(refuse("a refined device grid"));
         }
         if let Some(reason) = self.transfer_refusal(sim) {

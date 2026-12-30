@@ -1,7 +1,7 @@
 // =============================================================================
 // tiles.rs
 //
-// address a level's single predictor from independent CPU field stores.
+// address a level's single predictor from independent tile field stores.
 // each face and corner belongs to the tile of its high-side cell, clamped
 // at the outer edge of a patch. ghost slabs read either a peer interior or
 // the parent's prolonged boundary values.
@@ -9,8 +9,10 @@
 // usage:
 //   let layout = Layout::bind(tiles, level)?;
 // =============================================================================
+mod copies;
 use super::routes::Routes;
 use super::{KernelSet, Store, Tree, buffer::Buffer, exchange::Team, mesh::Mesh, refusal};
+use copies::Copies;
 use symbi_algebra::Domain;
 use symbi_fabric::WorkerId;
 use symbi_grid::Field;
@@ -19,7 +21,7 @@ use symbi_refinement::refinement::transfer::{
 };
 use symbi_sim::distributed_checkpoint::BlockScalar;
 use symbi_sim::state::{Boundaries, BoundaryType};
-use symbi_xpu::HostMemory;
+use symbi_xpu::{ExecutionSpace, MemorySpace};
 
 type Cell = [isize; 2];
 
@@ -44,7 +46,10 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    pub fn bind<Sc: BlockScalar>(tiles: &[Tree<Sc>], ll: usize) -> symbi_xpu::Result<Self> {
+    pub fn bind<Sc: BlockScalar, Mem: MemorySpace>(
+        tiles: &[Tree<Sc, impl ExecutionSpace, Mem>],
+        ll: usize,
+    ) -> symbi_xpu::Result<Self> {
         let active: Vec<_> = (0..tiles.len())
             .filter(|&ii| tiles[ii].levels.len() > ll)
             .collect();
@@ -184,11 +189,11 @@ impl Layout {
         self.owner(self.mesh.cell(ii)) != usize::MAX
     }
 
-    pub fn local<'a, Sc: BlockScalar>(
+    pub fn local<'a, Sc: BlockScalar, Mem: MemorySpace>(
         &self,
-        tiles: &'a [Tree<Sc>],
+        tiles: &'a [Tree<Sc, impl ExecutionSpace, Mem>],
         site: Cell,
-    ) -> Option<(&'a Store<HostMemory, Sc>, Cell)> {
+    ) -> Option<(&'a Store<Mem, Sc>, Cell)> {
         let ii = self.owner(site);
         (ii != usize::MAX).then(|| self.address(tiles, ii, site))
     }
@@ -213,12 +218,12 @@ impl Layout {
         self.owners[y * (self.divisions[0].len() - 1) + x]
     }
 
-    fn address<'a, Sc: BlockScalar>(
+    fn address<'a, Sc: BlockScalar, Mem: MemorySpace>(
         &self,
-        tiles: &'a [Tree<Sc>],
+        tiles: &'a [Tree<Sc, impl ExecutionSpace, Mem>],
         ii: usize,
         c: Cell,
-    ) -> (&'a Store<HostMemory, Sc>, Cell) {
+    ) -> (&'a Store<Mem, Sc>, Cell) {
         let offset = self.offsets[ii];
         (
             &tiles[ii].levels[self.level].state,
@@ -226,22 +231,22 @@ impl Layout {
         )
     }
 
-    pub fn at<'a, Sc: BlockScalar>(
+    pub fn at<'a, Sc: BlockScalar, Mem: MemorySpace>(
         &self,
-        tiles: &'a [Tree<Sc>],
+        tiles: &'a [Tree<Sc, impl ExecutionSpace, Mem>],
         c: Cell,
-    ) -> (&'a Store<HostMemory, Sc>, Cell) {
+    ) -> (&'a Store<Mem, Sc>, Cell) {
         self.address(tiles, self.owner(c), c)
     }
 
     // each coincident site touches at most four tiles. a cell in each
     // adjacent quadrant identifies the copies, including at a T junction.
-    pub fn visit<const N: usize, Sc: BlockScalar>(
+    pub fn visit<const N: usize, Sc: BlockScalar, Mem: MemorySpace>(
         &self,
-        tiles: &[Tree<Sc>],
+        tiles: &[Tree<Sc, impl ExecutionSpace, Mem>],
         site: Cell,
         adjacent: [Cell; N],
-        mut write: impl FnMut(&Store<HostMemory, Sc>, Cell),
+        mut write: impl FnMut(&Store<Mem, Sc>, Cell),
     ) {
         let ids = adjacent.map(|c| self.owner(c));
         for (jj, &ii) in ids.iter().enumerate() {
@@ -254,9 +259,9 @@ impl Layout {
 
     // normal components have two owners in storage. verify both copies
     // before restriction replaces a covered face with its finer mean.
-    pub fn verify<Sc: BlockScalar>(
+    pub fn verify<Sc: BlockScalar, Mem: MemorySpace>(
         &self,
-        tiles: &[Tree<Sc>],
+        tiles: &[Tree<Sc, impl ExecutionSpace, Mem>],
         team: &mut Team,
     ) -> symbi_xpu::Result<()> {
         let other = team.rows(
@@ -351,9 +356,10 @@ impl Layout {
 
     // restriction publishes its boundary face to the adjoining coarse cell,
     // including a tile whose own hierarchy ends at this level.
-    pub fn restrict_faces<Sc: BlockScalar>(
+    pub fn restrict_faces<Sc: BlockScalar, Mem: MemorySpace>(
         &self,
-        tiles: &[Tree<Sc>],
+        tiles: &[Tree<Sc, impl ExecutionSpace, Mem>],
+        buffer: &Buffer<Sc, Mem>,
         initial: bool,
         team: &mut Team,
     ) -> symbi_xpu::Result<()> {
@@ -363,21 +369,21 @@ impl Layout {
         if self.worker.is_none() && self.offsets.len() == 1 {
             return Ok(());
         }
+        symbi_exec::engine::device_sync::<Mem>();
         let shared = self.shared(cov);
         let donor = |dd, site| Self::donor(cov, dd, site);
-        let rows = team.rows(shared.len(), &self.sharing(cov, &shared), |kk| {
+        let rows = team.remote(&self.sharing(cov, &shared), |kk| {
             let (dd, site) = shared[kk];
             let jj = self.owner(donor(dd, site));
-            if jj == usize::MAX {
-                return None;
-            }
             let (s, c) = self.address(tiles, jj, site);
-            Some([*s.fields.mhd.as_ref().unwrap().bface[dd].at(c)])
+            [*s.fields.mhd.as_ref().unwrap().bface[dd].at(c)]
         })?;
         let values: std::collections::HashMap<_, _> = rows
             .into_iter()
             .map(|(ii, row)| (shared[ii], row))
             .collect();
+        let mut moves = Copies::new(buffer);
+        let mut recover = Vec::new();
         for &ii in &self.active {
             let level = &tiles[ii].levels[self.level];
             let s = &level.state;
@@ -399,27 +405,38 @@ impl Layout {
                         if ii == jj {
                             continue;
                         }
-                        let value = if jj == usize::MAX {
-                            values[&(dd, site)][0]
+                        if jj == usize::MAX {
+                            m.bface[dd].set(c, values[&(dd, site)][0]);
                         } else {
                             let (from, index) = self.address(tiles, jj, site);
-                            *from.fields.mhd.as_ref().unwrap().bface[dd].at(index)
-                        };
-                        m.bface[dd].set(c, value);
+                            moves.copy(
+                                &m.bface[dd],
+                                c,
+                                &from.fields.mhd.as_ref().unwrap().bface[dd],
+                                index,
+                            );
+                        }
                         changed = true;
                     }
                 }
             }
             if changed && !initial {
-                bcell_from_bface_region(m, s.fields.cons.nrg_field(), &s.geom.interior);
-                level.kernels.c2p(s);
+                recover.push(level);
             }
         }
+        moves.finish(team)?;
+        for level in recover {
+            let s = &level.state;
+            let m = s.fields.mhd.as_ref().unwrap();
+            bcell_from_bface_region(m, s.fields.cons.nrg_field(), &s.geom.interior);
+            level.kernels.c2p(s);
+        }
+        symbi_exec::engine::device_sync::<Mem>();
         Ok(())
     }
 }
 
-fn primitives<Sc: BlockScalar>(s: &Store<HostMemory, Sc>) -> [&Field<Sc, 2, HostMemory>; 8] {
+fn primitives<Sc: BlockScalar, Mem: MemorySpace>(s: &Store<Mem, Sc>) -> [&Field<Sc, 2, Mem>; 8] {
     let p = &s.fields.prim;
     let m = s.fields.mhd.as_ref().unwrap();
     [
@@ -434,45 +451,39 @@ fn primitives<Sc: BlockScalar>(s: &Store<HostMemory, Sc>) -> [&Field<Sc, 2, Host
     ]
 }
 
-impl<Sc: BlockScalar> Buffer<Sc> {
+impl<Sc: BlockScalar, Mem: MemorySpace> Buffer<Sc, Mem> {
     pub fn restricted_faces(&self, team: &mut Team, cov: &Domain<2>) -> symbi_xpu::Result<()> {
         let sites = self.layout.shared(cov);
         let route = self.layout.sharing(cov, &sites);
-        for (ii, [value]) in team.rows(sites.len(), &route, |ii| {
+        let read = |ii: usize| {
             let (dd, c) = sites[ii];
-            Some([*self.at(Layout::donor(cov, dd, c)).0.faces[dd].at(c)])
-        })? {
+            &self.at(Layout::donor(cov, dd, c)).0.faces[dd]
+        };
+        for (ii, [value]) in team.remote(&route, |ii| [*read(ii).at(sites[ii].1)])? {
             let (dd, c) = sites[ii];
-            self.copies(c, |b, at| b.faces[dd].set(at, value));
+            self.copies(c, |block, at| block.faces[dd].set(at, value));
         }
-        Ok(())
-    }
-
-    pub fn gather(&self, tiles: &[Tree<Sc>], footprint: &[Cell]) {
-        for &c in footprint {
-            let (s, index) = self.layout.at(tiles, c);
-            let block = self.at(c).0;
-            for (dst, src) in block.fields.iter().zip(primitives(s)) {
-                dst.set(c, *src.at(index));
-            }
-            let m = s.fields.mhd.as_ref().unwrap();
-            for dd in 0..2 {
-                block.faces[dd].set(c, *m.bface[dd].at(index));
-            }
+        let mut moves = Copies::new(self);
+        for &ii in &route.local {
+            let (dd, c) = sites[ii];
+            self.copies(c, |block, at| moves.copy(&block.faces[dd], at, read(ii), c));
         }
+        moves.finish(team)
     }
 
     pub fn exchange(
         &self,
-        tiles: &[Tree<Sc>],
+        tiles: &[Tree<Sc, impl ExecutionSpace, Mem>],
         team: &mut Team,
         footprint: &[Cell],
     ) -> symbi_xpu::Result<()> {
+        symbi_exec::engine::device_sync::<Mem>();
+        let mesh = self.layout.mesh;
+        let halo = &self.layout.routes.halo;
         if team.distributed() {
-            let mesh = self.layout.mesh;
-            let rows = team.rows::<10, Sc>(mesh.size, &self.layout.routes.halo, |ii| {
+            let rows = team.remote::<10, Sc>(halo, |ii| {
                 let at = mesh.cell(ii);
-                let (s, c) = self.layout.local(tiles, at)?;
+                let (s, c) = self.layout.at(tiles, at);
                 let mut row = [Sc::ZERO; 10];
                 if self.layout.cells.contains(at) {
                     row[..8].copy_from_slice(&primitives(s).map(|f| *f.at(c)));
@@ -482,7 +493,7 @@ impl<Sc: BlockScalar> Buffer<Sc> {
                         row[8 + dd] = *s.fields.mhd.as_ref().unwrap().bface[dd].at(c);
                     }
                 }
-                Some(row)
+                row
             })?;
             for (ii, row) in rows {
                 let c = mesh.cell(ii);
@@ -499,14 +510,43 @@ impl<Sc: BlockScalar> Buffer<Sc> {
                     }
                 });
             }
-        } else {
-            self.gather(tiles, footprint);
         }
-        self.scatter(tiles);
-        Ok(())
+        let mut moves = Copies::new(self);
+        let mut gather = |c: Cell| {
+            let (store, index) = self.layout.at(tiles, c);
+            let field = store.fields.mhd.as_ref().unwrap();
+            self.copies(c, |block, site| {
+                if self.layout.cells.contains(c) {
+                    for (dst, src) in block.fields.iter().zip(primitives(store)) {
+                        moves.copy(dst, site, src, index);
+                    }
+                }
+                for dd in 0..2 {
+                    if self.layout.cells.extend(dd, 0, 1).contains(c) {
+                        moves.copy(&block.faces[dd], site, &field.bface[dd], index);
+                    }
+                }
+            });
+        };
+        if team.distributed() {
+            for &ii in &halo.local {
+                gather(mesh.cell(ii));
+            }
+        } else {
+            for &cell in footprint {
+                gather(cell);
+            }
+        }
+        moves.finish(team)?;
+        self.scatter(tiles, team)
     }
 
-    pub fn scatter(&self, tiles: &[Tree<Sc>]) {
+    fn scatter(
+        &self,
+        tiles: &[Tree<Sc, impl ExecutionSpace, Mem>],
+        team: &mut Team,
+    ) -> symbi_xpu::Result<()> {
+        let mut moves = Copies::new(self);
         let map = &self.layout;
         let boundaries = Boundaries::uniform(BoundaryType::CoarseFine);
         let global = |site| {
@@ -527,12 +567,12 @@ impl<Sc: BlockScalar> Buffer<Sc> {
                     if map.cells.contains(site) && map.owner(site) != usize::MAX {
                         let (src, index) = map.at(tiles, site);
                         for (out, field) in dst.into_iter().zip(primitives(src)) {
-                            out.set(c, *field.at(index));
+                            moves.copy(out, c, field, index);
                         }
                     } else {
                         let (block, site) = self.at(site);
                         for (out, field) in dst.into_iter().zip(&block.fields) {
-                            out.set(c, *field.at(site));
+                            moves.copy(out, c, field, site);
                         }
                     }
                 }
@@ -543,18 +583,18 @@ impl<Sc: BlockScalar> Buffer<Sc> {
                 for slab in bface_cf_halo_slabs(cells, &boundaries, dd) {
                     for c in slab.iter() {
                         let site = global(add(c, map.offsets[ii]));
-                        let value = if faces.contains(site) && map.owner(site) != usize::MAX {
+                        if faces.contains(site) && map.owner(site) != usize::MAX {
                             let (src, index) = map.at(tiles, site);
-                            *src.fields.mhd.as_ref().unwrap().bface[dd].at(index)
+                            moves.copy(dst, c, &src.fields.mhd.as_ref().unwrap().bface[dd], index);
                         } else {
-                            let (block, site) = self.at(site);
-                            *block.faces[dd].at(site)
-                        };
-                        dst.set(c, value);
+                            let (block, at) = self.at(site);
+                            moves.copy(dst, c, &block.faces[dd], at);
+                        }
                     }
                 }
             }
         }
+        moves.finish(team)
     }
 }
 

@@ -63,7 +63,7 @@ where
             freeze_streak: std::sync::atomic::AtomicU32::new(0),
             min_source_fraction: std::sync::atomic::AtomicU64::new(1.0f64.to_bits()),
             resistivity: 0.0,
-            poynting_energy_flux: false,
+            energy_transport: super::EnergyTransport::Automatic,
             viscosity: 0.0,
             excision_radius: 0.0,
             excision_rho: 1.0,
@@ -159,8 +159,21 @@ where
 
     /// require CT energy storage for direct stage folds. standalone evolution
     /// allocates the fields automatically on supported grids.
-    pub fn with_poynting_energy_flux(mut self) -> Result<Self, String> {
-        self.poynting_energy_flux = true;
+    pub fn with_poynting_energy_flux(self) -> Result<Self, String> {
+        self.request_transport(super::EnergyTransport::Poynting)
+    }
+
+    /// bind a coupled RK3 hierarchy. each coarse-fine face takes the
+    /// finer transfer and every cut exchanges its CT endpoint samples.
+    pub fn with_coupled_interfaces(self) -> Result<Self, String> {
+        self.request_transport(super::EnergyTransport::CoupledInterfaces)
+    }
+
+    fn request_transport(mut self, transport: super::EnergyTransport) -> Result<Self, String> {
+        if transport == super::EnergyTransport::CoupledInterfaces && (D != 2 || self.solver != Solver::Hlle || self.ct_method != CtMethod::Contact || self.theta != 1.5) {
+            return Err("coupled interfaces require 2D HLLE, contact CT and PLM theta 1.5".into());
+        }
+        self.energy_transport = transport;
         match self.poynting_configuration_refusal() {
             Some(reason) => Err(format!("the poynting energy-flux transfer refuses {reason}")),
             None => Ok(self),
@@ -175,7 +188,7 @@ where
             Some(format!("a {D}-dimensional grid"))
         } else if Mem::IS_DEVICE_ACCESSIBLE
             && !(cfg!(all(feature = "gpu", feature = "coupled-device"))
-                && Mem::IS_HOST_ACCESSIBLE && D == 2 && self.poynting_energy_flux
+                && Mem::IS_HOST_ACCESSIBLE && D == 2 && self.energy_transport != super::EnergyTransport::Automatic
                 && self.solver == Solver::Hlle && self.ct_method == CtMethod::Contact
                 && self.theta == 1.5)
         {
@@ -193,11 +206,25 @@ where
         }
     }
 
+    fn interface_refusal(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> Option<String> {
+        use symbi_sim::state::BoundaryType::{CoarseFine, Periodic};
+        let supported = D == 2 && sim.timestepping.requires_poynting(R::SPEC)
+            && self.solver == Solver::Hlle && self.ct_method == CtMethod::Contact
+            && self.theta == 1.5 && sim.geom.maps.is_none() && sim.immersed.is_none()
+            && transport_metric(&sim.geom) == symbi_geometry::Spacetime::Minkowski
+            && sim.geom.coords == symbi_geometry::Geometry::Cartesian
+            && sim.geom.dx[0].is_finite() && sim.geom.dx[0] > 0. && sim.geom.dx[0] == sim.geom.dx[1]
+            && sim.boundaries.0.iter().all(|pair| matches!(pair, [CoarseFine, CoarseFine] | [Periodic, Periodic]));
+        (!supported).then(|| "a grid outside the Cartesian coupled RK3 hierarchy".into())
+    }
+
     /// adjacent tiles reconstruct the same interface work from their shared
     /// ghost stencil. a refined hierarchy also needs stage-weighted reflux.
     pub(super) fn poynting_refusal(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> Option<String> {
         if let Some(reason) = self.poynting_configuration_refusal() {
             Some(reason)
+        } else if self.energy_transport == super::EnergyTransport::CoupledInterfaces {
+            self.interface_refusal(sim)
         } else if Mem::IS_DEVICE_ACCESSIBLE && (!sim.timestepping.requires_poynting(R::SPEC)
             || sim.geom.maps.is_some() || sim.geom.whole_span.is_some()
             || sim.geom.interior.shape()[0] != sim.geom.interior.shape()[1]
@@ -218,7 +245,7 @@ where
 
     pub(super) fn transfers_energy(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> bool {
         sim.timestepping.requires_poynting(R::SPEC)
-            || self.poynting_energy_flux
+            || self.energy_transport != super::EnergyTransport::Automatic
             || sim.fields.mhd.as_ref().is_some_and(|mhd| mhd.poynting.is_some())
     }
 
@@ -291,5 +318,22 @@ where
             "iso_mhd" => "imhd",
             n => n, // "rmhd" passes through unchanged
         }
+    }
+}
+#[cfg(test)]
+mod coupled_scope {
+    use crate::regimes::substrate_rmhd::RmhdSubstrateKernelSet;
+    use symbi_algebra::{Domain, index};
+    use symbi_xpu::HostMemory;
+
+    #[test]
+    fn hierarchy_transfer_requires_the_coupled_fan() {
+        let cells = Domain::new([index("x").over(16), index("y").over(24)]);
+        let set = |theta| {
+            RmhdSubstrateKernelSet::<HostMemory, f64, 2>::new(4.0 / 3.0, 0.3, theta, &cells)
+        };
+        assert!(set(1.5).with_coupled_interfaces().is_ok());
+        assert!(set(2.0).with_poynting_energy_flux().is_ok());
+        assert!(set(2.0).with_coupled_interfaces().is_err());
     }
 }

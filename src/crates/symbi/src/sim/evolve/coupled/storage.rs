@@ -104,6 +104,13 @@ impl<T: Copy + Default + 'static, Mem: MemorySpace> Rows<T, Mem> {
         self.data.set([self.sites.offset(key) as isize], value);
     }
 
+    #[cfg(any(test, all(feature = "gpu", feature = "coupled-device")))]
+    pub fn pointer(&self, key: usize) -> *const T {
+        let offset = self.sites.offset(key);
+        assert!(offset < self.data.domain().volume());
+        self.data.as_mut_ptr().wrapping_add(offset)
+    }
+
     pub fn scratch(&self) -> Result<Self> {
         self.sites.allocate(1)
     }
@@ -127,13 +134,6 @@ impl<T: Copy + Default + 'static, Mem: MemorySpace> Rows<T, Mem> {
     pub fn keys(&self) -> impl Iterator<Item = usize> + use<T, Mem> {
         let sites = self.sites.clone();
         (0..self.data.domain().volume()).map(move |ii| sites.key(ii))
-    }
-
-    pub fn copy_from(&mut self, source: &Self) {
-        assert_eq!(self.data.domain().volume(), source.data.domain().volume());
-        for ii in self.keys() {
-            self.set(ii, source[ii]);
-        }
     }
 
     pub fn fill(&mut self, value: T) {

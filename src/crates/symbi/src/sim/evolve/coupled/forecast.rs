@@ -18,16 +18,22 @@ use super::{
     panels::Time,
 };
 use symbi_sim::distributed_checkpoint::BlockScalar;
-use symbi_xpu::HostMemory;
-#[derive(Clone, Copy)]
-pub(super) struct Window<'a, Sc: BlockScalar> {
+use symbi_xpu::{ExecutionSpace, MemorySpace};
+
+pub(super) struct Window<'a, Sc: BlockScalar, Mem: MemorySpace> {
     pub mesh: super::mesh::Mesh,
-    pub path: [&'a Nodes<HostMemory, Sc>; 3],
+    pub path: [&'a Nodes<Mem, Sc>; 3],
     pub footprint: &'a [[isize; 2]],
     pub half: usize,
 }
-impl<Sc: BlockScalar> Window<'_, Sc> {
-    pub fn ghosts(self, w: &Workspace<HostMemory, Sc>) -> Ghosts {
+impl<Sc: BlockScalar, Mem: MemorySpace> Copy for Window<'_, Sc, Mem> {}
+impl<Sc: BlockScalar, Mem: MemorySpace> Clone for Window<'_, Sc, Mem> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<Sc: BlockScalar, Mem: MemorySpace> Window<'_, Sc, Mem> {
+    pub fn ghosts(self, w: &Workspace<Mem, Sc>) -> Ghosts {
         Ghosts::from_stencil(self.mesh, w.mesh, w.start.keys(), |ii, kk| {
             let q = self.path.map(|row| row[ii].q[kk].to_f64());
             [0., 0.5, 1.].map(|t| {
@@ -38,7 +44,7 @@ impl<Sc: BlockScalar> Window<'_, Sc> {
 
     // the two child clocks sample one parent polynomial. limit in
     // space after interpolation in time, including the transverse faces.
-    fn sample(self, buffer: &Buffer<Sc>, t: f64) {
+    fn sample(self, buffer: &Buffer<Sc, Mem>, t: f64) {
         let z = 0.5 * (self.half as f64 + t);
         for &c in self.footprint {
             let ii = self.mesh.index(c);
@@ -62,32 +68,45 @@ impl<Sc: BlockScalar> Window<'_, Sc> {
         }
     }
 }
-#[derive(Clone, Copy)]
-pub(super) struct Patch<'a, Sc: BlockScalar> {
+pub(super) struct Patch<'a, Sc: BlockScalar, Mem: MemorySpace> {
     pub base: usize,
-    pub parent: Option<Window<'a, Sc>>,
+    pub parent: Option<Window<'a, Sc, Mem>>,
     pub dt: f64,
-    pub buffers: &'a [Buffer<Sc>],
+    pub buffers: &'a [Buffer<Sc, Mem>],
 }
-impl<Sc: BlockScalar> Patch<'_, Sc> {
-    pub fn fill(self, time: f64) {
+impl<Sc: BlockScalar, Mem: MemorySpace> Copy for Patch<'_, Sc, Mem> {}
+impl<Sc: BlockScalar, Mem: MemorySpace> Clone for Patch<'_, Sc, Mem> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<Sc: BlockScalar, Mem: MemorySpace> Patch<'_, Sc, Mem> {
+    pub fn fill(self, time: f64, _team: &mut Team) -> symbi_xpu::Result<()> {
         if let Some(window) = self.parent {
             let buf = &self.buffers[self.base - 1];
+            #[cfg(any(test, all(feature = "gpu", feature = "coupled-device")))]
+            if let Some(seam) = &buf.seam {
+                _team.ready(seam.sample(window, buf, time))?;
+            } else {
+                window.sample(buf, time);
+            }
+            #[cfg(not(any(test, all(feature = "gpu", feature = "coupled-device"))))]
             window.sample(buf, time);
             buf.prolong(&self.buffers[self.base]);
         }
+        Ok(())
     }
 
     // descend through conservative restriction, then recover and
     // interpolate only the levels whose paths will be sampled.
     fn nodes<'a, T: Transfers>(
         self,
-        work: &'a [Workspace<HostMemory, Sc>],
+        work: &'a [Workspace<Mem, Sc>],
         time: f64,
         count: usize,
         team: &mut Team,
-        source: impl Fn(usize, &'a Workspace<HostMemory, Sc>) -> T,
-    ) -> symbi_xpu::Result<Option<Vec<Nodes<HostMemory, Sc>>>> {
+        source: impl Fn(usize, &'a Workspace<Mem, Sc>) -> T,
+    ) -> symbi_xpu::Result<Option<Vec<Nodes<Mem, Sc>>>> {
         let buffers = self.buffers;
         for ll in (self.base..self.buffers.len()).rev() {
             let buf = &buffers[ll];
@@ -98,7 +117,7 @@ impl<Sc: BlockScalar> Patch<'_, Sc> {
                 buf.restrict_from(child, cov, team)?;
             }
         }
-        self.fill(time);
+        self.fill(time, team)?;
         let mut projected = Vec::with_capacity(count);
         for ll in self.base..self.base + count {
             let buf = &buffers[ll];
@@ -120,7 +139,7 @@ impl<Sc: BlockScalar> Patch<'_, Sc> {
                     buf.set(mesh.cell(ii), values);
                 }
             }
-            let mut points = work[ll - self.base].nodes[0].scratch()?;
+            let mut points = team.ready(work[ll - self.base].nodes[0].scratch())?;
             for ii in points.keys() {
                 let values = row(ii);
                 points.set(
@@ -143,11 +162,11 @@ impl<Sc: BlockScalar> Patch<'_, Sc> {
     // interval and restricts the scratch fields before recovery.
     pub fn predict(
         self,
-        work: &[Workspace<HostMemory, Sc>],
+        work: &[Workspace<Mem, Sc>],
         count: usize,
         ghosts: &Ghosts,
         team: &mut Team,
-    ) -> symbi_xpu::Result<Option<Prediction<Sc>>> {
+    ) -> symbi_xpu::Result<Option<Prediction<Sc, Mem>>> {
         let width = self.buffers.len() - self.base;
         let euler = if self.parent.is_some() || count < width {
             let Some(nodes) = self.nodes(work, 1., width, team, |_, w| w)? else {
@@ -176,8 +195,8 @@ impl<Sc: BlockScalar> Patch<'_, Sc> {
                 &parent
             };
             let scale = self.dt / self.buffers[self.base + ii].layout.dx;
+            let mut midpoint = team.ready(w.nodes[0].scratch())?;
             let solves = Solves::on(&self.buffers[self.base + ii].layout, team, &w.packets);
-            let mut midpoint = w.nodes[0].scratch()?;
             let Some(h) = history::trial(
                 &mut midpoint,
                 &w.nodes[0],
@@ -210,18 +229,18 @@ impl<Sc: BlockScalar> Patch<'_, Sc> {
     }
 }
 
-pub(super) struct Prediction<Sc: BlockScalar> {
+pub(super) struct Prediction<Sc: BlockScalar, Mem: MemorySpace> {
     pub first: Vec<History>,
-    pub mid: Vec<Nodes<HostMemory, Sc>>,
-    pub end: Vec<Nodes<HostMemory, Sc>>,
+    pub mid: Vec<Nodes<Mem, Sc>>,
+    pub end: Vec<Nodes<Mem, Sc>>,
 }
 
-pub(super) fn forecast<Sc: BlockScalar>(
-    h: &Tree<Sc>,
-    work: &mut [Workspace<HostMemory, Sc>],
-    buffers: &[Buffer<Sc>],
+pub(super) fn forecast<Sc: BlockScalar, Mem: MemorySpace>(
+    h: &Tree<Sc, impl ExecutionSpace, Mem>,
+    work: &mut [Workspace<Mem, Sc>],
+    buffers: &[Buffer<Sc, Mem>],
     dt: f64,
-) -> Option<()> {
+) -> symbi_xpu::Result<bool> {
     let scale = |ll: usize| dt / h.levels[ll].state.geom.dx[0];
     let patch = Patch {
         base: 0,
@@ -229,19 +248,22 @@ pub(super) fn forecast<Sc: BlockScalar>(
         dt,
         buffers,
     };
-    let Prediction {
+    let Some(Prediction {
         mut first,
         mid,
         end,
-    } = patch
-        .predict(work, work.len(), &Ghosts::default(), &mut Team::Local)
-        .expect("resident history")?;
+    }) = patch.predict(work, work.len(), &Ghosts::default(), &mut Team::Local)?
+    else {
+        return Ok(false);
+    };
     // consume provisional histories from the finest level inward. each
     // parent needs only the two histories of its immediate child.
     let mut trial_child = None;
     let mut child = None;
     for ll in (0..work.len()).rev() {
-        let prev = first.pop()?;
+        let Some(prev) = first.pop() else {
+            return Ok(false);
+        };
         let ghosts = if ll == 0 {
             Default::default()
         } else {
@@ -253,7 +275,7 @@ pub(super) fn forecast<Sc: BlockScalar>(
             )
         };
         let w = &mut work[ll];
-        let history = history::build_history(
+        let Some(history) = history::build_history(
             [&w.nodes[0], &mid[ll], &end[ll]],
             w.mesh,
             &ghosts,
@@ -261,17 +283,20 @@ pub(super) fn forecast<Sc: BlockScalar>(
             child.as_ref().map(history::Child::Single),
             scale(ll),
             Solves::Resident(&w.packets),
-        )
-        .expect("resident history")?;
-        w.prepare(|c| (&h.levels[ll].state, c), history.view(child.as_ref()))
-            .then_some(())?;
+        )?
+        else {
+            return Ok(false);
+        };
+        if !w.prepare(|c| (&h.levels[ll].state, c), history.view(child.as_ref())) {
+            return Ok(false);
+        }
         trial_child = Some(prev);
         child = Some(history);
     }
     // publication is atomic across levels. any failed forecast leaves
     // every native corrector available for a synchronized ordinary step.
-    for (w, level) in work.iter().zip(&h.levels) {
-        w.install(&level.state, [0; 2]);
+    for ((w, level), buffer) in work.iter().zip(&h.levels).zip(buffers) {
+        buffer.publish(w, &level.state, [0; 2])?;
     }
-    Some(())
+    Ok(true)
 }

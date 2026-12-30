@@ -163,10 +163,13 @@ pub(super) struct Workspace<
     pub(super) nodes: [Nodes<Mem, Sc>; 2],
     pub(super) faces: Rows<Conserved<Sc>, Mem>,
     pub(super) edges: Rows<Sc, Mem>,
-    intercept: Rows<Sc, Mem>,
+    pub(super) intercept: Rows<Sc, Mem>,
     pub(super) carry: Rows<Conserved<Sc>, Mem>,
-    entry_carry: Rows<Conserved<Sc>, Mem>,
-    pending: Rows<Conserved<Sc>, Mem>,
+    // substeps rotate two trial buffers. the published carry stays
+    // immutable until every worker accepts the entire root interval.
+    trial: Rows<Conserved<Sc>, Mem>,
+    has_trial: bool,
+    pub(super) pending: Rows<Conserved<Sc>, Mem>,
     pub(super) corrected: bool,
     pub(super) predicted: bool,
     pub(super) counts: PredictionCounts,
@@ -180,7 +183,7 @@ impl<Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric> Workspace<Mem, Sc
     }
 }
 
-impl<Sc: BlockScalar> Workspace<symbi_xpu::HostMemory, Sc> {
+impl<Mem: symbi_xpu::MemorySpace, Sc: BlockScalar> Workspace<Mem, Sc> {
     pub(super) fn on(layout: &Layout) -> symbi_xpu::Result<Self> {
         Self::bind(layout.mesh, Sites::on(layout), None)
     }
@@ -202,7 +205,8 @@ impl<Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric> Workspace<Mem, Sc
             faces: sites.allocate(2)?,
             edges: sites.allocate(1)?,
             intercept: sites.allocate(2)?,
-            entry_carry: sites.allocate(1)?,
+            trial: sites.allocate(1)?,
+            has_trial: false,
             carry: sites.allocate(1)?,
             pending: sites.allocate(1)?,
             corrected: false,
@@ -259,14 +263,15 @@ impl<Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric> Workspace<Mem, Sc
     }
 }
 
-impl<Sc: BlockScalar> Workspace<symbi_xpu::HostMemory, Sc> {
+impl<Mem: symbi_xpu::MemorySpace, Sc: BlockScalar> Workspace<Mem, Sc> {
     pub(super) fn collect(
         &mut self,
         args: StageArgs,
         map: &Layout,
-        tiles: &[Tree<Sc>],
+        tiles: &[Tree<Sc, impl symbi_xpu::ExecutionSpace, Mem>],
         team: &mut Team,
     ) -> symbi_xpu::Result<()> {
+        symbi_exec::engine::device_sync::<Mem>();
         if !team.distributed() {
             self.capture(args, map.dx, |c| map.at(tiles, c));
             return Ok(());
@@ -386,14 +391,15 @@ impl<Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric> Workspace<Mem, Sc
     }
 }
 
-impl<Sc: BlockScalar> Workspace<symbi_xpu::HostMemory, Sc> {
+impl<Mem: symbi_xpu::MemorySpace, Sc: BlockScalar> Workspace<Mem, Sc> {
     pub(super) fn resolve(
         &mut self,
         map: &Layout,
-        tiles: &[Tree<Sc>],
+        tiles: &[Tree<Sc, impl symbi_xpu::ExecutionSpace, Mem>],
         team: &mut Team,
         mean: View<'_>,
     ) -> symbi_xpu::Result<bool> {
+        symbi_exec::engine::device_sync::<Mem>();
         if !team.distributed() {
             return Ok(self.prepare(|c| map.at(tiles, c), mean));
         }
@@ -509,6 +515,12 @@ impl<Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric> Workspace<Mem, Sc
             let ii = mesh.index(std::array::from_fn(|dd| cell[dd] + offset[dd]));
             (cell, ii)
         });
+        symbi_exec::engine::device_sync::<Mem>();
+        let prior = if self.has_trial {
+            &self.trial
+        } else {
+            &self.carry
+        };
         self.packets.apply(
             SampleKernel::Accumulate,
             &mut self.pending,
@@ -517,7 +529,7 @@ impl<Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric> Workspace<Mem, Sc
                 let mut row = [Sc::ZERO; 44];
                 gather_faces(|face| self.faces[face], mesh, ii, &mut row);
                 row[24..30].copy_from_slice(&pending[ii]);
-                row[30..36].copy_from_slice(&self.carry[ii]);
+                row[30..36].copy_from_slice(&prior[ii]);
                 row[36..42].copy_from_slice(&self.start[ii][..6]);
                 row[42] = Sc::from_f64(scale);
                 row[43] = Sc::from_f64(args.ac);
@@ -532,19 +544,33 @@ impl<Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric> Workspace<Mem, Sc
         );
     }
 
-    pub(super) fn save_carry(&mut self) {
-        self.entry_carry.copy_from(&self.carry);
+    #[cfg(any(test, all(feature = "gpu", feature = "coupled-device")))]
+    pub(super) fn prior(&self) -> &Rows<Conserved<Sc>, Mem> {
+        if self.has_trial {
+            &self.trial
+        } else {
+            &self.carry
+        }
     }
-    pub(super) fn restore_carry(&mut self) {
-        self.carry.copy_from(&self.entry_carry);
+
+    pub(super) fn begin_attempt(&mut self) {
+        self.has_trial = false;
     }
-    pub(super) fn advance_carry(&mut self) {
-        std::mem::swap(&mut self.pending, &mut self.carry);
+
+    pub(super) fn finish_substep(&mut self) {
+        std::mem::swap(&mut self.pending, &mut self.trial);
+        self.has_trial = true;
+    }
+
+    pub(super) fn publish_interval(&mut self) {
+        assert!(self.has_trial);
+        std::mem::swap(&mut self.trial, &mut self.carry);
+        self.has_trial = false;
     }
 
     pub(super) fn commit(&mut self) {
         if self.predicted && !self.corrected {
-            self.advance_carry();
+            std::mem::swap(&mut self.pending, &mut self.carry);
             self.counts.predicted += 1;
         } else {
             self.carry.fill([Sc::ZERO; 6]);

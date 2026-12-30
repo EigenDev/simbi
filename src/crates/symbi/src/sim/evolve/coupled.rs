@@ -46,15 +46,15 @@ use symbi_sim::stage::{
 use symbi_xpu::{CpuSpace, ExecutionSpace, HostMemory, MemorySpace, XpuError};
 use transfer::Workspace;
 
-type Tree<Sc = f64> = symbi_refinement::refinement::Hierarchy<
+type Tree<Sc = f64, S = CpuSpace, Mem = HostMemory> = symbi_refinement::refinement::Hierarchy<
     Rmhd,
     2,
     3,
     Cartesian,
     IdealGas<Sc>,
-    CpuSpace,
-    HostMemory,
-    Kernels<HostMemory, Sc>,
+    S,
+    Mem,
+    Kernels<Mem, Sc>,
     Sc,
 >;
 type Sim<S = CpuSpace, Mem = HostMemory, Sc = f64> =
@@ -94,7 +94,7 @@ pub struct PredictionCounts {
 /// the full march uses f32 or f64 fields on a periodic uniform
 /// square with ideal gamma 4/3, PLM theta 1.5, HLLE and contact CT.
 /// the coupled-device feature runs single-grid forecasts on managed device
-/// buffers. hierarchy and worker plans use host fields.
+/// buffers. hierarchy and worker plans share the stage field placement.
 /// retain the plan across output times to preserve
 /// the compensated gas increment. a new plan starts with zero carry.
 ///
@@ -115,11 +115,7 @@ impl<'a, S: ExecutionSpace, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>
     CoupledRk3<'a, S, Mem, Sc>
 {
     pub fn new(sim: &'a mut Sim<S, Mem, Sc>) -> symbi_xpu::Result<Self> {
-        if !Mem::IS_HOST_ACCESSIBLE || S::IS_DEVICE != Mem::IS_DEVICE_ACCESSIBLE {
-            return Err(refusal(
-                "the predictor requires matching execution and host-accessible field storage",
-            ));
-        }
+        placement(sim)?;
         if sim.timestepping != Timestepping::Rk3 || sim.physics.eos.gamma != Sc::from_f64(EOS.gamma)
         {
             return Err(refusal("requires RK3 and ideal gamma 4/3"));
@@ -145,10 +141,6 @@ impl<'a, S: ExecutionSpace, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>
             return Err(refusal(
                 "requires one periodic uniform Cartesian square of at least four cells per side",
             ));
-        }
-        #[cfg(feature = "gpu")]
-        if S::IS_DEVICE && sim.ctx.exec.device_id() != i64::from(symbi_xpu::current_device()) {
-            return Err(refusal("the grid belongs to another device"));
         }
         validate_gas(sim)?;
         let kernels = Kernels::new(
@@ -264,20 +256,27 @@ impl<Mem: MemorySpace, Sc: Scalar + OrderedNumeric> super::Stages<2, 3, Mem, Ker
     }
 }
 
-impl<Mem: MemorySpace, Sc: Scalar + OrderedNumeric> Workspace<Mem, Sc> {
+impl<Mem: MemorySpace, Sc: symbi_sim::distributed_checkpoint::BlockScalar> Workspace<Mem, Sc> {
     fn finish(
         &mut self,
         s: &Store<Mem, Sc>,
         k: &Kernels<Mem, Sc>,
         args: StageArgs,
         due: symbi_sim::stage::UpdateDue,
-        correction: Option<[isize; 2]>,
-    ) -> StageOutcome {
+        correction: Option<(&buffer::Buffer<Sc, Mem>, [isize; 2])>,
+    ) -> symbi_xpu::Result<StageOutcome> {
         let after = due.apply(s, k, args);
-        if let Some(offset) = correction {
+        if let Some((_buffer, offset)) = correction {
+            #[cfg(any(test, all(feature = "gpu", feature = "coupled-device")))]
+            if let Some(seam) = &_buffer.seam {
+                seam.accumulate(self, s, args, offset)?;
+            } else {
+                self.accumulate(s, args, offset);
+            }
+            #[cfg(not(any(test, all(feature = "gpu", feature = "coupled-device"))))]
             self.accumulate(s, args, offset);
         }
-        finish_update(s, k, args, after, &mut self.corrected)
+        Ok(finish_update(s, k, args, after, &mut self.corrected))
     }
 }
 
@@ -295,6 +294,36 @@ fn finish_update<Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
         symbi_sim::conservation_ledger::close_stage();
     }
     result
+}
+
+fn placement<S: ExecutionSpace, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
+    sim: &Sim<S, Mem, Sc>,
+) -> symbi_xpu::Result<()> {
+    if !Mem::IS_HOST_ACCESSIBLE || S::IS_DEVICE != Mem::IS_DEVICE_ACCESSIBLE {
+        return Err(refusal(
+            "the predictor requires matching execution and host-accessible field storage",
+        ));
+    }
+    if S::IS_DEVICE {
+        #[cfg(all(feature = "gpu", feature = "coupled-device"))]
+        {
+            use std::any::TypeId;
+            if sim.ctx.exec.device_id() != i64::from(symbi_xpu::current_device()) {
+                return Err(refusal("the grid belongs to another device"));
+            }
+            if TypeId::of::<Sc>() != TypeId::of::<f32>()
+                && TypeId::of::<Sc>() != TypeId::of::<f64>()
+            {
+                return Err(refusal(
+                    "device prediction requires a native f32 or f64 field",
+                ));
+            }
+        }
+        #[cfg(not(all(feature = "gpu", feature = "coupled-device")))]
+        return Err(refusal("requires the coupled-device feature"));
+    }
+    let _ = sim;
+    Ok(())
 }
 
 fn validate_gas<S: ExecutionSpace, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(

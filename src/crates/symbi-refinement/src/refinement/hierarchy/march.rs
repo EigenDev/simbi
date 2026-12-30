@@ -355,11 +355,20 @@ where
         candidate: f64,
         mut stages: impl FnMut(&mut [Self], f64, IntervalPass) -> IntervalDecision,
     ) -> symbi_sim::step_transaction::RootStepReport {
-        let local_halos = tiles.len() == 1;
-        let Ok(report) = Self::interval(tiles, candidate, local_halos, |tiles, dt, pass| {
+        let Ok(report) = Self::try_resident_interval(tiles, candidate, |tiles, dt, pass| {
             Ok::<_, std::convert::Infallible>(stages(tiles, dt, pass))
         });
         report
+    }
+
+    /// a failed local operation rolls every tile back to the entry snapshot.
+    /// one resident grid owns its ghost fill. a partition fills its cut halos.
+    pub fn try_resident_interval<F>(
+        tiles: &mut [Self],
+        candidate: f64,
+        stages: impl FnMut(&mut [Self], f64, IntervalPass) -> Result<IntervalDecision, F>,
+    ) -> Result<symbi_sim::step_transaction::RootStepReport, F> {
+        Self::interval(tiles, candidate, tiles.len() == 1, stages)
     }
 
     /// each worker supplies its resident hierarchies. the stage driver owns

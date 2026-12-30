@@ -11,6 +11,8 @@
 //   plan.advance_to(stop)?;
 // =============================================================================
 mod restart;
+#[cfg(test)]
+mod tests;
 
 use super::super::exchange::{Exchange, Network, Team};
 use super::partition::{DEPTH, validate_tile};
@@ -21,33 +23,40 @@ use symbi_fabric::{Fabric, Link, WorkerId};
 use symbi_sim::decomp::{Partition, unflatten};
 use symbi_sim::distributed_checkpoint::BlockScalar;
 use symbi_xpu::Result;
+use symbi_xpu::{CpuSpace, ExecutionSpace, HostMemory, MemorySpace};
 
 /// a fabric session over a periodic partition. native stages and rollback
 /// snapshots reside with their owners. workers exchange stencil and interface
 /// histories directly with their readers. each resident hierarchy includes
 /// the descendants of its root tile.
-pub struct CoupledWorker<'a, L: Link, Sc: BlockScalar = f64> {
-    tiles: Tiles<'a, Sc>,
-    stages: Composite<Sc>,
+pub struct CoupledWorker<
+    'a,
+    L: Link,
+    Sc: BlockScalar = f64,
+    S: ExecutionSpace = CpuSpace,
+    Mem: MemorySpace = HostMemory,
+> {
+    tiles: Tiles<'a, Sc, S, Mem>,
+    stages: Composite<Sc, Mem>,
     net: Network<'a, L>,
 }
 
 // a restart consumes fresh stores. a failed load discards the
 // entire candidate and leaves any live hierarchy with its caller.
-enum Tiles<'a, Sc: BlockScalar> {
-    Borrowed(&'a mut [Tree<Sc>]),
-    Restored(Vec<Tree<Sc>>),
+enum Tiles<'a, Sc: BlockScalar, S: ExecutionSpace, Mem: MemorySpace> {
+    Borrowed(&'a mut [Tree<Sc, S, Mem>]),
+    Restored(Vec<Tree<Sc, S, Mem>>),
 }
 
-impl<Sc: BlockScalar> Tiles<'_, Sc> {
-    fn states(&self) -> &[Tree<Sc>] {
+impl<Sc: BlockScalar, S: ExecutionSpace, Mem: MemorySpace> Tiles<'_, Sc, S, Mem> {
+    fn states(&self) -> &[Tree<Sc, S, Mem>] {
         match self {
             Self::Borrowed(tiles) => tiles,
             Self::Restored(tiles) => tiles,
         }
     }
 
-    fn states_mut(&mut self) -> &mut [Tree<Sc>] {
+    fn states_mut(&mut self) -> &mut [Tree<Sc, S, Mem>] {
         match self {
             Self::Borrowed(tiles) => tiles,
             Self::Restored(tiles) => tiles,
@@ -55,13 +64,16 @@ impl<Sc: BlockScalar> Tiles<'_, Sc> {
     }
 }
 
-const HEADER: usize = 14;
+const HEADER: usize = 15;
 const LEVEL: usize = 5;
 const WIDTH: usize = HEADER + DEPTH * LEVEL;
 
 // the first word distinguishes an absent tile from a zero-valued field.
 // positions use the common root frame and include both ends of each box.
-fn description<Sc: BlockScalar>(tree: &Tree<Sc>, me: WorkerId) -> [u64; WIDTH] {
+fn description<Sc: BlockScalar, Mem: MemorySpace>(
+    tree: &Tree<Sc, impl ExecutionSpace, Mem>,
+    me: WorkerId,
+) -> [u64; WIDTH] {
     let s = &tree.levels[0].state;
     let g = s.retry_guard;
     let mut row = [0; WIDTH];
@@ -79,6 +91,7 @@ fn description<Sc: BlockScalar>(tree: &Tree<Sc>, me: WorkerId) -> [u64; WIDTH] {
         s.iteration,
         s.geom.ng as u64,
         Sc::BYTES as u64,
+        u64::from(Mem::IS_DEVICE_ACCESSIBLE),
         me.0 as u64,
     ]);
     for (ll, l) in tree.levels.iter().enumerate() {
@@ -94,13 +107,13 @@ fn description<Sc: BlockScalar>(tree: &Tree<Sc>, me: WorkerId) -> [u64; WIDTH] {
     row
 }
 
-fn bind<Sc: BlockScalar>(
-    tiles: &[Tree<Sc>],
+fn bind<Sc: BlockScalar, Mem: MemorySpace>(
+    tiles: &[Tree<Sc, impl ExecutionSpace, Mem>],
     ids: &[usize],
     partition: &Partition<2>,
     net: &mut dyn Exchange,
     me: WorkerId,
-) -> Result<Composite<Sc>> {
+) -> Result<Composite<Sc, Mem>> {
     let n = partition.n_tiles();
     let counts = partition.counts();
     let mut entries = Vec::new();
@@ -148,7 +161,7 @@ fn bind<Sc: BlockScalar>(
     });
     if !Team::Workers(net).all(compatible)? {
         return Err(refusal(
-            "workers require common field precision, partition, root clock, step policy and level iterations",
+            "workers require common field precision, placement, partition, root clock, step policy and level iterations",
         ));
     }
     let layouts = (0..depth)
@@ -187,16 +200,18 @@ fn bind<Sc: BlockScalar>(
             )
         })
         .collect::<Result<Vec<_>>>()?;
-    let stages = Composite::from_layouts(layouts)?;
+    let stages = Team::Workers(net).ready(Composite::from_layouts(layouts))?;
     stages.prime(tiles, &mut Team::Workers(net))?;
     Ok(stages)
 }
 
-impl<'a, L: Link, Sc: BlockScalar> CoupledWorker<'a, L, Sc> {
+impl<'a, L: Link, Sc: BlockScalar, S: ExecutionSpace, Mem: MemorySpace>
+    CoupledWorker<'a, L, Sc, S, Mem>
+{
     /// call collectively with each local hierarchy paired to its unique
     /// row-major tile ID. every participant owns at least one root tile.
     pub fn subcycled_with_fallback(
-        tiles: &'a mut [Tree<Sc>],
+        tiles: &'a mut [Tree<Sc, S, Mem>],
         ids: &[usize],
         partition: &Partition<2>,
         fabric: &'a mut Fabric<L>,
@@ -206,7 +221,7 @@ impl<'a, L: Link, Sc: BlockScalar> CoupledWorker<'a, L, Sc> {
     }
 
     fn open(
-        tiles: Tiles<'a, Sc>,
+        tiles: Tiles<'a, Sc, S, Mem>,
         ids: &[usize],
         partition: &Partition<2>,
         fabric: &'a mut Fabric<L>,
@@ -224,7 +239,7 @@ impl<'a, L: Link, Sc: BlockScalar> CoupledWorker<'a, L, Sc> {
         let stages = bind(tiles.states(), ids, partition, &mut net, me)?;
         Ok(Self { tiles, stages, net })
     }
-    pub fn states(&self) -> &[Tree<Sc>] {
+    pub fn states(&self) -> &[Tree<Sc, S, Mem>] {
         self.tiles.states()
     }
     pub fn counts(&self) -> PredictionCounts {

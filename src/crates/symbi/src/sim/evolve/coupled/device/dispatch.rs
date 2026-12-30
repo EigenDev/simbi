@@ -25,10 +25,16 @@ pub(super) enum Pass {
     Edges,
     Transfers,
     Publish,
+    CopyHalo,
+    PublishTile,
+    AccumulateTile,
+    SampleWindow,
+    GatherSeam,
+    ScatterSeam,
     Accumulate,
 }
 
-const CALLS: [&str; 15] = [
+const CALLS: [&str; 21] = [
     "capture",
     "reset_pool",
     "chord",
@@ -43,6 +49,12 @@ const CALLS: [&str; 15] = [
     "prepare_edges",
     "prepare_faces",
     "publish",
+    "copy_halo",
+    "publish_tile",
+    "accumulate_tile",
+    "sample_window",
+    "gather_seam",
+    "scatter_seam",
     "accumulate_cell",
 ];
 
@@ -56,6 +68,7 @@ pub(super) fn source(target: TargetConfig) -> String {
     .unwrap();
     code.push_str(include_str!("layout.cuh"));
     code.push_str(include_str!("history.cuh"));
+    code.push_str(include_str!("seam.cuh"));
     code.push_str(include_str!("faces.cuh"));
     code.push_str(include_str!("stages.cuh"));
     for (index, call) in CALLS.iter().enumerate() {

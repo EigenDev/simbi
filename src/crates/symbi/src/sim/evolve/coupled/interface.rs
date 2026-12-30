@@ -5,7 +5,7 @@
 // parent curl and fine subfaces set the parent's conservative transfer.
 //
 // usage:
-//   interface.exchange(tiles, parent_layout, child_layout)
+//   interface.share(tiles, parent, child_layout, team)?
 // =============================================================================
 use super::{
     Tree,
@@ -16,6 +16,7 @@ use super::{
 use symbi_algebra::Domain;
 use symbi_discretize::constrained_transport::{Axis, Face, Induction};
 use symbi_sim::distributed_checkpoint::BlockScalar;
+use symbi_xpu::{ExecutionSpace, MemorySpace};
 
 type Cell = [isize; 2];
 
@@ -23,7 +24,17 @@ pub(super) struct Interface {
     pub(super) footprint: Vec<Cell>,
     pub(super) corners: Vec<Cell>,
     pub(super) normal: [Vec<Cell>; 2],
-    transverse: [Vec<Cell>; 2],
+    pub(super) transverse: [Vec<Cell>; 2],
+}
+
+pub(super) fn touching([x, y]: Cell) -> [Cell; 4] {
+    [[x, y], [x - 1, y], [x, y - 1], [x - 1, y - 1]]
+}
+
+pub(super) fn adjacent(site: Cell, dd: usize) -> [Cell; 2] {
+    let mut below = site;
+    below[dd] -= 1;
+    [site, below]
 }
 
 impl Interface {
@@ -81,26 +92,54 @@ impl Interface {
         result
     }
 
-    pub fn exchange<Sc: BlockScalar>(&self, tiles: &[Tree<Sc>], parent: &Layout, child: &Layout) {
-        self.share(tiles, parent, child, &mut Team::Local)
-            .expect("resident interface");
+    pub(super) fn corners_route(&self, parent: &Layout, child: &Layout) -> super::routes::Route {
+        parent.direct(self.corners.len(), |ii| {
+            let [x, y] = self.corners[ii];
+            (
+                child.rank([2 * x, 2 * y]),
+                touching([x, y]).map(|c| parent.rank(c)),
+            )
+        })
     }
-    pub fn share<Sc: BlockScalar>(
+
+    pub(super) fn transverse_route(&self, parent: &Layout, dd: usize) -> super::routes::Route {
+        parent.direct(self.transverse[dd].len(), |ii| {
+            let c = self.transverse[dd][ii];
+            (parent.rank(c), adjacent(c, dd).map(|s| parent.rank(s)))
+        })
+    }
+
+    pub(super) fn normal_route(
         &self,
-        tiles: &[Tree<Sc>],
         parent: &Layout,
+        child: &Layout,
+        dd: usize,
+    ) -> super::routes::Route {
+        parent.direct(self.normal[dd].len(), |ii| {
+            let c = self.normal[dd][ii];
+            (
+                child.rank(c.map(|x| 2 * x)),
+                adjacent(c, dd).map(|s| parent.rank(s)),
+            )
+        })
+    }
+
+    pub fn share<Sc: BlockScalar, Mem: MemorySpace>(
+        &self,
+        tiles: &[Tree<Sc, impl ExecutionSpace, Mem>],
+        buffer: &super::buffer::Buffer<Sc, Mem>,
         child: &Layout,
         team: &mut Team,
     ) -> symbi_xpu::Result<()> {
+        symbi_exec::engine::device_sync::<Mem>();
+        let parent = &buffer.layout;
+        #[cfg(any(test, all(feature = "gpu", feature = "coupled-device")))]
+        if let Some(seam) = &buffer.seam {
+            return seam.share(self, tiles, parent, child, team);
+        }
         let corners = team.rows(
             self.corners.len(),
-            &parent.direct(self.corners.len(), |ii| {
-                let [x, y] = self.corners[ii];
-                (
-                    child.rank([2 * x, 2 * y]),
-                    [[x, y], [x - 1, y], [x, y - 1], [x - 1, y - 1]].map(|c| parent.rank(c)),
-                )
-            }),
+            &self.corners_route(parent, child),
             |ii| {
                 let (s, fine) = child.local(tiles, self.corners[ii].map(|x| 2 * x))?;
                 Some([*s.fields.mhd.as_ref().unwrap().efield[0].at(fine)])
@@ -108,32 +147,18 @@ impl Interface {
         )?;
         for (ii, [e]) in corners {
             let site = self.corners[ii];
-            let [x, y] = site;
-            parent.visit(
-                tiles,
-                site,
-                [site, [x - 1, y], [x, y - 1], [x - 1, y - 1]],
-                |store, c| {
-                    let coarse = store.fields.mhd.as_ref().unwrap();
-                    coarse.efield[0].set(c, e);
-                    coarse.poynting.as_ref().unwrap().efield_own[0].set(c, e);
-                },
-            );
+            parent.visit(tiles, site, touching(site), |store, c| {
+                let coarse = store.fields.mhd.as_ref().unwrap();
+                coarse.efield[0].set(c, e);
+                coarse.poynting.as_ref().unwrap().efield_own[0].set(c, e);
+            });
         }
         for normal in [Axis::X, Axis::Y] {
             let dd = normal.index();
-            let adjacent = |site: Cell| {
-                let mut below = site;
-                below[dd] -= 1;
-                [site, below]
-            };
             let face = Face { normal, at: [0; 3] };
             let transverse = team.rows(
                 self.transverse[dd].len(),
-                &parent.direct(self.transverse[dd].len(), |ii| {
-                    let c = self.transverse[dd][ii];
-                    (parent.rank(c), adjacent(c).map(|s| parent.rank(s)))
-                }),
+                &self.transverse_route(parent, dd),
                 |ii| {
                     let (store, c) = parent.local(tiles, self.transverse[dd][ii])?;
                     let coarse = store.fields.mhd.as_ref().unwrap();
@@ -155,19 +180,13 @@ impl Interface {
             )?;
             for (ii, [f]) in transverse {
                 let site = self.transverse[dd][ii];
-                parent.visit(tiles, site, adjacent(site), |dst, c| {
+                parent.visit(tiles, site, adjacent(site, dd), |dst, c| {
                     dst.fields.flux[dd].nrg_field().unwrap().set(c, f)
                 });
             }
             let normal = team.rows::<6, Sc>(
                 self.normal[dd].len(),
-                &parent.direct(self.normal[dd].len(), |ii| {
-                    let c = self.normal[dd][ii];
-                    (
-                        child.rank(c.map(|x| 2 * x)),
-                        adjacent(c).map(|s| parent.rank(s)),
-                    )
-                }),
+                &self.normal_route(parent, child, dd),
                 |ii| {
                     let (s, lo) = child.local(tiles, self.normal[dd][ii].map(|x| 2 * x))?;
                     let mut hi = lo;
@@ -179,7 +198,7 @@ impl Interface {
             )?;
             for (ii, mean) in normal {
                 let site = self.normal[dd][ii];
-                parent.visit(tiles, site, adjacent(site), |dst, c| {
+                parent.visit(tiles, site, adjacent(site, dd), |dst, c| {
                     set_flux(dst, dd, c, mean)
                 });
             }

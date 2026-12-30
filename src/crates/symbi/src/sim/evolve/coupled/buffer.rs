@@ -6,7 +6,7 @@
 // periodic halo addresses refer to the same sample as their interior image.
 //
 // usage:
-//   let buffer = Buffer::new(layout)?;
+//   let buffer = Buffer::new(layout, boundary)?;
 // =============================================================================
 use super::{Workspace, exchange::Team, history::Transfers, projection::Projection, tiles::Layout};
 use std::collections::HashMap;
@@ -18,20 +18,21 @@ use symbi_refinement::refinement::transfer::{
 };
 use symbi_sim::distributed_checkpoint::BlockScalar;
 use symbi_sim::state::{BfaceFields, Boundaries, BoundaryType};
-use symbi_xpu::{HostMemory, Result};
+use symbi_xpu::Result;
+use symbi_xpu::{HostMemory, MemorySpace};
 
 type Cell = [isize; 2];
 
-pub(super) struct Block<Sc: BlockScalar> {
+pub(super) struct Block<Sc: BlockScalar, Mem: MemorySpace> {
     tile: usize,
     cells: Domain<2>,
     ghosts: Vec<Domain<2>>,
     transverse: [Vec<Domain<2>>; 2],
-    pub fields: Vec<Field<Sc, 2, HostMemory>>,
-    pub faces: BfaceFields<2, HostMemory, Sc>,
+    pub fields: Vec<Field<Sc, 2, Mem>>,
+    pub faces: BfaceFields<2, Mem, Sc>,
 }
 
-impl<Sc: BlockScalar> Block<Sc> {
+impl<Sc: BlockScalar, Mem: MemorySpace> Block<Sc, Mem> {
     fn new(tile: usize, cells: Domain<2>, layout: &Layout) -> Result<Self> {
         let boundaries = Boundaries::uniform(BoundaryType::CoarseFine);
         let padded = |d: &Domain<2>, n: isize| d.extend(0, -n, n).extend(1, -n, n);
@@ -95,15 +96,17 @@ impl<Sc: BlockScalar> Block<Sc> {
     }
 }
 
-pub(super) struct Buffer<Sc: BlockScalar> {
+pub(super) struct Buffer<Sc: BlockScalar, Mem: MemorySpace = HostMemory> {
     pub layout: Layout,
-    blocks: Vec<Block<Sc>>,
+    #[cfg(any(test, all(feature = "gpu", feature = "coupled-device")))]
+    pub seam: Option<super::device::Seam<Sc, Mem>>,
+    blocks: Vec<Block<Sc, Mem>>,
     // global sample index to tile-local halo copies, including periodic images
     halos: HashMap<usize, Vec<(usize, Cell)>>,
 }
 
-impl<Sc: BlockScalar> Buffer<Sc> {
-    pub fn new(layout: Layout) -> Result<Self> {
+impl<Sc: BlockScalar, Mem: MemorySpace> Buffer<Sc, Mem> {
+    pub fn new(layout: Layout, _boundary: Option<&super::interface::Interface>) -> Result<Self> {
         let mut halos: HashMap<_, Vec<_>> = HashMap::new();
         let mut blocks = Vec::new();
         if let Some(me) = layout.worker {
@@ -126,6 +129,14 @@ impl<Sc: BlockScalar> Buffer<Sc> {
             blocks.push(Block::new(0, layout.cells.clone(), &layout)?);
         }
         Ok(Self {
+            #[cfg(all(feature = "gpu", feature = "coupled-device"))]
+            seam: if Mem::IS_DEVICE_ACCESSIBLE {
+                Some(super::device::Seam::managed(_boundary)?)
+            } else {
+                None
+            },
+            #[cfg(all(test, not(all(feature = "gpu", feature = "coupled-device"))))]
+            seam: None,
             layout,
             blocks,
             halos,
@@ -140,11 +151,11 @@ impl<Sc: BlockScalar> Buffer<Sc> {
             .sum()
     }
 
-    fn block(&self, tile: usize) -> &Block<Sc> {
+    fn block(&self, tile: usize) -> &Block<Sc, Mem> {
         self.blocks.iter().find(|b| b.tile == tile).unwrap()
     }
 
-    pub fn at(&self, c: Cell) -> (&Block<Sc>, Cell) {
+    pub fn at(&self, c: Cell) -> (&Block<Sc, Mem>, Cell) {
         if self.layout.worker.is_none() {
             return (&self.blocks[0], c);
         }
@@ -156,7 +167,7 @@ impl<Sc: BlockScalar> Buffer<Sc> {
         (&self.blocks[ii], site)
     }
 
-    pub fn copies(&self, c: Cell, mut set: impl FnMut(&Block<Sc>, Cell)) {
+    pub fn copies<'a>(&'a self, c: Cell, mut set: impl FnMut(&'a Block<Sc, Mem>, Cell)) {
         if self.layout.worker.is_none() {
             set(&self.blocks[0], c);
             return;
@@ -185,7 +196,21 @@ impl<Sc: BlockScalar> Buffer<Sc> {
         });
     }
 
-    pub fn advance(&self, w: &Workspace<HostMemory, Sc>, view: impl Transfers, scale: f64) {
+    pub fn publish(
+        &self,
+        w: &Workspace<Mem, Sc>,
+        s: &super::Store<Mem, Sc>,
+        offset: Cell,
+    ) -> Result<()> {
+        #[cfg(any(test, all(feature = "gpu", feature = "coupled-device")))]
+        if let Some(seam) = &self.seam {
+            return seam.publish(w, s, offset);
+        }
+        w.install(s, offset);
+        Ok(())
+    }
+
+    pub fn advance(&self, w: &Workspace<Mem, Sc>, view: impl Transfers, scale: f64) {
         use symbi_discretize::gv::sampled::SampleKernel;
         for block in &self.blocks {
             w.packets.apply(
@@ -218,7 +243,8 @@ impl<Sc: BlockScalar> Buffer<Sc> {
         }
     }
 
-    pub fn primitives(&self, projection: &Projection<Sc>) -> Option<()> {
+    pub fn primitives(&self, projection: &Projection<Sc, Mem>) -> Option<()> {
+        symbi_exec::engine::device_sync::<Mem>();
         for block in &self.blocks {
             projection.recover(
                 block.cells.volume(),
@@ -242,15 +268,16 @@ impl<Sc: BlockScalar> Buffer<Sc> {
         Some(())
     }
 
-    pub fn prolong(&self, dst: &Buffer<Sc>) {
+    pub fn prolong(&self, dst: &Buffer<Sc, Mem>) {
         for child in &dst.blocks {
             self.block(child.tile).prolong(child);
         }
+        symbi_exec::engine::device_sync::<Mem>();
     }
 
     pub fn restrict_from(
         &self,
-        child: &Buffer<Sc>,
+        child: &Buffer<Sc, Mem>,
         cov: &Domain<2>,
         team: &mut Team,
     ) -> Result<()> {
@@ -258,9 +285,11 @@ impl<Sc: BlockScalar> Buffer<Sc> {
             for (b, domain) in child.blocks.iter().zip(&child.layout.routes.restrictions) {
                 b.restrict(self.block(b.tile), domain);
             }
+            symbi_exec::engine::device_sync::<Mem>();
             self.restricted_faces(team, cov)?;
         } else {
             child.blocks[0].restrict(&self.blocks[0], cov);
+            symbi_exec::engine::device_sync::<Mem>();
         }
         Ok(())
     }

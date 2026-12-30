@@ -306,7 +306,7 @@ mod tests {
             assert_eq!(plan.edges.local.len(), 16 * 16);
             assert_eq!(inbound(&plan.faces), 7 * 16);
             assert_eq!(inbound(&plan.edges), 4 * 16);
-            let buf = super::super::buffer::Buffer::<f64>::new(layouts.into_iter().next().unwrap())
+            let buf = super::super::buffer::Buffer::<f64>::new(layouts.into_iter().next().unwrap(), None)
                 .unwrap();
             let cells = buf.scratch_cells();
             assert!(
@@ -385,7 +385,7 @@ mod tests {
                     16
                 );
             }
-            let buf = super::super::buffer::Buffer::<f64>::new(levels.into_iter().last().unwrap())
+            let buf = super::super::buffer::Buffer::<f64>::new(levels.into_iter().last().unwrap(), None)
                 .unwrap();
             assert_eq!(buf.scratch_cells(), if rr == 2 { 22 * 22 } else { 0 });
         }

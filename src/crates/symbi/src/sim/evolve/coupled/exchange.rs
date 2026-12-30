@@ -107,6 +107,16 @@ impl Team<'_> {
         }
     }
 
+    // resolve local preparation and launch errors before any peer posts
+    // a receive for the next dependency.
+    pub fn ready<T>(&mut self, value: Result<T>) -> Result<T> {
+        if self.all(value.is_ok())? {
+            value
+        } else {
+            value.and(Err(refusal("peer failed to prepare the coupled transfer")))
+        }
+    }
+
     pub fn rows<const N: usize, Sc: BlockScalar>(
         &mut self,
         len: usize,
@@ -125,14 +135,31 @@ impl Team<'_> {
                 read(ii).ok_or_else(|| net.abort("missing local stencil donor"))?,
             ));
         }
+        let received = self.remote(route, |ii| {
+            let pos = rows.binary_search_by_key(&ii, |row| row.0).unwrap();
+            rows[pos].1
+        })?;
+        rows.extend(received);
+        Ok(rows)
+    }
+
+    // only directed peer traffic crosses the host transport boundary.
+    pub fn remote<const N: usize, Sc: BlockScalar>(
+        &mut self,
+        route: &Route,
+        read: impl Fn(usize) -> [Sc; N],
+    ) -> Result<Vec<(usize, [Sc; N])>> {
+        let Self::Workers(net) = self else {
+            return Ok(Vec::new());
+        };
+        let mut rows = Vec::new();
         let mut packets: Vec<_> = route
             .peers
             .iter()
             .map(|(&peer, link)| {
                 let mut words = Vec::with_capacity(word_count::<Sc>(link.send.len() * N));
                 for (ordinal, &ii) in link.send.iter().enumerate() {
-                    let pos = rows.binary_search_by_key(&ii, |row| row.0).unwrap();
-                    pack(&mut words, ordinal * N, rows[pos].1);
+                    pack(&mut words, ordinal * N, read(ii));
                 }
                 (peer, words)
             })

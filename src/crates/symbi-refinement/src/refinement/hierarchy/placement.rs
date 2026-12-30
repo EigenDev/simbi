@@ -410,7 +410,7 @@ where
                 boundaries,
                 parent.cfl,
                 parent.timestepping,
-                0,
+                parent.ctx.exec.device_id(),
             )?;
             // the fine level shares the parent's origin and places its cells by whole-grid fine
             // index, so a tile's fine cells sit where the single hierarchy's sit, bit for bit

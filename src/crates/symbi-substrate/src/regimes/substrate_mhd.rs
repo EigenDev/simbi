@@ -75,6 +75,13 @@ use symbi_source_compile::{AdmittedSources, BoundaryPrescription};
 
 static MHD_CFL_DIAGNOSTIC_CALLS: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EnergyTransport {
+    Automatic,
+    Poynting,
+    CoupledInterfaces,
+}
+
 /// the unified D-dimensional ideal-MHD `KernelSet`, regime supplied as `R` (carries `SPEC`).
 pub struct MhdSubstrateKernelSet<R, Mem: MemorySpace, Sc: Scalar + OrderedNumeric, const D: usize> {
     /// the EOS scalar, tagged by meaning: the adiabatic index on energy-carrying
@@ -121,7 +128,7 @@ pub struct MhdSubstrateKernelSet<R, Mem: MemorySpace, Sc: Scalar + OrderedNumeri
     /// `dt <= 1/2 dx^2 / eta` folds into the wave-speed reduction.
     pub resistivity: f64,
     /// an explicit requirement on callers that fold raw stages themselves.
-    poynting_energy_flux: bool,
+    energy_transport: EnergyTransport,
     /// the horizon-excision radius on a cartesian kerr-schild background (0 = no
     /// excision). the gas fill + magnetized conserved rebuild run once per step;
     /// the staggered faces stay ct-owned, so div(sqrt(gamma) b) is untouched.

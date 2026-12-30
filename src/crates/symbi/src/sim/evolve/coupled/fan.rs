@@ -42,6 +42,7 @@ pub(super) fn state(q: Primitive) -> Option<MhdPrim<f64, 3>> {
     })
 }
 #[derive(Clone, Copy, Default)]
+#[repr(C)]
 pub(super) struct Point<Sc = f64> {
     pub(super) q: Primitive<Sc>,
     pub(super) b: Pair<Sc>,

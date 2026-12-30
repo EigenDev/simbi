@@ -197,7 +197,9 @@ impl Transfers for View<'_> {
     }
 }
 
-impl<Sc: Scalar + OrderedNumeric> Transfers for &super::Workspace<symbi_xpu::HostMemory, Sc> {
+impl<Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric> Transfers
+    for &super::Workspace<Mem, Sc>
+{
     fn mesh(self) -> Mesh {
         self.mesh
     }

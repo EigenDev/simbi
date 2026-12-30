@@ -9,6 +9,8 @@
 //   let plan = Plan::new(sim, program)?;
 // =============================================================================
 mod dispatch;
+mod seam;
+pub(super) use seam::Seam;
 mod emit;
 #[cfg(test)]
 mod model;
@@ -45,8 +47,10 @@ struct Frame {
     stage: i32,
     slot: i32,
     warm: i32,
+    jobs: *mut u8,
+    values: *mut u8,
 }
-const _: () = assert!(size_of::<Frame>() == 712);
+const _: () = assert!(size_of::<Frame>() == 728);
 
 fn views<Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(s: &Store<Mem, Sc>) -> Result<[View; 40]> {
     let fields = &s.fields;
@@ -145,12 +149,6 @@ fn precision<Sc: Scalar>() -> Precision {
 impl<Mem: MemorySpace> Plan<Mem> {
     #[cfg(all(feature = "gpu", feature = "coupled-device"))]
     pub(super) fn managed<Sc: Scalar + OrderedNumeric>(s: &Store<Mem, Sc>) -> Result<Self> {
-        use std::any::TypeId;
-        if TypeId::of::<Sc>() != TypeId::of::<f32>() && TypeId::of::<Sc>() != TypeId::of::<f64>() {
-            return Err(refusal(
-                "device prediction requires a native f32 or f64 field",
-            ));
-        }
         let program = dispatch::gpu::compile(precision::<Sc>())?;
         Self::new(s, program)
     }
@@ -194,6 +192,8 @@ impl<Mem: MemorySpace> Plan<Mem> {
     ) -> Result<Frame> {
         Ok(Frame {
             field: views(s)?,
+            jobs: std::ptr::null_mut(),
+            values: std::ptr::null_mut(),
             cells: self.cells.raw(),
             spans: self.spans.raw(),
             pool: self.pool.raw(),

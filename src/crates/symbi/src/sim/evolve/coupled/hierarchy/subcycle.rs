@@ -20,7 +20,7 @@ use super::{
 use symbi_sim::distributed_checkpoint::BlockScalar;
 use symbi_sim::driver::advances_clock;
 use symbi_sim::step_transaction::{IntervalDecision, IntervalPass};
-use symbi_xpu::HostMemory;
+use symbi_xpu::{ExecutionSpace, MemorySpace};
 
 fn stage(ii: usize, dt: f64) -> StageArgs {
     StepPlan::new(Timestepping::Rk3.stages(), StageStorage::ReuseStepEntry)
@@ -55,8 +55,8 @@ fn agreed(team: &mut Team, local: Result<(), Failure>) -> Result<(), Failure> {
 
 // the root agreement already covers every first local step. after
 // a child has advanced, the wave speeds belong to a new state.
-fn check_entry<Sc: BlockScalar>(
-    h: &Tree<Sc>,
+fn check_entry<Sc: BlockScalar, Mem: MemorySpace>(
+    h: &Tree<Sc, impl ExecutionSpace, Mem>,
     ll: usize,
     dt: f64,
     refresh: bool,
@@ -79,37 +79,30 @@ fn check_entry<Sc: BlockScalar>(
     Ok(())
 }
 
-impl<Sc: BlockScalar> Composite<Sc> {
+impl<Sc: BlockScalar, Mem: MemorySpace> Composite<Sc, Mem> {
     pub(super) fn subcycle(
         &mut self,
-        h: &mut [Tree<Sc>],
+        h: &mut [Tree<Sc, impl ExecutionSpace, Mem>],
         dt: f64,
         fallback: bool,
     ) -> symbi_xpu::Result<()> {
         self.advance_interval(h, dt, fallback, &mut Team::Local)
     }
 
-    pub(super) fn advance_interval(
+    pub(super) fn advance_interval<S: ExecutionSpace>(
         &mut self,
-        h: &mut [Tree<Sc>],
+        h: &mut [Tree<Sc, S, Mem>],
         dt: f64,
         fallback: bool,
         team: &mut Team,
     ) -> symbi_xpu::Result<()> {
-        for w in &mut self.work {
-            w.save_carry();
-        }
-        let mut repeated = false;
         let mut selected = IntervalPass::Primary;
         let mut failure = None;
         let distributed = team.distributed();
-        let mut run = |h: &mut [Tree<Sc>], dt, pass| {
-            if repeated {
-                for w in &mut self.work {
-                    w.restore_carry();
-                }
+        let run = |h: &mut [Tree<Sc, S, Mem>], dt, pass| {
+            for w in &mut self.work {
+                w.begin_attempt();
             }
-            repeated = true;
             selected = pass;
             let result = match pass {
                 IntervalPass::Primary => self.dyadic_interval(h, dt, team),
@@ -125,21 +118,12 @@ impl<Sc: BlockScalar> Composite<Sc> {
                 Some(_) => IntervalDecision::Reject,
             })
         };
-        let report = if distributed {
-            match Tree::<Sc>::try_worker_interval(h, dt, run) {
-                Ok(report) => report,
-                Err(e) => {
-                    for w in &mut self.work {
-                        w.restore_carry();
-                    }
-                    return Err(e);
-                }
-            }
+        let outcome = if distributed {
+            Tree::<Sc, S, Mem>::try_worker_interval(h, dt, run)
         } else {
-            Tree::<Sc>::try_collective_interval(h, dt, |h, dt, pass| {
-                run(h, dt, pass).expect("local exchange")
-            })
+            Tree::<Sc, S, Mem>::try_resident_interval(h, dt, run)
         };
+        let report = outcome?;
         self.work[0].counts.retries += u64::from(report.rejected);
         match report.into_result() {
             Ok(_) => {
@@ -149,14 +133,14 @@ impl<Sc: BlockScalar> Composite<Sc> {
                         w.commit();
                     }
                 } else {
+                    for w in &mut self.work {
+                        w.publish_interval();
+                    }
                     self.work[0].counts.predicted += 1;
                 }
                 Ok(())
             }
             Err(halt) => {
-                for w in &mut self.work {
-                    w.restore_carry();
-                }
                 let plan = if selected == IntervalPass::Alternate {
                     "synchronized fallback"
                 } else {
@@ -181,7 +165,7 @@ impl<Sc: BlockScalar> Composite<Sc> {
 
     fn dyadic_interval(
         &mut self,
-        h: &mut [Tree<Sc>],
+        h: &mut [Tree<Sc, impl ExecutionSpace, Mem>],
         dt: f64,
         team: &mut Team,
     ) -> Result<(), Failure> {
@@ -204,7 +188,7 @@ impl<Sc: BlockScalar> Composite<Sc> {
     // so that the last step lands on the original interval endpoint.
     fn native_interval(
         &mut self,
-        h: &mut [Tree<Sc>],
+        h: &mut [Tree<Sc, impl ExecutionSpace, Mem>],
         dt: f64,
         team: &mut Team,
     ) -> Result<(), Failure> {
@@ -250,19 +234,23 @@ impl<Sc: BlockScalar> Composite<Sc> {
     }
 }
 
-impl<Sc: BlockScalar> super::Buffer<Sc> {
-    fn restrict(&self, tiles: &[Tree<Sc>], team: &mut Team) -> Result<(), Failure> {
+impl<Sc: BlockScalar, Mem: MemorySpace> super::Buffer<Sc, Mem> {
+    fn restrict(
+        &self,
+        tiles: &[Tree<Sc, impl ExecutionSpace, Mem>],
+        team: &mut Team,
+    ) -> Result<(), Failure> {
         let ll = self.layout.level;
         for h in tiles {
             if h.levels.len() > ll + 1 {
                 h.sync_fine_to_coarse(ll);
             }
         }
-        self.layout.restrict_faces(tiles, false, team)?;
+        self.layout.restrict_faces(tiles, self, false, team)?;
         agreed(team, self.check(tiles))
     }
 
-    fn check(&self, tiles: &[Tree<Sc>]) -> Result<(), Failure> {
+    fn check(&self, tiles: &[Tree<Sc, impl ExecutionSpace, Mem>]) -> Result<(), Failure> {
         for &ii in &self.layout.active {
             let l = &tiles[ii].levels[self.layout.level];
             if l.kernels.recovery_status(&l.state) != 0 {
@@ -273,11 +261,11 @@ impl<Sc: BlockScalar> super::Buffer<Sc> {
     }
 }
 
-impl<Sc: BlockScalar> Patch<'_, Sc> {
+impl<Sc: BlockScalar, Mem: MemorySpace> Patch<'_, Sc, Mem> {
     fn begin(
         self,
-        h: &mut [Tree<Sc>],
-        work: &mut [Workspace<HostMemory, Sc>],
+        h: &mut [Tree<Sc, impl ExecutionSpace, Mem>],
+        work: &mut [Workspace<Mem, Sc>],
         seams: &[Interface],
         team: &mut Team,
     ) -> Result<(), Failure> {
@@ -304,13 +292,13 @@ impl<Sc: BlockScalar> Patch<'_, Sc> {
     // a replay instead takes every native stage at the same cadence.
     fn shared_stage(
         self,
-        h: &mut [Tree<Sc>],
-        work: &mut [Workspace<HostMemory, Sc>],
+        h: &mut [Tree<Sc, impl ExecutionSpace, Mem>],
+        work: &mut [Workspace<Mem, Sc>],
         seams: &[Interface],
         common: Option<usize>,
         team: &mut Team,
     ) -> Result<(), Failure> {
-        self.fill(0.);
+        self.fill(0., team)?;
         let mut due = Vec::new();
         let mut dt = self.dt;
         for ll in self.base..self.buffers.len() {
@@ -341,7 +329,7 @@ impl<Sc: BlockScalar> Patch<'_, Sc> {
             }
         }
         for ll in (self.base..seams.len()).rev() {
-            let parent = &self.buffers[ll].layout;
+            let parent = &self.buffers[ll];
             let fine = &self.buffers[ll + 1].layout;
             seams[ll].share(h, parent, fine, team)?;
         }
@@ -353,7 +341,7 @@ impl<Sc: BlockScalar> Patch<'_, Sc> {
             }
             for (&ii, update) in map.active.iter().zip(updates) {
                 let l = &h[ii].levels[map.level];
-                let outcome = w.finish(&l.state, &l.kernels, args, update, None);
+                let outcome = w.finish(&l.state, &l.kernels, args, update, None)?;
                 clean &= !w.corrected
                     && outcome == StageOutcome::Accepted
                     && l.kernels.recovery_status(&l.state) == 0;
@@ -364,8 +352,8 @@ impl<Sc: BlockScalar> Patch<'_, Sc> {
 
     fn finish(
         self,
-        h: &mut [Tree<Sc>],
-        work: &mut [Workspace<HostMemory, Sc>],
+        h: &mut [Tree<Sc, impl ExecutionSpace, Mem>],
+        work: &mut [Workspace<Mem, Sc>],
         seams: &[Interface],
         start: f64,
         stop: f64,
@@ -434,7 +422,7 @@ impl<Sc: BlockScalar> Patch<'_, Sc> {
         }
         let history = history.unwrap();
         for (ss, time) in [(1, 1.), (2, 0.5)] {
-            self.fill(time);
+            self.fill(time, team)?;
             buf.exchange(h, team, &[])?;
             let args = stage(ss, self.dt);
             let due: Vec<_> = map
@@ -452,24 +440,31 @@ impl<Sc: BlockScalar> Patch<'_, Sc> {
                 team.all(w_resolved)?
                     .then_some(())
                     .ok_or(Failure::Unavailable)?;
-                for &ii in &map.active {
-                    w.install(&h[ii].levels[ll].state, map.offset(ii));
-                }
+                let published = map
+                    .active
+                    .iter()
+                    .try_for_each(|&ii| buf.publish(w, &h[ii].levels[ll].state, map.offset(ii)));
+                team.ready(published)?;
             }
-            let mut clean = true;
-            for (&ii, update) in map.active.iter().zip(due) {
-                let l = &h[ii].levels[ll];
-                let outcome = w.finish(
-                    &l.state,
-                    &l.kernels,
-                    args,
-                    update,
-                    (ss == 2).then(|| map.offset(ii)),
-                );
-                clean &= outcome == StageOutcome::Accepted
-                    && !w.corrected
-                    && l.kernels.recovery_status(&l.state) == 0;
-            }
+            let finished = map
+                .active
+                .iter()
+                .zip(due)
+                .try_fold(true, |clean, (&ii, update)| {
+                    let l = &h[ii].levels[ll];
+                    let outcome = w.finish(
+                        &l.state,
+                        &l.kernels,
+                        args,
+                        update,
+                        (ss == 2).then(|| (buf, map.offset(ii))),
+                    )?;
+                    Ok(clean
+                        && outcome == StageOutcome::Accepted
+                        && !w.corrected
+                        && l.kernels.recovery_status(&l.state) == 0)
+                });
+            let clean = team.ready(finished)?;
             if !team.all(clean)? {
                 return Err(Failure::Rejected);
             }
@@ -482,7 +477,7 @@ impl<Sc: BlockScalar> Patch<'_, Sc> {
             advance_state_clock(s, self.dt);
             s.time = stop;
         }
-        w.advance_carry();
+        w.finish_substep();
         Ok(history)
     }
 }

@@ -13,6 +13,7 @@ use std::sync::atomic::Ordering;
 use symbi_fabric::OpKind;
 use symbi_sim::checkpoint::{self, Metadata};
 use symbi_sim::distributed_checkpoint::BlockScalar;
+use symbi_xpu::{ExecutionSpace, MemorySpace};
 
 fn dataset(origin: [isize; 2]) -> String {
     format!("coupled_rk3_carry_v1_{}_{}", origin[0], origin[1])
@@ -20,7 +21,10 @@ fn dataset(origin: [isize; 2]) -> String {
 
 // match the checkpoint's x-fastest order and keep the six components
 // adjacent. each tile includes its global origin in the dataset name.
-fn cells<Sc: BlockScalar>(tree: &Tree<Sc>, ll: usize) -> impl Iterator<Item = [isize; 2]> + '_ {
+fn cells<Sc: BlockScalar, Mem: MemorySpace>(
+    tree: &Tree<Sc, impl ExecutionSpace, Mem>,
+    ll: usize,
+) -> impl Iterator<Item = [isize; 2]> + '_ {
     let g = &tree.levels[ll].state.geom;
     let [x, y] = &g.interior.spaces;
     (y.lo..y.hi).flat_map(move |jj| {
@@ -28,12 +32,18 @@ fn cells<Sc: BlockScalar>(tree: &Tree<Sc>, ll: usize) -> impl Iterator<Item = [i
     })
 }
 
-fn shape<Sc: BlockScalar>(tree: &Tree<Sc>, ll: usize) -> [usize; 3] {
+fn shape<Sc: BlockScalar, Mem: MemorySpace>(
+    tree: &Tree<Sc, impl ExecutionSpace, Mem>,
+    ll: usize,
+) -> [usize; 3] {
     let [nx, ny] = tree.levels[ll].state.geom.interior.shape();
     [ny, nx, 6]
 }
 
-fn load<Sc: BlockScalar>(tiles: &mut [Tree<Sc>], paths: &[&str]) -> Result<Vec<Vec<Vec<Sc>>>> {
+fn load<Sc: BlockScalar, Mem: MemorySpace>(
+    tiles: &mut [Tree<Sc, impl ExecutionSpace, Mem>],
+    paths: &[&str],
+) -> Result<Vec<Vec<Vec<Sc>>>> {
     if tiles.len() != paths.len() {
         return Err(refusal("requires one checkpoint path per owned tile"));
     }
@@ -91,7 +101,9 @@ fn load<Sc: BlockScalar>(tiles: &mut [Tree<Sc>], paths: &[&str]) -> Result<Vec<V
         .collect()
 }
 
-impl<'a, L: Link, Sc: BlockScalar> CoupledWorker<'a, L, Sc> {
+impl<'a, L: Link, Sc: BlockScalar, S: ExecutionSpace, Mem: MemorySpace>
+    CoupledWorker<'a, L, Sc, S, Mem>
+{
     /// write one tile to its own file, including the compensation of
     /// every level. publish the file once all datasets have been written.
     pub fn write_tile_checkpoint(&self, local_tile: usize, path: &str) -> Result<()> {
@@ -99,6 +111,8 @@ impl<'a, L: Link, Sc: BlockScalar> CoupledWorker<'a, L, Sc> {
             .states()
             .get(local_tile)
             .ok_or_else(|| refusal("invalid local tile index"))?;
+        super::super::super::placement(&h.levels[0].state)?;
+        symbi_exec::engine::device_sync::<Mem>();
         let levels: Vec<_> = h.levels.iter().map(|l| &l.state).collect();
         checkpoint::write_hierarchy_checkpoint_with(&levels, path, &Metadata::new(), |stream| {
             for (ll, level) in levels.iter().enumerate() {
@@ -121,14 +135,18 @@ impl<'a, L: Link, Sc: BlockScalar> CoupledWorker<'a, L, Sc> {
     /// hierarchies, partition IDs and files in the same local order.
     /// the counters measure intervals completed since this binding.
     pub fn restart(
-        mut tiles: Vec<Tree<Sc>>,
+        mut tiles: Vec<Tree<Sc, S, Mem>>,
         ids: &[usize],
         paths: &[&str],
         partition: &Partition<2>,
         fabric: &'a mut Fabric<L>,
         timeout: Duration,
     ) -> Result<Self> {
-        let loaded = load(&mut tiles, paths);
+        let loaded = tiles
+            .iter()
+            .flat_map(|h| &h.levels)
+            .try_for_each(|l| super::super::super::placement(&l.state))
+            .and_then(|()| load(&mut tiles, paths));
         let failed = fabric
             .collective(OpKind::Any, u64::from(loaded.is_err()), timeout)
             .map_err(|e| refusal(&format!("restart vote failed: {e}")))?;

@@ -29,6 +29,8 @@ struct Frame {
     Count capacity;
     double scale, weight;
     int side, stage, slot, warm;
+    void *jobs;
+    Real *values;
     __device__ int area() const { return side * side; }
     __device__ int shift(int ii, int axis, int amount) const {
         int stride = axis == 0 ? 1 : side;
@@ -46,7 +48,7 @@ struct Frame {
     __device__ void invalid() const { atomicAdd(status + 1, 1ULL); }
 };
 static_assert(sizeof(Cell) == 118 * sizeof(Real), "forecast layout");
-static_assert(sizeof(Frame) == 712, "frame layout");
+static_assert(sizeof(Frame) == 728, "frame layout");
 
 template<class T> __device__ bool finite_row(const T* row, int len) {
     for (int kk = 0; kk < len; ++kk) if (!isfinite(row[kk])) return false;

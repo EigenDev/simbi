@@ -125,7 +125,7 @@ impl Ghosts {
     // introduces knots even on the provisional pass.
     pub fn chord<Sc: BlockScalar>(
         parent: Mesh,
-        nodes: [&Nodes<symbi_xpu::HostMemory, Sc>; 2],
+        nodes: [&Nodes<impl symbi_xpu::MemorySpace, Sc>; 2],
         mesh: Mesh,
         sites: impl Iterator<Item = usize>,
     ) -> Self {
@@ -138,7 +138,7 @@ impl Ghosts {
 
     pub fn build<Sc: BlockScalar>(
         parent: Mesh,
-        nodes: [&Nodes<symbi_xpu::HostMemory, Sc>; 3],
+        nodes: [&Nodes<impl symbi_xpu::MemorySpace, Sc>; 3],
         mesh: Mesh,
     ) -> Self {
         Self::from_stencil(parent, mesh, 0..mesh.size, |ii, kk| {
@@ -245,7 +245,7 @@ mod tests {
                     })
                     .collect::<Vec<_>>()
             });
-            let rows = rows.map(Nodes::all);
+            let rows = rows.map(Nodes::<HostMemory>::all);
             let ghosts = Ghosts::build(parent, rows.each_ref(), child);
             let src = Field::<f64, 2, HostMemory>::zeros(&domain).unwrap();
             let dst = Field::zeros(&halo).unwrap();
