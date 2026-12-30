@@ -175,7 +175,7 @@ impl<'a, S: ExecutionSpace, Mem: MemorySpace> CoupledRk3<'a, S, Mem> {
     }
 }
 
-impl<Mem: MemorySpace> super::Stages<2, 3, Mem, Kernels<Mem>> for Workspace<Mem> {
+impl<Mem: MemorySpace> super::Stages<2, 3, Mem, Kernels<Mem>, f64> for Workspace<Mem> {
     fn run(&mut self, s: &Store<Mem>, k: &Kernels<Mem>, args: StageArgs) -> StageOutcome {
         let due = fold_stage_before_update(s, k, args, None, &mut |_| {});
         symbi_exec::engine::device_sync::<Mem>();

@@ -7,6 +7,8 @@
 //   cargo check -p symbi
 // =============================================================================
 
+use symbi_algebra::OrderedNumeric;
+use symbi_carrier::Scalar;
 use super::{
     Eos, ExecutionSpace, FieldStore, MemorySpace, MemoryStorage, Metric, Regime,
     SimStateGeneric,
@@ -15,8 +17,8 @@ use super::{
 /// the combined c2p status of the decision regions. host-dereferenceable storage scans the status
 /// channel in place; device-local storage reduces it on the device to its largest code, and a
 /// failed recovery alone downloads the channel to combine the codes of every failed cell.
-pub(crate) fn c2p_status<const D: usize, const DOF: usize, Mem>(
-    store: &FieldStore<D, DOF, Mem, f64>,
+pub(crate) fn c2p_status<const D: usize, const DOF: usize, Mem, Sc: Scalar + OrderedNumeric>(
+    store: &FieldStore<D, DOF, Mem, Sc>,
 ) -> symbi_hydro::c2p_result::ErrorCode
 where
     Mem: MemoryStorage + Sync,
@@ -38,33 +40,34 @@ where
     let combined = regions
         .iter()
         .flat_map(|region| region.iter())
-        .fold(0u8, |acc, c| acc | codes[allocated.flat_index(c)] as u8);
+        .fold(0u8, |acc, c| acc | codes[allocated.flat_index(c)].to_f64() as u8);
     symbi_hydro::c2p_result::ErrorCode(combined)
 }
 
 /// on a failed CFL estimate, locate the first nonfinite interior state and report
 /// its cell index, physical coordinates and values in one host scan.
-pub(super) fn report_first_nonfinite_cell<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+pub(super) fn report_first_nonfinite_cell<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc>(
+    sim: &SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
 ) -> Option<[isize; D]>
 where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy,
-    E: Eos<f64>,
+    Sc: Scalar + OrderedNumeric,
+    R: Regime<Sc, D>,
+    M: Metric<Sc, D> + Copy,
+    E: Eos<Sc>,
     S: ExecutionSpace,
     Mem: MemorySpace,
 {
     let mhd = sim.fields.mhd.as_ref();
     for c in sim.geom.interior.iter() {
-        let den = *sim.fields.cons.den.view().at(c);
+        let den = sim.fields.cons.den.view().at(c).to_f64();
         let nrg = sim
             .fields
             .cons
             .nrg_field()
-            .map(|f| *f.view().at(c))
+            .map(|f| f.view().at(c).to_f64())
             .unwrap_or(0.0);
         let b_bad = mhd.map_or(false, |m| {
-            (0..DOF).any(|k| !(*m.bcell[k].view().at(c)).is_finite())
+            (0..DOF).any(|k| !m.bcell[k].view().at(c).to_f64().is_finite())
         });
         if !den.is_finite() || !nrg.is_finite() || b_bad {
             let x = sim.geom.cell_coord(c);
@@ -90,32 +93,31 @@ where
     None
 }
 
-/// the time fraction of the state after each shu-osher stage: the convex
-/// combine `u^{k+1} = a0*u^n + ac*(u^k + dt*L)` places it at
-
 // emit a 3-wide-on-each-axis neighborhood of trace lines around `center`.
 // for D=2 -> 9 lines; for D=3 -> 27 lines. each line is tagged with its
 // offset from center so diff'd output shows which neighbor first
 // diverges between CPU and GPU.
-pub(super) fn emit_trace_neighborhood<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+pub(super) fn emit_trace_neighborhood<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc>(
+    sim: &SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
     center: [isize; D],
 ) where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy,
-    E: Eos<f64>,
+    Sc: Scalar + OrderedNumeric,
+    R: Regime<Sc, D>,
+    M: Metric<Sc, D> + Copy,
+    E: Eos<Sc>,
     S: ExecutionSpace,
     Mem: MemorySpace,
 {
-    fn rec<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-        sim: &SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+    fn rec<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc>(
+        sim: &SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
         center: [isize; D],
         offset: [isize; D],
         axis: usize,
     ) where
-        R: Regime<f64, D>,
-        M: Metric<f64, D> + Copy,
-        E: Eos<f64>,
+        Sc: Scalar + OrderedNumeric,
+        R: Regime<Sc, D>,
+        M: Metric<Sc, D> + Copy,
+        E: Eos<Sc>,
         S: ExecutionSpace,
         Mem: MemorySpace,
     {
@@ -146,14 +148,15 @@ pub(super) fn emit_trace_neighborhood<R, const D: usize, const DOF: usize, M, E,
 // for easy `diff` between CPU and GPU runs: fixed columns, hex floats so
 // rounding differences show up exactly. coord must be inside the
 // allocated domain or the line is suppressed.
-fn emit_trace_line<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+fn emit_trace_line<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc>(
+    sim: &SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
     coord: [isize; D],
     offset: &[isize; D],
 ) where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy,
-    E: Eos<f64>,
+    Sc: Scalar + OrderedNumeric,
+    R: Regime<Sc, D>,
+    M: Metric<Sc, D> + Copy,
+    E: Eos<Sc>,
     S: ExecutionSpace,
     Mem: MemorySpace,
 {
@@ -163,7 +166,14 @@ fn emit_trace_line<R, const D: usize, const DOF: usize, M, E, S, Mem>(
     // print as both decimal (human-readable) and bit pattern (exact compare)
     // so both value inspection and a `diff` across runs can find the first iter
     // where any bit changes.
-    let fmt = |x: f64| format!("{:.16e}({:016x})", x, x.to_bits());
+    let fmt = |value: Sc| {
+        let value = value.to_f64();
+        if size_of::<Sc>() == size_of::<f32>() {
+            format!("{value:.8e}({:08x})", (value as f32).to_bits())
+        } else {
+            format!("{value:.16e}({:016x})", value.to_bits())
+        }
+    };
     // tag with offset so multiple cells per iter are distinguishable in diff
     let off_tag = match D {
         2 => format!("[{:+},{:+}]", offset[0], offset[1]),

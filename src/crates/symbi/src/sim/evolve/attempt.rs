@@ -7,6 +7,8 @@
 //   cargo check -p symbi
 // =============================================================================
 
+use symbi_algebra::OrderedNumeric;
+use symbi_carrier::Scalar;
 use super::{
     Eos, ExecutionSpace, FieldStore, KernelSet, MemoryStorage, Metric, Regime, SimStateGeneric,
     StageFreezes, StageStorage, StepPlan, bind_stage_motion, prof,
@@ -16,10 +18,10 @@ use symbi_sim::stage::{StageArgs, StageOutcome, fold_stage};
 
 // stage-local scratch becomes persistent only after the root guard
 // accepts the whole step. an abandoned attempt can reuse the scratch.
-pub(super) trait Stages<const D: usize, const DOF: usize, Mem: MemoryStorage, K> {
+pub(super) trait Stages<const D: usize, const DOF: usize, Mem: MemoryStorage, K, Sc: Scalar + OrderedNumeric> {
     fn run(
         &mut self,
-        store: &FieldStore<D, DOF, Mem, f64>,
+        store: &FieldStore<D, DOF, Mem, Sc>,
         kernels: &K,
         args: StageArgs,
     ) -> StageOutcome;
@@ -28,12 +30,12 @@ pub(super) trait Stages<const D: usize, const DOF: usize, Mem: MemoryStorage, K>
 
 pub(super) struct Ordinary;
 
-impl<const D: usize, const DOF: usize, Mem: MemoryStorage, K: KernelSet<D, DOF, Mem, f64>>
-    Stages<D, DOF, Mem, K> for Ordinary
+impl<const D: usize, const DOF: usize, Mem: MemoryStorage, Sc: Scalar + OrderedNumeric, K: KernelSet<D, DOF, Mem, Sc>>
+    Stages<D, DOF, Mem, K, Sc> for Ordinary
 {
     fn run(
         &mut self,
-        store: &FieldStore<D, DOF, Mem, f64>,
+        store: &FieldStore<D, DOF, Mem, Sc>,
         kernels: &K,
         args: StageArgs,
     ) -> StageOutcome {
@@ -41,19 +43,20 @@ impl<const D: usize, const DOF: usize, Mem: MemoryStorage, K: KernelSet<D, DOF, 
     }
 }
 
-pub(super) fn step<R, const D: usize, const DOF: usize, M, E, S, Mem, K>(
-    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+pub(super) fn step<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc, K>(
+    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
     k: &K,
     mut freezes: Option<&mut StageFreezes>,
-    stages: &mut impl Stages<D, DOF, Mem, K>,
+    stages: &mut impl Stages<D, DOF, Mem, K, Sc>,
 ) -> bool
 where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy,
-    E: Eos<f64>,
+    Sc: Scalar + OrderedNumeric,
+    R: Regime<Sc, D>,
+    M: Metric<Sc, D> + Copy,
+    E: Eos<Sc>,
     S: ExecutionSpace,
     Mem: MemoryStorage,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
 {
     let plan = StepPlan::new(sim.timestepping.stages(), StageStorage::ReuseStepEntry);
     // snapshot u^n once for multi-stage schemes (RK2/RK3 corrector reads it with a0>0).
@@ -70,7 +73,7 @@ where
     }
     if sim.continuous_tracers.is_some() {
         let sim = sim.host_mut_only("continuous tracer transport");
-        let geometry = sim.geom.block_geometry(sim.physics.metric);
+        let geometry = sim.geom.block_geometry_at::<Sc, _>(sim.physics.metric);
         symbi_sim::tracers::begin_ito_transport_store(&mut sim.store, &geometry)
             .unwrap_or_else(|detail| panic!("ito transport initialization: {detail}"));
     }
@@ -112,7 +115,7 @@ where
             crate::regimes::substrate_gpu::device_sync::<Mem>();
             let sim = sim.host_mut_only("tracer transport");
             if sim.continuous_tracers.is_some() {
-                let geometry = sim.geom.block_geometry(sim.physics.metric);
+                let geometry = sim.geom.block_geometry_at::<Sc, _>(sim.physics.metric);
                 symbi_sim::tracers::accumulate_ito_transport_stage_store(
                     &mut sim.store,
                     &geometry,
@@ -144,7 +147,7 @@ where
     }
     if sim.continuous_tracers.is_some() {
         let sim = sim.host_mut_only("continuous tracer transport");
-        let geometry = sim.geom.block_geometry(sim.physics.metric);
+        let geometry = sim.geom.block_geometry_at::<Sc, _>(sim.physics.metric);
         let layout = symbi_sim::tracers::TransportLayout::single(&sim.geom.interior);
         symbi_sim::tracers::materialize_ito_coefficients_store(&mut sim.store, &geometry)
             .unwrap_or_else(|detail| panic!("ito coefficient materialization: {detail}"));

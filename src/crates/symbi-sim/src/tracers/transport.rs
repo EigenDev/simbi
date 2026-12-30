@@ -15,20 +15,21 @@ use symbi_xpu::MemorySpace;
 
 /// advance cell-owned tracers through one accepted forward-euler mass-flux
 /// kernel, then apply the ssp convex ancestry selection.
-pub fn advance_stage_mass_transport<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &mut crate::state::SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+pub fn advance_stage_mass_transport<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc>(
+    sim: &mut crate::state::SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
     a0: f64,
     ac: f64,
     stage: usize,
 ) -> Result<(), String>
 where
-    R: symbi_hydro::regime::Regime<f64, D>,
-    M: symbi_geometry::Metric<f64, D> + Copy,
-    E: symbi_hydro::eos::Eos<f64>,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+    R: symbi_hydro::regime::Regime<Sc, D>,
+    M: symbi_geometry::Metric<Sc, D> + Copy,
+    E: symbi_hydro::eos::Eos<Sc>,
     S: symbi_xpu::ExecutionSpace,
     Mem: MemorySpace,
 {
-    let geometry = sim.geom.block_geometry(sim.physics.metric);
+    let geometry = sim.geom.block_geometry_at::<Sc, _>(sim.physics.metric);
     let layout = TransportLayout::single(&sim.geom.interior);
     advance_stage_mass_transport_store(&mut sim.store, &geometry, layout, a0, ac, stage)
 }

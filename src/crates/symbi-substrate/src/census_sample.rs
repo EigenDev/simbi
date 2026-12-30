@@ -175,13 +175,14 @@ pub fn merge_partials(
 ///
 /// the samples are collected before any is recorded because evaluating a census borrows the
 /// state immutably while appending to its series needs it mutably.
-pub fn sample_censuses<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+pub fn sample_censuses<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc>(
+    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
     nonphysical: NonphysicalCells,
 ) where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy,
-    E: Eos<f64>,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+    R: Regime<Sc, D>,
+    M: Metric<Sc, D> + Copy,
+    E: Eos<Sc>,
     S: ExecutionSpace,
     Mem: MemorySpace,
 {

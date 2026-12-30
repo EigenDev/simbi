@@ -16,6 +16,8 @@ mod coupled;
 pub use coupled::{CoupledHierarchy, CoupledRk3, CoupledTiles, CoupledWorker, PredictionCounts};
 
 mod attempt;
+use symbi_algebra::OrderedNumeric;
+use symbi_carrier::Scalar;
 use attempt::{Ordinary, Stages, step};
 
 mod diagnostics;
@@ -64,15 +66,16 @@ pub use crate::sim::driver::{
 // evolution driver
 // =============================================================================
 
-pub fn evolve<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
-    kernels: &impl KernelSet<D, DOF, Mem, f64>,
+pub fn evolve<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc>(
+    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
+    kernels: &impl KernelSet<D, DOF, Mem, Sc>,
     t_final: f64,
 ) -> symbi_xpu::Result<()>
 where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: Eos<f64> + Send + Sync,
+    Sc: Scalar + OrderedNumeric,
+    R: Regime<Sc, D>,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: Eos<Sc> + Send + Sync,
     S: ExecutionSpace,
     Mem: MemoryStorage + Sync,
 {
@@ -84,14 +87,15 @@ where
 // per-step control so a shared dt + inter-subdomain halo exchange can be interleaved
 // between steps. prim + cons must be current at entry (prime with
 // c2p + ghost_fill once before the first call), same contract as the internal stage loop.
-pub fn step_once<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
-    kernels: &impl KernelSet<D, DOF, Mem, f64>,
+pub fn step_once<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc>(
+    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
+    kernels: &impl KernelSet<D, DOF, Mem, Sc>,
     dt: f64,
 ) where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy,
-    E: Eos<f64>,
+    Sc: Scalar + OrderedNumeric,
+    R: Regime<Sc, D>,
+    M: Metric<Sc, D> + Copy,
+    E: Eos<Sc>,
     S: ExecutionSpace,
     Mem: MemoryStorage,
 {
@@ -112,32 +116,34 @@ pub fn step_once<R, const D: usize, const DOF: usize, M, E, S, Mem>(
 
 /// the attempts of one standalone single-grid step: the retry snapshot when the step can end in
 /// a restore, the stage sequence, and the restore of the fields, clock and tracer transport
-struct GridAttempt<'s, 'k, R, const D: usize, const DOF: usize, M, E, S, Mem, K, F>
+struct GridAttempt<'s, 'k, R, const D: usize, const DOF: usize, M, E, S, Mem, Sc, K, F>
 where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy,
-    E: Eos<f64>,
+    Sc: Scalar + OrderedNumeric,
+    R: Regime<Sc, D>,
+    M: Metric<Sc, D> + Copy,
+    E: Eos<Sc>,
     S: ExecutionSpace,
     Mem: MemoryStorage,
-    K: KernelSet<D, DOF, Mem, f64>,
-    F: Stages<D, DOF, Mem, K>,
+    K: KernelSet<D, DOF, Mem, Sc>,
+    F: Stages<D, DOF, Mem, K, Sc>,
 {
-    sim: &'s mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+    sim: &'s mut SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
     kernels: &'k K,
     stage: &'s mut F,
     restorable: bool,
     freezes: Option<&'s mut StageFreezes>,
 }
 
-impl<R, const D: usize, const DOF: usize, M, E, S, Mem, K, F> RootAttempt for GridAttempt<'_, '_, R, D, DOF, M, E, S, Mem, K, F>
+impl<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc, K, F> RootAttempt for GridAttempt<'_, '_, R, D, DOF, M, E, S, Mem, Sc, K, F>
 where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy,
-    E: Eos<f64>,
+    Sc: Scalar + OrderedNumeric,
+    R: Regime<Sc, D>,
+    M: Metric<Sc, D> + Copy,
+    E: Eos<Sc>,
     S: ExecutionSpace,
     Mem: MemoryStorage,
-    K: KernelSet<D, DOF, Mem, f64>,
-    F: Stages<D, DOF, Mem, K>,
+    K: KernelSet<D, DOF, Mem, Sc>,
+    F: Stages<D, DOF, Mem, K, Sc>,
 {
     type Error = std::convert::Infallible;
 
@@ -188,17 +194,18 @@ where
     }
 }
 
-pub fn evolve_with_callback<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
-    kernels: &impl KernelSet<D, DOF, Mem, f64>,
+pub fn evolve_with_callback<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc>(
+    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
+    kernels: &impl KernelSet<D, DOF, Mem, Sc>,
     t_final: f64,
     interval: u64,
-    callback: impl FnMut(&SimStateGeneric<R, D, DOF, M, E, S, Mem>),
+    callback: impl FnMut(&SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>),
 ) -> symbi_xpu::Result<()>
 where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: Eos<f64> + Send + Sync,
+    Sc: Scalar + OrderedNumeric,
+    R: Regime<Sc, D>,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: Eos<Sc> + Send + Sync,
     S: ExecutionSpace,
     Mem: MemoryStorage + Sync,
 {
@@ -209,20 +216,21 @@ where
 }
 
 /// book each accepted step and its depletion conditions using the ordinary CFL step.
-pub fn evolve_recorded<R, const D: usize, const DOF: usize, M, E, S, Mem, P>(
-    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
-    kernels: &impl KernelSet<D, DOF, Mem, f64>,
+pub fn evolve_recorded<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc, P>(
+    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
+    kernels: &impl KernelSet<D, DOF, Mem, Sc>,
     t_final: f64,
     drains: &P,
     record: &mut TimestepRecord,
 ) -> symbi_xpu::Result<()>
 where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: Eos<f64> + Send + Sync,
+    Sc: Scalar + OrderedNumeric,
+    R: Regime<Sc, D>,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: Eos<Sc> + Send + Sync,
     S: ExecutionSpace,
     Mem: MemoryStorage + Sync,
-    P: DepletionSource<D, DOF, Mem, f64>,
+    P: DepletionSource<D, DOF, Mem, Sc>,
 {
     evolve_with_depletion_policy(sim, kernels, t_final, drains, DepletionPolicy::Record, record)
 }
@@ -235,21 +243,22 @@ where
 /// conditions are recorded beside them; under `DepletionPolicy::Limit` each scaled bound joins
 /// the cfl limits. the freeze acts book into a guard scope this call opens on its thread for the
 /// duration of the march.
-pub fn evolve_with_depletion_policy<R, const D: usize, const DOF: usize, M, E, S, Mem, P>(
-    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
-    kernels: &impl KernelSet<D, DOF, Mem, f64>,
+pub fn evolve_with_depletion_policy<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc, P>(
+    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
+    kernels: &impl KernelSet<D, DOF, Mem, Sc>,
     t_final: f64,
     drains: &P,
     policy: DepletionPolicy,
     record: &mut TimestepRecord,
 ) -> symbi_xpu::Result<()>
 where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: Eos<f64> + Send + Sync,
+    Sc: Scalar + OrderedNumeric,
+    R: Regime<Sc, D>,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: Eos<Sc> + Send + Sync,
     S: ExecutionSpace,
     Mem: MemoryStorage + Sync,
-    P: DepletionSource<D, DOF, Mem, f64>,
+    P: DepletionSource<D, DOF, Mem, Sc>,
 {
     if let DepletionPolicy::Limit { fraction, .. } = policy
         && !(fraction > 0.0 && fraction < 1.0)
@@ -261,23 +270,24 @@ where
     march(sim, kernels, t_final, u64::MAX, |_| {}, Some(recording), &mut Ordinary)
 }
 
-fn march<R, const D: usize, const DOF: usize, M, E, S, Mem, P, K>(
-    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+fn march<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc, P, K>(
+    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
     kernels: &K,
     t_final: f64,
     interval: u64,
-    mut callback: impl FnMut(&SimStateGeneric<R, D, DOF, M, E, S, Mem>),
+    mut callback: impl FnMut(&SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>),
     mut recording: Option<Recording<'_, P>>,
-    stage: &mut impl Stages<D, DOF, Mem, K>,
+    stage: &mut impl Stages<D, DOF, Mem, K, Sc>,
 ) -> symbi_xpu::Result<()>
 where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: Eos<f64> + Send + Sync,
+    Sc: Scalar + OrderedNumeric,
+    R: Regime<Sc, D>,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: Eos<Sc> + Send + Sync,
     S: ExecutionSpace,
     Mem: MemoryStorage + Sync,
-    P: DepletionSource<D, DOF, Mem, f64>,
-    K: KernelSet<D, DOF, Mem, f64>,
+    P: DepletionSource<D, DOF, Mem, Sc>,
+    K: KernelSet<D, DOF, Mem, Sc>,
 {
     kernels.prepare_standalone(sim)?;
     // mesh motion is supported for single-grid hydro: homologous expansion on any geometry
@@ -380,7 +390,7 @@ where
     // the projection ledger opens its scope on the backend's tile driver, not
     // this standalone single-grid driver; a run here books no ledger evidence.
     let limiting = matches!(recording.as_ref().map(|r| r.policy), Some(DepletionPolicy::Limit { .. }));
-    let advance = |sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>, remaining: f64| {
+    let advance = |sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>, remaining: f64| {
         // a recording march states the cfl limits with their labels and folds them as `cfl` does,
         // and evaluates the stage condition of each depleted reservoir beside them
         let (cfl, selected, limits) = match recording.as_ref() {
@@ -473,7 +483,7 @@ where
         advance_state_clock(sim, dt);
         if sim.has_tracers() {
             let sim = sim.host_mut_only("tracer transport");
-            let geometry = sim.geom.block_geometry(sim.physics.metric);
+            let geometry = sim.geom.block_geometry_at::<Sc, _>(sim.physics.metric);
             let layout = symbi_sim::tracers::TransportLayout::single(&sim.geom.interior);
             symbi_sim::tracers::refresh_derived_positions_store(&mut sim.store, &geometry, layout);
         }
@@ -543,7 +553,7 @@ where
                 symbi_sim::tracers::advance_accretion_transport(sim, density_before)
                     .unwrap_or_else(|detail| panic!("tracer accretion transport: {detail}"));
                 if sim.continuous_tracers.is_some() {
-                    let geometry = sim.geom.block_geometry(sim.physics.metric);
+                    let geometry = sim.geom.block_geometry_at::<Sc, _>(sim.physics.metric);
                     let layout = symbi_sim::tracers::TransportLayout::single(&sim.geom.interior);
                     let crossing_time = sim.time;
                     symbi_sim::tracers::advance_continuous_accretion_transport_store(

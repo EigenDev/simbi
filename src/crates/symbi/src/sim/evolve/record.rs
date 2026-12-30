@@ -7,6 +7,8 @@
 //   cargo check -p symbi
 // =============================================================================
 
+use symbi_algebra::OrderedNumeric;
+use symbi_carrier::Scalar;
 use super::{
     CANDIDATE_CAPACITY, Depletion, DepletionSource, FieldStore, MemoryStorage,
     ReservoirConditions, STAGE_CAPACITY, StageCondition, TimestepCandidates, TimestepRecord,
@@ -66,13 +68,13 @@ pub(super) fn policy_error(detail: String) -> symbi_xpu::XpuError {
 impl<P> Recording<'_, P> {
     /// collect the entry conditions and append the selected limits to the CFL candidates.
     /// the folded CFL value remains a separate input to timestep validation.
-    pub(super) fn limits<const D: usize, const DOF: usize, Mem: MemoryStorage>(
+    pub(super) fn limits<const D: usize, const DOF: usize, Mem: MemoryStorage, Sc: Scalar + OrderedNumeric>(
         &self,
-        store: &FieldStore<D, DOF, Mem, f64>,
+        store: &FieldStore<D, DOF, Mem, Sc>,
         candidates: &mut TimestepCandidates,
     ) -> symbi_xpu::Result<(ReservoirConditions, Option<f64>)>
     where
-        P: DepletionSource<D, DOF, Mem, f64>,
+        P: DepletionSource<D, DOF, Mem, Sc>,
     {
         if matches!(self.policy, DepletionPolicy::Limit { .. }) {
             self.drains.validate_losses(store).map_err(policy_error)?;

@@ -149,18 +149,19 @@ pub fn fold_injection_ledger(
 
 /// accepted external mass entering through physical domain faces during one
 /// forward-euler candidate.
-pub fn boundary_injection_transfers<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &crate::state::SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+pub fn boundary_injection_transfers<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc>(
+    sim: &crate::state::SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
 ) -> Vec<crate::mass_transport::MassTransfer>
 where
-    R: symbi_hydro::regime::Regime<f64, D>,
-    M: symbi_geometry::Metric<f64, D> + Copy,
-    E: symbi_hydro::eos::Eos<f64>,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+    R: symbi_hydro::regime::Regime<Sc, D>,
+    M: symbi_geometry::Metric<Sc, D> + Copy,
+    E: symbi_hydro::eos::Eos<Sc>,
     S: symbi_xpu::ExecutionSpace,
     Mem: MemorySpace,
 {
     let interior = sim.geom.interior.clone();
-    let geometry = sim.geom.block_geometry(sim.physics.metric);
+    let geometry = sim.geom.block_geometry_at::<Sc, _>(sim.physics.metric);
     let layout = TransportLayout::single(&interior);
     boundary_injection_transfers_store(&sim.store, &geometry, layout)
 }
@@ -223,20 +224,21 @@ where
 
 /// positive density supplied by non-flux stage operators, recovered as the
 /// conservative residual of the accepted stage update.
-pub fn source_injection_transfers<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &crate::state::SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+pub fn source_injection_transfers<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc>(
+    sim: &crate::state::SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
     a0: f64,
     ac: f64,
 ) -> Vec<crate::mass_transport::MassTransfer>
 where
-    R: symbi_hydro::regime::Regime<f64, D>,
-    M: symbi_geometry::Metric<f64, D> + Copy,
-    E: symbi_hydro::eos::Eos<f64>,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+    R: symbi_hydro::regime::Regime<Sc, D>,
+    M: symbi_geometry::Metric<Sc, D> + Copy,
+    E: symbi_hydro::eos::Eos<Sc>,
     S: symbi_xpu::ExecutionSpace,
     Mem: MemorySpace,
 {
     let interior = sim.geom.interior.clone();
-    let geometry = sim.geom.block_geometry(sim.physics.metric);
+    let geometry = sim.geom.block_geometry_at::<Sc, _>(sim.physics.metric);
     let layout = TransportLayout::single(&interior);
     source_injection_transfers_store(&sim.store, &geometry, layout, a0, ac)
 }
@@ -287,19 +289,20 @@ where
     transfers
 }
 
-pub fn spawn_boundary_injection<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &mut crate::state::SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+pub fn spawn_boundary_injection<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc>(
+    sim: &mut crate::state::SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
     ledger: std::collections::BTreeMap<crate::mass_transport::ContainerId, f64>,
 ) -> Result<usize, String>
 where
-    R: symbi_hydro::regime::Regime<f64, D>,
-    M: symbi_geometry::Metric<f64, D> + Copy,
-    E: symbi_hydro::eos::Eos<f64>,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+    R: symbi_hydro::regime::Regime<Sc, D>,
+    M: symbi_geometry::Metric<Sc, D> + Copy,
+    E: symbi_hydro::eos::Eos<Sc>,
     S: symbi_xpu::ExecutionSpace,
     Mem: MemorySpace,
 {
     let interior = sim.geom.interior.clone();
-    let geometry = sim.geom.block_geometry(sim.physics.metric);
+    let geometry = sim.geom.block_geometry_at::<Sc, _>(sim.physics.metric);
     let layout = TransportLayout::single(&interior);
     spawn_boundary_injection_store(&mut sim.store, &geometry, layout, ledger)
 }
