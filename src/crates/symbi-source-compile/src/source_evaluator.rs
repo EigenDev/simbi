@@ -12,8 +12,9 @@
 // =============================================================================
 
 use std::collections::HashMap;
+use symbi_ir::emit::FieldFloat;
 
-use symbi_ir::backends::interp::{Backend, Cpu};
+use symbi_ir::backends::interp::Cpu;
 use symbi_ir::passes::scalarize::{LoweredFn, scalarize};
 
 use crate::simulation_laws::SimulationLaws;
@@ -22,7 +23,7 @@ use crate::simulation_laws::SimulationLaws;
 /// scalar-field laws like `den`/`nrg`; D for `mom`; 3 for `mag`). param
 /// ordering is stable across components — the runtime fills the same
 /// `inputs` vec for every component evaluation.
-pub struct FieldKernel {
+pub struct FieldKernel<Sc: FieldFloat = f64> {
     /// declared param names in the order `LoweredFn` expects them.
     /// callers pass values by name; the evaluator routes by position.
     params: Vec<String>,
@@ -35,10 +36,10 @@ pub struct FieldKernel {
     /// component compiled (an out-of-subset node makes the whole field fall
     /// back to the interpreter). a `CompiledFn` is allocation-free + `Send +
     /// Sync`, so the per-cell source pass runs native + block-parallel.
-    jit: Option<Vec<symbi_jit::CompiledFn>>,
+    jit: Option<Vec<symbi_jit::CompiledFn<Sc>>>,
 }
 
-impl FieldKernel {
+impl<Sc: FieldFloat> FieldKernel<Sc> {
     /// input order shared by the native compiler and the scalar interpreter.
     pub fn params(&self) -> &[String] {
         &self.params
@@ -47,7 +48,7 @@ impl FieldKernel {
     /// write one cell's components to the prefix of the output buffer.
     /// inputs follow [Self::params]. the return value is the number written.
     #[inline]
-    pub fn evaluate(&self, inputs: &[f64], output: &mut [f64]) -> usize {
+    pub fn evaluate(&self, inputs: &[Sc], output: &mut [Sc]) -> usize {
         assert_eq!(inputs.len(), self.params.len(), "source input count");
         let out = &mut output[..self.components.len()];
         match &self.jit {
@@ -58,7 +59,7 @@ impl FieldKernel {
             }
             None => {
                 for (component, slot) in self.components.iter().zip(out.iter_mut()) {
-                    *slot = Cpu.eval_elemental(component, inputs)[0];
+                    *slot = Cpu.eval_at(component, inputs)[0];
                 }
             }
         }
@@ -80,9 +81,9 @@ impl FieldKernel {
     /// once here at construction; the string->register resolution it does is what
     /// deletes the interpreter's per-cell `HashMap`.
     fn build(params: Vec<String>, components: Vec<LoweredFn>) -> Self {
-        let jit: Option<Vec<symbi_jit::CompiledFn>> = components
+        let jit: Option<Vec<symbi_jit::CompiledFn<Sc>>> = components
             .iter()
-            .map(|lf| symbi_jit::compile(lf).ok())
+            .map(|lf| symbi_jit::compile_for::<Sc>(lf).ok())
             .collect();
         Self {
             params,
@@ -95,11 +96,14 @@ impl FieldKernel {
 /// the runtime evaluator. constructed once per simulation from a
 /// `SimulationLaws` + spatial dimension; subsequent `eval` calls hit
 /// the cache and run the interpreter on the supplied cell state.
-pub struct SourceEvaluator {
-    field_kernels: HashMap<String, FieldKernel>,
+pub struct TypedSourceEvaluator<Sc: FieldFloat> {
+    field_kernels: HashMap<String, FieldKernel<Sc>>,
 }
 
-impl std::fmt::Debug for SourceEvaluator {
+/// default precision for simulation laws built without a field type.
+pub type SourceEvaluator = TypedSourceEvaluator<f64>;
+
+impl<Sc: FieldFloat> std::fmt::Debug for TypedSourceEvaluator<Sc> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut entries: Vec<(&String, usize)> = self
             .field_kernels
@@ -113,7 +117,7 @@ impl std::fmt::Debug for SourceEvaluator {
     }
 }
 
-impl SourceEvaluator {
+impl<Sc: FieldFloat> TypedSourceEvaluator<Sc> {
     /// build the evaluator from spec data. validates the composition
     /// (clause-2 cross-checks via `SimulationLaws::validate`) before
     /// scalarizing. returns `Err` if validation fails — the runtime
@@ -124,7 +128,7 @@ impl SourceEvaluator {
     ) -> Result<Self, crate::simulation_laws::CompositionError> {
         laws.validate()?;
 
-        let mut field_kernels: HashMap<String, FieldKernel> = HashMap::new();
+        let mut field_kernels: HashMap<String, FieldKernel<Sc>> = HashMap::new();
         // walk every field any overlay targets — only those need source
         // kernels. fields with pure-divergence RHS (no overlays) are
         // skipped, matching the runtime's expectation that an empty
@@ -172,7 +176,7 @@ impl SourceEvaluator {
     }
 
     fn lower(sources: &[(String, crate::source_spec::SourceProgram)]) -> Self {
-        let mut field_kernels: HashMap<String, FieldKernel> = HashMap::new();
+        let mut field_kernels: HashMap<String, FieldKernel<Sc>> = HashMap::new();
         for (field, built) in sources {
             if field_kernels
                 .insert(field.clone(), FieldKernel::lower(field, built))
@@ -190,9 +194,9 @@ impl SourceEvaluator {
     ///
     /// returns `None` when the field has no overlay sources (the runtime
     /// should skip the additive-RHS source step for that field).
-    pub fn eval(&self, field: &str, values: &[(&str, f64)]) -> Option<Vec<f64>> {
+    pub fn eval(&self, field: &str, values: &[(&str, Sc)]) -> Option<Vec<Sc>> {
         let kernel = self.field_kernels.get(field)?;
-        let inputs: Vec<f64> = kernel
+        let inputs: Vec<Sc> = kernel
             .params
             .iter()
             .map(|pname| {
@@ -206,17 +210,17 @@ impl SourceEvaluator {
             })
             .collect();
 
-        let out: Vec<f64> = kernel
+        let out: Vec<Sc> = kernel
             .components
             .iter()
-            .map(|lowered| Cpu.eval_elemental(lowered, &inputs)[0])
+            .map(|lowered| Cpu.eval_at(lowered, &inputs)[0])
             .collect();
 
         Some(out)
     }
 
     /// resolve a target once before traversing its cells.
-    pub fn kernel(&self, field: &str) -> Option<&FieldKernel> {
+    pub fn kernel(&self, field: &str) -> Option<&FieldKernel<Sc>> {
         self.field_kernels.get(field)
     }
 
@@ -230,7 +234,7 @@ impl SourceEvaluator {
     /// the native-compiled per-component kernels for `field`, in `params_for` input order.
     /// `Some` only when the whole field JIT-compiled — the caller takes the allocation-free
     /// native path; `None` means use the interpreter (`eval`) for this field.
-    pub fn jit_components(&self, field: &str) -> Option<&[symbi_jit::CompiledFn]> {
+    pub fn jit_components(&self, field: &str) -> Option<&[symbi_jit::CompiledFn<Sc>]> {
         self.field_kernels.get(field).and_then(|k| k.jit.as_deref())
     }
 
@@ -261,6 +265,26 @@ mod tests {
         rigid_body_penalty_sources, source_params,
     };
     use symbi_hydro::regime_spec::{ISO_NEWTONIAN_SPEC, NEWTONIAN_SPEC, law_params};
+
+    #[test]
+    fn single_precision_source_rounds_in_the_declared_field_type() {
+        let program = crate::SourceProgram::trace(|cx| {
+            let large = cx.scalar("rho");
+            let small = cx.scalar("vel_0");
+            vec![(large + small) - large, small * small]
+        });
+        let mut field = FieldKernel::<f32>::lower("mom", &program);
+        assert_eq!(field.params(), ["rho", "vel_0"]);
+        assert!(field.jit.is_some());
+        for use_jit in [true, false] {
+            if !use_jit {
+                field.jit = None;
+            }
+            let mut result = [-1.0_f32; 3];
+            assert_eq!(field.evaluate(&[16777216.0, 1.0], &mut result), 2);
+            assert_eq!(result, [0.0, 1.0, -1.0]);
+        }
+    }
 
     #[test]
     fn positional_evaluation_preserves_input_and_component_order_on_both_paths() {

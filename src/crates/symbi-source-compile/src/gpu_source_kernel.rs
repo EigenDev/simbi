@@ -44,6 +44,7 @@
 // =============================================================================
 
 use std::collections::HashMap;
+use symbi_ir::emit::FieldFloat;
 
 use crate::simulation_laws::{CompositionError, SimulationLaws};
 
@@ -66,11 +67,15 @@ struct FieldGpuKernel {
 /// the GPU runtime hook. construction emits + caches the wrapped CUDA
 /// source per field; runtime callers compile + launch via the existing
 /// `symbi-xpu` dispatcher infrastructure.
-pub struct GpuSourceKernel {
+pub struct TypedGpuSourceKernel<Sc: FieldFloat> {
     field_kernels: HashMap<String, FieldGpuKernel>,
+    element: std::marker::PhantomData<Sc>,
 }
 
-impl std::fmt::Debug for GpuSourceKernel {
+/// default precision for simulation laws built without a field type.
+pub type GpuSourceKernel = TypedGpuSourceKernel<f64>;
+
+impl<Sc: FieldFloat> std::fmt::Debug for TypedGpuSourceKernel<Sc> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut keys: Vec<&String> = self.field_kernels.keys().collect();
         keys.sort();
@@ -80,7 +85,7 @@ impl std::fmt::Debug for GpuSourceKernel {
     }
 }
 
-impl GpuSourceKernel {
+impl<Sc: FieldFloat> TypedGpuSourceKernel<Sc> {
     /// build the GPU kernel set from spec data. `validate` runs upfront
     /// (clause-2 + iso checks), then emits one wrapped `__global__` per
     /// field with overlays. mirrors `SourceEvaluator::new`'s contract.
@@ -91,7 +96,7 @@ impl GpuSourceKernel {
         for field_name in laws.fields_with_overlays() {
             if let Some(built) = laws.compose_source(field_name, d)? {
                 let entry_name = format!("{}_source", field_name);
-                let source = built.cuda_source_kernel(&entry_name);
+                let source = built.cuda_source_kernel_at(&entry_name, Sc::PRECISION);
                 field_kernels.insert(
                     field_name.to_string(),
                     FieldGpuKernel {
@@ -104,7 +109,7 @@ impl GpuSourceKernel {
             }
         }
 
-        Ok(Self { field_kernels })
+        Ok(Self { field_kernels, element: std::marker::PhantomData })
     }
 
     /// the wrapped `__global__` CUDA source for `field`'s source kernel,
@@ -175,6 +180,18 @@ mod tests {
     use crate::source_spec::{
         cylindrical_geometric_sources, point_mass_gravity_sources, rigid_body_penalty_sources,
     };
+
+    #[test]
+    fn single_precision_gravity_uses_native_inputs_and_outputs() {
+        let laws = SimulationLaws::new(&NEWTONIAN_SPEC)
+            .with_gravity(point_mass_gravity_sources(3, false));
+        let kernel = TypedGpuSourceKernel::<f32>::new(&laws, 3).unwrap();
+        let code = kernel.cuda_source("mom").unwrap();
+        assert_eq!(code.matches("const float* param_").count(), kernel.params_for("mom").unwrap().len());
+        assert!(code.contains("const float* param_0"));
+        assert_eq!(code.matches("float* out_").count(), 3);
+        assert!(!code.contains("double"), "{code}");
+    }
 
     #[test]
     fn gpu_kernel_emits_global_function_signature() {

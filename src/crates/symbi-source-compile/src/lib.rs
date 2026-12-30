@@ -37,7 +37,7 @@ pub mod state_law_gv;
 pub use expr_bridge::{BoundaryPrescription, CensusProgram};
 #[cfg(feature = "gpu")]
 pub use gpu_launcher::launch_source_kernel;
-pub use gpu_source_kernel::GpuSourceKernel;
+pub use gpu_source_kernel::{GpuSourceKernel, TypedGpuSourceKernel};
 pub use simulation_laws::{
     CompositionError, FusedSourceFamily, Overlay, SimulationLaws, point_mass, uniform_accel,
 };
@@ -45,7 +45,7 @@ pub use source_effects::{
     AdmittedSources, SourceContributionEffects, SourceParameter, SourceSignature, SourceTarget,
     TypedParameterSet, TypedReadSet, admit_user_contribution,
 };
-pub use source_evaluator::SourceEvaluator;
+pub use source_evaluator::{SourceEvaluator, TypedSourceEvaluator};
 pub use source_spec::{
     SourceKind, SourceProgram, SourceSpec, cartesian_geometric_sources,
     cylindrical_geometric_sources, point_mass_gravity_sources, rigid_body_penalty_sources,

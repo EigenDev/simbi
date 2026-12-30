@@ -8,8 +8,8 @@
 // output buffers.
 //
 // **the symmetry**:
-//   - `SourceEvaluator::eval(field, values)` — CPU, per-cell, f64 vec out.
-//   - `launch_source_kernel(...)`            — GPU, per-domain, double* buffers.
+//   - `TypedSourceEvaluator::eval(field, values)` — CPU, field-width vector.
+//   - `launch_source_kernel(...)`            — GPU, field-width buffers.
 //
 // the IR is the same `SourceProgram.graph()` for both paths (A1). this layer
 // is the GPU dispatch; the CPU equivalent's interpreter call is its peer.
@@ -27,7 +27,7 @@ use symbi_xpu::runtime::current_dispatcher;
 use symbi_xpu::{DeviceMemory, ctx_sync};
 use symbi_xpu::{KernelArgs, LaunchConfig, MemoryBlock};
 
-use crate::gpu_source_kernel::GpuSourceKernel;
+use crate::gpu_source_kernel::TypedGpuSourceKernel;
 
 /// thread-block size for the source-kernel launches. matches the existing
 /// substrate kernels' conventions (`substrate_hydro_gpu`-style 64-thread
@@ -37,11 +37,11 @@ const BLOCK_SIZE: u32 = 64;
 /// launch one `__global__` kernel for `field` over `n_cells` threads.
 ///
 /// **input contract** (matches `GpuSourceKernel.params_for(field)` order):
-///   `input_buffers` — one `Vec<f64>` per declared param, each of length
+///   `input_buffers` — one `Vec<Sc>` per declared param, each of length
 ///   `n_cells` (one cell-value per thread index).
 ///
 /// **output contract** (matches `GpuSourceKernel.output_count(field)`):
-///   returns `Vec<Vec<f64>>` — one output buffer per source component,
+///   returns `Vec<Vec<Sc>>` — one output buffer per source component,
 ///   each of length `n_cells`.
 ///
 /// **panics** if `field` is not in the kernel's table, if `input_buffers`
@@ -57,12 +57,12 @@ const BLOCK_SIZE: u32 = 64;
 /// `double*` per output, `unsigned int n_cells` last). misuse via a
 /// hand-edited kernel string is the only way to break ABI; that's why
 /// callers obtain the source through `GpuSourceKernel`.
-pub fn launch_source_kernel(
-    kernel: &GpuSourceKernel,
+pub fn launch_source_kernel<Sc: symbi_ir::emit::FieldFloat>(
+    kernel: &TypedGpuSourceKernel<Sc>,
     field: &str,
-    input_buffers: &[Vec<f64>],
+    input_buffers: &[Vec<Sc>],
     n_cells: usize,
-) -> Vec<Vec<f64>> {
+) -> Vec<Vec<Sc>> {
     let source = kernel
         .cuda_source(field)
         .unwrap_or_else(|| panic!("launch_source_kernel: no kernel for field '{field}'"));
@@ -93,12 +93,16 @@ pub fn launch_source_kernel(
     // device-addressable (no explicit copies; the GPU dereferences the
     // same pointer the host writes to). matches the existing substrate
     // conventions (`substrate_hydro_gpu`-style).
+    let n_cells_u32 = u32::try_from(n_cells).expect("source kernel cell count exceeds its ABI");
+    if n_cells == 0 {
+        return vec![Vec::new(); n_outputs];
+    }
     let input_blocks: Vec<MemoryBlock<DeviceMemory>> = input_buffers
         .iter()
         .map(|data| {
-            let mut block = MemoryBlock::<DeviceMemory>::for_elements::<f64>(n_cells)
+            let mut block = MemoryBlock::<DeviceMemory>::for_elements::<Sc>(n_cells)
                 .expect("unified alloc for source-kernel input");
-            let ptr = block.as_mut_ptr::<f64>();
+            let ptr = block.as_mut_ptr::<Sc>();
             for (j, &v) in data.iter().enumerate() {
                 unsafe {
                     *ptr.add(j) = v;
@@ -110,7 +114,7 @@ pub fn launch_source_kernel(
 
     let mut output_blocks: Vec<MemoryBlock<DeviceMemory>> = (0..n_outputs)
         .map(|_| {
-            MemoryBlock::<DeviceMemory>::for_elements::<f64>(n_cells)
+            MemoryBlock::<DeviceMemory>::for_elements::<Sc>(n_cells)
                 .expect("unified alloc for source-kernel output")
         })
         .collect();
@@ -119,7 +123,7 @@ pub fn launch_source_kernel(
     // `(cache_key, hash(source))` internally — distinct sources with the
     // same `cache_key` never collide. a plain diagnostic name suffices
     // here; the dispatcher enforces content-addressed correctness.
-    let cache_key = format!("hydro/source/{entry_name}");
+    let cache_key = format!("hydro/source/{:?}/{entry_name}", Sc::PRECISION);
     let jit_kernel = current_dispatcher().jit_kernel_keyed(source, &cache_key, entry_name);
 
     // pack arguments in the order declared by the wrapped __global__:
@@ -128,11 +132,11 @@ pub fn launch_source_kernel(
     // device-side ptrs of the unified blocks.
     let input_ptrs: Vec<u64> = input_blocks
         .iter()
-        .map(|b| b.as_ptr::<f64>() as u64)
+        .map(|b| b.as_ptr::<Sc>() as u64)
         .collect();
     let output_ptrs: Vec<u64> = output_blocks
         .iter_mut()
-        .map(|b| b.as_mut_ptr::<f64>() as u64)
+        .map(|b| b.as_mut_ptr::<Sc>() as u64)
         .collect();
 
     let mut args = KernelArgs::new();
@@ -142,7 +146,6 @@ pub fn launch_source_kernel(
     for p in &output_ptrs {
         args.push(p);
     }
-    let n_cells_u32 = n_cells as u32;
     args.push(&n_cells_u32);
 
     let config = LaunchConfig::for_1d(n_cells_u32, BLOCK_SIZE);
@@ -158,10 +161,10 @@ pub fn launch_source_kernel(
     output_blocks
         .iter()
         .map(|block| {
-            let ptr = block.as_ptr::<f64>();
+            let ptr = block.as_ptr::<Sc>();
             (0..n_cells)
                 .map(|i| unsafe { *ptr.add(i) })
-                .collect::<Vec<f64>>()
+                .collect::<Vec<Sc>>()
         })
         .collect()
 }
