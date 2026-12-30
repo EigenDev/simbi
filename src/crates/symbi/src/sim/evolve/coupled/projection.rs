@@ -101,21 +101,21 @@ impl<Sc: Scalar + OrderedNumeric, Mem: MemoryStorage> Projection<Sc, Mem> {
     }
 }
 
-impl<Mem: symbi_xpu::MemorySpace> Projection<f64, Mem> {
+impl<Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric> Projection<Sc, Mem> {
     /// the density guard precedes the bracket search. the kernel supplies
     /// the recovery status, and the forecast requires finite magnetic data.
     pub fn recover(
         &self,
         count: usize,
-        read: impl Fn(usize) -> (Conserved, Pair),
-        mut publish: impl FnMut(usize, Primitive),
+        read: impl Fn(usize) -> (Conserved<Sc>, Pair<Sc>),
+        mut publish: impl FnMut(usize, Primitive<Sc>),
     ) -> Option<()> {
         let width = self.layout.volume();
         for base in (0..count).step_by(width) {
             let len = width.min(count - base);
             for ii in 0..len {
                 let (u, [bx, by]) = read(base + ii);
-                if !(u[0].is_finite() && u[0] > 0.) {
+                if !(u[0].to_f64().is_finite() && u[0] > Sc::ZERO) {
                     return None;
                 }
                 let row = [u[0], u[1], u[2], u[3], u[4], bx, by, u[5]];
@@ -123,10 +123,10 @@ impl<Mem: symbi_xpu::MemorySpace> Projection<f64, Mem> {
                     field.set([ii as isize, 0], x);
                 }
             }
-            self.launch("rmhd_c2p_2d", len, EOS.gamma);
+            self.launch("rmhd_c2p_2d", len, Sc::from_f64(EOS.gamma));
             for ii in 0..len {
                 let at = [ii as isize, 0];
-                if *self.status.at(at) != 0. {
+                if *self.status.at(at) != Sc::ZERO {
                     return None;
                 }
                 let q = std::array::from_fn(|kk| {
@@ -137,7 +137,7 @@ impl<Mem: symbi_xpu::MemorySpace> Projection<f64, Mem> {
                     };
                     *src.at(at)
                 });
-                if !valid(&q) {
+                if !valid(&q.map(Scalar::to_f64)) {
                     return None;
                 }
                 publish(base + ii, q);
@@ -147,7 +147,7 @@ impl<Mem: symbi_xpu::MemorySpace> Projection<f64, Mem> {
     }
 
     /// work in bounded groups in worker-local order, including imported neighbors.
-    pub fn node_speeds(&self, rows: &mut super::fan::Nodes<Mem>) {
+    pub fn node_speeds(&self, rows: &mut super::fan::Nodes<Mem, Sc>) {
         let mut keys = rows.keys();
         let mut block = Vec::with_capacity(self.layout.volume());
         let mut points = Vec::with_capacity(self.layout.volume());
@@ -168,21 +168,27 @@ impl<Mem: symbi_xpu::MemorySpace> Projection<f64, Mem> {
 
     /// the quartic uses the prolonged primitive at the sampled clock.
     /// inactive corners carry NaN characteristics to the fan guard.
-    pub fn speeds(&self, points: &mut [Point]) {
+    pub fn speeds<T: Scalar>(&self, points: &mut [Point<T>]) {
         for batch in points.chunks_mut(self.layout.volume()) {
             for (ii, point) in batch.iter().enumerate() {
                 for (field, x) in self.gas.iter().chain(&self.conserved[5..]).zip(point.q) {
-                    field.set([ii as isize, 0], x);
+                    field.set([ii as isize, 0], Sc::from_f64(x.to_f64()));
                 }
             }
-            self.launch("rmhd_wave_speeds_cell_2d", batch.len(), EOS.gamma);
+            self.launch(
+                "rmhd_wave_speeds_cell_2d",
+                batch.len(),
+                Sc::from_f64(EOS.gamma),
+            );
             for (ii, point) in batch.iter_mut().enumerate() {
-                point.w = if valid(&point.q) {
+                point.w = if valid(&point.q.map(Scalar::to_f64)) {
                     std::array::from_fn(|dd| {
-                        std::array::from_fn(|side| *self.waves[2 * dd + side].at([ii as isize, 0]))
+                        std::array::from_fn(|side| {
+                            T::from_f64(self.waves[2 * dd + side].at([ii as isize, 0]).to_f64())
+                        })
                     })
                 } else {
-                    [[f64::NAN; 2]; 2]
+                    [[T::NAN; 2]; 2]
                 };
             }
         }

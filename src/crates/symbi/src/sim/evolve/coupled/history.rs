@@ -12,6 +12,8 @@ use super::fan::{Fan, Nodes, Point};
 use super::geometry::{Conserved, Pair, Primitive, Staggered};
 use super::mesh::Mesh;
 use super::panels::{Time, Trace};
+use symbi_algebra::OrderedNumeric;
+use symbi_carrier::Scalar;
 #[cfg(test)]
 use symbi_discretize::constrained_transport::{continuous_contact_emf, lab_density};
 use symbi_discretize::gv::sampled::SampleKernel;
@@ -137,18 +139,34 @@ pub(super) trait Transfers: Copy {
     fn mesh(self) -> Mesh;
     fn emf(self, ii: usize) -> f64;
     fn flux(self, face: usize) -> Conserved;
-    fn gas_row(self, ii: usize, entry: Staggered, scale: f64) -> [f64; 31] {
-        let mut row = [0.; 31];
-        super::transfer::gather_faces(|face| self.flux(face), self.mesh(), ii, &mut row);
+    fn gas_row<Sc: Scalar>(self, ii: usize, entry: Staggered<Sc>, scale: f64) -> [Sc; 31] {
+        let mut row = [Sc::ZERO; 31];
+        super::transfer::gather_faces(
+            |face| self.flux(face).map(Sc::from_f64),
+            self.mesh(),
+            ii,
+            &mut row,
+        );
         row[24..30].copy_from_slice(&entry[..6]);
-        row[30] = scale;
+        row[30] = Sc::from_f64(scale);
         row
     }
-    fn face_row(self, ii: usize, dd: usize, entry: Staggered, scale: f64) -> [f64; 4] {
+    fn face_row<Sc: Scalar>(
+        self,
+        ii: usize,
+        dd: usize,
+        entry: Staggered<Sc>,
+        scale: f64,
+    ) -> [Sc; 4] {
         let lo = self.emf(ii);
         let hi = self.emf(self.mesh().above(ii, 1 - dd));
         let [left, right] = if dd == 0 { [lo, hi] } else { [hi, lo] };
-        [left, right, scale, entry[6 + dd]]
+        [
+            Sc::from_f64(left),
+            Sc::from_f64(right),
+            Sc::from_f64(scale),
+            entry[6 + dd],
+        ]
     }
     fn magnetic(self, ii: usize, dd: usize, scale: f64) -> f64 {
         scale * curl(dd, self.emf(ii), self.emf(self.mesh().above(ii, 1 - dd)))
@@ -179,27 +197,27 @@ impl Transfers for View<'_> {
     }
 }
 
-impl Transfers for &super::Workspace {
+impl<Sc: Scalar + OrderedNumeric> Transfers for &super::Workspace<symbi_xpu::HostMemory, Sc> {
     fn mesh(self) -> Mesh {
         self.mesh
     }
     fn emf(self, ii: usize) -> f64 {
-        self.edges[ii]
+        self.edges[ii].to_f64()
     }
     fn flux(self, face: usize) -> Conserved {
-        self.faces[face]
+        self.faces[face].map(Scalar::to_f64)
     }
 }
 
 // on a single grid the same projected nodes and face scratch cover
 // every step. a hierarchy supplies its own level and interface buffers.
-pub(super) struct Forecast<Mem: symbi_xpu::MemorySpace> {
-    mid: Nodes<Mem>,
-    end: Nodes<Mem>,
-    next: super::storage::Rows<Staggered, Mem>,
+pub(super) struct Forecast<Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric> {
+    mid: Nodes<Mem, Sc>,
+    end: Nodes<Mem, Sc>,
+    next: super::storage::Rows<Staggered<Sc>, Mem>,
 }
 
-impl<Mem: symbi_xpu::MemorySpace> Forecast<Mem> {
+impl<Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric> Forecast<Mem, Sc> {
     pub fn new(sites: &super::storage::Sites) -> symbi_xpu::Result<Self> {
         Ok(Self {
             mid: sites.allocate(1)?,
@@ -209,14 +227,14 @@ impl<Mem: symbi_xpu::MemorySpace> Forecast<Mem> {
     }
 }
 
-fn points<Mem: symbi_xpu::MemorySpace>(
+fn points<Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric>(
     grid: View<'_>,
-    start: &super::storage::Rows<Staggered, Mem>,
+    start: &super::storage::Rows<Staggered<Sc>, Mem>,
     scale: f64,
-    projection: &super::projection::Projection<f64, Mem>,
-    packets: &super::packets::Packets<Mem>,
-    next: &mut super::storage::Rows<Staggered, Mem>,
-    points: &mut Nodes<Mem>,
+    projection: &super::projection::Projection<Sc, Mem>,
+    packets: &super::packets::Packets<Mem, Sc>,
+    next: &mut super::storage::Rows<Staggered<Sc>, Mem>,
+    points: &mut Nodes<Mem, Sc>,
 ) -> Option<()> {
     let mesh = grid.own.mesh;
     packets.apply(
@@ -224,7 +242,7 @@ fn points<Mem: symbi_xpu::MemorySpace>(
         next,
         start.keys(),
         |_, ii| grid.gas_row(ii, start[ii], scale),
-        |rows, ii, gas: Conserved| {
+        |rows, ii, gas: Conserved<Sc>| {
             let mut row = start[ii];
             row[..6].copy_from_slice(&gas);
             rows.set(ii, row);
@@ -245,7 +263,8 @@ fn points<Mem: symbi_xpu::MemorySpace>(
         mesh.size,
         |ii| {
             let row = &next[ii];
-            let field = [0, 1].map(|dd| 0.5 * (row[6 + dd] + next[mesh.above(ii, dd)][6 + dd]));
+            let field =
+                [0, 1].map(|dd| Sc::HALF * (row[6 + dd] + next[mesh.above(ii, dd)][6 + dd]));
             (std::array::from_fn(|kk| row[kk]), field)
         },
         |ii, q| {
@@ -262,14 +281,14 @@ fn points<Mem: symbi_xpu::MemorySpace>(
     projection.node_speeds(points);
     Some(())
 }
-pub(super) fn build_history<Mem: symbi_xpu::MemorySpace>(
-    nodes: [&Nodes<Mem>; 3],
+pub(super) fn build_history<Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric>(
+    nodes: [&Nodes<Mem, Sc>; 3],
     mesh: Mesh,
     ghosts: &super::ghost::Ghosts,
     prev: Option<View<'_>>,
     child: Option<Child<'_>>,
     scale: f64,
-    mut solves: Solves<'_, Mem>,
+    mut solves: Solves<'_, Mem, Sc>,
 ) -> symbi_xpu::Result<Option<History>> {
     // an indexed collection preserves lattice order. each solve owns its
     // knots and quadrature. the edge pass reads completed face traces.
@@ -300,15 +319,15 @@ pub(super) fn build_history<Mem: symbi_xpu::MemorySpace>(
 // the entry and Euler states give an affine trial path in physical time.
 // integrate its shared transfers, recover at half and full time, then use
 // the first history to correct the switch times along the quadratic path.
-pub(super) fn predict<Mem: symbi_xpu::MemorySpace>(
-    nodes: &Nodes<Mem>,
-    euler: &Nodes<Mem>,
-    start: &super::storage::Rows<Staggered, Mem>,
+pub(super) fn predict<Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric>(
+    nodes: &Nodes<Mem, Sc>,
+    euler: &Nodes<Mem, Sc>,
+    start: &super::storage::Rows<Staggered<Sc>, Mem>,
     mesh: Mesh,
     scale: f64,
-    projection: &super::projection::Projection<f64, Mem>,
-    packets: &super::packets::Packets<Mem>,
-    scratch: &mut Forecast<Mem>,
+    projection: &super::projection::Projection<Sc, Mem>,
+    packets: &super::packets::Packets<Mem, Sc>,
+    scratch: &mut Forecast<Mem, Sc>,
 ) -> Option<History> {
     let first = trial(
         &mut scratch.mid,
@@ -351,24 +370,24 @@ pub(super) fn predict<Mem: symbi_xpu::MemorySpace>(
     )
     .expect("resident history")
 }
-pub(super) fn trial<Mem: symbi_xpu::MemorySpace>(
-    mid: &mut Nodes<Mem>,
-    nodes: &Nodes<Mem>,
-    euler: &Nodes<Mem>,
+pub(super) fn trial<Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric>(
+    mid: &mut Nodes<Mem, Sc>,
+    nodes: &Nodes<Mem, Sc>,
+    euler: &Nodes<Mem, Sc>,
     mesh: Mesh,
     scale: f64,
     child: Option<&History>,
     ghosts: &super::ghost::Ghosts,
-    solves: Solves<'_, Mem>,
+    solves: Solves<'_, Mem, Sc>,
 ) -> symbi_xpu::Result<Option<History>> {
     for ii in nodes.keys() {
         let a = &nodes[ii];
         let b = &euler[ii];
-        let pair = |x: Pair, y: Pair| std::array::from_fn(|kk| 0.5 * (x[kk] + y[kk]));
+        let pair = |x: Pair<Sc>, y: Pair<Sc>| std::array::from_fn(|kk| Sc::HALF * (x[kk] + y[kk]));
         mid.set(
             ii,
             Point {
-                q: std::array::from_fn(|kk| 0.5 * (a.q[kk] + b.q[kk])),
+                q: std::array::from_fn(|kk| Sc::HALF * (a.q[kk] + b.q[kk])),
                 b: pair(a.b, b.b),
                 w: std::array::from_fn(|dd| pair(a.w[dd], b.w[dd])),
             },

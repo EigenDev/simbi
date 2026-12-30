@@ -17,8 +17,10 @@ use super::{
     Composite, Interface, KernelSet, StageArgs, StageOutcome, StageStorage, StepPlan, Timestepping,
     Tree, Workspace, advance_state_clock, fold_stage_before_update, refusal,
 };
+use symbi_sim::distributed_checkpoint::BlockScalar;
 use symbi_sim::driver::advances_clock;
 use symbi_sim::step_transaction::{IntervalDecision, IntervalPass};
+use symbi_xpu::HostMemory;
 
 fn stage(ii: usize, dt: f64) -> StageArgs {
     StepPlan::new(Timestepping::Rk3.stages(), StageStorage::ReuseStepEntry)
@@ -53,7 +55,12 @@ fn agreed(team: &mut Team, local: Result<(), Failure>) -> Result<(), Failure> {
 
 // the root agreement already covers every first local step. after
 // a child has advanced, the wave speeds belong to a new state.
-fn check_entry(h: &Tree, ll: usize, dt: f64, refresh: bool) -> Result<(), Failure> {
+fn check_entry<Sc: BlockScalar>(
+    h: &Tree<Sc>,
+    ll: usize,
+    dt: f64,
+    refresh: bool,
+) -> Result<(), Failure> {
     let level = &h.levels[ll];
     let s = &level.state;
     if !advances_clock(s.time, dt) || s.iteration == u64::MAX {
@@ -72,10 +79,10 @@ fn check_entry(h: &Tree, ll: usize, dt: f64, refresh: bool) -> Result<(), Failur
     Ok(())
 }
 
-impl Composite {
+impl<Sc: BlockScalar> Composite<Sc> {
     pub(super) fn subcycle(
         &mut self,
-        h: &mut [Tree],
+        h: &mut [Tree<Sc>],
         dt: f64,
         fallback: bool,
     ) -> symbi_xpu::Result<()> {
@@ -84,7 +91,7 @@ impl Composite {
 
     pub(super) fn advance_interval(
         &mut self,
-        h: &mut [Tree],
+        h: &mut [Tree<Sc>],
         dt: f64,
         fallback: bool,
         team: &mut Team,
@@ -96,7 +103,7 @@ impl Composite {
         let mut selected = IntervalPass::Primary;
         let mut failure = None;
         let distributed = team.distributed();
-        let mut run = |h: &mut [Tree], dt, pass| {
+        let mut run = |h: &mut [Tree<Sc>], dt, pass| {
             if repeated {
                 for w in &mut self.work {
                     w.restore_carry();
@@ -119,7 +126,7 @@ impl Composite {
             })
         };
         let report = if distributed {
-            match Tree::try_worker_interval(h, dt, run) {
+            match Tree::<Sc>::try_worker_interval(h, dt, run) {
                 Ok(report) => report,
                 Err(e) => {
                     for w in &mut self.work {
@@ -129,7 +136,7 @@ impl Composite {
                 }
             }
         } else {
-            Tree::try_collective_interval(h, dt, |h, dt, pass| {
+            Tree::<Sc>::try_collective_interval(h, dt, |h, dt, pass| {
                 run(h, dt, pass).expect("local exchange")
             })
         };
@@ -172,7 +179,12 @@ impl Composite {
         }
     }
 
-    fn dyadic_interval(&mut self, h: &mut [Tree], dt: f64, team: &mut Team) -> Result<(), Failure> {
+    fn dyadic_interval(
+        &mut self,
+        h: &mut [Tree<Sc>],
+        dt: f64,
+        team: &mut Team,
+    ) -> Result<(), Failure> {
         let patch = Patch {
             base: 0,
             dt,
@@ -190,7 +202,12 @@ impl Composite {
     // the candidate is in root units. each common step must respect
     // the local CFL at its own entry. anchor times to the root entry
     // so that the last step lands on the original interval endpoint.
-    fn native_interval(&mut self, h: &mut [Tree], dt: f64, team: &mut Team) -> Result<(), Failure> {
+    fn native_interval(
+        &mut self,
+        h: &mut [Tree<Sc>],
+        dt: f64,
+        team: &mut Team,
+    ) -> Result<(), Failure> {
         let start = h[0].levels[0].state.time;
         let count = 1_u64 << (self.work.len() - 1);
         let step = dt / count as f64;
@@ -233,8 +250,8 @@ impl Composite {
     }
 }
 
-impl super::Buffer {
-    fn restrict(&self, tiles: &[Tree], team: &mut Team) -> Result<(), Failure> {
+impl<Sc: BlockScalar> super::Buffer<Sc> {
+    fn restrict(&self, tiles: &[Tree<Sc>], team: &mut Team) -> Result<(), Failure> {
         let ll = self.layout.level;
         for h in tiles {
             if h.levels.len() > ll + 1 {
@@ -245,7 +262,7 @@ impl super::Buffer {
         agreed(team, self.check(tiles))
     }
 
-    fn check(&self, tiles: &[Tree]) -> Result<(), Failure> {
+    fn check(&self, tiles: &[Tree<Sc>]) -> Result<(), Failure> {
         for &ii in &self.layout.active {
             let l = &tiles[ii].levels[self.layout.level];
             if l.kernels.recovery_status(&l.state) != 0 {
@@ -256,11 +273,11 @@ impl super::Buffer {
     }
 }
 
-impl Patch<'_> {
+impl<Sc: BlockScalar> Patch<'_, Sc> {
     fn begin(
         self,
-        h: &mut [Tree],
-        work: &mut [Workspace],
+        h: &mut [Tree<Sc>],
+        work: &mut [Workspace<HostMemory, Sc>],
         seams: &[Interface],
         team: &mut Team,
     ) -> Result<(), Failure> {
@@ -287,8 +304,8 @@ impl Patch<'_> {
     // a replay instead takes every native stage at the same cadence.
     fn shared_stage(
         self,
-        h: &mut [Tree],
-        work: &mut [Workspace],
+        h: &mut [Tree<Sc>],
+        work: &mut [Workspace<HostMemory, Sc>],
         seams: &[Interface],
         common: Option<usize>,
         team: &mut Team,
@@ -347,8 +364,8 @@ impl Patch<'_> {
 
     fn finish(
         self,
-        h: &mut [Tree],
-        work: &mut [Workspace],
+        h: &mut [Tree<Sc>],
+        work: &mut [Workspace<HostMemory, Sc>],
         seams: &[Interface],
         start: f64,
         stop: f64,

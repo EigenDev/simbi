@@ -15,6 +15,7 @@ use super::{
 };
 use symbi_algebra::Domain;
 use symbi_discretize::constrained_transport::{Axis, Face, Induction};
+use symbi_sim::distributed_checkpoint::BlockScalar;
 
 type Cell = [isize; 2];
 
@@ -80,13 +81,13 @@ impl Interface {
         result
     }
 
-    pub fn exchange(&self, tiles: &[Tree], parent: &Layout, child: &Layout) {
+    pub fn exchange<Sc: BlockScalar>(&self, tiles: &[Tree<Sc>], parent: &Layout, child: &Layout) {
         self.share(tiles, parent, child, &mut Team::Local)
             .expect("resident interface");
     }
-    pub fn share(
+    pub fn share<Sc: BlockScalar>(
         &self,
-        tiles: &[Tree],
+        tiles: &[Tree<Sc>],
         parent: &Layout,
         child: &Layout,
         team: &mut Team,
@@ -158,7 +159,7 @@ impl Interface {
                     dst.fields.flux[dd].nrg_field().unwrap().set(c, f)
                 });
             }
-            let normal = team.rows::<6>(
+            let normal = team.rows::<6, Sc>(
                 self.normal[dd].len(),
                 &parent.direct(self.normal[dd].len(), |ii| {
                     let c = self.normal[dd][ii];
@@ -173,7 +174,7 @@ impl Interface {
                     hi[1 - dd] += 1;
                     let a = flux(s, dd, lo);
                     let b = flux(s, dd, hi);
-                    Some(std::array::from_fn(|kk| 0.5 * (a[kk] + b[kk])))
+                    Some(std::array::from_fn(|kk| Sc::HALF * (a[kk] + b[kk])))
                 },
             )?;
             for (ii, mean) in normal {

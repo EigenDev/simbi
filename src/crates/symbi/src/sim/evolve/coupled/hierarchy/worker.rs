@@ -19,34 +19,35 @@ use std::time::Duration;
 use symbi_algebra::{Domain, Space};
 use symbi_fabric::{Fabric, Link, WorkerId};
 use symbi_sim::decomp::{Partition, unflatten};
+use symbi_sim::distributed_checkpoint::BlockScalar;
 use symbi_xpu::Result;
 
 /// a fabric session over a periodic partition. native stages and rollback
 /// snapshots reside with their owners. workers exchange stencil and interface
 /// histories directly with their readers. each resident hierarchy includes
 /// the descendants of its root tile.
-pub struct CoupledWorker<'a, L: Link> {
-    tiles: Tiles<'a>,
-    stages: Composite,
+pub struct CoupledWorker<'a, L: Link, Sc: BlockScalar = f64> {
+    tiles: Tiles<'a, Sc>,
+    stages: Composite<Sc>,
     net: Network<'a, L>,
 }
 
 // a restart consumes fresh stores. a failed load discards the
 // entire candidate and leaves any live hierarchy with its caller.
-enum Tiles<'a> {
-    Borrowed(&'a mut [Tree]),
-    Restored(Vec<Tree>),
+enum Tiles<'a, Sc: BlockScalar> {
+    Borrowed(&'a mut [Tree<Sc>]),
+    Restored(Vec<Tree<Sc>>),
 }
 
-impl Tiles<'_> {
-    fn states(&self) -> &[Tree] {
+impl<Sc: BlockScalar> Tiles<'_, Sc> {
+    fn states(&self) -> &[Tree<Sc>] {
         match self {
             Self::Borrowed(tiles) => tiles,
             Self::Restored(tiles) => tiles,
         }
     }
 
-    fn states_mut(&mut self) -> &mut [Tree] {
+    fn states_mut(&mut self) -> &mut [Tree<Sc>] {
         match self {
             Self::Borrowed(tiles) => tiles,
             Self::Restored(tiles) => tiles,
@@ -54,13 +55,13 @@ impl Tiles<'_> {
     }
 }
 
-const HEADER: usize = 13;
+const HEADER: usize = 14;
 const LEVEL: usize = 5;
 const WIDTH: usize = HEADER + DEPTH * LEVEL;
 
 // the first word distinguishes an absent tile from a zero-valued field.
 // positions use the common root frame and include both ends of each box.
-fn description(tree: &Tree, me: WorkerId) -> [u64; WIDTH] {
+fn description<Sc: BlockScalar>(tree: &Tree<Sc>, me: WorkerId) -> [u64; WIDTH] {
     let s = &tree.levels[0].state;
     let g = s.retry_guard;
     let mut row = [0; WIDTH];
@@ -77,6 +78,7 @@ fn description(tree: &Tree, me: WorkerId) -> [u64; WIDTH] {
         s.severe_streak as u64,
         s.iteration,
         s.geom.ng as u64,
+        Sc::BYTES as u64,
         me.0 as u64,
     ]);
     for (ll, l) in tree.levels.iter().enumerate() {
@@ -92,13 +94,13 @@ fn description(tree: &Tree, me: WorkerId) -> [u64; WIDTH] {
     row
 }
 
-fn bind(
-    tiles: &[Tree],
+fn bind<Sc: BlockScalar>(
+    tiles: &[Tree<Sc>],
     ids: &[usize],
     partition: &Partition<2>,
     net: &mut dyn Exchange,
     me: WorkerId,
-) -> Result<Composite> {
+) -> Result<Composite<Sc>> {
     let n = partition.n_tiles();
     let counts = partition.counts();
     let mut entries = Vec::new();
@@ -146,7 +148,7 @@ fn bind(
     });
     if !Team::Workers(net).all(compatible)? {
         return Err(refusal(
-            "workers require a common partition, root clock, step policy and level iterations",
+            "workers require common field precision, partition, root clock, step policy and level iterations",
         ));
     }
     let layouts = (0..depth)
@@ -190,11 +192,11 @@ fn bind(
     Ok(stages)
 }
 
-impl<'a, L: Link> CoupledWorker<'a, L> {
+impl<'a, L: Link, Sc: BlockScalar> CoupledWorker<'a, L, Sc> {
     /// call collectively with each local hierarchy paired to its unique
     /// row-major tile ID. every participant owns at least one root tile.
     pub fn subcycled_with_fallback(
-        tiles: &'a mut [Tree],
+        tiles: &'a mut [Tree<Sc>],
         ids: &[usize],
         partition: &Partition<2>,
         fabric: &'a mut Fabric<L>,
@@ -204,7 +206,7 @@ impl<'a, L: Link> CoupledWorker<'a, L> {
     }
 
     fn open(
-        tiles: Tiles<'a>,
+        tiles: Tiles<'a, Sc>,
         ids: &[usize],
         partition: &Partition<2>,
         fabric: &'a mut Fabric<L>,
@@ -222,7 +224,7 @@ impl<'a, L: Link> CoupledWorker<'a, L> {
         let stages = bind(tiles.states(), ids, partition, &mut net, me)?;
         Ok(Self { tiles, stages, net })
     }
-    pub fn states(&self) -> &[Tree] {
+    pub fn states(&self) -> &[Tree<Sc>] {
         self.tiles.states()
     }
     pub fn counts(&self) -> PredictionCounts {

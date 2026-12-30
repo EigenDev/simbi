@@ -16,21 +16,22 @@ use symbi_refinement::refinement::transfer::{
     bface_cf_halo_slabs, cf_ghost_slabs, prolong_face_field, prolong_field, restrict_bface,
     restrict_cell_field,
 };
+use symbi_sim::distributed_checkpoint::BlockScalar;
 use symbi_sim::state::{BfaceFields, Boundaries, BoundaryType};
 use symbi_xpu::{HostMemory, Result};
 
 type Cell = [isize; 2];
 
-pub(super) struct Block {
+pub(super) struct Block<Sc: BlockScalar> {
     tile: usize,
     cells: Domain<2>,
     ghosts: Vec<Domain<2>>,
     transverse: [Vec<Domain<2>>; 2],
-    pub fields: Vec<Field<f64, 2, HostMemory>>,
-    pub faces: BfaceFields<2, HostMemory>,
+    pub fields: Vec<Field<Sc, 2, HostMemory>>,
+    pub faces: BfaceFields<2, HostMemory, Sc>,
 }
 
-impl Block {
+impl<Sc: BlockScalar> Block<Sc> {
     fn new(tile: usize, cells: Domain<2>, layout: &Layout) -> Result<Self> {
         let boundaries = Boundaries::uniform(BoundaryType::CoarseFine);
         let padded = |d: &Domain<2>, n: isize| d.extend(0, -n, n).extend(1, -n, n);
@@ -62,7 +63,7 @@ impl Block {
         })
     }
 
-    pub fn row(&self, c: Cell) -> [f64; 10] {
+    pub fn row(&self, c: Cell) -> [Sc; 10] {
         std::array::from_fn(|kk| {
             if kk < 8 {
                 *self.fields[kk].at(c)
@@ -94,14 +95,14 @@ impl Block {
     }
 }
 
-pub(super) struct Buffer {
+pub(super) struct Buffer<Sc: BlockScalar> {
     pub layout: Layout,
-    blocks: Vec<Block>,
+    blocks: Vec<Block<Sc>>,
     // global sample index to tile-local halo copies, including periodic images
     halos: HashMap<usize, Vec<(usize, Cell)>>,
 }
 
-impl Buffer {
+impl<Sc: BlockScalar> Buffer<Sc> {
     pub fn new(layout: Layout) -> Result<Self> {
         let mut halos: HashMap<_, Vec<_>> = HashMap::new();
         let mut blocks = Vec::new();
@@ -139,11 +140,11 @@ impl Buffer {
             .sum()
     }
 
-    fn block(&self, tile: usize) -> &Block {
+    fn block(&self, tile: usize) -> &Block<Sc> {
         self.blocks.iter().find(|b| b.tile == tile).unwrap()
     }
 
-    pub fn at(&self, c: Cell) -> (&Block, Cell) {
+    pub fn at(&self, c: Cell) -> (&Block<Sc>, Cell) {
         if self.layout.worker.is_none() {
             return (&self.blocks[0], c);
         }
@@ -155,7 +156,7 @@ impl Buffer {
         (&self.blocks[ii], site)
     }
 
-    pub fn copies(&self, c: Cell, mut set: impl FnMut(&Block, Cell)) {
+    pub fn copies(&self, c: Cell, mut set: impl FnMut(&Block<Sc>, Cell)) {
         if self.layout.worker.is_none() {
             set(&self.blocks[0], c);
             return;
@@ -173,7 +174,7 @@ impl Buffer {
         }
     }
 
-    pub fn set(&self, c: Cell, row: [f64; 10]) {
+    pub fn set(&self, c: Cell, row: [Sc; 10]) {
         self.copies(c, |b, site| {
             for (field, x) in b.fields.iter().zip(row) {
                 field.set(site, x);
@@ -184,7 +185,7 @@ impl Buffer {
         });
     }
 
-    pub fn advance(&self, w: &Workspace, view: impl Transfers, scale: f64) {
+    pub fn advance(&self, w: &Workspace<HostMemory, Sc>, view: impl Transfers, scale: f64) {
         use symbi_discretize::gv::sampled::SampleKernel;
         for block in &self.blocks {
             w.packets.apply(
@@ -195,7 +196,7 @@ impl Buffer {
                     let ii = w.mesh.index(cell);
                     view.gas_row(ii, w.start[ii], scale)
                 },
-                |_, cell, gas: [f64; 6]| {
+                |_, cell, gas: [Sc; 6]| {
                     for (field, value) in block.fields.iter().zip(gas) {
                         field.set(cell, value);
                     }
@@ -217,7 +218,7 @@ impl Buffer {
         }
     }
 
-    pub fn primitives(&self, projection: &Projection) -> Option<()> {
+    pub fn primitives(&self, projection: &Projection<Sc>) -> Option<()> {
         for block in &self.blocks {
             projection.recover(
                 block.cells.volume(),
@@ -226,7 +227,7 @@ impl Buffer {
                     let b = [0, 1].map(|dd| {
                         let mut high = c;
                         high[dd] += 1;
-                        0.5 * (block.faces[dd].at(c) + block.faces[dd].at(high))
+                        Sc::HALF * (*block.faces[dd].at(c) + *block.faces[dd].at(high))
                     });
                     (std::array::from_fn(|kk| *block.fields[kk].at(c)), b)
                 },
@@ -241,13 +242,18 @@ impl Buffer {
         Some(())
     }
 
-    pub fn prolong(&self, dst: &Buffer) {
+    pub fn prolong(&self, dst: &Buffer<Sc>) {
         for child in &dst.blocks {
             self.block(child.tile).prolong(child);
         }
     }
 
-    pub fn restrict_from(&self, child: &Buffer, cov: &Domain<2>, team: &mut Team) -> Result<()> {
+    pub fn restrict_from(
+        &self,
+        child: &Buffer<Sc>,
+        cov: &Domain<2>,
+        team: &mut Team,
+    ) -> Result<()> {
         if team.distributed() {
             for (b, domain) in child.blocks.iter().zip(&child.layout.routes.restrictions) {
                 b.restrict(self.block(b.tile), domain);

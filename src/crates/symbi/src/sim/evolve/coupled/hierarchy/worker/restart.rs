@@ -12,6 +12,7 @@ use super::{CoupledWorker, Duration, Fabric, Link, Partition, Result, Tiles, Tre
 use std::sync::atomic::Ordering;
 use symbi_fabric::OpKind;
 use symbi_sim::checkpoint::{self, Metadata};
+use symbi_sim::distributed_checkpoint::BlockScalar;
 
 fn dataset(origin: [isize; 2]) -> String {
     format!("coupled_rk3_carry_v1_{}_{}", origin[0], origin[1])
@@ -19,7 +20,7 @@ fn dataset(origin: [isize; 2]) -> String {
 
 // match the checkpoint's x-fastest order and keep the six components
 // adjacent. each tile includes its global origin in the dataset name.
-fn cells(tree: &Tree, ll: usize) -> impl Iterator<Item = [isize; 2]> + '_ {
+fn cells<Sc: BlockScalar>(tree: &Tree<Sc>, ll: usize) -> impl Iterator<Item = [isize; 2]> + '_ {
     let g = &tree.levels[ll].state.geom;
     let [x, y] = &g.interior.spaces;
     (y.lo..y.hi).flat_map(move |jj| {
@@ -27,12 +28,12 @@ fn cells(tree: &Tree, ll: usize) -> impl Iterator<Item = [isize; 2]> + '_ {
     })
 }
 
-fn shape(tree: &Tree, ll: usize) -> [usize; 3] {
+fn shape<Sc: BlockScalar>(tree: &Tree<Sc>, ll: usize) -> [usize; 3] {
     let [nx, ny] = tree.levels[ll].state.geom.interior.shape();
     [ny, nx, 6]
 }
 
-fn load(tiles: &mut [Tree], paths: &[&str]) -> Result<Vec<Vec<Vec<f64>>>> {
+fn load<Sc: BlockScalar>(tiles: &mut [Tree<Sc>], paths: &[&str]) -> Result<Vec<Vec<Vec<Sc>>>> {
     if tiles.len() != paths.len() {
         return Err(refusal("requires one checkpoint path per owned tile"));
     }
@@ -78,9 +79,9 @@ fn load(tiles: &mut [Tree], paths: &[&str]) -> Result<Vec<Vec<Vec<f64>>>> {
                         )));
                     }
                     let key = format!("level_{ll}/{}", dataset(l.state.geom.index_offset));
-                    let row = checkpoint::read_step_array(path, &key, &shape(tree, ll))
+                    let row = checkpoint::read_step_array::<Sc>(path, &key, &shape(tree, ll))
                         .map_err(|e| refusal(&format!("{path}: invalid RK3 carry {key}: {e}")))?;
-                    if row.iter().any(|v| !v.is_finite()) {
+                    if row.iter().any(|v| !v.to_f64().is_finite()) {
                         return Err(refusal("nonfinite RK3 carry in checkpoint"));
                     }
                     Ok(row)
@@ -90,7 +91,7 @@ fn load(tiles: &mut [Tree], paths: &[&str]) -> Result<Vec<Vec<Vec<f64>>>> {
         .collect()
 }
 
-impl<'a, L: Link> CoupledWorker<'a, L> {
+impl<'a, L: Link, Sc: BlockScalar> CoupledWorker<'a, L, Sc> {
     /// write one tile to its own file, including the compensation of
     /// every level. publish the file once all datasets have been written.
     pub fn write_tile_checkpoint(&self, local_tile: usize, path: &str) -> Result<()> {
@@ -108,7 +109,7 @@ impl<'a, L: Link> CoupledWorker<'a, L> {
                 let data: Vec<_> = cells(h, ll)
                     .flat_map(|c| w.carry[w.mesh.index(c)])
                     .collect();
-                stream.declare_f64(&group, &name, &dims)?;
+                stream.declare::<Sc>(&group, &name, &dims)?;
                 stream.write_slab(&format!("{group}/{name}"), &[0; 3], &dims, &data)?;
             }
             Ok(())
@@ -120,7 +121,7 @@ impl<'a, L: Link> CoupledWorker<'a, L> {
     /// hierarchies, partition IDs and files in the same local order.
     /// the counters measure intervals completed since this binding.
     pub fn restart(
-        mut tiles: Vec<Tree>,
+        mut tiles: Vec<Tree<Sc>>,
         ids: &[usize],
         paths: &[&str],
         partition: &Partition<2>,

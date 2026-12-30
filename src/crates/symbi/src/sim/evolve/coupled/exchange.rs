@@ -11,7 +11,10 @@ use super::packets::{Lane, Packets};
 use super::{panels::Trace, refusal, routes::Route, tiles::Layout};
 use std::collections::HashMap;
 use std::time::Duration;
+use symbi_algebra::OrderedNumeric;
+use symbi_carrier::Scalar;
 use symbi_fabric::{Fabric, FabricError, Link, OpKind, WorkerId};
+use symbi_sim::distributed_checkpoint::BlockScalar;
 use symbi_xpu::Result;
 
 pub(super) struct Network<'a, L: Link> {
@@ -59,6 +62,32 @@ impl<L: Link> Exchange for Network<'_, L> {
     }
 }
 
+// fixed-width fields share the fabric's 64-bit words in row order.
+// the second f32 lane crosses row boundaries for odd stencil widths.
+fn word_count<Sc: BlockScalar>(values: usize) -> usize {
+    values.div_ceil(size_of::<u64>() / Sc::BYTES)
+}
+
+fn pack<const N: usize, Sc: BlockScalar>(words: &mut Vec<u64>, base: usize, row: [Sc; N]) {
+    for (kk, value) in row.into_iter().enumerate() {
+        if Sc::BYTES == 4 && (base + kk) % 2 == 1 {
+            *words.last_mut().expect("paired low lane") |= value.bits() << 32;
+        } else {
+            words.push(value.bits());
+        }
+    }
+}
+
+fn unpack<const N: usize, Sc: BlockScalar>(words: &[u64], base: usize) -> [Sc; N] {
+    let per_word = size_of::<u64>() / Sc::BYTES;
+    std::array::from_fn(|kk| {
+        let lane = base + kk;
+        let offset = lane % per_word * Sc::BYTES;
+        let bytes = words[lane / per_word].to_le_bytes();
+        Sc::get(&bytes[offset..offset + Sc::BYTES])
+    })
+}
+
 pub(super) enum Team<'a> {
     Local,
     Workers(&'a mut dyn Exchange),
@@ -78,12 +107,12 @@ impl Team<'_> {
         }
     }
 
-    pub fn rows<const N: usize>(
+    pub fn rows<const N: usize, Sc: BlockScalar>(
         &mut self,
         len: usize,
         route: &Route,
-        read: impl Fn(usize) -> Option<[f64; N]>,
-    ) -> Result<Vec<(usize, [f64; N])>> {
+        read: impl Fn(usize) -> Option<[Sc; N]>,
+    ) -> Result<Vec<(usize, [Sc; N])>> {
         let Self::Workers(net) = self else {
             return Ok((0..len)
                 .map(|ii| (ii, read(ii).expect("resident site")))
@@ -100,10 +129,10 @@ impl Team<'_> {
             .peers
             .iter()
             .map(|(&peer, link)| {
-                let mut words = Vec::with_capacity(link.send.len() * N);
-                for &ii in &link.send {
+                let mut words = Vec::with_capacity(word_count::<Sc>(link.send.len() * N));
+                for (ordinal, &ii) in link.send.iter().enumerate() {
                     let pos = rows.binary_search_by_key(&ii, |row| row.0).unwrap();
-                    words.extend(rows[pos].1.map(f64::to_bits));
+                    pack(&mut words, ordinal * N, rows[pos].1);
                 }
                 (peer, words)
             })
@@ -111,13 +140,13 @@ impl Team<'_> {
         net.exchange(&mut packets)?;
         for (peer, words) in packets {
             let ids = &route.peers[&peer].receive;
-            if words.len() != ids.len() * N {
+            if words.len() != word_count::<Sc>(ids.len() * N) {
                 return Err(net.abort("invalid stencil packet length"));
             }
             rows.extend(
                 ids.iter()
-                    .zip(words.chunks_exact(N))
-                    .map(|(&ii, r)| (ii, std::array::from_fn(|kk| f64::from_bits(r[kk])))),
+                    .enumerate()
+                    .map(|(ordinal, &ii)| (ii, unpack(&words, ordinal * N))),
             );
         }
         Ok(rows)
@@ -147,12 +176,16 @@ impl<const N: usize> Traces<N> {
 
 // a face solve belongs to its high-side cell. after the face exchange,
 // each corner reads four completed histories, including remote knots.
-pub(super) enum Solves<'a, Mem: symbi_xpu::MemorySpace = symbi_xpu::HostMemory> {
-    Resident(&'a Packets<Mem>),
-    Sharded(&'a Layout, &'a mut dyn Exchange, &'a Packets<Mem>),
+pub(super) enum Solves<
+    'a,
+    Mem: symbi_xpu::MemorySpace = symbi_xpu::HostMemory,
+    Sc: Scalar + OrderedNumeric = f64,
+> {
+    Resident(&'a Packets<Mem, Sc>),
+    Sharded(&'a Layout, &'a mut dyn Exchange, &'a Packets<Mem, Sc>),
 }
-impl<'a, Mem: symbi_xpu::MemorySpace> Solves<'a, Mem> {
-    pub fn on(map: &'a Layout, team: &'a mut Team, packets: &'a Packets<Mem>) -> Self {
+impl<'a, Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric> Solves<'a, Mem, Sc> {
+    pub fn on(map: &'a Layout, team: &'a mut Team, packets: &'a Packets<Mem, Sc>) -> Self {
         match team {
             Team::Local => Self::Resident(packets),
             Team::Workers(net) => Self::Sharded(map, *net, packets),
@@ -162,7 +195,7 @@ impl<'a, Mem: symbi_xpu::MemorySpace> Solves<'a, Mem> {
         &mut self,
         len: usize,
         route: impl Fn(&super::routes::Routes) -> &Route,
-        solve: impl Fn(&mut Lane<'_, Mem>, &[usize]) -> Option<Vec<Option<Trace<N>>>> + Sync,
+        solve: impl Fn(&mut Lane<'_, Mem, Sc>, &[usize]) -> Option<Vec<Option<Trace<N>>>> + Sync,
     ) -> Result<Option<Traces<N>>> {
         let (map, net, packets) = match self {
             Self::Resident(packets) => {
@@ -211,5 +244,40 @@ impl<'a, Mem: symbi_xpu::MemorySpace> Solves<'a, Mem> {
             }
         }
         Ok(Some(Traces::Sharded(rows)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stencil_words_preserve_signed_zero_and_cross_odd_rows() {
+        let rows = [
+            [1.0f32, -0.0, -2.0],
+            [0.5, f32::from_bits(1), f32::MAX],
+            [0.0, -1.0, 2.0],
+        ];
+        let mut words = Vec::new();
+        for (ii, row) in rows.into_iter().enumerate() {
+            pack(&mut words, ii * 3, row);
+        }
+        assert_eq!(words.len(), 5);
+        assert_eq!(words[1], 0x3f00_0000_c000_0000);
+        assert_eq!(words[4], 0x4000_0000);
+        for (ii, row) in rows.into_iter().enumerate() {
+            assert_eq!(
+                unpack::<3, f32>(&words, ii * 3).map(f32::to_bits),
+                row.map(f32::to_bits)
+            );
+        }
+        words.clear();
+        let wide = [f64::from_bits(1), -0.0, f64::MAX];
+        pack(&mut words, 0, wide);
+        assert_eq!(words, wide.map(f64::to_bits));
+        assert_eq!(
+            unpack::<3, f64>(&words, 0).map(f64::to_bits),
+            wide.map(f64::to_bits)
+        );
     }
 }

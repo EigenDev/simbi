@@ -157,20 +157,20 @@ fn reconstructed_interfaces_and_linear_responses_use_their_own_parameters() {
 
 // exercise the managed-memory route with dyadic face and corner data.
 // every sample crosses the host boundary after its producer completes.
-fn exercise_operators<Mem: symbi_xpu::MemorySpace>() {
+fn exercise_operators<Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric>() {
     use crate::sim::evolve::coupled::fan::Point;
     let kernels = SampleKernel::ALL.map(Binding::new);
-    let mut packet = Packet::<f64, Mem>::new().unwrap();
+    let mut packet = Packet::<Sc, Mem>::new().unwrap();
     let mut q = None;
     packet
         .waves
         .recover(
             1,
-            |_| ([1., 3., 0., 0., 0., 0.], [0., 0.]),
+            |_| ([1., 3., 0., 0., 0., 0.].map(Sc::from_f64), [Sc::ZERO; 2]),
             |_, row| q = Some(row),
         )
         .unwrap();
-    let q = q.unwrap();
+    let q = q.unwrap().map(Scalar::to_f64);
     assert_eq!(q[0], 1.);
     assert!(q[1] > 0. && q[1].is_finite());
     assert_eq!(&q[2..], &[0.; 6]);
@@ -216,35 +216,37 @@ fn exercise_operators<Mem: symbi_xpu::MemorySpace>() {
         .evaluate::<46, 5>(SampleKernel::Corner, &[row])
         .unwrap()[0];
     assert_eq!(edge, [0.25, -0.125, -0.125, 0.0625, 0.0625]);
-    stationary_fan::<Mem>();
 }
 
 #[test]
 fn point_operators_and_both_sweeps_run_on_host() {
-    exercise_operators::<HostMemory>();
+    exercise_operators::<HostMemory, f64>();
+    exercise_operators::<HostMemory, f32>();
 }
 
 #[cfg(any(feature = "cuda", feature = "hip"))]
 #[test]
 fn point_operators_and_both_sweeps_run_on_device() {
     let first = symbi_exec::engine::gpu_launch_count();
-    exercise_operators::<symbi_xpu::DeviceMemory>();
-    assert!(symbi_exec::engine::gpu_launch_count() >= first + 8);
+    stationary_fan::<symbi_xpu::DeviceMemory>();
+    exercise_operators::<symbi_xpu::DeviceMemory, f64>();
+    exercise_operators::<symbi_xpu::DeviceMemory, f32>();
+    assert!(symbi_exec::engine::gpu_launch_count() >= first + 15);
 }
 
 // powers of two keep the face work and flux sums exact in both
 // precisions. the final increment lies below one ulp of its entry.
-fn check_stage_work<Mem: symbi_xpu::MemorySpace>() {
-    let packets = Packets::<Mem>::new(LANES + 7).unwrap();
+fn check_stage_work<Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric>() {
+    let packets = Packets::<Mem, Sc>::new(LANES + 7).unwrap();
     let mut output = Vec::new();
     packets.apply(
         SampleKernel::History,
         &mut output,
         0..LANES + 7,
-        |_, ii| std::array::from_fn::<_, 26, _>(|jj| (ii + jj) as f64),
-        |out, ii, row: [f64; 13]| {
+        |_, ii| std::array::from_fn::<_, 26, _>(|jj| Sc::from_f64((ii + jj) as f64)),
+        |out, ii, row: [Sc; 13]| {
             assert_eq!(ii, out.len());
-            out.push(row);
+            out.push(row.map(Scalar::to_f64));
         },
     );
     assert_eq!(output.len(), LANES + 7);
@@ -258,8 +260,8 @@ fn check_stage_work<Mem: symbi_xpu::MemorySpace>() {
         SampleKernel::EdgeTransfer,
         &mut edge,
         0..1,
-        |_, _| [2., 0.25],
-        |out, _, [value]| *out = value,
+        |_, _| [2., 0.25].map(Sc::from_f64),
+        |out, _, [value]| *out = value.to_f64(),
     );
     assert_eq!(edge, 2.75);
     let mut flux = [[0.; 7]; 2];
@@ -272,9 +274,9 @@ fn check_stage_work<Mem: symbi_xpu::MemorySpace>() {
             row[..6].fill(2.);
             row[6..12].fill(1.);
             row[12..].copy_from_slice(&[edge, 1.25, 0.5, 0.25, [-0.5, 0.5][dd]]);
-            row
+            row.map(Sc::from_f64)
         },
-        |out, dd, row| out[dd] = row,
+        |out, dd, row| out[dd] = row.map(Scalar::to_f64),
     );
     for face in flux {
         assert_eq!(face[..6], [2.; 6]);
@@ -291,9 +293,9 @@ fn check_stage_work<Mem: symbi_xpu::MemorySpace>() {
                 group.fill([4., 2., 1., 0.][kk]);
             }
             row[24] = 0.25;
-            row
+            row.map(Sc::from_f64)
         },
-        |out, _, row| *out = row,
+        |out, _, row| *out = row.map(Scalar::to_f64),
     );
     assert_eq!(partial, [0.75; 6]);
     let mut gas = [0.; 6];
@@ -307,9 +309,9 @@ fn check_stage_work<Mem: symbi_xpu::MemorySpace>() {
                 group.fill([4., 2., 1., 0., 10.][kk]);
             }
             row[30] = 0.25;
-            row
+            row.map(Sc::from_f64)
         },
-        |out, _, row| *out = row,
+        |out, _, row| *out = row.map(Scalar::to_f64),
     );
     assert_eq!(gas, [10.75; 6]);
     let mut field = [0.; 2];
@@ -317,8 +319,8 @@ fn check_stage_work<Mem: symbi_xpu::MemorySpace>() {
         SampleKernel::ForecastFace,
         &mut field,
         0..2,
-        |_, dd| [[3., 1., 0.25, 5.], [1., 3., 0.25, 5.]][dd],
-        |out, dd, [value]| out[dd] = value,
+        |_, dd| [[3., 1., 0.25, 5.], [1., 3., 0.25, 5.]][dd].map(Sc::from_f64),
+        |out, dd, [value]| out[dd] = value.to_f64(),
     );
     assert_eq!(field, [5.5, 4.5]);
     let mut result = [0.; 12];
@@ -335,16 +337,18 @@ fn check_stage_work<Mem: symbi_xpu::MemorySpace>() {
             row[36..42].copy_from_slice(&[0., 1., 2., 4., 8., 9007199254740992.]);
             row[42] = 0.5;
             row[43] = 0.5;
-            row
+            row.map(Sc::from_f64)
         },
-        |out, _, row| *out = row,
+        |out, _, row| *out = row.map(Scalar::to_f64),
     );
     assert_eq!(
         result[..6],
         [0.375, 1.375, 2.375, 4.375, 8.375, 9007199254740992.]
     );
     assert_eq!(result[6..], [0., 0., 0., 0., 0., -0.375]);
+}
 
+fn check_narrow_carry<Mem: symbi_xpu::MemorySpace>() {
     let mut narrow = Packet::<f32, Mem>::new().unwrap();
     let binding = Binding::new(SampleKernel::Accumulate);
     for (ii, field) in narrow.columns[..44].iter().enumerate() {
@@ -367,13 +371,90 @@ fn check_stage_work<Mem: symbi_xpu::MemorySpace>() {
 
 #[test]
 fn stage_history_flux_work_and_compensation_are_consistent() {
-    check_stage_work::<HostMemory>();
+    check_stage_work::<HostMemory, f64>();
+    check_stage_work::<HostMemory, f32>();
+    check_narrow_carry::<HostMemory>();
 }
 
 #[cfg(any(feature = "cuda", feature = "hip"))]
 #[test]
 fn stage_history_flux_work_and_compensation_run_on_device() {
     let before = symbi_exec::engine::gpu_launch_count();
-    check_stage_work::<symbi_xpu::DeviceMemory>();
-    assert!(symbi_exec::engine::gpu_launch_count() >= before + 9);
+    check_stage_work::<symbi_xpu::DeviceMemory, f64>();
+    check_stage_work::<symbi_xpu::DeviceMemory, f32>();
+    check_narrow_carry::<symbi_xpu::DeviceMemory>();
+    assert!(symbi_exec::engine::gpu_launch_count() >= before + 17);
+}
+
+// a uniform state at rest has zero mass and induction transport. the
+// tangential momentum flux in each sweep is the Maxwell stress -B_x B_y.
+fn steady_forecast<Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric>(epsilon: f64) {
+    use crate::sim::evolve::coupled::{
+        fan::{Nodes, Point},
+        history::{Forecast, predict},
+        mesh::Mesh,
+        projection::Projection,
+        storage::Sites,
+    };
+    let grid = Domain::new([index("x").over(4), index("y").over(4)]);
+    let mesh = Mesh::from_domain(&grid, false);
+    let sites = Sites::all(mesh.size);
+    let mut nodes: Nodes<Mem, Sc> = sites.allocate(1).unwrap();
+    let mut start = sites.allocate(1).unwrap();
+    let field = [0.25, -0.5, 0.125];
+    let energy = 3.0 + 0.5 * field.iter().map(|value| value * value).sum::<f64>();
+    let point = Point {
+        q: [1., 1., 0., 0., 0., field[0], field[1], field[2]].map(Sc::from_f64),
+        b: [field[0], field[1]].map(Sc::from_f64),
+        ..Default::default()
+    };
+    nodes.fill(point);
+    start.fill([1., energy, 0., 0., 0., field[2], field[0], field[1]].map(Sc::from_f64));
+    let projection = Projection::new(mesh.size).unwrap();
+    projection.node_speeds(&mut nodes);
+    for wave in nodes[0].w {
+        assert!(wave[0] < Sc::ZERO && wave[1] > Sc::ZERO);
+    }
+    let packets = Packets::new(mesh.size).unwrap();
+    let mut scratch = Forecast::new(&sites).unwrap();
+    let history = predict(
+        &nodes,
+        &nodes,
+        &start,
+        mesh,
+        0.0625,
+        &projection,
+        &packets,
+        &mut scratch,
+    )
+    .expect("stationary two-sided fans");
+    let view = history.view(None);
+    for ii in nodes.keys() {
+        assert_eq!(view.edge(ii)[0], 0.);
+        for dd in 0..2 {
+            let flux = view.flux(ii + dd * mesh.size);
+            assert!(flux.iter().all(|v| v.is_finite()));
+            assert_eq!([flux[0], flux[1], flux[5]], [0.; 3]);
+            // the left and right weights multiply a common stress. allow
+            // rounding in the two products, sum, division and panel mean.
+            assert!((flux[3 - dd] - 0.125).abs() <= 8.0 * epsilon * 0.125);
+        }
+    }
+}
+
+#[test]
+fn uniform_forecast_matches_magnetic_stress_in_both_widths() {
+    steady_forecast::<HostMemory, f32>(f64::from(f32::EPSILON));
+    steady_forecast::<HostMemory, f64>(f64::EPSILON);
+}
+
+#[cfg(any(feature = "cuda", feature = "hip"))]
+#[test]
+fn managed_forecast_matches_magnetic_stress_in_both_widths() {
+    let before = symbi_exec::engine::gpu_launch_count();
+    steady_forecast::<symbi_xpu::DeviceMemory, f32>(f64::from(f32::EPSILON));
+    let middle = symbi_exec::engine::gpu_launch_count();
+    assert!(middle > before);
+    steady_forecast::<symbi_xpu::DeviceMemory, f64>(f64::EPSILON);
+    assert!(symbi_exec::engine::gpu_launch_count() > middle);
 }

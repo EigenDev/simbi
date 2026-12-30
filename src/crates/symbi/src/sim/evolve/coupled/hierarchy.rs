@@ -19,17 +19,18 @@ use super::{
     THETA, Timestepping, Tree, Workspace, buffer::Buffer, fold_stage_before_update,
     forecast::forecast, interface::Interface, refusal, tiles::Layout,
 };
+use symbi_sim::distributed_checkpoint::BlockScalar;
 use symbi_sim::driver::{StageStorage, StepPlan, advance_state_clock, local_timestep};
 
 /// coupled prediction on one nested patch per level. a mark anywhere
 /// rejects the interval so that a local repair stays private to that attempt.
 /// the plan retains the compensation between calls to advance_to.
-/// the grids use Cartesian f64 CPU RMHD with the same gas, solver and
+/// the grids use Cartesian f32 or f64 CPU RMHD with the same gas, solver and
 /// CT requirements as CoupledRk3. each child uses ratio-two PPM transfer
 /// and leaves three parent cells of clearance in every direction.
-pub struct CoupledHierarchy<'a> {
-    tree: &'a mut Tree,
-    stages: Composite,
+pub struct CoupledHierarchy<'a, Sc: BlockScalar = f64> {
+    tree: &'a mut Tree<Sc>,
+    stages: Composite<Sc>,
     schedule: Schedule,
 }
 
@@ -43,7 +44,7 @@ enum Schedule {
 impl Schedule {
     // after d dyadic intervals and m common steps, level ll has
     // m + 2^ll d updates. the first two counts determine d and m.
-    fn iterations(self, h: &Tree, ll: usize) -> Option<u64> {
+    fn iterations<Sc: BlockScalar>(self, h: &Tree<Sc>, ll: usize) -> Option<u64> {
         let root = h.levels[0].state.iteration;
         let dyadic = match self {
             Self::Synchronized => return Some(root),
@@ -56,14 +57,18 @@ impl Schedule {
     }
 }
 
-struct Composite {
-    work: Vec<Workspace>,
-    buffers: Vec<Buffer>,
+struct Composite<Sc: BlockScalar> {
+    work: Vec<Workspace<symbi_xpu::HostMemory, Sc>>,
+    buffers: Vec<Buffer<Sc>>,
     boundaries: Vec<Interface>,
     predicted: bool,
 }
 
-fn validate(tree: &Tree, schedule: Schedule, cuts: [usize; 2]) -> symbi_xpu::Result<()> {
+fn validate<Sc: BlockScalar>(
+    tree: &Tree<Sc>,
+    schedule: Schedule,
+    cuts: [usize; 2],
+) -> symbi_xpu::Result<()> {
     let tiled = cuts != [1; 2];
     if tree.levels.is_empty() || (!tiled && tree.levels.len() < 2) || tree.crash.is_some() {
         return Err(refusal("requires a live hierarchy with a refined level"));
@@ -107,8 +112,8 @@ fn validate(tree: &Tree, schedule: Schedule, cuts: [usize; 2]) -> symbi_xpu::Res
                 "requires synchronized RK3 levels with square Cartesian cells, a periodic root and interior refined boxes",
             ));
         }
-        if s.physics.eos.gamma != EOS.gamma
-            || k.eos_param.value() != EOS.gamma
+        if s.physics.eos.gamma != Sc::from_f64(EOS.gamma)
+            || !symbi_sim::state::CtGrid::poynting_gamma::<Sc>(k.eos_param.value())
             || k.solver != Solver::Hlle
             || k.ct_method != CtMethod::Contact
             || k.theta != THETA
@@ -164,9 +169,9 @@ fn validate(tree: &Tree, schedule: Schedule, cuts: [usize; 2]) -> symbi_xpu::Res
     Ok(())
 }
 
-impl<'a> CoupledHierarchy<'a> {
+impl<'a, Sc: BlockScalar> CoupledHierarchy<'a, Sc> {
     /// advance every level at the smallest CFL timestep.
-    pub fn new(tree: &'a mut Tree) -> symbi_xpu::Result<Self> {
+    pub fn new(tree: &'a mut Tree<Sc>) -> symbi_xpu::Result<Self> {
         Self::build(tree, Schedule::Synchronized)
     }
 
@@ -177,7 +182,7 @@ impl<'a> CoupledHierarchy<'a> {
     /// subtree samples descendant slopes over its parent's full interval.
     /// any failed history or correction retries the entire root interval.
     /// a resumed level's iteration must equal twice its parent's.
-    pub fn subcycled(tree: &'a mut Tree) -> symbi_xpu::Result<Self> {
+    pub fn subcycled(tree: &'a mut Tree<Sc>) -> symbi_xpu::Result<Self> {
         Self::build(tree, Schedule::Subcycled)
     }
 
@@ -185,11 +190,11 @@ impl<'a> CoupledHierarchy<'a> {
     /// level restores the entry and runs the whole tree at the finest
     /// cadence with native RK3 transfers. each new interval tries prediction
     /// again. a stage failure still rejects the entire interval.
-    pub fn subcycled_with_fallback(tree: &'a mut Tree) -> symbi_xpu::Result<Self> {
+    pub fn subcycled_with_fallback(tree: &'a mut Tree<Sc>) -> symbi_xpu::Result<Self> {
         Self::build(tree, Schedule::SubcycledWithFallback)
     }
 
-    fn build(tree: &'a mut Tree, schedule: Schedule) -> symbi_xpu::Result<Self> {
+    fn build(tree: &'a mut Tree<Sc>, schedule: Schedule) -> symbi_xpu::Result<Self> {
         validate(tree, schedule, [1; 2])?;
         let stages = Composite::bind(std::slice::from_ref(tree))?;
         tree.prime();
@@ -204,7 +209,7 @@ impl<'a> CoupledHierarchy<'a> {
     pub fn counts(&self) -> PredictionCounts {
         self.stages.work[0].counts
     }
-    pub fn state(&self) -> &Tree {
+    pub fn state(&self) -> &Tree<Sc> {
         self.tree
     }
 
@@ -262,8 +267,8 @@ impl<'a> CoupledHierarchy<'a> {
     }
 }
 
-impl Composite {
-    fn attempt(&mut self, h: &mut Tree, dt: f64, predict: bool) -> bool {
+impl<Sc: BlockScalar> Composite<Sc> {
+    fn attempt(&mut self, h: &mut Tree<Sc>, dt: f64, predict: bool) -> bool {
         for (ll, w) in self.work.iter_mut().enumerate() {
             w.corrected = false;
             h.level_step_begin(ll, dt);
@@ -288,7 +293,7 @@ impl Composite {
         true
     }
 
-    fn run(&mut self, h: &Tree, args: StageArgs, predict: bool) -> bool {
+    fn run(&mut self, h: &Tree<Sc>, args: StageArgs, predict: bool) -> bool {
         let due: Vec<_> = h
             .levels
             .iter()

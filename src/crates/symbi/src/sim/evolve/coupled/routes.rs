@@ -273,7 +273,7 @@ mod tests {
             bind(&mut layouts);
             let map = &layouts[0];
             let plan = &map.routes;
-            let workspace = Workspace::on(map).unwrap();
+            let workspace = Workspace::<symbi_xpu::HostMemory, f64>::on(map).unwrap();
             let sites = 20 * 16;
             assert_eq!(Sites::on(map).count(), sites);
             assert_eq!(workspace.start.keys().count(), sites);
@@ -306,8 +306,8 @@ mod tests {
             assert_eq!(plan.edges.local.len(), 16 * 16);
             assert_eq!(inbound(&plan.faces), 7 * 16);
             assert_eq!(inbound(&plan.edges), 4 * 16);
-            let buf =
-                super::super::buffer::Buffer::new(layouts.into_iter().next().unwrap()).unwrap();
+            let buf = super::super::buffer::Buffer::<f64>::new(layouts.into_iter().next().unwrap())
+                .unwrap();
             let cells = buf.scratch_cells();
             assert!(
                 cells <= 22 * 22,
@@ -385,8 +385,8 @@ mod tests {
                     16
                 );
             }
-            let buf =
-                super::super::buffer::Buffer::new(levels.into_iter().last().unwrap()).unwrap();
+            let buf = super::super::buffer::Buffer::<f64>::new(levels.into_iter().last().unwrap())
+                .unwrap();
             assert_eq!(buf.scratch_cells(), if rr == 2 { 22 * 22 } else { 0 });
         }
     }

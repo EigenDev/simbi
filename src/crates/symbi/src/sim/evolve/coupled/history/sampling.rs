@@ -18,10 +18,12 @@ use super::super::{
     valid,
 };
 use super::{Child, View};
+use symbi_algebra::OrderedNumeric;
+use symbi_carrier::Scalar;
 use symbi_discretize::gv::sampled::{SampleKernel, corner_row, face_row};
 
-pub(super) struct Samples<'a, Mem: symbi_xpu::MemorySpace> {
-    pub nodes: [&'a Nodes<Mem>; 3],
+pub(super) struct Samples<'a, Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric> {
+    pub nodes: [&'a Nodes<Mem, Sc>; 3],
     pub mesh: Mesh,
     pub ghosts: &'a Ghosts,
 }
@@ -41,10 +43,10 @@ fn fan(row: &[f64; 18], output: [f64; 8]) -> Fan {
     ]
 }
 
-impl<Mem: symbi_xpu::MemorySpace> Samples<'_, Mem> {
+impl<Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric> Samples<'_, Mem, Sc> {
     pub fn faces(
         &self,
-        lane: &mut Lane<'_, impl symbi_xpu::MemorySpace>,
+        lane: &mut Lane<'_, Mem, Sc>,
         indices: &[usize],
         prev: Option<View<'_>>,
         scale: f64,
@@ -79,7 +81,7 @@ impl<Mem: symbi_xpu::MemorySpace> Samples<'_, Mem> {
                 let change = if let Some(history) = prev {
                     path.perturbations(dd, &cuts, lane, |jj, time| {
                         let kk = mesh.neighbor(ii, dd, jj as isize - 2);
-                        history.residual(kk, time, scale, self.nodes[1][kk].q)
+                        history.residual(kk, time, scale, self.nodes[1][kk].q.map(Scalar::to_f64))
                     })?
                 } else {
                     None
@@ -122,7 +124,7 @@ impl<Mem: symbi_xpu::MemorySpace> Samples<'_, Mem> {
 
     pub fn edges(
         &self,
-        lane: &mut Lane<'_, impl symbi_xpu::MemorySpace>,
+        lane: &mut Lane<'_, Mem, Sc>,
         indices: &[usize],
         faces: &super::Traces<10>,
         child: Option<Child<'_>>,
@@ -145,9 +147,12 @@ impl<Mem: symbi_xpu::MemorySpace> Samples<'_, Mem> {
                 edge.cuts(&mut cuts);
             }
             sorted(&mut cuts);
-            let cells = mesh
-                .adj(ii)
-                .map(|jj| (self.nodes.map(|r| r[jj].q), self.ghosts.get(jj)));
+            let cells = mesh.adj(ii).map(|jj| {
+                (
+                    self.nodes.map(|r| r[jj].q.map(Scalar::to_f64)),
+                    self.ghosts.get(jj),
+                )
+            });
             for time in Rule::Open.times(&cuts) {
                 let q =
                     cells.map(|(p, g)| g.map_or_else(|| interpolate(p, time), |g| g.sample(time)));

@@ -8,10 +8,12 @@ use super::panels::{interpolate, quadratic, roots, sector_cuts, sorted};
 #[cfg(test)]
 use super::{EOS, valid};
 use super::{THETA, packets::Lane};
+use symbi_algebra::OrderedNumeric;
 #[cfg(test)]
 use symbi_algebra::Tensor;
 #[cfg(test)]
 use symbi_algebra::{FaceNormal, Normalized, Physical};
+use symbi_carrier::Scalar;
 use symbi_discretize::gv::sampled::SampleKernel;
 #[cfg(test)]
 use symbi_hydro::{Density, Pressure, mhd_state::MhdPrim, state::Prim};
@@ -40,10 +42,10 @@ pub(super) fn state(q: Primitive) -> Option<MhdPrim<f64, 3>> {
     })
 }
 #[derive(Clone, Copy, Default)]
-pub(super) struct Point {
-    pub(super) q: Primitive,
-    pub(super) b: Pair,
-    pub(super) w: [Pair; 2],
+pub(super) struct Point<Sc = f64> {
+    pub(super) q: Primitive<Sc>,
+    pub(super) b: Pair<Sc>,
+    pub(super) w: [Pair<Sc>; 2],
 }
 #[derive(Clone, Copy)]
 pub(super) struct Stencil {
@@ -51,18 +53,18 @@ pub(super) struct Stencil {
     normal: f64,
     w: [Pair; 2],
 }
-pub(super) type Nodes<Mem = symbi_xpu::HostMemory> = super::storage::Rows<Point, Mem>;
-pub(super) fn read(
-    points: &Nodes<impl symbi_xpu::MemorySpace>,
+pub(super) type Nodes<Mem = symbi_xpu::HostMemory, Sc = f64> = super::storage::Rows<Point<Sc>, Mem>;
+pub(super) fn read<Sc: Scalar + OrderedNumeric>(
+    points: &Nodes<impl symbi_xpu::MemorySpace, Sc>,
     ii: usize,
     mesh: super::mesh::Mesh,
 ) -> Stencil {
     let dd = ii / mesh.size;
     let cells = [-2, -1, 0, 1].map(|shift| points[mesh.neighbor(ii, dd, shift)]);
     Stencil {
-        q: cells.map(|v| v.q),
-        normal: cells[2].b[dd],
-        w: [cells[1].w[dd], cells[2].w[dd]],
+        q: cells.map(|v| v.q.map(Scalar::to_f64)),
+        normal: cells[2].b[dd].to_f64(),
+        w: [1, 2].map(|ii| cells[ii].w[dd].map(Scalar::to_f64)),
     }
 }
 fn active([a, b]: Pair) -> usize {
@@ -143,7 +145,7 @@ impl Path<'_> {
         &self,
         times: impl IntoIterator<Item = f64>,
         dd: usize,
-        lane: &Lane<'_, impl symbi_xpu::MemorySpace>,
+        lane: &Lane<'_, impl symbi_xpu::MemorySpace, impl Scalar + OrderedNumeric>,
     ) -> Vec<Stencil> {
         let mut points = Vec::new();
         let mut slots = Vec::new();
@@ -173,7 +175,7 @@ impl Path<'_> {
     pub(super) fn partitions(
         &self,
         dd: usize,
-        lane: &Lane<'_, impl symbi_xpu::MemorySpace>,
+        lane: &Lane<'_, impl symbi_xpu::MemorySpace, impl Scalar + OrderedNumeric>,
     ) -> Vec<f64> {
         let mut knots = Vec::new();
         for g in self.1.iter().flatten() {
@@ -228,7 +230,7 @@ impl Path<'_> {
         &self,
         dd: usize,
         cuts: &[f64],
-        lane: &mut Lane<'_, impl symbi_xpu::MemorySpace>,
+        lane: &mut Lane<'_, impl symbi_xpu::MemorySpace, impl Scalar + OrderedNumeric>,
         defect: impl Fn(usize, f64) -> Option<[f64; 16]>,
     ) -> Option<Option<Correction>> {
         if cuts.is_empty() {

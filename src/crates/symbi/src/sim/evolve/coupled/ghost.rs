@@ -14,6 +14,7 @@ use super::{
     panels::{quadratic, roots},
 };
 use std::ops::{Add, Mul, Sub};
+use symbi_sim::distributed_checkpoint::BlockScalar;
 
 #[derive(Clone, Copy)]
 struct Curve([f64; 3]);
@@ -122,22 +123,26 @@ impl Ghosts {
     }
     // the parent chord is affine in time. limiting its prolongation
     // introduces knots even on the provisional pass.
-    pub fn chord(
+    pub fn chord<Sc: BlockScalar>(
         parent: Mesh,
-        nodes: [&Nodes; 2],
+        nodes: [&Nodes<symbi_xpu::HostMemory, Sc>; 2],
         mesh: Mesh,
         sites: impl Iterator<Item = usize>,
     ) -> Self {
         Self::from_stencil(parent, mesh, sites, |ii, kk| {
-            let a = nodes[0][ii].q[kk];
-            let b = nodes[1][ii].q[kk];
+            let a = nodes[0][ii].q[kk].to_f64();
+            let b = nodes[1][ii].q[kk].to_f64();
             [a, 0.5 * (a + b), b]
         })
     }
 
-    pub fn build(parent: Mesh, nodes: [&Nodes; 3], mesh: Mesh) -> Self {
+    pub fn build<Sc: BlockScalar>(
+        parent: Mesh,
+        nodes: [&Nodes<symbi_xpu::HostMemory, Sc>; 3],
+        mesh: Mesh,
+    ) -> Self {
         Self::from_stencil(parent, mesh, 0..mesh.size, |ii, kk| {
-            nodes.map(|node| node[ii].q[kk])
+            nodes.map(|node| node[ii].q[kk].to_f64())
         })
     }
 

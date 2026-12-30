@@ -17,17 +17,19 @@ use super::{
     history::{self, History, Transfers},
     panels::Time,
 };
+use symbi_sim::distributed_checkpoint::BlockScalar;
+use symbi_xpu::HostMemory;
 #[derive(Clone, Copy)]
-pub(super) struct Window<'a> {
+pub(super) struct Window<'a, Sc: BlockScalar> {
     pub mesh: super::mesh::Mesh,
-    pub path: [&'a Nodes; 3],
+    pub path: [&'a Nodes<HostMemory, Sc>; 3],
     pub footprint: &'a [[isize; 2]],
     pub half: usize,
 }
-impl Window<'_> {
-    pub fn ghosts(self, w: &Workspace) -> Ghosts {
+impl<Sc: BlockScalar> Window<'_, Sc> {
+    pub fn ghosts(self, w: &Workspace<HostMemory, Sc>) -> Ghosts {
         Ghosts::from_stencil(self.mesh, w.mesh, w.start.keys(), |ii, kk| {
-            let q = self.path.map(|row| row[ii].q[kk]);
+            let q = self.path.map(|row| row[ii].q[kk].to_f64());
             [0., 0.5, 1.].map(|t| {
                 super::panels::interpolate(q.map(|v| [v]), 0.5 * (self.half as f64 + t))[0]
             })
@@ -36,15 +38,23 @@ impl Window<'_> {
 
     // the two child clocks sample one parent polynomial. limit in
     // space after interpolation in time, including the transverse faces.
-    fn sample(self, buffer: &Buffer, t: f64) {
+    fn sample(self, buffer: &Buffer<Sc>, t: f64) {
         let z = 0.5 * (self.half as f64 + t);
         for &c in self.footprint {
             let ii = self.mesh.index(c);
             if !self.path[0].contains(ii) {
                 continue;
             }
-            let q = super::panels::interpolate(self.path.map(|row| row[ii].q), z);
-            let b = super::panels::interpolate(self.path.map(|row| row[ii].b), z);
+            let q = super::panels::interpolate(
+                self.path.map(|row| row[ii].q.map(|value| value.to_f64())),
+                z,
+            )
+            .map(Sc::from_f64);
+            let b = super::panels::interpolate(
+                self.path.map(|row| row[ii].b.map(|value| value.to_f64())),
+                z,
+            )
+            .map(Sc::from_f64);
             buffer.set(
                 c,
                 std::array::from_fn(|kk| if kk < 8 { q[kk] } else { b[kk - 8] }),
@@ -53,13 +63,13 @@ impl Window<'_> {
     }
 }
 #[derive(Clone, Copy)]
-pub(super) struct Patch<'a> {
+pub(super) struct Patch<'a, Sc: BlockScalar> {
     pub base: usize,
-    pub parent: Option<Window<'a>>,
+    pub parent: Option<Window<'a, Sc>>,
     pub dt: f64,
-    pub buffers: &'a [Buffer],
+    pub buffers: &'a [Buffer<Sc>],
 }
-impl Patch<'_> {
+impl<Sc: BlockScalar> Patch<'_, Sc> {
     pub fn fill(self, time: f64) {
         if let Some(window) = self.parent {
             let buf = &self.buffers[self.base - 1];
@@ -72,12 +82,12 @@ impl Patch<'_> {
     // interpolate only the levels whose paths will be sampled.
     fn nodes<'a, T: Transfers>(
         self,
-        work: &'a [Workspace],
+        work: &'a [Workspace<HostMemory, Sc>],
         time: f64,
         count: usize,
         team: &mut Team,
-        source: impl Fn(usize, &'a Workspace) -> T,
-    ) -> symbi_xpu::Result<Option<Vec<Nodes>>> {
+        source: impl Fn(usize, &'a Workspace<HostMemory, Sc>) -> T,
+    ) -> symbi_xpu::Result<Option<Vec<Nodes<HostMemory, Sc>>>> {
         let buffers = self.buffers;
         for ll in (self.base..self.buffers.len()).rev() {
             let buf = &buffers[ll];
@@ -133,11 +143,11 @@ impl Patch<'_> {
     // interval and restricts the scratch fields before recovery.
     pub fn predict(
         self,
-        work: &[Workspace],
+        work: &[Workspace<HostMemory, Sc>],
         count: usize,
         ghosts: &Ghosts,
         team: &mut Team,
-    ) -> symbi_xpu::Result<Option<Prediction>> {
+    ) -> symbi_xpu::Result<Option<Prediction<Sc>>> {
         let width = self.buffers.len() - self.base;
         let euler = if self.parent.is_some() || count < width {
             let Some(nodes) = self.nodes(work, 1., width, team, |_, w| w)? else {
@@ -200,16 +210,16 @@ impl Patch<'_> {
     }
 }
 
-pub(super) struct Prediction {
+pub(super) struct Prediction<Sc: BlockScalar> {
     pub first: Vec<History>,
-    pub mid: Vec<Nodes>,
-    pub end: Vec<Nodes>,
+    pub mid: Vec<Nodes<HostMemory, Sc>>,
+    pub end: Vec<Nodes<HostMemory, Sc>>,
 }
 
-pub(super) fn forecast(
-    h: &Tree,
-    work: &mut [Workspace],
-    buffers: &[Buffer],
+pub(super) fn forecast<Sc: BlockScalar>(
+    h: &Tree<Sc>,
+    work: &mut [Workspace<HostMemory, Sc>],
+    buffers: &[Buffer<Sc>],
     dt: f64,
 ) -> Option<()> {
     let scale = |ll: usize| dt / h.levels[ll].state.geom.dx[0];

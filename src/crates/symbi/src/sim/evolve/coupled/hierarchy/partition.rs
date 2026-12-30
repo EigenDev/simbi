@@ -15,10 +15,11 @@ use super::{
 };
 use symbi_algebra::Domain;
 use symbi_sim::decomp::{Partition, unflatten};
+use symbi_sim::distributed_checkpoint::BlockScalar;
 use symbi_sim::substrate_seam::KernelSet;
 
-impl Composite {
-    pub(super) fn bind(tiles: &[Tree]) -> symbi_xpu::Result<Self> {
+impl<Sc: BlockScalar> Composite<Sc> {
+    pub(super) fn bind(tiles: &[Tree<Sc>]) -> symbi_xpu::Result<Self> {
         let depth = tiles.iter().map(|h| h.levels.len()).max().unwrap();
         let layouts = (0..depth)
             .map(|ll| Layout::bind(tiles, ll))
@@ -61,7 +62,7 @@ impl Composite {
         })
     }
 
-    pub(super) fn prime(&self, tiles: &[Tree], team: &mut Team) -> symbi_xpu::Result<()> {
+    pub(super) fn prime(&self, tiles: &[Tree<Sc>], team: &mut Team) -> symbi_xpu::Result<()> {
         for b in &self.buffers {
             b.layout.verify(tiles, team)?;
         }
@@ -84,7 +85,7 @@ impl Composite {
 
     pub(super) fn advance_tiles(
         &mut self,
-        tiles: &mut [Tree],
+        tiles: &mut [Tree<Sc>],
         stop: f64,
         team: &mut Team,
     ) -> symbi_xpu::Result<()> {
@@ -113,7 +114,11 @@ impl Composite {
         }
         Ok(())
     }
-    pub(super) fn refresh_team(&self, tiles: &[Tree], team: &mut Team) -> symbi_xpu::Result<()> {
+    pub(super) fn refresh_team(
+        &self,
+        tiles: &[Tree<Sc>],
+        team: &mut Team,
+    ) -> symbi_xpu::Result<()> {
         for (ll, buf) in self.buffers.iter().enumerate() {
             if ll > 0 {
                 self.buffers[ll - 1].prolong(buf);
@@ -126,8 +131,8 @@ impl Composite {
 }
 
 pub(super) const DEPTH: usize = 3;
-pub(super) fn validate_tile(
-    h: &Tree,
+pub(super) fn validate_tile<Sc: BlockScalar>(
+    h: &Tree<Sc>,
     id: usize,
     partition: &Partition<2>,
 ) -> symbi_xpu::Result<()> {
@@ -156,17 +161,17 @@ pub(super) fn validate_tile(
 /// nested Cartesian CPU RMHD, with periodic tile exchange across
 /// every split axis. tiles follow partition order. each tile supplies its
 /// own seeded fields and the plan owns shared face and corner histories.
-pub struct CoupledTiles<'a> {
-    tiles: &'a mut [Tree],
-    stages: Composite,
+pub struct CoupledTiles<'a, Sc: BlockScalar = f64> {
+    tiles: &'a mut [Tree<Sc>],
+    stages: Composite<Sc>,
 }
 
-impl<'a> CoupledTiles<'a> {
+impl<'a, Sc: BlockScalar> CoupledTiles<'a, Sc> {
     /// split axes use coarse-fine boundaries at both ends of every tile.
     /// the partition joins the outer tiles periodically. a missing history
     /// replays all tiles together at the fine cadence.
     pub fn subcycled_with_fallback(
-        tiles: &'a mut [Tree],
+        tiles: &'a mut [Tree<Sc>],
         partition: &Partition<2>,
     ) -> symbi_xpu::Result<Self> {
         if tiles.len() < 2 || tiles.len() != partition.n_tiles() {
@@ -206,7 +211,7 @@ impl<'a> CoupledTiles<'a> {
         Ok(Self { tiles, stages })
     }
 
-    pub fn states(&self) -> &[Tree] {
+    pub fn states(&self) -> &[Tree<Sc>] {
         self.tiles
     }
     pub fn counts(&self) -> PredictionCounts {

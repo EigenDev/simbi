@@ -103,16 +103,22 @@ impl<Sc: Scalar + OrderedNumeric, Mem: MemoryStorage> Packet<Sc, Mem> {
     }
 }
 
-pub(super) struct Lane<'a, Mem: symbi_xpu::MemorySpace = HostMemory> {
+pub(super) struct Lane<
+    'a,
+    Mem: symbi_xpu::MemorySpace = HostMemory,
+    Sc: Scalar + OrderedNumeric = f64,
+> {
     kernels: &'a [Binding; SampleKernel::ALL.len()],
-    packet: &'a mut Packet<f64, Mem>,
+    packet: &'a mut Packet<Sc, Mem>,
 }
 
-impl<Mem: symbi_xpu::MemorySpace> Lane<'_, Mem> {
+impl<Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric> Lane<'_, Mem, Sc> {
     pub fn speeds(&self, points: &mut [super::fan::Point]) {
         self.packet.waves.speeds(points)
     }
 
+    // the host interpolates quadrature samples in clock precision. field
+    // operators consume and produce the same scalar as the stage fields.
     pub fn evaluate<const N: usize, const M: usize>(
         &mut self,
         op: SampleKernel,
@@ -125,16 +131,19 @@ impl<Mem: symbi_xpu::MemorySpace> Lane<'_, Mem> {
         for block in rows.chunks(LANES) {
             for (ii, row) in block.iter().enumerate() {
                 for (field, &value) in self.packet.columns.iter().zip(row) {
-                    field.set([ii as isize], value);
+                    field.set([ii as isize], Sc::from_f64(value));
                 }
             }
             let parameter = match op {
                 SampleKernel::Reconstruct => super::THETA,
                 _ => super::EOS.gamma,
             };
-            self.packet.launch(binding, block.len(), parameter);
+            self.packet
+                .launch(binding, block.len(), Sc::from_f64(parameter));
             for ii in 0..block.len() {
-                let row = std::array::from_fn(|kk| *self.packet.columns[N + kk].at([ii as isize]));
+                let row = std::array::from_fn(|kk| {
+                    self.packet.columns[N + kk].at([ii as isize]).to_f64()
+                });
                 if !row.iter().all(|x| x.is_finite()) {
                     return None;
                 }
@@ -145,12 +154,15 @@ impl<Mem: symbi_xpu::MemorySpace> Lane<'_, Mem> {
     }
 }
 
-pub(super) struct Packets<Mem: symbi_xpu::MemorySpace = HostMemory> {
+pub(super) struct Packets<
+    Mem: symbi_xpu::MemorySpace = HostMemory,
+    Sc: Scalar + OrderedNumeric = f64,
+> {
     kernels: [Binding; SampleKernel::ALL.len()],
-    scratch: Vec<Mutex<Packet<f64, Mem>>>,
+    scratch: Vec<Mutex<Packet<Sc, Mem>>>,
 }
 
-impl<Mem: symbi_xpu::MemorySpace> Packets<Mem> {
+impl<Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric> Packets<Mem, Sc> {
     pub fn new(count: usize) -> Result<Self> {
         // a device submission stays on the thread holding the selected context.
         let workers = if Mem::IS_DEVICE_ACCESSIBLE {
@@ -173,8 +185,8 @@ impl<Mem: symbi_xpu::MemorySpace> Packets<Mem> {
         op: SampleKernel,
         state: &mut State,
         mut sites: impl Iterator<Item = Key>,
-        read: impl Fn(&State, Key) -> [f64; INPUT],
-        mut write: impl FnMut(&mut State, Key, [f64; OUTPUT]),
+        read: impl Fn(&State, Key) -> [Sc; INPUT],
+        mut write: impl FnMut(&mut State, Key, [Sc; OUTPUT]),
     ) {
         let binding = &self.kernels[op as usize];
         assert!(op.parameter().is_none());
@@ -192,7 +204,7 @@ impl<Mem: symbi_xpu::MemorySpace> Packets<Mem> {
                     field.set([ii as isize], value);
                 }
             }
-            packet.launch(binding, keys.len(), 0.0);
+            packet.launch(binding, keys.len(), Sc::ZERO);
             for (ii, &key) in keys.iter().enumerate() {
                 let row = std::array::from_fn(|kk| *packet.columns[INPUT + kk].at([ii as isize]));
                 write(state, key, row);
@@ -204,13 +216,13 @@ impl<Mem: symbi_xpu::MemorySpace> Packets<Mem> {
         &self,
         count: usize,
         site: impl Fn(usize) -> usize + Sync,
-        solve: impl Fn(&mut Lane<'_, Mem>, &[usize]) -> Option<Vec<Option<Trace<N>>>> + Sync,
+        solve: impl Fn(&mut Lane<'_, Mem, Sc>, &[usize]) -> Option<Vec<Option<Trace<N>>>> + Sync,
     ) -> Option<Vec<Option<Trace<N>>>> {
         if count == 0 {
             return Some(Vec::new());
         }
         let width = count.div_ceil(self.scratch.len());
-        let integrate = |(ii, scratch): (usize, &Mutex<Packet<f64, Mem>>)| {
+        let integrate = |(ii, scratch): (usize, &Mutex<Packet<Sc, Mem>>)| {
             let mut packet = scratch.lock().unwrap();
             let mut lane = Lane {
                 kernels: &self.kernels,

@@ -327,7 +327,7 @@ where
 }
 
 /// read all components of an integrator dataset at their stored precision.
-pub fn read_step_array(path: &str, name: &str, shape: &[usize]) -> Result<Vec<f64>> {
+pub fn read_step_array<Sc: FieldScalar>(path: &str, name: &str, shape: &[usize]) -> Result<Vec<Sc>> {
     let path = Path::new(path);
     let actual = symbi_io::dataset_shape(path, name)?;
     if actual != shape {

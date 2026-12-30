@@ -17,6 +17,7 @@ use symbi_grid::Field;
 use symbi_refinement::refinement::transfer::{
     bcell_from_bface_region, bface_cf_halo_slabs, cf_ghost_slabs,
 };
+use symbi_sim::distributed_checkpoint::BlockScalar;
 use symbi_sim::state::{Boundaries, BoundaryType};
 use symbi_xpu::HostMemory;
 
@@ -43,7 +44,7 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    pub fn bind(tiles: &[Tree], ll: usize) -> symbi_xpu::Result<Self> {
+    pub fn bind<Sc: BlockScalar>(tiles: &[Tree<Sc>], ll: usize) -> symbi_xpu::Result<Self> {
         let active: Vec<_> = (0..tiles.len())
             .filter(|&ii| tiles[ii].levels.len() > ll)
             .collect();
@@ -183,7 +184,11 @@ impl Layout {
         self.owner(self.mesh.cell(ii)) != usize::MAX
     }
 
-    pub fn local<'a>(&self, tiles: &'a [Tree], site: Cell) -> Option<(&'a Store, Cell)> {
+    pub fn local<'a, Sc: BlockScalar>(
+        &self,
+        tiles: &'a [Tree<Sc>],
+        site: Cell,
+    ) -> Option<(&'a Store<HostMemory, Sc>, Cell)> {
         let ii = self.owner(site);
         (ii != usize::MAX).then(|| self.address(tiles, ii, site))
     }
@@ -208,7 +213,12 @@ impl Layout {
         self.owners[y * (self.divisions[0].len() - 1) + x]
     }
 
-    fn address<'a>(&self, tiles: &'a [Tree], ii: usize, c: Cell) -> (&'a Store, Cell) {
+    fn address<'a, Sc: BlockScalar>(
+        &self,
+        tiles: &'a [Tree<Sc>],
+        ii: usize,
+        c: Cell,
+    ) -> (&'a Store<HostMemory, Sc>, Cell) {
         let offset = self.offsets[ii];
         (
             &tiles[ii].levels[self.level].state,
@@ -216,18 +226,22 @@ impl Layout {
         )
     }
 
-    pub fn at<'a>(&self, tiles: &'a [Tree], c: Cell) -> (&'a Store, Cell) {
+    pub fn at<'a, Sc: BlockScalar>(
+        &self,
+        tiles: &'a [Tree<Sc>],
+        c: Cell,
+    ) -> (&'a Store<HostMemory, Sc>, Cell) {
         self.address(tiles, self.owner(c), c)
     }
 
     // each coincident site touches at most four tiles. a cell in each
     // adjacent quadrant identifies the copies, including at a T junction.
-    pub fn visit<const N: usize>(
+    pub fn visit<const N: usize, Sc: BlockScalar>(
         &self,
-        tiles: &[Tree],
+        tiles: &[Tree<Sc>],
         site: Cell,
         adjacent: [Cell; N],
-        mut write: impl FnMut(&Store, Cell),
+        mut write: impl FnMut(&Store<HostMemory, Sc>, Cell),
     ) {
         let ids = adjacent.map(|c| self.owner(c));
         for (jj, &ii) in ids.iter().enumerate() {
@@ -240,7 +254,11 @@ impl Layout {
 
     // normal components have two owners in storage. verify both copies
     // before restriction replaces a covered face with its finer mean.
-    pub fn verify(&self, tiles: &[Tree], team: &mut Team) -> symbi_xpu::Result<()> {
+    pub fn verify<Sc: BlockScalar>(
+        &self,
+        tiles: &[Tree<Sc>],
+        team: &mut Team,
+    ) -> symbi_xpu::Result<()> {
         let other = team.rows(
             self.cuts.len(),
             &self.direct(self.cuts.len(), |kk| {
@@ -333,9 +351,9 @@ impl Layout {
 
     // restriction publishes its boundary face to the adjoining coarse cell,
     // including a tile whose own hierarchy ends at this level.
-    pub fn restrict_faces(
+    pub fn restrict_faces<Sc: BlockScalar>(
         &self,
-        tiles: &[Tree],
+        tiles: &[Tree<Sc>],
         initial: bool,
         team: &mut Team,
     ) -> symbi_xpu::Result<()> {
@@ -401,7 +419,7 @@ impl Layout {
     }
 }
 
-fn primitives(s: &Store) -> [&Field<f64, 2, HostMemory>; 8] {
+fn primitives<Sc: BlockScalar>(s: &Store<HostMemory, Sc>) -> [&Field<Sc, 2, HostMemory>; 8] {
     let p = &s.fields.prim;
     let m = s.fields.mhd.as_ref().unwrap();
     [
@@ -416,7 +434,7 @@ fn primitives(s: &Store) -> [&Field<f64, 2, HostMemory>; 8] {
     ]
 }
 
-impl Buffer {
+impl<Sc: BlockScalar> Buffer<Sc> {
     pub fn restricted_faces(&self, team: &mut Team, cov: &Domain<2>) -> symbi_xpu::Result<()> {
         let sites = self.layout.shared(cov);
         let route = self.layout.sharing(cov, &sites);
@@ -430,7 +448,7 @@ impl Buffer {
         Ok(())
     }
 
-    pub fn gather(&self, tiles: &[Tree], footprint: &[Cell]) {
+    pub fn gather(&self, tiles: &[Tree<Sc>], footprint: &[Cell]) {
         for &c in footprint {
             let (s, index) = self.layout.at(tiles, c);
             let block = self.at(c).0;
@@ -446,16 +464,16 @@ impl Buffer {
 
     pub fn exchange(
         &self,
-        tiles: &[Tree],
+        tiles: &[Tree<Sc>],
         team: &mut Team,
         footprint: &[Cell],
     ) -> symbi_xpu::Result<()> {
         if team.distributed() {
             let mesh = self.layout.mesh;
-            let rows = team.rows::<10>(mesh.size, &self.layout.routes.halo, |ii| {
+            let rows = team.rows::<10, Sc>(mesh.size, &self.layout.routes.halo, |ii| {
                 let at = mesh.cell(ii);
                 let (s, c) = self.layout.local(tiles, at)?;
-                let mut row = [0.; 10];
+                let mut row = [Sc::ZERO; 10];
                 if self.layout.cells.contains(at) {
                     row[..8].copy_from_slice(&primitives(s).map(|f| *f.at(c)));
                 }
@@ -488,7 +506,7 @@ impl Buffer {
         Ok(())
     }
 
-    pub fn scatter(&self, tiles: &[Tree]) {
+    pub fn scatter(&self, tiles: &[Tree<Sc>]) {
         let map = &self.layout;
         let boundaries = Boundaries::uniform(BoundaryType::CoarseFine);
         let global = |site| {

@@ -9,6 +9,8 @@
 //   let mesh = Mesh::new(store, embedded);
 // =============================================================================
 use super::Store;
+use symbi_algebra::OrderedNumeric;
+use symbi_carrier::Scalar;
 
 #[derive(Clone, Copy)]
 pub(super) struct Mesh {
@@ -20,7 +22,10 @@ pub(super) struct Mesh {
 }
 
 impl Mesh {
-    pub fn new<Mem: symbi_xpu::MemorySpace>(s: &Store<Mem>, embedded: bool) -> Self {
+    pub fn new<Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric>(
+        s: &Store<Mem, Sc>,
+        embedded: bool,
+    ) -> Self {
         Self::from_domain(&s.geom.interior, embedded)
     }
     pub(super) fn from_domain(domain: &symbi_algebra::Domain<2>, embedded: bool) -> Self {

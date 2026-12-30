@@ -33,6 +33,8 @@ use crate::regimes::substrate_rmhd::RmhdSubstrateKernelSet;
 use crate::sim::state::*;
 use geometry::{Pair, Primitive};
 pub use hierarchy::{CoupledHierarchy, CoupledTiles, CoupledWorker};
+use symbi_algebra::OrderedNumeric;
+use symbi_carrier::Scalar;
 use symbi_geometry::Cartesian;
 use symbi_hydro::{eos::IdealGas, rmhd::Rmhd};
 use symbi_sim::stage::{
@@ -42,20 +44,21 @@ use symbi_sim::stage::{
 use symbi_xpu::{CpuSpace, ExecutionSpace, HostMemory, MemorySpace, XpuError};
 use transfer::Workspace;
 
-type Tree = symbi_refinement::refinement::Hierarchy<
+type Tree<Sc = f64> = symbi_refinement::refinement::Hierarchy<
     Rmhd,
     2,
     3,
     Cartesian,
-    IdealGas<f64>,
+    IdealGas<Sc>,
     CpuSpace,
     HostMemory,
-    Kernels,
+    Kernels<HostMemory, Sc>,
+    Sc,
 >;
-type Sim<S = CpuSpace, Mem = HostMemory> =
-    SimStateGeneric<Rmhd, 2, 3, Cartesian, IdealGas<f64>, S, Mem>;
-type Store<Mem = HostMemory> = FieldStore<2, 3, Mem, f64>;
-type Kernels<Mem = HostMemory> = RmhdSubstrateKernelSet<Mem, f64, 2>;
+type Sim<S = CpuSpace, Mem = HostMemory, Sc = f64> =
+    SimStateGeneric<Rmhd, 2, 3, Cartesian, IdealGas<Sc>, S, Mem, Sc>;
+type Store<Mem = HostMemory, Sc = f64> = FieldStore<2, 3, Mem, Sc>;
+type Kernels<Mem = HostMemory, Sc = f64> = RmhdSubstrateKernelSet<Mem, Sc, 2>;
 const EOS: IdealGas<f64> = IdealGas { gamma: 4. / 3. };
 const THETA: f64 = 1.5;
 
@@ -86,7 +89,7 @@ pub struct PredictionCounts {
     pub retries: u64,
 }
 
-/// the admitted full march uses host f64 fields on a periodic uniform
+/// the admitted full march uses host f32 or f64 fields on a periodic uniform
 /// square with ideal gamma 4/3, PLM theta 1.5, HLLE and contact CT.
 /// sample operators also accept managed buffers. the adaptive panel
 /// schedule and partition exchanges run on the host.
@@ -95,20 +98,28 @@ pub struct PredictionCounts {
 ///
 /// a one-sided fan or invalid predictor sample retains the ordinary RK3
 /// transfers for the whole grid. first-order correction takes priority.
-pub struct CoupledRk3<'a, S: ExecutionSpace = CpuSpace, Mem: MemorySpace = HostMemory> {
-    sim: &'a mut Sim<S, Mem>,
-    kernels: Kernels<Mem>,
-    work: Workspace<Mem>,
+pub struct CoupledRk3<
+    'a,
+    S: ExecutionSpace = CpuSpace,
+    Mem: MemorySpace = HostMemory,
+    Sc: Scalar + OrderedNumeric = f64,
+> {
+    sim: &'a mut Sim<S, Mem, Sc>,
+    kernels: Kernels<Mem, Sc>,
+    work: Workspace<Mem, Sc>,
 }
 
-impl<'a, S: ExecutionSpace, Mem: MemorySpace> CoupledRk3<'a, S, Mem> {
-    pub fn new(sim: &'a mut Sim<S, Mem>) -> symbi_xpu::Result<Self> {
+impl<'a, S: ExecutionSpace, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>
+    CoupledRk3<'a, S, Mem, Sc>
+{
+    pub fn new(sim: &'a mut Sim<S, Mem, Sc>) -> symbi_xpu::Result<Self> {
         if !Mem::IS_HOST_ACCESSIBLE || S::IS_DEVICE != Mem::IS_DEVICE_ACCESSIBLE {
             return Err(refusal(
                 "the predictor requires matching execution and host-accessible field storage",
             ));
         }
-        if sim.timestepping != Timestepping::Rk3 || sim.physics.eos.gamma != EOS.gamma {
+        if sim.timestepping != Timestepping::Rk3 || sim.physics.eos.gamma != Sc::from_f64(EOS.gamma)
+        {
             return Err(refusal("requires RK3 and ideal gamma 4/3"));
         }
         let [n, m] = sim.geom.interior.shape();
@@ -134,12 +145,17 @@ impl<'a, S: ExecutionSpace, Mem: MemorySpace> CoupledRk3<'a, S, Mem> {
             ));
         }
         validate_gas(sim)?;
-        let kernels = Kernels::new(EOS.gamma, sim.cfl, THETA, &sim.geom.allocated)
-            .with_solver(Solver::Hlle)
-            .map_err(|e| refusal(&e.to_string()))?
-            .ct_method(CtMethod::Contact)
-            .with_poynting_energy_flux()
-            .map_err(|e| refusal(&e))?;
+        let kernels = Kernels::new(
+            sim.physics.eos.gamma.to_f64(),
+            sim.cfl,
+            THETA,
+            &sim.geom.allocated,
+        )
+        .with_solver(Solver::Hlle)
+        .map_err(|e| refusal(&e.to_string()))?
+        .ct_method(CtMethod::Contact)
+        .with_poynting_energy_flux()
+        .map_err(|e| refusal(&e))?;
         kernels.validate_grid(sim, false)?;
         let mesh = mesh::Mesh::new(sim, false);
         Ok(Self {
@@ -148,7 +164,7 @@ impl<'a, S: ExecutionSpace, Mem: MemorySpace> CoupledRk3<'a, S, Mem> {
             work: Workspace::new(mesh)?,
         })
     }
-    pub fn state(&self) -> &Sim<S, Mem> {
+    pub fn state(&self) -> &Sim<S, Mem, Sc> {
         self.sim
     }
     pub fn counts(&self) -> PredictionCounts {
@@ -175,8 +191,10 @@ impl<'a, S: ExecutionSpace, Mem: MemorySpace> CoupledRk3<'a, S, Mem> {
     }
 }
 
-impl<Mem: MemorySpace> super::Stages<2, 3, Mem, Kernels<Mem>, f64> for Workspace<Mem> {
-    fn run(&mut self, s: &Store<Mem>, k: &Kernels<Mem>, args: StageArgs) -> StageOutcome {
+impl<Mem: MemorySpace, Sc: Scalar + OrderedNumeric> super::Stages<2, 3, Mem, Kernels<Mem, Sc>, Sc>
+    for Workspace<Mem, Sc>
+{
+    fn run(&mut self, s: &Store<Mem, Sc>, k: &Kernels<Mem, Sc>, args: StageArgs) -> StageOutcome {
         let due = fold_stage_before_update(s, k, args, None, &mut |_| {});
         symbi_exec::engine::device_sync::<Mem>();
         let predicted = self.transfer(s, args);
@@ -194,11 +212,11 @@ impl<Mem: MemorySpace> super::Stages<2, 3, Mem, Kernels<Mem>, f64> for Workspace
     }
 }
 
-impl<Mem: MemorySpace> Workspace<Mem> {
+impl<Mem: MemorySpace, Sc: Scalar + OrderedNumeric> Workspace<Mem, Sc> {
     fn finish(
         &mut self,
-        s: &Store<Mem>,
-        k: &Kernels<Mem>,
+        s: &Store<Mem, Sc>,
+        k: &Kernels<Mem, Sc>,
         args: StageArgs,
         due: symbi_sim::stage::UpdateDue,
         correction: Option<[isize; 2]>,
@@ -218,7 +236,9 @@ impl<Mem: MemorySpace> Workspace<Mem> {
     }
 }
 
-fn validate_gas<S: ExecutionSpace, Mem: MemorySpace>(sim: &Sim<S, Mem>) -> symbi_xpu::Result<()> {
+fn validate_gas<S: ExecutionSpace, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
+    sim: &Sim<S, Mem, Sc>,
+) -> symbi_xpu::Result<()> {
     if sim.has_passive_scalar()
         || sim.has_tracers()
         || sim.has_bodies()

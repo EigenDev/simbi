@@ -22,11 +22,11 @@ use symbi_hydro::{regime::Regime, rmhd::Rmhd};
 // vectors share the order density, thermodynamic slot and three velocities
 // or momenta. the primitive tail is B_x, B_y, B_z. the evolved cell tail
 // is B_z with the two staggered low-face values stored separately.
-pub(super) type Pair = [f64; 2];
-pub(super) type Primitive = [f64; 8];
-pub(super) type Conserved = [f64; 6];
+pub(super) type Pair<Sc = f64> = [Sc; 2];
+pub(super) type Primitive<Sc = f64> = [Sc; 8];
+pub(super) type Conserved<Sc = f64> = [Sc; 6];
 // conserved slots followed by the low faces in x and y.
-pub(super) type Staggered = [f64; 8];
+pub(super) type Staggered<Sc = f64> = [Sc; 8];
 #[cfg(test)]
 pub(super) fn recover([d, e, x, y, z, bz]: Conserved, b: Pair) -> Option<Primitive> {
     let u = MhdCons::new(
