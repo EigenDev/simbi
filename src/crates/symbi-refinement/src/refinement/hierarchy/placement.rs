@@ -58,9 +58,6 @@ where
         // per level, the axes its whole region spans along a root axis that wraps across the tiles;
         // the root's entry is empty
         let mut level_spans: Vec<[bool; NDIM]> = vec![[false; NDIM]];
-        // per interface, the patch's real faces lying on a cut of the coarser level: contributing
-        // register faces of that interface's register
-        let mut contributing: Vec<[[bool; 2]; NDIM]> = Vec::new();
         let mut whole_coverages: Vec<Domain<NDIM>> = Vec::with_capacity(regions.len());
         let root_ng = coarse.geom.ng;
         let mut levels = vec![LevelData {
@@ -79,6 +76,7 @@ where
             bface_old: None,
             attempt_entry: None,
             cut_sides: [[false; 2]; NDIM],
+            real_on_cut: [[false; 2]; NDIM],
             patch_interior: None,
             face_stencil: None,
             prim_stencil: None,
@@ -224,7 +222,6 @@ where
                         });
                     }
                 }
-                contributing.push(real_on_cut);
             } else {
                 // a deeper patch face on a cut of its parent level: the parent cell its reflux
                 // corrects is on the neighbor tile, which receives this face's units across the
@@ -259,7 +256,6 @@ where
                         });
                     }
                 }
-                contributing.push(real_on_cut);
             }
             // fine ghost depth: one above the root's (the prolongation stencil
             // is one order above the evolution reconstruction).
@@ -508,6 +504,7 @@ where
                 bface_old: None,
                 attempt_entry: Some(attempt_entry),
                 cut_sides,
+                real_on_cut,
                 patch_interior: Some(patch_interior),
                 face_stencil: None,
                 prim_stencil: stencil_domain
@@ -574,7 +571,7 @@ where
                 has_dye,
                 oop_components,
             )?;
-            let faces = contributing.get(ll).copied().unwrap_or([[false; 2]; NDIM]);
+            let faces = levels[ll + 1].real_on_cut;
             if faces.iter().flatten().any(|&c| c) {
                 register = register.with_contributing_faces(
                     coverage,
@@ -587,7 +584,6 @@ where
             flux_registers.push(register);
             emf_registers.push(if levels[ll].state.fields.mhd.is_some() {
                 let mut register = EmfRegister::new(coverage, &levels[ll].state.geom.interior)?;
-                let faces = contributing.get(ll).copied().unwrap_or([[false; 2]; NDIM]);
                 if ll == 0 && faces.iter().flatten().any(|&c| c) {
                     register = register.with_contributing_planes(coverage, faces)?;
                 }

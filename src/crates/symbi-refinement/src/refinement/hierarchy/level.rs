@@ -33,7 +33,7 @@ use super::super::transfer::{
     BandSeam, BandSide, FaceMetric, ProlongSweepScratch, band_seam, bcell_from_bface_region,
     bface_cf_halo_slabs, cf_ghost_slabs, clip_to_prolongable, copy_field_region,
     prolong_face_field, prolong_face_field_densitized, prolong_field, prolong_prims_balanced,
-    prolong_prims_swept, prolong_prims_targeted, restrict_bface, restrict_bface_densitized,
+    prolong_prims_swept, prolong_prims_targeted, restrict_face_regions,
     restrict_cell_field, restrict_cons, rewrite_band_seam,
 };
 

@@ -74,6 +74,9 @@ where
     pub fn prolong_cf(&self, level: usize, alpha: f64) {
         let parent = &self.levels[level - 1];
         let fine = &self.levels[level];
+        if !self.priming && fine.face_stencil.is_none() {
+            self.validate_local_faces(level).expect("local face prolongation");
+        }
         let prim_old = parent
             .prim_old
             .as_ref()
@@ -205,10 +208,6 @@ where
             (fine.state.fields.mhd.as_ref(), parent.bface_old.as_ref())
         {
             let pmhd = parent.state.fields.mhd.as_ref().unwrap();
-            // the sides on a cut the patch continues across take their face halo from the
-            // fine level's own exchange: the prolongation's cross slopes would read parent
-            // faces beyond the parent's own cut, which its face lattice never holds
-            let prolonged = Self::prolonged_face_boundaries(fine);
             // the parent faces come from the gathered stencil when the fine level reads one:
             // it holds the faces past the tile's lattice at both time levels. during `prime` the
             // stencil is ungathered and the halo is left to the first substep's prolongation
@@ -218,6 +217,7 @@ where
                 Some(_) => panic!("the parent face stencil is read before the root stages gathered it"),
                 None => (&bface_old[..], &pmhd.bface.b[..]),
             };
+            let prolonged = Self::prolonged_face_boundaries(fine, self.deferred_faces(level));
             // the densitized prolongation stages the parent flux over the faces it reads: the parent's
             // own face lattice, or a gathered stencil's boxes past a tile's lattice with their own metric
             let parent_metric = if fine.face_stencil.is_some() { self.stencil_face_metric(level) } else { self.face_metric(level - 1) };

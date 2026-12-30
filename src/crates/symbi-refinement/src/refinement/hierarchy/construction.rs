@@ -50,6 +50,7 @@ where
                 bface_old: None,
                 attempt_entry: None,
                 cut_sides: [[false; 2]; NDIM],
+                real_on_cut: [[false; 2]; NDIM],
                 patch_interior: None,
                 face_stencil: None,
                 prim_stencil: None,

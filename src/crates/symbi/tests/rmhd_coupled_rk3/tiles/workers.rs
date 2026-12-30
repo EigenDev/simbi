@@ -95,6 +95,32 @@ fn session(rank: usize, count: usize) -> (TcpLink, SessionId) {
     connect(&rv, 65536).unwrap()
 }
 
+fn check_primed_cut(rank: usize, net: &mut Fabric<TcpLink>, dt: f64) {
+    // the lower tile holds the refined patch up to its high y cut.
+    // each rank primes its own seed before the first collective.
+    let (mut tiles, partition) = pieces(Profile::Moving, [vec![], vec![11]]);
+    let mut held = [tiles.remove(rank)];
+    drop(tiles);
+    assert_eq!(held[0].levels.len(), if rank == 0 { 2 } else { 1 });
+    assert_eq!(held[0].transports_registers(), rank == 0);
+    held[0].prime();
+    let mut plan =
+        CoupledWorker::subcycled_with_fallback(&mut held, &[rank], &partition, net, WAIT).unwrap();
+    let mut reference = build(Profile::Moving, 1);
+    let initial = totals(&reference);
+    let mut local = CoupledHierarchy::subcycled_with_fallback(&mut reference).unwrap();
+    let expected = if rank == 0 {
+        [16 * 11, 16 * 12]
+    } else {
+        [16 * 5, 0]
+    };
+    assert_eq!(equal_owned(plan.states(), local.state()), expected);
+    plan.advance_to(dt).unwrap();
+    local.advance_to(dt).unwrap();
+    assert_eq!(equal_owned(plan.states(), local.state()), expected);
+    check_steps(local.state(), initial, dt, 1, 2);
+}
+
 #[test]
 fn collective_intervals() {
     let Ok(rank) = std::env::var(ROLE) else {
@@ -118,6 +144,9 @@ fn collective_intervals() {
         vec![vec![0; 2]; size],
     );
     let dt = END / 16.;
+    if size == 2 {
+        check_primed_cut(rank, &mut net, dt);
+    }
     for case in [Profile::Moving, Profile::Jet, Profile::Constant] {
         let fallback = matches!(case, Profile::Jet);
         let limited = matches!(case, Profile::Constant);

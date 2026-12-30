@@ -71,8 +71,8 @@ pub fn bface_cf_halo_slabs<const D: usize>(
 /// prolong one staggered face field (normal axis `axis`) from the
 /// time-interpolated coarse face lattice into a fine face region: the normal
 /// axis pair-averages the coincident/midpoint coarse faces, transverse axes
-/// interpolate with plm (the coarse face halo is one deep — see
-/// refine_prolong_face_gv).
+/// interpolate with PLM. a transverse halo row reaches two parent
+/// rows beyond the interior and reads the adjoining normal face pair.
 pub fn prolong_face_field<const D: usize, Mem: MemorySpace>(
     axis: usize,
     old: &[symbi_grid::Field<f64, D, Mem>],
@@ -167,22 +167,7 @@ pub fn restrict_bface<const D: usize, Mem: MemorySpace>(
     coarse: &symbi_sim::state::BfaceFields<D, Mem>,
     coverage: &Domain<D>,
 ) {
-    for aa in 0..D {
-        let name = KernelId::RefineRestrictFace {
-            axis: aa as u8,
-            ndim: D as u8,
-        }
-        .name();
-        let face_dom = coverage.extend(aa, 0, 1);
-        dispatch_fields_each::<f64, Mem, D>(
-            name,
-            &face_dom,
-            &[&fine[aa]],
-            &[&coarse[aa]],
-            &[],
-            &[],
-        );
-    }
+    restrict_face_regions(fine, coarse, coverage, None, [[false; 2]; D]);
 }
 
 /// a curved-spacetime level's face metric: sqrt(gamma) at the center of every face of each axis's
@@ -234,14 +219,43 @@ pub fn restrict_bface_densitized<const D: usize, Mem: MemorySpace>(
     coarse_metric: &FaceMetric<D, Mem>,
     coverage: &Domain<D>,
 ) {
-    let product = KernelId::FieldProduct { ndim: D as u8 }.name();
-    for aa in 0..D {
-        let fine_faces = fine[aa].domain().clone();
-        dispatch_fields_each::<f64, Mem, D>(product, &fine_faces, &[&fine_metric.sqrtg[aa], &fine[aa]], &[&fine_metric.scratch[aa]], &[], &[]);
-        let face_dom = coverage.extend(aa, 0, 1);
-        let restrict = KernelId::RefineRestrictFace { axis: aa as u8, ndim: D as u8 }.name();
-        dispatch_fields_each::<f64, Mem, D>(restrict, &face_dom, &[&fine_metric.scratch[aa]], &[&coarse_metric.scratch[aa]], &[], &[]);
-        dispatch_fields_each::<f64, Mem, D>(product, &face_dom, &[&coarse_metric.scratch[aa], &coarse_metric.inv_sqrtg[aa]], &[&coarse[aa]], &[], &[]);
+    restrict_face_regions(fine, coarse, coverage, Some((fine_metric, coarse_metric)), [[false; 2]; D]);
+}
+
+/// average the fine faces onto the parent, reserving shared endpoint
+/// planes for collective restriction during tile-local initialization.
+pub(crate) fn restrict_face_regions<const D: usize, Mem: MemorySpace>(
+    fine: &symbi_sim::state::BfaceFields<D, Mem>,
+    coarse: &symbi_sim::state::BfaceFields<D, Mem>,
+    coverage: &Domain<D>,
+    metrics: Option<(&FaceMetric<D, Mem>, &FaceMetric<D, Mem>)>,
+    deferred: [[bool; 2]; D],
+) {
+    for dd in 0..D {
+        let [low, high] = deferred[dd];
+        let span = &coverage.spaces[dd];
+        let lo = span.lo + isize::from(low);
+        let hi = span.hi + 1 - isize::from(high);
+        if lo == hi {
+            continue;
+        }
+        let faces = coverage.slab(dd, (lo, hi));
+        let kernel = KernelId::RefineRestrictFace { axis: dd as u8, ndim: D as u8 }.name();
+        let restrict = |src, dst| {
+            dispatch_fields_each::<f64, Mem, D>(kernel, &faces, &[src], &[dst], &[], &[]);
+        };
+        if let Some((fm, cm)) = metrics {
+            let product = KernelId::FieldProduct { ndim: D as u8 }.name();
+            dispatch_fields_each::<f64, Mem, D>(
+                product, fine[dd].domain(), &[&fm.sqrtg[dd], &fine[dd]], &[&fm.scratch[dd]], &[], &[],
+            );
+            restrict(&fm.scratch[dd], &cm.scratch[dd]);
+            dispatch_fields_each::<f64, Mem, D>(
+                product, &faces, &[&cm.scratch[dd], &cm.inv_sqrtg[dd]], &[&coarse[dd]], &[], &[],
+            );
+        } else {
+            restrict(&fine[dd], &coarse[dd]);
+        }
     }
 }
 

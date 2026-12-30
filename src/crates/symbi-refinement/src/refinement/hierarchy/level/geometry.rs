@@ -9,7 +9,7 @@
 
 use super::{
     Domain, ExecutionSpace, FaceMetric, Field, Hierarchy, KernelSet, MemorySpace, Metric,
-    Regime, SimStateGeneric, restrict_bface, restrict_bface_densitized,
+    Regime, SimStateGeneric, restrict_face_regions,
 };
 
 impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>
@@ -58,10 +58,8 @@ where
         let fine = &self.levels[level + 1];
         let cov = coarse.coverage.as_ref().unwrap();
         let (cmhd, fmhd) = (coarse.state.fields.mhd.as_ref().unwrap(), fine.state.fields.mhd.as_ref().unwrap());
-        match (self.face_metric(level), self.face_metric(level + 1)) {
-            (Some(cm), Some(fm)) => restrict_bface_densitized(&fmhd.bface, fm, &cmhd.bface, cm, cov),
-            _ => restrict_bface(&fmhd.bface, &cmhd.bface, cov),
-        }
+        let metrics = self.face_metric(level + 1).zip(self.face_metric(level));
+        restrict_face_regions(&fmhd.bface, &cmhd.bface, cov, metrics, self.deferred_faces(level + 1));
     }
 }
 

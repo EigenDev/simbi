@@ -29,6 +29,7 @@ use balanced::{census_positive_field, census_band_decode, census_snapshot};
 pub(crate) use balanced::push_body_slot_scalars;
 
 mod faces;
+pub(crate) use faces::restrict_face_regions;
 pub use faces::{
     bface_cf_halo_slabs, prolong_face_field, face_prolong_reads, face_stencil_boxes,
     restrict_bface, FaceMetric, prolong_face_field_densitized, restrict_bface_densitized,

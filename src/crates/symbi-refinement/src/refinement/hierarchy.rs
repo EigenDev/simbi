@@ -231,6 +231,9 @@ where
     /// patch continues across: the halo beyond it comes from the level's own exchange, so
     /// the prolongation leaves it alone
     pub cut_sides: [[bool; 2]; NDIM],
+    /// the physical patch edges coinciding with a parent tile cut. these
+    /// sides share the parent's normal face with a coarse-only neighbor.
+    real_on_cut: [[bool; 2]; NDIM],
     /// the whole patch this level refines, in its own index space: its interior on a single
     /// hierarchy, and past a cut the cells the neighbor tiles hold. the balanced coarse-fine
     /// transfer anchors each chain on the patch cell nearest the ghost, as the single hierarchy

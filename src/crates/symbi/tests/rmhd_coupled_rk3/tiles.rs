@@ -7,6 +7,7 @@
 // usage:
 //   cargo test -p symbi --test rmhd_coupled_rk3 refined::tiles
 // =============================================================================
+mod prime;
 mod workers;
 use super::*;
 use symbi::sim::decomp::{LocalCopy, Partition, unflatten};

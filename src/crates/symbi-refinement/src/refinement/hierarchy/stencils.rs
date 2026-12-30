@@ -71,22 +71,53 @@ where
         Ok(())
     }
 
-    /// restore every finer level to the root attempt's entry after a rejection, the
-    /// primitives re-derived and the physical ghosts filled as the root's own restore does
-    /// the boundaries whose coarse-fine face halo a fine level prolongs: the sides on a cut
-    /// the patch continues across take their halo from the fine exchange
+    /// a continuing patch exchanges its own fine halos. a patch ending
+    /// on a cut needs the adjacent parent cell's two normal faces for the
+    /// cross slope. a local prime leaves that row and its corners to the
+    /// collective. stencil planning includes it so the gather reaches it.
     pub(super) fn prolonged_face_boundaries(
-        level: &LevelData<R, NDIM, DOF, M, E, S, Mem, K>,
+        fine: &LevelData<R, NDIM, DOF, M, E, S, Mem, K>,
+        deferred: [[bool; 2]; NDIM],
     ) -> Boundaries<NDIM> {
-        let mut prolonged = level.state.boundaries.clone();
-        for ax in 0..NDIM {
+        let mut prolonged = fine.state.boundaries.clone();
+        for dd in 0..NDIM {
             for side in 0..2 {
-                if level.cut_sides[ax][side] {
-                    prolonged.0[ax][side] = BoundaryType::Outflow;
+                if fine.cut_sides[dd][side] || deferred[dd][side] {
+                    prolonged.0[dd][side] = BoundaryType::Outflow;
                 }
             }
         }
         prolonged
+    }
+
+    /// advancing a magnetic interface on a cut needs the neighboring
+    /// parent's faces and a driver that publishes the restricted face.
+    pub(super) fn validate_local_faces(&self, ll: usize) -> symbi_xpu::Result<()> {
+        let level = &self.levels[ll];
+        if level.state.fields.mhd.is_some()
+            && let Some(axis) = level.real_on_cut.iter().position(|side| side[0] || side[1])
+        {
+            return Err(symbi_xpu::XpuError {
+                operation: "refinement",
+                code: -1,
+                detail: format!(
+                    "level {ll}: a magnetic patch ending on a cut of axis {axis} requires a \
+                     collective driver to exchange parent faces"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// both copies of a shared normal face keep the seed until the driver
+    /// can verify them and publish the restriction to both owners.
+    pub(super) fn deferred_faces(&self, level: usize) -> [[bool; 2]; NDIM] {
+        let fine = &self.levels[level];
+        if self.priming && fine.face_stencil.is_none() {
+            fine.real_on_cut
+        } else {
+            [[false; 2]; NDIM]
+        }
     }
 
     /// the parent faces the fine level's coarse-fine face halo reads, per component, in the
@@ -101,7 +132,7 @@ where
         let fine = &self.levels[level];
         face_stencil_boxes(
             &fine.state.geom.interior,
-            &Self::prolonged_face_boundaries(fine),
+            &Self::prolonged_face_boundaries(fine, [[false; 2]; NDIM]),
         )
     }
 

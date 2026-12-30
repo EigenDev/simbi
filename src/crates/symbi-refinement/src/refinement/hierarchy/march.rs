@@ -77,10 +77,11 @@ where
     }
 
     fn validate_grids(&self) -> symbi_xpu::Result<()> {
-        for level in &self.levels {
+        for (ll, level) in self.levels.iter().enumerate() {
             level
                 .kernels
                 .validate_grid(&level.state, self.levels.len() > 1)?;
+            self.validate_local_faces(ll)?;
         }
         Ok(())
     }
@@ -133,7 +134,8 @@ where
     /// at evolve start; a caller that snapshots state at t=0 (the binding's
     /// initial-condition checkpoint) must call it first, so that snapshot carries
     /// recovered primitives and cell-centered B rather than zeroed scratch
-    /// buffers. idempotent.
+    /// buffers. on an isolated tile, shared patch endpoints keep their seed
+    /// and the adjacent face halos await the collective prime. idempotent.
     pub fn prime(&mut self) {
         self.init_levels();
     }
