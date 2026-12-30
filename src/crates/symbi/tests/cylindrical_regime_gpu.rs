@@ -22,7 +22,7 @@ use symbi::sim::state::*;
 use symbi_algebra::Domain;
 use symbi_geometry::{Cylindrical, Metric};
 use symbi_grid::Field;
-use symbi_hydro::eos::{Eos, IdealGas, Isothermal};
+use symbi_hydro::eos::{Eos, EosFor, IdealGas, Isothermal};
 use symbi_hydro::isothermal::IsoNewtonian;
 use symbi_hydro::newtonian::Newtonian;
 use symbi_hydro::regime::Regime;
@@ -111,7 +111,7 @@ fn diff_godunov_cfl<const D: usize, R, E, HKS, DKS>(
 
 // ----- cyl 1D (radial) ------------------------------------------------------------
 
-fn build_cyl_1d<R: Regime<f64, 1>, E: Eos<f64>, S: ExecutionSpace, Mem: MemorySpace>(
+fn build_cyl_1d<R: Regime<f64, 1>, E: EosFor<f64, R::Energy>, S: ExecutionSpace, Mem: MemorySpace>(
     regime: R,
     eos: E,
 ) -> SimStateGeneric<R, 1, 1, Cylindrical, E, S, Mem> {
@@ -167,7 +167,7 @@ fn cyl_1d_all_regimes_gpu_match_cpu() {
 
 // ----- cyl 3D (r,phi,z) -----------------------------------------------------------
 
-fn build_cyl_3d<R: Regime<f64, 3>, E: Eos<f64>, S: ExecutionSpace, Mem: MemorySpace>(
+fn build_cyl_3d<R: Regime<f64, 3>, E: EosFor<f64, R::Energy>, S: ExecutionSpace, Mem: MemorySpace>(
     regime: R,
     eos: E,
 ) -> SimStateGeneric<R, 3, 3, Cylindrical, E, S, Mem> {

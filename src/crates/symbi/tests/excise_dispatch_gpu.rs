@@ -60,16 +60,7 @@ fn build<S: ExecutionSpace, Mem: MemorySpace>(
         let lo = sim.geom.interior.spaces[0].lo;
         let x = sim.geom.x_lo[0] + ((c[0] - lo) as f64 + 0.5) * dx;
         let y = sim.geom.x_lo[1] + ((c[1] - lo) as f64 + 0.5) * dx;
-        let p = init([x, y]);
-        sim.fields.prim.rho.view_mut().set(c, p.rho);
-        sim.fields.prim.vel[0].view_mut().set(c, p.vel[0]);
-        sim.fields.prim.vel[1].view_mut().set(c, p.vel[1]);
-        sim.fields
-            .prim
-            .pre_field()
-            .unwrap()
-            .view_mut()
-            .set(c, p.pre);
+        sim.fields.prim.scatter(c, init([x, y]));
     }
     sim
 }

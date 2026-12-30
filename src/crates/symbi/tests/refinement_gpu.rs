@@ -19,7 +19,7 @@
 
 use std::f64::consts::PI;
 use std::sync::atomic::Ordering;
-use symbi_hydro::quantity::{Density, EnergyDensity, Pressure};
+use symbi_hydro::quantity::{Density, Pressure};
 
 use symbi::regimes::substrate_newton::AdiabaticSubstrateKernelSet;
 use symbi::regimes::substrate_newtonian_mhd::NewtonianMhdSubstrateKernelSet3D;
@@ -32,7 +32,7 @@ use symbi_hydro::mhd_state::MhdPrim;
 use symbi_hydro::newtonian::Newtonian;
 use symbi_hydro::newtonian_mhd::NewtonianMhd;
 use symbi_hydro::regime::Regime;
-use symbi_hydro::state::{Cons, Prim};
+use symbi_hydro::state::Prim;
 use symbi_xpu::cuda::{CudaSpace, UnifiedMemory};
 use symbi_xpu::{CpuSpace, ExecutionSpace, HostMemory, MemorySpace};
 
@@ -84,21 +84,15 @@ fn hydro_hier<S: ExecutionSpace, Mem: MemorySpace + Sync>() -> Hierarchy<
     hier
 }
 
-// set_initial is bounded to f64 sims generically; inline the fill so it works
-// for any (S, Mem).
 fn coarse_set_initial<S: ExecutionSpace, Mem: MemorySpace>(
     sim: &HydroSim<S, Mem>,
     ic: impl Fn([f64; 3]) -> Prim<f64, 3>,
 ) {
-    let cnrg = sim.fields.cons.nrg_field().unwrap();
-    for c in sim.geom.interior.iter() {
-        let p = ic(sim.geom.centroid(c));
-        let cons = sim.physics.regime.to_conserved(&sim.physics.eos, &p);
-        sim.fields.cons.den.view_mut().set(c, cons.den);
-        for k in 0..3 {
-            sim.fields.cons.mom[k].view_mut().set(c, cons.mom[k]);
-        }
-        cnrg.view_mut().set(c, cons.nrg);
+    symbi::regimes::substrate_gpu::device_sync::<Mem>();
+    for cell in sim.geom.interior.iter() {
+        let state = ic(sim.geom.centroid(cell));
+        let cons = sim.physics.regime.to_conserved(&sim.physics.eos, &state);
+        sim.fields.cons.scatter(cell, cons);
     }
 }
 
@@ -134,6 +128,7 @@ fn gpu_two_level_blast_conserves_and_matches_host() {
 
     let m0 = composite_mass(&dev);
     dev.evolve_steps(4).unwrap();
+    symbi::regimes::substrate_gpu::device_sync::<UnifiedMemory>();
     host.evolve_steps(4).unwrap();
 
     // conservation on device (the register kernel path).
@@ -174,6 +169,7 @@ fn fill_ot<S: ExecutionSpace, Mem: MemorySpace>(sim: &MhdSim<S, Mem>) {
     const G: f64 = 5.0 / 3.0;
     const B0: f64 = 1.0;
     const V0: f64 = 0.5;
+    symbi::regimes::substrate_gpu::device_sync::<Mem>();
     let mhd = sim.fields.mhd.as_ref().unwrap();
     let dy = sim.geom.dx[1];
     let dxx = sim.geom.dx[0];
@@ -209,12 +205,9 @@ fn fill_ot<S: ExecutionSpace, Mem: MemorySpace>(sim: &MhdSim<S, Mem>) {
             Tensor::new([-B0 * (2.0 * PI * y).sin(), B0 * (4.0 * PI * x).sin(), 0.0]),
         );
         let cons = sim.physics.regime.to_conserved(&sim.physics.eos, &prim);
-        sim.fields.cons.scatter(
-            c,
-            Cons::adiabatic(Density(cons.den), cons.mom, EnergyDensity(cons.nrg)),
-        );
-        mhd.bcell[0].view_mut().set(c, prim.mag[0]);
-        mhd.bcell[1].view_mut().set(c, prim.mag[1]);
+        sim.fields.cons.scatter(c, *cons.hydro());
+        mhd.bcell[0].view_mut().set(c, prim.mag()[0]);
+        mhd.bcell[1].view_mut().set(c, prim.mag()[1]);
         mhd.bcell[2].view_mut().set(c, 0.0);
     }
 }
@@ -261,6 +254,7 @@ fn gpu_two_level_mhd_preserves_divb() {
     fill_ot(&hier.levels[1].state);
 
     hier.evolve_steps(4).unwrap();
+    symbi::regimes::substrate_gpu::device_sync::<UnifiedMemory>();
 
     for (ll, lvl) in hier.levels.iter().enumerate() {
         let mhd = lvl.state.fields.mhd.as_ref().unwrap();
