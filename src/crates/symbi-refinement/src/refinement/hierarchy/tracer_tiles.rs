@@ -8,55 +8,87 @@
 // =============================================================================
 
 use super::Hierarchy;
+use symbi_algebra::OrderedNumeric;
 use symbi_geometry::Metric;
+use symbi_hydro::Scalar;
 use symbi_hydro::regime::Regime;
 use symbi_sim::substrate_seam::KernelSet;
 use symbi_xpu::{ExecutionSpace, MemorySpace};
 
-pub fn seed_decomposed_hierarchy_tracers<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>(
-    global: &Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>,
-    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub fn seed_decomposed_hierarchy_tracers<
+    R,
+    const NDIM: usize,
+    const DOF: usize,
+    M,
+    E,
+    S,
+    Mem,
+    K,
+    Sc: Scalar + OrderedNumeric,
+>(
+    global: &Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>,
+    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     count: usize,
 ) where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     seed_tiles_from_hierarchy(global, tiles, count, true);
 }
 
 /// `seed_decomposed_hierarchy_tracers` on the tiles one worker holds: every tile's levels take the
 /// population's metadata and the records whose cells the held tiles own, the rest held elsewhere
-pub fn seed_held_hierarchy_tracers<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>(
-    global: &Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>,
-    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub fn seed_held_hierarchy_tracers<
+    R,
+    const NDIM: usize,
+    const DOF: usize,
+    M,
+    E,
+    S,
+    Mem,
+    K,
+    Sc: Scalar + OrderedNumeric,
+>(
+    global: &Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>,
+    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     count: usize,
 ) where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     seed_tiles_from_hierarchy(global, tiles, count, false);
 }
 
-fn seed_tiles_from_hierarchy<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>(
-    global: &Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>,
-    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+fn seed_tiles_from_hierarchy<
+    R,
+    const NDIM: usize,
+    const DOF: usize,
+    M,
+    E,
+    S,
+    Mem,
+    K,
+    Sc: Scalar + OrderedNumeric,
+>(
+    global: &Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>,
+    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     count: usize,
     every_owner_held: bool,
 ) where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     let seeded = global.seed_mass_tracers(count);
     for tile in tiles.iter_mut() {
@@ -109,16 +141,17 @@ pub fn gather_decomposed_hierarchy_tracers<
     S,
     Mem,
     K,
+    Sc: Scalar + OrderedNumeric,
 >(
-    global: &mut Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>,
-    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+    global: &mut Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>,
+    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
 ) where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     for level in 0..global.levels.len() {
         let mut records = Vec::new();

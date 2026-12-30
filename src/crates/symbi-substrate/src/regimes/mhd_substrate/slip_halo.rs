@@ -63,22 +63,29 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace + Sync, Sc: Scalar + Ord
 /// the halo rule of a level cut into tiles or spread over processes: each store regenerates its own
 /// periodic and boundary images, then `cuts` carries the shared faces, the halos and the sums across
 /// the cuts, so every halo a pass reads holds the value the whole level holds there
-pub struct CutHalo<'a, const D: usize, const DOF: usize, Mem: MemorySpace> {
-    pub cuts: &'a dyn symbi_sim::substrate_seam::SlipCuts<D, DOF, Mem>,
+pub struct CutHalo<
+    'a,
+    const D: usize,
+    const DOF: usize,
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric = f64,
+> {
+    pub cuts: &'a dyn symbi_sim::substrate_seam::SlipCuts<D, DOF, Mem, Sc>,
 }
 
-impl<const D: usize, const DOF: usize, Mem> SlipHalo<D, DOF, Mem, f64> for CutHalo<'_, D, DOF, Mem>
+impl<const D: usize, const DOF: usize, Mem, Sc: Scalar + OrderedNumeric> SlipHalo<D, DOF, Mem, Sc>
+    for CutHalo<'_, D, DOF, Mem, Sc>
 where
     Mem: MemorySpace + Sync,
 {
-    fn faces(&self, stores: &[&FieldStore<D, DOF, Mem, f64>]) {
+    fn faces(&self, stores: &[&FieldStore<D, DOF, Mem, Sc>]) {
         for sim in stores {
             extend_bface_periodic(*sim);
         }
         self.cuts.faces(stores);
     }
 
-    fn cells(&self, stores: &[&FieldStore<D, DOF, Mem, f64>], fields: &[&Field<f64, D, Mem>]) {
+    fn cells(&self, stores: &[&FieldStore<D, DOF, Mem, Sc>], fields: &[&Field<Sc, D, Mem>]) {
         for (sim, field) in stores.iter().zip(fields) {
             cell_halo_fill(*sim, field);
         }

@@ -14,9 +14,11 @@ use super::super::transfer::{
 };
 use super::construction::assert_uniform_closure;
 use super::{Hierarchy, fine_subgrid_of_level, level_topology};
+use symbi_algebra::OrderedNumeric;
 use symbi_algebra::{Domain, Space};
 use symbi_geometry::Metric;
 use symbi_grid::Field;
+use symbi_hydro::Scalar;
 use symbi_hydro::regime::Regime;
 use symbi_sim::decomp::{HaloTransport, drain_devices, schedule_of_tiles};
 use symbi_sim::hydro_ops::scan_c2p_errors;
@@ -24,15 +26,15 @@ use symbi_sim::state::FieldStore;
 use symbi_sim::substrate_seam::KernelSet;
 use symbi_xpu::{ExecutionSpace, MemorySpace};
 
-impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>
-    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>
+impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>
+    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     /// seed every fine level's interior from its parent by conservative
     /// prolongation at the hierarchy's `prolong_order` (= interior reconstruction
@@ -61,10 +63,10 @@ where
     /// prolongation a face field requires.
     pub fn seed_fine_from_coarse(&self) -> symbi_xpu::Result<usize>
     where
-        R: Regime<f64, NDIM, Energy = <R as Regime<f64, DOF>>::Energy> + Regime<f64, DOF>,
-        M: Metric<f64, DOF>,
-        <R as Regime<f64, DOF>>::Cons: symbi_hydro::state::SeedableCons<f64, DOF>,
-        <R as Regime<f64, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<f64, DOF>,
+        R: Regime<Sc, NDIM, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF>,
+        M: Metric<Sc, DOF>,
+        <R as Regime<Sc, DOF>>::Cons: symbi_hydro::state::SeedableCons<Sc, DOF>,
+        <R as Regime<Sc, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, DOF>,
     {
         let mut reseeded = 0usize;
         for ll in 1..self.levels.len() {
@@ -78,10 +80,10 @@ where
     /// returns the count of cells re-seeded by parent injection.
     pub fn seed_level_from_parent(&self, ll: usize) -> symbi_xpu::Result<usize>
     where
-        R: Regime<f64, NDIM, Energy = <R as Regime<f64, DOF>>::Energy> + Regime<f64, DOF>,
-        M: Metric<f64, DOF>,
-        <R as Regime<f64, DOF>>::Cons: symbi_hydro::state::SeedableCons<f64, DOF>,
-        <R as Regime<f64, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<f64, DOF>,
+        R: Regime<Sc, NDIM, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF>,
+        M: Metric<Sc, DOF>,
+        <R as Regime<Sc, DOF>>::Cons: symbi_hydro::state::SeedableCons<Sc, DOF>,
+        <R as Regime<Sc, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, DOF>,
     {
         let saved = self.fill_seed_ghosts(ll - 1);
         let reseeded = self.seed_level_from_filled_parent(ll)?;
@@ -95,12 +97,12 @@ where
     /// a periodic axis. a decomposed driver fills before it exchanges the level's cut halos, so
     /// the exchange carries the cells where a face's ghosts meet a cut. returns the conserved
     /// ghosts the level held, which `restore_seed_ghosts` writes back after the seed
-    pub fn fill_seed_ghosts(&self, level: usize) -> SeedGhosts
+    pub fn fill_seed_ghosts(&self, level: usize) -> SeedGhosts<Sc>
     where
-        R: Regime<f64, NDIM, Energy = <R as Regime<f64, DOF>>::Energy> + Regime<f64, DOF>,
-        M: Metric<f64, DOF>,
-        <R as Regime<f64, DOF>>::Cons: symbi_hydro::state::SeedableCons<f64, DOF>,
-        <R as Regime<f64, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<f64, DOF>,
+        R: Regime<Sc, NDIM, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF>,
+        M: Metric<Sc, DOF>,
+        <R as Regime<Sc, DOF>>::Cons: symbi_hydro::state::SeedableCons<Sc, DOF>,
+        <R as Regime<Sc, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, DOF>,
     {
         let parent = &self.levels[level];
         symbi_substrate::regimes::substrate_gpu::device_sync::<Mem>();
@@ -115,7 +117,7 @@ where
 
     /// write back the conserved ghosts `fill_seed_ghosts` saved, so a seed changes no stored state
     /// of the parent level
-    pub fn restore_seed_ghosts(&self, level: usize, saved: SeedGhosts) {
+    pub fn restore_seed_ghosts(&self, level: usize, saved: SeedGhosts<Sc>) {
         symbi_substrate::regimes::substrate_gpu::device_sync::<Mem>();
         restore_conserved_ghosts(&self.levels[level].state, &saved.0);
     }
@@ -134,7 +136,7 @@ where
             // alpha*new. the IC has no second time level, so bind a disjoint zero
             // as `new` (the kernel forbids old/new aliasing) and alpha = 0, which
             // reads `old` only.
-            let zero = Field::<f64, NDIM, Mem>::zeros(&coarse.geom.allocated)?;
+            let zero = Field::<Sc, NDIM, Mem>::zeros(&coarse.geom.allocated)?;
             let (cc, fc) = (&coarse.fields.cons, &fine.fields.cons);
             prolong_field(&cc.den, &zero, &fc.den, &region, order, 0.0);
             for k in 0..DOF {
@@ -187,9 +189,9 @@ where
                 for k in 0..DOF {
                     prolong_field(&cm.bcell[k], &zero, &fm.bcell[k], &region, order, 0.0);
                 }
-                let mut zero_faces: Vec<Field<f64, NDIM, Mem>> = Vec::with_capacity(NDIM);
+                let mut zero_faces: Vec<Field<Sc, NDIM, Mem>> = Vec::with_capacity(NDIM);
                 for dd in 0..NDIM {
-                    zero_faces.push(Field::<f64, NDIM, Mem>::zeros(cm.bface[dd].domain())?);
+                    zero_faces.push(Field::<Sc, NDIM, Mem>::zeros(cm.bface[dd].domain())?);
                 }
                 let metrics = self.face_metric(ll - 1).zip(self.face_metric(ll));
                 for dd in 0..NDIM {
@@ -232,7 +234,7 @@ where
                     .geom
                     .interior
                     .iter()
-                    .filter(|coord| *lvl.state.fields.c2p_error.view().at(*coord) != 0.0)
+                    .filter(|coord| *lvl.state.fields.c2p_error.view().at(*coord) != Sc::ZERO)
                     .collect();
                 for coord in &flagged {
                     let cell = Domain::new(std::array::from_fn(|aa| Space {
@@ -278,14 +280,19 @@ where
 }
 
 /// the conserved ghost cells of a level saved for the seed of the level above it
-pub struct SeedGhosts(Vec<Vec<f64>>);
+pub struct SeedGhosts<Sc = f64>(Vec<Vec<Sc>>);
 
 /// the conserved fields of a store, the dye included
-fn conserved_fields<const NDIM: usize, const DOF: usize, Mem: MemorySpace>(
-    store: &FieldStore<NDIM, DOF, Mem, f64>,
-) -> Vec<&Field<f64, NDIM, Mem>> {
+fn conserved_fields<
+    const NDIM: usize,
+    const DOF: usize,
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+>(
+    store: &FieldStore<NDIM, DOF, Mem, Sc>,
+) -> Vec<&Field<Sc, NDIM, Mem>> {
     let cons = &store.fields.cons;
-    let mut fields: Vec<&Field<f64, NDIM, Mem>> = vec![&cons.den];
+    let mut fields: Vec<&Field<Sc, NDIM, Mem>> = vec![&cons.den];
     fields.extend(cons.mom.iter());
     fields.extend(cons.nrg_field());
     fields.extend(cons.chi_field());
@@ -293,9 +300,14 @@ fn conserved_fields<const NDIM: usize, const DOF: usize, Mem: MemorySpace>(
 }
 
 /// the values of every conserved ghost cell of a store, field by field in allocation order
-fn conserved_ghosts<const NDIM: usize, const DOF: usize, Mem: MemorySpace>(
-    store: &FieldStore<NDIM, DOF, Mem, f64>,
-) -> Vec<Vec<f64>> {
+fn conserved_ghosts<
+    const NDIM: usize,
+    const DOF: usize,
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+>(
+    store: &FieldStore<NDIM, DOF, Mem, Sc>,
+) -> Vec<Vec<Sc>> {
     let interior = &store.geom.interior;
     conserved_fields(store)
         .into_iter()
@@ -313,9 +325,14 @@ fn conserved_ghosts<const NDIM: usize, const DOF: usize, Mem: MemorySpace>(
 }
 
 /// write back the conserved ghost cells `conserved_ghosts` read
-fn restore_conserved_ghosts<const NDIM: usize, const DOF: usize, Mem: MemorySpace>(
-    store: &FieldStore<NDIM, DOF, Mem, f64>,
-    saved: &[Vec<f64>],
+fn restore_conserved_ghosts<
+    const NDIM: usize,
+    const DOF: usize,
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+>(
+    store: &FieldStore<NDIM, DOF, Mem, Sc>,
+    saved: &[Vec<Sc>],
 ) {
     let interior = &store.geom.interior;
     for (f, values) in conserved_fields(store).into_iter().zip(saved) {
@@ -355,22 +372,23 @@ pub fn seed_decomposed_fine_from_coarse<
     Mem,
     K,
     T,
+    Sc: Scalar + OrderedNumeric,
 >(
-    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     counts: [usize; NDIM],
     devices: &[i32],
     transport: &T,
 ) -> symbi_xpu::Result<usize>
 where
-    R: Regime<f64, NDIM, Energy = <R as Regime<f64, DOF>>::Energy> + Regime<f64, DOF> + Copy,
-    M: Metric<f64, NDIM> + Metric<f64, DOF> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF> + Copy,
+    M: Metric<Sc, NDIM> + Metric<Sc, DOF> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
-    T: HaloTransport,
-    <R as Regime<f64, DOF>>::Cons: symbi_hydro::state::SeedableCons<f64, DOF>,
-    <R as Regime<f64, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<f64, DOF>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
+    T: HaloTransport<Sc>,
+    <R as Regime<Sc, DOF>>::Cons: symbi_hydro::state::SeedableCons<Sc, DOF>,
+    <R as Regime<Sc, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, DOF>,
 {
     let depth = tiles.iter().map(|t| t.levels.len()).max().unwrap_or(1);
     let mut reseeded = 0usize;
@@ -387,7 +405,7 @@ where
         debug_assert_eq!(grid.order.len(), parents.len());
         // the parent's ghosts filled before its cut halos cross, so the exchange carries the cells
         // where a face's ghosts meet a cut
-        let saved: Vec<(usize, SeedGhosts)> = grid
+        let saved: Vec<(usize, SeedGhosts<Sc>)> = grid
             .order
             .iter()
             .enumerate()
@@ -402,7 +420,7 @@ where
             .collect();
         drain_devices::<Mem>(&grid.devices);
         {
-            let states: Vec<&FieldStore<NDIM, DOF, Mem, f64>> = grid
+            let states: Vec<&FieldStore<NDIM, DOF, Mem, Sc>> = grid
                 .order
                 .iter()
                 .map(|&i| &*tiles[i].levels[level - 1].state)

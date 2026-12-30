@@ -25,8 +25,8 @@ use symbi_sim::worker::{
 };
 use symbi_xpu::{ExecutionSpace, MemorySpace, with_device};
 
-pub(super) fn prime<R, const D: usize, const DOF: usize, M, E, S, Mem, K, T, L, G>(
-    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub(super) fn prime<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc, T, L, G>(
+    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     held: &Held<'_>,
     plans: &RefinedPlans<'_, D>,
     transport: &T,
@@ -36,22 +36,23 @@ pub(super) fn prime<R, const D: usize, const DOF: usize, M, E, S, Mem, K, T, L, 
     timing: &mut WorkerTiming,
     report: &mut WorkerReport,
     seed_target: &mut Option<
-        &mut dyn FnMut(&Hierarchy<R, D, DOF, M, E, S, Mem, K>) -> Result<(), String>,
+        &mut dyn FnMut(&Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>) -> Result<(), String>,
     >,
     on_seeded: &mut G,
 ) -> Result<(), WorkerError>
 where
-    R: Regime<f64, D, Energy = <R as Regime<f64, DOF>>::Energy> + Regime<f64, DOF> + Copy,
-    M: Metric<f64, D> + Metric<f64, DOF> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF> + Copy,
+    M: Metric<Sc, D> + Metric<Sc, DOF> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<D, DOF, Mem, Sc>,
+    T: HaloTransport<Sc> + HaloTransport,
     L: Link,
-    G: FnMut(&mut Hierarchy<R, D, DOF, M, E, S, Mem, K>) -> Result<(), String>,
-    <R as Regime<f64, DOF>>::Cons: symbi_hydro::state::SeedableCons<f64, DOF>,
-    <R as Regime<f64, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<f64, DOF>,
+    G: FnMut(&mut Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>) -> Result<(), String>,
+    <R as Regime<Sc, DOF>>::Cons: symbi_hydro::state::SeedableCons<Sc, DOF>,
+    <R as Regime<Sc, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, DOF>,
 {
     let depth = 2 + plans.nested.len();
     let root_dev = |k: usize| held.root_devices[held.root_ids[k].0 as usize];
@@ -108,7 +109,7 @@ where
         }
         // a fresh start fills the root's ghosts for the fine seed before its cut halos cross, so
         // the exchange carries the cells where a face's ghosts meet a cut
-        let root_ghosts: Vec<SeedGhosts> = if cfg.restart {
+        let root_ghosts: Vec<SeedGhosts<Sc>> = if cfg.restart {
             Vec::new()
         } else {
             tiles
@@ -187,7 +188,7 @@ where
             // patch's faces beside a cut reads the parent's faces and cell field past it
             for level in 2..depth {
                 // the parent's ghosts filled for the seed before its cut halos cross
-                let parent_ghosts: Vec<(usize, SeedGhosts)> = tiles
+                let parent_ghosts: Vec<(usize, SeedGhosts<Sc>)> = tiles
                     .iter()
                     .enumerate()
                     .filter_map(|(k, h)| {
@@ -425,7 +426,7 @@ where
             .collect();
         let mut audits: Vec<(
             &PlanExchange<'_, D>,
-            &dyn symbi_sim::plan_exchange::TileFields<f64, D, Mem>,
+            &dyn symbi_sim::plan_exchange::TileFields<Sc, D, Mem>,
         )> = vec![(&plans.root, &root_lists), (&plans.fine, &fine_lists)];
         for (i, nested) in plans.nested.iter().enumerate() {
             audits.push((&nested.state, &nested_lists[i]));

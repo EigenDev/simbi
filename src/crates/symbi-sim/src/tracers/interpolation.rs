@@ -138,12 +138,18 @@ pub fn cic_stencil<const D: usize>(
 }
 
 /// start a continuous-tracer receipt from the step-entry cell masses.
-pub fn begin_ito_transport_store<const D: usize, const DOF: usize, M, Mem>(
-    sim: &mut FieldStore<D, DOF, Mem, f64>,
-    geometry: &symbi_geometry::BlockGeometry<M, f64, D>,
+pub fn begin_ito_transport_store<
+    const D: usize,
+    const DOF: usize,
+    M,
+    Mem,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+>(
+    sim: &mut FieldStore<D, DOF, Mem, Sc>,
+    geometry: &symbi_geometry::BlockGeometry<M, Sc, D>,
 ) -> Result<(), String>
 where
-    M: symbi_geometry::Metric<f64, D> + Copy,
+    M: symbi_geometry::Metric<Sc, D> + Copy,
     Mem: MemorySpace,
 {
     let scale = if sim.motion.homologous {
@@ -154,7 +160,10 @@ where
     let mut receipt = ItoTransportReceipt::zeros(&sim.geom.allocated)?;
     receipt.step_scale = scale;
     for coord in sim.geom.interior.iter() {
-        let mass = *sim.fields.cons.den.view().at(coord) * geometry.labframe_volume(coord, scale);
+        let mass = sim.fields.cons.den.view().at(coord).to_f64()
+            * geometry
+                .labframe_volume(coord, Sc::from_f64(scale))
+                .to_f64();
         receipt.source_mass.view_mut().set(coord, mass);
     }
     sim.ito_transport = Some(receipt);
@@ -162,13 +171,19 @@ where
 }
 
 /// fold one hydro stage's signed face masses into the accepted-step receipt.
-pub fn accumulate_ito_transport_stage_store<const D: usize, const DOF: usize, M, Mem>(
-    sim: &mut FieldStore<D, DOF, Mem, f64>,
-    geometry: &symbi_geometry::BlockGeometry<M, f64, D>,
+pub fn accumulate_ito_transport_stage_store<
+    const D: usize,
+    const DOF: usize,
+    M,
+    Mem,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+>(
+    sim: &mut FieldStore<D, DOF, Mem, Sc>,
+    geometry: &symbi_geometry::BlockGeometry<M, Sc, D>,
     ac: f64,
 ) -> Result<(), String>
 where
-    M: symbi_geometry::Metric<f64, D> + Copy,
+    M: symbi_geometry::Metric<Sc, D> + Copy,
     Mem: MemorySpace,
 {
     let receipt = sim
@@ -182,8 +197,10 @@ where
     };
     for dd in 0..D {
         for coord in sim.geom.interior.iter() {
-            let stage_mass = *sim.fields.flux[dd].den.view().at(coord)
-                * geometry.labframe_face_area(coord, dd, scale)
+            let stage_mass = sim.fields.flux[dd].den.view().at(coord).to_f64()
+                * geometry
+                    .labframe_face_area(coord, dd, Sc::from_f64(scale))
+                    .to_f64()
                 * sim.dt;
             let history = *receipt.face_mass[dd].view().at(coord);
             receipt.face_mass[dd].view_mut().set(
@@ -193,8 +210,10 @@ where
             if coord[dd] == sim.geom.interior.spaces[dd].hi - 1 {
                 let mut high = coord;
                 high[dd] += 1;
-                let stage_mass = *sim.fields.flux[dd].den.view().at(high)
-                    * geometry.labframe_face_area(high, dd, scale)
+                let stage_mass = sim.fields.flux[dd].den.view().at(high).to_f64()
+                    * geometry
+                        .labframe_face_area(high, dd, Sc::from_f64(scale))
+                        .to_f64()
                     * sim.dt;
                 let history = *receipt.face_mass[dd].view().at(high);
                 receipt.face_mass[dd].view_mut().set(
@@ -208,12 +227,18 @@ where
 }
 
 /// materialize continuous-tracer moment rates from the accepted-step receipt.
-pub fn materialize_ito_coefficients_store<const D: usize, const DOF: usize, M, Mem>(
-    sim: &mut FieldStore<D, DOF, Mem, f64>,
-    geometry: &symbi_geometry::BlockGeometry<M, f64, D>,
+pub fn materialize_ito_coefficients_store<
+    const D: usize,
+    const DOF: usize,
+    M,
+    Mem,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+>(
+    sim: &mut FieldStore<D, DOF, Mem, Sc>,
+    geometry: &symbi_geometry::BlockGeometry<M, Sc, D>,
 ) -> Result<(), String>
 where
-    M: symbi_geometry::Metric<f64, D> + Copy,
+    M: symbi_geometry::Metric<Sc, D> + Copy,
     Mem: MemorySpace,
 {
     let interior = sim.geom.interior.clone();
@@ -231,7 +256,7 @@ where
             let high_mass = *receipt.face_mass[dd].view().at(high);
             let mass_to_minus = (-low_mass).max(0.0);
             let mass_to_plus = high_mass.max(0.0);
-            let width = geometry.cell_width(coord, dd) * receipt.step_scale;
+            let width = geometry.cell_width(coord, dd).to_f64() * receipt.step_scale;
             let rates = crate::mass_transport::accepted_face_moment_rates(
                 source_mass,
                 mass_to_minus,

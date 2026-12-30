@@ -157,28 +157,28 @@ impl<const D: usize, const DOF: usize, Mem: MemoryStorage, Sc: Scalar + OrderedN
     }
 }
 
-impl<R, const D: usize, const DOF: usize, M, E, S, Mem>
-    SimStateGeneric<R, D, DOF, M, E, S, Mem, f64>
+impl<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc: Scalar + OrderedNumeric>
+    SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>
 where
-    R: Regime<f64, D> + Regime<f64, DOF>,
-    M: Metric<f64, D> + Metric<f64, DOF>,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, DOF>>::Energy>,
+    R: Regime<Sc, D> + Regime<Sc, DOF>,
+    M: Metric<Sc, D> + Metric<Sc, DOF>,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, DOF>>::Energy>,
     S: ExecutionSpace,
     Mem: MemoryStorage,
-    <R as Regime<f64, DOF>>::Cons: symbi_hydro::state::SeedableCons<f64, DOF>,
+    <R as Regime<Sc, DOF>>::Cons: symbi_hydro::state::SeedableCons<Sc, DOF>,
 {
     /// the conserved halo a checkpoint publishes (`FieldStore::prepare_checkpoint_halo_with`
     /// under this state's physics); returns the halo it replaced
-    pub fn prepare_checkpoint_halo(&self) -> Vec<Vec<f64>>
+    pub fn prepare_checkpoint_halo(&self) -> Vec<Vec<Sc>>
     where
-        <R as Regime<f64, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<f64, DOF>,
+        <R as Regime<Sc, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, DOF>,
         Mem: MemorySpace,
     {
         self.store.prepare_checkpoint_halo_with(&self.physics)
     }
 
     /// write back the conserved halo `prepare_checkpoint_halo` replaced
-    pub fn restore_checkpoint_halo(&self, saved: &[Vec<f64>])
+    pub fn restore_checkpoint_halo(&self, saved: &[Vec<Sc>])
     where
         Mem: MemorySpace,
     {
@@ -193,7 +193,7 @@ where
     /// first
     pub fn fill_conserved_ghosts(&self)
     where
-        <R as Regime<f64, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<f64, DOF>,
+        <R as Regime<Sc, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, DOF>,
         Mem: MemorySpace,
     {
         let interior = &self.geom.interior;

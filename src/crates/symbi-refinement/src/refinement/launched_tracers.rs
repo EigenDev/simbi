@@ -52,20 +52,21 @@ fn level_count(held: &Held<'_>, level: usize) -> usize {
 
 impl<const D: usize> LevelAtlas<D> {
     /// every worker's held tile boxes, assembled once per level
-    pub fn agree<R, const DOF: usize, M, E, S, Mem, K, L>(
-        tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+    pub fn agree<R, const DOF: usize, M, E, S, Mem, K, Sc, L>(
+        tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
         held: &Held<'_>,
         depth: usize,
         fabric: &mut Fabric<L>,
         deadline: Duration,
     ) -> Result<Self, FabricError>
     where
-        R: Regime<f64, D> + Copy,
-        M: Metric<f64, D> + Copy + Send + Sync,
-        E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+        Sc: symbi_sim::worker::WorkerScalar,
+        R: Regime<Sc, D> + Copy,
+        M: Metric<Sc, D> + Copy + Send + Sync,
+        E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
         S: ExecutionSpace,
         Mem: MemorySpace + Sync,
-        K: KernelSet<D, DOF, Mem, f64>,
+        K: KernelSet<D, DOF, Mem, Sc>,
         L: Link,
     {
         let root_cells = tiles[0].tracer_root_cells();
@@ -137,8 +138,8 @@ impl<const D: usize> LevelAtlas<D> {
 
 /// level `level`'s records whose owner cell lies on another tile of the level cross to it, over
 /// every worker; a record owned on no tile of the level stays
-fn migrate_level<R, const D: usize, const DOF: usize, M, E, S, Mem, K, L>(
-    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+fn migrate_level<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc, L>(
+    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     held: &Held<'_>,
     atlas: &LevelAtlas<D>,
     level: usize,
@@ -146,12 +147,13 @@ fn migrate_level<R, const D: usize, const DOF: usize, M, E, S, Mem, K, L>(
     deadline: Duration,
 ) -> Result<(), FabricError>
 where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
     L: Link,
 {
     let width = 1 + record_words(D);
@@ -198,8 +200,8 @@ where
 
 /// the ancestry blend of level `level`'s stage `ii` over the level's ids on every worker, keyed as
 /// the single hierarchy keys it over its level store
-fn blend_level<R, const D: usize, const DOF: usize, M, E, S, Mem, K, L>(
-    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+fn blend_level<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc, L>(
+    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     held: &Held<'_>,
     level: usize,
     ii: usize,
@@ -207,12 +209,13 @@ fn blend_level<R, const D: usize, const DOF: usize, M, E, S, Mem, K, L>(
     deadline: Duration,
 ) -> Result<(), FabricError>
 where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
     L: Link,
 {
     let (a0, ac) = tiles[0].levels[0].state.timestepping.stages()[ii];
@@ -255,17 +258,18 @@ where
 }
 
 /// every record a held tile's level cell owns placed at that cell's centre
-fn place_level<R, const D: usize, const DOF: usize, M, E, S, Mem, K>(
-    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+fn place_level<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc>(
+    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     held: &Held<'_>,
     level: usize,
 ) where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
 {
     for (k, tile) in tiles.iter_mut().enumerate() {
         if level_id(held, level, k).is_none() {
@@ -274,7 +278,7 @@ fn place_level<R, const D: usize, const DOF: usize, M, E, S, Mem, K>(
         let Some(tracers) = tile.levels[level].state.tracers.as_ref() else { continue };
         let centers: Vec<Option<[f64; D]>> = {
             let state = &tile.levels[level].state;
-            let geometry = state.geom.block_geometry(state.physics.metric);
+            let geometry = state.geom.block_geometry_at::<Sc, _>(state.physics.metric);
             tracers
                 .owner
                 .iter()
@@ -282,7 +286,7 @@ fn place_level<R, const D: usize, const DOF: usize, M, E, S, Mem, K>(
                     tile.tracer_cell(owner).and_then(|(lev, coord)| {
                         (lev == level).then(|| {
                             let center = geometry.centroid(coord);
-                            std::array::from_fn(|dd| center[dd])
+                            std::array::from_fn(|dd| center[dd].to_f64())
                         })
                     })
                 })
@@ -301,8 +305,8 @@ fn place_level<R, const D: usize, const DOF: usize, M, E, S, Mem, K>(
 /// the level's ids, the returned records cross back, every record sits at its owner cell's centre,
 /// and the stage's interface event follows
 #[allow(clippy::too_many_arguments)]
-pub fn exchange_level_tracers<R, const D: usize, const DOF: usize, M, E, S, Mem, K, L>(
-    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub fn exchange_level_tracers<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc, L>(
+    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     held: &Held<'_>,
     atlas: &LevelAtlas<D>,
     level: usize,
@@ -311,12 +315,13 @@ pub fn exchange_level_tracers<R, const D: usize, const DOF: usize, M, E, S, Mem,
     deadline: Duration,
 ) -> Result<(), FabricError>
 where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
     L: Link,
 {
     migrate_level(tiles, held, atlas, level, fabric, deadline)?;
@@ -335,8 +340,8 @@ where
 /// next id and remainder and keyed by the level's iteration, as the single hierarchy spawns its
 /// own; every worker spawns the same records and keeps those its tiles own, each at its cell's
 /// centre. the next id and the remainder ride every held level
-pub fn spawn_level_injection<R, const D: usize, const DOF: usize, M, E, S, Mem, K, L>(
-    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub fn spawn_level_injection<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc, L>(
+    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     held: &Held<'_>,
     atlas: &LevelAtlas<D>,
     level: usize,
@@ -344,12 +349,13 @@ pub fn spawn_level_injection<R, const D: usize, const DOF: usize, M, E, S, Mem, 
     deadline: Duration,
 ) -> Result<(), FabricError>
 where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
     L: Link,
 {
     let me = fabric.me();
@@ -395,8 +401,8 @@ where
             if let Some((lev, coord)) = tile.tracer_cell(owner) {
                 if lev == level {
                     let state = &tile.levels[level].state;
-                    let center = state.geom.block_geometry(state.physics.metric).centroid(coord);
-                    return std::array::from_fn(|dd| center[dd]);
+                    let center = state.geom.block_geometry_at::<Sc, _>(state.physics.metric).centroid(coord);
+                    return std::array::from_fn(|dd| center[dd].to_f64());
                 }
             }
         }
@@ -435,8 +441,8 @@ where
 
 /// level `level`'s accepted ito coefficients across its cuts at the level's coefficient point
 #[allow(clippy::too_many_arguments)]
-pub fn exchange_level_coefficients<R, const D: usize, const DOF: usize, M, E, S, Mem, K, T, L>(
-    tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub fn exchange_level_coefficients<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc, T, L>(
+    tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     held: &Held<'_>,
     plan: &symbi_sim::plan_exchange::PlanExchange<'_, D>,
     level: usize,
@@ -449,12 +455,13 @@ pub fn exchange_level_coefficients<R, const D: usize, const DOF: usize, M, E, S,
     spent: &mut Duration,
 ) -> Result<(), FabricError>
 where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
     T: symbi_sim::decomp::HaloTransport,
     L: Link,
 {
@@ -472,8 +479,8 @@ where
 /// level `level`'s continuous tracers cross to the tile whose level cell holds their position, over
 /// every worker; a tracer outside the level's tiles stays, as it stays on its level of the single
 /// hierarchy
-pub fn migrate_level_continuous<R, const D: usize, const DOF: usize, M, E, S, Mem, K, L>(
-    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub fn migrate_level_continuous<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc, L>(
+    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     held: &Held<'_>,
     atlas: &LevelAtlas<D>,
     level: usize,
@@ -481,12 +488,13 @@ pub fn migrate_level_continuous<R, const D: usize, const DOF: usize, M, E, S, Me
     deadline: Duration,
 ) -> Result<(), FabricError>
 where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
     L: Link,
 {
     use symbi_sim::worker_tracers::{continuous_words, decode_continuous, encode_continuous};
@@ -541,8 +549,8 @@ where
 /// run's next id, the remainder carried, the draw keyed by the level's iteration, each tracer placed
 /// in its cell on the moved mesh; every worker keeps the tracers its tiles own. the next id and the
 /// remainder ride every held level
-pub fn spawn_level_continuous<R, const D: usize, const DOF: usize, M, E, S, Mem, K, L>(
-    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub fn spawn_level_continuous<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc, L>(
+    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     held: &Held<'_>,
     atlas: &LevelAtlas<D>,
     level: usize,
@@ -550,12 +558,13 @@ pub fn spawn_level_continuous<R, const D: usize, const DOF: usize, M, E, S, Mem,
     deadline: Duration,
 ) -> Result<(), FabricError>
 where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
     L: Link,
 {
     let me = fabric.me();
@@ -603,10 +612,10 @@ where
             if let Some((lev, coord)) = tile.tracer_cell(owner) {
                 if lev == level {
                     let state = &tile.levels[level].state;
-                    let geometry = state.geom.block_geometry(state.physics.metric);
+                    let geometry = state.geom.block_geometry_at::<Sc, _>(state.physics.metric);
                     let (_, scale_end, _, offset_end) = symbi_sim::tracers::continuous_tracer_mesh_step(&state.store, state.dt);
                     let lo: [f64; D] = state.geom.stagger_coord(coord, [symbi_sim::state::Loc::Face; D]);
-                    let width: [f64; D] = std::array::from_fn(|dd| geometry.cell_width(coord, dd));
+                    let width: [f64; D] = std::array::from_fn(|dd| geometry.cell_width(coord, dd).to_f64());
                     return (std::array::from_fn(|dd| scale_end * lo[dd] + offset_end[dd]), width.map(|value| scale_end * value));
                 }
             }
@@ -648,8 +657,8 @@ where
 /// the continuous tracers relocated onto the finest level whose cell holds their position, on the
 /// tile holding that cell, over every worker, once per accepted root step, as the single hierarchy
 /// relocates them over its levels; a tracer outside every level stays where it is
-pub fn relocate_continuous_to_finest<R, const D: usize, const DOF: usize, M, E, S, Mem, K, L>(
-    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub fn relocate_continuous_to_finest<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc, L>(
+    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     held: &Held<'_>,
     atlas: &LevelAtlas<D>,
     depth: usize,
@@ -657,12 +666,13 @@ pub fn relocate_continuous_to_finest<R, const D: usize, const DOF: usize, M, E, 
     deadline: Duration,
 ) -> Result<(), FabricError>
 where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
     L: Link,
 {
     use symbi_sim::worker_tracers::{continuous_words, decode_continuous, encode_continuous};
@@ -675,7 +685,7 @@ where
             Some((level, id, owner))
         })
     };
-    let held_at = |tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>], level: usize, id: usize| {
+    let held_at = |tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>], level: usize, id: usize| {
         (0..tiles.len()).find(|&k| level < tiles[k].levels.len() && level_id(held, level, k).is_some_and(|t| t.0 as usize == id))
     };
     let width = 2 + continuous_words(D);

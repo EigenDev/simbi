@@ -7,6 +7,8 @@
 //   cargo check -p symbi-refinement
 // =============================================================================
 
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 use super::{
     BandSide, ExecutionSpace, Hierarchy, KernelSet, MemorySpace, Metric, RATIO, Regime,
     SLIP_FINE_SUBSTEPS, SlipFailPoint, bcell_from_bface_region, phase_probe, prof,
@@ -14,15 +16,15 @@ use super::{
     wb_band_enabled,
 };
 
-impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>
-    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>
+impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>
+    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
 
     /// the monolithic finer-level subcycle: ratio substeps of level `level+1`, each prolonged from
@@ -151,7 +153,7 @@ where
                     }
                 }
             } else {
-                let geo = l.state.geom.block_geometry(l.state.physics.metric);
+                let geo = l.state.geom.block_geometry_at::<Sc, _>(l.state.physics.metric);
                 self.flux_registers[level].apply(&l.state.fields.cons, &geo);
             }
         });

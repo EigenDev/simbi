@@ -15,16 +15,17 @@ use symbi_hydro::regime::Regime;
 use symbi_sim::substrate_seam::KernelSet;
 use symbi_xpu::{ExecutionSpace, MemorySpace};
 
-impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>
-    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>
+impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc>
+    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>
 where
-    R: Regime<f64, NDIM, Energy = <R as Regime<f64, DOF>>::Energy> + Regime<f64, DOF> + Copy,
-    M: Metric<f64, NDIM> + Metric<f64, DOF> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_hydro::Scalar + symbi_algebra::OrderedNumeric,
+    R: Regime<Sc, NDIM, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF> + Copy,
+    M: Metric<Sc, NDIM> + Metric<Sc, DOF> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
-    <R as Regime<f64, DOF>>::Cons: symbi_hydro::state::SeedableCons<f64, DOF>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
+    <R as Regime<Sc, DOF>>::Cons: symbi_hydro::state::SeedableCons<Sc, DOF>,
 {
     /// the declared target must actually be a steady state of the equations being solved.
     ///
@@ -176,12 +177,13 @@ where
             .iter()
             .copied()
             .filter(|c| {
-                let here = den.at(*c).abs().max(f64::MIN_POSITIVE);
+                let here = den.at(*c).to_f64().abs().max(f64::MIN_POSITIVE);
                 (0..NDIM).all(|ax| {
                     [-1isize, 1].iter().all(|step| {
                         let mut nb = *c;
                         nb[ax] += step;
-                        (den.at(nb) - den.at(*c)).abs() / here < RESOLVED_VARIATION
+                        (den.at(nb).to_f64() - den.at(*c).to_f64()).abs() / here
+                            < RESOLVED_VARIATION
                     })
                 })
             })
@@ -199,7 +201,7 @@ where
                 let view = field.view();
                 inner
                     .iter()
-                    .map(|c| view.at(c).abs())
+                    .map(|c| view.at(c).to_f64().abs())
                     .fold(0.0_f64, f64::max)
             })
             .collect();
@@ -210,7 +212,7 @@ where
             let (cv, fv) = (cf.view(), ff.view());
             let mut ratios = Vec::new();
             for c in &resolved {
-                let numerator = cv.at(*c).abs();
+                let numerator = cv.at(*c).to_f64().abs();
                 // a cell whose own imbalance sits at roundoff reports noise over noise, so the
                 // sample is restricted to cells that are resolved and carrying signal. a cell
                 // whose residual is a millionth of this component's peak is reporting roundoff,
@@ -222,7 +224,7 @@ where
                 let mut child_sum = 0.0;
                 let mut children = 0usize;
                 for_each_child::<NDIM>(*c, RATIO, |fc| {
-                    child_sum += fv.at(fc).abs();
+                    child_sum += fv.at(fc).to_f64().abs();
                     children += 1;
                 });
                 let child_mean = child_sum / children as f64;

@@ -7,6 +7,8 @@
 //   cargo check -p symbi-refinement
 // =============================================================================
 
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 use super::{
     ExecutionSpace, LevelExchange, HaloTransport, Hierarchy, KernelSet, MemorySpace, Metric,
     RATIO, Regime, StencilTime, decomposed_bands, decomposed_level_stage,
@@ -22,8 +24,8 @@ use super::{
 /// ahead of the finer subcycle, the subcycle of the next level with its restriction and reflux
 /// into this one, and the tail after it. the parent plan routes each fine stage's
 /// register contributions across parent cuts. returns whether some tile rejected the step.
-pub(super) fn decomposed_subcycle<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T>(
-    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub(super) fn decomposed_subcycle<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T, Sc: Scalar + OrderedNumeric>(
+    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     parent: usize,
     levels: &[LevelExchange<NDIM>],
     transport: &T,
@@ -31,13 +33,13 @@ pub(super) fn decomposed_subcycle<R, const NDIM: usize, const DOF: usize, M, E, 
     dt: f64,
 ) -> bool
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
+    T: HaloTransport<Sc> + HaloTransport,
 {
     let level = parent + 1;
     let fg = &levels[level];

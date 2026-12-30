@@ -23,21 +23,23 @@ use symbi_sim::worker::{PlanPart, WorkerError, WorkerTiming, exchange_point_plan
 use symbi_xpu::{ExecutionSpace, MemorySpace, with_device};
 
 impl<const D: usize, T: HaloTransport> Exchanges<'_, '_, D, T> {
-    fn slip_rebuild<R, const DOF: usize, M, E, S, Mem, K, L: Link>(
+    fn slip_rebuild<R, const DOF: usize, M, E, S, Mem, K, Sc, L: Link>(
         &self,
-        tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+        tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
         fabric: &mut Fabric<L>,
         timing: &mut WorkerTiming,
         attempt: u16,
         point: ExchangePoint,
     ) -> Result<(), WorkerError>
     where
-        R: Regime<f64, D, Energy = <R as Regime<f64, DOF>>::Energy> + Regime<f64, DOF> + Copy,
-        M: Metric<f64, D> + Metric<f64, DOF> + Copy + Send + Sync,
-        E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+        T: HaloTransport<Sc>,
+        Sc: symbi_sim::worker::WorkerScalar,
+        R: Regime<Sc, D, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF> + Copy,
+        M: Metric<Sc, D> + Metric<Sc, DOF> + Copy + Send + Sync,
+        E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
         S: ExecutionSpace,
         Mem: MemorySpace + Sync,
-        K: KernelSet<D, DOF, Mem, f64>,
+        K: KernelSet<D, DOF, Mem, Sc>,
     {
         let held = self.held;
         let plans = self.plans;
@@ -80,9 +82,9 @@ impl<const D: usize, T: HaloTransport> Exchanges<'_, '_, D, T> {
         }
         Ok(())
     }
-    pub(super) fn slip_drain<R, const DOF: usize, M, E, S, Mem, K, L: Link>(
+    pub(super) fn slip_drain<R, const DOF: usize, M, E, S, Mem, K, Sc, L: Link>(
         &self,
-        tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+        tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
         fabric: &mut Fabric<L>,
         timing: &mut WorkerTiming,
         attempt: u16,
@@ -90,12 +92,14 @@ impl<const D: usize, T: HaloTransport> Exchanges<'_, '_, D, T> {
         half: u8,
     ) -> Result<(), WorkerError>
     where
-        R: Regime<f64, D, Energy = <R as Regime<f64, DOF>>::Energy> + Regime<f64, DOF> + Copy,
-        M: Metric<f64, D> + Metric<f64, DOF> + Copy + Send + Sync,
-        E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+        T: HaloTransport<Sc>,
+        Sc: symbi_sim::worker::WorkerScalar,
+        R: Regime<Sc, D, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF> + Copy,
+        M: Metric<Sc, D> + Metric<Sc, DOF> + Copy + Send + Sync,
+        E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
         S: ExecutionSpace,
         Mem: MemorySpace + Sync,
-        K: KernelSet<D, DOF, Mem, f64>,
+        K: KernelSet<D, DOF, Mem, Sc>,
     {
         let held = self.held;
         let deadline = self.cfg.base.deadline;
@@ -143,9 +147,9 @@ impl<const D: usize, T: HaloTransport> Exchanges<'_, '_, D, T> {
         )?;
         Ok(())
     }
-    pub(super) fn slip_mid<R, const DOF: usize, M, E, S, Mem, K, L: Link>(
+    pub(super) fn slip_mid<R, const DOF: usize, M, E, S, Mem, K, Sc, L: Link>(
         &self,
-        tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+        tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
         fabric: &mut Fabric<L>,
         timing: &mut WorkerTiming,
         attempt: u16,
@@ -153,12 +157,14 @@ impl<const D: usize, T: HaloTransport> Exchanges<'_, '_, D, T> {
         half: u8,
     ) -> Result<bool, WorkerError>
     where
-        R: Regime<f64, D, Energy = <R as Regime<f64, DOF>>::Energy> + Regime<f64, DOF> + Copy,
-        M: Metric<f64, D> + Metric<f64, DOF> + Copy + Send + Sync,
-        E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+        T: HaloTransport<Sc>,
+        Sc: symbi_sim::worker::WorkerScalar,
+        R: Regime<Sc, D, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF> + Copy,
+        M: Metric<Sc, D> + Metric<Sc, DOF> + Copy + Send + Sync,
+        E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
         S: ExecutionSpace,
         Mem: MemorySpace + Sync,
-        K: KernelSet<D, DOF, Mem, f64>,
+        K: KernelSet<D, DOF, Mem, Sc>,
     {
         let held = self.held;
         let plans = self.plans;
@@ -178,7 +184,7 @@ impl<const D: usize, T: HaloTransport> Exchanges<'_, '_, D, T> {
             .collect();
         let books = plan.placement().owner_of(TileId(0)) == fabric.me();
         let converged = {
-            let stores: Vec<&FieldStore<D, DOF, Mem, f64>> = slip_holders
+            let stores: Vec<&FieldStore<D, DOF, Mem, Sc>> = slip_holders
                 .iter()
                 .map(|&k| &*tiles[k].levels[slip_level].state)
                 .collect();
@@ -223,21 +229,23 @@ impl<const D: usize, T: HaloTransport> Exchanges<'_, '_, D, T> {
         }
         Ok(converged)
     }
-    pub(super) fn slip_sync<R, const DOF: usize, M, E, S, Mem, K, L: Link>(
+    pub(super) fn slip_sync<R, const DOF: usize, M, E, S, Mem, K, Sc, L: Link>(
         &self,
-        tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+        tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
         fabric: &mut Fabric<L>,
         timing: &mut WorkerTiming,
         attempt: u16,
         half: u8,
     ) -> Result<(), WorkerError>
     where
-        R: Regime<f64, D, Energy = <R as Regime<f64, DOF>>::Energy> + Regime<f64, DOF> + Copy,
-        M: Metric<f64, D> + Metric<f64, DOF> + Copy + Send + Sync,
-        E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+        T: HaloTransport<Sc>,
+        Sc: symbi_sim::worker::WorkerScalar,
+        R: Regime<Sc, D, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF> + Copy,
+        M: Metric<Sc, D> + Metric<Sc, DOF> + Copy + Send + Sync,
+        E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
         S: ExecutionSpace,
         Mem: MemorySpace + Sync,
-        K: KernelSet<D, DOF, Mem, f64>,
+        K: KernelSet<D, DOF, Mem, Sc>,
     {
         let held = self.held;
         let plans = self.plans;
@@ -249,7 +257,7 @@ impl<const D: usize, T: HaloTransport> Exchanges<'_, '_, D, T> {
             with_device(root_dev(k), || h.sync_all_fine_to_coarse());
         }
         let root = Views::new(tiles, held).root();
-        let coarser: Vec<Vec<Vec<&Field<f64, D, Mem>>>> = (1..slip_level)
+        let coarser: Vec<Vec<Vec<&Field<Sc, D, Mem>>>> = (1..slip_level)
             .map(|level| Views::new(tiles, held).level(level, plan_fields))
             .collect();
         let mut parts = vec![PlanPart {

@@ -98,5 +98,30 @@ fn the_whole_patch_closure_is_the_single_hierarchys_on_every_level() {
     })
     .expect("the whole-patch closure");
     assert_eq!(checked, 2, "the builder visited {checked} levels");
-    assert_eq!(peak, closure_peak_bytes(&levels, 2), "the measured peak departs from the accounting");
+    assert_eq!(peak, closure_peak_bytes::<2, f64>(&levels, 2), "the measured peak departs from the accounting");
+}
+
+#[test]
+fn closure_prolongation_and_memory_accounting_follow_the_field_width() {
+    let dx = 1.0 / N as f64;
+    let levels = whole_levels([N; 2], 3, Boundaries::uniform(BoundaryType::Periodic), [-0.5; 2], [dx; 2], &regions());
+    assert_eq!(levels.len(), 3);
+    let expected_bytes = closure_peak_bytes::<2, f32>(&levels, 2);
+    assert_eq!(2 * expected_bytes, closure_peak_bytes::<2, f64>(&levels, 2));
+    for rule in [ClosureRule::Interior, ClosureRule::Extend] {
+        let root: Field<f32, 2, HostMemory> = Field::zeros(&levels[0].allocated).unwrap();
+        for cell in levels[0].allocated.iter() {
+            root.set(cell, 1.25);
+        }
+        let mut visited = Vec::new();
+        let peak = build_whole_patch_closure(&levels, root, ProlongOrder::Ppm, rule, 2, |level, cs2| {
+            visited.push(level);
+            for cell in levels[level].allocated.iter() {
+                assert_eq!(*cs2.at(cell), 1.25_f32, "level {level} cell {cell:?}");
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(visited, [1, 2]);
+        assert_eq!(peak, expected_bytes);
+    }
 }

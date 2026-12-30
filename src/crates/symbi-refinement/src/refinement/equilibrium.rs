@@ -43,6 +43,8 @@
 // =============================================================================
 
 use symbi_algebra::Domain;
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 use symbi_ir::KernelId;
 use symbi_sim::state::{ConsFieldsGeneric, FieldStore, PrimFieldsGeneric};
 use symbi_substrate::regimes::substrate_kernels::dispatch_fields_each;
@@ -52,46 +54,63 @@ use super::transfer::copy_field;
 
 /// the conserved flux of one level's stationary target, one entry per grid direction, over the
 /// level's allocated domain.
-pub type EquilibriumFlux<const NDIM: usize, const DOF: usize, Mem> =
-    [ConsFieldsGeneric<NDIM, DOF, Mem>; NDIM];
+pub type EquilibriumFlux<const NDIM: usize, const DOF: usize, Mem, Sc = f64> =
+    [ConsFieldsGeneric<NDIM, DOF, Mem, Sc>; NDIM];
 
 /// a level's conserved and primitive gas fields over its allocated domain, ghost bands included.
-pub struct GasState<const NDIM: usize, const DOF: usize, Mem: MemorySpace> {
-    cons: ConsFieldsGeneric<NDIM, DOF, Mem>,
-    prim: PrimFieldsGeneric<NDIM, DOF, Mem>,
+pub struct GasState<
+    const NDIM: usize,
+    const DOF: usize,
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric = f64,
+> {
+    cons: ConsFieldsGeneric<NDIM, DOF, Mem, Sc>,
+    prim: PrimFieldsGeneric<NDIM, DOF, Mem, Sc>,
 }
 
-impl<const NDIM: usize, const DOF: usize, Mem: MemorySpace> GasState<NDIM, DOF, Mem> {
-    pub fn cons(&self) -> &ConsFieldsGeneric<NDIM, DOF, Mem> {
+impl<const NDIM: usize, const DOF: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>
+    GasState<NDIM, DOF, Mem, Sc>
+{
+    pub fn cons(&self) -> &ConsFieldsGeneric<NDIM, DOF, Mem, Sc> {
         &self.cons
     }
     pub fn into_parts(
         self,
     ) -> (
-        ConsFieldsGeneric<NDIM, DOF, Mem>,
-        PrimFieldsGeneric<NDIM, DOF, Mem>,
+        ConsFieldsGeneric<NDIM, DOF, Mem, Sc>,
+        PrimFieldsGeneric<NDIM, DOF, Mem, Sc>,
     ) {
         (self.cons, self.prim)
     }
 }
 
 /// `dst = src` on every conserved component over `domain`.
-pub fn overwrite<const NDIM: usize, const DOF: usize, Mem: MemorySpace>(
-    src: &ConsFieldsGeneric<NDIM, DOF, Mem>,
-    dst: &ConsFieldsGeneric<NDIM, DOF, Mem>,
+pub fn overwrite<
+    const NDIM: usize,
+    const DOF: usize,
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+>(
+    src: &ConsFieldsGeneric<NDIM, DOF, Mem, Sc>,
+    dst: &ConsFieldsGeneric<NDIM, DOF, Mem, Sc>,
     domain: &Domain<NDIM>,
 ) {
     let name = KernelId::FieldCopy { ndim: NDIM as u8 }.name();
     for (s, d) in comps(src).into_iter().zip(comps(dst)) {
-        dispatch_fields_each::<f64, Mem, NDIM>(name, domain, &[s], &[d], &[], &[]);
+        dispatch_fields_each::<Sc, Mem, NDIM>(name, domain, &[s], &[d], &[], &[]);
     }
 }
 
 /// copy out the conserved and primitive state so a level can be driven through a state it does not
 /// own and handed back unchanged.
-pub fn save_gas_state<const NDIM: usize, const DOF: usize, Mem: MemorySpace>(
-    store: &FieldStore<NDIM, DOF, Mem>,
-) -> symbi_xpu::Result<GasState<NDIM, DOF, Mem>> {
+pub fn save_gas_state<
+    const NDIM: usize,
+    const DOF: usize,
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+>(
+    store: &FieldStore<NDIM, DOF, Mem, Sc>,
+) -> symbi_xpu::Result<GasState<NDIM, DOF, Mem, Sc>> {
     let alloc = &store.geom.allocated;
     let cons = ConsFieldsGeneric::zeros_with_energy(alloc, store.fields.cons.has_energy())?;
     let prim =
@@ -102,18 +121,28 @@ pub fn save_gas_state<const NDIM: usize, const DOF: usize, Mem: MemorySpace>(
 }
 
 /// put a saved conserved and primitive state back, component for component.
-pub fn restore_gas_state<const NDIM: usize, const DOF: usize, Mem: MemorySpace>(
-    store: &FieldStore<NDIM, DOF, Mem>,
-    saved: &GasState<NDIM, DOF, Mem>,
+pub fn restore_gas_state<
+    const NDIM: usize,
+    const DOF: usize,
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+>(
+    store: &FieldStore<NDIM, DOF, Mem, Sc>,
+    saved: &GasState<NDIM, DOF, Mem, Sc>,
 ) {
     copy_cons(&saved.cons, &store.fields.cons);
     copy_prim(&saved.prim, &store.fields.prim);
 }
 
 /// copy out the materialized per-direction interface fluxes.
-pub fn snapshot_flux<const NDIM: usize, const DOF: usize, Mem: MemorySpace>(
-    store: &FieldStore<NDIM, DOF, Mem>,
-) -> symbi_xpu::Result<EquilibriumFlux<NDIM, DOF, Mem>> {
+pub fn snapshot_flux<
+    const NDIM: usize,
+    const DOF: usize,
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+>(
+    store: &FieldStore<NDIM, DOF, Mem, Sc>,
+) -> symbi_xpu::Result<EquilibriumFlux<NDIM, DOF, Mem, Sc>> {
     let alloc = &store.geom.allocated;
     let has_energy = store.fields.cons.has_energy();
     let mut captured = Vec::with_capacity(NDIM);
@@ -131,21 +160,26 @@ pub fn snapshot_flux<const NDIM: usize, const DOF: usize, Mem: MemorySpace>(
 ///
 /// `R` is independent of `dt` — a single explicit stage evaluates every flux and every source at
 /// the target and at no other state, so the advanced state is exactly linear in `dt`.
-pub fn imbalance_from_stage<const NDIM: usize, const DOF: usize, Mem: MemorySpace>(
-    target: &ConsFieldsGeneric<NDIM, DOF, Mem>,
-    advanced: &ConsFieldsGeneric<NDIM, DOF, Mem>,
+pub fn imbalance_from_stage<
+    const NDIM: usize,
+    const DOF: usize,
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+>(
+    target: &ConsFieldsGeneric<NDIM, DOF, Mem, Sc>,
+    advanced: &ConsFieldsGeneric<NDIM, DOF, Mem, Sc>,
     domain: &Domain<NDIM>,
     dt: f64,
-) -> symbi_xpu::Result<ConsFieldsGeneric<NDIM, DOF, Mem>> {
+) -> symbi_xpu::Result<ConsFieldsGeneric<NDIM, DOF, Mem, Sc>> {
     let residual = ConsFieldsGeneric::zeros_with_energy(domain, target.has_energy())?;
     for field in comps(&residual) {
-        dispatch_fields_each::<f64, Mem, NDIM>(
+        dispatch_fields_each::<Sc, Mem, NDIM>(
             KernelId::FieldFill { ndim: NDIM as u8 }.name(),
             domain,
             &[],
             &[field],
             &[],
-            &[0.0],
+            &[Sc::ZERO],
         );
     }
     accumulate(target, &residual, domain, 1.0 / dt);
@@ -154,32 +188,49 @@ pub fn imbalance_from_stage<const NDIM: usize, const DOF: usize, Mem: MemorySpac
 }
 
 /// `dst += w * src` on every conserved component over `domain`.
-pub fn accumulate<const NDIM: usize, const DOF: usize, Mem: MemorySpace>(
-    src: &ConsFieldsGeneric<NDIM, DOF, Mem>,
-    dst: &ConsFieldsGeneric<NDIM, DOF, Mem>,
+pub fn accumulate<
+    const NDIM: usize,
+    const DOF: usize,
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+>(
+    src: &ConsFieldsGeneric<NDIM, DOF, Mem, Sc>,
+    dst: &ConsFieldsGeneric<NDIM, DOF, Mem, Sc>,
     domain: &Domain<NDIM>,
     w: f64,
 ) {
     let name = KernelId::FieldAxpyShift { ndim: NDIM as u8 }.name();
     let shift = [0i32; 3];
     for (s, d) in comps(src).into_iter().zip(comps(dst)) {
-        dispatch_fields_each::<f64, Mem, NDIM>(name, domain, &[s], &[d], &shift[..NDIM], &[w]);
+        dispatch_fields_each::<Sc, Mem, NDIM>(
+            name,
+            domain,
+            &[s],
+            &[d],
+            &shift[..NDIM],
+            &[Sc::from_f64(w)],
+        );
     }
 }
 
 /// the conserved components of a residual as a flat list, for a caller that walks them cell by
 /// cell rather than through a kernel. same order as every other component operation here.
-pub fn residual_components<const NDIM: usize, const DOF: usize, Mem: MemorySpace>(
-    residual: &ConsFieldsGeneric<NDIM, DOF, Mem>,
-) -> Vec<&symbi_grid::Field<f64, NDIM, Mem>> {
+pub fn residual_components<
+    const NDIM: usize,
+    const DOF: usize,
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+>(
+    residual: &ConsFieldsGeneric<NDIM, DOF, Mem, Sc>,
+) -> Vec<&symbi_grid::Field<Sc, NDIM, Mem>> {
     comps(residual)
 }
 
 /// the conserved components as a flat list: den, mom[0..DOF], then energy when present. two lists
 /// zip positionally, so both sides of an operation carry the same component order.
-fn comps<const NDIM: usize, const DOF: usize, Mem: MemorySpace>(
-    c: &ConsFieldsGeneric<NDIM, DOF, Mem>,
-) -> Vec<&symbi_grid::Field<f64, NDIM, Mem>> {
+fn comps<const NDIM: usize, const DOF: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
+    c: &ConsFieldsGeneric<NDIM, DOF, Mem, Sc>,
+) -> Vec<&symbi_grid::Field<Sc, NDIM, Mem>> {
     let mut v = Vec::with_capacity(DOF + 2);
     v.push(&c.den);
     for dd in 0..DOF {
@@ -191,18 +242,18 @@ fn comps<const NDIM: usize, const DOF: usize, Mem: MemorySpace>(
     v
 }
 
-fn copy_cons<const NDIM: usize, const DOF: usize, Mem: MemorySpace>(
-    src: &ConsFieldsGeneric<NDIM, DOF, Mem>,
-    dst: &ConsFieldsGeneric<NDIM, DOF, Mem>,
+fn copy_cons<const NDIM: usize, const DOF: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
+    src: &ConsFieldsGeneric<NDIM, DOF, Mem, Sc>,
+    dst: &ConsFieldsGeneric<NDIM, DOF, Mem, Sc>,
 ) {
     for (s, d) in comps(src).into_iter().zip(comps(dst)) {
         copy_field(s, d);
     }
 }
 
-fn copy_prim<const NDIM: usize, const DOF: usize, Mem: MemorySpace>(
-    src: &PrimFieldsGeneric<NDIM, DOF, Mem>,
-    dst: &PrimFieldsGeneric<NDIM, DOF, Mem>,
+fn copy_prim<const NDIM: usize, const DOF: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
+    src: &PrimFieldsGeneric<NDIM, DOF, Mem, Sc>,
+    dst: &PrimFieldsGeneric<NDIM, DOF, Mem, Sc>,
 ) {
     copy_field(&src.rho, &dst.rho);
     for dd in 0..DOF {

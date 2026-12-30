@@ -68,30 +68,31 @@ use tail::{continuous_tail, launched_level_census, refined_body_step};
 /// every accepted step with the count of accepted steps, the time, the tiles and the fabric; a
 /// checkpoint written there (`refined_checkpoint`) holds that state.
 #[allow(clippy::too_many_arguments)]
-pub fn evolve_refined_worker<R, const D: usize, const DOF: usize, M, E, S, Mem, K, T, L, F, G>(
-    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub fn evolve_refined_worker<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc, T, L, F, G>(
+    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     held: &Held<'_>,
     plans: &RefinedPlans<'_, D>,
     transport: &T,
     fabric: &mut Fabric<L>,
     cfg: &RefinedConfig,
-    mut seed_target: Option<&mut dyn FnMut(&Hierarchy<R, D, DOF, M, E, S, Mem, K>) -> Result<(), String>>,
+    mut seed_target: Option<&mut dyn FnMut(&Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>) -> Result<(), String>>,
     mut on_seeded: G,
     mut on_step: F,
 ) -> Result<WorkerReport, WorkerError>
 where
-    R: Regime<f64, D, Energy = <R as Regime<f64, DOF>>::Energy> + Regime<f64, DOF> + Copy,
-    M: Metric<f64, D> + Metric<f64, DOF> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF> + Copy,
+    M: Metric<Sc, D> + Metric<Sc, DOF> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<D, DOF, Mem, Sc>,
+    T: HaloTransport<Sc> + HaloTransport,
     L: Link,
-    F: FnMut(u64, f64, &[Hierarchy<R, D, DOF, M, E, S, Mem, K>], &mut Fabric<L>) -> Result<ControlFlow<()>, WorkerError>,
-    G: FnMut(&mut Hierarchy<R, D, DOF, M, E, S, Mem, K>) -> Result<(), String>,
-    <R as Regime<f64, DOF>>::Cons: symbi_hydro::state::SeedableCons<f64, DOF>,
-    <R as Regime<f64, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<f64, DOF>,
+    F: FnMut(u64, f64, &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>], &mut Fabric<L>) -> Result<ControlFlow<()>, WorkerError>,
+    G: FnMut(&mut Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>) -> Result<(), String>,
+    <R as Regime<Sc, DOF>>::Cons: symbi_hydro::state::SeedableCons<Sc, DOF>,
+    <R as Regime<Sc, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, DOF>,
 {
     let refined = preflight::prepare(tiles, held, plans, fabric, cfg)?;
     let n = tiles.len();
@@ -141,7 +142,7 @@ where
         Err(e) => return Err(fail(fabric, e)),
     }
 
-    let candidates = |tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>], iter| {
+    let candidates = |tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>], iter| {
         // every held tile's levels in root units, tile by tile, each candidate named by its tile
         // and level
         let mut origin: Vec<(usize, usize)> = Vec::new();
@@ -160,7 +161,7 @@ where
         };
         (candidates, max_dt, site)
     };
-    let advance = |tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+    let advance = |tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
                    fabric: &mut Fabric<L>,
                    timing: &mut WorkerTiming,
                    report: &mut WorkerReport,

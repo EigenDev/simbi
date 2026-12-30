@@ -7,6 +7,8 @@
 //   cargo check -p symbi-refinement
 // =============================================================================
 
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 use super::{
     ExecutionSpace, LevelExchange, HaloTransport, Hierarchy, HierarchyRetrySidecars,
     KernelSet, MemorySpace, Metric, Regime, RootAttempt, StencilTime, advance_clock,
@@ -22,17 +24,17 @@ use super::{
 /// retry state, the root stages advance in lockstep with a halo exchange between each, the fine
 /// subcycle runs with its own exchanges, and a rejection anywhere rolls every tile back to the
 /// same entry state, its halos exchanged again, before the transaction replays it
-struct TiledRootAttempt<'a, R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T>
+struct TiledRootAttempt<'a, R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T, Sc: Scalar + OrderedNumeric>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
+    T: HaloTransport<Sc> + HaloTransport,
 {
-    tiles: &'a mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+    tiles: &'a mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     levels: &'a [LevelExchange<NDIM>],
     transport: &'a T,
     nstages: usize,
@@ -40,15 +42,15 @@ where
     sidecars: Option<Vec<HierarchyRetrySidecars<NDIM>>>,
 }
 
-impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T> TiledRootAttempt<'_, R, NDIM, DOF, M, E, S, Mem, K, T>
+impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T, Sc: Scalar + OrderedNumeric> TiledRootAttempt<'_, R, NDIM, DOF, M, E, S, Mem, K, T, Sc>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
+    T: HaloTransport<Sc> + HaloTransport,
 {
     /// the collective root step: the root stages across the cuts, the root tail, the refined
     /// levels subcycled across their tiles with their restriction and reflux, and the root clock.
@@ -296,15 +298,15 @@ where
     }
 }
 
-impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T> RootAttempt for TiledRootAttempt<'_, R, NDIM, DOF, M, E, S, Mem, K, T>
+impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T, Sc: Scalar + OrderedNumeric> RootAttempt for TiledRootAttempt<'_, R, NDIM, DOF, M, E, S, Mem, K, T, Sc>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
+    T: HaloTransport<Sc> + HaloTransport,
 {
     type Error = std::convert::Infallible;
 
@@ -390,8 +392,8 @@ where
 /// the shared step transaction: the accepted timestep the tiles advanced by, or none when the
 /// step halted on its entry state, the halt recorded on the first tile
 #[allow(clippy::too_many_arguments)]
-pub(super) fn decomposed_root_attempt<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T>(
-    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub(super) fn decomposed_root_attempt<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T, Sc: Scalar + OrderedNumeric>(
+    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     levels: &[LevelExchange<NDIM>],
     transport: &T,
     nstages: usize,
@@ -399,13 +401,13 @@ pub(super) fn decomposed_root_attempt<R, const NDIM: usize, const DOF: usize, M,
     t: f64,
 ) -> Option<f64>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
+    T: HaloTransport<Sc> + HaloTransport,
 {
     let guard = tiles[0].levels[0].state.retry_guard;
     let mut attempt =

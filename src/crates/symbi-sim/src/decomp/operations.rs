@@ -228,8 +228,8 @@ pub fn refresh_halos<const D: usize, const DOF: usize, M, Sc, K, T>(
 /// tile marks its troubled cells, the flags cross the cuts, and every tile corrects. the stored
 /// clocks and the kernels' freeze counts stand at their entry afterwards. an admissibility redo that rejects the stage on any
 /// tile is an error.
-pub fn probe_stage<const D: usize, const DOF: usize, M, K, T>(
-    tiles: &[&FieldStore<D, DOF, M, f64>],
+pub fn probe_stage<const D: usize, const DOF: usize, M, K, T, Sc: Scalar + OrderedNumeric>(
+    tiles: &[&FieldStore<D, DOF, M, Sc>],
     kernels: &[&K],
     schedule: &Schedule<D>,
     devices: &[i32],
@@ -238,8 +238,8 @@ pub fn probe_stage<const D: usize, const DOF: usize, M, K, T>(
 ) -> Result<(), String>
 where
     M: MemorySpace,
-    K: KernelSet<D, DOF, M, f64>,
-    T: HaloTransport,
+    K: KernelSet<D, DOF, M, Sc>,
+    T: HaloTransport<Sc>,
 {
     let n = tiles.len();
     let args = crate::stage::StageArgs::equilibrium_probe(dt);

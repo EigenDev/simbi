@@ -39,8 +39,8 @@ pub(super) fn vote_retry<L: Link>(
 /// holds at the level (`ids` their tile ids, `devices` the level's devices by tile id); per held
 /// tile, whether a cut ghost received a flag (a clean tile then corrects at the cut)
 #[allow(clippy::too_many_arguments)]
-fn exchange_level_flags<R, const D: usize, const DOF: usize, M, E, S, Mem, K, T, L>(
-    tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+fn exchange_level_flags<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc, T, L>(
+    tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     level: usize,
     mine: &[usize],
     plan: &PlanExchange<'_, D>,
@@ -55,16 +55,17 @@ fn exchange_level_flags<R, const D: usize, const DOF: usize, M, E, S, Mem, K, T,
     timing: &mut WorkerTiming,
 ) -> Result<Vec<bool>, WorkerError>
 where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<D, DOF, Mem, Sc>,
+    T: HaloTransport<Sc> + HaloTransport,
     L: Link,
 {
-    let mut lists: Vec<Vec<&Field<f64, D, Mem>>> =
+    let mut lists: Vec<Vec<&Field<Sc, D, Mem>>> =
         (0..plan.plan().n_tiles()).map(|_| Vec::new()).collect();
     for (r, &k) in mine.iter().enumerate() {
         lists[ids[r].0 as usize] = plan_fields(&tiles[k].levels[level].state);
@@ -104,8 +105,8 @@ where
 /// the troubled marks of one level across the cuts for a single probe stage: one vote for every
 /// tile this worker holds, then the flag exchange when any worker is troubled
 #[allow(clippy::too_many_arguments)]
-pub(super) fn fine_level_trouble<R, const D: usize, const DOF: usize, M, E, S, Mem, K, T, L>(
-    tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub(super) fn fine_level_trouble<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc, T, L>(
+    tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     level: usize,
     refined: &[usize],
     plan: &PlanExchange<'_, D>,
@@ -122,13 +123,14 @@ pub(super) fn fine_level_trouble<R, const D: usize, const DOF: usize, M, E, S, M
     exchanges: &mut u64,
 ) -> Result<Vec<bool>, WorkerError>
 where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<D, DOF, Mem, Sc>,
+    T: HaloTransport<Sc> + HaloTransport,
     L: Link,
 {
     let clock = Instant::now();
@@ -162,19 +164,21 @@ pub(super) struct LaunchedLevelStage<
     S,
     Mem,
     K,
+    Sc,
     T,
     L,
 > where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<D, DOF, Mem, Sc>,
+    T: HaloTransport<Sc> + HaloTransport,
     L: Link,
 {
-    pub(super) tiles: &'a mut [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+    pub(super) tiles: &'a mut [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     pub(super) mine: &'a [usize],
     pub(super) ids: &'a [TileId],
     pub(super) devices: &'a [i32],
@@ -198,17 +202,18 @@ pub(super) struct LaunchedLevelStage<
     pub(super) receipt_starts: Vec<usize>,
 }
 
-impl<R, const D: usize, const DOF: usize, M, E, S, Mem, K, T, L>
+impl<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc, T, L>
     symbi_sim::collective_stage::StageCollective
-    for LaunchedLevelStage<'_, '_, R, D, DOF, M, E, S, Mem, K, T, L>
+    for LaunchedLevelStage<'_, '_, R, D, DOF, M, E, S, Mem, K, Sc, T, L>
 where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<D, DOF, Mem, Sc>,
+    T: HaloTransport<Sc> + HaloTransport,
     L: Link,
 {
     type Error = WorkerError;
@@ -245,7 +250,7 @@ where
             .workspace
             .fofc_flag
             .view_mut()
-            .at_mut(local) = 1.0;
+            .at_mut(local) = Sc::ONE;
         1
     }
 
@@ -318,16 +323,17 @@ where
 /// a register unit crossing a cut is admitted on a uniform cartesian root alone: the
 /// constant-area register kernels are the gated arithmetic; the metric-weighted register
 /// path of a curvilinear chart awaits its own arithmetic and process gates
-pub fn refuse_transported_registers<R, const D: usize, const DOF: usize, M, E, S, Mem, K>(
-    tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub fn refuse_transported_registers<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc>(
+    tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
 ) -> Result<(), WorkerError>
 where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
 {
     if tiles.iter().any(|h| h.transports_registers())
         && !tiles.iter().all(|h| h.root_is_uniform_cartesian())

@@ -8,6 +8,8 @@
 //   hierarchy.evolve(t_final);
 // =============================================================================
 
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 use super::super::transfer::{bcell_from_bface_region, restrict_cell_field};
 use super::{Hierarchy, HierarchyRetrySidecars, RATIO, evolve_tiles};
 use symbi_geometry::Metric;
@@ -28,15 +30,15 @@ fn fatal_cfl_dt(dt_cfl: f64) -> bool {
     dt_cfl.is_nan() || dt_cfl <= 0.0
 }
 
-impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>
-    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>
+impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>
+    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     /// march the hierarchy to t_final: the root's cfl sets dt, advance_level
     /// recurses through the levels, then the root advances its clock and body
@@ -118,7 +120,7 @@ where
         // transaction. the driver owns the watchdog, the step-panic catch, and the
         // observer cadence for every shape.
         let diagnostics =
-            evolve_tiles::<R, NDIM, DOF, M, E, S, Mem, K, symbi_sim::decomp::LocalCopy, _>(
+            evolve_tiles::<R, NDIM, DOF, M, E, S, Mem, K, symbi_sim::decomp::LocalCopy, _, Sc>(
                 std::slice::from_mut(self),
                 None,
                 t_final,
@@ -521,18 +523,18 @@ where
 /// levels in root units, agreed through the shared timestep agreement under the root's user cap
 /// and the time left to `t_final`. each tile keeps its own raw estimate for the next crash report;
 /// a fatal estimate is recorded on the tile that holds it, and the march halts on its last state.
-pub(super) fn agree_tiles_dt<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>(
-    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub(super) fn agree_tiles_dt<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>(
+    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     devices: Option<&[i32]>,
     remaining: f64,
 ) -> Option<f64>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     let raws: Vec<f64> = (0..tiles.len())
         .map(|i| match devices {
@@ -560,32 +562,32 @@ where
 /// the attempts of one hierarchy's root step: every level's retry snapshot when the step can be
 /// rejected, the finer levels' attempt entry, and the host side-cars (tracers, bodies, motion,
 /// clocks, censuses) captured at the first attempt
-struct HierarchyAttempt<'h, R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, F>
+struct HierarchyAttempt<'h, R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, F, Sc: Scalar + OrderedNumeric>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
-    tiles: &'h mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+    tiles: &'h mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     restorable: bool,
     // keep the single hierarchy snapshot inline and allocate only for peer tiles.
     sidecars: Option<(HierarchyRetrySidecars<NDIM>, Vec<HierarchyRetrySidecars<NDIM>>)>,
     local_halos: bool,
-    synchronized: Option<&'h mut dyn FnMut(&mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>], f64, IntervalPass) -> Result<IntervalDecision, F>>,
+    synchronized: Option<&'h mut dyn FnMut(&mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>], f64, IntervalPass) -> Result<IntervalDecision, F>>,
 }
 
-impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, F> RootAttempt
-    for HierarchyAttempt<'_, R, NDIM, DOF, M, E, S, Mem, K, F>
+impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, F, Sc: Scalar + OrderedNumeric> RootAttempt
+    for HierarchyAttempt<'_, R, NDIM, DOF, M, E, S, Mem, K, F, Sc>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     type Error = F;
 

@@ -149,13 +149,13 @@ pub enum RefreshAt {
 /// what a driver supplies under the post-step recipe: where each tile's work runs, how a
 /// per-tile count is combined across every tile the step spans, and how the cut halos are
 /// made current after an operation wrote its interior.
-pub trait StepContext<const D: usize, const DOF: usize, Mem: MemoryStorage> {
+pub trait StepContext<const D: usize, const DOF: usize, Mem: MemoryStorage, Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric = f64> {
     /// run `f` where tile `k` lives
     fn on_tile(&self, k: usize, f: &mut dyn FnMut());
     /// the largest of a per-tile count over every tile the step spans
     fn combine_max(&mut self, local: usize) -> usize;
     /// every tile's cut halo made current from its neighbors' interiors, for the refresh `at`
-    fn refresh_halos(&mut self, stores: &[&FieldStore<D, DOF, Mem, f64>], at: RefreshAt);
+    fn refresh_halos(&mut self, stores: &[&FieldStore<D, DOF, Mem, Sc>], at: RefreshAt);
     /// the exact sums over every tile the step spans from the sums over this context's tiles,
     /// one for one, where this context holds them: the tiles of one process are the whole step,
     /// and a participant of a distributed step that leaves its sums with the one that books the
@@ -169,28 +169,28 @@ pub trait StepContext<const D: usize, const DOF: usize, Mem: MemoryStorage> {
 /// and a halo refresh is the grid's own physical fill, which the next stage runs anyway
 pub struct SingleGridStep;
 
-impl<const D: usize, const DOF: usize, Mem: MemoryStorage> StepContext<D, DOF, Mem> for SingleGridStep {
+impl<const D: usize, const DOF: usize, Mem: MemoryStorage, Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric> StepContext<D, DOF, Mem, Sc> for SingleGridStep {
     fn on_tile(&self, _k: usize, f: &mut dyn FnMut()) {
         f()
     }
     fn combine_max(&mut self, local: usize) -> usize {
         local
     }
-    fn refresh_halos(&mut self, _stores: &[&FieldStore<D, DOF, Mem, f64>], _at: RefreshAt) {}
+    fn refresh_halos(&mut self, _stores: &[&FieldStore<D, DOF, Mem, Sc>], _at: RefreshAt) {}
 }
 
 /// fold the canonical post-step recipe over `stores`, `select` choosing the operators this
 /// fold runs (a refined level runs the viscous transport on its finest levels alone)
-pub fn fold_post_step<const D: usize, const DOF: usize, Mem, K>(
-    stores: &[&FieldStore<D, DOF, Mem, f64>],
+pub fn fold_post_step<const D: usize, const DOF: usize, Mem, K, Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric>(
+    stores: &[&FieldStore<D, DOF, Mem, Sc>],
     kernels: &[&K],
     dt: f64,
-    cx: &mut impl StepContext<D, DOF, Mem>,
+    cx: &mut impl StepContext<D, DOF, Mem, Sc>,
     select: impl Fn(StepOp) -> bool,
 ) -> Result<(), PostStepError>
 where
     Mem: MemoryStorage,
-    K: KernelSet<D, DOF, Mem, f64> + ?Sized,
+    K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
     fold_post_step_with(POST_STEP_PIPELINE, stores, kernels, dt, cx, select)
 }
@@ -206,14 +206,14 @@ where
 /// staggered faces stay with the constrained transport. the sweep count is combined over every
 /// tile the step spans, so a step with no excision region anywhere issues no call, and a tile
 /// without one takes every refresh its neighbors take.
-pub fn fold_stage_excision<const D: usize, const DOF: usize, Mem, K>(
-    stores: &[&FieldStore<D, DOF, Mem, f64>],
+pub fn fold_stage_excision<const D: usize, const DOF: usize, Mem, K, Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric>(
+    stores: &[&FieldStore<D, DOF, Mem, Sc>],
     kernels: &[&K],
-    cx: &mut impl StepContext<D, DOF, Mem>,
+    cx: &mut impl StepContext<D, DOF, Mem, Sc>,
 ) -> Result<(), PostStepError>
 where
     Mem: MemoryStorage,
-    K: KernelSet<D, DOF, Mem, f64> + ?Sized,
+    K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
     let local = (0..stores.len()).map(|k| kernels[k].excise_pass_count(stores[k])).max().unwrap_or(0);
     if cx.combine_max(local) == 0 {
@@ -231,17 +231,17 @@ where
 /// the conserved state and fills its physical ghosts, then refreshes the cut halos through
 /// the context, in that order, so the halos the tiles exchange are the recovered primitives.
 /// a recovery that leaves an interior cell unrecoverable ends the fold with the cell named.
-pub fn fold_post_step_with<const D: usize, const DOF: usize, Mem, K>(
+pub fn fold_post_step_with<const D: usize, const DOF: usize, Mem, K, Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric>(
     table: &[StepPhase],
-    stores: &[&FieldStore<D, DOF, Mem, f64>],
+    stores: &[&FieldStore<D, DOF, Mem, Sc>],
     kernels: &[&K],
     dt: f64,
-    cx: &mut impl StepContext<D, DOF, Mem>,
+    cx: &mut impl StepContext<D, DOF, Mem, Sc>,
     select: impl Fn(StepOp) -> bool,
 ) -> Result<(), PostStepError>
 where
     Mem: MemoryStorage,
-    K: KernelSet<D, DOF, Mem, f64> + ?Sized,
+    K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
     let n = stores.len();
     for phase in table {
@@ -344,14 +344,14 @@ where
 
 /// the exact volume sums of total energy, kinetic energy and angular momentum over this context's
 /// tiles, merged, where every kernel set keeps them
-fn local_partition_sums<const D: usize, const DOF: usize, Mem, K>(
-    stores: &[&FieldStore<D, DOF, Mem, f64>],
+fn local_partition_sums<const D: usize, const DOF: usize, Mem, K, Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric>(
+    stores: &[&FieldStore<D, DOF, Mem, Sc>],
     kernels: &[&K],
-    cx: &mut impl StepContext<D, DOF, Mem>,
+    cx: &mut impl StepContext<D, DOF, Mem, Sc>,
 ) -> Option<crate::substrate_seam::EnergyPartitionSums>
 where
     Mem: MemoryStorage,
-    K: KernelSet<D, DOF, Mem, f64> + ?Sized,
+    K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
     let mut merged: Option<crate::substrate_seam::EnergyPartitionSums> = None;
     for k in 0..stores.len() {
@@ -375,10 +375,10 @@ fn partition_of(whole: &[symbi_algebra::ExactSum]) -> crate::substrate_seam::Ene
 /// through the continued domain faces of this context's tiles, merged, where the kernel sets keep
 /// them. every kernel set that keeps them holds them after each application, so every
 /// participant of a step holds them or none does
-fn local_wall_rate_sums<const D: usize, const DOF: usize, Mem, K>(kernels: &[&K]) -> Option<(symbi_algebra::ExactSum, symbi_algebra::ExactSum)>
+fn local_wall_rate_sums<const D: usize, const DOF: usize, Mem, K, Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric>(kernels: &[&K]) -> Option<(symbi_algebra::ExactSum, symbi_algebra::ExactSum)>
 where
     Mem: MemoryStorage,
-    K: KernelSet<D, DOF, Mem, f64> + ?Sized,
+    K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
     let mut merged: Option<(symbi_algebra::ExactSum, symbi_algebra::ExactSum)> = None;
     for kernel in kernels {

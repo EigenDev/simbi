@@ -7,21 +7,23 @@
 //   cargo check -p symbi-refinement
 // =============================================================================
 
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 use super::{
     BandSeam, BandSide, BoundaryType, Domain, ExecutionSpace, Field, Hierarchy, KernelSet,
     LevelData, MemorySpace, Metric, RATIO, Regime, Space, band_seam,
     index_offsets, phase_probe, prof, rewrite_band_seam,
 };
 
-impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>
-    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>
+impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>
+    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
 
     /// the band of the seam on `axis` (low or `high` side) of level `level + 1`'s whole patch
@@ -168,9 +170,9 @@ where
             fine_region.spaces[ax].lo = fine_region.spaces[ax].lo.min(r);
             fine_region.spaces[ax].hi = fine_region.spaces[ax].hi.max(r + 1);
         }
-        let lattice = |l: &LevelData<R, NDIM, DOF, M, E, S, Mem, K>, region: &Domain<NDIM>| {
+        let lattice = |l: &LevelData<R, NDIM, DOF, M, E, S, Mem, K, Sc>, region: &Domain<NDIM>| {
             let prim = &l.state.fields.prim;
-            let mut fields: Vec<(&'static str, &Field<f64, NDIM, Mem>)> = vec![("rho", &prim.rho)];
+            let mut fields: Vec<(&'static str, &Field<Sc, NDIM, Mem>)> = vec![("rho", &prim.rho)];
             for (k, v) in prim.vel.iter().enumerate().take(3) {
                 fields.push((["v0", "v1", "v2"][k], v));
             }

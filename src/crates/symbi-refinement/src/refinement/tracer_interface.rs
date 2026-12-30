@@ -10,6 +10,8 @@
 //  let faces = interface_faces(&coverage, root_cells, coarse_level);
 // =============================================================================
 
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 use std::collections::BTreeMap;
 use symbi_algebra::Domain;
 use symbi_geometry::{BlockGeometry, Metric};
@@ -149,20 +151,20 @@ pub fn interface_faces_with_layout<const D: usize>(
 /// integrate the directed density flux on every fine interface face for one
 /// accepted stage contribution. `weight` includes the stage coefficient and
 /// timestep; face area is supplied by the fine-level geometry.
-pub fn interface_mass_transfers<const D: usize, const DOF: usize, M, Mem>(
+pub fn interface_mass_transfers<const D: usize, const DOF: usize, M, Mem, Sc: Scalar + OrderedNumeric>(
     faces: &[InterfaceFace<D>],
-    flux: &[ConsFieldsGeneric<D, DOF, Mem>; D],
-    geometry: &BlockGeometry<M, f64, D>,
+    flux: &[ConsFieldsGeneric<D, DOF, Mem, Sc>; D],
+    geometry: &BlockGeometry<M, Sc, D>,
     weight: f64,
 ) -> Vec<InterfaceTransfer>
 where
-    M: Metric<f64, D> + Copy,
+    M: Metric<Sc, D> + Copy,
     Mem: MemorySpace,
 {
     let mut result = Vec::new();
     for face in faces {
-        let signed_mass = *flux[face.axis].den.view().at(face.fine_face)
-            * geometry.face_area(face.fine_face, face.axis)
+        let signed_mass = flux[face.axis].den.view().at(face.fine_face).to_f64()
+            * geometry.face_area(face.fine_face, face.axis).to_f64()
             * weight;
         if signed_mass == 0.0 {
             continue;

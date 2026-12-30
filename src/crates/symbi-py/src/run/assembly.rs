@@ -175,7 +175,7 @@ pub(super) fn whole_closure_root<const D: usize>(
         &regions,
     );
     let mib = |bytes: usize| bytes.div_ceil(1 << 20);
-    let peak = closure_peak_bytes(&levels, deepest);
+    let peak = closure_peak_bytes::<D, f64>(&levels, deepest);
     let needed = mib(peak) * workers;
     if needed > cfg.closure_staging_mb {
         return Err(format!(

@@ -19,20 +19,21 @@ use symbi_sim::substrate_seam::KernelSet;
 use symbi_sim::worker::{WorkerError, fail, refuse};
 use symbi_xpu::{ExecutionSpace, MemorySpace};
 
-pub(super) fn prepare<R, const D: usize, const DOF: usize, M, E, S, Mem, K, L: Link>(
-    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub(super) fn prepare<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc, L: Link>(
+    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     held: &Held<'_>,
     plans: &RefinedPlans<'_, D>,
     fabric: &mut Fabric<L>,
     cfg: &RefinedConfig,
 ) -> Result<Vec<usize>, WorkerError>
 where
-    R: Regime<f64, D, Energy = <R as Regime<f64, DOF>>::Energy> + Regime<f64, DOF> + Copy,
-    M: Metric<f64, D> + Metric<f64, DOF> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF> + Copy,
+    M: Metric<Sc, D> + Metric<Sc, DOF> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
 {
     let n = tiles.len();
     assert_eq!(n, held.root_ids.len(), "tiles/root ids length mismatch");
@@ -197,14 +198,14 @@ where
     }
     // the regime and operator scope, on every level this worker holds
     {
-        let root_stores: Vec<&FieldStore<D, DOF, Mem, f64>> =
+        let root_stores: Vec<&FieldStore<D, DOF, Mem, Sc>> =
             tiles.iter().map(|h| &*h.levels[0].state).collect();
         let root_kernels: Vec<&K> = tiles.iter().map(|h| &h.levels[0].kernels).collect();
         // the relativistic gas and the relativistic magnetized gas carry a curved spacetime on the
         // refined workers
-        let curved = matches!(<R as Regime<f64, D>>::SPEC.name, "rhd" | "rmhd");
+        let curved = matches!(<R as Regime<Sc, D>>::SPEC.name, "rhd" | "rmhd");
         refuse(&root_stores, &root_kernels, curved).map_err(|e| fail(fabric, e))?;
-        let fine_stores: Vec<&FieldStore<D, DOF, Mem, f64>> = refined
+        let fine_stores: Vec<&FieldStore<D, DOF, Mem, Sc>> = refined
             .iter()
             .map(|&k| &*tiles[k].levels[1].state)
             .collect();

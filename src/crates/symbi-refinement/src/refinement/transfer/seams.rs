@@ -7,6 +7,8 @@
 //   cargo check -p symbi-refinement
 // =============================================================================
 
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 use super::{
     Domain, KernelId, MemorySpace, PrimFieldsGeneric, Space, census_band_decode,
     census_snapshot, copy_field_region, dispatch_fields_each, prof, push_body_slot_scalars,
@@ -148,19 +150,19 @@ pub fn band_seam<const D: usize>(
 /// toward the seam at the rows beside its cut, carried into its halo, and take the same steps in
 /// the same order as the uncut chains.
 #[allow(clippy::too_many_arguments)]
-pub fn rewrite_band_seam<const D: usize, const DOF: usize, Mem: MemorySpace>(
+pub fn rewrite_band_seam<const D: usize, const DOF: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
     seam: &BandSeam<D>,
-    fine: &PrimFieldsGeneric<D, DOF, Mem>,
+    fine: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
     fine_interior: &Domain<D>,
-    departure: &symbi_grid::Field<f64, D, Mem>,
-    fine_anchor: &symbi_grid::Field<f64, D, Mem>,
-    fine_reference: &symbi_grid::Field<f64, D, Mem>,
-    coarse_departure: &symbi_grid::Field<f64, D, Mem>,
-    coarse_prim: &PrimFieldsGeneric<D, DOF, Mem>,
-    coarse_nrg: &symbi_grid::Field<f64, D, Mem>,
+    departure: &symbi_grid::Field<Sc, D, Mem>,
+    fine_anchor: &symbi_grid::Field<Sc, D, Mem>,
+    fine_reference: &symbi_grid::Field<Sc, D, Mem>,
+    coarse_departure: &symbi_grid::Field<Sc, D, Mem>,
+    coarse_prim: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
+    coarse_nrg: &symbi_grid::Field<Sc, D, Mem>,
     coarse_interior: &Domain<D>,
-    coarse_anchor: &symbi_grid::Field<f64, D, Mem>,
-    coarse_reference: &symbi_grid::Field<f64, D, Mem>,
+    coarse_anchor: &symbi_grid::Field<Sc, D, Mem>,
+    coarse_reference: &symbi_grid::Field<Sc, D, Mem>,
     gamma: f64,
     fine_x_lo: &[f64; D],
     fine_dx: &[f64; D],
@@ -236,16 +238,16 @@ pub fn rewrite_band_seam<const D: usize, const DOF: usize, Mem: MemorySpace>(
             ints.extend(lo.iter());
             ints.extend(hi.iter());
             ints.push(seam.uncovered as i32);
-            let mut scalars = vec![face];
-            scalars.extend_from_slice(fine_x_lo);
-            scalars.extend_from_slice(fine_dx);
-            scalars.extend_from_slice(fine_off);
-            scalars.extend_from_slice(coarse_x_lo);
-            scalars.extend_from_slice(coarse_dx);
-            scalars.extend_from_slice(coarse_off);
+            let mut scalars = vec![Sc::from_f64(face)];
+            scalars.extend(fine_x_lo.iter().copied().map(Sc::from_f64));
+            scalars.extend(fine_dx.iter().copied().map(Sc::from_f64));
+            scalars.extend(fine_off.iter().copied().map(Sc::from_f64));
+            scalars.extend(coarse_x_lo.iter().copied().map(Sc::from_f64));
+            scalars.extend(coarse_dx.iter().copied().map(Sc::from_f64));
+            scalars.extend(coarse_off.iter().copied().map(Sc::from_f64));
             scalars.extend_from_slice(&body_scalars);
             prof("wb_band_encode", || {
-                dispatch_fields_each::<f64, Mem, D>(
+                dispatch_fields_each::<Sc, Mem, D>(
                     KernelId::WbBandEncode {
                         ndim: D as u8,
                         axis: ax as u8,
@@ -272,12 +274,12 @@ pub fn rewrite_band_seam<const D: usize, const DOF: usize, Mem: MemorySpace>(
             copy_field_region(fine_anchor, fine_reference, &reference_row);
             let ints: Vec<i32> = lo.iter().chain(hi.iter()).copied().collect();
             let mut scalars = Vec::new();
-            scalars.extend_from_slice(fine_x_lo);
-            scalars.extend_from_slice(fine_dx);
-            scalars.extend_from_slice(fine_off);
+            scalars.extend(fine_x_lo.iter().copied().map(Sc::from_f64));
+            scalars.extend(fine_dx.iter().copied().map(Sc::from_f64));
+            scalars.extend(fine_off.iter().copied().map(Sc::from_f64));
             scalars.extend_from_slice(&body_scalars);
             prof("wb_band_encode", || {
-                dispatch_fields_each::<f64, Mem, D>(
+                dispatch_fields_each::<Sc, Mem, D>(
                     KernelId::WbBandEncodeAnchored {
                         ndim: D as u8,
                         axis: ax as u8,
@@ -308,9 +310,9 @@ pub fn rewrite_band_seam<const D: usize, const DOF: usize, Mem: MemorySpace>(
     hi[ax] = reference as i32;
     let ints: Vec<i32> = lo.iter().chain(hi.iter()).copied().collect();
     let mut scalars = Vec::new();
-    scalars.extend_from_slice(coarse_x_lo);
-    scalars.extend_from_slice(coarse_dx);
-    scalars.extend_from_slice(coarse_off);
+    scalars.extend(coarse_x_lo.iter().copied().map(Sc::from_f64));
+    scalars.extend(coarse_dx.iter().copied().map(Sc::from_f64));
+    scalars.extend(coarse_off.iter().copied().map(Sc::from_f64));
     scalars.extend_from_slice(&body_scalars);
     // the chain's start at the reference row, in its own buffer: the decode writes the pressure
     // and the equilibrium in place
@@ -324,7 +326,7 @@ pub fn rewrite_band_seam<const D: usize, const DOF: usize, Mem: MemorySpace>(
     copy_field_region(start, coarse_reference, &reference_row);
     let cons_before = census_snapshot(coarse_pre, band_dom);
     prof("wb_band_decode", || {
-        dispatch_fields_each::<f64, Mem, D>(
+        dispatch_fields_each::<Sc, Mem, D>(
             KernelId::WbBandDecode { ndim: D as u8 }.name(),
             band_dom,
             &[&coarse_prim.rho, coarse_departure, coarse_reference],
@@ -342,19 +344,19 @@ pub fn rewrite_band_seam<const D: usize, const DOF: usize, Mem: MemorySpace>(
     );
 
     // the band's conserved energy follows its rewritten pressure.
-    let mut inputs: Vec<&symbi_grid::Field<f64, D, Mem>> = vec![&coarse_prim.rho];
+    let mut inputs: Vec<&symbi_grid::Field<Sc, D, Mem>> = vec![&coarse_prim.rho];
     for k in 0..D {
         inputs.push(&coarse_prim.vel[k]);
     }
     inputs.push(coarse_pre);
     prof("wb_band_energy", || {
-        dispatch_fields_each::<f64, Mem, D>(
+        dispatch_fields_each::<Sc, Mem, D>(
             KernelId::BandEnergy { ndim: D as u8 }.name(),
             band_dom,
             &inputs,
             &[coarse_nrg],
             &[],
-            &[gamma],
+            &[Sc::from_f64(gamma)],
         );
     });
 }

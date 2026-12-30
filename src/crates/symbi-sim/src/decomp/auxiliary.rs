@@ -20,8 +20,14 @@ use symbi_xpu::MemorySpace;
 /// exchange the conserved-field cut halos. construction-time only: the evolve loop never reads
 /// cons ghosts, but seeding a fine level whose coverage touches a cut prolongs the conserved
 /// components through them. see [`ExchangeSet`].
-pub fn exchange_grid_cons<const D: usize, const DOF: usize, M: MemorySpace, T: HaloTransport>(
-    tiles: &[&FieldStore<D, DOF, M>],
+pub fn exchange_grid_cons<
+    const D: usize,
+    const DOF: usize,
+    M: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+    T: HaloTransport<Sc>,
+>(
+    tiles: &[&FieldStore<D, DOF, M, Sc>],
     schedule: &Schedule<D>,
     devices: &[i32],
     transport: &T,
@@ -106,9 +112,10 @@ pub fn exchange_ito_coefficients<
     const D: usize,
     const DOF: usize,
     M: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
     T: HaloTransport,
 >(
-    tiles: &[&FieldStore<D, DOF, M>],
+    tiles: &[&FieldStore<D, DOF, M, Sc>],
     schedule: &Schedule<D>,
     devices: &[i32],
     transport: &T,

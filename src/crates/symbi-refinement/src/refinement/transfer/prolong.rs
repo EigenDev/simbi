@@ -11,15 +11,17 @@ use super::{
     Domain, KernelId, MemorySpace, PrimFieldsGeneric, ProlongOrder, census_positive_field,
     dispatch_fields_each, prof, prolong_tag,
 };
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 
 /// prolong one cell-centered scalar field from the time-interpolated coarse
 /// state `(1 - alpha)*old + alpha*new` into a fine region. `old` and `new` may
 /// be the same buffer (no time interpolation — alpha then picks either
 /// endpoint exactly).
-pub fn prolong_field<const D: usize, Mem: MemorySpace>(
-    old: &symbi_grid::Field<f64, D, Mem>,
-    new: &symbi_grid::Field<f64, D, Mem>,
-    dst: &symbi_grid::Field<f64, D, Mem>,
+pub fn prolong_field<const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
+    old: &symbi_grid::Field<Sc, D, Mem>,
+    new: &symbi_grid::Field<Sc, D, Mem>,
+    dst: &symbi_grid::Field<Sc, D, Mem>,
     region: &Domain<D>,
     order: ProlongOrder,
     alpha: f64,
@@ -29,14 +31,26 @@ pub fn prolong_field<const D: usize, Mem: MemorySpace>(
         ndim: D as u8,
     }
     .name();
-    dispatch_fields_each::<f64, Mem, D>(name, region, &[old, new], &[dst], &[], &[alpha]);
+    dispatch_fields_each::<Sc, Mem, D>(
+        name,
+        region,
+        &[old, new],
+        &[dst],
+        &[],
+        &[Sc::from_f64(alpha)],
+    );
 }
 
 /// prolong the primitive components (rho, vel[0..DOF], pre when present).
-pub fn prolong_prims<const D: usize, const DOF: usize, Mem: MemorySpace>(
-    old: &PrimFieldsGeneric<D, DOF, Mem>,
-    new: &PrimFieldsGeneric<D, DOF, Mem>,
-    dst: &PrimFieldsGeneric<D, DOF, Mem>,
+pub fn prolong_prims<
+    const D: usize,
+    const DOF: usize,
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+>(
+    old: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
+    new: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
+    dst: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
     region: &Domain<D>,
     order: ProlongOrder,
     alpha: f64,
@@ -49,8 +63,8 @@ pub fn prolong_prims<const D: usize, const DOF: usize, Mem: MemorySpace>(
     // dominant prolong cost. generated for the 3D hot path (ncomp 4 = isothermal,
     // 5 = adiabatic/rhd); anything else falls back to the single-field path.
     if D == 3 && (ncomp == 4 || ncomp == 5) {
-        let mut inputs: Vec<&symbi_grid::Field<f64, D, Mem>> = Vec::with_capacity(2 * ncomp);
-        let mut outputs: Vec<&symbi_grid::Field<f64, D, Mem>> = Vec::with_capacity(ncomp);
+        let mut inputs: Vec<&symbi_grid::Field<Sc, D, Mem>> = Vec::with_capacity(2 * ncomp);
+        let mut outputs: Vec<&symbi_grid::Field<Sc, D, Mem>> = Vec::with_capacity(ncomp);
         // interleaved (src_old_k, src_new_k) inputs then (dst_k) outputs — the
         // buffer order `refine_prolong_multi_gv` traces.
         inputs.push(&old.rho);
@@ -73,7 +87,14 @@ pub fn prolong_prims<const D: usize, const DOF: usize, Mem: MemorySpace>(
             ndim: D as u8,
         }
         .name();
-        dispatch_fields_each::<f64, Mem, D>(name, region, &inputs, &outputs, &[], &[alpha]);
+        dispatch_fields_each::<Sc, Mem, D>(
+            name,
+            region,
+            &inputs,
+            &outputs,
+            &[],
+            &[Sc::from_f64(alpha)],
+        );
         return;
     }
     // single-field fallback (1D/2D, or unusual component counts).
@@ -94,12 +115,17 @@ pub fn prolong_prims<const D: usize, const DOF: usize, Mem: MemorySpace>(
 }
 
 /// the prim batch as an ordered component list: rho, vel[0..DOF], pre (when present).
-pub(super) fn prim_comps<'a, const D: usize, const DOF: usize, Mem: MemorySpace>(
-    p: &'a PrimFieldsGeneric<D, DOF, Mem>,
+pub(super) fn prim_comps<
+    'a,
+    const D: usize,
+    const DOF: usize,
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+>(
+    p: &'a PrimFieldsGeneric<D, DOF, Mem, Sc>,
     has_pre: bool,
-) -> Vec<&'a symbi_grid::Field<f64, D, Mem>> {
-    let mut v: Vec<&symbi_grid::Field<f64, D, Mem>> =
-        Vec::with_capacity(1 + DOF + has_pre as usize);
+) -> Vec<&'a symbi_grid::Field<Sc, D, Mem>> {
+    let mut v: Vec<&symbi_grid::Field<Sc, D, Mem>> = Vec::with_capacity(1 + DOF + has_pre as usize);
     v.push(&p.rho);
     for kk in 0..DOF {
         v.push(&p.vel[kk]);
@@ -146,12 +172,19 @@ fn sweep_domains<const D: usize>(region: &Domain<D>, w: isize) -> (Domain<D>, Do
 /// per pass, shaped exactly to the slab's mixed lattices. the refinement slabs
 /// are fixed, so these allocate once (the fine level's lazy init) and are reused
 /// every call — the step loop allocates nothing.
-pub struct ProlongSweepScratch<const D: usize, const DOF: usize, Mem: MemorySpace> {
-    pub a: PrimFieldsGeneric<D, DOF, Mem>,
-    pub b: PrimFieldsGeneric<D, DOF, Mem>,
+pub struct ProlongSweepScratch<
+    const D: usize,
+    const DOF: usize,
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric = f64,
+> {
+    pub a: PrimFieldsGeneric<D, DOF, Mem, Sc>,
+    pub b: PrimFieldsGeneric<D, DOF, Mem, Sc>,
 }
 
-impl<const D: usize, const DOF: usize, Mem: MemorySpace> ProlongSweepScratch<D, DOF, Mem> {
+impl<const D: usize, const DOF: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>
+    ProlongSweepScratch<D, DOF, Mem, Sc>
+{
     pub fn for_slab(slab: &Domain<D>, order: ProlongOrder, has_pre: bool) -> Self {
         let (a_dom, b_dom) = sweep_domains(slab, order.ghost_width() as isize);
         Self {
@@ -172,12 +205,17 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace> ProlongSweepScratch<D, 
 /// 3d ncomp 4/5 only; everything else falls back to the lerp+1t path (pcm's
 /// single-load kernel cannot be beaten by three passes).
 #[allow(clippy::too_many_arguments)]
-pub fn prolong_prims_swept<const D: usize, const DOF: usize, Mem: MemorySpace>(
-    scratch: &ProlongSweepScratch<D, DOF, Mem>,
-    lerp: &PrimFieldsGeneric<D, DOF, Mem>,
-    old: &PrimFieldsGeneric<D, DOF, Mem>,
-    new: &PrimFieldsGeneric<D, DOF, Mem>,
-    dst: &PrimFieldsGeneric<D, DOF, Mem>,
+pub fn prolong_prims_swept<
+    const D: usize,
+    const DOF: usize,
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+>(
+    scratch: &ProlongSweepScratch<D, DOF, Mem, Sc>,
+    lerp: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
+    old: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
+    new: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
+    dst: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
     region: &Domain<D>,
     order: ProlongOrder,
     alpha: f64,
@@ -199,7 +237,7 @@ pub fn prolong_prims_swept<const D: usize, const DOF: usize, Mem: MemorySpace>(
         prim_comps(new, has_pre),
         prim_comps(lerp, has_pre),
     );
-    let mut lerp_in: Vec<&symbi_grid::Field<f64, D, Mem>> = Vec::with_capacity(2 * ncomp);
+    let mut lerp_in: Vec<&symbi_grid::Field<Sc, D, Mem>> = Vec::with_capacity(2 * ncomp);
     for k in 0..ncomp {
         lerp_in.push(old_c[k]);
         lerp_in.push(new_c[k]);
@@ -210,7 +248,14 @@ pub fn prolong_prims_swept<const D: usize, const DOF: usize, Mem: MemorySpace>(
     }
     .name();
     prof("refine_prolong_lerp", || {
-        dispatch_fields_each::<f64, Mem, D>(name, &coarse, &lerp_in, &lerp_c, &[], &[alpha]);
+        dispatch_fields_each::<Sc, Mem, D>(
+            name,
+            &coarse,
+            &lerp_in,
+            &lerp_c,
+            &[],
+            &[Sc::from_f64(alpha)],
+        );
     });
     sweep_from_lerped(scratch, lerp, dst, region, order);
 }
@@ -220,14 +265,19 @@ pub fn prolong_prims_swept<const D: usize, const DOF: usize, Mem: MemorySpace>(
 /// time interpolation, so a target state at both time endpoints remains exact.
 /// the fine interior is absent from the operator's argument list.
 #[allow(clippy::too_many_arguments)]
-pub fn prolong_prims_targeted<const D: usize, const DOF: usize, Mem: MemorySpace>(
-    sweep: &ProlongSweepScratch<D, DOF, Mem>,
-    lerp: &PrimFieldsGeneric<D, DOF, Mem>,
-    old: &PrimFieldsGeneric<D, DOF, Mem>,
-    new: &PrimFieldsGeneric<D, DOF, Mem>,
-    coarse_target: &PrimFieldsGeneric<D, DOF, Mem>,
-    fine_target: &PrimFieldsGeneric<D, DOF, Mem>,
-    dst: &PrimFieldsGeneric<D, DOF, Mem>,
+pub fn prolong_prims_targeted<
+    const D: usize,
+    const DOF: usize,
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+>(
+    sweep: &ProlongSweepScratch<D, DOF, Mem, Sc>,
+    lerp: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
+    old: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
+    new: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
+    coarse_target: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
+    fine_target: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
+    dst: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
     region: &Domain<D>,
     order: ProlongOrder,
     alpha: f64,
@@ -252,7 +302,7 @@ pub fn prolong_prims_targeted<const D: usize, const DOF: usize, Mem: MemorySpace
     let axpy = KernelId::FieldAxpyShift { ndim: D as u8 }.name();
     let shift = vec![0i32; D];
     for kk in 0..departure_c.len() {
-        dispatch_fields_each::<f64, Mem, D>(
+        dispatch_fields_each::<Sc, Mem, D>(
             copy,
             &coarse,
             &[old_c[kk]],
@@ -260,29 +310,29 @@ pub fn prolong_prims_targeted<const D: usize, const DOF: usize, Mem: MemorySpace
             &[],
             &[],
         );
-        dispatch_fields_each::<f64, Mem, D>(
+        dispatch_fields_each::<Sc, Mem, D>(
             axpy,
             &coarse,
             &[new_c[kk]],
             &[departure_c[kk]],
             &shift,
-            &[alpha],
+            &[Sc::from_f64(alpha)],
         );
-        dispatch_fields_each::<f64, Mem, D>(
+        dispatch_fields_each::<Sc, Mem, D>(
             axpy,
             &coarse,
             &[old_c[kk]],
             &[departure_c[kk]],
             &shift,
-            &[-alpha],
+            &[Sc::from_f64(-alpha)],
         );
-        dispatch_fields_each::<f64, Mem, D>(
+        dispatch_fields_each::<Sc, Mem, D>(
             axpy,
             &coarse,
             &[target_c[kk]],
             &[departure_c[kk]],
             &shift,
-            &[-1.0],
+            &[-Sc::ONE],
         );
     }
 
@@ -295,7 +345,7 @@ pub fn prolong_prims_targeted<const D: usize, const DOF: usize, Mem: MemorySpace
 
     let target_f = prim_comps(fine_target, has_pre);
     let dst_f = prim_comps(dst, has_pre);
-    dispatch_fields_each::<f64, Mem, D>(
+    dispatch_fields_each::<Sc, Mem, D>(
         KernelId::WbTargetDecode {
             ncomp: ncomp as u8,
             ndim: D as u8,
@@ -323,10 +373,15 @@ pub(super) fn sweep_eligible<const D: usize>(ncomp: usize, order: ProlongOrder) 
 /// dst, axis 0 innermost first (the inlined kernel's nesting order — the
 /// bit-identity requirement). `scratch` must have been built with
 /// `for_slab(region, order, ..)` — a shape mismatch panics.
-pub(super) fn sweep_from_lerped<const D: usize, const DOF: usize, Mem: MemorySpace>(
-    scratch: &ProlongSweepScratch<D, DOF, Mem>,
-    lerp: &PrimFieldsGeneric<D, DOF, Mem>,
-    dst: &PrimFieldsGeneric<D, DOF, Mem>,
+pub(super) fn sweep_from_lerped<
+    const D: usize,
+    const DOF: usize,
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+>(
+    scratch: &ProlongSweepScratch<D, DOF, Mem, Sc>,
+    lerp: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
+    dst: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
     region: &Domain<D>,
     order: ProlongOrder,
 ) {
@@ -357,13 +412,13 @@ pub(super) fn sweep_from_lerped<const D: usize, const DOF: usize, Mem: MemorySpa
         .name()
     };
     prof("refine_prolong_sw0", || {
-        dispatch_fields_each::<f64, Mem, D>(sweep(0), &a_dom, &lerp_c, &a_c, &[], &[]);
+        dispatch_fields_each::<Sc, Mem, D>(sweep(0), &a_dom, &lerp_c, &a_c, &[], &[]);
     });
     prof("refine_prolong_sw1", || {
-        dispatch_fields_each::<f64, Mem, D>(sweep(1), &b_dom, &a_c, &b_c, &[], &[]);
+        dispatch_fields_each::<Sc, Mem, D>(sweep(1), &b_dom, &a_c, &b_c, &[], &[]);
     });
     prof("refine_prolong_sw2", || {
-        dispatch_fields_each::<f64, Mem, D>(sweep(2), region, &b_c, &dst_c, &[], &[]);
+        dispatch_fields_each::<Sc, Mem, D>(sweep(2), region, &b_c, &dst_c, &[], &[]);
     });
 }
 
@@ -376,11 +431,16 @@ pub(super) fn sweep_from_lerped<const D: usize, const DOF: usize, Mem: MemorySpa
 /// only where the intermediate lives moves). `lerp` is a caller-owned coarse
 /// scratch (allocated once — the step loop allocates nothing per call). falls
 /// back to `prolong_prims` when the batched 3d kernels are not generated.
-pub fn prolong_prims_lerped<const D: usize, const DOF: usize, Mem: MemorySpace>(
-    lerp: &PrimFieldsGeneric<D, DOF, Mem>,
-    old: &PrimFieldsGeneric<D, DOF, Mem>,
-    new: &PrimFieldsGeneric<D, DOF, Mem>,
-    dst: &PrimFieldsGeneric<D, DOF, Mem>,
+pub fn prolong_prims_lerped<
+    const D: usize,
+    const DOF: usize,
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+>(
+    lerp: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
+    old: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
+    new: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
+    dst: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
     region: &Domain<D>,
     order: ProlongOrder,
     alpha: f64,
@@ -405,7 +465,7 @@ pub fn prolong_prims_lerped<const D: usize, const DOF: usize, Mem: MemorySpace>(
 
     // pass 1: lerp the coarse snapshots — inputs interleaved (old_k, new_k),
     // outputs lerp_k, the field_lerp_multi_gv buffer order.
-    let mut lerp_in: Vec<&symbi_grid::Field<f64, D, Mem>> = Vec::with_capacity(2 * ncomp);
+    let mut lerp_in: Vec<&symbi_grid::Field<Sc, D, Mem>> = Vec::with_capacity(2 * ncomp);
     for k in 0..ncomp {
         lerp_in.push(old_c[k]);
         lerp_in.push(new_c[k]);
@@ -415,7 +475,14 @@ pub fn prolong_prims_lerped<const D: usize, const DOF: usize, Mem: MemorySpace>(
         ndim: D as u8,
     }
     .name();
-    dispatch_fields_each::<f64, Mem, D>(name, &coarse, &lerp_in, &lerp_c, &[], &[alpha]);
+    dispatch_fields_each::<Sc, Mem, D>(
+        name,
+        &coarse,
+        &lerp_in,
+        &lerp_c,
+        &[],
+        &[Sc::from_f64(alpha)],
+    );
 
     // pass 2: single-snapshot prolong from the lerped coarse buffer (no scalars).
     let name = KernelId::RefineProlongMulti1t {
@@ -424,18 +491,18 @@ pub fn prolong_prims_lerped<const D: usize, const DOF: usize, Mem: MemorySpace>(
         ndim: D as u8,
     }
     .name();
-    dispatch_fields_each::<f64, Mem, D>(name, region, &lerp_c, &dst_c, &[], &[]);
+    dispatch_fields_each::<Sc, Mem, D>(name, region, &lerp_c, &dst_c, &[], &[]);
 }
 
 /// restrict one cell-centered scalar field (volume-weighted child average)
 /// from the fine interior onto the covered coarse cells. `coverage` is the
 /// covered region in absolute coarse indices; the kernel reads the `2^D` fine
 /// children at `2*c + o`.
-pub fn restrict_cell_field<const D: usize, Mem: MemorySpace>(
-    fine: &symbi_grid::Field<f64, D, Mem>,
-    coarse: &symbi_grid::Field<f64, D, Mem>,
+pub fn restrict_cell_field<const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
+    fine: &symbi_grid::Field<Sc, D, Mem>,
+    coarse: &symbi_grid::Field<Sc, D, Mem>,
     coverage: &Domain<D>,
 ) {
     let name = KernelId::RefineRestrict { ndim: D as u8 }.name();
-    dispatch_fields_each::<f64, Mem, D>(name, coverage, &[fine], &[coarse], &[], &[]);
+    dispatch_fields_each::<Sc, Mem, D>(name, coverage, &[fine], &[coarse], &[], &[]);
 }

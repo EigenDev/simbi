@@ -21,6 +21,8 @@ mod tail;
 
 mod tracers;
 
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 use super::super::coverage::shell_around;
 
 use super::super::equilibrium::accumulate as equilibrium_accumulate;
@@ -66,15 +68,15 @@ use symbi_sim::substrate_seam::KernelSet;
 
 use symbi_xpu::{ExecutionSpace, MemorySpace};
 
-impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>
-    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>
+impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>
+    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     /// advance one level by dt, then subcycle the finer level, restrict, and
     /// reflux. `alpha0` is this level's substep start as a fraction of the
@@ -240,7 +242,7 @@ where
             .geom
             .interior
             .iter()
-            .map(|c| *l.state.fields.cons.den.at(c))
+            .map(|c| l.state.fields.cons.den.at(c).to_f64())
             .collect()
     }
 
@@ -253,15 +255,15 @@ where
         let cells: Vec<_> = l.state.geom.interior.iter().collect();
         // the staggered field has one component per gridded axis; the cell field one per vector slot.
         let bface = (0..NDIM)
-            .flat_map(|d| cells.iter().map(move |c| *mhd.bface[d].at(*c)))
+            .flat_map(|d| cells.iter().map(move |c| mhd.bface[d].at(*c).to_f64()))
             .collect();
         let bcell = (0..DOF)
-            .flat_map(|d| cells.iter().map(move |c| *mhd.bcell[d].at(*c)))
+            .flat_map(|d| cells.iter().map(move |c| mhd.bcell[d].at(*c).to_f64()))
             .collect();
         let nrg_field = l.state.fields.cons.nrg_field().expect("adiabatic energy");
-        let nrg = cells.iter().map(|c| *nrg_field.at(*c)).collect();
+        let nrg = cells.iter().map(|c| nrg_field.at(*c).to_f64()).collect();
         let pre_field = l.state.fields.prim.pre.as_ref().expect("pressure field");
-        let pre = cells.iter().map(|c| *pre_field.at(*c)).collect();
+        let pre = cells.iter().map(|c| pre_field.at(*c).to_f64()).collect();
         (bface, bcell, nrg, pre)
     }
 }

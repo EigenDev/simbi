@@ -136,17 +136,17 @@ pub(super) fn attr_of<'a>(attrs: &'a [(String, Attr)], name: &str) -> Option<&'a
 /// faces over its owned face domain (the shared cut face included), the level clock, and the
 /// body state. the file carries the global grid alone, so the partition it is read into is
 /// free. tracer populations are refused, since they need repartitioning by owner.
-pub fn load_partitioned_level<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+pub fn load_partitioned_level<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc: FieldScalar>(
+    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
     path: &str,
     level_index: usize,
     offset: [isize; D],
     grid: &GlobalGrid<D>,
 ) -> Result<()>
 where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy,
-    E: Eos<f64>,
+    R: Regime<Sc, D>,
+    M: Metric<Sc, D> + Copy,
+    E: Eos<Sc>,
     S: ExecutionSpace,
     Mem: MemorySpace,
 {
@@ -156,17 +156,17 @@ where
 
 /// every read and check `load_partitioned_level` performs, with no write to the tile: the
 /// datasets' extents are checked against the tile's region in place of streaming them
-pub fn check_partitioned_level<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+pub fn check_partitioned_level<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc: FieldScalar>(
+    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
     path: &str,
     level_index: usize,
     offset: [isize; D],
     grid: &GlobalGrid<D>,
 ) -> Result<()>
 where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy,
-    E: Eos<f64>,
+    R: Regime<Sc, D>,
+    M: Metric<Sc, D> + Copy,
+    E: Eos<Sc>,
     S: ExecutionSpace,
     Mem: MemorySpace,
 {
@@ -202,8 +202,8 @@ pub fn checkpoint_field_precision(path: &str) -> Result<symbi_io::DType> {
 
 /// one pass of the partitioned load: `Check` reads and checks, `Apply` also writes. a caller that
 /// loads several tiles or levels runs `Check` over all of them before `Apply` over any
-pub fn partitioned_level_pass<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+pub fn partitioned_level_pass<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc: FieldScalar>(
+    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
     path: &str,
     level_index: usize,
     offset: [isize; D],
@@ -211,9 +211,9 @@ pub fn partitioned_level_pass<R, const D: usize, const DOF: usize, M, E, S, Mem>
     pass: RestorePass,
 ) -> Result<()>
 where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy,
-    E: Eos<f64>,
+    R: Regime<Sc, D>,
+    M: Metric<Sc, D> + Copy,
+    E: Eos<Sc>,
     S: ExecutionSpace,
     Mem: MemorySpace,
 {
@@ -432,8 +432,8 @@ where
 
 /// the part of `partitioned_level_pass` held in double precision under every field precision:
 /// the tracer populations repartitioned by owner and the body state
-fn partitioned_sidecars_pass<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+fn partitioned_sidecars_pass<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc: FieldScalar>(
+    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
     path: &str,
     level_index: usize,
     offset: [isize; D],
@@ -441,9 +441,9 @@ fn partitioned_sidecars_pass<R, const D: usize, const DOF: usize, M, E, S, Mem>(
     pass: RestorePass,
 ) -> Result<()>
 where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy,
-    E: Eos<f64>,
+    R: Regime<Sc, D>,
+    M: Metric<Sc, D> + Copy,
+    E: Eos<Sc>,
     S: ExecutionSpace,
     Mem: MemorySpace,
 {
@@ -493,7 +493,7 @@ where
         if pass.writes() {
             sim.tracers = Some(own);
         }
-        let geometry = sim.geom.block_geometry(sim.physics.metric);
+        let geometry = sim.geom.block_geometry_at::<Sc, _>(sim.physics.metric);
         // the derived positions resolve each owner to its cell; the wrap flags take no part
         let layout = symbi_sim_tracers::TransportLayout {
             global_cells: grid.cells,

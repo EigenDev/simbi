@@ -100,18 +100,19 @@ impl<const D: usize> RefinedGrids<D> {
 /// frame, from the level grids and the plan offsets the checkpoint places the tile's blocks by:
 /// a bound that reads the level's extent (the alpha viscosity's slowest orbit) takes the whole
 /// level's, as the single hierarchy does, whichever tile holds a part of it
-pub fn record_level_spans<R, const D: usize, const DOF: usize, M, E, S, Mem, K>(
-    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub fn record_level_spans<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc>(
+    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     held: &Held<'_>,
     plans: &RefinedPlans<'_, D>,
     grids: &RefinedGrids<D>,
 ) where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::distributed_checkpoint::BlockScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
 {
     let depth = 2 + plans.nested.len();
     for (k, h) in tiles.iter_mut().enumerate() {
@@ -143,8 +144,8 @@ pub fn record_level_spans<R, const D: usize, const DOF: usize, M, E, S, Mem, K>(
 /// agreed from the workers holding fine tiles, and every worker streams its owned blocks of
 /// both levels to the coordinator, which publishes the file when every block arrived once
 #[allow(clippy::too_many_arguments)]
-pub fn refined_checkpoint<R, const D: usize, const DOF: usize, M, E, S, Mem, K, L>(
-    tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub fn refined_checkpoint<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc, L>(
+    tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     held: &Held<'_>,
     plans: &RefinedPlans<'_, D>,
     grids: &RefinedGrids<D>,
@@ -155,15 +156,16 @@ pub fn refined_checkpoint<R, const D: usize, const DOF: usize, M, E, S, Mem, K, 
     audit: bool,
 ) -> Result<(), WorkerError>
 where
-    R: Regime<f64, D, Energy = <R as Regime<f64, DOF>>::Energy> + Regime<f64, DOF> + Copy,
-    M: Metric<f64, D> + Metric<f64, DOF> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::distributed_checkpoint::BlockScalar,
+    R: Regime<Sc, D, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF> + Copy,
+    M: Metric<Sc, D> + Metric<Sc, DOF> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
     L: Link,
-    <R as Regime<f64, DOF>>::Cons: symbi_hydro::state::SeedableCons<f64, DOF>,
-    <R as Regime<f64, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<f64, DOF>,
+    <R as Regime<Sc, DOF>>::Cons: symbi_hydro::state::SeedableCons<Sc, DOF>,
+    <R as Regime<Sc, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, DOF>,
 {
     // the checkpoint reads every level's fields on the host, after every kernel that wrote them
     drain_held::<Mem>(held);
@@ -191,8 +193,8 @@ where
 
 /// the levels of `refined_checkpoint` written as they stand
 #[allow(clippy::too_many_arguments)]
-fn refined_checkpoint_levels<R, const D: usize, const DOF: usize, M, E, S, Mem, K, L>(
-    tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+fn refined_checkpoint_levels<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc, L>(
+    tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     held: &Held<'_>,
     plans: &RefinedPlans<'_, D>,
     grids: &RefinedGrids<D>,
@@ -203,12 +205,13 @@ fn refined_checkpoint_levels<R, const D: usize, const DOF: usize, M, E, S, Mem, 
     audit: bool,
 ) -> Result<(), WorkerError>
 where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::distributed_checkpoint::BlockScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
     L: Link,
 {
     let checkpoint_err = |e: String| WorkerError::Checkpoint(e);
@@ -219,15 +222,15 @@ where
         || plans.fine.has_audits()
         || plans.nested.iter().any(|p| p.state.has_audits());
     if audited && accepted > 0 && audit {
-        let mut root_lists: Vec<Vec<&Field<f64, D, Mem>>> =
+        let mut root_lists: Vec<Vec<&Field<Sc, D, Mem>>> =
             (0..held.n_root).map(|_| Vec::new()).collect();
         for (k, h) in tiles.iter().enumerate() {
             root_lists[held.root_ids[k].0 as usize] = plan_fields(&h.levels[0].state);
         }
         // every refined level's lists, by that level's tile id
-        let level_lists: Vec<Vec<Vec<&Field<f64, D, Mem>>>> = (1..depth)
+        let level_lists: Vec<Vec<Vec<&Field<Sc, D, Mem>>>> = (1..depth)
             .map(|level| {
-                let mut lists: Vec<Vec<&Field<f64, D, Mem>>> =
+                let mut lists: Vec<Vec<&Field<Sc, D, Mem>>> =
                     (0..held.level_tiles(level)).map(|_| Vec::new()).collect();
                 for (k, h) in tiles.iter().enumerate() {
                     if let Some(id) = held.level_ids(level)[k] {
@@ -239,7 +242,7 @@ where
             .collect();
         let mut audits: Vec<(
             &PlanExchange<'_, D>,
-            &dyn symbi_sim::plan_exchange::TileFields<f64, D, Mem>,
+            &dyn symbi_sim::plan_exchange::TileFields<Sc, D, Mem>,
         )> = vec![(&plans.root, &root_lists), (&plans.fine, &level_lists[0])];
         for (i, nested) in plans.nested.iter().enumerate() {
             audits.push((&nested.state, &level_lists[i + 1]));
@@ -257,7 +260,7 @@ where
             AuditError::Mismatch(m) => WorkerError::Interface(m),
         })?;
     }
-    let root_tiles: Vec<TileView<'_, D, DOF, Mem>> = tiles
+    let root_tiles: Vec<TileView<'_, D, DOF, Mem, Sc>> = tiles
         .iter()
         .zip(held.root_ids)
         .map(|(h, id)| TileView {
@@ -281,7 +284,7 @@ where
         };
         let grid = grids.level(level);
         let mut ids = Vec::new();
-        let level_tiles: Vec<TileView<'_, D, DOF, Mem>> = tiles
+        let level_tiles: Vec<TileView<'_, D, DOF, Mem, Sc>> = tiles
             .iter()
             .zip(held.level_ids(level))
             .filter_map(|(h, id)| id.map(|id| (h, id)))
@@ -335,7 +338,7 @@ where
             tile_ids: &ids_by_level[level - 1],
         });
     }
-    distributed_checkpoint_levels::<R, D, DOF, Mem, f64, L>(
+    distributed_checkpoint_levels::<R, D, DOF, Mem, Sc, L>(
         fabric,
         &level_plans,
         identity,
@@ -348,20 +351,21 @@ where
 /// load both levels of every held tile from a checkpoint of a refined session written on any
 /// partition: each tile reads its interior and halo boxes of each level from the whole-grid
 /// datasets, the cut halos from the neighbors' interiors, the clocks from the level groups
-pub fn load_refined_tiles<R, const D: usize, const DOF: usize, M, E, S, Mem, K>(
-    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub fn load_refined_tiles<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc>(
+    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     held: &Held<'_>,
     plans: &RefinedPlans<'_, D>,
     grids: &RefinedGrids<D>,
     path: &str,
 ) -> Result<(), WorkerError>
 where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::distributed_checkpoint::BlockScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
 {
     let err = |e: symbi_sim::checkpoint::IoError| WorkerError::Checkpoint(format!("{path}: {e}"));
     let depth = 2 + plans.nested.len();

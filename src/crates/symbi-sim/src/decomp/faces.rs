@@ -111,8 +111,14 @@ pub(super) fn exchange_faces_set<
 /// into the last tile's closing face. the evolve loop computes both copies by identical curls; a
 /// field the lower tile updates on its own faces alone (a Krylov vector of the slip solve) takes
 /// its closing face from the owner this way
-pub fn copy_shared_faces<const D: usize, const DOF: usize, M: MemorySpace, T: HaloTransport>(
-    tiles: &[&FieldStore<D, DOF, M>],
+pub fn copy_shared_faces<
+    const D: usize,
+    const DOF: usize,
+    M: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+    T: HaloTransport<Sc>,
+>(
+    tiles: &[&FieldStore<D, DOF, M, Sc>],
     schedule: &Schedule<D>,
     devices: &[i32],
     transport: &T,
@@ -154,15 +160,20 @@ pub struct TileCuts<'a, const D: usize, T> {
     pub transport: &'a T,
 }
 
-impl<const D: usize, const DOF: usize, M: MemorySpace, T: HaloTransport>
-    crate::substrate_seam::SlipCuts<D, DOF, M> for TileCuts<'_, D, T>
+impl<
+    const D: usize,
+    const DOF: usize,
+    M: MemorySpace,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+    T: HaloTransport<Sc>,
+> crate::substrate_seam::SlipCuts<D, DOF, M, Sc> for TileCuts<'_, D, T>
 {
-    fn faces(&self, stores: &[&FieldStore<D, DOF, M, f64>]) {
+    fn faces(&self, stores: &[&FieldStore<D, DOF, M, Sc>]) {
         copy_shared_faces(stores, self.schedule, self.devices, self.transport);
         exchange_grid(stores, self.schedule, self.devices, self.transport);
     }
 
-    fn cells(&self, stores: &[&FieldStore<D, DOF, M, f64>], fields: &[&Field<f64, D, M>]) {
+    fn cells(&self, stores: &[&FieldStore<D, DOF, M, Sc>], fields: &[&Field<Sc, D, M>]) {
         exchange_cell_field(stores, fields, self.schedule, self.devices, self.transport);
     }
 

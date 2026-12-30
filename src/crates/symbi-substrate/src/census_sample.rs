@@ -110,8 +110,8 @@ pub fn tile_partials_exact<const D: usize, const DOF: usize, Mem: MemorySpace, S
 /// `store_partials_exact` on a typed state, whose metric lets the per-cell interpreter stand in
 /// where the compiled map declines
 #[allow(clippy::too_many_arguments)]
-pub fn level_partials_exact<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+pub fn level_partials_exact<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric>(
+    sim: &SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
     censuses: &[symbi_sim::census::RegisteredCensus],
     level: usize,
     cadence: Option<symbi_sim::census::Cadence>,
@@ -120,9 +120,9 @@ pub fn level_partials_exact<R, const D: usize, const DOF: usize, M, E, S, Mem>(
     now: f64,
 ) -> Vec<symbi_sim::census::CensusPartial>
 where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy,
-    E: Eos<f64>,
+    R: Regime<Sc, D>,
+    M: Metric<Sc, D> + Copy,
+    E: Eos<Sc>,
     S: ExecutionSpace,
     Mem: MemorySpace,
 {

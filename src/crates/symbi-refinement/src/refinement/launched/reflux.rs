@@ -28,8 +28,8 @@ use symbi_xpu::{ExecutionSpace, MemorySpace, with_device};
 /// no band cell opens the points with nothing to send. the equilibria a far tile reads are the ones
 /// the near tiles wrote in this attempt, delivered at this attempt's epoch
 #[allow(clippy::too_many_arguments)]
-pub(super) fn restrict_with_bands<R, const D: usize, const DOF: usize, M, E, S, Mem, K, T, L>(
-    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub(super) fn restrict_with_bands<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc, T, L>(
+    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     held: &Held<'_>,
     plans: &RefinedPlans<'_, D>,
     level: usize,
@@ -43,13 +43,14 @@ pub(super) fn restrict_with_bands<R, const D: usize, const DOF: usize, M, E, S, 
     spent: &mut Duration,
 ) -> Result<(), symbi_fabric::FabricError>
 where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<D, DOF, Mem, Sc>,
+    T: HaloTransport<Sc> + HaloTransport,
     L: Link,
 {
     use crate::refinement::launched_tracers::level_id;
@@ -101,7 +102,7 @@ where
             // the far tiles resume the chains hop by hop: across the cut nearest the seam first,
             // each from the equilibrium the tile toward the seam reached beside it
             for (hop, &distance) in hops.distances.iter().enumerate() {
-                let mut fields: [Vec<Vec<&symbi_grid::Field<f64, D, Mem>>>; 2] = [level, level + 1]
+                let mut fields: [Vec<Vec<&symbi_grid::Field<Sc, D, Mem>>>; 2] = [level, level + 1]
                     .map(|lv| {
                         (0..plans.bands[lv].plan().n_tiles())
                             .map(|_| Vec::new())
@@ -168,22 +169,34 @@ where
 /// cells each parent tile gives at the parent step's entry, its current primitives, and the
 /// stencil's old and new time levels
 #[allow(clippy::type_complexity)]
-pub(super) fn nested_prim_stencil_lists<'t, R, const D: usize, const DOF: usize, M, E, S, Mem, K>(
-    tiles: &'t [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub(super) fn nested_prim_stencil_lists<
+    't,
+    R,
+    const D: usize,
+    const DOF: usize,
+    M,
+    E,
+    S,
+    Mem,
+    K,
+    Sc,
+>(
+    tiles: &'t [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     held: &Held<'_>,
     level: usize,
-) -> [Vec<Vec<&'t Field<f64, D, Mem>>>; 4]
+) -> [Vec<Vec<&'t Field<Sc, D, Mem>>>; 4]
 where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
 {
     let parent = level - 1;
     let n = held.level_tiles(parent);
-    let mut lists: [Vec<Vec<&Field<f64, D, Mem>>>; 4] =
+    let mut lists: [Vec<Vec<&Field<Sc, D, Mem>>>; 4] =
         std::array::from_fn(|_| (0..n).map(|_| Vec::new()).collect());
     for (k, h) in tiles.iter().enumerate() {
         let Some(id) = held.level_ids(parent)[k] else {
@@ -204,20 +217,21 @@ where
 
 /// the register slabs of level `parent`'s flux registers (its interface with the finer level), per
 /// tile of level `parent >= 1`
-pub(super) fn level_flux_lists<'t, R, const D: usize, const DOF: usize, M, E, S, Mem, K>(
-    tiles: &'t [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub(super) fn level_flux_lists<'t, R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc>(
+    tiles: &'t [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     held: &Held<'_>,
     parent: usize,
-) -> Vec<Vec<&'t Field<f64, D, Mem>>>
+) -> Vec<Vec<&'t Field<Sc, D, Mem>>>
 where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
 {
-    let mut lists: Vec<Vec<&Field<f64, D, Mem>>> =
+    let mut lists: Vec<Vec<&Field<Sc, D, Mem>>> =
         (0..held.level_tiles(parent)).map(|_| Vec::new()).collect();
     for (k, h) in tiles.iter().enumerate() {
         if let (Some(id), true) = (held.level_ids(parent)[k], h.has_flux_register(parent)) {
@@ -231,17 +245,18 @@ where
 /// after a stage's units crossed the cuts of level `parent >= 1`: every contributing face of the
 /// level's registers cleared for the next stage and every landed unit folded into its receiving
 /// face, in the order the register's owner accumulates
-pub(super) fn fold_level_contributions<R, const D: usize, const DOF: usize, M, E, S, Mem, K>(
-    tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub(super) fn fold_level_contributions<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc>(
+    tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     held: &Held<'_>,
     parent: usize,
 ) where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
 {
     for (k, h) in tiles.iter().enumerate() {
         if let (Some(id), true) = (held.level_ids(parent)[k], h.has_flux_register(parent)) {
@@ -256,17 +271,18 @@ pub(super) fn fold_level_contributions<R, const D: usize, const DOF: usize, M, E
 /// the tiles holding level `level >= 1` and none finer beside a finer patch face on a cut of the
 /// level apply the units they received and recover the level, once, before the level's restriction
 /// and bands, as the single hierarchy refluxes and recovers every uncovered cell before its bands
-pub(super) fn reflux_received_nested<R, const D: usize, const DOF: usize, M, E, S, Mem, K>(
-    tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub(super) fn reflux_received_nested<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc>(
+    tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     held: &Held<'_>,
     level: usize,
 ) where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
 {
     for (k, h) in tiles.iter().enumerate() {
         if let (Some(id), true) = (

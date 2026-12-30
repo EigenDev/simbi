@@ -110,12 +110,12 @@ impl<const D: usize, const DOF: usize, Mem: symbi_xpu::MemorySpace, Sc: symbi_ca
     }
 }
 
-impl<R, const D: usize, const DOF: usize, M, E, S, Mem>
-    crate::state::SimStateGeneric<R, D, DOF, M, E, S, Mem, f64>
+impl<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric>
+    crate::state::SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>
 where
-    R: symbi_hydro::regime::Regime<f64, D>,
-    M: symbi_geometry::Metric<f64, D> + Copy,
-    E: symbi_hydro::eos::Eos<f64>,
+    R: symbi_hydro::regime::Regime<Sc, D>,
+    M: symbi_geometry::Metric<Sc, D> + Copy,
+    E: symbi_hydro::eos::Eos<Sc>,
     S: symbi_xpu::ExecutionSpace,
     Mem: symbi_xpu::MemorySpace,
 {
@@ -205,7 +205,7 @@ where
             ev.spec.name()
         );
 
-        let bg = self.geom.block_geometry(self.physics.metric);
+        let bg = self.geom.block_geometry_at::<Sc, _>(self.physics.metric);
         // the lab-frame measure: on a homologously expanding mesh the conserved density
         // multiplies the physical volume, so an extensive total stays constant as a(t) grows.
         let a = self.motion.a;
@@ -233,10 +233,10 @@ where
         let pre_field = self.fields.prim.pre.as_ref();
         let jit = ev.eval.jit_components(CENSUS_FIELD);
         for c in self.geom.interior.iter() {
-            let rho = *self.fields.prim.rho.view().at(c);
-            let vel: [f64; DOF] = std::array::from_fn(|k| *self.fields.prim.vel[k].view().at(c));
-            let pre = pre_field.map_or(0.0, |f| *f.view().at(c));
-            let dv = bg.labframe_volume(c, a);
+            let rho = self.fields.prim.rho.view().at(c).to_f64();
+            let vel: [f64; DOF] = std::array::from_fn(|k| self.fields.prim.vel[k].view().at(c).to_f64());
+            let pre = pre_field.map_or(0.0, |f| f.view().at(c).to_f64());
+            let dv = bg.labframe_volume(c, Sc::from_f64(a)).to_f64();
             let x = self.geom.expression_point(c);
 
             let mut inbuf = [0.0f64; MAX_PARAMS];

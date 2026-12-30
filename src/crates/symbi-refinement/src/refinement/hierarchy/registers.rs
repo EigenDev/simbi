@@ -15,22 +15,24 @@ use super::super::transfer::{bcell_from_bface_region, copy_field_region};
 use super::Hierarchy;
 use super::construction::uniform_cartesian;
 use symbi_algebra::Domain;
+use symbi_algebra::OrderedNumeric;
 use symbi_geometry::Metric;
+use symbi_hydro::Scalar;
 use symbi_hydro::regime::Regime;
 use symbi_sim::driver::prof;
 use symbi_sim::state::ConsFieldsGeneric;
 use symbi_sim::substrate_seam::KernelSet;
 use symbi_xpu::{ExecutionSpace, MemorySpace};
 
-impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>
-    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>
+impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>
+    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     /// a single level with receiving register faces: this tile holds the coarse cells a
     /// neighbor's fine faces correct. `slabs` names each face by `(ax, side)` of the patch it
@@ -125,7 +127,10 @@ where
         if uniform_cartesian(&l.state) {
             reg.apply_uniform(&l.state.fields.cons, &l.state.geom.dx);
         } else {
-            let geo = l.state.geom.block_geometry(l.state.physics.metric);
+            let geo = l
+                .state
+                .geom
+                .block_geometry_at::<Sc, _>(l.state.physics.metric);
             reg.apply(&l.state.fields.cons, &geo);
         }
         self.recover_level(level);
@@ -167,7 +172,10 @@ where
                     }
                 }
             } else {
-                let geo = l.state.geom.block_geometry(l.state.physics.metric);
+                let geo = l
+                    .state
+                    .geom
+                    .block_geometry_at::<Sc, _>(l.state.physics.metric);
                 reg.apply(&l.state.fields.cons, &geo);
             }
         }
@@ -256,9 +264,14 @@ where
 }
 
 /// restore the hydrodynamic conserved state over an inactive composite-grid region.
-pub(super) fn restore_cons_region<const D: usize, const DOF: usize, Mem: MemorySpace>(
-    src: &ConsFieldsGeneric<D, DOF, Mem>,
-    dst: &ConsFieldsGeneric<D, DOF, Mem>,
+pub(super) fn restore_cons_region<
+    const D: usize,
+    const DOF: usize,
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+>(
+    src: &ConsFieldsGeneric<D, DOF, Mem, Sc>,
+    dst: &ConsFieldsGeneric<D, DOF, Mem, Sc>,
     region: &Domain<D>,
 ) {
     copy_field_region(&src.den, &dst.den, region);

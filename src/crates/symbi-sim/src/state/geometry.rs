@@ -264,6 +264,14 @@ impl<const D: usize> PartitionGeometry<D> {
         &self,
         metric: M,
     ) -> symbi_geometry::BlockGeometry<M, f64, D> {
+        self.block_geometry_at(metric)
+    }
+
+    /// measure cell volumes and areas in the scalar type used by the flux register.
+    pub fn block_geometry_at<Sc: Scalar, M: Metric<Sc, D> + Copy>(
+        &self,
+        metric: M,
+    ) -> symbi_geometry::BlockGeometry<M, Sc, D> {
         // the grid's real coordinate roles, so the cell volume knows which coordinates are
         // unresolved: a cylindrical (R, z) plane leaves phi ungridded, an (R, phi) disk leaves z.
         let axes: [usize; D] = std::array::from_fn(|d| self.axes[d]);
@@ -272,7 +280,12 @@ impl<const D: usize> PartitionGeometry<D> {
         let block = if let Some(maps) = self.maps {
             symbi_geometry::BlockGeometry::with_maps(metric, maps, axes)
         } else {
-            symbi_geometry::BlockGeometry::uniform(metric, self.x_lo, self.dx, axes)
+            symbi_geometry::BlockGeometry::uniform(
+                metric,
+                self.x_lo.map(Sc::from_f64),
+                self.dx.map(Sc::from_f64),
+                axes,
+            )
         };
         block.with_index_offset(self.index_offset)
     }

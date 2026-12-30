@@ -7,6 +7,8 @@
 //   cargo check -p symbi-refinement
 // =============================================================================
 
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 use super::{
     BoundaryType, Domain, ExecutionSpace, HaloTransport, Hierarchy, KernelSet,
     MemorySpace, Metric, PrimStencil, Regime, Space, StageCollective, StencilTime,
@@ -18,8 +20,8 @@ use super::{
 /// interior, and every tile then corrects with the knowledge of trouble against its cuts, so
 /// the two tiles sharing a face take the same corrected flux there. returns true on a stage
 /// retry request from any tile.
-pub(super) fn decomposed_level_stage<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T>(
-    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub(super) fn decomposed_level_stage<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T, Sc: Scalar + OrderedNumeric>(
+    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     plan: &LevelExchange<NDIM>,
     transport: &T,
     ii: usize,
@@ -27,13 +29,13 @@ pub(super) fn decomposed_level_stage<R, const NDIM: usize, const DOF: usize, M, 
     alpha0: f64,
 ) -> bool
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
+    T: HaloTransport<Sc>,
 {
     let mut level_stage = TiledLevelStage {
         tiles, plan, transport, ii, dt, alpha0, receipt_starts: vec![0; plan.order.len()],
@@ -45,17 +47,17 @@ where
 /// one stage of one level across the in-process tiles holding it: each tile folds on its device
 /// through the hierarchy's own stage halves, the troubled flags cross the level's cuts by the
 /// in-process exchange, and every agreement is the tiles' own
-struct TiledLevelStage<'a, R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T>
+struct TiledLevelStage<'a, R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T, Sc: Scalar + OrderedNumeric>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
+    T: HaloTransport<Sc>,
 {
-    tiles: &'a mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+    tiles: &'a mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     plan: &'a LevelExchange<NDIM>,
     transport: &'a T,
     ii: usize,
@@ -65,15 +67,15 @@ where
     receipt_starts: Vec<usize>,
 }
 
-impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T> StageCollective for TiledLevelStage<'_, R, NDIM, DOF, M, E, S, Mem, K, T>
+impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T, Sc: Scalar + OrderedNumeric> StageCollective for TiledLevelStage<'_, R, NDIM, DOF, M, E, S, Mem, K, T, Sc>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
+    T: HaloTransport<Sc>,
 {
     type Error = std::convert::Infallible;
 
@@ -130,18 +132,18 @@ where
 /// `devices[k]` is order-aligned. cut faces are `CoarseFine` (so `ghost_fill` leaves them for the
 /// exchange); the sub-grid's outer faces are the patch's coarse-fine boundary (prolong-filled) or a
 /// physical boundary, neither of which `exchange_grid` touches (it moves only internal cuts).
-pub(super) fn exchange_level_halos<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T>(
-    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub(super) fn exchange_level_halos<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T, Sc: Scalar + OrderedNumeric>(
+    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     plan: &LevelExchange<NDIM>,
     transport: &T,
 ) where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
+    T: HaloTransport<Sc>,
 {
     let (level, order, devices) = (plan.level, &plan.order, &plan.devices);
     prof("exchange_drain", || drain_devices::<Mem>(devices));
@@ -162,17 +164,17 @@ pub(super) fn exchange_level_halos<R, const NDIM: usize, const DOF: usize, M, E,
 /// interior, grown into its ghosts across every side lying on no cut and no periodic seam (the
 /// root's physical faces, a refined level's physical and coarse-fine faces). the boxes of the
 /// tiles holding the level cover the whole level and those ghost layers once each
-fn cells_held<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>(
-    tile: &Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>,
+fn cells_held<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>(
+    tile: &Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>,
     level: usize,
 ) -> Domain<NDIM>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     let data = &tile.levels[level];
     let state = &data.state;
@@ -200,20 +202,20 @@ fn shifted<const NDIM: usize>(d: &Domain<NDIM>, by: [isize; NDIM]) -> Domain<NDI
 
 /// gather the root primitives of time level `time` into every first refined level's prim
 /// stencil (`gather_prim_stencils_at` of the root)
-pub fn gather_prim_stencils<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T>(
-    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub fn gather_prim_stencils<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T, Sc: Scalar + OrderedNumeric>(
+    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     devices: &[i32],
     transport: &T,
     time: StencilTime,
 ) -> usize
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
+    T: HaloTransport<Sc>,
 {
     gather_prim_stencils_at(tiles, 0, devices, transport, time)
 }
@@ -225,21 +227,21 @@ where
 /// level is gathered at the parent step's entry and the new one after the parent's stages and
 /// tail. `devices[i]` is tile `i`'s device. returns the number of values that crossed between
 /// tiles
-pub fn gather_prim_stencils_at<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T>(
-    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub fn gather_prim_stencils_at<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T, Sc: Scalar + OrderedNumeric>(
+    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     level: usize,
     devices: &[i32],
     transport: &T,
     time: StencilTime,
 ) -> usize
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
+    T: HaloTransport<Sc>,
 {
     if tiles.iter().all(|t| t.prim_stencil_at(level + 1).is_none()) {
         return 0;
@@ -247,9 +249,9 @@ where
     drain_devices::<Mem>(devices);
     // the tiles holding the level; a refined level's stencil lies inside the domain (the builder
     // refuses a level spanning a wrapping axis), so its images are the identity alone
-    let holds = |t: &Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>| t.levels.len() > level;
+    let holds = |t: &Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>| t.levels.len() > level;
     let held: Vec<Option<Domain<NDIM>>> = tiles.iter().map(|t| holds(t).then(|| cells_held(t, level))).collect();
-    let offset = |t: &Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>| t.levels[level].state.geom.index_offset;
+    let offset = |t: &Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>| t.levels[level].state.geom.index_offset;
     let period: [isize; NDIM] = std::array::from_fn(|ax| {
         tiles.iter().filter(|t| holds(t)).map(|t| t.levels[level].state.geom.interior.spaces[ax].hi + offset(t)[ax]).max().unwrap_or(0)
     });
@@ -274,8 +276,8 @@ where
             StencilTime::New => &stencil.new,
         };
         let parent = &tile.levels[level].state;
-        let src = PrimStencil::<NDIM, DOF, Mem>::components(&parent.fields.prim);
-        let dst = PrimStencil::<NDIM, DOF, Mem>::components(dst);
+        let src = PrimStencil::<NDIM, DOF, Mem, Sc>::components(&parent.fields.prim);
+        let dst = PrimStencil::<NDIM, DOF, Mem, Sc>::components(dst);
         assert_eq!(src.len(), dst.len(), "tile {i}: the prim stencil carries level {level}'s primitive components");
         let own = stencil.domain.intersect(&parent.geom.allocated);
         symbi_xpu::with_device(devices[i], || {
@@ -298,7 +300,7 @@ where
                     let off_j = offset(source);
                     let src_region = shifted(&cells, std::array::from_fn(|ax| -off_j[ax]));
                     let dst_region = shifted(&cells, std::array::from_fn(|ax| -image[ax] - off_i[ax]));
-                    let from = PrimStencil::<NDIM, DOF, Mem>::components(&source.levels[level].state.fields.prim);
+                    let from = PrimStencil::<NDIM, DOF, Mem, Sc>::components(&source.levels[level].state.fields.prim);
                     for (s, d) in from.iter().zip(&dst) {
                         transport.copy_region(s, &src_region, d, &dst_region, devices[j], devices[i]);
                     }
@@ -335,20 +337,20 @@ where
 /// are invalidated again until the first step gathers them. a tile prolonging an input beyond the
 /// stencil's is refused first (`Hierarchy::prim_stencil_admission`). `counts` is the root tile grid,
 /// `devices[i]` tile `i`'s device
-pub fn prime_decomposed_levels<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T>(
-    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub fn prime_decomposed_levels<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T, Sc: Scalar + OrderedNumeric>(
+    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     counts: [usize; NDIM],
     devices: &[i32],
     transport: &T,
 ) -> Result<(), String>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
+    T: HaloTransport<Sc>,
 {
     for tile in tiles.iter() {
         tile.prim_stencil_admission()?;

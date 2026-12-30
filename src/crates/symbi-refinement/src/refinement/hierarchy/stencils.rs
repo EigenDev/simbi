@@ -10,32 +10,34 @@
 use super::super::transfer::{copy_field, face_stencil_boxes};
 use super::{FaceStencil, Hierarchy, LevelData, PrimStencil};
 use symbi_algebra::Domain;
+use symbi_algebra::OrderedNumeric;
 use symbi_geometry::Metric;
 use symbi_grid::Field;
+use symbi_hydro::Scalar;
 use symbi_hydro::regime::Regime;
 use symbi_sim::state::{Boundaries, BoundaryType, PrimFieldsGeneric};
 use symbi_sim::substrate_seam::KernelSet;
 use symbi_xpu::{ExecutionSpace, MemorySpace};
 
-impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>
-    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>
+impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>
+    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     /// the gathered parent stencil of the first refined level, when a patch face on a root cut
     /// prolongs past the root halo
-    pub fn prim_stencil(&self) -> Option<&PrimStencil<NDIM, DOF, Mem>> {
+    pub fn prim_stencil(&self) -> Option<&PrimStencil<NDIM, DOF, Mem, Sc>> {
         self.prim_stencil_at(1)
     }
 
     /// the gathered parent stencil of refined level `level`, when a patch face of that level on a
     /// cut of its parent level prolongs past the parent's halo
-    pub fn prim_stencil_at(&self, level: usize) -> Option<&PrimStencil<NDIM, DOF, Mem>> {
+    pub fn prim_stencil_at(&self, level: usize) -> Option<&PrimStencil<NDIM, DOF, Mem, Sc>> {
         self.levels.get(level).and_then(|l| l.prim_stencil.as_ref())
     }
 
@@ -76,7 +78,7 @@ where
     /// cross slope. a local prime leaves that row and its corners to the
     /// collective. stencil planning includes it so the gather reaches it.
     pub(super) fn prolonged_face_boundaries(
-        fine: &LevelData<R, NDIM, DOF, M, E, S, Mem, K>,
+        fine: &LevelData<R, NDIM, DOF, M, E, S, Mem, K, Sc>,
         deferred: [[bool; 2]; NDIM],
     ) -> Boundaries<NDIM> {
         let mut prolonged = fine.state.boundaries.clone();
@@ -208,12 +210,12 @@ where
 
     /// refined level `level`'s faces at its substep's start, the old-time source of a neighbor's
     /// stencil of the level below
-    pub fn level_face_entry(&self, level: usize) -> Option<&[Field<f64, NDIM, Mem>]> {
+    pub fn level_face_entry(&self, level: usize) -> Option<&[Field<Sc, NDIM, Mem>]> {
         self.level_face_entry.get(level).and_then(|e| e.as_deref())
     }
 
     /// refined level `level`'s parent face stencil
-    pub fn face_stencil_of(&self, level: usize) -> Option<&FaceStencil<NDIM, Mem>> {
+    pub fn face_stencil_of(&self, level: usize) -> Option<&FaceStencil<NDIM, Mem, Sc>> {
         self.levels.get(level).and_then(|l| l.face_stencil.as_ref())
     }
 
@@ -286,13 +288,13 @@ where
     }
 
     /// the root primitives this tile gives to parent prim stencils, at the attempt's entry
-    pub fn prim_entry(&self) -> Option<&PrimFieldsGeneric<NDIM, DOF, Mem>> {
+    pub fn prim_entry(&self) -> Option<&PrimFieldsGeneric<NDIM, DOF, Mem, Sc>> {
         self.prim_entry_at(0)
     }
 
     /// level `level`'s primitives this tile gives to the finer level's parent prim stencils, at
     /// the entry of the level's current step
-    pub fn prim_entry_at(&self, level: usize) -> Option<&PrimFieldsGeneric<NDIM, DOF, Mem>> {
+    pub fn prim_entry_at(&self, level: usize) -> Option<&PrimFieldsGeneric<NDIM, DOF, Mem, Sc>> {
         self.prim_entry.get(level).and_then(Option::as_ref)
     }
 
@@ -327,7 +329,7 @@ where
     }
 
     /// the root's faces at the attempt's entry, the old-time source of a neighbor's stencil
-    pub fn face_entry(&self) -> Option<&[Field<f64, NDIM, Mem>]> {
+    pub fn face_entry(&self) -> Option<&[Field<Sc, NDIM, Mem>]> {
         self.face_entry.as_deref()
     }
 
@@ -354,7 +356,7 @@ where
         }
     }
 
-    pub fn face_stencil(&self) -> Option<&FaceStencil<NDIM, Mem>> {
+    pub fn face_stencil(&self) -> Option<&FaceStencil<NDIM, Mem, Sc>> {
         self.levels.get(1).and_then(|l| l.face_stencil.as_ref())
     }
 }
@@ -365,15 +367,25 @@ where
 /// measured per-root-step stall at production sizes (~0.7 gb per step at
 /// n = 256); the dispatch setup only matters on demo grids where the copy
 /// is microseconds anyway.
-pub(super) fn save_prim_old<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>(
-    lvl: &LevelData<R, NDIM, DOF, M, E, S, Mem, K>,
+pub(super) fn save_prim_old<
+    R,
+    const NDIM: usize,
+    const DOF: usize,
+    M,
+    E,
+    S,
+    Mem,
+    K,
+    Sc: Scalar + OrderedNumeric,
+>(
+    lvl: &LevelData<R, NDIM, DOF, M, E, S, Mem, K, Sc>,
 ) where
-    R: Regime<f64, NDIM>,
-    M: Metric<f64, NDIM> + Copy,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy>,
+    R: Regime<Sc, NDIM>,
+    M: Metric<Sc, NDIM> + Copy,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy>,
     S: ExecutionSpace,
     Mem: MemorySpace,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     let po = lvl
         .prim_old

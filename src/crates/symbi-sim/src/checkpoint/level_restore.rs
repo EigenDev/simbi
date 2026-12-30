@@ -25,15 +25,24 @@ use symbi_hydro::regime::Regime;
 use symbi_io::{Hdf5Backend, IoBackend, TreeBuf};
 use symbi_xpu::{ExecutionSpace, MemorySpace};
 
-pub fn load_checkpoint_level<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+pub fn load_checkpoint_level<
+    R,
+    const D: usize,
+    const DOF: usize,
+    M,
+    E,
+    S,
+    Mem,
+    Sc: super::FieldScalar,
+>(
+    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
     path: &str,
     level_index: usize,
 ) -> Result<CheckpointMeta>
 where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy,
-    E: Eos<f64>,
+    R: Regime<Sc, D>,
+    M: Metric<Sc, D> + Copy,
+    E: Eos<Sc>,
     S: ExecutionSpace,
     Mem: MemorySpace,
 {
@@ -42,31 +51,49 @@ where
 }
 
 /// every read and check `load_checkpoint_level` performs, with no write to the store
-pub fn check_checkpoint_level<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+pub fn check_checkpoint_level<
+    R,
+    const D: usize,
+    const DOF: usize,
+    M,
+    E,
+    S,
+    Mem,
+    Sc: super::FieldScalar,
+>(
+    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
     path: &str,
     level_index: usize,
 ) -> Result<()>
 where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy,
-    E: Eos<f64>,
+    R: Regime<Sc, D>,
+    M: Metric<Sc, D> + Copy,
+    E: Eos<Sc>,
     S: ExecutionSpace,
     Mem: MemorySpace,
 {
     checkpoint_level_pass(sim, path, level_index, RestorePass::Check).map(|_| ())
 }
 
-fn checkpoint_level_pass<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+fn checkpoint_level_pass<
+    R,
+    const D: usize,
+    const DOF: usize,
+    M,
+    E,
+    S,
+    Mem,
+    Sc: super::FieldScalar,
+>(
+    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
     path: &str,
     level_index: usize,
     pass: RestorePass,
 ) -> Result<CheckpointMeta>
 where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy,
-    E: Eos<f64>,
+    R: Regime<Sc, D>,
+    M: Metric<Sc, D> + Copy,
+    E: Eos<Sc>,
     S: ExecutionSpace,
     Mem: MemorySpace,
 {
@@ -288,7 +315,7 @@ where
             return finish_check(&tree, sim.immersed.as_ref(), sim.geom.coords, meta);
         }
         sim.tracers = Some(population);
-        let geometry = sim.geom.block_geometry(sim.physics.metric);
+        let geometry = sim.geom.block_geometry_at::<Sc, _>(sim.physics.metric);
         let layout = symbi_sim_tracers::TransportLayout::single(&sim.geom.interior);
         symbi_sim_tracers::refresh_derived_positions_store(&mut sim.store, &geometry, layout);
     }
@@ -306,19 +333,19 @@ where
     Ok(meta)
 }
 
-fn restore_field<const D: usize, Mem: MemorySpace>(
+fn restore_field<const D: usize, Mem: MemorySpace, Sc: super::FieldScalar>(
     tree: &TreeBuf,
     name: &str,
-    field: &symbi_grid::Field<f64, D, Mem>,
+    field: &symbi_grid::Field<Sc, D, Mem>,
     domain: &symbi_algebra::Domain<D>,
     pass: RestorePass,
 ) -> Result<()> {
     let ds = tree
         .find_dataset(name)
         .ok_or_else(|| IoError::MissingPath(name.into()))?;
-    let data = ds.data.as_f64().ok_or_else(|| IoError::TypeMismatch {
+    let data = Sc::values(&ds.data).ok_or_else(|| IoError::TypeMismatch {
         path: name.into(),
-        expected: "f64",
+        expected: Sc::DTYPE.name(),
         actual: ds.data.dtype().name(),
     })?;
     let vol = domain.volume();

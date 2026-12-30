@@ -172,8 +172,13 @@ pub fn advance_continuous_tracers<const D: usize, Mem: symbi_xpu::MemorySpace>(
 }
 
 /// affine logical-to-physical maps at the endpoints of one accepted step.
-pub fn continuous_tracer_mesh_step<const D: usize, const DOF: usize, Mem>(
-    sim: &FieldStore<D, DOF, Mem, f64>,
+pub fn continuous_tracer_mesh_step<
+    const D: usize,
+    const DOF: usize,
+    Mem,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
     dt: f64,
 ) -> (f64, f64, [f64; D], [f64; D])
 where

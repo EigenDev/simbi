@@ -32,8 +32,8 @@ use symbi_xpu::{ExecutionSpace, MemorySpace, with_device};
 /// with the troubled flags across the cuts; every tile restored afterwards. a worker holding no tile
 /// of a level takes every point and vote of it
 #[allow(clippy::too_many_arguments)]
-pub(super) fn probe_refined_target<R, const D: usize, const DOF: usize, M, E, S, Mem, K, T, L>(
-    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub(super) fn probe_refined_target<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc, T, L>(
+    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     held: &Held<'_>,
     plans: &RefinedPlans<'_, D>,
     depth: usize,
@@ -41,16 +41,17 @@ pub(super) fn probe_refined_target<R, const D: usize, const DOF: usize, M, E, S,
     fabric: &mut Fabric<L>,
     deadline: Duration,
     timing: &mut WorkerTiming,
-    seed: &mut dyn FnMut(&Hierarchy<R, D, DOF, M, E, S, Mem, K>) -> Result<(), String>,
+    seed: &mut dyn FnMut(&Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>) -> Result<(), String>,
 ) -> Result<(), WorkerError>
 where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<D, DOF, Mem, Sc>,
+    T: HaloTransport<Sc> + HaloTransport,
     L: Link,
 {
     use super::super::equilibrium::{
@@ -62,23 +63,24 @@ where
     let numerics = |detail: String| WorkerError::Numerics(detail);
     // the tiles holding level `ll` on this worker, their ids on the level's plan, the plan and the
     // devices by id
-    let members =
-        |ll: usize, tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>]| -> (Vec<usize>, Vec<TileId>) {
-            let mut ks = Vec::new();
-            let mut ids = Vec::new();
-            for k in 0..tiles.len() {
-                let id = if ll == 0 {
-                    Some(held.root_ids[k])
-                } else {
-                    held.level_ids(ll)[k]
-                };
-                if let Some(id) = id {
-                    ks.push(k);
-                    ids.push(id);
-                }
+    let members = |ll: usize,
+                   tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>]|
+     -> (Vec<usize>, Vec<TileId>) {
+        let mut ks = Vec::new();
+        let mut ids = Vec::new();
+        for k in 0..tiles.len() {
+            let id = if ll == 0 {
+                Some(held.root_ids[k])
+            } else {
+                held.level_ids(ll)[k]
+            };
+            if let Some(id) = id {
+                ks.push(k);
+                ids.push(id);
             }
-            (ks, ids)
-        };
+        }
+        (ks, ids)
+    };
     let plan_of = |ll: usize| -> &PlanExchange<'_, D> {
         match ll {
             0 => &plans.root,
@@ -115,7 +117,7 @@ where
             });
         }
         {
-            let mut lists: Vec<Vec<&Field<f64, D, Mem>>> =
+            let mut lists: Vec<Vec<&Field<Sc, D, Mem>>> =
                 (0..plan.plan().n_tiles()).map(|_| Vec::new()).collect();
             for (r, &k) in ks.iter().enumerate() {
                 lists[ids[r].0 as usize] = plan_fields(&tiles[k].levels[ll].state);

@@ -40,12 +40,20 @@ pub struct FieldDecimation {
     pub preserve_aspect: bool,
 }
 
-impl<R, const D: usize, const DOF: usize, M, E, S, Mem>
-    SimStateGeneric<R, D, DOF, M, E, S, Mem, f64>
+impl<
+    R,
+    const D: usize,
+    const DOF: usize,
+    M,
+    E,
+    S,
+    Mem,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+> SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>
 where
-    R: Regime<f64, D>,
-    M: Metric<f64, D> + Copy,
-    E: Eos<f64>,
+    R: Regime<Sc, D>,
+    M: Metric<Sc, D> + Copy,
+    E: Eos<Sc>,
     S: ExecutionSpace,
     Mem: MemoryStorage,
 {
@@ -61,7 +69,7 @@ where
         if self.fields.prim.pre.is_some() {
             v.push((FieldKind::Pressure, "pressure"));
         }
-        if <R as Regime<f64, D>>::SPEC.is_relativistic {
+        if <R as Regime<Sc, D>>::SPEC.is_relativistic {
             v.push((FieldKind::LorentzW, "lorentz W"));
         }
         if self.fields.mhd.is_some() {
@@ -82,18 +90,18 @@ where
         Mem: MemorySpace,
     {
         match kind {
-            FieldKind::Density => *self.fields.prim.rho.view().at(c) as f64,
+            FieldKind::Density => self.fields.prim.rho.view().at(c).to_f64(),
             FieldKind::Pressure => self
                 .fields
                 .prim
                 .pre
                 .as_ref()
-                .map(|p| *p.view().at(c) as f64)
+                .map(|p| p.view().at(c).to_f64())
                 .unwrap_or(0.0),
             FieldKind::LorentzW => {
                 let mut v2 = 0.0_f64;
                 for k in 0..DOF {
-                    let vk = *self.fields.prim.vel[k].view().at(c) as f64;
+                    let vk = self.fields.prim.vel[k].view().at(c).to_f64();
                     v2 += vk * vk;
                 }
                 if v2 < 1.0 {
@@ -106,7 +114,7 @@ where
                 Some(mhd) => {
                     let mut b2 = 0.0_f64;
                     for k in 0..DOF {
-                        let bk = *mhd.bcell[k].view().at(c) as f64;
+                        let bk = mhd.bcell[k].view().at(c).to_f64();
                         b2 += bk * bk;
                     }
                     b2.sqrt()

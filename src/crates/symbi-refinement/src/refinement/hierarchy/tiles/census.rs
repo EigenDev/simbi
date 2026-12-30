@@ -7,22 +7,24 @@
 //   cargo check -p symbi-refinement
 // =============================================================================
 
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 use super::{ExecutionSpace, Hierarchy, KernelSet, MemorySpace, Metric, Regime};
 
 /// the root-step census partials of a set of tiles at their root's clock: every level's tiles
 /// reduce their leaf cells against the first tile root's registrations, on `device(tile)`, and the
 /// exact partials of every level and tile merge
-pub fn tiles_root_step_census<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>(
-    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub fn tiles_root_step_census<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>(
+    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     device: impl Fn(usize) -> i32,
 ) -> Vec<symbi_sim::census::CensusPartial>
 where
-    R: Regime<f64, NDIM>,
-    M: Metric<f64, NDIM> + Copy,
-    E: symbi_hydro::eos::Eos<f64>,
+    R: Regime<Sc, NDIM>,
+    M: Metric<Sc, NDIM> + Copy,
+    E: symbi_hydro::eos::Eos<Sc>,
     S: ExecutionSpace,
     Mem: MemorySpace,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     let root_step = Some(symbi_sim::census::Cadence::RootStep);
     let now = tiles[0].levels[0].state.time;
@@ -48,19 +50,19 @@ where
 /// partials merge, as the single hierarchy samples the whole level. with no holder here, each
 /// census due at `now` takes its identity partial, so a part holding none of the level sends the
 /// form every holder sends
-pub fn tiles_level_census<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>(
-    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub fn tiles_level_census<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>(
+    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     level: usize,
     now: f64,
     device: impl Fn(usize) -> i32,
 ) -> Vec<symbi_sim::census::CensusPartial>
 where
-    R: Regime<f64, NDIM>,
-    M: Metric<f64, NDIM> + Copy,
-    E: symbi_hydro::eos::Eos<f64>,
+    R: Regime<Sc, NDIM>,
+    M: Metric<Sc, NDIM> + Copy,
+    E: symbi_hydro::eos::Eos<Sc>,
     S: ExecutionSpace,
     Mem: MemorySpace,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     let registrations = &tiles[0].levels[0].state.store.censuses;
     let holders: Vec<usize> = (0..tiles.len()).filter(|&i| tiles[i].levels.len() > level).collect();
@@ -95,18 +97,18 @@ where
 }
 
 /// record the per-level sample of `level` at `now` on every tile's root, which owns the history
-pub fn record_tiles_level_census<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>(
-    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub fn record_tiles_level_census<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>(
+    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     level: usize,
     now: f64,
     partials: &[symbi_sim::census::CensusPartial],
 ) where
-    R: Regime<f64, NDIM>,
-    M: Metric<f64, NDIM> + Copy,
-    E: symbi_hydro::eos::Eos<f64>,
+    R: Regime<Sc, NDIM>,
+    M: Metric<Sc, NDIM> + Copy,
+    E: symbi_hydro::eos::Eos<Sc>,
     S: ExecutionSpace,
     Mem: MemorySpace,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     for tile in tiles.iter_mut() {
         tile.levels[0].state.store.record_census(now, level, partials);

@@ -60,8 +60,8 @@ pub(super) struct NestedStep<'a, 'p, const D: usize, T> {
 /// level's patch faces on its parent's cuts cross at each stage point to the parent tiles holding
 /// the cells they correct. returns whether some worker rejected the step
 #[allow(clippy::too_many_arguments)]
-pub(super) fn nested_subcycle<R, const D: usize, const DOF: usize, M, E, S, Mem, K, T, L>(
-    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub(super) fn nested_subcycle<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc, T, L>(
+    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     cx: &NestedStep<'_, '_, D, T>,
     fabric: &mut Fabric<L>,
     timing: &mut WorkerTiming,
@@ -71,13 +71,14 @@ pub(super) fn nested_subcycle<R, const D: usize, const DOF: usize, M, E, S, Mem,
     dt: f64,
 ) -> Result<bool, WorkerError>
 where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<D, DOF, Mem, Sc>,
+    T: HaloTransport<Sc> + HaloTransport,
     L: Link,
 {
     let (step, attempt, deadline) = (cx.step, cx.attempt, cx.deadline);
@@ -94,11 +95,11 @@ where
     let dev = |r: usize| devices[ids[r].0 as usize];
     let level_dt = dt / RATIO as f64;
     // the level's state at one of its points, then its physical ghosts
-    let exchange = |tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+    let exchange = |tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
                     fabric: &mut Fabric<L>,
                     timing: &mut WorkerTiming,
                     point: ExchangePoint| {
-        let mut lists: Vec<Vec<&Field<f64, D, Mem>>> =
+        let mut lists: Vec<Vec<&Field<Sc, D, Mem>>> =
             (0..plan.plan().n_tiles()).map(|_| Vec::new()).collect();
         for (r, &k) in mine.iter().enumerate() {
             lists[ids[r].0 as usize] = plan_fields(&tiles[k].levels[level].state);
@@ -126,14 +127,14 @@ where
         }
         Ok::<(), WorkerError>(())
     };
-    let audit = |tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+    let audit = |tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
                  fabric: &mut Fabric<L>,
                  report: &mut WorkerReport,
                  point: ExchangePoint| {
         if !(cx.audit_every && plan.has_audits()) {
             return Ok::<(), WorkerError>(());
         }
-        let mut lists: Vec<Vec<&Field<f64, D, Mem>>> =
+        let mut lists: Vec<Vec<&Field<Sc, D, Mem>>> =
             (0..plan.plan().n_tiles()).map(|_| Vec::new()).collect();
         for (r, &k) in mine.iter().enumerate() {
             lists[ids[r].0 as usize] = plan_fields(&tiles[k].levels[level].state);
@@ -225,14 +226,14 @@ where
                 // prim stencils from this level's state at the substep's start and after its stages,
                 // and at every stage the units of this level's patch faces on its parent's cuts
                 let n = plan.plan().n_tiles();
-                let mut state: Vec<Vec<&Field<f64, D, Mem>>> = (0..n).map(|_| Vec::new()).collect();
-                let mut old_src: Vec<Vec<&Field<f64, D, Mem>>> =
+                let mut state: Vec<Vec<&Field<Sc, D, Mem>>> = (0..n).map(|_| Vec::new()).collect();
+                let mut old_src: Vec<Vec<&Field<Sc, D, Mem>>> =
                     (0..n).map(|_| Vec::new()).collect();
-                let mut new_src: Vec<Vec<&Field<f64, D, Mem>>> =
+                let mut new_src: Vec<Vec<&Field<Sc, D, Mem>>> =
                     (0..n).map(|_| Vec::new()).collect();
-                let mut old_dst: Vec<Vec<&Field<f64, D, Mem>>> =
+                let mut old_dst: Vec<Vec<&Field<Sc, D, Mem>>> =
                     (0..n).map(|_| Vec::new()).collect();
-                let mut new_dst: Vec<Vec<&Field<f64, D, Mem>>> =
+                let mut new_dst: Vec<Vec<&Field<Sc, D, Mem>>> =
                     (0..n).map(|_| Vec::new()).collect();
                 for (r, &k) in mine.iter().enumerate() {
                     let t = ids[r].0 as usize;

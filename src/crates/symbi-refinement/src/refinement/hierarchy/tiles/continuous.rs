@@ -7,6 +7,8 @@
 //   cargo check -p symbi-refinement
 // =============================================================================
 
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 use super::{
     BandSeam, BandSide, Boundaries, BoundaryType, ExecutionSpace, Field,
     LevelExchange, HaloTransport, Hierarchy, KernelSet, MemorySpace, Metric, Regime,
@@ -16,18 +18,18 @@ use super::{
 /// the whole domain's extent and the boundary each axis presents to a continuous tracer: the root
 /// tiles' bounds joined, periodic on an axis the root closes into a ring, elsewhere the condition
 /// the outermost root tile carries
-pub(super) fn whole_continuous_domain<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>(
-    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub(super) fn whole_continuous_domain<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>(
+    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
 ) -> ([(f64, f64); NDIM], Boundaries<NDIM>)
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
-    let bounds_of = |t: &Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>| symbi_sim::tracers::partition_physical_bounds(&t.levels[0].state.geom);
+    let bounds_of = |t: &Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>| symbi_sim::tracers::partition_physical_bounds(&t.levels[0].state.geom);
     let bounds: [(f64, f64); NDIM] = std::array::from_fn(|dd| {
         tiles.iter().map(|t| bounds_of(t)[dd]).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (l, h)| (lo.min(l), hi.max(h)))
     });
@@ -43,23 +45,23 @@ where
 }
 
 /// carry every tile's band anchors on level `level` into its neighbors' cut ghosts
-fn exchange_level_band_anchor<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T>(
-    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+fn exchange_level_band_anchor<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T, Sc: Scalar + OrderedNumeric>(
+    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     plan: &LevelExchange<NDIM>,
     transport: &T,
 ) where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
+    T: HaloTransport<Sc>,
 {
     let (level, order, devices) = (plan.level, &plan.order, &plan.devices);
     drain_devices::<Mem>(devices);
     let states = plan.states(tiles);
-    let anchors: Vec<&Field<f64, NDIM, Mem>> = order
+    let anchors: Vec<&Field<Sc, NDIM, Mem>> = order
         .iter()
         .map(|&i| {
             let l = &tiles[i].levels[level];
@@ -76,19 +78,19 @@ fn exchange_level_band_anchor<R, const NDIM: usize, const DOF: usize, M, E, S, M
 /// cells and the chained equilibria beside the cut cross it before the far tiles rewrite theirs.
 /// a corner cell under two bands takes their rewrites in the same order on every layout. `coarse`
 /// holds level `level` and `fine` level `level + 1`
-pub(super) fn decomposed_bands<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T>(
-    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub(super) fn decomposed_bands<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T, Sc: Scalar + OrderedNumeric>(
+    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     coarse: &LevelExchange<NDIM>,
     fine: &LevelExchange<NDIM>,
     transport: &T,
 ) where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
+    T: HaloTransport<Sc>,
 {
     let level = coarse.level;
     let holders: Vec<(usize, i32)> = fine
@@ -133,18 +135,18 @@ pub(super) fn decomposed_bands<R, const NDIM: usize, const DOF: usize, M, E, S, 
 
 /// level `level`'s materialized ito coefficients across its cuts, after each tile filled its
 /// physical and coarse-fine ghosts
-pub(super) fn exchange_level_ito<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T>(
-    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub(super) fn exchange_level_ito<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T, Sc: Scalar + OrderedNumeric>(
+    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     plan: &LevelExchange<NDIM>,
     transport: &T,
 ) where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
+    T: HaloTransport<Sc> + HaloTransport,
 {
     let devices = &plan.devices;
     drain_devices::<Mem>(devices);
@@ -154,18 +156,18 @@ pub(super) fn exchange_level_ito<R, const NDIM: usize, const DOF: usize, M, E, S
 }
 
 /// the tile holding level `level`'s cell at `position`, with the cell's local index there
-fn level_cell_holder<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>(
-    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+fn level_cell_holder<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>(
+    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     level: usize,
     position: [f64; NDIM],
 ) -> Option<(usize, [isize; NDIM])>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     tiles.iter().enumerate().find_map(|(i, t)| {
         let geom = &t.levels.get(level)?.state.geom;
@@ -184,16 +186,16 @@ where
 /// level `level`'s continuous tracers moved to the tile whose level cell holds their position, so
 /// the next substep interpolates them inside that tile's coefficients; a tracer outside every
 /// tile's level stays where it is, as it stays on its level of the single hierarchy
-pub(super) fn migrate_level_continuous<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>(
-    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub(super) fn migrate_level_continuous<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>(
+    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     level: usize,
 ) where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     let mut moved = Vec::new();
     for source in 0..tiles.len() {
@@ -237,17 +239,17 @@ pub(super) fn migrate_level_continuous<R, const NDIM: usize, const DOF: usize, M
 /// the remainder carried, the draw keyed by the level's iteration, each tracer placed in its
 /// whole-grid cell on the moved mesh through the tile holding the cell and stored there. the next
 /// id and the remainder ride every level of every tile
-pub(super) fn spawn_decomposed_continuous<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>(
-    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub(super) fn spawn_decomposed_continuous<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>(
+    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     order: &[usize],
     level: usize,
 ) where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     let Some(&holder) = order.iter().find(|&&i| tiles[i].levels.get(level).is_some_and(|l| l.state.continuous_tracers.is_some())) else {
         return;
@@ -284,10 +286,10 @@ pub(super) fn spawn_decomposed_continuous<R, const NDIM: usize, const DOF: usize
         |owner| {
             let (i, coord) = owner_of(owner).expect("a tile of the level holds every injection destination");
             let state = &tiles[i].levels[level].state;
-            let geometry = state.geom.block_geometry(state.physics.metric);
+            let geometry = state.geom.block_geometry_at::<Sc, _>(state.physics.metric);
             let (_, scale_end, _, offset_end) = symbi_sim::tracers::continuous_tracer_mesh_step(&state.store, state.dt);
             let lo: [f64; NDIM] = state.geom.stagger_coord(coord, [symbi_sim::state::Loc::Face; NDIM]);
-            let width: [f64; NDIM] = std::array::from_fn(|dd| geometry.cell_width(coord, dd));
+            let width: [f64; NDIM] = std::array::from_fn(|dd| geometry.cell_width(coord, dd).to_f64());
             (std::array::from_fn(|dd| scale_end * lo[dd] + offset_end[dd]), width.map(|value| scale_end * value))
         },
         key,
@@ -322,18 +324,18 @@ pub(super) fn spawn_decomposed_continuous<R, const NDIM: usize, const DOF: usize
 /// the continuous tracers relocated onto the finest level whose cell holds their position, on the
 /// tile holding that cell, once per accepted root step, as the single hierarchy relocates them over
 /// its levels; a tracer outside every level stays where it is
-pub(super) fn migrate_continuous_to_finest_decomposed<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>(
-    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub(super) fn migrate_continuous_to_finest_decomposed<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>(
+    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
 ) where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     let depth = tiles.iter().map(|t| t.levels.len()).max().unwrap_or(1);
-    let locate = |tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>], position: [f64; NDIM]| {
+    let locate = |tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>], position: [f64; NDIM]| {
         (0..depth).rev().find_map(|level| {
             let (i, coord) = level_cell_holder(tiles, level, position)?;
             let layout = tiles[i].tracer_layout(level);

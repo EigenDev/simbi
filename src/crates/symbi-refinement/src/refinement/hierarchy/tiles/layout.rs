@@ -8,6 +8,8 @@
 //  let plan = LevelExchange::bind(tiles, level, grid);
 // =============================================================================
 
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 use super::{
     ExecutionSpace, FieldStore, FineSubgrid, Hierarchy, KernelSet, MemorySpace, Metric, Regime,
     level_topology, prof, schedule_of_tiles,
@@ -23,18 +25,18 @@ pub(super) struct LevelExchange<const D: usize> {
 }
 
 impl<const D: usize> LevelExchange<D> {
-    pub(super) fn bind<R, const DOF: usize, M, E, S, Mem, K>(
-        tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+    pub(super) fn bind<R, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>(
+        tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
         level: usize,
         grid: FineSubgrid<D>,
     ) -> Self
     where
-        R: Regime<f64, D>,
-        M: Metric<f64, D> + Copy,
-        E: symbi_hydro::eos::Eos<f64>,
+        R: Regime<Sc, D>,
+        M: Metric<Sc, D> + Copy,
+        E: symbi_hydro::eos::Eos<Sc>,
         S: ExecutionSpace,
         Mem: MemorySpace,
-        K: KernelSet<D, DOF, Mem, f64>,
+        K: KernelSet<D, DOF, Mem, Sc>,
     {
         let FineSubgrid { counts, order, devices } = grid;
         let schedule = prof("exchange_schedule", || {
@@ -45,17 +47,17 @@ impl<const D: usize> LevelExchange<D> {
     }
 
     /// borrow the active stores in the same order as the plan's device map.
-    pub(super) fn states<'a, R, const DOF: usize, M, E, S, Mem, K>(
+    pub(super) fn states<'a, R, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>(
         &self,
-        tiles: &'a [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
-    ) -> Vec<&'a FieldStore<D, DOF, Mem, f64>>
+        tiles: &'a [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
+    ) -> Vec<&'a FieldStore<D, DOF, Mem, Sc>>
     where
-        R: Regime<f64, D>,
-        M: Metric<f64, D> + Copy,
-        E: symbi_hydro::eos::Eos<f64>,
+        R: Regime<Sc, D>,
+        M: Metric<Sc, D> + Copy,
+        E: symbi_hydro::eos::Eos<Sc>,
         S: ExecutionSpace,
         Mem: MemorySpace,
-        K: KernelSet<D, DOF, Mem, f64>,
+        K: KernelSet<D, DOF, Mem, Sc>,
     {
         self.order.iter().map(|&ii| &*tiles[ii].levels[self.level].state).collect()
     }

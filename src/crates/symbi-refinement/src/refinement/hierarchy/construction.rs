@@ -10,27 +10,29 @@
 use super::super::transfer::ProlongOrder;
 use super::{CutFaces, Hierarchy, LevelData, RefinementRegion};
 use symbi_algebra::Domain;
+use symbi_algebra::OrderedNumeric;
 use symbi_geometry::Metric;
 use symbi_grid::Field;
+use symbi_hydro::Scalar;
 use symbi_hydro::regime::Regime;
 use symbi_sim::decomp::{flatten, unflatten};
 use symbi_sim::state::SimStateGeneric;
 use symbi_sim::substrate_seam::KernelSet;
 use symbi_xpu::{ExecutionSpace, MemorySpace};
 
-impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>
-    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>
+impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>
+    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     /// a 1-level hierarchy: the degenerate case, which reproduces evolve()
     /// bit-for-bit.
-    pub fn single(state: SimStateGeneric<R, NDIM, DOF, M, E, S, Mem>, kernels: K) -> Self {
+    pub fn single(state: SimStateGeneric<R, NDIM, DOF, M, E, S, Mem, Sc>, kernels: K) -> Self {
         let tracer_root_global_cells =
             std::array::from_fn(|aa| state.geom.interior.spaces[aa].size());
         Hierarchy {
@@ -100,11 +102,11 @@ where
     /// the parent's boundary. `make_kernels` builds each fine level's kernel
     /// set from its constructed state.
     pub fn with_refinement(
-        coarse: SimStateGeneric<R, NDIM, DOF, M, E, S, Mem>,
+        coarse: SimStateGeneric<R, NDIM, DOF, M, E, S, Mem, Sc>,
         coarse_kernels: K,
         regions: &[RefinementRegion<NDIM>],
         prolong_order: ProlongOrder,
-        make_kernels: impl Fn(&SimStateGeneric<R, NDIM, DOF, M, E, S, Mem>) -> K,
+        make_kernels: impl Fn(&SimStateGeneric<R, NDIM, DOF, M, E, S, Mem, Sc>) -> K,
     ) -> symbi_xpu::Result<Self> {
         Self::with_refinement_of(
             coarse,
@@ -122,12 +124,12 @@ where
     /// the whole patch's core clipped to the tile, so every tile and the single hierarchy
     /// hold the same cells active around the patch's real faces, wherever a cut falls.
     pub fn with_refinement_of(
-        coarse: SimStateGeneric<R, NDIM, DOF, M, E, S, Mem>,
+        coarse: SimStateGeneric<R, NDIM, DOF, M, E, S, Mem, Sc>,
         coarse_kernels: K,
         regions: &[RefinementRegion<NDIM>],
         whole: &[RefinementRegion<NDIM>],
         prolong_order: ProlongOrder,
-        make_kernels: impl Fn(&SimStateGeneric<R, NDIM, DOF, M, E, S, Mem>) -> K,
+        make_kernels: impl Fn(&SimStateGeneric<R, NDIM, DOF, M, E, S, Mem, Sc>) -> K,
     ) -> symbi_xpu::Result<Self> {
         Self::refine_levels(
             coarse,
@@ -148,12 +150,12 @@ where
     /// the prolongation stencil has to fit inside it; a root halo too shallow for it is
     /// refused with the depth it needs
     pub fn with_refinement_of_contributing(
-        coarse: SimStateGeneric<R, NDIM, DOF, M, E, S, Mem>,
+        coarse: SimStateGeneric<R, NDIM, DOF, M, E, S, Mem, Sc>,
         coarse_kernels: K,
         regions: &[RefinementRegion<NDIM>],
         whole: &[RefinementRegion<NDIM>],
         prolong_order: ProlongOrder,
-        make_kernels: impl Fn(&SimStateGeneric<R, NDIM, DOF, M, E, S, Mem>) -> K,
+        make_kernels: impl Fn(&SimStateGeneric<R, NDIM, DOF, M, E, S, Mem, Sc>) -> K,
     ) -> symbi_xpu::Result<Self> {
         Self::refine_levels(
             coarse,
@@ -170,12 +172,12 @@ where
     /// `with_refinement_of_contributing` for the in-process tiled driver, which gathers the parent
     /// primitives a patch face on a cut prolongs from past the root halo into a prim stencil
     pub fn with_refinement_of_donating(
-        coarse: SimStateGeneric<R, NDIM, DOF, M, E, S, Mem>,
+        coarse: SimStateGeneric<R, NDIM, DOF, M, E, S, Mem, Sc>,
         coarse_kernels: K,
         regions: &[RefinementRegion<NDIM>],
         whole: &[RefinementRegion<NDIM>],
         prolong_order: ProlongOrder,
-        make_kernels: impl Fn(&SimStateGeneric<R, NDIM, DOF, M, E, S, Mem>) -> K,
+        make_kernels: impl Fn(&SimStateGeneric<R, NDIM, DOF, M, E, S, Mem, Sc>) -> K,
     ) -> symbi_xpu::Result<Self> {
         Self::refine_levels(
             coarse,
@@ -196,12 +198,12 @@ where
     /// `cut_faces` is `Contribute` or `Donate`, as the driver carries the patch faces on cuts
     #[allow(clippy::too_many_arguments)]
     pub fn with_refinement_placed(
-        coarse: SimStateGeneric<R, NDIM, DOF, M, E, S, Mem>,
+        coarse: SimStateGeneric<R, NDIM, DOF, M, E, S, Mem, Sc>,
         coarse_kernels: K,
         regions: &[RefinementRegion<NDIM>],
         whole: &[RefinementRegion<NDIM>],
         prolong_order: ProlongOrder,
-        make_kernels: impl Fn(&SimStateGeneric<R, NDIM, DOF, M, E, S, Mem>) -> K,
+        make_kernels: impl Fn(&SimStateGeneric<R, NDIM, DOF, M, E, S, Mem, Sc>) -> K,
         global_cells: [usize; NDIM],
         wraps: [bool; NDIM],
         cut_faces: CutFaces,
@@ -308,13 +310,22 @@ where
 /// is this level on a uniform cartesian grid — the flux register's kernel
 /// path (cpu + gpu, constant area/volume scales)? curvilinear levels keep
 /// the per-coordinate host loops.
-pub(super) fn uniform_cartesian<R, const NDIM: usize, const DOF: usize, M, E, S, Mem>(
-    state: &SimStateGeneric<R, NDIM, DOF, M, E, S, Mem>,
+pub(super) fn uniform_cartesian<
+    R,
+    const NDIM: usize,
+    const DOF: usize,
+    M,
+    E,
+    S,
+    Mem,
+    Sc: Scalar + OrderedNumeric,
+>(
+    state: &SimStateGeneric<R, NDIM, DOF, M, E, S, Mem, Sc>,
 ) -> bool
 where
-    R: Regime<f64, NDIM>,
-    M: Metric<f64, NDIM>,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy>,
+    R: Regime<Sc, NDIM>,
+    M: Metric<Sc, NDIM>,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy>,
     S: ExecutionSpace,
     Mem: MemorySpace,
 {
@@ -338,8 +349,12 @@ pub(super) fn index_offsets<const D: usize>(
 /// cannot supply is continued from the fine interior, which equals the prolongation only when the
 /// parent's cs^2 is one finite value everywhere it is allocated. a spatially varying closure needs
 /// the parent's or the neighbor's own data there; it stops here by name.
-pub(super) fn assert_uniform_closure<const NDIM: usize, Mem: MemorySpace>(
-    cs2: &Field<f64, NDIM, Mem>,
+pub(super) fn assert_uniform_closure<
+    const NDIM: usize,
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+>(
+    cs2: &Field<Sc, NDIM, Mem>,
     allocated: &Domain<NDIM>,
     level: usize,
 ) {
@@ -352,7 +367,7 @@ pub(super) fn assert_uniform_closure<const NDIM: usize, Mem: MemorySpace>(
     let first = *view.at(std::array::from_fn(|ax| allocated.spaces[ax].lo));
     let varying = allocated.iter().find(|c| {
         let v = *view.at(*c);
-        !v.is_finite() || v.to_bits() != first.to_bits()
+        !v.to_f64().is_finite() || v.to_f64().to_bits() != first.to_f64().to_bits()
     });
     if let Some(cell) = varying {
         panic!(
@@ -379,36 +394,56 @@ pub struct FineSubgrid<const NDIM: usize> {
 /// the sub-grid of the tiles carrying the first refined level; None if no tile is refined.
 /// asserts the refined tiles fill a rectangle (the single-box invariant). pub so the python
 /// decomposed-refinement loop can gather a level with the same tile order + counts.
-pub fn fine_subgrid<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>(
-    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub fn fine_subgrid<
+    R,
+    const NDIM: usize,
+    const DOF: usize,
+    M,
+    E,
+    S,
+    Mem,
+    K,
+    Sc: Scalar + OrderedNumeric,
+>(
+    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     counts: [usize; NDIM],
     devices: &[i32],
 ) -> Option<FineSubgrid<NDIM>>
 where
-    R: Regime<f64, NDIM>,
-    M: Metric<f64, NDIM> + Copy,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy>,
+    R: Regime<Sc, NDIM>,
+    M: Metric<Sc, NDIM> + Copy,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy>,
     S: ExecutionSpace,
     Mem: MemorySpace,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     fine_subgrid_of_level(tiles, counts, devices, 1)
 }
 
 /// the sub-grid of the tiles carrying refined level `level`; None if no tile carries it
-pub fn fine_subgrid_of_level<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>(
-    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub fn fine_subgrid_of_level<
+    R,
+    const NDIM: usize,
+    const DOF: usize,
+    M,
+    E,
+    S,
+    Mem,
+    K,
+    Sc: Scalar + OrderedNumeric,
+>(
+    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     counts: [usize; NDIM],
     devices: &[i32],
     level: usize,
 ) -> Option<FineSubgrid<NDIM>>
 where
-    R: Regime<f64, NDIM>,
-    M: Metric<f64, NDIM> + Copy,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy>,
+    R: Regime<Sc, NDIM>,
+    M: Metric<Sc, NDIM> + Copy,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy>,
     S: ExecutionSpace,
     Mem: MemorySpace,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     let refined: Vec<usize> = (0..tiles.len())
         .filter(|&i| tiles[i].levels.len() > level)

@@ -188,15 +188,16 @@ pub enum ClockField {
 
 /// the fine faces a fault moves: the first held fine tile with a cut on its low side of axis 0,
 /// its opening face there on the second interior row
-pub(super) fn perturb_fine_face<R, const D: usize, const DOF: usize, M, E, S, Mem, K>(
-    tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub(super) fn perturb_fine_face<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc>(
+    tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
 ) where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
 {
     let Some(fine) = tiles
         .iter()
@@ -213,5 +214,5 @@ pub(super) fn perturb_fine_face<R, const D: usize, const DOF: usize, M, E, S, Me
         std::array::from_fn(|ax| fine.state.geom.interior.spaces[ax].lo + isize::from(ax == 1));
     let field = &mhd.bface.b[0];
     let old = *field.view().at(at);
-    *field.view_mut().at_mut(at) = f64::from_bits(old.to_bits() + 1);
+    *field.view_mut().at_mut(at) = old.perturb_low_bit();
 }

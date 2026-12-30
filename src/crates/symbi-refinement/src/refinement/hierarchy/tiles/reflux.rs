@@ -7,6 +7,8 @@
 //   cargo check -p symbi-refinement
 // =============================================================================
 
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 use super::{
     ExecutionSpace, HaloTransport, Hierarchy, KernelSet, LevelExchange, MemorySpace, Metric, Regime,
     drain_devices, flatten, unflatten,
@@ -18,18 +20,18 @@ use super::{
 /// its reflux corrects; every contributing face is then cleared for the next stage and every landed
 /// unit folded into its receiving face, in the order the single hierarchy's register accumulates.
 /// the level's tile at position `k` of `order` sits at flat position `k` of `counts`
-pub(super) fn exchange_flux_contributions<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T>(
-    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub(super) fn exchange_flux_contributions<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T, Sc: Scalar + OrderedNumeric>(
+    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     plan: &LevelExchange<NDIM>,
     transport: &T,
 ) where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
+    T: HaloTransport<Sc>,
 {
     let (level, order, devices) = (plan.level, &plan.order, &plan.devices);
     let counts = plan.schedule.counts();

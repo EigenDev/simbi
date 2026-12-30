@@ -59,9 +59,13 @@ use symbi_sim::substrate_seam::RegimeKind;
 use symbi_sim::worker::{Injection, WorkerConfig, WorkerError};
 use symbi_xpu::{CpuSpace, HostMemory};
 
-type Sim = SimStateGeneric<NewtonianMhd, 2, 3, Cartesian, IdealGas<f64>, CpuSpace, HostMemory>;
-type Kern = NewtonianMhdSubstrateKernelSet<HostMemory, f64, 2>;
-type Hier = Hierarchy<NewtonianMhd, 2, 3, Cartesian, IdealGas<f64>, CpuSpace, HostMemory, Kern>;
+trait TestScalar: symbi_sim::distributed_checkpoint::BlockScalar {}
+impl TestScalar for f32 {}
+impl TestScalar for f64 {}
+
+type Sim<Sc> = SimStateGeneric<NewtonianMhd, 2, 3, Cartesian, IdealGas<Sc>, CpuSpace, HostMemory, Sc>;
+type Kern<Sc> = NewtonianMhdSubstrateKernelSet<HostMemory, Sc, 2>;
+type Hier<Sc> = Hierarchy<NewtonianMhd, 2, 3, Cartesian, IdealGas<Sc>, CpuSpace, HostMemory, Kern<Sc>, Sc>;
 
 const ROLE: &str = "SYMBI_FABRIC_TEST_ROLE";
 const N: usize = 32;
@@ -87,8 +91,8 @@ fn bump(x: f64, y: f64) -> f64 {
 }
 
 /// a root tile on the whole grid's origin with its first cell at whole-grid index `offset`
-fn build_root(cells: [usize; 2], offset: [usize; 2], bnd: Boundaries<2>, ng: usize) -> Sim {
-    Sim::build(NewtonianMhd, IdealGas { gamma: GAMMA }, Cartesian)
+fn build_root<Sc: TestScalar>(cells: [usize; 2], offset: [usize; 2], bnd: Boundaries<2>, ng: usize) -> Sim<Sc> {
+    Sim::build(NewtonianMhd, IdealGas { gamma: Sc::from_f64(GAMMA) }, Cartesian)
         .cells(cells)
         .spacing([DX; 2])
         .origin([0.0; 2])
@@ -102,18 +106,18 @@ fn build_root(cells: [usize; 2], offset: [usize; 2], bnd: Boundaries<2>, ng: usi
         .set_initial(|[x, y]| {
             let b = bump(x, y);
             MhdPrim::new(
-                Prim::adiabatic(Density(1.0 + b), Tensor::new([0.0, 0.0, 0.0]), Pressure(1.0 + b)),
-                Tensor::new(B0),
+                Prim::adiabatic(Density(Sc::from_f64(1.0 + b)), Tensor::new([Sc::ZERO; 3]), Pressure(Sc::from_f64(1.0 + b))),
+                Tensor::new(B0.map(Sc::from_f64)),
             )
         })
-        .seed_faces_uniform([B0[0], B0[1]])
+        .seed_faces_uniform([B0[0], B0[1]].map(Sc::from_f64))
         .build()
         .with_rollback_snapshot()
         .expect("rollback snapshot")
 }
 
 /// the kernel set, its edge EMF Contact or, under `W_CT=uct`, UCT
-fn kset(sim: &Sim) -> Kern {
+fn kset<Sc: TestScalar>(sim: &Sim<Sc>) -> Kern<Sc> {
     let k = Kern::new(GAMMA, CFL, 1.0, &sim.geom.allocated);
     if std::env::var("W_CT").is_ok_and(|v| v == "uct") { k.ct_method(CtMethod::Uct) } else { k }
 }
@@ -125,7 +129,7 @@ fn patch_region(patch: [(usize, usize); 2]) -> RefinementRegion<2> {
     }
 }
 
-fn build_mono(patch: [(usize, usize); 2], ng: usize) -> Hier {
+fn build_mono<Sc: TestScalar>(patch: [(usize, usize); 2], ng: usize) -> Hier<Sc> {
     let root = build_root([N, N], [0, 0], Boundaries::uniform(BoundaryType::Outflow), ng);
     let k = kset(&root);
     let mut h = Hier::with_refinement(root, k, &[patch_region(patch)], ProlongOrder::Ppm, kset).expect("mono hier");
@@ -179,7 +183,7 @@ impl Arm {
 /// one root tile's hierarchy: the patch clipped to the tile with the whole patch beside it,
 /// a patch face on a cut as a contributing register face; a tile whose interior meets the
 /// shell around the patch, faces or none, carries the receiving registers of that shell
-fn tile(partition: &Partition<2>, flat: usize, patch: [(usize, usize); 2], ng: usize) -> Hier {
+fn tile<Sc: TestScalar>(partition: &Partition<2>, flat: usize, patch: [(usize, usize); 2], ng: usize) -> Hier<Sc> {
     let counts = partition.counts();
     let tc = unflatten(flat, counts);
     let ext = partition.tile_extents(tc);
@@ -335,9 +339,9 @@ fn decode(bytes: &[u8]) -> Vec<(Key, u64)> {
 /// every component of a level: the interior conserved, primitive and cell-field values,
 /// the cut halo primitives, and the staggered faces of the tile's own face range with the
 /// closing copies on its cuts
-fn dump_level(
+fn dump_level<Sc: TestScalar>(
     out: &mut Vec<(Key, u64)>,
-    state: &FieldStore<2, 3, HostMemory, f64>,
+    state: &FieldStore<2, 3, HostMemory, Sc>,
     level: u8,
     global: impl Fn(&[isize; 2]) -> [isize; 2],
     domain_lo: [isize; 2],
@@ -358,17 +362,17 @@ fn dump_level(
         let (i, j) = (g[0] as usize, g[1] as usize);
         if state.geom.interior.contains(c) {
             for (f, field) in cons_fields.iter().enumerate() {
-                out.push((Key { kind: 0, level, i, j, field: f as u8 }, field.view().at(c).to_bits()));
+                out.push((Key { kind: 0, level, i, j, field: f as u8 }, field.view().at(c).to_f64().to_bits()));
             }
             for (f, field) in prim_fields.iter().enumerate() {
-                out.push((Key { kind: 1, level, i, j, field: f as u8 }, field.view().at(c).to_bits()));
+                out.push((Key { kind: 1, level, i, j, field: f as u8 }, field.view().at(c).to_f64().to_bits()));
             }
             for (f, field) in bcell.iter().enumerate() {
-                out.push((Key { kind: 3, level, i, j, field: f as u8 }, field.view().at(c).to_bits()));
+                out.push((Key { kind: 3, level, i, j, field: f as u8 }, field.view().at(c).to_f64().to_bits()));
             }
         } else {
             for (f, field) in prim_fields.iter().enumerate() {
-                out.push((Key { kind: 2, level, i, j, field: f as u8 }, field.view().at(c).to_bits()));
+                out.push((Key { kind: 2, level, i, j, field: f as u8 }, field.view().at(c).to_f64().to_bits()));
             }
         }
     }
@@ -383,12 +387,12 @@ fn dump_level(
             if !ok {
                 continue;
             }
-            out.push((Key { kind: 4, level, i: g[0] as usize, j: g[1] as usize, field: d as u8 }, view.at(c).to_bits()));
+            out.push((Key { kind: 4, level, i: g[0] as usize, j: g[1] as usize, field: d as u8 }, view.at(c).to_f64().to_bits()));
         }
     }
 }
 
-fn dump(h: &Hier, ext: [(usize, usize); 2], patch: [(usize, usize); 2]) -> Vec<(Key, u64)> {
+fn dump<Sc: TestScalar>(h: &Hier<Sc>, ext: [(usize, usize); 2], patch: [(usize, usize); 2]) -> Vec<(Key, u64)> {
     let mut out = Vec::new();
     let root = &h.levels[0].state;
     let rlo: [isize; 2] = std::array::from_fn(|a| root.geom.interior.spaces[a].lo);
@@ -410,23 +414,23 @@ fn dump(h: &Hier, ext: [(usize, usize); 2], patch: [(usize, usize); 2]) -> Vec<(
 }
 
 /// the largest |div B| over a level's interior cells from that level's own faces
-fn level_div(state: &FieldStore<2, 3, HostMemory, f64>) -> f64 {
+fn level_div<Sc: TestScalar>(state: &FieldStore<2, 3, HostMemory, Sc>) -> f64 {
     let mhd = state.fields.mhd.as_ref().unwrap();
     let (bx, by) = (mhd.bface.b[0].view(), mhd.bface.b[1].view());
     let dx = state.geom.dx;
     let mut worst = 0.0f64;
     for c in state.geom.interior.iter() {
-        let div = (*bx.at([c[0] + 1, c[1]]) - *bx.at(c)) / dx[0] + (*by.at([c[0], c[1] + 1]) - *by.at(c)) / dx[1];
+        let div = (bx.at([c[0] + 1, c[1]]).to_f64() - bx.at(c).to_f64()) / dx[0] + (by.at([c[0], c[1] + 1]).to_f64() - by.at(c).to_f64()) / dx[1];
         worst = worst.max(div.abs());
     }
     worst
 }
 
-fn hierarchy_div(h: &Hier) -> f64 {
+fn hierarchy_div<Sc: TestScalar>(h: &Hier<Sc>) -> f64 {
     h.levels.iter().map(|l| level_div(&l.state)).fold(0.0, f64::max)
 }
 
-fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> {
+fn run_worker<Sc: TestScalar>(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> {
     let partition = arm.partition();
     let counts = partition.counts();
     let n_root = partition.n_tiles();
@@ -440,7 +444,7 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
         .collect();
     let fine_placement = Placement::with_idle_workers(arm.workers(), fine_owner).expect("fine placement");
     let mine: Vec<usize> = (0..n_root).filter(|&f| placement.owner_of(TileId(f as u32)) == me).collect();
-    let mut tiles: Vec<Hier> = mine.iter().map(|&f| tile(&partition, f, arm.patch, arm.ng)).collect();
+    let mut tiles: Vec<Hier<Sc>> = mine.iter().map(|&f| tile(&partition, f, arm.patch, arm.ng)).collect();
     if let Some((step, substep, stage)) = reject_fine_from_env(me) {
         let refined = tiles.iter_mut().find(|h| h.levels.len() > 1).expect("the rejecting worker holds a fine tile");
         refined.reject_fine_once_at(step, substep, stage);
@@ -456,6 +460,10 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
     let ng = arm.ng;
     let open = Topology::open();
     let root_plan = ExchangePlan::compile(&partition, &open, &schema, ng).expect("root plan");
+    assert!(cons_schema.entries.iter().all(|field| field.element == Sc::ELEMENT));
+    assert_eq!(root_plan.clone().held_in(Sc::ELEMENT).digest, root_plan.digest);
+    let other_width = if Sc::ELEMENT == symbi_fabric::Element::F64 { symbi_fabric::Element::F32 } else { symbi_fabric::Element::F64 };
+    assert_ne!(root_plan.clone().held_in(other_width).digest, root_plan.digest);
     let seed_plan = ExchangePlan::compile(&partition, &open, &cons_schema, ng).expect("seed plan");
     let fine_lo = |t: TileId| -> [isize; 2] {
         let tc = unflatten(t.0 as usize, fine_counts);
@@ -463,10 +471,10 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
         std::array::from_fn(|a| (RATIO * arm.patch[a].0.saturating_sub(root_ext[a].0)) as isize)
     };
     let fine_plan = ExchangePlan::compile_shifted(&fine_partition.partition, &open, &schema, ng + 1, &fine_lo).expect("fine plan");
-    let flux_plan = ExchangePlan::flux_contributions(&partition, &open, arm.patch, ng, N_SLOT).expect("flux plan");
-    let emf_plan = ExchangePlan::emf_contributions(&partition, &open, arm.patch, ng).expect("emf plan");
-    let faces_plan = ExchangePlan::interface_faces(&partition, &open, arm.patch, ng).expect("faces plan");
-    let corrected_plan = ExchangePlan::corrected_faces(&partition, &open, arm.patch, ng).expect("corrected plan");
+    let flux_plan = ExchangePlan::flux_contributions(&partition, &open, arm.patch, ng, N_SLOT).expect("flux plan").held_in(Sc::ELEMENT);
+    let emf_plan = ExchangePlan::emf_contributions(&partition, &open, arm.patch, ng).expect("emf plan").held_in(Sc::ELEMENT);
+    let faces_plan = ExchangePlan::interface_faces(&partition, &open, arm.patch, ng).expect("faces plan").held_in(Sc::ELEMENT);
+    let corrected_plan = ExchangePlan::corrected_faces(&partition, &open, arm.patch, ng).expect("corrected plan").held_in(Sc::ELEMENT);
     // every refined tile's stencil box in whole-grid face indices, derived from the partition
     // and the patch; each held tile's hierarchy allocated exactly those boxes
     for (&f, h) in mine.iter().zip(&tiles) {
@@ -491,7 +499,7 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
             })
         })
         .collect();
-    let stencil_plan = ExchangePlan::face_stencil(&partition, &open, &boxes, ng).expect("stencil plan");
+    let stencil_plan = ExchangePlan::face_stencil(&partition, &open, &boxes, ng).expect("stencil plan").held_in(Sc::ELEMENT);
     let table = PhaseTable::refined(2, RATIO as u8, 2).expect("table");
     // the plans occupy disjoint fabric id ranges in this order
     let root = PlanExchange::new(&root_plan, &placement, me, table.clone());
@@ -538,7 +546,7 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
             ng: ng as u32,
             workers: arm.workers(),
             block_credit: 4096,
-            field_element: symbi_fabric::Element::F64,
+            field_element: Sc::ELEMENT,
         },
         startup: STARTUP_DEADLINE,
     };
@@ -558,7 +566,7 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
     let plans = RefinedPlans { root, seed, fine, flux, emf, faces, corrected, stencil, prim_stencil: None, nested: Vec::new(), coefficients: Vec::new(), bands: Vec::new(), band_seams: Vec::new(), slip_shared: None, slip_cells: None };
     let cfg = RefinedConfig {
         base: WorkerConfig {
-            regime: RegimeKind::of::<f64, 2, NewtonianMhd>(),
+            regime: RegimeKind::of::<Sc, 2, NewtonianMhd>(),
             timestepping: Timestepping::Rk2,
             start_time: 0.0,
             t_final: T_FINAL,
@@ -631,7 +639,7 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
                 for c in field.domain().iter() {
                     let g = [c[0] + ext[0].0 as isize, c[1] + ext[1].0 as isize];
                     off_tile += u64::from(!lattice.contains(c));
-                    records.push((Key { kind: 5, level: 0, i: g[0] as usize, j: g[1] as usize, field: d as u8 }, field.view().at(c).to_bits()));
+                    records.push((Key { kind: 5, level: 0, i: g[0] as usize, j: g[1] as usize, field: d as u8 }, field.view().at(c).to_f64().to_bits()));
                 }
             }
         }
@@ -659,8 +667,8 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
 
 /// the single hierarchy driven with the given timesteps, dumped like a worker, with its
 /// divergence and the EMF register's value at the patch's upper corner node
-fn mono_main(arm: &Arm, out: PathBuf) {
-    let mut mono = build_mono(arm.patch, arm.ng);
+fn mono_main<Sc: TestScalar>(arm: &Arm, out: PathBuf) {
+    let mut mono = build_mono::<Sc>(arm.patch, arm.ng);
     let dts = env_list("W_MONO_DTS");
     let mut entry: Vec<(Key, u64)> = Vec::new();
     for (step, bits) in dts.iter().enumerate() {
@@ -669,7 +677,7 @@ fn mono_main(arm: &Arm, out: PathBuf) {
             for d in 0..2 {
                 for c in mhd.bface[d].domain().iter() {
                     if (0..2).all(|a| c[a] >= 0 && c[a] <= N as isize) {
-                        entry.push((Key { kind: 5, level: 0, i: c[0] as usize, j: c[1] as usize, field: d as u8 }, mhd.bface[d].view().at(c).to_bits()));
+                        entry.push((Key { kind: 5, level: 0, i: c[0] as usize, j: c[1] as usize, field: d as u8 }, mhd.bface[d].view().at(c).to_f64().to_bits()));
                     }
                 }
             }
@@ -685,12 +693,12 @@ fn mono_main(arm: &Arm, out: PathBuf) {
     std::fs::write(&out, encode(&records)).unwrap();
     let corner = mono.emf_registers[0]
         .as_ref()
-        .and_then(|reg| reg.slab_of(2, 0, 1).map(|(field, _)| *field.view().at([arm.patch[0].1 as isize, arm.patch[1].1 as isize])))
+        .and_then(|reg| reg.slab_of(2, 0, 1).map(|(field, _)| field.view().at([arm.patch[0].1 as isize, arm.patch[1].1 as isize]).to_f64()))
         .unwrap_or(0.0);
     // the largest out-of-plane flux mismatch on the patch's hi face along axis 0 at the last step
     let oop = mono.flux_registers[0]
         .oop_face(0, 1)
-        .map(|(fields, dom)| dom.iter().map(|c| fields[0].view().at(c).abs()).fold(0.0, f64::max))
+        .map(|(fields, dom)| dom.iter().map(|c| fields[0].view().at(c).to_f64().abs()).fold(0.0, f64::max))
         .unwrap_or(0.0);
     println!(
         "REPORT steps=0 rejections=0 audits=0 div={} contrib=0 emf=0 corrected=0 hw= dts= corner={} off_tile=0 oop={} fine_troubled=0 fine_neighbor=0 fofc=0,0",
@@ -700,15 +708,15 @@ fn mono_main(arm: &Arm, out: PathBuf) {
     );
 }
 
-fn worker_main() -> ! {
+fn worker_main<Sc: TestScalar>() -> ! {
     let arm = Arm::from_env();
     let out = PathBuf::from(std::env::var("W_OUT").unwrap());
     if std::env::var_os("W_MONO_DTS").is_some() {
-        mono_main(&arm, out);
+        mono_main::<Sc>(&arm, out);
         std::process::exit(0);
     }
     let me = WorkerId(env_u64("W_ME").unwrap() as u32);
-    match run_worker(&arm, me, out) {
+    match run_worker::<Sc>(&arm, me, out) {
         Ok(()) => std::process::exit(0),
         Err(e) => {
             eprintln!("worker {me:?}: {e}");
@@ -985,7 +993,7 @@ fn assembled_root_div(outcomes: &[Outcome]) -> f64 {
 }
 
 fn assert_matches_reference(test: &str, tag: &str, outcomes: &[Outcome], arm: &Arm, label: &str) -> Reference {
-    assert_matches_reference_after(test, tag, outcomes, arm, label, &[], STEPS)
+    assert_matches_reference_after(test, tag, outcomes, arm, label, &[], STEPS, DIV_TOL)
 }
 
 /// `assert_matches_reference` for a run of `expected_steps` resumed after the steps of
@@ -998,6 +1006,7 @@ fn assert_matches_reference_after(
     label: &str,
     before: &[u64],
     expected_steps: u64,
+    divergence_bound: f64,
 ) -> Reference {
     assert_all_ok(outcomes, label);
     let reports: Vec<&Report> = outcomes.iter().map(|o| o.report.as_ref().expect("report")).collect();
@@ -1005,15 +1014,15 @@ fn assert_matches_reference_after(
         assert_eq!(r.dts, reports[0].dts, "{label}: worker {w} took other timesteps");
         assert_eq!(r.steps, expected_steps, "{label}: worker {w} took {} steps", r.steps);
         assert!(r.high_water.iter().all(|&h| h <= 2), "{label}: worker {w} grant high-water {:?}", r.high_water);
-        assert!(r.div <= DIV_TOL, "{label}: worker {w} holds |div B| = {:e} on its own faces", r.div);
+        assert!(r.div <= divergence_bound, "{label}: worker {w} holds |div B| = {:e} on its own faces", r.div);
         eprintln!("{label}: worker {w} audits {}, |div B| {:e}, grant high-water {:?}", r.audits, r.div, r.high_water);
     }
     let dts: Vec<u64> = before.iter().chain(&reports[0].dts).copied().collect();
     let expected = reference(test, tag, arm, &dts);
-    assert!(expected.report.div <= DIV_TOL, "{label}: the single hierarchy holds |div B| = {:e}", expected.report.div);
+    assert!(expected.report.div <= divergence_bound, "{label}: the single hierarchy holds |div B| = {:e}", expected.report.div);
     assert_state_equal(outcomes, &expected, label);
     let div = assembled_root_div(outcomes);
-    assert!(div <= DIV_TOL, "{label}: the assembled root holds |div B| = {div:e}");
+    assert!(div <= divergence_bound, "{label}: the assembled root holds |div B| = {div:e}");
     expected
 }
 
@@ -1043,7 +1052,7 @@ fn capped(test: &str, tag: &str, arm: &Arm, step: u64, bits: u64) -> Vec<Outcome
 #[test]
 fn a_magnetized_patch_inside_the_tiles_matches_the_single_hierarchy() {
     if in_worker_role() {
-        worker_main();
+        worker_main::<f64>();
     }
     let test = "a_magnetized_patch_inside_the_tiles_matches_the_single_hierarchy";
     let arm = ragged_17_13();
@@ -1062,7 +1071,7 @@ fn a_magnetized_patch_inside_the_tiles_matches_the_single_hierarchy() {
 #[test]
 fn a_magnetized_patch_across_one_fine_cut_matches_the_single_hierarchy() {
     if in_worker_role() {
-        worker_main();
+        worker_main::<f64>();
     }
     let test = "a_magnetized_patch_across_one_fine_cut_matches_the_single_hierarchy";
     for (tag, cuts0, cuts1) in [("x17", vec![17], vec![]), ("y13", vec![], vec![13])] {
@@ -1077,7 +1086,7 @@ fn a_magnetized_patch_across_one_fine_cut_matches_the_single_hierarchy() {
 #[test]
 fn a_magnetized_rejection_in_the_second_fine_substep_rolls_every_worker_back() {
     if in_worker_role() {
-        worker_main();
+        worker_main::<f64>();
     }
     let test = "a_magnetized_rejection_in_the_second_fine_substep_rolls_every_worker_back";
     assert_rejection_matches_capped_control(test, &ragged_17_13(), 1, "the quad layout");
@@ -1088,7 +1097,7 @@ fn a_magnetized_rejection_in_the_second_fine_substep_rolls_every_worker_back() {
 #[test]
 fn a_magnetized_rejection_at_a_root_stage_rolls_every_worker_back() {
     if in_worker_role() {
-        worker_main();
+        worker_main::<f64>();
     }
     let test = "a_magnetized_rejection_at_a_root_stage_rolls_every_worker_back";
     let rejection = [
@@ -1106,7 +1115,7 @@ fn a_magnetized_rejection_at_a_root_stage_rolls_every_worker_back() {
 #[test]
 fn a_magnetized_patch_face_on_a_cut_refluxes_through_the_neighbor() {
     if in_worker_role() {
-        worker_main();
+        worker_main::<f64>();
     }
     let test = "a_magnetized_patch_face_on_a_cut_refluxes_through_the_neighbor";
     let arm = patch_face_on_cut();
@@ -1128,7 +1137,7 @@ fn a_magnetized_patch_face_on_a_cut_refluxes_through_the_neighbor() {
 #[test]
 fn a_magnetized_patch_corner_on_two_cuts_corrects_every_shared_face() {
     if in_worker_role() {
-        worker_main();
+        worker_main::<f64>();
     }
     let test = "a_magnetized_patch_corner_on_two_cuts_corrects_every_shared_face";
     let arm = patch_corner_on_two_cuts();
@@ -1179,7 +1188,7 @@ fn assert_rejecting_run_matches_capped_control(test: &str, arm: &Arm, rejection:
 #[test]
 fn a_magnetized_run_without_the_face_stencil_is_refused_by_name() {
     if in_worker_role() {
-        worker_main();
+        worker_main::<f64>();
     }
     let test = "a_magnetized_run_without_the_face_stencil_is_refused_by_name";
     let outcomes = run_arm(test, "no_stencil", &patch_face_on_cut(), &[("W_NO_STENCIL", "1".into())]);
@@ -1292,7 +1301,7 @@ fn assert_flag_matches_uncut(test: &str, ct: &str, flag: (&'static str, String))
 #[test]
 fn fine_trouble_in_a_tile_corner_matches_the_one_worker_run() {
     if in_worker_role() {
-        worker_main();
+        worker_main::<f64>();
     }
     for ct in ["contact", "uct"] {
         for stage in [0, 1] {
@@ -1310,7 +1319,7 @@ fn fine_trouble_in_a_tile_corner_matches_the_one_worker_run() {
 #[test]
 fn root_trouble_against_a_cut_outside_the_patch_matches_the_one_worker_run() {
     if in_worker_role() {
-        worker_main();
+        worker_main::<f64>();
     }
     for ct in ["contact", "uct"] {
         for stage in [0, 1] {
@@ -1326,7 +1335,7 @@ fn root_trouble_against_a_cut_outside_the_patch_matches_the_one_worker_run() {
 #[test]
 fn contact_fine_trouble_in_the_predictor_is_corrected_on_both_sides_of_a_fine_cut() {
     if in_worker_role() {
-        worker_main();
+        worker_main::<f64>();
     }
     assert_fine_trouble_matches_uncut("contact_fine_trouble_in_the_predictor_is_corrected_on_both_sides_of_a_fine_cut", "contact", 0);
 }
@@ -1334,7 +1343,7 @@ fn contact_fine_trouble_in_the_predictor_is_corrected_on_both_sides_of_a_fine_cu
 #[test]
 fn contact_fine_trouble_in_the_corrector_is_corrected_on_both_sides_of_a_fine_cut() {
     if in_worker_role() {
-        worker_main();
+        worker_main::<f64>();
     }
     assert_fine_trouble_matches_uncut("contact_fine_trouble_in_the_corrector_is_corrected_on_both_sides_of_a_fine_cut", "contact", 1);
 }
@@ -1342,7 +1351,7 @@ fn contact_fine_trouble_in_the_corrector_is_corrected_on_both_sides_of_a_fine_cu
 #[test]
 fn uct_fine_trouble_in_the_predictor_is_corrected_on_both_sides_of_a_fine_cut() {
     if in_worker_role() {
-        worker_main();
+        worker_main::<f64>();
     }
     assert_fine_trouble_matches_uncut("uct_fine_trouble_in_the_predictor_is_corrected_on_both_sides_of_a_fine_cut", "uct", 0);
 }
@@ -1350,7 +1359,7 @@ fn uct_fine_trouble_in_the_predictor_is_corrected_on_both_sides_of_a_fine_cut() 
 #[test]
 fn uct_fine_trouble_in_the_corrector_is_corrected_on_both_sides_of_a_fine_cut() {
     if in_worker_role() {
-        worker_main();
+        worker_main::<f64>();
     }
     assert_fine_trouble_matches_uncut("uct_fine_trouble_in_the_corrector_is_corrected_on_both_sides_of_a_fine_cut", "uct", 1);
 }
@@ -1392,10 +1401,21 @@ fn assert_trees_equal(a: &TreeBuf, b: &TreeBuf, path: &str) {
 /// through eight in every value, the parent face stencil gathered afresh after the restart
 #[test]
 fn a_magnetized_refined_restart_onto_another_partition_continues_bitwise() {
+    restart_on_changed_partition::<f64>("a_magnetized_refined_restart_onto_another_partition_continues_bitwise", DIV_TOL);
+}
+
+#[test]
+fn a_single_precision_refined_restart_continues_across_a_new_cut_and_a_retry() {
+    // eight root and sixteen fine steps with two stages. each curl adds
+    // four face roundoffs per cell at the fine inverse spacing.
+    let bound = 4.0 * 2.0 * 24.0 * f64::from(f32::EPSILON) * 2.0 / DX;
+    restart_on_changed_partition::<f32>("a_single_precision_refined_restart_continues_across_a_new_cut_and_a_retry", bound);
+}
+
+fn restart_on_changed_partition<Sc: TestScalar>(test: &str, divergence_bound: f64) {
     if in_worker_role() {
-        worker_main();
+        worker_main::<Sc>();
     }
-    let test = "a_magnetized_refined_restart_onto_another_partition_continues_bitwise";
     let dir = run_dir(test, "files");
     let ckpt = dir.join("refined.h5");
     let arm = patch_face_on_cut();
@@ -1430,7 +1450,7 @@ fn a_magnetized_refined_restart_onto_another_partition_continues_bitwise() {
     // the cap is the absolute root iteration: the checkpoint's four steps and four more
     let steps = ("W_STEPS", "8".to_string());
     let resumed = run_arm(test, "off_cut", &off_cut, &[resume.clone(), steps.clone()]);
-    assert_matches_reference_after(test, "off_cut", &resumed, &off_cut, "resumed with the face off the cut", &before, 4);
+    assert_matches_reference_after(test, "off_cut", &resumed, &off_cut, "resumed with the face off the cut", &before, 4, divergence_bound);
     let rejecting = run_arm(
         test,
         "rejecting",
@@ -1441,7 +1461,7 @@ fn a_magnetized_refined_restart_onto_another_partition_continues_bitwise() {
         let r = o.report.as_ref().unwrap_or_else(|| panic!("worker {w} failed:\n{}", o.stderr));
         assert_eq!(r.rejections, 1, "worker {w} reports {} rejections after the restart", r.rejections);
     }
-    assert_matches_reference_after(test, "rejecting", &rejecting, &arm, "resumed with a late rejection", &before, 4);
+    assert_matches_reference_after(test, "rejecting", &rejecting, &arm, "resumed with a late rejection", &before, 4, divergence_bound);
 }
 
 /// a fine shared-face copy moved by one unit in the last place, with the per-point audits off:
@@ -1450,7 +1470,7 @@ fn a_magnetized_refined_restart_onto_another_partition_continues_bitwise() {
 #[test]
 fn a_fine_shared_face_disagreement_ends_the_run_before_publication() {
     if in_worker_role() {
-        worker_main();
+        worker_main::<f64>();
     }
     let test = "a_fine_shared_face_disagreement_ends_the_run_before_publication";
     // worker 3 holds the fine tile whose low side of axis 0 is the fine cut at root 17

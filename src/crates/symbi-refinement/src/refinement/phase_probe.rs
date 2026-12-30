@@ -100,19 +100,22 @@ pub fn set_tile(tile: usize) {
     TILE.with(|t| t.set(tile));
 }
 
-pub(crate) fn sample<const D: usize, const DOF: usize, Mem: MemorySpace>(
+use symbi_hydro::Scalar;
+use symbi_algebra::OrderedNumeric;
+
+pub(crate) fn sample<const D: usize, const DOF: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
     phase: &'static str,
     level: usize,
-    state: &FieldStore<D, DOF, Mem, f64>,
+    state: &FieldStore<D, DOF, Mem, Sc>,
 ) {
     if !enabled() {
         return;
     }
     symbi_substrate::regimes::substrate_gpu::device_sync::<Mem>();
     let cells: Vec<[isize; D]> = state.geom.allocated.iter().collect();
-    let gather = |f: &symbi_grid::Field<f64, D, Mem>| -> Vec<f64> {
+    let gather = |f: &symbi_grid::Field<Sc, D, Mem>| -> Vec<f64> {
         let v = f.view();
-        cells.iter().map(|c| *v.at(*c)).collect()
+        cells.iter().map(|c| v.at(*c).to_f64()).collect()
     };
     let mut fields = vec![("rho", gather(&state.fields.prim.rho))];
     for a in 0..DOF {
@@ -145,11 +148,11 @@ pub(crate) fn sample<const D: usize, const DOF: usize, Mem: MemorySpace>(
 }
 
 /// the operand fields of one lattice over `region` clipped to `allocated`, by whole-lattice index
-pub(crate) fn operand_lattice<const D: usize, Mem: MemorySpace>(
+pub(crate) fn operand_lattice<const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
     region: &symbi_algebra::Domain<D>,
     allocated: &symbi_algebra::Domain<D>,
     offset: [isize; D],
-    fields: &[(&'static str, &symbi_grid::Field<f64, D, Mem>)],
+    fields: &[(&'static str, &symbi_grid::Field<Sc, D, Mem>)],
 ) -> OperandLattice {
     let mut clipped = region.clone();
     for a in 0..D {
@@ -161,7 +164,7 @@ pub(crate) fn operand_lattice<const D: usize, Mem: MemorySpace>(
         .iter()
         .map(|(name, f)| {
             let v = f.view();
-            (*name, cells.iter().map(|c| *v.at(*c)).collect())
+            (*name, cells.iter().map(|c| v.at(*c).to_f64()).collect())
         })
         .collect();
     let whole = |c: &[isize; D]| -> [isize; 3] { std::array::from_fn(|a| if a < D { c[a] + offset[a] } else { 0 }) };

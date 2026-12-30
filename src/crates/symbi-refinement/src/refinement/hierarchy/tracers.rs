@@ -11,20 +11,22 @@ use super::super::tracer_interface::{
     InterfaceTransfer, interface_faces_with_layout, interface_transport_kernels,
 };
 use super::Hierarchy;
+use symbi_algebra::OrderedNumeric;
 use symbi_geometry::Metric;
+use symbi_hydro::Scalar;
 use symbi_hydro::regime::Regime;
 use symbi_sim::substrate_seam::KernelSet;
 use symbi_xpu::{ExecutionSpace, MemorySpace};
 
-impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>
-    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>
+impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>
+    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     /// seed tracers from the hierarchy's active composite mass: covered coarse
     /// cells are omitted and their finest available children supply the mass.
@@ -54,14 +56,17 @@ where
                 .checked_shl(ll as u32)
                 .expect("refinement level exceeds machine index width");
             let global_cells: [usize; NDIM] = std::array::from_fn(|aa| root_cells[aa] * scale);
-            let geometry = level.state.geom.block_geometry(level.state.physics.metric);
+            let geometry = level
+                .state
+                .geom
+                .block_geometry_at::<Sc, _>(level.state.physics.metric);
             for coord in level.state.geom.interior.iter() {
                 if !level.state.composite_ownership.owns_leaf(coord) {
                     continue;
                 }
                 let center = geometry.centroid(coord);
                 let widths = level.state.geom.dx;
-                let lo = std::array::from_fn(|aa| center[aa] - 0.5 * widths[aa]);
+                let lo = std::array::from_fn(|aa| center[aa].to_f64() - 0.5 * widths[aa]);
                 // a level's index is already absolute on its own refined lattice, which the
                 // root grid anchors at zero, so the coordinate addresses that lattice directly.
                 let cell: [usize; NDIM] = std::array::from_fn(|aa| coord[aa] as usize);
@@ -70,7 +75,10 @@ where
                     ll as u8,
                 ));
                 cells.push((lo, widths));
-                masses.push(*level.state.fields.cons.den.view().at(coord) * geometry.volume(coord));
+                masses.push(
+                    level.state.fields.cons.den.view().at(coord).to_f64()
+                        * geometry.volume(coord).to_f64(),
+                );
             }
         }
         symbi_sim::tracers::seed_weighted_cells(&owners, &cells, &masses, n)
@@ -328,8 +336,8 @@ where
     fn tracer_cell_mass(&self, owner: symbi_sim::mass_transport::ContainerId) -> Option<f64> {
         let (level, coord) = self.tracer_cell(owner)?;
         let state = &self.levels[level].state;
-        let geometry = state.geom.block_geometry(state.physics.metric);
-        Some(*state.fields.cons.den.view().at(coord) * geometry.volume(coord))
+        let geometry = state.geom.block_geometry_at::<Sc, _>(state.physics.metric);
+        Some(state.fields.cons.den.view().at(coord).to_f64() * geometry.volume(coord).to_f64())
     }
 
     pub(super) fn apply_interface_event(

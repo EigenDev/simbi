@@ -59,16 +59,22 @@ impl<const D: usize> TransportLayout<D> {
 
 /// advance one transport stage when the driver owns a field store and its
 /// material-volume geometry separately.
-pub fn advance_stage_mass_transport_store<const D: usize, const DOF: usize, M, Mem>(
-    sim: &mut FieldStore<D, DOF, Mem, f64>,
-    geometry: &symbi_geometry::BlockGeometry<M, f64, D>,
+pub fn advance_stage_mass_transport_store<
+    const D: usize,
+    const DOF: usize,
+    M,
+    Mem,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+>(
+    sim: &mut FieldStore<D, DOF, Mem, Sc>,
+    geometry: &symbi_geometry::BlockGeometry<M, Sc, D>,
     layout: TransportLayout<D>,
     a0: f64,
     ac: f64,
     stage: usize,
 ) -> Result<(), String>
 where
-    M: symbi_geometry::Metric<f64, D> + Copy,
+    M: symbi_geometry::Metric<Sc, D> + Copy,
     Mem: MemorySpace,
 {
     advance_stage_mass_transport_store_masked(sim, geometry, layout, None, a0, ac, stage)
@@ -76,9 +82,15 @@ where
 
 /// advance one transport stage while excluding cells replaced by a finer
 /// representation of the same material volume.
-pub fn advance_stage_mass_transport_store_masked<const D: usize, const DOF: usize, M, Mem>(
-    sim: &mut FieldStore<D, DOF, Mem, f64>,
-    geometry: &symbi_geometry::BlockGeometry<M, f64, D>,
+pub fn advance_stage_mass_transport_store_masked<
+    const D: usize,
+    const DOF: usize,
+    M,
+    Mem,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+>(
+    sim: &mut FieldStore<D, DOF, Mem, Sc>,
+    geometry: &symbi_geometry::BlockGeometry<M, Sc, D>,
     layout: TransportLayout<D>,
     inactive: Option<&symbi_algebra::Domain<D>>,
     a0: f64,
@@ -86,7 +98,7 @@ pub fn advance_stage_mass_transport_store_masked<const D: usize, const DOF: usiz
     stage: usize,
 ) -> Result<(), String>
 where
-    M: symbi_geometry::Metric<f64, D> + Copy,
+    M: symbi_geometry::Metric<Sc, D> + Copy,
     Mem: MemorySpace,
 {
     stage_mass_transport(sim, geometry, layout, inactive, a0, ac, stage, true)
@@ -95,9 +107,15 @@ where
 /// one refined level's stage transport on one tile of a decomposed hierarchy: the masked
 /// candidate owners, with the ancestry blend left to the caller, which ranks the level's ids across
 /// every tile once the leavers have crossed to their tiles
-pub fn advance_stage_mass_transport_tile_masked<const D: usize, const DOF: usize, M, Mem>(
-    sim: &mut FieldStore<D, DOF, Mem, f64>,
-    geometry: &symbi_geometry::BlockGeometry<M, f64, D>,
+pub fn advance_stage_mass_transport_tile_masked<
+    const D: usize,
+    const DOF: usize,
+    M,
+    Mem,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+>(
+    sim: &mut FieldStore<D, DOF, Mem, Sc>,
+    geometry: &symbi_geometry::BlockGeometry<M, Sc, D>,
     layout: TransportLayout<D>,
     inactive: Option<&symbi_algebra::Domain<D>>,
     a0: f64,
@@ -105,7 +123,7 @@ pub fn advance_stage_mass_transport_tile_masked<const D: usize, const DOF: usize
     stage: usize,
 ) -> Result<(), String>
 where
-    M: symbi_geometry::Metric<f64, D> + Copy,
+    M: symbi_geometry::Metric<Sc, D> + Copy,
     Mem: MemorySpace,
 {
     stage_mass_transport(sim, geometry, layout, inactive, a0, ac, stage, false)
@@ -114,16 +132,22 @@ where
 /// one tile's stage transport on a decomposed grid: the forward-Euler candidate owners under
 /// the stage's convex weights, with the ancestry blend left to the caller, which ranks the whole
 /// population's ids once the leavers have crossed to their tiles
-pub fn advance_stage_mass_transport_tile<const D: usize, const DOF: usize, M, Mem>(
-    sim: &mut FieldStore<D, DOF, Mem, f64>,
-    geometry: &symbi_geometry::BlockGeometry<M, f64, D>,
+pub fn advance_stage_mass_transport_tile<
+    const D: usize,
+    const DOF: usize,
+    M,
+    Mem,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+>(
+    sim: &mut FieldStore<D, DOF, Mem, Sc>,
+    geometry: &symbi_geometry::BlockGeometry<M, Sc, D>,
     layout: TransportLayout<D>,
     a0: f64,
     ac: f64,
     stage: usize,
 ) -> Result<(), String>
 where
-    M: symbi_geometry::Metric<f64, D> + Copy,
+    M: symbi_geometry::Metric<Sc, D> + Copy,
     Mem: MemorySpace,
 {
     stage_mass_transport(sim, geometry, layout, None, a0, ac, stage, false)
@@ -133,9 +157,15 @@ where
 /// removal, the removal measured against the stage's convex update a0 u_n + ac (u_stage - dt
 /// div F); with `blend`, the ssp ancestry selection over this store's ids follows
 #[allow(clippy::too_many_arguments)]
-fn stage_mass_transport<const D: usize, const DOF: usize, M, Mem>(
-    sim: &mut FieldStore<D, DOF, Mem, f64>,
-    geometry: &symbi_geometry::BlockGeometry<M, f64, D>,
+fn stage_mass_transport<
+    const D: usize,
+    const DOF: usize,
+    M,
+    Mem,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+>(
+    sim: &mut FieldStore<D, DOF, Mem, Sc>,
+    geometry: &symbi_geometry::BlockGeometry<M, Sc, D>,
     layout: TransportLayout<D>,
     inactive: Option<&symbi_algebra::Domain<D>>,
     a0: f64,
@@ -144,7 +174,7 @@ fn stage_mass_transport<const D: usize, const DOF: usize, M, Mem>(
     blend: bool,
 ) -> Result<(), String>
 where
-    M: symbi_geometry::Metric<f64, D> + Copy,
+    M: symbi_geometry::Metric<Sc, D> + Copy,
     Mem: MemorySpace,
 {
     use crate::mass_transport::{
@@ -195,13 +225,15 @@ where
         let Some(ids) = by_source.get(&source) else {
             continue;
         };
-        let source_mass = *stage_input.den.view().at(coord) * geometry.volume(coord) * volume_scale;
+        let source_mass = stage_input.den.view().at(coord).to_f64()
+            * geometry.volume(coord).to_f64()
+            * volume_scale;
         let mut transfers = Vec::with_capacity(2 * D);
         for dd in 0..D {
             let mut high = coord;
             high[dd] += 1;
-            let low_flux = *sim.fields.flux[dd].den.view().at(coord);
-            let high_flux = *sim.fields.flux[dd].den.view().at(high);
+            let low_flux = sim.fields.flux[dd].den.view().at(coord).to_f64();
+            let high_flux = sim.fields.flux[dd].den.view().at(high).to_f64();
             let mut low_cell = coord;
             low_cell[dd] -= 1;
             let low_inactive = inactive.is_some_and(|domain| domain.contains(low_cell));
@@ -216,7 +248,7 @@ where
                         &sim.boundaries,
                         layout,
                     ),
-                    mass: -low_flux * geometry.face_area(coord, dd) * area_scale * sim.dt,
+                    mass: -low_flux * geometry.face_area(coord, dd).to_f64() * area_scale * sim.dt,
                 });
             }
             if high_flux > 0.0 && !high_inactive {
@@ -229,7 +261,7 @@ where
                         &sim.boundaries,
                         layout,
                     ),
-                    mass: high_flux * geometry.face_area(high, dd) * area_scale * sim.dt,
+                    mass: high_flux * geometry.face_area(high, dd).to_f64() * area_scale * sim.dt,
                 });
             }
         }
@@ -238,14 +270,17 @@ where
             for dd in 0..D {
                 let mut high = coord;
                 high[dd] += 1;
-                divergence += *sim.fields.flux[dd].den.view().at(high)
-                    * geometry.face_area(high, dd)
-                    - *sim.fields.flux[dd].den.view().at(coord) * geometry.face_area(coord, dd);
+                divergence += sim.fields.flux[dd].den.view().at(high).to_f64()
+                    * geometry.face_area(high, dd).to_f64()
+                    - sim.fields.flux[dd].den.view().at(coord).to_f64()
+                        * geometry.face_area(coord, dd).to_f64();
             }
-            let expected_mass =
-                a0 * *sim.workspace.u_n.den.view().at(coord) * geometry.volume(coord)
-                    + ac * (source_mass - sim.dt * divergence);
-            let actual_mass = *sim.fields.cons.den.view().at(coord) * geometry.volume(coord);
+            let expected_mass = a0
+                * sim.workspace.u_n.den.view().at(coord).to_f64()
+                * geometry.volume(coord).to_f64()
+                + ac * (source_mass - sim.dt * divergence);
+            let actual_mass =
+                sim.fields.cons.den.view().at(coord).to_f64() * geometry.volume(coord).to_f64();
             let residual = actual_mass - expected_mass;
             let tolerance = 128.0 * f64::EPSILON * actual_mass.abs().max(expected_mass.abs());
             if residual < -tolerance {
@@ -284,7 +319,7 @@ where
             if let Some(coord) = container_cell(owner, &interior, layout) {
                 let center = geometry.centroid(coord);
                 for dd in 0..D {
-                    tracers.x[ii][dd] = center[dd];
+                    tracers.x[ii][dd] = center[dd].to_f64();
                 }
             }
         }

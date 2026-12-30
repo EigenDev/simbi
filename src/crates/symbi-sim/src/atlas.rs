@@ -251,6 +251,7 @@ impl std::error::Error for PlanError {}
 /// region move, grouped by axis in the order the axes close.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExchangePlan<const D: usize> {
+    counts: [usize; D],
     pub reach: usize,
     pub tiles: Vec<TileLayout<D>>,
     /// indexed `[tile][field]`
@@ -498,6 +499,7 @@ impl<const D: usize> ExchangePlan<D> {
             .map(|(tile, side)| (TileId(tile as u32), side))
             .collect();
         let plan = Self {
+            counts,
             reach: ng,
             tiles,
             fields,
@@ -509,7 +511,7 @@ impl<const D: usize> ExchangePlan<D> {
             digest: Digest(0),
         };
         plan.validate()?;
-        let digest = plan.compute_digest(counts, topology);
+        let digest = plan.compute_digest();
         Ok(Self { digest, ..plan })
     }
 
@@ -567,13 +569,22 @@ impl<const D: usize> ExchangePlan<D> {
         }
     }
 
-    fn compute_digest(&self, counts: [usize; D], topology: &Topology<D>) -> Digest {
+    /// bind a geometric exchange to the precision of its payload. the
+    /// rendezvous digest includes the element type of every field.
+    #[must_use]
+    pub fn held_in(mut self, element: Element) -> Self {
+        self.schema = self.schema.held_in(element);
+        self.digest = self.compute_digest();
+        self
+    }
+
+    fn compute_digest(&self) -> Digest {
         let mut h = Fnv::new();
         h.u32(D as u32);
         h.u64(self.reach as u64);
         for ax in 0..D {
-            h.u64(counts[ax] as u64);
-            h.u8(u8::from(topology.is_periodic(ax)));
+            h.u64(self.counts[ax] as u64);
+            h.u8(u8::from(self.wraps[ax]));
         }
         match &self.seam {
             Some(s) => {

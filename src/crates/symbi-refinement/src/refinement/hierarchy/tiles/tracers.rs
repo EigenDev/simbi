@@ -7,18 +7,20 @@
 //   cargo check -p symbi-refinement
 // =============================================================================
 
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 use super::{ExecutionSpace, Hierarchy, KernelSet, MemorySpace, Metric, Regime};
 
-fn migrate_level_tracers<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>(
-    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+fn migrate_level_tracers<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>(
+    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     level: usize,
 ) where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     let mut migrating = Vec::new();
     for source in 0..tiles.len() {
@@ -95,17 +97,17 @@ fn migrate_level_tracers<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K
 /// the ancestry blend of level `level`'s stage `ii` over every tile's records of the level, as the
 /// single hierarchy draws it over the level's one store: the stage's convex weight and the level's
 /// iteration key the draw, and a record not chosen returns to its step-entry owner
-fn blend_level_tracers<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>(
-    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+fn blend_level_tracers<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>(
+    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     level: usize,
     ii: usize,
 ) where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     let Some(first) = tiles.iter().filter_map(|t| t.levels.get(level)).find(|l| l.state.tracers.is_some()) else {
         return;
@@ -143,17 +145,17 @@ fn blend_level_tracers<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>(
 /// the stage's tracer exchange on level `level` of the tiles: the leavers cross to the tiles
 /// holding their cells, the ancestry blend ranks the level's ids across every tile, and the records
 /// it returns to their step-entry cells cross back
-pub(super) fn exchange_level_tracers<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>(
-    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub(super) fn exchange_level_tracers<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>(
+    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     level: usize,
     ii: usize,
 ) where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     migrate_level_tracers(tiles, level);
     blend_level_tracers(tiles, level, ii);
@@ -171,12 +173,12 @@ pub(super) fn exchange_level_tracers<R, const NDIM: usize, const DOF: usize, M, 
             .map(|&owner| tile.tracer_cell(owner).and_then(|(lev, coord)| (lev == level).then_some(coord)))
             .collect();
         let state = &tile.levels[level].state;
-        let geometry = state.geom.block_geometry(state.physics.metric);
+        let geometry = state.geom.block_geometry_at::<Sc, _>(state.physics.metric);
         let centers: Vec<Option<[f64; NDIM]>> = cells
             .iter()
             .map(|cell| cell.map(|coord| {
                 let center = geometry.centroid(coord);
-                std::array::from_fn(|dd| center[dd])
+                std::array::from_fn(|dd| center[dd].to_f64())
             }))
             .collect();
         let tracers = tile.levels[level].state.tracers.as_mut().unwrap();
@@ -197,17 +199,17 @@ pub(super) fn exchange_level_tracers<R, const NDIM: usize, const DOF: usize, M, 
 /// whole-grid cell's center through the tile holding the cell (every tile places a whole-grid cell
 /// bit for bit) and stored there. the run's next id and the remainder ride every level of every
 /// tile, as they ride every level of the single hierarchy
-pub(super) fn spawn_decomposed_injections<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>(
-    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub(super) fn spawn_decomposed_injections<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>(
+    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     order: &[usize],
     level: usize,
 ) where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     let Some(&holder) = order.iter().find(|&&i| tiles[i].levels.get(level).is_some_and(|l| l.state.tracers.is_some())) else {
         return;
@@ -255,8 +257,8 @@ pub(super) fn spawn_decomposed_injections<R, const NDIM: usize, const DOF: usize
         |owner| {
             let (i, coord) = owner_of(owner).expect("a tile of the level holds every injection destination");
             let state = &tiles[i].levels[level].state;
-            let center = state.geom.block_geometry(state.physics.metric).centroid(coord);
-            std::array::from_fn(|dd| center[dd])
+            let center = state.geom.block_geometry_at::<Sc, _>(state.physics.metric).centroid(coord);
+            std::array::from_fn(|dd| center[dd].to_f64())
         },
         key,
     )

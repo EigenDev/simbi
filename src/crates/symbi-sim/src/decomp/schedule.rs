@@ -332,8 +332,13 @@ fn polar_legs<const D: usize>(
 /// including the two at the domain seam: a face declared periodic is refilled from its own
 /// tile's opposite interior after the exchange, which is the whole domain only on an uncut
 /// axis, and that refill would land on top of the wrap leg's cells.
-pub fn schedule_of_tiles<const D: usize, const DOF: usize, M: MemorySpace>(
-    tiles: &[&FieldStore<D, DOF, M>],
+pub fn schedule_of_tiles<
+    const D: usize,
+    const DOF: usize,
+    M: MemorySpace,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+>(
+    tiles: &[&FieldStore<D, DOF, M, Sc>],
     counts: [usize; D],
     topology: &Topology<D>,
 ) -> Schedule<D> {

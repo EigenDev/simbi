@@ -164,12 +164,12 @@ impl<'a, const D: usize, T: HaloTransport, L: Link> WorkerSlipCuts<'a, D, T, L> 
     }
 
     /// field lists of this worker's tiles, each filled by `of`
-    fn lists<'s, M: MemorySpace, const DOF: usize>(
+    fn lists<'s, Sc: super::WorkerScalar, M: MemorySpace, const DOF: usize>(
         &self,
         plan: &'s PlanExchange<'_, D>,
-        stores: &[&'s FieldStore<D, DOF, M, f64>],
-        of: impl Fn(usize, &'s FieldStore<D, DOF, M, f64>) -> Vec<&'s Field<f64, D, M>>,
-    ) -> HeldFields<'s, f64, D, M> {
+        stores: &[&'s FieldStore<D, DOF, M, Sc>],
+        of: impl Fn(usize, &'s FieldStore<D, DOF, M, Sc>) -> Vec<&'s Field<Sc, D, M>>,
+    ) -> HeldFields<'s, Sc, D, M> {
         let mut lists = HeldFields::new(plan.held_tiles());
         for (k, (id, store)) in self.ids.iter().zip(stores).enumerate() {
             lists.set(*id, of(k, store));
@@ -177,12 +177,14 @@ impl<'a, const D: usize, T: HaloTransport, L: Link> WorkerSlipCuts<'a, D, T, L> 
         lists
     }
 
-    fn exchange<M: MemorySpace>(
+    fn exchange<M: MemorySpace, Sc: super::WorkerScalar>(
         &self,
         plan: &PlanExchange<'_, D>,
-        fields: &dyn TileFields<f64, D, M>,
+        fields: &dyn TileFields<Sc, D, M>,
         kind: u8,
-    ) {
+    ) where
+        T: HaloTransport<Sc>,
+    {
         if self.failed() {
             return;
         }
@@ -228,10 +230,16 @@ impl<'a, const D: usize, T: HaloTransport, L: Link> WorkerSlipCuts<'a, D, T, L> 
     }
 }
 
-impl<const D: usize, const DOF: usize, M: MemorySpace, T: HaloTransport, L: Link>
-    crate::substrate_seam::SlipCuts<D, DOF, M> for WorkerSlipCuts<'_, D, T, L>
+impl<
+    const D: usize,
+    const DOF: usize,
+    M: MemorySpace,
+    Sc: super::WorkerScalar,
+    T: HaloTransport<Sc> + HaloTransport,
+    L: Link,
+> crate::substrate_seam::SlipCuts<D, DOF, M, Sc> for WorkerSlipCuts<'_, D, T, L>
 {
-    fn faces(&self, stores: &[&FieldStore<D, DOF, M, f64>]) {
+    fn faces(&self, stores: &[&FieldStore<D, DOF, M, Sc>]) {
         let faces = self.lists(self.shared, stores, |_, s| {
             s.fields
                 .mhd
@@ -247,7 +255,7 @@ impl<const D: usize, const DOF: usize, M: MemorySpace, T: HaloTransport, L: Link
         self.exchange(self.state, &state, crate::atlas::SLIP_STATE);
     }
 
-    fn cells(&self, stores: &[&FieldStore<D, DOF, M, f64>], fields: &[&Field<f64, D, M>]) {
+    fn cells(&self, stores: &[&FieldStore<D, DOF, M, Sc>], fields: &[&Field<Sc, D, M>]) {
         let cells = self.lists(self.cells, stores, |k, _| vec![fields[k]]);
         self.exchange(self.cells, &cells, crate::atlas::SLIP_CELLS);
     }

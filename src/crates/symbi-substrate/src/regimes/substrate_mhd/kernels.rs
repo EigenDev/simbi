@@ -264,10 +264,10 @@ where
 
     fn magnetic_slip_step_tiles(
         &self,
-        stores: &[&FieldStore<D, 3, Mem, f64>],
-        reference: &FieldStore<D, 3, Mem, f64>,
+        stores: &[&FieldStore<D, 3, Mem, Sc>],
+        reference: &FieldStore<D, 3, Mem, Sc>,
         dt: f64,
-        cuts: &dyn symbi_sim::substrate_seam::SlipCuts<D, 3, Mem>,
+        cuts: &dyn symbi_sim::substrate_seam::SlipCuts<D, 3, Mem, Sc>,
         books: bool,
     ) -> bool {
         let shape = crate::regimes::mhd_substrate::SlipShape::of(reference);
@@ -278,12 +278,12 @@ where
         let halo = crate::regimes::mhd_substrate::CutHalo { cuts };
         cuts.enter(symbi_sim::substrate_seam::SlipPart::Solve);
         let receipt = symbi_sim::driver::prof("magnetic_slip_solve", || {
-            crate::regimes::mhd_substrate::magnetic_slip_solve_tiles::<D, 3, Mem, f64>(stores, &shape, dt, closure, 1e-10, 500, &halo)
+            crate::regimes::mhd_substrate::magnetic_slip_solve_tiles::<D, 3, Mem, Sc>(stores, &shape, dt, closure, 1e-10, 500, &halo)
         });
         if receipt.converged {
             cuts.enter(symbi_sim::substrate_seam::SlipPart::Commit);
             symbi_sim::driver::prof("magnetic_slip_commit", || {
-                crate::regimes::mhd_substrate::magnetic_slip_commit_tiles::<D, 3, Mem, f64>(stores, &shape, dt, closure, &halo, books)
+                crate::regimes::mhd_substrate::magnetic_slip_commit_tiles::<D, 3, Mem, Sc>(stores, &shape, dt, closure, &halo, books)
             });
         }
         receipt.converged

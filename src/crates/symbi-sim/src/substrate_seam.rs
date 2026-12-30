@@ -506,10 +506,10 @@ where
     /// converged; a kernel set without the slip operator converges at once
     fn magnetic_slip_step_tiles(
         &self,
-        _stores: &[&FieldStore<NDIM, DOF, Mem, f64>],
-        _reference: &FieldStore<NDIM, DOF, Mem, f64>,
+        _stores: &[&FieldStore<NDIM, DOF, Mem, Sc>],
+        _reference: &FieldStore<NDIM, DOF, Mem, Sc>,
         _dt: f64,
-        _cuts: &dyn SlipCuts<NDIM, DOF, Mem>,
+        _cuts: &dyn SlipCuts<NDIM, DOF, Mem, Sc>,
         _books: bool,
     ) -> bool {
         true

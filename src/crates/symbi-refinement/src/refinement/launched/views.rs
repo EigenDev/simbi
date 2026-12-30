@@ -17,40 +17,43 @@ use symbi_sim::state::FieldStore;
 use symbi_sim::substrate_seam::KernelSet;
 use symbi_xpu::{ExecutionSpace, MemorySpace};
 
-type Lists<'a, const D: usize, Mem> = Vec<Vec<&'a Field<f64, D, Mem>>>;
-type Stencils<'a, const D: usize, Mem> = (
-    Lists<'a, D, Mem>,
-    Lists<'a, D, Mem>,
-    Lists<'a, D, Mem>,
-    Lists<'a, D, Mem>,
+type Lists<'a, const D: usize, Mem, Sc> = Vec<Vec<&'a Field<Sc, D, Mem>>>;
+type Stencils<'a, const D: usize, Mem, Sc> = (
+    Lists<'a, D, Mem, Sc>,
+    Lists<'a, D, Mem, Sc>,
+    Lists<'a, D, Mem, Sc>,
+    Lists<'a, D, Mem, Sc>,
 );
 
 /// an exchange reads field lists by global tile id. a worker fills only
 /// the slots it holds. each list borrows the tile fields for one exchange.
-pub(super) struct Views<'a, R, const D: usize, const DOF: usize, M, E, S, Mem, K>
+pub(super) struct Views<'a, R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc>
 where
-    R: Regime<f64, D, Energy = <R as Regime<f64, DOF>>::Energy> + Regime<f64, DOF> + Copy,
-    M: Metric<f64, D> + Metric<f64, DOF> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF> + Copy,
+    M: Metric<Sc, D> + Metric<Sc, DOF> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
 {
-    tiles: &'a [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+    tiles: &'a [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     held: &'a Held<'a>,
 }
 
-impl<'a, R, const D: usize, const DOF: usize, M, E, S, Mem, K> Views<'a, R, D, DOF, M, E, S, Mem, K>
+impl<'a, R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc>
+    Views<'a, R, D, DOF, M, E, S, Mem, K, Sc>
 where
-    R: Regime<f64, D, Energy = <R as Regime<f64, DOF>>::Energy> + Regime<f64, DOF> + Copy,
-    M: Metric<f64, D> + Metric<f64, DOF> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF> + Copy,
+    M: Metric<Sc, D> + Metric<Sc, DOF> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
 {
     pub(super) fn new(
-        tiles: &'a [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+        tiles: &'a [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
         held: &'a Held<'a>,
     ) -> Self {
         Self { tiles, held }
@@ -58,8 +61,10 @@ where
 
     fn by_root(
         &self,
-        mut fields: impl FnMut(&'a Hierarchy<R, D, DOF, M, E, S, Mem, K>) -> Vec<&'a Field<f64, D, Mem>>,
-    ) -> Lists<'a, D, Mem> {
+        mut fields: impl FnMut(
+            &'a Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>,
+        ) -> Vec<&'a Field<Sc, D, Mem>>,
+    ) -> Lists<'a, D, Mem, Sc> {
         let mut lists = vec![Vec::new(); self.held.n_root];
         for (kk, tile) in self.tiles.iter().enumerate() {
             lists[self.held.root_ids[kk].0 as usize] = fields(tile);
@@ -67,15 +72,15 @@ where
         lists
     }
 
-    pub(super) fn root(&self) -> Lists<'a, D, Mem> {
+    pub(super) fn root(&self) -> Lists<'a, D, Mem, Sc> {
         self.by_root(|h| plan_fields(&h.levels[0].state))
     }
 
-    pub(super) fn seed(&self) -> Lists<'a, D, Mem> {
+    pub(super) fn seed(&self) -> Lists<'a, D, Mem, Sc> {
         self.by_root(|h| plan_cons_fields(&h.levels[0].state))
     }
 
-    pub(super) fn flux(&self) -> Lists<'a, D, Mem> {
+    pub(super) fn flux(&self) -> Lists<'a, D, Mem, Sc> {
         self.by_root(|h| {
             if h.has_flux_register(0) {
                 h.flux_registers[0].plan_fields(&h.levels[0].state.fields.cons.den)
@@ -85,14 +90,14 @@ where
         })
     }
 
-    pub(super) fn emf(&self) -> Lists<'a, D, Mem> {
+    pub(super) fn emf(&self) -> Lists<'a, D, Mem, Sc> {
         self.by_root(|h| match h.emf_registers.first() {
             Some(Some(reg)) => reg.plan_fields(&h.levels[0].state.fields.cons.den),
             _ => Vec::new(),
         })
     }
 
-    pub(super) fn face(&self) -> Lists<'a, D, Mem> {
+    pub(super) fn face(&self) -> Lists<'a, D, Mem, Sc> {
         self.by_root(|h| {
             h.levels[0]
                 .state
@@ -104,7 +109,7 @@ where
         })
     }
 
-    pub(super) fn entry(&self) -> Lists<'a, D, Mem> {
+    pub(super) fn entry(&self) -> Lists<'a, D, Mem, Sc> {
         self.by_root(|h| {
             h.face_entry()
                 .map(|entry| entry.iter().collect())
@@ -115,8 +120,8 @@ where
     pub(super) fn level(
         &self,
         level: usize,
-        fields: impl Fn(&'a FieldStore<D, DOF, Mem, f64>) -> Vec<&'a Field<f64, D, Mem>>,
-    ) -> Lists<'a, D, Mem> {
+        fields: impl Fn(&'a FieldStore<D, DOF, Mem, Sc>) -> Vec<&'a Field<Sc, D, Mem>>,
+    ) -> Lists<'a, D, Mem, Sc> {
         let ids = self.held.level_ids(level);
         let mut lists = vec![Vec::new(); self.held.level_tiles(level)];
         for (kk, tile) in self.tiles.iter().enumerate() {
@@ -126,13 +131,13 @@ where
         }
         lists
     }
-    pub(super) fn nested(&self, level: usize) -> Stencils<'a, D, Mem> {
+    pub(super) fn nested(&self, level: usize) -> Stencils<'a, D, Mem, Sc> {
         let parent = level - 1;
         let n = self.held.level_tiles(parent);
-        let mut old_src: Vec<Vec<&Field<f64, D, Mem>>> = (0..n).map(|_| Vec::new()).collect();
-        let mut new_src: Vec<Vec<&Field<f64, D, Mem>>> = (0..n).map(|_| Vec::new()).collect();
-        let mut old_dst: Vec<Vec<&Field<f64, D, Mem>>> = (0..n).map(|_| Vec::new()).collect();
-        let mut new_dst: Vec<Vec<&Field<f64, D, Mem>>> = (0..n).map(|_| Vec::new()).collect();
+        let mut old_src: Vec<Vec<&Field<Sc, D, Mem>>> = (0..n).map(|_| Vec::new()).collect();
+        let mut new_src: Vec<Vec<&Field<Sc, D, Mem>>> = (0..n).map(|_| Vec::new()).collect();
+        let mut old_dst: Vec<Vec<&Field<Sc, D, Mem>>> = (0..n).map(|_| Vec::new()).collect();
+        let mut new_dst: Vec<Vec<&Field<Sc, D, Mem>>> = (0..n).map(|_| Vec::new()).collect();
         for (kk, h) in self.tiles.iter().enumerate() {
             if let Some(id) = self.held.level_ids(parent)[kk] {
                 let t = id.0 as usize;
@@ -150,8 +155,8 @@ where
         }
         (old_src, new_src, old_dst, new_dst)
     }
-    pub(super) fn prim(&self) -> Stencils<'a, D, Mem> {
-        let empty = || -> Vec<Vec<&Field<f64, D, Mem>>> {
+    pub(super) fn prim(&self) -> Stencils<'a, D, Mem, Sc> {
+        let empty = || -> Vec<Vec<&Field<Sc, D, Mem>>> {
             (0..self.held.n_root).map(|_| Vec::new()).collect()
         };
         let (mut entry, mut now, mut old, mut new) = (empty(), empty(), empty(), empty());
@@ -168,10 +173,10 @@ where
         }
         (entry, now, old, new)
     }
-    pub(super) fn stencils(&self) -> (Lists<'a, D, Mem>, Lists<'a, D, Mem>) {
-        let mut old: Vec<Vec<&Field<f64, D, Mem>>> =
+    pub(super) fn stencils(&self) -> (Lists<'a, D, Mem, Sc>, Lists<'a, D, Mem, Sc>) {
+        let mut old: Vec<Vec<&Field<Sc, D, Mem>>> =
             (0..self.held.n_root).map(|_| Vec::new()).collect();
-        let mut new: Vec<Vec<&Field<f64, D, Mem>>> =
+        let mut new: Vec<Vec<&Field<Sc, D, Mem>>> =
             (0..self.held.n_root).map(|_| Vec::new()).collect();
         for (kk, h) in self.tiles.iter().enumerate() {
             if let Some(stencil) = h.face_stencil() {

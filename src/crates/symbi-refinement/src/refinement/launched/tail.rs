@@ -24,8 +24,8 @@ use symbi_xpu::{ExecutionSpace, MemorySpace, with_device};
 /// continuous tracers: every held tile advances its tracers, the tracers cross to the tiles holding
 /// their cells, the held injection spawns once, and every held tile finishes its tail
 #[allow(clippy::too_many_arguments)]
-pub(super) fn continuous_tail<R, const D: usize, const DOF: usize, M, E, S, Mem, K, L>(
-    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub(super) fn continuous_tail<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc, L>(
+    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     held: &Held<'_>,
     atlas: &LevelAtlas<D>,
     level: usize,
@@ -34,12 +34,13 @@ pub(super) fn continuous_tail<R, const D: usize, const DOF: usize, M, E, S, Mem,
     deadline: Duration,
 ) -> Result<(), WorkerError>
 where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
     L: Link,
 {
     let mine: Vec<usize> = (0..tiles.len())
@@ -67,8 +68,8 @@ where
 /// row recorded on every tile's root. a worker holding no tile of the level joins with empty
 /// partials, so every worker keeps the same schedule
 #[allow(clippy::too_many_arguments)]
-pub(super) fn launched_level_census<R, const D: usize, const DOF: usize, M, E, S, Mem, K, L>(
-    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub(super) fn launched_level_census<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc, L>(
+    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     level: usize,
     device: impl Fn(usize) -> i32,
     workers: usize,
@@ -76,12 +77,13 @@ pub(super) fn launched_level_census<R, const D: usize, const DOF: usize, M, E, S
     deadline: Duration,
 ) -> Result<(), WorkerError>
 where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
     L: Link,
 {
     if !tiles[0].has_per_level_census() {
@@ -109,8 +111,8 @@ where
 /// workers (a tile's list as long as the bodies its finest level touched, keyed by body) and are
 /// summed in flat root tile order, and the global delta is applied to every held tile's bodies at
 /// the finest level's clock, the one the single hierarchy books its history at
-pub(super) fn refined_body_step<R, const D: usize, const DOF: usize, M, E, S, Mem, K, L>(
-    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub(super) fn refined_body_step<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc, L>(
+    tiles: &mut [Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     held: &Held<'_>,
     plans: &RefinedPlans<'_, D>,
     fabric: &mut Fabric<L>,
@@ -118,12 +120,13 @@ pub(super) fn refined_body_step<R, const D: usize, const DOF: usize, M, E, S, Me
     deadline: Duration,
 ) -> Result<(), WorkerError>
 where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
     L: Link,
 {
     use symbi_sim::worker::{body_delta_words, decode_body_delta, encode_body_delta};
@@ -178,19 +181,20 @@ where
 /// reduces over positive finite numbers (a worker holding no fine tile contributes the largest
 /// finite number); every holder compares the agreed words with its own, and one vote refuses
 /// the checkpoint on any disagreement, or when no worker holds a fine tile
-pub(super) fn agree_fine_clock<R, const D: usize, const DOF: usize, M, E, S, Mem, K, L>(
-    tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+pub(super) fn agree_fine_clock<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc, L>(
+    tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     level: usize,
     fabric: &mut Fabric<L>,
     deadline: Duration,
 ) -> Result<(f64, f64, u64), WorkerError>
 where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::worker::WorkerScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
+    K: KernelSet<D, DOF, Mem, Sc>,
     L: Link,
 {
     let clocks: Vec<[u64; 3]> = tiles

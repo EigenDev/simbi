@@ -115,9 +115,9 @@ impl<const D: usize> ExchangePlan<D> {
                 }
             }
         }
-        let plan = Self { reach: ng, tiles, fields, schema, axes, seam: None, polar_bands: Vec::new(), wraps: std::array::from_fn(|ax| topology.is_periodic(ax)), digest: Digest(0) };
+        let plan = Self { counts, reach: ng, tiles, fields, schema, axes, seam: None, polar_bands: Vec::new(), wraps: std::array::from_fn(|ax| topology.is_periodic(ax)), digest: Digest(0) };
         plan.validate()?;
-        let digest = plan.compute_digest(counts, topology);
+        let digest = plan.compute_digest();
         Ok(Self { digest, ..plan })
     }
 
@@ -207,9 +207,9 @@ impl<const D: usize> ExchangePlan<D> {
                 next += 1;
             }
         }
-        let plan = Self { reach: ng, tiles, fields, schema, axes, seam: None, polar_bands: Vec::new(), wraps: std::array::from_fn(|ax| topology.is_periodic(ax)), digest: Digest(0) };
+        let plan = Self { counts, reach: ng, tiles, fields, schema, axes, seam: None, polar_bands: Vec::new(), wraps: std::array::from_fn(|ax| topology.is_periodic(ax)), digest: Digest(0) };
         plan.validate()?;
-        let digest = plan.compute_digest(counts, topology);
+        let digest = plan.compute_digest();
         Ok(Self { digest, ..plan })
     }
 

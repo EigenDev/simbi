@@ -205,15 +205,15 @@ where
 
 /// every tile's interior primitives recovered from its conserved state and its physical
 /// ghosts filled; an interior cell the recovery cannot land ends the fold
-fn recover_primitives<const D: usize, const DOF: usize, Mem, K>(
+fn recover_primitives<const D: usize, const DOF: usize, Mem, K, Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric>(
     phase: &StepPhase,
-    stores: &[&FieldStore<D, DOF, Mem, f64>],
+    stores: &[&FieldStore<D, DOF, Mem, Sc>],
     kernels: &[&K],
-    cx: &mut impl StepContext<D, DOF, Mem>,
+    cx: &mut impl StepContext<D, DOF, Mem, Sc>,
 ) -> Result<(), PostStepError>
 where
     Mem: MemoryStorage,
-    K: KernelSet<D, DOF, Mem, f64> + ?Sized,
+    K: KernelSet<D, DOF, Mem, Sc> + ?Sized,
 {
     for k in 0..stores.len() {
         // the recovery and its status on the tile's own device: the kernel set's status reduction

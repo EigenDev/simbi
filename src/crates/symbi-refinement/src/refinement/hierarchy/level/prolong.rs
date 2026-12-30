@@ -7,6 +7,8 @@
 //   cargo check -p symbi-refinement
 // =============================================================================
 
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 use super::{
     ExecutionSpace, Field, Hierarchy, KernelSet, MemorySpace, Metric, ProlongSweepScratch,
     Regime, bface_cf_halo_slabs, cf_ghost_slabs, clip_to_prolongable, index_offsets, prof,
@@ -14,15 +16,15 @@ use super::{
     prolong_prims_swept, prolong_prims_targeted, wb_ghost_enabled,
 };
 
-impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>
-    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>
+impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>
+    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
 
     /// whether level `level`'s coarse-fine ghost transfer rides the hydrostatic
@@ -211,7 +213,7 @@ where
             // the parent faces come from the gathered stencil when the fine level reads one:
             // it holds the faces past the tile's lattice at both time levels. during `prime` the
             // stencil is ungathered and the halo is left to the first substep's prolongation
-            let (old, new): (&[Field<f64, NDIM, Mem>], &[Field<f64, NDIM, Mem>]) = match fine.face_stencil.as_ref() {
+            let (old, new): (&[Field<Sc, NDIM, Mem>], &[Field<Sc, NDIM, Mem>]) = match fine.face_stencil.as_ref() {
                 Some(stencil) if stencil.filled.get() => (&stencil.old[..], &stencil.new[..]),
                 Some(_) if self.priming => return,
                 Some(_) => panic!("the parent face stencil is read before the root stages gathered it"),

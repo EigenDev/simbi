@@ -84,15 +84,26 @@ pub enum StagingFault {
 /// compares and which widens into a report
 pub trait WireScalar: symbi_fabric::HaloValue + Default + Into<f64> {
     fn bits(self) -> u64;
+
+    /// toggle one mantissa bit to exercise interface audits at field width
+    fn perturb_low_bit(self) -> Self;
 }
 
 impl WireScalar for f64 {
+    fn perturb_low_bit(self) -> Self {
+        Self::from_bits(self.to_bits() ^ 1)
+    }
+
     fn bits(self) -> u64 {
         self.to_bits()
     }
 }
 
 impl WireScalar for f32 {
+    fn perturb_low_bit(self) -> Self {
+        Self::from_bits(self.to_bits() ^ 1)
+    }
+
     fn bits(self) -> u64 {
         u64::from(self.to_bits())
     }

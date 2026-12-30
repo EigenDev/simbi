@@ -7,6 +7,8 @@
 //   cargo check -p symbi-refinement
 // =============================================================================
 
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 use super::{
     Boundaries, ExecutionSpace, Hierarchy, HookPoint, KernelSet, MemorySpace, Metric,
     PlannedStage, PrimStencil, RATIO, Regime, StageArgs, StageCollective, StageMark,
@@ -14,15 +16,15 @@ use super::{
     interface_mass_transfers, prof, restore_cons_region, save_prim_old, uniform_cartesian,
 };
 
-impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>
-    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>
+impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>
+    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
 
     /// step prologue: snapshot this level's prims (for the finer level's time-interpolated ghost
@@ -45,7 +47,7 @@ where
         if let Some(entry) = self.prim_entry_at(level) {
             let prim = &self.levels[level].state.fields.prim;
             let cells = entry.rho.domain().clone();
-            for (src, dst) in PrimStencil::<NDIM, DOF, Mem>::components(prim).into_iter().zip(PrimStencil::<NDIM, DOF, Mem>::components(entry)) {
+            for (src, dst) in PrimStencil::<NDIM, DOF, Mem, Sc>::components(prim).into_iter().zip(PrimStencil::<NDIM, DOF, Mem, Sc>::components(entry)) {
                 copy_field_region(src, dst, &cells);
             }
         }
@@ -54,7 +56,7 @@ where
             let geometry = self.levels[level]
                 .state
                 .geom
-                .block_geometry(self.levels[level].state.physics.metric);
+                .block_geometry_at::<Sc, _>(self.levels[level].state.physics.metric);
             symbi_sim::tracers::begin_ito_transport_store(
                 &mut self.levels[level].state.store,
                 &geometry,
@@ -164,7 +166,7 @@ where
             let geometry = self.levels[level]
                 .state
                 .geom
-                .block_geometry(self.levels[level].state.physics.metric);
+                .block_geometry_at::<Sc, _>(self.levels[level].state.physics.metric);
             symbi_sim::tracers::accumulate_ito_transport_stage_store(
                 &mut self.levels[level].state.store,
                 &geometry,
@@ -178,7 +180,7 @@ where
             let geometry = self.levels[level]
                 .state
                 .geom
-                .block_geometry(self.levels[level].state.physics.metric);
+                .block_geometry_at::<Sc, _>(self.levels[level].state.physics.metric);
             let mut injections = symbi_sim::tracers::boundary_injection_transfers_store(
                 &self.levels[level].state,
                 &geometry,
@@ -326,7 +328,7 @@ where
                     if ii == 0 {
                         reg.zero();
                     }
-                    let geo = l.state.geom.block_geometry(l.state.physics.metric);
+                    let geo = l.state.geom.block_geometry_at::<Sc, _>(l.state.physics.metric);
                     for dd in 0..NDIM {
                         reg.accumulate_coarse(
                             &l.state.fields.flux,
@@ -365,7 +367,7 @@ where
                         }
                     }
                 } else {
-                    let geo = l.state.geom.block_geometry(l.state.physics.metric);
+                    let geo = l.state.geom.block_geometry_at::<Sc, _>(l.state.physics.metric);
                     for dd in 0..NDIM {
                         reg.accumulate_fine(
                             &l.state.fields.flux,
@@ -381,7 +383,7 @@ where
                 }
                 if l.state.has_tracers() {
                     symbi_substrate::regimes::substrate_gpu::device_sync::<Mem>();
-                    let geometry = l.state.geom.block_geometry(l.state.physics.metric);
+                    let geometry = l.state.geom.block_geometry_at::<Sc, _>(l.state.physics.metric);
                     let transfers = interface_mass_transfers(
                         &self.tracer_interfaces[level - 1],
                         &l.state.fields.flux,
@@ -476,16 +478,16 @@ where
 
 /// one stage of one level of a single hierarchy: the one tile marks and corrects, with no cut to
 /// carry its flags and every agreement its own
-struct OneTileLevelStage<'h, R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>
+struct OneTileLevelStage<'h, R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
-    hier: &'h mut Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>,
+    hier: &'h mut Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>,
     level: usize,
     ii: usize,
     dt: f64,
@@ -493,14 +495,14 @@ where
     receipt_start: usize,
 }
 
-impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K> StageCollective for OneTileLevelStage<'_, R, NDIM, DOF, M, E, S, Mem, K>
+impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric> StageCollective for OneTileLevelStage<'_, R, NDIM, DOF, M, E, S, Mem, K, Sc>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     type Error = std::convert::Infallible;
 

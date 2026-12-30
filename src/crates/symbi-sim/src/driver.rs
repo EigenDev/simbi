@@ -240,8 +240,8 @@ pub fn report_halo_scratch_allocated_peak() -> usize {
 }
 
 /// sample the mesh law at the input clock of this stage, using the step's initial scale.
-pub fn bind_stage_motion<const D: usize, const DOF: usize, M: MemoryStorage>(
-    store: &mut FieldStore<D, DOF, M>,
+pub fn bind_stage_motion<const D: usize, const DOF: usize, M: MemoryStorage, Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric>(
+    store: &mut FieldStore<D, DOF, M, Sc>,
     stage: PlannedStage,
     a_n: f64,
 ) {
@@ -278,8 +278,8 @@ pub fn advance_motion(motion: &mut MotionState<f64>, law_value: Option<(f64, f64
 }
 
 /// advance one field store to its accepted step time, including its motion law.
-pub fn advance_state_clock<const D: usize, const DOF: usize, Mem>(
-    state: &mut FieldStore<D, DOF, Mem, f64>,
+pub fn advance_state_clock<const D: usize, const DOF: usize, Mem, Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric>(
+    state: &mut FieldStore<D, DOF, Mem, Sc>,
     dt: f64,
 ) where
     Mem: MemoryStorage,
@@ -293,8 +293,8 @@ pub fn advance_state_clock<const D: usize, const DOF: usize, Mem>(
 }
 
 /// return the first horizon body's index and diagnostic-shell radius.
-pub fn horizon_request<const D: usize, const DOF: usize, Mem>(
-    state: &FieldStore<D, DOF, Mem, f64>,
+pub fn horizon_request<const D: usize, const DOF: usize, Mem, Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric>(
+    state: &FieldStore<D, DOF, Mem, Sc>,
 ) -> Option<(usize, f64)>
 where
     Mem: MemoryStorage,
@@ -367,14 +367,14 @@ impl HorizonPartial {
 
 /// the partial of a horizon-bearing store from its kernel set, which books the shell flux of every
 /// excising chart it builds
-pub fn horizon_partial_of<const D: usize, const DOF: usize, Mem, K>(
+pub fn horizon_partial_of<const D: usize, const DOF: usize, Mem, K, Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric>(
     kernels: &K,
-    state: &FieldStore<D, DOF, Mem, f64>,
+    state: &FieldStore<D, DOF, Mem, Sc>,
     diagnostic_radius: f64,
 ) -> HorizonPartial
 where
     Mem: MemoryStorage,
-    K: crate::substrate_seam::KernelSet<D, DOF, Mem, f64>,
+    K: crate::substrate_seam::KernelSet<D, DOF, Mem, Sc>,
 {
     prof("horizon_accretion", || kernels.horizon_accretion(state, diagnostic_radius)).unwrap_or_else(|| {
         panic!(
@@ -387,8 +387,8 @@ where
 
 /// book one accepted diagnostic-shell flux receipt onto a horizon body: the receipt owns the
 /// body's accreted totals and its two rates, which hold the last accepted step's flux.
-pub fn book_horizon_receipt<const D: usize, const DOF: usize, Mem>(
-    state: &mut FieldStore<D, DOF, Mem, f64>,
+pub fn book_horizon_receipt<const D: usize, const DOF: usize, Mem, Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric>(
+    state: &mut FieldStore<D, DOF, Mem, Sc>,
     index: usize,
     mdot: f64,
     edot: f64,
@@ -406,11 +406,11 @@ pub fn book_horizon_receipt<const D: usize, const DOF: usize, Mem>(
 /// would-be accreted mass) recorded by the kernel `body_feedback` pass into the bodies, then
 /// advance prescribed binary orbital (Keplerian) motion. diagnostics-only for the gravitating
 /// mass (fixed-potential sink); no kernel dispatch — pure host bookkeeping over the sim.
-pub fn evolve_bodies<R: Regime<f64, D>, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+pub fn evolve_bodies<R: Regime<Sc, D>, const D: usize, const DOF: usize, M, E, S, Mem, Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric>(
+    sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
 ) where
-    M: Metric<f64, D> + Copy,
-    E: Eos<f64>,
+    M: Metric<Sc, D> + Copy,
+    E: Eos<Sc>,
     S: ExecutionSpace,
     Mem: MemoryStorage,
 {

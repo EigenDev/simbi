@@ -8,6 +8,8 @@
 // =============================================================================
 
 mod attempt;
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 use attempt::decomposed_root_attempt;
 
 mod census;
@@ -82,22 +84,22 @@ use symbi_xpu::{ExecutionSpace, MemorySpace};
 /// through the collective attempt with halo exchanges. the observer fires every
 /// `interval` root iterations, once when a crash is recorded (the driver snapshots
 /// the `.crashed` state), and once after the final step, devices drained first.
-pub fn evolve_tiles<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T, F>(
-    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub fn evolve_tiles<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T, F, Sc: Scalar + OrderedNumeric>(
+    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     decomp: Option<(&[i32], [usize; NDIM], &T)>,
     t_final: f64,
     interval: u64,
     mut callback: F,
 ) -> symbi_sim::run_diagnostics::RunDiagnostics
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
-    T: HaloTransport,
-    F: FnMut(&[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>]) -> ControlFlow<()>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
+    T: HaloTransport<Sc> + HaloTransport,
+    F: FnMut(&[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>]) -> ControlFlow<()>,
 {
     let n = tiles.len();
     // the projection ledger's run scope: this shared driver is the one path
@@ -159,7 +161,7 @@ where
         None => Vec::new(),
     };
 
-    let advance = |tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>], remaining: f64| {
+    let advance = |tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>], remaining: f64| {
         for tile in tiles.iter() {
             tile.assert_cf_order_pairing();
         }
@@ -189,7 +191,7 @@ where
         }
         Ok(())
     };
-    let clock = |tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>]| {
+    let clock = |tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>]| {
         let root = &tiles[0].levels[0].state;
         (root.time, root.iteration)
     };
@@ -220,21 +222,21 @@ where
 /// partition the sink region — the deltas sum across tiles into the true global reaction,
 /// and the identical global delta + prescribed advance applies to every tile's bodies, so
 /// all tiles stay in lockstep), then the root halo refresh for the next step's stage 0.
-fn decomposed_root_post<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T>(
-    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+fn decomposed_root_post<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T, Sc: Scalar + OrderedNumeric>(
+    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     root: &LevelExchange<NDIM>,
     transport: &T,
     gdt: f64,
     t: f64,
 )
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
-    T: HaloTransport,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
+    T: HaloTransport<Sc> + HaloTransport,
 {
     let devices = &root.devices;
     let n = tiles.len();
@@ -315,8 +317,8 @@ where
 /// bodies belong to the single-grid path). `on_checkpoint(iteration, time, &tiles)` fires every
 /// `interval` root steps and once at the end (devices drained first).
 #[allow(clippy::too_many_arguments)]
-pub fn evolve_hierarchy_decomposed<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T, F>(
-    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub fn evolve_hierarchy_decomposed<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T, F, Sc: Scalar + OrderedNumeric>(
+    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     counts: [usize; NDIM],
     devices: &[i32],
     transport: &T,
@@ -327,14 +329,14 @@ pub fn evolve_hierarchy_decomposed<R, const NDIM: usize, const DOF: usize, M, E,
     mut on_checkpoint: F,
 ) -> symbi_sim::run_diagnostics::RunDiagnostics
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
-    T: HaloTransport,
-    F: FnMut(u64, f64, &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>]) -> ControlFlow<()>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
+    T: HaloTransport<Sc> + HaloTransport,
+    F: FnMut(u64, f64, &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>]) -> ControlFlow<()>,
 {
     symbi_sim::retry_guard::assert_one_retry_exclusion(tiles.iter().flat_map(|h| h.levels.iter().map(|l| &l.state.retry_exclusion)));
     symbi_sim::decomp::assert_cut_axes_declare_cuts(tiles.iter().map(|h| &h.levels[0].state.boundaries), counts);

@@ -7,26 +7,28 @@
 //   cargo check -p symbi-refinement
 // =============================================================================
 
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 use super::{
     Domain, ExecutionSpace, FaceMetric, Field, Hierarchy, KernelSet, MemorySpace, Metric,
     Regime, SimStateGeneric, restrict_face_regions,
 };
 
-impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>
-    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>
+impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>
+    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
 
     /// level `ll`'s face metric on a curved spacetime, built on first use from the level's metric
     /// at every face center of its staggered lattice; `None` on a flat spacetime or a level
     /// without staggered faces
-    pub fn face_metric(&self, ll: usize) -> Option<&FaceMetric<NDIM, Mem>> {
+    pub fn face_metric(&self, ll: usize) -> Option<&FaceMetric<NDIM, Mem, Sc>> {
         let level = &self.levels[ll];
         level
             .face_metric
@@ -40,7 +42,7 @@ where
 
     /// the face metric over the faces of level `level`'s gathered parent stencil, from the parent
     /// level's geometry; `None` without a stencil or on a flat spacetime
-    pub(super) fn stencil_face_metric(&self, level: usize) -> Option<&FaceMetric<NDIM, Mem>> {
+    pub(super) fn stencil_face_metric(&self, level: usize) -> Option<&FaceMetric<NDIM, Mem, Sc>> {
         let stencil = self.levels[level].face_stencil.as_ref()?;
         stencil
             .metric
@@ -67,14 +69,14 @@ where
 /// axis in `state`'s index space, its reciprocal and the staging scratches; `None` on a flat
 /// spacetime or a level without staggered faces. a face's coordinate carries the level's global
 /// index offset, so every tile evaluates the face the single hierarchy does at the same point
-fn curved_face_metric<R, const NDIM: usize, const DOF: usize, M, E, S, Mem>(
-    state: &SimStateGeneric<R, NDIM, DOF, M, E, S, Mem>,
+fn curved_face_metric<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, Sc: Scalar + OrderedNumeric>(
+    state: &SimStateGeneric<R, NDIM, DOF, M, E, S, Mem, Sc>,
     domains: &[Domain<NDIM>; NDIM],
-) -> Option<FaceMetric<NDIM, Mem>>
+) -> Option<FaceMetric<NDIM, Mem, Sc>>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
 {
@@ -83,12 +85,12 @@ where
         return None;
     }
     let metric = state.physics.metric;
-    let face_field = |d: usize, f: &dyn Fn(f64) -> f64| {
+    let face_field = |d: usize, f: &dyn Fn(Sc) -> Sc| {
         let field = Field::zeros(&domains[d]).expect("face metric field");
         {
             let v = field.view_mut();
             for c in domains[d].iter() {
-                let g = metric.sqrt_det_gamma(symbi_algebra::Tensor::new(state.geom.face_coord(c, d)));
+                let g = metric.sqrt_det_gamma(symbi_algebra::Tensor::new(state.geom.face_coord(c, d).map(Sc::from_f64)));
                 v.set(c, f(g));
             }
         }
@@ -96,7 +98,7 @@ where
     };
     Some(FaceMetric {
         sqrtg: std::array::from_fn(|d| face_field(d, &|g| g)),
-        inv_sqrtg: std::array::from_fn(|d| face_field(d, &|g| 1.0 / g)),
+        inv_sqrtg: std::array::from_fn(|d| face_field(d, &|g| Sc::ONE / g)),
         scratch: std::array::from_fn(|d| Field::zeros(&domains[d]).expect("face metric scratch")),
         scratch_new: std::array::from_fn(|d| Field::zeros(&domains[d]).expect("face metric scratch")),
     })

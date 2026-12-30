@@ -8,6 +8,8 @@
 //   let hierarchy = Hierarchy::with_refinement(sim, kernels, regions, order, make)?;
 // =============================================================================
 
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 use super::super::coverage::{region_to_domain, validate_coverage};
 use super::super::emf_register::EmfRegister;
 use super::super::flux_register::FluxRegister;
@@ -26,23 +28,23 @@ use symbi_sim::state::{
 use symbi_sim::substrate_seam::KernelSet;
 use symbi_xpu::{ExecutionSpace, MemorySpace};
 
-impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>
-    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>
+impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>
+    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     pub(super) fn refine_levels(
-        mut coarse: SimStateGeneric<R, NDIM, DOF, M, E, S, Mem>,
+        mut coarse: SimStateGeneric<R, NDIM, DOF, M, E, S, Mem, Sc>,
         coarse_kernels: K,
         regions: &[RefinementRegion<NDIM>],
         whole: &[RefinementRegion<NDIM>],
         prolong_order: ProlongOrder,
-        make_kernels: impl Fn(&SimStateGeneric<R, NDIM, DOF, M, E, S, Mem>) -> K,
+        make_kernels: impl Fn(&SimStateGeneric<R, NDIM, DOF, M, E, S, Mem, Sc>) -> K,
         cut_faces: CutFaces,
         layout: Option<([usize; NDIM], [bool; NDIM])>,
     ) -> symbi_xpu::Result<Self> {
@@ -445,7 +447,7 @@ where
             let kernels = make_kernels(&fine);
             kernels.bind_grid(&mut fine)?;
             kernels.validate_grid(&fine, true)?;
-            let carries_work = |state: &SimStateGeneric<R, NDIM, DOF, M, E, S, Mem>| {
+            let carries_work = |state: &SimStateGeneric<R, NDIM, DOF, M, E, S, Mem, Sc>| {
                 state.fields.mhd.as_ref().is_some_and(|mhd| mhd.poynting.is_some())
             };
             if carries_work(parent) != carries_work(&fine) {
@@ -474,7 +476,7 @@ where
             if let Some(pmhd) = last.state.fields.mhd.as_ref() {
                 last.bcell_old = Some(array_field_zeros(&last.state.geom.allocated)?);
                 // per-component staggered domains (face axis + transverse halo).
-                let mut bf: Vec<Field<f64, NDIM, Mem>> = Vec::with_capacity(NDIM);
+                let mut bf: Vec<Field<Sc, NDIM, Mem>> = Vec::with_capacity(NDIM);
                 for dd in 0..NDIM {
                     bf.push(Field::zeros(pmhd.bface[dd].domain())?);
                 }

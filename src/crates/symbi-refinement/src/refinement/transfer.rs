@@ -25,6 +25,8 @@ mod balanced;
 pub use balanced::{
     prolong_prims_balanced, WB_DECODE_BAD_CELLS, WB_DECODE_ABSTAIN_CELLS, WB_DECODE_TOTAL_CELLS,
 };
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 use balanced::{census_positive_field, census_band_decode, census_snapshot};
 pub(crate) use balanced::push_body_slot_scalars;
 
@@ -107,11 +109,11 @@ impl ProlongOrder {
 
 /// dst = src via the pointwise copy kernel (the device-aware field snapshot;
 /// both fields on the same domain, which is also the exec domain).
-pub fn copy_field<const D: usize, Mem: MemorySpace>(
-    src: &symbi_grid::Field<f64, D, Mem>,
-    dst: &symbi_grid::Field<f64, D, Mem>,
+pub fn copy_field<const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
+    src: &symbi_grid::Field<Sc, D, Mem>,
+    dst: &symbi_grid::Field<Sc, D, Mem>,
 ) {
-    dispatch_fields_each::<f64, Mem, D>(
+    dispatch_fields_each::<Sc, Mem, D>(
         KernelId::FieldCopy { ndim: D as u8 }.name(),
         src.domain(),
         &[src],
@@ -125,12 +127,12 @@ pub fn copy_field<const D: usize, Mem: MemorySpace>(
 ///
 /// unlike [`copy_field`], this is the composite-grid primitive: callers can restore an inactive
 /// part of a covered coarse level without touching the donor band next to its coarse-fine seam.
-pub fn copy_field_region<const D: usize, Mem: MemorySpace>(
-    src: &symbi_grid::Field<f64, D, Mem>,
-    dst: &symbi_grid::Field<f64, D, Mem>,
+pub fn copy_field_region<const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
+    src: &symbi_grid::Field<Sc, D, Mem>,
+    dst: &symbi_grid::Field<Sc, D, Mem>,
     region: &Domain<D>,
 ) {
-    dispatch_fields_each::<f64, Mem, D>(
+    dispatch_fields_each::<Sc, Mem, D>(
         KernelId::FieldCopy { ndim: D as u8 }.name(),
         region,
         &[src],
@@ -221,9 +223,9 @@ pub fn clip_to_prolongable<const D: usize>(
 }
 
 /// restrict the conserved components (den, mom[0..DOF], nrg when present).
-pub fn restrict_cons<const D: usize, const DOF: usize, Mem: MemorySpace>(
-    fine: &ConsFieldsGeneric<D, DOF, Mem>,
-    coarse: &ConsFieldsGeneric<D, DOF, Mem>,
+pub fn restrict_cons<const D: usize, const DOF: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
+    fine: &ConsFieldsGeneric<D, DOF, Mem, Sc>,
+    coarse: &ConsFieldsGeneric<D, DOF, Mem, Sc>,
     coverage: &Domain<D>,
 ) {
     restrict_cell_field(&fine.den, &coarse.den, coverage);

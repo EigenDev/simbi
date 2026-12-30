@@ -24,15 +24,16 @@ use symbi_sim::state::{ConsFieldsGeneric, FieldStore};
 use symbi_sim::substrate_seam::KernelSet;
 use symbi_xpu::{ExecutionSpace, MemorySpace};
 
-impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>
-    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>
+impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc>
+    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_hydro::Scalar + symbi_algebra::OrderedNumeric,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     /// the prime of level `ll` of a seeded target on this tile, as the single hierarchy primes it:
     /// recovery, the coarse-fine prolongation from the parent's current state, the physical fill.
@@ -52,9 +53,9 @@ where
     /// its interface flux and its imbalance
     pub fn install_declared_target(
         &mut self,
-        anchors: Vec<GasState<NDIM, DOF, Mem>>,
-        fluxes: Vec<Option<EquilibriumFlux<NDIM, DOF, Mem>>>,
-        residuals: Vec<Option<ConsFieldsGeneric<NDIM, DOF, Mem>>>,
+        anchors: Vec<GasState<NDIM, DOF, Mem, Sc>>,
+        fluxes: Vec<Option<EquilibriumFlux<NDIM, DOF, Mem, Sc>>>,
+        residuals: Vec<Option<ConsFieldsGeneric<NDIM, DOF, Mem, Sc>>>,
     ) {
         for (((level, anchored), flux), residual) in self
             .levels
@@ -119,16 +120,17 @@ where
 // well-balancing against a stationary target
 // =============================================================================
 
-impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>
-    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>
+impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc>
+    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>
 where
-    R: Regime<f64, NDIM, Energy = <R as Regime<f64, DOF>>::Energy> + Regime<f64, DOF> + Copy,
-    M: Metric<f64, NDIM> + Metric<f64, DOF> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_hydro::Scalar + symbi_algebra::OrderedNumeric,
+    R: Regime<Sc, NDIM, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF> + Copy,
+    M: Metric<Sc, NDIM> + Metric<Sc, DOF> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
-    <R as Regime<f64, DOF>>::Cons: symbi_hydro::state::SeedableCons<f64, DOF>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
+    <R as Regime<Sc, DOF>>::Cons: symbi_hydro::state::SeedableCons<Sc, DOF>,
 {
     /// declare the run's stationary target state `qt`, making it an exact fixed point of the
     /// refined scheme.
@@ -151,7 +153,7 @@ where
     /// was found, so this may be called at any point after the initial condition is seeded.
     pub fn with_equilibrium(
         mut self,
-        target: impl Fn([f64; NDIM]) -> <R as Regime<f64, DOF>>::Prim,
+        target: impl Fn([f64; NDIM]) -> <R as Regime<Sc, DOF>>::Prim,
     ) -> symbi_xpu::Result<Self> {
         for (ll, level) in self.levels.iter().enumerate() {
             assert!(
@@ -290,7 +292,7 @@ where
     /// covered coarse cells, finest pair first
     pub fn seed_declared_target(
         &self,
-        target: &dyn Fn([f64; NDIM]) -> <R as Regime<f64, DOF>>::Prim,
+        target: &dyn Fn([f64; NDIM]) -> <R as Regime<Sc, DOF>>::Prim,
     ) -> Result<(), String> {
         for (ll, level) in self.levels.iter().enumerate() {
             if level.state.fields.mhd.is_some() || level.state.fields.cons.chi_field().is_some() {
@@ -329,7 +331,7 @@ where
         config: &symbi_source_compile::EquilibriumConfig,
     ) -> symbi_xpu::Result<Self>
     where
-        <R as Regime<f64, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<f64, DOF>,
+        <R as Regime<Sc, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, DOF>,
     {
         let has_energy = self.levels[0].state.fields.cons.has_energy();
         let expected = 1 + DOF + usize::from(has_energy);
@@ -356,11 +358,11 @@ where
             .unwrap_or_else(|err| panic!("the declared stationary target does not load: {err:?}"));
 
         self.with_equilibrium(|x| {
-            let at = |aa: usize| x.get(aa).copied().unwrap_or(0.0);
+            let at = |aa: usize| Sc::from_f64(x.get(aa).copied().unwrap_or(0.0));
             // a stationary target is evaluated once, at t = 0; it is the same state at every later
             // time by definition.
-            let slots = expression.eval(at(0), at(1), at(2), 0.0);
-            <R as Regime<f64, DOF>>::Prim::from_slots(&slots)
+            let slots = expression.eval_at(at(0), at(1), at(2), Sc::ZERO);
+            <R as Regime<Sc, DOF>>::Prim::from_slots(&slots)
         })
     }
 
@@ -396,9 +398,9 @@ where
     /// call `sync_perturbed` once after the last pass.
     pub fn perturb_cells(
         &self,
-        f: impl Fn([f64; NDIM], <R as Regime<f64, DOF>>::Prim) -> <R as Regime<f64, DOF>>::Prim,
+        f: impl Fn([f64; NDIM], <R as Regime<Sc, DOF>>::Prim) -> <R as Regime<Sc, DOF>>::Prim,
     ) where
-        <R as Regime<f64, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<f64, DOF>,
+        <R as Regime<Sc, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, DOF>,
     {
         for (ll, level) in self.levels.iter().enumerate() {
             assert!(
@@ -440,22 +442,23 @@ where
 /// holds the primed target with its cut halos; its interface flux and its imbalance are read off
 /// one forward-euler stage at the level's cfl step, the minimum over the tiles carrying it, with
 /// the troubled cells marked across the cuts. every tile's state is restored afterwards.
-pub fn with_equilibrium_decomposed<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, T>(
-    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+pub fn with_equilibrium_decomposed<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc, T>(
+    tiles: &mut [Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     counts: [usize; NDIM],
     devices: &[i32],
     transport: &T,
-    target: impl Fn([f64; NDIM]) -> <R as Regime<f64, DOF>>::Prim,
+    target: impl Fn([f64; NDIM]) -> <R as Regime<Sc, DOF>>::Prim,
 ) -> symbi_xpu::Result<()>
 where
-    R: Regime<f64, NDIM, Energy = <R as Regime<f64, DOF>>::Energy> + Regime<f64, DOF> + Copy,
-    M: Metric<f64, NDIM> + Metric<f64, DOF> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_hydro::Scalar + symbi_algebra::OrderedNumeric,
+    R: Regime<Sc, NDIM, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF> + Copy,
+    M: Metric<Sc, NDIM> + Metric<Sc, DOF> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
-    T: HaloTransport,
-    <R as Regime<f64, DOF>>::Cons: symbi_hydro::state::SeedableCons<f64, DOF>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
+    T: HaloTransport<Sc> + HaloTransport,
+    <R as Regime<Sc, DOF>>::Cons: symbi_hydro::state::SeedableCons<Sc, DOF>,
 {
     let fail = |detail: String| symbi_xpu::XpuError {
         operation: "stationary target",
@@ -488,7 +491,7 @@ where
         }
         drain_devices::<Mem>(&grid.devices);
         {
-            let states: Vec<&FieldStore<NDIM, DOF, Mem, f64>> = grid
+            let states: Vec<&FieldStore<NDIM, DOF, Mem, Sc>> = grid
                 .order
                 .iter()
                 .map(|&i| &*tiles[i].levels[ll].state)
@@ -522,11 +525,11 @@ where
                 .collect::<symbi_xpu::Result<Vec<_>>>()
         })
         .collect::<symbi_xpu::Result<Vec<_>>>()?;
-    let mut flux_eq: Vec<Vec<Option<EquilibriumFlux<NDIM, DOF, Mem>>>> = tiles
+    let mut flux_eq: Vec<Vec<Option<EquilibriumFlux<NDIM, DOF, Mem, Sc>>>> = tiles
         .iter()
         .map(|t| t.levels.iter().map(|_| None).collect())
         .collect();
-    let mut residual_eq: Vec<Vec<Option<ConsFieldsGeneric<NDIM, DOF, Mem>>>> = tiles
+    let mut residual_eq: Vec<Vec<Option<ConsFieldsGeneric<NDIM, DOF, Mem, Sc>>>> = tiles
         .iter()
         .map(|t| t.levels.iter().map(|_| None).collect())
         .collect();
@@ -558,7 +561,7 @@ where
             )));
         }
         {
-            let states: Vec<&FieldStore<NDIM, DOF, Mem, f64>> = grid
+            let states: Vec<&FieldStore<NDIM, DOF, Mem, Sc>> = grid
                 .order
                 .iter()
                 .map(|&i| &*tiles[i].levels[ll].state)

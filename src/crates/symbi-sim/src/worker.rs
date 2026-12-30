@@ -259,8 +259,8 @@ impl From<FabricError> for WorkerError {
 /// `curved` admits it (the relativistic gas and magnetized gas), a horizon body where the kernel
 /// set books its diagnostic shell, and tracers on the cartesian chart of a flat spacetime alone. the charts and settings a launch admits are decided
 /// at the launch's front door.
-pub fn refuse<const D: usize, const DOF: usize, M: MemorySpace, K: KernelSet<D, DOF, M, f64>>(
-    stores: &[&FieldStore<D, DOF, M, f64>],
+pub fn refuse<const D: usize, const DOF: usize, M: MemorySpace, Sc: WorkerScalar, K: KernelSet<D, DOF, M, Sc>>(
+    stores: &[&FieldStore<D, DOF, M, Sc>],
     _kernels: &[&K],
     curved: bool,
 ) -> Result<(), WorkerError> {
@@ -312,8 +312,8 @@ pub fn refuse<const D: usize, const DOF: usize, M: MemorySpace, K: KernelSet<D, 
 /// worker drains before every host read of its fields at the exchange, audit, body, checkpoint
 /// and restart sites; tracers, a horizon body's shell ledger and the magnetic-slip solve read or
 /// write fields on the host outside those sites
-pub fn device_scope_refusal<const D: usize, const DOF: usize, M: symbi_xpu::MemoryStorage>(
-    store: &FieldStore<D, DOF, M, f64>,
+pub fn device_scope_refusal<const D: usize, const DOF: usize, M: symbi_xpu::MemoryStorage, Sc: WorkerScalar>(
+    store: &FieldStore<D, DOF, M, Sc>,
 ) -> Option<&'static str> {
     if store.tracers.is_some() || store.continuous_tracers.is_some() {
         Some("a tracer population on device memory")

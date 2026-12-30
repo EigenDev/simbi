@@ -110,15 +110,24 @@ pub fn require_restartable(path: &str) -> std::result::Result<(), String> {
 ///
 /// so the property is verified rather than assumed: cell counts and physical bounds per axis, from
 /// the file's own mesh description.
-pub fn verify_checkpoint_level_geometry<R, const D: usize, const DOF: usize, M, E, S, Mem>(
-    sim: &SimStateGeneric<R, D, DOF, M, E, S, Mem>,
+pub fn verify_checkpoint_level_geometry<
+    R,
+    const D: usize,
+    const DOF: usize,
+    M,
+    E,
+    S,
+    Mem,
+    Sc: super::FieldScalar,
+>(
+    sim: &SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
     path: &str,
     level_index: usize,
 ) -> Result<()>
 where
-    R: Regime<f64, D>,
-    M: symbi_geometry::Metric<f64, D> + Copy,
-    E: Eos<f64>,
+    R: Regime<Sc, D>,
+    M: symbi_geometry::Metric<Sc, D> + Copy,
+    E: Eos<Sc>,
     S: symbi_xpu::ExecutionSpace,
     Mem: symbi_xpu::MemorySpace,
 {

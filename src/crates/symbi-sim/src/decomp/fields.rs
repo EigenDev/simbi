@@ -86,9 +86,9 @@ pub fn plan_fields<const D: usize, const DOF: usize, M: MemorySpace, Sc: Scalar 
 /// when present, and the conserved dye when the run carries one. a plan over
 /// `plan_cons_schema` moves them across the cuts at the prime, the one exchange of conserved
 /// halos a run makes.
-pub fn plan_cons_fields<const D: usize, const DOF: usize, M: MemorySpace>(
-    store: &FieldStore<D, DOF, M>,
-) -> Vec<&Field<f64, D, M>> {
+pub fn plan_cons_fields<const D: usize, const DOF: usize, M: MemorySpace, Sc: Scalar + OrderedNumeric>(
+    store: &FieldStore<D, DOF, M, Sc>,
+) -> Vec<&Field<Sc, D, M>> {
     let cons = &store.fields.cons;
     let mut fields = vec![&cons.den];
     fields.extend(cons.mom.iter());
@@ -102,8 +102,8 @@ pub fn plan_cons_fields<const D: usize, const DOF: usize, M: MemorySpace>(
 }
 
 /// the schema `plan_cons_fields` realizes
-pub fn plan_cons_schema<const D: usize, const DOF: usize, M: MemorySpace>(
-    store: &FieldStore<D, DOF, M>,
+pub fn plan_cons_schema<const D: usize, const DOF: usize, M: MemorySpace, Sc: Scalar + OrderedNumeric + symbi_fabric::HaloValue>(
+    store: &FieldStore<D, DOF, M, Sc>,
 ) -> crate::atlas::FieldSchema {
     let mut schema = crate::atlas::FieldSchema::new().cell("den");
     for i in 0..DOF {
@@ -116,7 +116,7 @@ pub fn plan_cons_schema<const D: usize, const DOF: usize, M: MemorySpace>(
         schema = schema.cell("chi");
     }
     debug_assert_eq!(schema.len(), plan_cons_fields(store).len());
-    schema
+    schema.held_in(Sc::ELEMENT)
 }
 
 /// the full exchange for a store without a selected kernel set.
@@ -197,9 +197,9 @@ pub fn plan_band_schema() -> crate::atlas::FieldSchema {
 }
 
 /// the fields `plan_band_schema` realizes on a level's store, the band equilibria in `anchor`
-pub fn plan_band_fields<'a, const D: usize, const DOF: usize, M: MemorySpace>(
-    store: &'a FieldStore<D, DOF, M>,
-    anchor: &'a Field<f64, D, M>,
-) -> Vec<&'a Field<f64, D, M>> {
+pub fn plan_band_fields<'a, const D: usize, const DOF: usize, M: MemorySpace, Sc: Scalar + OrderedNumeric>(
+    store: &'a FieldStore<D, DOF, M, Sc>,
+    anchor: &'a Field<Sc, D, M>,
+) -> Vec<&'a Field<Sc, D, M>> {
     vec![&store.fields.prim.rho, anchor]
 }

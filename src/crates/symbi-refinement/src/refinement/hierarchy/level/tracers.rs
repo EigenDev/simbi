@@ -7,20 +7,22 @@
 //   cargo check -p symbi-refinement
 // =============================================================================
 
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 use super::{
     ExecutionSpace, Field, Hierarchy, KernelSet, MemorySpace, Metric, Regime, cf_ghost_slabs,
     clip_to_prolongable, prolong_field,
 };
 
-impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>
-    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>
+impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc: Scalar + OrderedNumeric>
+    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
 
     /// record a per-level census sample from this level's own accepted subcycle step, stamped
@@ -60,7 +62,7 @@ where
         let geometry = self.levels[level]
             .state
             .geom
-            .block_geometry(self.levels[level].state.physics.metric);
+            .block_geometry_at::<Sc, _>(self.levels[level].state.physics.metric);
         symbi_sim::tracers::materialize_ito_coefficients_store(
             &mut self.levels[level].state.store,
             &geometry,
@@ -150,7 +152,7 @@ where
         let geometry = self.levels[level]
             .state
             .geom
-            .block_geometry(self.levels[level].state.physics.metric);
+            .block_geometry_at::<Sc, _>(self.levels[level].state.physics.metric);
         symbi_sim::tracers::spawn_continuous_boundary_injection_store(
             &mut self.levels[level].state.store,
             &geometry,

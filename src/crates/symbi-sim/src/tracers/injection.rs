@@ -165,13 +165,19 @@ where
     boundary_injection_transfers_store(&sim.store, &geometry, layout)
 }
 
-pub fn boundary_injection_transfers_store<const D: usize, const DOF: usize, M, Mem>(
-    sim: &FieldStore<D, DOF, Mem, f64>,
-    geometry: &symbi_geometry::BlockGeometry<M, f64, D>,
+pub fn boundary_injection_transfers_store<
+    const D: usize,
+    const DOF: usize,
+    M,
+    Mem,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
+    geometry: &symbi_geometry::BlockGeometry<M, Sc, D>,
     layout: TransportLayout<D>,
 ) -> Vec<crate::mass_transport::MassTransfer>
 where
-    M: symbi_geometry::Metric<f64, D> + Copy,
+    M: symbi_geometry::Metric<Sc, D> + Copy,
     Mem: MemorySpace,
 {
     let interior = sim.geom.interior.clone();
@@ -201,12 +207,12 @@ where
                 if high {
                     face[dd] += 1;
                 }
-                let flux = *sim.fields.flux[dd].den.view().at(face);
+                let flux = sim.fields.flux[dd].den.view().at(face).to_f64();
                 let inward_flux = if high { -flux } else { flux };
                 if inward_flux > 0.0 {
                     transfers.push(crate::mass_transport::MassTransfer {
                         destination: cell_container(cell, &interior, layout),
-                        mass: inward_flux * geometry.face_area(face, dd) * sim.dt,
+                        mass: inward_flux * geometry.face_area(face, dd).to_f64() * sim.dt,
                     });
                 }
             }
@@ -235,32 +241,40 @@ where
     source_injection_transfers_store(&sim.store, &geometry, layout, a0, ac)
 }
 
-pub fn source_injection_transfers_store<const D: usize, const DOF: usize, M, Mem>(
-    sim: &FieldStore<D, DOF, Mem, f64>,
-    geometry: &symbi_geometry::BlockGeometry<M, f64, D>,
+pub fn source_injection_transfers_store<
+    const D: usize,
+    const DOF: usize,
+    M,
+    Mem,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
+    geometry: &symbi_geometry::BlockGeometry<M, Sc, D>,
     layout: TransportLayout<D>,
     a0: f64,
     ac: f64,
 ) -> Vec<crate::mass_transport::MassTransfer>
 where
-    M: symbi_geometry::Metric<f64, D> + Copy,
+    M: symbi_geometry::Metric<Sc, D> + Copy,
     Mem: MemorySpace,
 {
     let interior = sim.geom.interior.clone();
     let stage_input = sim.stage_input();
     let mut transfers = Vec::new();
     for coord in interior.iter() {
-        let volume = geometry.volume(coord);
+        let volume = geometry.volume(coord).to_f64();
         let mut divergence = 0.0;
         for dd in 0..D {
             let mut high = coord;
             high[dd] += 1;
-            divergence += *sim.fields.flux[dd].den.view().at(high) * geometry.face_area(high, dd)
-                - *sim.fields.flux[dd].den.view().at(coord) * geometry.face_area(coord, dd);
+            divergence += sim.fields.flux[dd].den.view().at(high).to_f64()
+                * geometry.face_area(high, dd).to_f64()
+                - sim.fields.flux[dd].den.view().at(coord).to_f64()
+                    * geometry.face_area(coord, dd).to_f64();
         }
-        let expected_mass = a0 * *sim.workspace.u_n.den.view().at(coord) * volume
-            + ac * (*stage_input.den.view().at(coord) * volume - sim.dt * divergence);
-        let actual_mass = *sim.fields.cons.den.view().at(coord) * volume;
+        let expected_mass = a0 * sim.workspace.u_n.den.view().at(coord).to_f64() * volume
+            + ac * (stage_input.den.view().at(coord).to_f64() * volume - sim.dt * divergence);
+        let actual_mass = sim.fields.cons.den.view().at(coord).to_f64() * volume;
         let residual = actual_mass - expected_mass;
         let tolerance = 128.0 * f64::EPSILON * actual_mass.abs().max(expected_mass.abs());
         if residual > tolerance && ac > 0.0 {
@@ -290,14 +304,20 @@ where
     spawn_boundary_injection_store(&mut sim.store, &geometry, layout, ledger)
 }
 
-pub fn spawn_boundary_injection_store<const D: usize, const DOF: usize, M, Mem>(
-    sim: &mut FieldStore<D, DOF, Mem, f64>,
-    geometry: &symbi_geometry::BlockGeometry<M, f64, D>,
+pub fn spawn_boundary_injection_store<
+    const D: usize,
+    const DOF: usize,
+    M,
+    Mem,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+>(
+    sim: &mut FieldStore<D, DOF, Mem, Sc>,
+    geometry: &symbi_geometry::BlockGeometry<M, Sc, D>,
     layout: TransportLayout<D>,
     ledger: std::collections::BTreeMap<crate::mass_transport::ContainerId, f64>,
 ) -> Result<usize, String>
 where
-    M: symbi_geometry::Metric<f64, D> + Copy,
+    M: symbi_geometry::Metric<Sc, D> + Copy,
     Mem: MemorySpace,
 {
     let interior = sim.geom.interior.clone();
@@ -317,7 +337,7 @@ where
             let coord = container_cell(owner, &interior, layout)
                 .expect("boundary injection destination belongs to this grid");
             let center = geometry.centroid(coord);
-            std::array::from_fn(|dd| center[dd])
+            std::array::from_fn(|dd| center[dd].to_f64())
         },
         key,
     )?;
@@ -325,14 +345,20 @@ where
     Ok(count)
 }
 
-pub fn spawn_continuous_boundary_injection_store<const D: usize, const DOF: usize, M, Mem>(
-    sim: &mut FieldStore<D, DOF, Mem, f64>,
-    geometry: &symbi_geometry::BlockGeometry<M, f64, D>,
+pub fn spawn_continuous_boundary_injection_store<
+    const D: usize,
+    const DOF: usize,
+    M,
+    Mem,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+>(
+    sim: &mut FieldStore<D, DOF, Mem, Sc>,
+    geometry: &symbi_geometry::BlockGeometry<M, Sc, D>,
     layout: TransportLayout<D>,
     ledger: std::collections::BTreeMap<crate::mass_transport::ContainerId, f64>,
 ) -> Result<usize, String>
 where
-    M: symbi_geometry::Metric<f64, D> + Copy,
+    M: symbi_geometry::Metric<Sc, D> + Copy,
     Mem: MemorySpace,
 {
     let interior = sim.geom.interior.clone();
@@ -353,7 +379,7 @@ where
             let coord = container_cell(owner, &interior, layout)
                 .expect("boundary injection destination belongs to this grid");
             let lo: [f64; D] = sim.geom.stagger_coord(coord, [crate::state::Loc::Face; D]);
-            let width: [f64; D] = std::array::from_fn(|dd| geometry.cell_width(coord, dd));
+            let width: [f64; D] = std::array::from_fn(|dd| geometry.cell_width(coord, dd).to_f64());
             (
                 std::array::from_fn(|dd| scale_end * lo[dd] + offset_end[dd]),
                 width.map(|value| scale_end * value),

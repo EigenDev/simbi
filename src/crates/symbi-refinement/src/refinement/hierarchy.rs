@@ -56,6 +56,8 @@ use slip_probe::{SLIP_FINE_SUBSTEPS, slip_failure_fires, slip_schedule_record};
 pub use slip_probe::{SlipFailPoint, slip_failure_arm, slip_schedule_arm, slip_schedule_take};
 pub use stationarity::ImbalanceConvergence;
 use stencils::save_prim_old;
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 pub use target::with_equilibrium_decomposed;
 pub use tracer_tiles::{
     gather_decomposed_hierarchy_tracers, seed_decomposed_hierarchy_tracers,
@@ -110,17 +112,17 @@ pub struct RefinementRegion<const D: usize> {
 /// at the two time levels of the root step: `old` at the root attempt's entry, `new` after the
 /// root stages. derived state: gathered once per attempt after the root stages, before the
 /// first substep's prolongation, and invalid from the attempt's entry until then
-pub struct FaceStencil<const D: usize, Mem: MemorySpace> {
-    pub old: Vec<Field<f64, D, Mem>>,
-    pub new: Vec<Field<f64, D, Mem>>,
+pub struct FaceStencil<const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric = f64> {
+    pub old: Vec<Field<Sc, D, Mem>>,
+    pub new: Vec<Field<Sc, D, Mem>>,
     filled: std::cell::Cell<bool>,
     /// sqrt(gamma) at the center of every face the stencil holds, from the parent level's geometry,
     /// on a curved spacetime: the densitized prolongation stages the parent flux over the stencil's
     /// boxes, which reach past the tile's own face lattice
-    metric: std::sync::OnceLock<Option<FaceMetric<D, Mem>>>,
+    metric: std::sync::OnceLock<Option<FaceMetric<D, Mem, Sc>>>,
 }
 
-impl<const D: usize, Mem: MemorySpace> FaceStencil<D, Mem> {
+impl<const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric> FaceStencil<D, Mem, Sc> {
     pub fn domains(&self) -> Vec<Domain<D>> {
         self.old.iter().map(|f| f.domain().clone()).collect()
     }
@@ -137,18 +139,25 @@ impl<const D: usize, Mem: MemorySpace> FaceStencil<D, Mem> {
 /// tile's root allocation come from the tile, the cells past it from the tiles that own them.
 /// `lerp` is the time-interpolation scratch. derived state: each time level is invalid from the
 /// attempt's entry until the driver gathers it
-pub struct PrimStencil<const D: usize, const DOF: usize, Mem: MemorySpace> {
+pub struct PrimStencil<
+    const D: usize,
+    const DOF: usize,
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric = f64,
+> {
     pub domain: Domain<D>,
-    pub old: PrimFieldsGeneric<D, DOF, Mem>,
-    pub new: PrimFieldsGeneric<D, DOF, Mem>,
-    lerp: PrimFieldsGeneric<D, DOF, Mem>,
+    pub old: PrimFieldsGeneric<D, DOF, Mem, Sc>,
+    pub new: PrimFieldsGeneric<D, DOF, Mem, Sc>,
+    lerp: PrimFieldsGeneric<D, DOF, Mem, Sc>,
     old_filled: std::cell::Cell<bool>,
     new_filled: std::cell::Cell<bool>,
 }
 
-impl<const D: usize, const DOF: usize, Mem: MemorySpace> PrimStencil<D, DOF, Mem> {
+impl<const D: usize, const DOF: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>
+    PrimStencil<D, DOF, Mem, Sc>
+{
     fn zeros(domain: Domain<D>, has_pre: bool, has_chi: bool) -> symbi_xpu::Result<Self> {
-        let fields = || -> symbi_xpu::Result<PrimFieldsGeneric<D, DOF, Mem>> {
+        let fields = || -> symbi_xpu::Result<PrimFieldsGeneric<D, DOF, Mem, Sc>> {
             let mut p = PrimFieldsGeneric::zeros_with_pressure(&domain, has_pre)?;
             if has_chi {
                 p.alloc_chi(&domain)?;
@@ -166,7 +175,7 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace> PrimStencil<D, DOF, Mem
     }
 
     /// the stencil's components: rho, the DOF velocities, the pressure and the dye when present
-    pub fn components(fields: &PrimFieldsGeneric<D, DOF, Mem>) -> Vec<&Field<f64, D, Mem>> {
+    pub fn components(fields: &PrimFieldsGeneric<D, DOF, Mem, Sc>) -> Vec<&Field<Sc, D, Mem>> {
         let mut out = vec![&fields.rho];
         out.extend(fields.vel.iter());
         out.extend(fields.pre_field());
@@ -193,40 +202,49 @@ pub enum StencilTime {
     New,
 }
 
-pub struct LevelData<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>
-where
-    R: Regime<f64, NDIM>,
-    M: Metric<f64, NDIM> + Copy,
-    E: Eos<f64>,
+pub struct LevelData<
+    R,
+    const NDIM: usize,
+    const DOF: usize,
+    M,
+    E,
+    S,
+    Mem,
+    K,
+    Sc: Scalar + OrderedNumeric = f64,
+> where
+    R: Regime<Sc, NDIM>,
+    M: Metric<Sc, NDIM> + Copy,
+    E: Eos<Sc>,
     S: ExecutionSpace,
     Mem: MemorySpace,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
-    pub state: SimStateGeneric<R, NDIM, DOF, M, E, S, Mem>,
+    pub state: SimStateGeneric<R, NDIM, DOF, M, E, S, Mem, Sc>,
     pub kernels: K,
     /// the endpoint of this attempt, recomputed at stage entry on every retry.
     next_clock: (f64, u64),
     /// primitives at this level's step start, for the time-interpolated
     /// coarse-fine ghost prolongation of the finer level. None on the finest.
-    pub prim_old: Option<PrimFieldsGeneric<NDIM, DOF, Mem>>,
+    pub prim_old: Option<PrimFieldsGeneric<NDIM, DOF, Mem, Sc>>,
     /// coarse scratch for the lerp-then-prolong split: `field_lerp` writes
     /// `(1-alpha)*prim_old + alpha*prim` here once per coarse cell, and the
     /// single-snapshot prolong reads it — half the time-pair kernel's gather
     /// traffic. allocated alongside prim_old (None on the finest) and reused on
     /// every call, so the step loop allocates nothing.
-    pub prim_lerp: Option<PrimFieldsGeneric<NDIM, DOF, Mem>>,
+    pub prim_lerp: Option<PrimFieldsGeneric<NDIM, DOF, Mem, Sc>>,
     /// cell-centered B at this level's step start (mhd only), every component, the out-of-plane
     /// ones of a partially gridded chart included — the magnetic counterpart of prim_old for the
     /// finer level's ghost prolongation.
-    pub bcell_old: Option<[Field<f64, NDIM, Mem>; DOF]>,
+    pub bcell_old: Option<[Field<Sc, NDIM, Mem>; DOF]>,
     /// staggered face B at this level's step start (mhd only) — feeds the
     /// finer level's bface transverse-halo prolongation (per-component
     /// staggered domains, cloned from this level's bface).
-    pub bface_old: Option<[Field<f64, NDIM, Mem>; NDIM]>,
+    pub bface_old: Option<[Field<Sc, NDIM, Mem>; NDIM]>,
     /// the conserved state of a level with a coarser one at the root attempt's entry: the
     /// level's own step snapshot is rewritten by every substep, so a rejection after the
     /// first substep restores the attempt's entry from here
-    pub attempt_entry: Option<ConsFieldsGeneric<NDIM, DOF, Mem>>,
+    pub attempt_entry: Option<ConsFieldsGeneric<NDIM, DOF, Mem, Sc>>,
     /// per axis and side, whether this level's boundary there is a decomposition cut the
     /// patch continues across: the halo beyond it comes from the level's own exchange, so
     /// the prolongation leaves it alone
@@ -242,36 +260,36 @@ where
     /// the parent faces the coarse-fine face halo prolongation reads, gathered from the tiles
     /// that own them at both time levels of the root step: a tile's own face lattice ends at
     /// its interior along each face's normal axis, which a patch face on a cut reaches past
-    pub face_stencil: Option<FaceStencil<NDIM, Mem>>,
+    pub face_stencil: Option<FaceStencil<NDIM, Mem, Sc>>,
     /// the parent primitives past the tile's root allocation that a patch face on a root cut
     /// prolongs its fine ghosts from; `None` where the root halo holds the whole stencil
-    pub prim_stencil: Option<PrimStencil<NDIM, DOF, Mem>>,
+    pub prim_stencil: Option<PrimStencil<NDIM, DOF, Mem, Sc>>,
     /// per-slab intermediates of the axis-split prolongation into this level,
     /// in `cf_ghost_slabs` order. the refinement slabs are fixed, so
     /// the shapes are too: lazily allocated on the first prolongation, reused
     /// on every call (the step loop allocates nothing). uninitialized on the
     /// root.
-    pub prolong_sweep: std::sync::OnceLock<Vec<ProlongSweepScratch<NDIM, DOF, Mem>>>,
+    pub prolong_sweep: std::sync::OnceLock<Vec<ProlongSweepScratch<NDIM, DOF, Mem, Sc>>>,
     /// this level's pressure departures from the composite-lattice equilibrium
     /// under its parent's seam bands — the balanced restriction's fine scratch.
     /// lazily allocated over this level's allocated domain on the first
     /// balanced restriction, reused on every call. unused on the root and on
     /// plain hierarchies.
-    pub band_departure: std::sync::OnceLock<Field<f64, NDIM, Mem>>,
+    pub band_departure: std::sync::OnceLock<Field<Sc, NDIM, Mem>>,
     /// the chained equilibrium the balanced restriction's encode (as a fine level) and decode (as
     /// a coarse level) reach at each band cell: past a cut inside a band, the far side's chains
     /// resume from it at the row beside the cut. lazily allocated like `band_departure`
-    pub band_anchor: std::sync::OnceLock<Field<f64, NDIM, Mem>>,
+    pub band_anchor: std::sync::OnceLock<Field<Sc, NDIM, Mem>>,
     /// the start of a coarse band chain at its reference row, copied apart from the pressure and
     /// the anchor the decode writes in place
-    pub band_reference: std::sync::OnceLock<Field<f64, NDIM, Mem>>,
+    pub band_reference: std::sync::OnceLock<Field<Sc, NDIM, Mem>>,
     /// the primitive pressure at the root attempt's entry of a level whose seam bands are
     /// rewritten: the band decode writes the pressure and rebuilds the energy from it, so the
     /// entry pressure differs from the recovery of the entry state, and a replay restores it
-    pub band_entry_pressure: std::sync::OnceLock<Field<f64, NDIM, Mem>>,
+    pub band_entry_pressure: std::sync::OnceLock<Field<Sc, NDIM, Mem>>,
     /// sqrt(gamma) at this level's face centers on a curved spacetime, built on its first
     /// densitized transfer; `None` inside on a flat one, whose face transfers move B itself
-    pub face_metric: std::sync::OnceLock<Option<FaceMetric<NDIM, Mem>>>,
+    pub face_metric: std::sync::OnceLock<Option<FaceMetric<NDIM, Mem, Sc>>>,
     /// the region of this level covered by the next finer level, in absolute
     /// indices of this level. None on the finest. single-coverage cap: one
     /// refined box per level (a single `Domain`,
@@ -283,22 +301,22 @@ where
     /// exactly on the target accumulates nothing. per level, because the mismatch the register
     /// would otherwise see is precisely the difference between the two grids' reconstructions of
     /// the same exact solution.
-    pub flux_eq: Option<EquilibriumFlux<NDIM, DOF, Mem>>,
+    pub flux_eq: Option<EquilibriumFlux<NDIM, DOF, Mem, Sc>>,
     /// this level's discrete imbalance of that same target, `R = div_h F_h(qt) - s_h(qt)`, per
     /// unit time and per cell. a steady state solves the continuum equations, so the scheme leaves
     /// this residual at truncation order and an atmosphere seeded on the exact hydrostatic profile
     /// starts moving. every stage adds it back, which makes the target an exact fixed point.
-    pub residual_eq: Option<ConsFieldsGeneric<NDIM, DOF, Mem>>,
+    pub residual_eq: Option<ConsFieldsGeneric<NDIM, DOF, Mem, Sc>>,
     /// the target's own conserved state on this level — the reference the deviation is measured
     /// from. covered cells hold the volume-weighted restriction of the finer level's target, so
     /// the restriction the run performs every parent step leaves the target where it found it.
     /// defining it by an independent evaluation of the profile per level would move it.
-    pub cons_eq: Option<ConsFieldsGeneric<NDIM, DOF, Mem>>,
+    pub cons_eq: Option<ConsFieldsGeneric<NDIM, DOF, Mem, Sc>>,
     /// the target primitives on this level after the same c2p and ghost-fill path
     /// used by the live state. coarse-fine transfer prolongs live departures from
     /// the parent target and decodes them against this fixed fine target, so the
     /// boundary operator never reads the fine interior solution.
-    pub prim_eq: Option<PrimFieldsGeneric<NDIM, DOF, Mem>>,
+    pub prim_eq: Option<PrimFieldsGeneric<NDIM, DOF, Mem, Sc>>,
 }
 
 // =============================================================================
@@ -377,16 +395,25 @@ pub struct HierarchyRetrySidecars<const D: usize> {
     censuses: Vec<Vec<(symbi_sim::census::CensusHistory, Vec<Option<f64>>)>>,
 }
 
-pub struct Hierarchy<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>
-where
-    R: Regime<f64, NDIM>,
-    M: Metric<f64, NDIM> + Copy,
-    E: Eos<f64>,
+pub struct Hierarchy<
+    R,
+    const NDIM: usize,
+    const DOF: usize,
+    M,
+    E,
+    S,
+    Mem,
+    K,
+    Sc: Scalar + OrderedNumeric = f64,
+> where
+    R: Regime<Sc, NDIM>,
+    M: Metric<Sc, NDIM> + Copy,
+    E: Eos<Sc>,
     S: ExecutionSpace,
     Mem: MemorySpace,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
-    pub levels: Vec<LevelData<R, NDIM, DOF, M, E, S, Mem, K>>,
+    pub levels: Vec<LevelData<R, NDIM, DOF, M, E, S, Mem, K, Sc>>,
     injection_ledger: std::collections::BTreeMap<symbi_sim::mass_transport::ContainerId, f64>,
     /// each level's boundary injection of its current step, held from the step tail ahead of the
     /// finer subcycle until the continuous tracers have advanced: the injected tracers enter at
@@ -409,10 +436,10 @@ where
     /// ledger, the surface stack) belongs to the run's finest level, which such a tile lacks.
     run_levels: Option<usize>,
     /// `flux_registers[ll]` corrects the interface between level ll and ll+1.
-    pub flux_registers: Vec<FluxRegister<NDIM, DOF, Mem>>,
+    pub flux_registers: Vec<FluxRegister<NDIM, DOF, Mem, Sc>>,
     /// `emf_registers[ll]` corrects the coarse bface at the same interface (mhd
     /// pairs only; None for pure hydro).
-    pub emf_registers: Vec<Option<EmfRegister<NDIM, Mem>>>,
+    pub emf_registers: Vec<Option<EmfRegister<NDIM, Mem, Sc>>>,
     tracer_interfaces: Vec<Vec<InterfaceFace<NDIM>>>,
     tracer_interface_ledgers: Vec<std::cell::RefCell<Vec<InterfaceTransfer>>>,
     tracer_root_global_cells: [usize; NDIM],
@@ -462,15 +489,15 @@ where
     /// the root's staggered faces at the root attempt's entry, the old time level the parent
     /// face stencil of a neighbor's fine level gathers; held on every tile of a run whose
     /// fine levels read that stencil
-    face_entry: Option<Vec<Field<f64, NDIM, Mem>>>,
+    face_entry: Option<Vec<Field<Sc, NDIM, Mem>>>,
     /// per level, the primitives this tile gives to the parent prim stencils of other workers'
     /// tiles at the entry of every step of the level, over the smallest box holding them: the
     /// old-time source of a launched stencil gather. `None` on a level giving none
-    prim_entry: Vec<Option<PrimFieldsGeneric<NDIM, DOF, Mem>>>,
+    prim_entry: Vec<Option<PrimFieldsGeneric<NDIM, DOF, Mem, Sc>>>,
     /// per refined level that parents a finer level of the run, its faces at its current
     /// substep's start: the old-time source of the finer level's parent face stencil, kept on
     /// every tile holding the level whether or not the tile holds the finer one
-    level_face_entry: Vec<Option<Vec<Field<f64, NDIM, Mem>>>>,
+    level_face_entry: Vec<Option<Vec<Field<Sc, NDIM, Mem>>>>,
     /// set while `prime` builds the initial state: the fine face halo is left to the first
     /// substep's prolongation, whose parent face stencil is gathered after the root stages
     priming: bool,
@@ -498,18 +525,28 @@ where
 
 /// the halo topology of `level` over the tiles in `order`: the root closes the axes its tile grid
 /// wraps; a refined level lies inside the domain, clear of every seam.
-fn level_topology<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>(
-    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>],
+fn level_topology<
+    R,
+    const NDIM: usize,
+    const DOF: usize,
+    M,
+    E,
+    S,
+    Mem,
+    K,
+    Sc: Scalar + OrderedNumeric,
+>(
+    tiles: &[Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>],
     level: usize,
     order: &[usize],
 ) -> Topology<NDIM>
 where
-    R: Regime<f64, NDIM>,
-    M: Metric<f64, NDIM> + Copy,
-    E: Eos<f64>,
+    R: Regime<Sc, NDIM>,
+    M: Metric<Sc, NDIM> + Copy,
+    E: Eos<Sc>,
     S: ExecutionSpace,
     Mem: MemorySpace,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     match (level, order.first()) {
         (0, Some(&i)) => Topology::wrapping(tiles[i].root_wraps),

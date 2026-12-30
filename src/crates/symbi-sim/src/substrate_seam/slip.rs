@@ -29,12 +29,12 @@ use super::{FieldStore, MemorySpace};
 // `FieldStore`. impls name the `&FieldStore` argument `sim`.
 /// what a level's magnetic-slip solve exchanges beyond each store's own halos: the faces and cells
 /// at the cuts between the stores, and the sums over every process holding a share of the level
-pub trait SlipCuts<const NDIM: usize, const DOF: usize, Mem: MemorySpace> {
+pub trait SlipCuts<const NDIM: usize, const DOF: usize, Mem: MemorySpace, Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric = f64> {
     /// every store's production faces hold new values on its own faces: carry the faces a cut
     /// shares from their owner and the halo faces across every cut
-    fn faces(&self, stores: &[&FieldStore<NDIM, DOF, Mem, f64>]);
+    fn faces(&self, stores: &[&FieldStore<NDIM, DOF, Mem, Sc>]);
     /// `fields[k]` of store `k` holds new interior cells: carry its halo across every cut
-    fn cells(&self, stores: &[&FieldStore<NDIM, DOF, Mem, f64>], fields: &[&symbi_grid::Field<f64, NDIM, Mem>]);
+    fn cells(&self, stores: &[&FieldStore<NDIM, DOF, Mem, Sc>], fields: &[&symbi_grid::Field<Sc, NDIM, Mem>]);
     /// the level's exact sum from this process's share
     fn sum(&self, local: symbi_algebra::ExactSum) -> symbi_algebra::ExactSum;
     /// the solve or the commit begins: the exchanges that follow belong to that part
@@ -53,9 +53,9 @@ pub enum SlipPart {
 /// the cuts of a level held whole: nothing crosses
 pub struct NoCuts;
 
-impl<const NDIM: usize, const DOF: usize, Mem: MemorySpace> SlipCuts<NDIM, DOF, Mem> for NoCuts {
-    fn faces(&self, _stores: &[&FieldStore<NDIM, DOF, Mem, f64>]) {}
-    fn cells(&self, _stores: &[&FieldStore<NDIM, DOF, Mem, f64>], _fields: &[&symbi_grid::Field<f64, NDIM, Mem>]) {}
+impl<const NDIM: usize, const DOF: usize, Mem: MemorySpace, Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric> SlipCuts<NDIM, DOF, Mem, Sc> for NoCuts {
+    fn faces(&self, _stores: &[&FieldStore<NDIM, DOF, Mem, Sc>]) {}
+    fn cells(&self, _stores: &[&FieldStore<NDIM, DOF, Mem, Sc>], _fields: &[&symbi_grid::Field<Sc, NDIM, Mem>]) {}
     fn sum(&self, local: symbi_algebra::ExactSum) -> symbi_algebra::ExactSum {
         local
     }

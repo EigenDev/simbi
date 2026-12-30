@@ -100,8 +100,13 @@ mod tests;
 
 /// retain the ownership and provenance state that supplies the `a0*u_n`
 /// ancestry branch of every ssp stage in the step.
-pub fn snapshot_transport_state<const D: usize, const DOF: usize, Mem: MemorySpace>(
-    sim: &mut FieldStore<D, DOF, Mem, f64>,
+pub fn snapshot_transport_state<
+    const D: usize,
+    const DOF: usize,
+    Mem: MemorySpace,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+>(
+    sim: &mut FieldStore<D, DOF, Mem, Sc>,
 ) {
     let Some(tracers) = sim.tracers.as_mut() else {
         return;
@@ -113,8 +118,13 @@ pub fn snapshot_transport_state<const D: usize, const DOF: usize, Mem: MemorySpa
 /// restore discrete tracer ownership after a rejected fluid step. injection is
 /// committed only after every stage accepts, so identities and spawn state are
 /// unchanged at this boundary.
-pub fn restore_transport_state<const D: usize, const DOF: usize, Mem: symbi_xpu::MemoryStorage>(
-    sim: &mut FieldStore<D, DOF, Mem, f64>,
+pub fn restore_transport_state<
+    const D: usize,
+    const DOF: usize,
+    Mem: symbi_xpu::MemoryStorage,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+>(
+    sim: &mut FieldStore<D, DOF, Mem, Sc>,
 ) {
     let Some(tracers) = sim.tracers.as_mut() else {
         return;

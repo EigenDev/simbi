@@ -22,7 +22,8 @@
 //      |level, cs2| { slice into the tiles of `level` })?;
 // =============================================================================
 
-use symbi_algebra::{Domain, Space};
+use symbi_algebra::{Domain, OrderedNumeric, Space};
+use symbi_hydro::Scalar;
 use symbi_grid::Field;
 use symbi_sim::state::{BoundaryType, Boundaries, extend_closure_into_ghosts};
 use symbi_xpu::MemorySpace;
@@ -90,32 +91,32 @@ pub fn whole_levels<const D: usize>(
 
 /// the temporary storage `build_whole_patch_closure` holds at its peak, in bytes: a level's
 /// parent, the parent's zero companion and the level itself
-pub fn closure_peak_bytes<const D: usize>(levels: &[WholeLevel<D>], deepest: usize) -> usize {
+pub fn closure_peak_bytes<const D: usize, Sc: Scalar>(levels: &[WholeLevel<D>], deepest: usize) -> usize {
     (1..=deepest.min(levels.len() - 1))
-        .map(|l| 8 * (2 * levels[l - 1].allocated.volume() + levels[l].allocated.volume()))
+        .map(|l| size_of::<Sc>() * (2 * levels[l - 1].allocated.volume() + levels[l].allocated.volume()))
         .max()
         .unwrap_or(0)
-        .max(8 * levels[0].allocated.volume())
+        .max(size_of::<Sc>() * levels[0].allocated.volume())
 }
 
 /// build every level's cs^2 from the root's (`root`, over `levels[0].allocated`) down to level
 /// `deepest`, handing each to `visit` once it is final and before its parent is released.
 /// returns the peak temporary storage in bytes, the root's field included
-pub fn build_whole_patch_closure<const D: usize, Mem: MemorySpace>(
+pub fn build_whole_patch_closure<const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
     levels: &[WholeLevel<D>],
-    root: Field<f64, D, Mem>,
+    root: Field<Sc, D, Mem>,
     order: ProlongOrder,
     rule: ClosureRule,
     deepest: usize,
-    mut visit: impl FnMut(usize, &Field<f64, D, Mem>) -> Result<(), String>,
+    mut visit: impl FnMut(usize, &Field<Sc, D, Mem>) -> Result<(), String>,
 ) -> Result<usize, String> {
     assert!(same_box(root.domain(), &levels[0].allocated), "the root's cs^2 spans the root's allocated cells");
     let mut parent = root;
-    let mut peak = 8 * levels[0].allocated.volume();
+    let mut peak = size_of::<Sc>() * levels[0].allocated.volume();
     for (l, level) in levels.iter().enumerate().take(deepest + 1).skip(1) {
         let zero = Field::zeros(parent.domain()).map_err(|e| format!("closure scratch: {e:?}"))?;
         let field = Field::zeros(&level.allocated).map_err(|e| format!("level {l} closure: {e:?}"))?;
-        peak = peak.max(8 * (2 * parent.domain().volume() + level.allocated.volume()));
+        peak = peak.max(size_of::<Sc>() * (2 * parent.domain().volume() + level.allocated.volume()));
         match rule {
             ClosureRule::Interior => {
                 prolong_field(&parent, &zero, &field, &level.interior, order, 0.0);
@@ -147,13 +148,14 @@ pub fn build_whole_patch_closure<const D: usize, Mem: MemorySpace>(
     Ok(peak)
 }
 
-fn uniform<const D: usize, Mem: MemorySpace>(field: &Field<f64, D, Mem>) -> bool {
+fn uniform<const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(field: &Field<Sc, D, Mem>) -> bool {
     symbi_substrate::regimes::substrate_gpu::device_sync::<Mem>();
     let mut cells = field.domain().iter();
     let Some(first) = cells.next().map(|c| *field.at(c)) else {
         return true;
     };
-    first.is_finite() && cells.all(|c| field.at(c).to_bits() == first.to_bits())
+    let value = first.to_f64();
+    value.is_finite() && cells.all(|cell| field.at(cell).to_f64().to_bits() == value.to_bits())
 }
 
 /// whether two domains cover the same cells

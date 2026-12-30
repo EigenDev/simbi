@@ -35,21 +35,23 @@ pub(super) struct Exchanges<'a, 'p, const D: usize, T> {
 }
 
 impl<const D: usize, T: HaloTransport> Exchanges<'_, '_, D, T> {
-    pub(super) fn root_point<R, const DOF: usize, M, E, S, Mem, K, L: Link>(
+    pub(super) fn root_point<R, const DOF: usize, M, E, S, Mem, K, Sc, L: Link>(
         &self,
-        tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+        tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
         fabric: &mut Fabric<L>,
         timing: &mut WorkerTiming,
         attempt: u16,
         point: ExchangePoint,
     ) -> Result<(), WorkerError>
     where
-        R: Regime<f64, D, Energy = <R as Regime<f64, DOF>>::Energy> + Regime<f64, DOF> + Copy,
-        M: Metric<f64, D> + Metric<f64, DOF> + Copy + Send + Sync,
-        E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+        T: HaloTransport<Sc>,
+        Sc: symbi_sim::worker::WorkerScalar,
+        R: Regime<Sc, D, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF> + Copy,
+        M: Metric<Sc, D> + Metric<Sc, DOF> + Copy + Send + Sync,
+        E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
         S: ExecutionSpace,
         Mem: MemorySpace + Sync,
-        K: KernelSet<D, DOF, Mem, f64>,
+        K: KernelSet<D, DOF, Mem, Sc>,
     {
         let held = self.held;
         let plans = self.plans;
@@ -82,21 +84,23 @@ impl<const D: usize, T: HaloTransport> Exchanges<'_, '_, D, T> {
         }
         Ok(())
     }
-    pub(super) fn fine_point<R, const DOF: usize, M, E, S, Mem, K, L: Link>(
+    pub(super) fn fine_point<R, const DOF: usize, M, E, S, Mem, K, Sc, L: Link>(
         &self,
-        tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+        tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
         fabric: &mut Fabric<L>,
         timing: &mut WorkerTiming,
         attempt: u16,
         point: ExchangePoint,
     ) -> Result<(), WorkerError>
     where
-        R: Regime<f64, D, Energy = <R as Regime<f64, DOF>>::Energy> + Regime<f64, DOF> + Copy,
-        M: Metric<f64, D> + Metric<f64, DOF> + Copy + Send + Sync,
-        E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+        T: HaloTransport<Sc>,
+        Sc: symbi_sim::worker::WorkerScalar,
+        R: Regime<Sc, D, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF> + Copy,
+        M: Metric<Sc, D> + Metric<Sc, DOF> + Copy + Send + Sync,
+        E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
         S: ExecutionSpace,
         Mem: MemorySpace + Sync,
-        K: KernelSet<D, DOF, Mem, f64>,
+        K: KernelSet<D, DOF, Mem, Sc>,
     {
         let held = self.held;
         let plans = self.plans;
@@ -131,21 +135,23 @@ impl<const D: usize, T: HaloTransport> Exchanges<'_, '_, D, T> {
         }
         Ok(())
     }
-    pub(super) fn fine_tail_point<R, const DOF: usize, M, E, S, Mem, K, L: Link>(
+    pub(super) fn fine_tail_point<R, const DOF: usize, M, E, S, Mem, K, Sc, L: Link>(
         &self,
-        tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+        tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
         fabric: &mut Fabric<L>,
         timing: &mut WorkerTiming,
         attempt: u16,
         sub: usize,
     ) -> Result<(), WorkerError>
     where
-        R: Regime<f64, D, Energy = <R as Regime<f64, DOF>>::Energy> + Regime<f64, DOF> + Copy,
-        M: Metric<f64, D> + Metric<f64, DOF> + Copy + Send + Sync,
-        E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+        T: HaloTransport<Sc>,
+        Sc: symbi_sim::worker::WorkerScalar,
+        R: Regime<Sc, D, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF> + Copy,
+        M: Metric<Sc, D> + Metric<Sc, DOF> + Copy + Send + Sync,
+        E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
         S: ExecutionSpace,
         Mem: MemorySpace + Sync,
-        K: KernelSet<D, DOF, Mem, f64>,
+        K: KernelSet<D, DOF, Mem, Sc>,
     {
         let held = self.held;
         let plans = self.plans;
@@ -215,9 +221,9 @@ impl<const D: usize, T: HaloTransport> Exchanges<'_, '_, D, T> {
         }
         Ok(())
     }
-    pub(super) fn fine_stage_point<R, const DOF: usize, M, E, S, Mem, K, L: Link>(
+    pub(super) fn fine_stage_point<R, const DOF: usize, M, E, S, Mem, K, Sc, L: Link>(
         &self,
-        tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>],
+        tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
         fabric: &mut Fabric<L>,
         timing: &mut WorkerTiming,
         attempt: u16,
@@ -225,12 +231,14 @@ impl<const D: usize, T: HaloTransport> Exchanges<'_, '_, D, T> {
         stage: usize,
     ) -> Result<(), WorkerError>
     where
-        R: Regime<f64, D, Energy = <R as Regime<f64, DOF>>::Energy> + Regime<f64, DOF> + Copy,
-        M: Metric<f64, D> + Metric<f64, DOF> + Copy + Send + Sync,
-        E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+        T: HaloTransport<Sc>,
+        Sc: symbi_sim::worker::WorkerScalar,
+        R: Regime<Sc, D, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF> + Copy,
+        M: Metric<Sc, D> + Metric<Sc, DOF> + Copy + Send + Sync,
+        E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
         S: ExecutionSpace,
         Mem: MemorySpace + Sync,
-        K: KernelSet<D, DOF, Mem, f64>,
+        K: KernelSet<D, DOF, Mem, Sc>,
     {
         let held = self.held;
         let plans = self.plans;
@@ -363,14 +371,14 @@ impl<const D: usize, T: HaloTransport> Exchanges<'_, '_, D, T> {
         }
         Ok(())
     }
-    pub(super) fn audit<'t, L: Link, Mem: MemorySpace>(
+    pub(super) fn audit<'t, L: Link, Mem: MemorySpace, Sc: symbi_sim::worker::WorkerScalar>(
         &self,
         fabric: &mut Fabric<L>,
         report: &mut WorkerReport,
         attempt: u16,
         plan: &PlanExchange<'_, D>,
         point: ExchangePoint,
-        fields: impl FnOnce() -> Vec<Vec<&'t Field<f64, D, Mem>>>,
+        fields: impl FnOnce() -> Vec<Vec<&'t Field<Sc, D, Mem>>>,
     ) -> Result<(), WorkerError> {
         if plan.has_audits() {
             let fields = fields();

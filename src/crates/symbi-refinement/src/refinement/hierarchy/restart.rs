@@ -16,15 +16,24 @@ use symbi_hydro::regime::Regime;
 use symbi_sim::substrate_seam::KernelSet;
 use symbi_xpu::{ExecutionSpace, MemorySpace};
 
-impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K>
-    Hierarchy<R, NDIM, DOF, M, E, S, Mem, K>
+impl<
+    R,
+    const NDIM: usize,
+    const DOF: usize,
+    M,
+    E,
+    S,
+    Mem,
+    K,
+    Sc: symbi_sim::checkpoint::FieldScalar,
+> Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>
 where
-    R: Regime<f64, NDIM> + Copy,
-    M: Metric<f64, NDIM> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, NDIM>>::Energy> + Copy + Send + Sync,
+    R: Regime<Sc, NDIM> + Copy,
+    M: Metric<Sc, NDIM> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, NDIM>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<NDIM, DOF, Mem, f64>,
+    K: KernelSet<NDIM, DOF, Mem, Sc>,
 {
     /// restore every level from a checkpoint, adding levels beyond the file's own depth.
     ///
@@ -169,7 +178,7 @@ where
         // the same field, which collapses the time interpolation the coarse-fine ghost path needs:
         // the parent's state serves as both the old and the new level.
         let region = fine.geom.interior.clone();
-        let inject = |src: &Field<f64, NDIM, Mem>, dst: &Field<f64, NDIM, Mem>| {
+        let inject = |src: &Field<Sc, NDIM, Mem>, dst: &Field<Sc, NDIM, Mem>| {
             crate::refinement::transfer::prolong_field(
                 src,
                 src,

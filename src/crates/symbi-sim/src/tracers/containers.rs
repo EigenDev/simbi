@@ -73,12 +73,18 @@ pub fn cell_container_address(
     Some((level, linear))
 }
 
-pub fn refresh_derived_positions_store<const D: usize, const DOF: usize, M, Mem>(
-    sim: &mut FieldStore<D, DOF, Mem, f64>,
-    geometry: &symbi_geometry::BlockGeometry<M, f64, D>,
+pub fn refresh_derived_positions_store<
+    const D: usize,
+    const DOF: usize,
+    M,
+    Mem,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+>(
+    sim: &mut FieldStore<D, DOF, Mem, Sc>,
+    geometry: &symbi_geometry::BlockGeometry<M, Sc, D>,
     layout: TransportLayout<D>,
 ) where
-    M: symbi_geometry::Metric<f64, D> + Copy,
+    M: symbi_geometry::Metric<Sc, D> + Copy,
     Mem: MemorySpace,
 {
     let interior = sim.geom.interior.clone();
@@ -89,7 +95,8 @@ pub fn refresh_derived_positions_store<const D: usize, const DOF: usize, M, Mem>
         let Some(coord) = container_cell(owner, &interior, layout) else {
             continue;
         };
-        let mut position: [f64; D] = geometry.centroid(coord).into();
+        let center = geometry.centroid(coord);
+        let mut position: [f64; D] = std::array::from_fn(|dd| center[dd].to_f64());
         if sim.motion.homologous {
             for value in &mut position {
                 *value *= sim.motion.a;

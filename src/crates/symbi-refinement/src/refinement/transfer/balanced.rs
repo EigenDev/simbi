@@ -12,6 +12,8 @@ use super::{
     coarse_parents, dispatch_fields_each, prim_comps, prof, prolong_prims, sweep_eligible,
     sweep_from_lerped,
 };
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 
 /// prolong the prim batch through the hydrostatic-equilibrium decomposition:
 ///
@@ -48,12 +50,17 @@ use super::{
 /// is race-free. the mechanical equilibrium commits to no thermal structure, so
 /// the transfer serves any eos.
 #[allow(clippy::too_many_arguments)]
-pub fn prolong_prims_balanced<const D: usize, const DOF: usize, Mem: MemorySpace>(
-    sweep: &ProlongSweepScratch<D, DOF, Mem>,
-    old: &PrimFieldsGeneric<D, DOF, Mem>,
-    new: &PrimFieldsGeneric<D, DOF, Mem>,
-    scratch: &PrimFieldsGeneric<D, DOF, Mem>,
-    dst: &PrimFieldsGeneric<D, DOF, Mem>,
+pub fn prolong_prims_balanced<
+    const D: usize,
+    const DOF: usize,
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+>(
+    sweep: &ProlongSweepScratch<D, DOF, Mem, Sc>,
+    old: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
+    new: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
+    scratch: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
+    dst: &PrimFieldsGeneric<D, DOF, Mem, Sc>,
     region: &Domain<D>,
     fine_interior: &Domain<D>,
     order: ProlongOrder,
@@ -117,18 +124,18 @@ pub fn prolong_prims_balanced<const D: usize, const DOF: usize, Mem: MemorySpace
         prim_comps(new, has_pre),
         prim_comps(scratch, has_pre),
     );
-    let mut inputs: Vec<&symbi_grid::Field<f64, D, Mem>> = Vec::with_capacity(2 * ncomp);
+    let mut inputs: Vec<&symbi_grid::Field<Sc, D, Mem>> = Vec::with_capacity(2 * ncomp);
     for k in 0..ncomp {
         inputs.push(old_c[k]);
         inputs.push(new_c[k]);
     }
-    let mut scalars = vec![alpha];
-    scalars.extend_from_slice(coarse_x_lo);
-    scalars.extend_from_slice(coarse_dx);
-    scalars.extend_from_slice(coarse_off);
+    let mut scalars = vec![Sc::from_f64(alpha)];
+    scalars.extend(coarse_x_lo.iter().copied().map(Sc::from_f64));
+    scalars.extend(coarse_dx.iter().copied().map(Sc::from_f64));
+    scalars.extend(coarse_off.iter().copied().map(Sc::from_f64));
     push_body_slot_scalars(coarse_bodies, &mut scalars);
     prof("wb_cf_encode", || {
-        dispatch_fields_each::<f64, Mem, D>(
+        dispatch_fields_each::<Sc, Mem, D>(
             KernelId::WbCfLerpEncode { ndim: D as u8 }.name(),
             &parents,
             &inputs,
@@ -155,13 +162,13 @@ pub fn prolong_prims_balanced<const D: usize, const DOF: usize, Mem: MemorySpace
     let b_outputs = [dst.pre_field().expect(pre)];
     let fine_ints: Vec<i32> = fine_lo.iter().chain(fine_hi.iter()).copied().collect();
     let mut scalars = Vec::new();
-    scalars.extend_from_slice(fine_x_lo);
-    scalars.extend_from_slice(fine_dx);
-    scalars.extend_from_slice(fine_off);
+    scalars.extend(fine_x_lo.iter().copied().map(Sc::from_f64));
+    scalars.extend(fine_dx.iter().copied().map(Sc::from_f64));
+    scalars.extend(fine_off.iter().copied().map(Sc::from_f64));
     push_body_slot_scalars(fine_bodies, &mut scalars);
     let departures = census_snapshot(dst.pre_field().expect(pre), region);
     prof("wb_cf_decode", || {
-        dispatch_fields_each::<f64, Mem, D>(
+        dispatch_fields_each::<Sc, Mem, D>(
             KernelId::WbCfDecode { ndim: D as u8 }.name(),
             region,
             &b_inputs,
@@ -208,9 +215,13 @@ fn wb_census_enabled() -> bool {
 /// prolongation passes density through unencoded, and a non-positive or
 /// non-finite ghost density poisons the sound speed exactly as an inadmissible
 /// pressure does. enabled by SYMBI_WB_CENSUS=1.
-pub(super) fn census_positive_field<const D: usize, Mem: MemorySpace>(
+pub(super) fn census_positive_field<
+    const D: usize,
+    Mem: MemorySpace,
+    Sc: Scalar + OrderedNumeric,
+>(
     site: &str,
-    field: &symbi_grid::Field<f64, D, Mem>,
+    field: &symbi_grid::Field<Sc, D, Mem>,
     dom: &Domain<D>,
 ) {
     if !wb_census_enabled() {
@@ -218,7 +229,7 @@ pub(super) fn census_positive_field<const D: usize, Mem: MemorySpace>(
     }
     let view = field.view();
     for coord in dom.iter() {
-        let v = *view.at(coord);
+        let v = view.at(coord).to_f64();
         if !(v > 0.0) || !v.is_finite() {
             let n = WB_DECODE_BAD_CELLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n < 32 {
@@ -234,11 +245,11 @@ pub(super) fn census_positive_field<const D: usize, Mem: MemorySpace>(
 /// value where it was not, so an abstention reads as an output equal to the
 /// input in a cell carrying a nonzero departure. margins come from the passing
 /// cells, where `p_eq = after - dep`. enabled by SYMBI_WB_CENSUS=1.
-pub(super) fn census_band_decode<const D: usize, Mem: MemorySpace>(
+pub(super) fn census_band_decode<const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
     site: &str,
     cons_before: Option<Vec<f64>>,
-    departures: &symbi_grid::Field<f64, D, Mem>,
-    pre: &symbi_grid::Field<f64, D, Mem>,
+    departures: &symbi_grid::Field<Sc, D, Mem>,
+    pre: &symbi_grid::Field<Sc, D, Mem>,
     dom: &Domain<D>,
 ) {
     let Some(cons_before) = cons_before else {
@@ -252,8 +263,8 @@ pub(super) fn census_band_decode<const D: usize, Mem: MemorySpace>(
     let mut first_abstain = None;
     for (coord, cons) in dom.iter().zip(cons_before) {
         cells += 1;
-        let p = *view.at(coord);
-        let dep = *dep_view.at(coord);
+        let p = view.at(coord).to_f64();
+        let dep = dep_view.at(coord).to_f64();
         if !(p > 0.0) || !p.is_finite() {
             let n = WB_DECODE_BAD_CELLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n < 32 {
@@ -286,21 +297,21 @@ pub(super) fn census_band_decode<const D: usize, Mem: MemorySpace>(
 }
 
 /// the departure field over `dom`, copied out before the decode overwrites it.
-pub(super) fn census_snapshot<const D: usize, Mem: MemorySpace>(
-    pre: &symbi_grid::Field<f64, D, Mem>,
+pub(super) fn census_snapshot<const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
+    pre: &symbi_grid::Field<Sc, D, Mem>,
     dom: &Domain<D>,
 ) -> Option<Vec<f64>> {
     if !wb_census_enabled() {
         return None;
     }
     let view = pre.view();
-    Some(dom.iter().map(|coord| *view.at(coord)).collect())
+    Some(dom.iter().map(|coord| view.at(coord).to_f64()).collect())
 }
 
-fn census_decoded_pressure<const D: usize, Mem: MemorySpace>(
+fn census_decoded_pressure<const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
     site: &str,
     departures: Option<Vec<f64>>,
-    pre: &symbi_grid::Field<f64, D, Mem>,
+    pre: &symbi_grid::Field<Sc, D, Mem>,
     dom: &Domain<D>,
 ) {
     let Some(departures) = departures else {
@@ -313,7 +324,7 @@ fn census_decoded_pressure<const D: usize, Mem: MemorySpace>(
     let mut first_abstain = None;
     for (coord, dep) in dom.iter().zip(departures) {
         cells += 1;
-        let p = *view.at(coord);
+        let p = view.at(coord).to_f64();
         if !(p > 0.0) || !p.is_finite() {
             let n = WB_DECODE_BAD_CELLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n < 16 {
@@ -353,26 +364,30 @@ fn census_decoded_pressure<const D: usize, Mem: MemorySpace>(
 /// slots. an absent or non-gravitating slot carries mass = 0, which zeroes its
 /// potential identically (soft = 1 keeps the softened form regular at the slot's
 /// zero position).
-pub(crate) fn push_body_slot_scalars<const D: usize>(
+pub(crate) fn push_body_slot_scalars<const D: usize, Sc: Scalar>(
     bodies: &symbi_ib::BodyCollection<f64, D>,
-    scalars: &mut Vec<f64>,
+    scalars: &mut Vec<Sc>,
 ) {
     for b in 0..symbi_ib::collection::MAX_SOURCE_BODIES {
         if b < bodies.len() {
             let body = bodies.get(b);
             for ax in 0..D {
-                scalars.push(body.position[ax]);
+                scalars.push(Sc::from_f64(body.position[ax]));
             }
-            scalars.push(if body.has_gravity() { body.mass } else { 0.0 });
-            scalars.push(body.softening().unwrap_or(1.0));
-            scalars.push(body.softening_kind().unwrap_or(0.0));
+            scalars.push(Sc::from_f64(if body.has_gravity() {
+                body.mass
+            } else {
+                0.0
+            }));
+            scalars.push(Sc::from_f64(body.softening().unwrap_or(1.0)));
+            scalars.push(Sc::from_f64(body.softening_kind().unwrap_or(0.0)));
         } else {
             for _ in 0..D {
-                scalars.push(0.0);
+                scalars.push(Sc::from_f64(0.0));
             }
-            scalars.push(0.0);
-            scalars.push(1.0);
-            scalars.push(0.0);
+            scalars.push(Sc::from_f64(0.0));
+            scalars.push(Sc::from_f64(1.0));
+            scalars.push(Sc::from_f64(0.0));
         }
     }
 }

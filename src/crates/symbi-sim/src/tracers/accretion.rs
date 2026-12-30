@@ -16,13 +16,18 @@ use symbi_xpu::MemorySpace;
 
 /// capture the conserved density immediately before a post-step material
 /// removal operator.
-pub fn snapshot_accretion_density<const D: usize, const DOF: usize, Mem: MemorySpace>(
-    sim: &FieldStore<D, DOF, Mem, f64>,
+pub fn snapshot_accretion_density<
+    const D: usize,
+    const DOF: usize,
+    Mem: MemorySpace,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
 ) -> Vec<f64> {
     sim.geom
         .interior
         .iter()
-        .map(|coord| *sim.fields.cons.den.view().at(coord))
+        .map(|coord| sim.fields.cons.den.view().at(coord).to_f64())
         .collect()
 }
 
@@ -52,15 +57,21 @@ where
     )
 }
 
-pub fn advance_accretion_transport_store<const D: usize, const DOF: usize, M, Mem>(
-    sim: &mut FieldStore<D, DOF, Mem, f64>,
-    geometry: &symbi_geometry::BlockGeometry<M, f64, D>,
+pub fn advance_accretion_transport_store<
+    const D: usize,
+    const DOF: usize,
+    M,
+    Mem,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+>(
+    sim: &mut FieldStore<D, DOF, Mem, Sc>,
+    geometry: &symbi_geometry::BlockGeometry<M, Sc, D>,
     layout: TransportLayout<D>,
     density_before: &[f64],
     crossing_time: f64,
 ) -> Result<(), String>
 where
-    M: symbi_geometry::Metric<f64, D> + Copy,
+    M: symbi_geometry::Metric<Sc, D> + Copy,
     Mem: MemorySpace,
 {
     use crate::mass_transport::{MassTransfer, SamplingKey, TransportKernel, sample_systematic};
@@ -98,8 +109,8 @@ where
             continue;
         };
         let before = density_before[linear];
-        let after = *sim.fields.cons.den.view().at(coord);
-        let volume = geometry.volume(coord);
+        let after = sim.fields.cons.den.view().at(coord).to_f64();
+        let volume = geometry.volume(coord).to_f64();
         let mut transfers: Vec<MassTransfer> = body_receipts
             .iter()
             .enumerate()
@@ -136,15 +147,21 @@ where
 }
 
 /// apply accepted post-step sink removal as a killing probability.
-pub fn advance_continuous_accretion_transport_store<const D: usize, const DOF: usize, M, Mem>(
-    sim: &mut FieldStore<D, DOF, Mem, f64>,
-    geometry: &symbi_geometry::BlockGeometry<M, f64, D>,
+pub fn advance_continuous_accretion_transport_store<
+    const D: usize,
+    const DOF: usize,
+    M,
+    Mem,
+    Sc: symbi_carrier::Scalar + symbi_algebra::OrderedNumeric,
+>(
+    sim: &mut FieldStore<D, DOF, Mem, Sc>,
+    geometry: &symbi_geometry::BlockGeometry<M, Sc, D>,
     layout: TransportLayout<D>,
     density_before: &[f64],
     crossing_time: f64,
 ) -> Result<(), String>
 where
-    M: symbi_geometry::Metric<f64, D> + Copy,
+    M: symbi_geometry::Metric<Sc, D> + Copy,
     Mem: MemorySpace,
 {
     if !Mem::IS_HOST_ACCESSIBLE {
@@ -176,7 +193,7 @@ where
                 continue;
             }
             let linear = interior_ordinal(coord, &interior);
-            let source_mass = density_before[linear] * geometry.volume(coord);
+            let source_mass = density_before[linear] * geometry.volume(coord).to_f64();
             if !source_mass.is_finite() || source_mass <= 0.0 {
                 return Err("continuous accretion source mass must be positive and finite".into());
             }
@@ -189,9 +206,9 @@ where
                 })
                 .collect();
             if transfers.is_empty() {
-                let after = *sim.fields.cons.den.view().at(coord);
+                let after = sim.fields.cons.den.view().at(coord).to_f64();
                 let removed_mass =
-                    (density_before[linear] - after).max(0.0) * geometry.volume(coord);
+                    (density_before[linear] - after).max(0.0) * geometry.volume(coord).to_f64();
                 if removed_mass > 0.0 {
                     transfers.push((ACCRETION_RESERVOIR, removed_mass));
                 }
