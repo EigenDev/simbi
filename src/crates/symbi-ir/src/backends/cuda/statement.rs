@@ -7,7 +7,9 @@
 //   cargo check -p symbi-ir
 // =============================================================================
 
-use super::{LoweredFn, ScalarStmt, cuda_binop, cuda_type_name, emit_expr};
+use crate::emit::Precision;
+use super::expression::field_type;
+use super::{emit_expr_at, LoweredFn, ScalarStmt, cuda_binop, cuda_type_name, emit_expr};
 
 pub(super) fn emit_signature(out: &mut String, f: &LoweredFn, needs_struct: bool) {
     out.push_str("__device__ inline ");
@@ -50,17 +52,21 @@ pub(super) fn emit_signature(out: &mut String, f: &LoweredFn, needs_struct: bool
 }
 
 pub(crate) fn emit_stmt(out: &mut String, stmt: &ScalarStmt) {
+    emit_stmt_at(out, stmt, Precision::F64);
+}
+
+pub(crate) fn emit_stmt_at(out: &mut String, stmt: &ScalarStmt, precision: Precision) {
     match stmt {
         ScalarStmt::Let {
             name,
             element,
             value,
         } => {
-            out.push_str(cuda_type_name(*element));
+            out.push_str(field_type(*element, precision));
             out.push(' ');
             out.push_str(name);
             out.push_str(" = ");
-            emit_expr(out, value);
+            emit_expr_at(out, value, precision);
             out.push(';');
         }
         ScalarStmt::LetMut {
@@ -69,11 +75,11 @@ pub(crate) fn emit_stmt(out: &mut String, stmt: &ScalarStmt) {
             init,
         } => {
             // a CUDA declaration carries no mut/non-mut distinction; emit a plain decl.
-            out.push_str(cuda_type_name(*element));
+            out.push_str(field_type(*element, precision));
             out.push(' ');
             out.push_str(name);
             out.push_str(" = ");
-            emit_expr(out, init);
+            emit_expr_at(out, init, precision);
             out.push(';');
         }
         ScalarStmt::CompoundAssign { name, op, value } => {
@@ -81,14 +87,14 @@ pub(crate) fn emit_stmt(out: &mut String, stmt: &ScalarStmt) {
             out.push(' ');
             out.push_str(cuda_binop(*op));
             out.push_str("= ");
-            emit_expr(out, value);
+            emit_expr_at(out, value, precision);
             out.push(';');
         }
         ScalarStmt::Assign { name, value } => {
             // plain assignment (Fold body's accumulator update).
             out.push_str(name);
             out.push_str(" = ");
-            emit_expr(out, value);
+            emit_expr_at(out, value, precision);
             out.push(';');
         }
         ScalarStmt::For { iter, bound, body } => {
@@ -107,17 +113,17 @@ pub(crate) fn emit_stmt(out: &mut String, stmt: &ScalarStmt) {
             out.push_str(iter);
             out.push_str(") { ");
             for s in body {
-                emit_stmt(out, s);
+                emit_stmt_at(out, s, precision);
                 out.push(' ');
             }
             out.push('}');
         }
         ScalarStmt::If { cond, then_body } => {
             out.push_str("if (");
-            emit_expr(out, cond);
+            emit_expr_at(out, cond, precision);
             out.push_str(") { ");
             for s in then_body {
-                emit_stmt(out, s);
+                emit_stmt_at(out, s, precision);
                 out.push(' ');
             }
             out.push('}');
@@ -135,17 +141,17 @@ pub(crate) fn emit_stmt(out: &mut String, stmt: &ScalarStmt) {
             // outer scope, write inside the inner `{ }`, and let the closing
             // brace end every inner local's lifetime. nvcc gets clean lifetime
             // information for the body's temps.
-            out.push_str(cuda_type_name(*element));
+            out.push_str(field_type(*element, precision));
             out.push(' ');
             out.push_str(name);
             out.push_str("; { ");
             for s in body {
-                emit_stmt(out, s);
+                emit_stmt_at(out, s, precision);
                 out.push(' ');
             }
             out.push_str(name);
             out.push_str(" = ");
-            emit_expr(out, result);
+            emit_expr_at(out, result, precision);
             out.push_str("; }");
         }
         ScalarStmt::IfElse {
@@ -160,21 +166,21 @@ pub(crate) fn emit_stmt(out: &mut String, stmt: &ScalarStmt) {
             // blend's cost at worst). the carrier-portable early-out `if`, dual of
             // iterate's `for`.
             for (name, element) in outs {
-                out.push_str(cuda_type_name(*element));
+                out.push_str(field_type(*element, precision));
                 out.push(' ');
                 out.push_str(name);
                 out.push_str("; ");
             }
             out.push_str("if (");
-            emit_expr(out, cond);
+            emit_expr_at(out, cond, precision);
             out.push_str(") { ");
             for s in then_body {
-                emit_stmt(out, s);
+                emit_stmt_at(out, s, precision);
                 out.push(' ');
             }
             out.push_str("} else { ");
             for s in else_body {
-                emit_stmt(out, s);
+                emit_stmt_at(out, s, precision);
                 out.push(' ');
             }
             out.push('}');

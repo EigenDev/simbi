@@ -450,3 +450,56 @@ fn scope_nests_correctly_cuda() {
     let close = src.matches('}').count();
     assert_eq!(open, close, "unbalanced braces in:\n{src}");
 }
+
+/// the serialized body uses the trace width. temporaries, casts, generated
+/// constants and nested scopes all follow the field width at kernel emission.
+#[test]
+fn single_precision_covers_nested_device_arithmetic() {
+    use crate::backends::kernel::CRenderer;
+    use crate::emit::{Precision, Target, TargetConfig};
+    use crate::KernelRenderer;
+
+    let axis = ScalarExpr::Var("ii".into());
+    let cast = ScalarExpr::Cast { to: ElementTy::F64, value: Box::new(axis.clone()) };
+    let power = |exponent| ScalarExpr::MethodCall {
+        receiver: Box::new(cast.clone()),
+        method: "powi".into(),
+        args: vec![ScalarExpr::Const(ConstValue::I32(exponent))],
+    };
+    let block = ScalarStmt::Scope {
+        name: "value".into(),
+        element: ElementTy::F64,
+        body: vec![
+            ScalarStmt::Let { name: "index".into(), element: ElementTy::I32, value: axis },
+            ScalarStmt::LetMut {
+                name: "inverse".into(),
+                element: ElementTy::F64,
+                init: power(-2),
+            },
+        ],
+        result: ScalarExpr::MethodCall {
+            receiver: Box::new(ScalarExpr::Var("inverse".into())),
+            method: "abs".into(),
+            args: vec![],
+        },
+    };
+    for target in [Target::Cuda, Target::Hip] {
+        let render = |precision| CRenderer { target: TargetConfig { target, precision } };
+        let single = render(Precision::F32);
+        let double = render(Precision::F64);
+        let body = single.render_stmt(&block);
+        assert!(body.contains("float value;") && body.contains("int index = ii;"), "{body}");
+        assert!(body.contains("float inverse = (1.0f / ((float)(ii) * (float)(ii)))"), "{body}");
+        assert!(body.contains("inverse < 0.0f"), "{body}");
+        assert!(!body.contains("double"), "{body}");
+        assert_eq!(single.render_output(&power(0)), "1.0f");
+        assert_eq!(single.render_index_component(&cast, &["ii"]), "(float)(ii)");
+        let rounded = ScalarExpr::Const(ConstValue::F64(16_777_217.0));
+        assert_eq!(single.render_output(&rounded), "16777216.0f");
+        assert_eq!(double.render_output(&rounded), "16777217.0");
+        assert_eq!(double.render_output(&power(0)), "1.0");
+        let infinity = ScalarExpr::Const(ConstValue::F64(f64::INFINITY));
+        assert_eq!(single.render_output(&infinity), "__int_as_float(0x7f800000)");
+        assert_eq!(double.render_output(&infinity), "__longlong_as_double(0x7ff0000000000000LL)");
+    }
+}

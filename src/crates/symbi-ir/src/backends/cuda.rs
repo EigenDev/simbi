@@ -23,12 +23,12 @@
 // =============================================================================
 
 mod expression;
-pub(crate) use expression::{emit_expr, cuda_type_name};
+pub(crate) use expression::{emit_expr, emit_expr_at, cuda_type_name};
 use expression::cuda_binop;
 
 mod statement;
 use statement::{emit_signature, emit_return};
-pub(crate) use statement::emit_stmt;
+pub(crate) use statement::{emit_stmt, emit_stmt_at};
 
 use crate::graph::{ConstValue, Graph, NodeId};
 

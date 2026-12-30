@@ -24,6 +24,12 @@ use symbi_ir::render_from_ir;
 
 // render one blob to CUDA source and assert it is a well-formed named kernel.
 fn renders(ir: &str, name: &str) {
+    for target in [Target::Cuda, Target::Hip] {
+        let single = render_from_ir(ir, target, Precision::F32);
+        assert_eq!(single.kernel_name, name);
+        assert!(single.source.contains("float* __restrict__ data"), "{name}");
+        assert!(!single.source.contains("double"), "{name} emitted a double in {target:?} f32");
+    }
     let desc = render_from_ir(ir, Target::Cuda, Precision::F64);
     assert_eq!(desc.kernel_name, name, "kernel name mismatch");
     assert!(

@@ -7,38 +7,49 @@
 //   cargo check -p symbi-ir
 // =============================================================================
 
+use crate::emit::Precision;
 use super::{BinaryKind, ConstValue, ElementTy, ScalarExpr, UnaryKind};
 
 pub(crate) fn emit_expr(out: &mut String, e: &ScalarExpr) {
+    emit_expr_at(out, e, Precision::F64);
+}
+
+/// a field kernel specializes the floating-point part of the trace at
+/// emission. integer indices, masks and explicitly narrower values keep
+/// their declared types.
+pub(crate) fn emit_expr_at(out: &mut String, e: &ScalarExpr, precision: Precision) {
     match e {
+        ScalarExpr::Const(ConstValue::F64(value)) if precision == Precision::F32 => {
+            emit_const(out, &ConstValue::F32(*value as f32));
+        }
         ScalarExpr::Const(v) => emit_const(out, v),
         ScalarExpr::Var(name) => out.push_str(name),
         ScalarExpr::BinOp(kind, a, b) => {
             out.push('(');
-            emit_expr(out, a);
+            emit_expr_at(out, a, precision);
             out.push(' ');
             out.push_str(cuda_binop(*kind));
             out.push(' ');
-            emit_expr(out, b);
+            emit_expr_at(out, b, precision);
             out.push(')');
         }
         ScalarExpr::UnaryOp(UnaryKind::Neg, a) => {
             out.push_str("(-");
-            emit_expr(out, a);
+            emit_expr_at(out, a, precision);
             out.push(')');
         }
         ScalarExpr::UnaryOp(UnaryKind::Not, a) => {
             out.push_str("(!");
-            emit_expr(out, a);
+            emit_expr_at(out, a, precision);
             out.push(')');
         }
         ScalarExpr::Cast { to, value } => {
             // numeric promotion: `(<float-ty>)(value)` — explicit cast (matches the
             // IR; the explicit type keeps f32 kernels off C's int*double promotion).
             out.push('(');
-            out.push_str(cuda_type_name(*to));
+            out.push_str(field_type(*to, precision));
             out.push_str(")(");
-            emit_expr(out, value);
+            emit_expr_at(out, value, precision);
             out.push(')');
         }
         ScalarExpr::MethodCall {
@@ -60,33 +71,33 @@ pub(crate) fn emit_expr(out: &mut String, e: &ScalarExpr) {
             match method.as_str() {
                 "min" => {
                     out.push('(');
-                    emit_expr(out, receiver);
+                    emit_expr_at(out, receiver, precision);
                     out.push_str(" < ");
-                    emit_expr(out, &args[0]);
+                    emit_expr_at(out, &args[0], precision);
                     out.push_str(" ? ");
-                    emit_expr(out, receiver);
+                    emit_expr_at(out, receiver, precision);
                     out.push_str(" : ");
-                    emit_expr(out, &args[0]);
+                    emit_expr_at(out, &args[0], precision);
                     out.push(')');
                 }
                 "max" => {
                     out.push('(');
-                    emit_expr(out, receiver);
+                    emit_expr_at(out, receiver, precision);
                     out.push_str(" > ");
-                    emit_expr(out, &args[0]);
+                    emit_expr_at(out, &args[0], precision);
                     out.push_str(" ? ");
-                    emit_expr(out, receiver);
+                    emit_expr_at(out, receiver, precision);
                     out.push_str(" : ");
-                    emit_expr(out, &args[0]);
+                    emit_expr_at(out, &args[0], precision);
                     out.push(')');
                 }
                 "abs" => {
                     out.push('(');
-                    emit_expr(out, receiver);
-                    out.push_str(" < 0.0 ? -");
-                    emit_expr(out, receiver);
+                    emit_expr_at(out, receiver, precision);
+                    out.push_str(if precision == Precision::F32 { " < 0.0f ? -" } else { " < 0.0 ? -" });
+                    emit_expr_at(out, receiver, precision);
                     out.push_str(" : ");
-                    emit_expr(out, receiver);
+                    emit_expr_at(out, receiver, precision);
                     out.push(')');
                 }
                 "powi" => {
@@ -103,7 +114,7 @@ pub(crate) fn emit_expr(out: &mut String, e: &ScalarExpr) {
                             args[0]
                         )
                     });
-                    out.push_str(&powi_product(receiver, n));
+                    out.push_str(&powi_product(receiver, n, precision));
                 }
                 "div_euclid" => {
                     // integer floor division (rust div_euclid semantics for the
@@ -112,17 +123,17 @@ pub(crate) fn emit_expr(out: &mut String, e: &ScalarExpr) {
                     // signs differ (the xor sign test).
                     //   a.div_euclid(b) -> (a / b - ((a % b != 0 && (a ^ b) < 0) ? 1 : 0))
                     out.push('(');
-                    emit_expr(out, receiver);
+                    emit_expr_at(out, receiver, precision);
                     out.push_str(" / ");
-                    emit_expr(out, &args[0]);
+                    emit_expr_at(out, &args[0], precision);
                     out.push_str(" - ((");
-                    emit_expr(out, receiver);
+                    emit_expr_at(out, receiver, precision);
                     out.push_str(" % ");
-                    emit_expr(out, &args[0]);
+                    emit_expr_at(out, &args[0], precision);
                     out.push_str(" != 0 && (");
-                    emit_expr(out, receiver);
+                    emit_expr_at(out, receiver, precision);
                     out.push_str(" ^ ");
-                    emit_expr(out, &args[0]);
+                    emit_expr_at(out, &args[0], precision);
                     out.push_str(") < 0) ? 1 : 0))");
                 }
                 _ => {
@@ -132,10 +143,10 @@ pub(crate) fn emit_expr(out: &mut String, e: &ScalarExpr) {
                     let fn_name = cuda_method_to_fn(method);
                     out.push_str(fn_name);
                     out.push('(');
-                    emit_expr(out, receiver);
+                    emit_expr_at(out, receiver, precision);
                     for a in args {
                         out.push_str(", ");
-                        emit_expr(out, a);
+                        emit_expr_at(out, a, precision);
                     }
                     out.push(')');
                 }
@@ -144,17 +155,17 @@ pub(crate) fn emit_expr(out: &mut String, e: &ScalarExpr) {
         ScalarExpr::Select { cond, then, else_ } => {
             // C++ ternary.
             out.push('(');
-            emit_expr(out, cond);
+            emit_expr_at(out, cond, precision);
             out.push_str(" ? ");
-            emit_expr(out, then);
+            emit_expr_at(out, then, precision);
             out.push_str(" : ");
-            emit_expr(out, else_);
+            emit_expr_at(out, else_, precision);
             out.push(')');
         }
         ScalarExpr::IndexInto { container, index } => {
             out.push_str(container);
             out.push('[');
-            emit_expr(out, index);
+            emit_expr_at(out, index, precision);
             out.push(']');
         }
         ScalarExpr::FieldLoadAt { .. } => {
@@ -179,7 +190,7 @@ pub(crate) fn emit_expr(out: &mut String, e: &ScalarExpr) {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                emit_expr(out, a);
+                emit_expr_at(out, a, precision);
             }
             out.push(')');
         }
@@ -226,6 +237,13 @@ fn emit_const(out: &mut String, v: &ConstValue) {
     }
 }
 
+pub(super) fn field_type(element: ElementTy, precision: Precision) -> &'static str {
+    match element {
+        ElementTy::F64 => precision.c_type(),
+        _ => element.c_type(),
+    }
+}
+
 pub(crate) fn cuda_type_name(e: ElementTy) -> &'static str {
     e.c_type()
 }
@@ -267,12 +285,13 @@ fn const_i32(e: &ScalarExpr) -> Option<i32> {
 // build the cuda source for `receiver^n` as an unrolled multiply chain using
 // exponentiation by squaring. mirrors gv.rs::powi exactly so the float grouping
 // (and therefore the rounding) is bit-identical to f64::powi on host and Gv.
-fn powi_product(receiver: &ScalarExpr, n: i32) -> String {
+fn powi_product(receiver: &ScalarExpr, n: i32, precision: Precision) -> String {
+    let one = if precision == Precision::F32 { "1.0f" } else { "1.0" };
     if n == 0 {
-        return "1.0".to_string();
+        return one.to_string();
     }
     let mut base = String::new();
-    emit_expr(&mut base, receiver);
+    emit_expr_at(&mut base, receiver, precision);
     let mut exp = n.unsigned_abs();
     let mut acc: Option<String> = None;
     while exp > 0 {
@@ -288,14 +307,12 @@ fn powi_product(receiver: &ScalarExpr, n: i32) -> String {
         }
     }
     let pos = acc.expect("n != 0 implies acc is set");
-    if n < 0 { format!("(1.0 / {pos})") } else { pos }
+    if n < 0 { format!("({one} / {pos})") } else { pos }
 }
 
 fn cuda_method_to_fn(method: &str) -> &str {
     match method {
-        // per-call precision is untracked here; emit the double-prec name. nvcc
-        // selects overloads by argument type at compile time, so both double and
-        // float inputs work.
+        // the typed arguments select the C++ overload at compile time.
         // `abs`, `min`, `max` render inline as ternaries in emit_expr's MethodCall
         // arm, whose semantics the libdevice `fabs`/`fmin`/`fmax` diverge from at
         // NaN and signed zero. these fallthrough entries cover a caller that bypasses

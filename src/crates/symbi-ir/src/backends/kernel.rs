@@ -48,7 +48,7 @@ use shared::{smem_flat_index, smem_prelude_cuda};
 pub use shared::{prepared_to_ir, prepared_from_ir};
 pub(crate) use shared::deserialize_prepared;
 
-use crate::backends::cuda::{emit_expr, emit_stmt};
+use crate::backends::cuda::{emit_expr_at, emit_stmt_at};
 
 use crate::backends::render::{COORD_VARS, KernelRenderer, Prepared, emit_kernel_render, render};
 
@@ -226,7 +226,7 @@ impl KernelRenderer for CRenderer {
         // CUDA renders the index generally (data-dependent gathers are allowed);
         // `_coord_N` resolves to the int decl emitted by `coord_decl`.
         let mut s = String::new();
-        emit_expr(&mut s, e);
+        emit_expr_at(&mut s, e, self.target.precision);
         s
     }
     fn base_read(&self, key: &str, buf: u32, flat: &str) -> String {
@@ -283,12 +283,12 @@ impl KernelRenderer for CRenderer {
     }
     fn render_stmt(&self, stmt: &ScalarStmt) -> String {
         let mut s = String::from("    ");
-        emit_stmt(&mut s, stmt);
+        emit_stmt_at(&mut s, stmt, self.target.precision);
         s
     }
     fn render_output(&self, expr: &ScalarExpr) -> String {
         let mut s = String::new();
-        emit_expr(&mut s, expr);
+        emit_expr_at(&mut s, expr, self.target.precision);
         s
     }
     fn store(&self, buf: u32, flat: &str, expr: &str) -> String {
