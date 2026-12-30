@@ -106,8 +106,14 @@ where
     Mem: MemoryStorage,
     Sc: Scalar + OrderedNumeric,
 {
+    /// bind the storage selected by the kernel set on each root, tile and child.
+    fn bind_grid(&self, _store: &mut FieldStore<NDIM, DOF, Mem, Sc>) -> symbi_xpu::Result<()> {
+        Ok(())
+    }
+
     /// materialize the operator's per-grid storage before standalone evolution.
     fn prepare_standalone(&self, store: &mut FieldStore<NDIM, DOF, Mem, Sc>) -> symbi_xpu::Result<()> {
+        self.bind_grid(store)?;
         self.validate_grid(store, false)
     }
 

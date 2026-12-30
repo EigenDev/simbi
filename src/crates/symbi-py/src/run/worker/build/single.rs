@@ -28,13 +28,8 @@ macro_rules! dispatch {
         macro_rules! narrow_tiles {
             ($regime:expr, $regime_ty:ty, $geom:expr, $geom_ty:ty) => {{
                 held_tiles!(|flat, place| {
-                    let sim = assembly::magnetized_state!(cfg, prims, bufs, $regime, $regime_ty, $d, $geom, $geom_ty, f32, whole, &place, owned, flat);
-                    let kernels = sim
-                        .substrate()
-                        .theta(kernels::build_theta(cfg))
-                        .with_solver(cfg.solver)
-                        .map_err(|e| format!("substrate/solver: {e:?}"))?
-                        .ct_method(cfg.ct_method);
+                    let mut sim = assembly::magnetized_state!(cfg, prims, bufs, $regime, $regime_ty, $d, $geom, $geom_ty, f32, whole, &place, owned, flat);
+                    let kernels = kernels::single_mhd(sim.substrate(), &mut sim.store, cfg)?;
                     (sim, kernels)
                 })
             }};

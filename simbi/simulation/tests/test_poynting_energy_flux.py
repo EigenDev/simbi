@@ -35,7 +35,8 @@ def _blast(directory, cap, **settings):
         assert np.all(state["pre"] > 0)
         assert np.all(state["v3"] == 0) and np.all(state["b3"] == 0)
         assert np.any(state["v1"] != 0)
-        assert checkpoint["metadata"].attrs["timestepping"] == settings.get("timestepping", "rk2")
+        scheme = settings.get("timestepping", "rk2")
+        assert checkpoint["metadata"].attrs["timestepping"] == ("euler" if scheme == "rk1" else scheme)
         method = bool(checkpoint["metadata"].attrs["poynting_energy_flux"])
         return files[0], method, float(level.attrs["time"]), state
 
@@ -43,11 +44,9 @@ def _blast(directory, cap, **settings):
 @pytest.mark.simulation
 @pytest.mark.parametrize("solver", [Solver.HLLE, Solver.HLLD])
 @pytest.mark.parametrize("ct", [CtMethod.CONTACT, CtMethod.UCT])
-@pytest.mark.parametrize(("scheme", "precision", "reconstruction"), [
-    ("rk2", "f64", "plm"),
-    ("rk3", "f64", "plm"), ("rk3", "f32", "plm"),
-    ("rk3", "f64", "pcm"), ("rk3", "f32", "pcm"),
-])
+@pytest.mark.parametrize("scheme", ["rk1", "rk2", "rk3"])
+@pytest.mark.parametrize("precision", ["f32", "f64"])
+@pytest.mark.parametrize("reconstruction", ["pcm", "plm"])
 def test_blast_uses_ct_energy_and_preserves_it_on_restart(tmp_path, solver, ct, scheme, precision, reconstruction):
     settings = dict(solver=solver, ct_method=ct, timestepping=scheme,
                     field_precision=precision, reconstruction=reconstruction)
@@ -71,7 +70,7 @@ def test_blast_uses_ct_energy_and_preserves_it_on_restart(tmp_path, solver, ct, 
 
 @pytest.mark.simulation
 @pytest.mark.parametrize("missing", [False, True])
-@pytest.mark.parametrize("scheme", ["rk2", "rk3"])
+@pytest.mark.parametrize("scheme", ["rk1", "rk2", "rk3"])
 def test_a_checkpoint_with_a_different_energy_method_refuses_restart(tmp_path, missing, scheme):
     first, enabled, _, _ = _blast(tmp_path / "first", 1, timestepping=scheme)
     assert enabled
@@ -99,14 +98,14 @@ def test_a_checkpoint_with_a_different_energy_method_refuses_restart(tmp_path, m
 
 
 @pytest.mark.simulation
-@pytest.mark.parametrize("change", [
-    dict(adiabatic_index=1.5),
-    dict(field_precision="f32"),
-    dict(decompose=[[128], []]),
-    dict(timestepping="rk1"),
-    dict(reconstruction="pcm"),
+@pytest.mark.parametrize("change, expected", [
+    (dict(adiabatic_index=1.5), False),
+    (dict(decompose=[[128], []]), True),
+    (dict(field_precision="f32"), True),
+    (dict(timestepping="rk1"), True),
+    (dict(reconstruction="pcm"), True),
 ])
-def test_other_methods_keep_their_own_energy_transport(tmp_path, change):
+def test_blast_selects_energy_transport_from_the_physics(tmp_path, change, expected):
     problem = MagneticBomb(data_directory=tmp_path, **change)
     runner.validate_problem(problem)
     runner.run(problem, compute_mode="cpu", max_steps=1)
@@ -114,12 +113,24 @@ def test_other_methods_keep_their_own_energy_transport(tmp_path, change):
     assert len(files) == 1
     with h5py.File(files[0]) as checkpoint:
         assert int(checkpoint["level_0"].attrs["iteration"]) == 1
-        assert not checkpoint["metadata"].attrs["poynting_energy_flux"]
+        assert bool(checkpoint["metadata"].attrs["poynting_energy_flux"]) == expected
+
+
+@pytest.mark.simulation
+@pytest.mark.parametrize("scheme", ["rk1", "rk2", "rk3"])
+def test_a_cut_request_alone_preserves_energy_transport(tmp_path, scheme):
+    from simbi.simulation.tests.test_field_precision_launch import _same
+
+    reference, enabled, time, _ = _blast(tmp_path / "whole", 2, timestepping=scheme)
+    cuts = [[16], []]
+    path, retained, end, _ = _blast(tmp_path / "cut", 2, timestepping=scheme, decompose=cuts)
+    assert enabled and retained and end == time > 0
+    _same(reference, path, "energy transport on the same grid with an explicit cut")
 
 
 @pytest.mark.simulation
 @pytest.mark.parametrize("component", ["v_z", "B_z"])
-@pytest.mark.parametrize("scheme", ["rk2", "rk3"])
+@pytest.mark.parametrize("scheme", ["rk1", "rk2", "rk3"])
 def test_an_out_of_plane_value_after_the_seed_sample_is_transported(tmp_path, component, scheme):
     class TiltedBlast(MagneticBomb):
         def initial_primitive_state(self):
@@ -163,7 +174,7 @@ def test_the_cpu_device_check_precedes_the_energy_choice_on_a_multi_gpu_request(
 @pytest.mark.simulation
 @pytest.mark.parametrize("solver", [Solver.HLLE, Solver.HLLD])
 @pytest.mark.parametrize("ct", [CtMethod.CONTACT, CtMethod.UCT])
-@pytest.mark.parametrize("scheme", ["rk2", "rk3"])
+@pytest.mark.parametrize("scheme", ["rk1", "rk2", "rk3"])
 def test_oblique_cube_selects_ct_energy(tmp_path, solver, ct, scheme):
     from simbi.simulation.cellwise import magnetized_state_from_points
     from simbi_configs.examples.srmhd.rmhd_orszag_tang import OrszagTang
@@ -199,7 +210,7 @@ def test_oblique_cube_selects_ct_energy(tmp_path, solver, ct, scheme):
         assert np.min(gas["pre"]) > 0
         assert checkpoint["metadata"].attrs["poynting_energy_flux"]
 
-        assert checkpoint["metadata"].attrs["timestepping"] == scheme
+        assert checkpoint["metadata"].attrs["timestepping"] == ("euler" if scheme == "rk1" else scheme)
         faces = checkpoint["level_0/partition_0/hydro/magnetic"]
         divergence = np.zeros((12, 10, 8))
         scale = 0.0
@@ -216,7 +227,6 @@ def test_oblique_cube_selects_ct_energy(tmp_path, solver, ct, scheme):
 @pytest.mark.parametrize("change", [
     dict(adiabatic_index=1.5),
     dict(field_precision="f32", adiabatic_index=1.5),
-    dict(decompose=[[16], []]),
     dict(reconstruction="ppm"),
     dict(resistivity=0.01),
     dict(solver=Solver.HLLC),
@@ -242,7 +252,8 @@ def test_relativistic_rk3_requires_ct_energy_before_launch(tmp_path, change):
 
 
 @pytest.mark.simulation
-@pytest.mark.parametrize(("scheme", "precision"), [("rk2", "f64"), ("rk3", "f32"), ("rk3", "f64")])
+@pytest.mark.parametrize("scheme", ["rk1", "rk2", "rk3"])
+@pytest.mark.parametrize("precision", ["f32", "f64"])
 @pytest.mark.parametrize("method", [CtMethod.CONTACT, CtMethod.UCT])
 def test_blast_restarts_on_two_workers_with_the_same_face_work(tmp_path, scheme, precision, method):
     from simbi.simulation.tests import parity_harness as ph
@@ -260,7 +271,7 @@ def test_blast_restarts_on_two_workers_with_the_same_face_work(tmp_path, scheme,
     assert workers.exits == {0: 0, 1: 0}
     with h5py.File(workers.final) as checkpoint:
         meta = checkpoint["metadata"].attrs
-        assert meta["poynting_energy_flux"] and meta["timestepping"] == scheme
+        assert meta["poynting_energy_flux"] and meta["timestepping"] == ("euler" if scheme == "rk1" else scheme)
         assert meta["solver"] == "hlle" and meta["ct_method"] == method.value
         assert meta["field_precision"] == precision
     _same(workers.final, reference, "one grid to two workers")

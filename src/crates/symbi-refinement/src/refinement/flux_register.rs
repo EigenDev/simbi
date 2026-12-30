@@ -56,8 +56,11 @@
 // =============================================================================
 
 mod reflux;
+#[cfg(test)]
+mod precision;
 
-use symbi_algebra::{Domain, Space};
+use symbi_algebra::{Domain, OrderedNumeric, Space};
+use symbi_hydro::Scalar;
 
 use symbi_geometry::{BlockGeometry, Metric};
 
@@ -87,31 +90,31 @@ pub enum FaceRole {
 /// per coarse-fine interface accumulator. faces[2*ax + side] is the register
 /// for the coverage boundary slab on that side; None where the coverage
 /// touches the coarse interior boundary and no register crosses the cut there.
-pub struct FluxRegister<const D: usize, const DOF: usize, Mem: MemorySpace> {
-    faces: [Option<ConsFieldsGeneric<D, DOF, Mem>>; 6],
+pub struct FluxRegister<const D: usize, const DOF: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric = f64> {
+    faces: [Option<ConsFieldsGeneric<D, DOF, Mem, Sc>>; 6],
     domains: [Option<Domain<D>>; 6],
     roles: [FaceRole; 6],
     /// the landing slab of a receiving face: the neighbor's unit arrives here and is folded
     /// into the face
-    inboxes: [Option<ConsFieldsGeneric<D, DOF, Mem>>; 6],
+    inboxes: [Option<ConsFieldsGeneric<D, DOF, Mem, Sc>>; 6],
     /// the landing slabs of a receiving face's out-of-plane components
-    oop_inboxes: [Option<Vec<Field<f64, D, Mem>>>; 6],
+    oop_inboxes: [Option<Vec<Field<Sc, D, Mem>>>; 6],
     /// the out-of-plane magnetic components of a partially gridded chart (the cell-centered
     /// B_z of a 2.5D grid), conserved by their induction-flux divergence and refluxed like the
     /// gas: one register face field per component, `DOF - D` of them, magnetized runs only.
-    oop: [Option<Vec<Field<f64, D, Mem>>>; 6],
+    oop: [Option<Vec<Field<Sc, D, Mem>>>; 6],
     /// the coefficient of a transported face's unit: on a contributing face the sender's
     /// `area * w`, sent with the unscaled fine-flux sums; on a receiving face the coefficient
     /// that landed, which the fold applies as `R + coefficient * S`, the operation the local
     /// accumulation performs with the same operands
-    coefficients: [Option<Field<f64, D, Mem>>; 6],
+    coefficients: [Option<Field<Sc, D, Mem>>; 6],
     /// the accumulation events a contributing face's unit holds since it was last sent: bit 0
     /// the gas sums, bit 1 the out-of-plane sums. a unit carries at most one event of each, so
     /// the receiver's fold sees the operands the local accumulation sees
     pending: std::cell::Cell<[u8; 6]>,
     /// a local face's unit: each fine accumulation forms its unscaled sums here and applies
     /// them as `R + coefficient * U`, the operation a receiving face applies to a landed unit
-    local_units: [std::cell::OnceCell<Vec<Field<f64, D, Mem>>>; 6],
+    local_units: [std::cell::OnceCell<Vec<Field<Sc, D, Mem>>>; 6],
     /// sign-weighted running den totals of the coarse / fine accumulations
     /// (conservation-budget diagnostics: the pure-coarse outside-mass change
     /// must equal -debug_coarse_den, the fine interior change -debug_fine_den).
@@ -147,9 +150,9 @@ fn probe_sync<Mem: MemorySpace>() {
     sync_current::<Mem>();
 }
 
-fn probe_line(op: &str, role: FaceRole, cell: &[isize], values: &[(&str, f64)]) {
+fn probe_line<Sc: Scalar>(op: &str, role: FaceRole, cell: &[isize], values: &[(&str, Sc)]) {
     use std::io::Write;
-    let fields: Vec<String> = values.iter().map(|(k, v)| format!("{k}={:016x}", v.to_bits())).collect();
+    let fields: Vec<String> = values.iter().map(|(k, v)| format!("{k}={:016x}", v.to_f64().to_bits())).collect();
     let line = format!(
         "SIMBI reflux probe: pid={} op={op} role={role:?} cell={cell:?} {}\n",
         std::process::id(),
@@ -166,22 +169,22 @@ const EVENT_OUT_OF_PLANE: u8 = 2;
 /// form unit `U = S`, the unscaled sum of the fine faces coincident with each register face
 /// cell, in the accumulation kernel's summation order: the unit starts at -0.0, the additive
 /// identity of every value including a signed zero, and takes `-0.0 + 1.0 * S`, which is S
-fn form_unit<const D: usize, Mem: MemorySpace>(kernel: &str, dom: &Domain<D>, fine: &Field<f64, D, Mem>, unit: &Field<f64, D, Mem>) {
+fn form_unit<const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(kernel: &str, dom: &Domain<D>, fine: &Field<Sc, D, Mem>, unit: &Field<Sc, D, Mem>) {
     let fill = KernelId::FieldFill { ndim: D as u8 }.name();
-    dispatch_fields_each::<f64, Mem, D>(fill, dom, &[], &[unit], &[], &[-0.0]);
-    dispatch_fields_each::<f64, Mem, D>(kernel, dom, &[fine], &[unit], &[], &[1.0]);
+    dispatch_fields_each::<Sc, Mem, D>(fill, dom, &[], &[unit], &[], &[-Sc::ZERO]);
+    dispatch_fields_each::<Sc, Mem, D>(kernel, dom, &[fine], &[unit], &[], &[Sc::ONE]);
 }
 
 /// apply unit U to register R as `R + coefficient * U`: one operation for a local face's own
 /// unit and a receiving face's landed one, so both see the same operation and operands
-fn apply_unit<const D: usize, Mem: MemorySpace>(dom: &Domain<D>, unit: &Field<f64, D, Mem>, register: &Field<f64, D, Mem>, coefficient: f64) {
+fn apply_unit<const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(dom: &Domain<D>, unit: &Field<Sc, D, Mem>, register: &Field<Sc, D, Mem>, coefficient: Sc) {
     let axpy = KernelId::FieldAxpyShift { ndim: D as u8 }.name();
-    dispatch_fields_each::<f64, Mem, D>(axpy, dom, &[unit], &[register], &[0i32; 3][..D], &[coefficient]);
+    dispatch_fields_each::<Sc, Mem, D>(axpy, dom, &[unit], &[register], &[0i32; 3][..D], &[coefficient]);
 }
 
 /// the fine faces of register face cell `c` normal to `dir`, in the accumulation kernel's
 /// summation order: the transverse offsets counted with the lowest transverse axis fastest
-fn probe_fine<const D: usize, Mem: MemorySpace>(fine: &Field<f64, D, Mem>, c: [isize; D], dir: usize) -> Vec<f64> {
+fn probe_fine<const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(fine: &Field<Sc, D, Mem>, c: [isize; D], dir: usize) -> Vec<Sc> {
     let transverse: Vec<usize> = (0..D).filter(|&t| t != dir).collect();
     (0..1usize << transverse.len())
         .map(|bits| {
@@ -197,10 +200,10 @@ fn probe_fine<const D: usize, Mem: MemorySpace>(fine: &Field<f64, D, Mem>, c: [i
 /// the conserved components of `c` as a flat field list: den, mom[0..DOF],
 /// then nrg when present. pairs of lists zip positionally — both sides of
 /// every register operation carry the same component order.
-fn comps<const D: usize, const DOF: usize, Mem: MemorySpace>(
-    c: &ConsFieldsGeneric<D, DOF, Mem>,
-) -> Vec<&Field<f64, D, Mem>> {
-    let mut v: Vec<&Field<f64, D, Mem>> = Vec::with_capacity(DOF + 2);
+fn comps<const D: usize, const DOF: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
+    c: &ConsFieldsGeneric<D, DOF, Mem, Sc>,
+) -> Vec<&Field<Sc, D, Mem>> {
+    let mut v: Vec<&Field<Sc, D, Mem>> = Vec::with_capacity(DOF + 2);
     v.push(&c.den);
     for dd in 0..DOF {
         v.push(&c.mom[dd]);
@@ -217,7 +220,7 @@ fn comps<const D: usize, const DOF: usize, Mem: MemorySpace>(
     v
 }
 
-impl<const D: usize, const DOF: usize, Mem: MemorySpace> FluxRegister<D, DOF, Mem> {
+impl<const D: usize, const DOF: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric> FluxRegister<D, DOF, Mem, Sc> {
     /// allocate register faces at the boundary of `coverage` (absolute coarse
     /// indices) within `coarse_interior`; skip faces flush with the coarse
     /// interior boundary.
@@ -233,9 +236,9 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace> FluxRegister<D, DOF, Me
         has_dye: bool,
         n_oop: usize,
     ) -> symbi_xpu::Result<Self> {
-        let mut faces: [Option<ConsFieldsGeneric<D, DOF, Mem>>; 6] = std::array::from_fn(|_| None);
+        let mut faces: [Option<ConsFieldsGeneric<D, DOF, Mem, Sc>>; 6] = std::array::from_fn(|_| None);
         let mut domains: [Option<Domain<D>>; 6] = std::array::from_fn(|_| None);
-        let mut oop: [Option<Vec<Field<f64, D, Mem>>>; 6] = std::array::from_fn(|_| None);
+        let mut oop: [Option<Vec<Field<Sc, D, Mem>>>; 6] = std::array::from_fn(|_| None);
 
         for ax in 0..D {
             for side in 0..2usize {
@@ -311,7 +314,7 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace> FluxRegister<D, DOF, Me
         domain: &Domain<D>,
         has_energy: bool,
         has_dye: bool,
-    ) -> symbi_xpu::Result<ConsFieldsGeneric<D, DOF, Mem>> {
+    ) -> symbi_xpu::Result<ConsFieldsGeneric<D, DOF, Mem, Sc>> {
         let mut face = ConsFieldsGeneric::zeros_with_energy(domain, has_energy)?;
         if has_dye {
             face.alloc_chi(domain)?;
@@ -348,7 +351,7 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace> FluxRegister<D, DOF, Me
         Ok(self)
     }
 
-    fn alloc_oop(domain: &Domain<D>, n_oop: usize) -> symbi_xpu::Result<Option<Vec<Field<f64, D, Mem>>>> {
+    fn alloc_oop(domain: &Domain<D>, n_oop: usize) -> symbi_xpu::Result<Option<Vec<Field<Sc, D, Mem>>>> {
         if n_oop == 0 {
             return Ok(None);
         }
@@ -370,12 +373,12 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace> FluxRegister<D, DOF, Me
         has_dye: bool,
         n_oop: usize,
     ) -> symbi_xpu::Result<Self> {
-        let mut faces: [Option<ConsFieldsGeneric<D, DOF, Mem>>; 6] = std::array::from_fn(|_| None);
-        let mut inboxes: [Option<ConsFieldsGeneric<D, DOF, Mem>>; 6] = std::array::from_fn(|_| None);
-        let mut oop: [Option<Vec<Field<f64, D, Mem>>>; 6] = std::array::from_fn(|_| None);
-        let mut oop_inboxes: [Option<Vec<Field<f64, D, Mem>>>; 6] = std::array::from_fn(|_| None);
+        let mut faces: [Option<ConsFieldsGeneric<D, DOF, Mem, Sc>>; 6] = std::array::from_fn(|_| None);
+        let mut inboxes: [Option<ConsFieldsGeneric<D, DOF, Mem, Sc>>; 6] = std::array::from_fn(|_| None);
+        let mut oop: [Option<Vec<Field<Sc, D, Mem>>>; 6] = std::array::from_fn(|_| None);
+        let mut oop_inboxes: [Option<Vec<Field<Sc, D, Mem>>>; 6] = std::array::from_fn(|_| None);
         let mut domains: [Option<Domain<D>>; 6] = std::array::from_fn(|_| None);
-        let mut coefficients: [Option<Field<f64, D, Mem>>; 6] = std::array::from_fn(|_| None);
+        let mut coefficients: [Option<Field<Sc, D, Mem>>; 6] = std::array::from_fn(|_| None);
         let mut roles = [FaceRole::Local; 6];
         for (ax, side, domain) in slabs {
             let idx = 2 * ax + side;
@@ -424,7 +427,7 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace> FluxRegister<D, DOF, Me
     }
 
     /// the register fields of face `idx`: the gas components, then the out-of-plane ones
-    fn all_comps(&self, idx: usize) -> Vec<&Field<f64, D, Mem>> {
+    fn all_comps(&self, idx: usize) -> Vec<&Field<Sc, D, Mem>> {
         let mut v = comps(self.faces[idx].as_ref().unwrap());
         if let Some(oop) = self.oop[idx].as_ref() {
             v.extend(oop.iter());
@@ -433,7 +436,7 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace> FluxRegister<D, DOF, Me
     }
 
     /// the inbox fields of receiving face `idx`, ordered like `all_comps`
-    fn all_inbox(&self, idx: usize) -> Vec<&Field<f64, D, Mem>> {
+    fn all_inbox(&self, idx: usize) -> Vec<&Field<Sc, D, Mem>> {
         let mut v = comps(self.inboxes[idx].as_ref().unwrap());
         if let Some(oop) = self.oop_inboxes[idx].as_ref() {
             v.extend(oop.iter());
@@ -443,7 +446,7 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace> FluxRegister<D, DOF, Me
 
     /// the fields a transported face moves: a contributing face's unscaled sums and its
     /// coefficient, a receiving face's inbox and the coefficient that lands with it
-    fn transported(&self, idx: usize) -> Vec<&Field<f64, D, Mem>> {
+    fn transported(&self, idx: usize) -> Vec<&Field<Sc, D, Mem>> {
         let mut v = match self.roles[idx] {
             FaceRole::Contributing => self.all_comps(idx),
             FaceRole::Receiving => self.all_inbox(idx),
@@ -458,14 +461,14 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace> FluxRegister<D, DOF, Me
         let fill = KernelId::FieldFill { ndim: D as u8 }.name();
         for (_, inbox, dom) in self.inboxes() {
             for field in inbox {
-                dispatch_fields_each::<f64, Mem, D>(fill, dom, &[], &[field], &[], &[0.0]);
+                dispatch_fields_each::<Sc, Mem, D>(fill, dom, &[], &[field], &[], &[Sc::ZERO]);
             }
         }
     }
 
     /// the contributing faces: `(2 * ax + side, components in register order, slab domain)`,
     /// the out-of-plane components after the gas ones, the coefficient last
-    pub fn contributing(&self) -> Vec<(usize, Vec<&Field<f64, D, Mem>>, &Domain<D>)> {
+    pub fn contributing(&self) -> Vec<(usize, Vec<&Field<Sc, D, Mem>>, &Domain<D>)> {
         (0..2 * D)
             .filter(|&idx| self.roles[idx] == FaceRole::Contributing)
             .map(|idx| (idx, self.transported(idx), self.domains[idx].as_ref().unwrap()))
@@ -473,7 +476,7 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace> FluxRegister<D, DOF, Me
     }
 
     /// the inboxes of the receiving faces, keyed and ordered like `contributing`
-    pub fn inboxes(&self) -> Vec<(usize, Vec<&Field<f64, D, Mem>>, &Domain<D>)> {
+    pub fn inboxes(&self) -> Vec<(usize, Vec<&Field<Sc, D, Mem>>, &Domain<D>)> {
         (0..2 * D)
             .filter(|&idx| self.roles[idx] == FaceRole::Receiving)
             .map(|idx| (idx, self.transported(idx), self.domains[idx].as_ref().unwrap()))
@@ -496,7 +499,7 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace> FluxRegister<D, DOF, Me
         for (idx, fields, dom) in self.contributing() {
             let _ = idx;
             for field in fields {
-                dispatch_fields_each::<f64, Mem, D>(name, dom, &[], &[field], &[], &[-0.0]);
+                dispatch_fields_each::<Sc, Mem, D>(name, dom, &[], &[field], &[], &[-Sc::ZERO]);
             }
         }
         self.pending.set([0; 6]);
@@ -506,7 +509,7 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace> FluxRegister<D, DOF, Me
     /// face `idx` and write its coefficient beside the unit. a second event of one kind before the unit is sent
     /// would combine two operands the receiver cannot separate, and a coefficient that differs
     /// from the unit's would leave one fold coefficient for two scales: both are refused
-    fn record_event(&self, idx: usize, bit: u8, coefficient: f64, dom: &Domain<D>) {
+    fn record_event(&self, idx: usize, bit: u8, coefficient: Sc, dom: &Domain<D>) {
         let mut pending = self.pending.get();
         assert!(
             pending[idx] & bit == 0,
@@ -516,10 +519,10 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace> FluxRegister<D, DOF, Me
         if pending[idx] != 0 {
             sync_current::<Mem>();
             let held = *field.at(std::array::from_fn(|ax| dom.spaces[ax].lo));
-            assert_eq!(held.to_bits(), coefficient.to_bits(), "register face {idx}: two coefficients in one transported unit");
+            assert_eq!(held.to_f64().to_bits(), coefficient.to_f64().to_bits(), "register face {idx}: two coefficients in one transported unit");
         }
         let fill = KernelId::FieldFill { ndim: D as u8 }.name();
-        dispatch_fields_each::<f64, Mem, D>(fill, dom, &[], &[field], &[], &[coefficient]);
+        dispatch_fields_each::<Sc, Mem, D>(fill, dom, &[], &[field], &[], &[coefficient]);
         pending[idx] |= bit;
         self.pending.set(pending);
     }
@@ -541,15 +544,15 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace> FluxRegister<D, DOF, Me
                 if probe {
                     probe_sync::<Mem>();
                 }
-                let (before, unit) = if probe { (*rf.at(c), *uf.at(c)) } else { (0.0, 0.0) };
-                apply_unit::<D, Mem>(dom, uf, rf, coefficient);
+                let (before, unit) = if probe { (*rf.at(c), *uf.at(c)) } else { (Sc::ZERO, Sc::ZERO) };
+                apply_unit::<D, Mem, Sc>(dom, uf, rf, coefficient);
                 if probe {
                     probe_sync::<Mem>();
                     probe_line("fold", self.roles[idx], &c, &[("register", before), ("unit", unit), ("scale", coefficient), ("after", *rf.at(c))]);
                 }
             }
             for uf in inbox {
-                dispatch_fields_each::<f64, Mem, D>(fill, dom, &[], &[uf], &[], &[0.0]);
+                dispatch_fields_each::<Sc, Mem, D>(fill, dom, &[], &[uf], &[], &[Sc::ZERO]);
             }
         }
     }
@@ -564,7 +567,7 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace> FluxRegister<D, DOF, Me
     /// `n_slot = n_components() + 1`: a contributing face's components and its coefficient, a
     /// receiving face's inbox and the landed coefficient, `filler` where this tile has neither
     /// (the plan references no such slot)
-    pub fn plan_fields<'a>(&'a self, filler: &'a Field<f64, D, Mem>) -> Vec<&'a Field<f64, D, Mem>> {
+    pub fn plan_fields<'a>(&'a self, filler: &'a Field<Sc, D, Mem>) -> Vec<&'a Field<Sc, D, Mem>> {
         let n_comp = self.n_components() + 1;
         let mut out = Vec::with_capacity(2 * D * n_comp);
         for idx in 0..2 * D {
@@ -581,13 +584,13 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace> FluxRegister<D, DOF, Me
     }
 
     /// the out-of-plane magnetic components of register face `(ax, side)` for a gate
-    pub fn oop_face(&self, ax: usize, side: usize) -> Option<(&[Field<f64, D, Mem>], &Domain<D>)> {
+    pub fn oop_face(&self, ax: usize, side: usize) -> Option<(&[Field<Sc, D, Mem>], &Domain<D>)> {
         let idx = 2 * ax + side;
         Some((self.oop[idx].as_deref()?, self.domains[idx].as_ref()?))
     }
 
     /// the register face `(ax, side)` for a gate: its components in register order
-    pub fn face(&self, ax: usize, side: usize) -> Option<(Vec<&Field<f64, D, Mem>>, &Domain<D>)> {
+    pub fn face(&self, ax: usize, side: usize) -> Option<(Vec<&Field<Sc, D, Mem>>, &Domain<D>)> {
         let idx = 2 * ax + side;
         Some((comps(self.faces[idx].as_ref()?), self.domains[idx].as_ref()?))
     }
@@ -600,7 +603,7 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace> FluxRegister<D, DOF, Me
             if let (Some(reg), Some(dom)) = (face, dom) {
                 for field in comps(reg) {
                     for coord in dom.iter() {
-                        field.view_mut().set(coord, 0.0);
+                        field.view_mut().set(coord, Sc::ZERO);
                     }
                 }
             }
@@ -609,10 +612,10 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace> FluxRegister<D, DOF, Me
 
     /// subtract the coarse flux through the register faces normal to `dir`:
     /// `R -= F_coarse * A * w`.
-    pub fn accumulate_coarse<M: Metric<f64, D> + Copy>(
+    pub fn accumulate_coarse<M: Metric<Sc, D> + Copy>(
         &self,
-        flux: &[ConsFieldsGeneric<D, DOF, Mem>; D],
-        geo: &BlockGeometry<M, f64, D>,
+        flux: &[ConsFieldsGeneric<D, DOF, Mem, Sc>; D],
+        geo: &BlockGeometry<M, Sc, D>,
         dir: usize,
         w: f64,
     ) {
@@ -627,11 +630,11 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace> FluxRegister<D, DOF, Me
                     for coord in dom.iter() {
                         let a = geo.face_area(coord, dir);
                         let r = *rf.view().at(coord);
-                        let contrib = *ff.view().at(coord) * a * w;
+                        let contrib = *ff.view().at(coord) * a * Sc::from_f64(w);
                         rf.view_mut().set(coord, r - contrib);
                         if cc == 0 {
                             self.debug_coarse_den
-                                .set(self.debug_coarse_den.get() - sign * contrib);
+                                .set(self.debug_coarse_den.get() - sign * contrib.to_f64());
                         }
                     }
                 }
@@ -642,10 +645,10 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace> FluxRegister<D, DOF, Me
     /// add the fine flux through the same interface: `R += sum(F_fine * A_fine) * w`,
     /// summing the `ratio^(D-1)` fine faces covering each coarse face. absolute
     /// indices: the fine face block for coarse face `coord` starts at `ratio * coord`.
-    pub fn accumulate_fine<M: Metric<f64, D> + Copy>(
+    pub fn accumulate_fine<M: Metric<Sc, D> + Copy>(
         &self,
-        fine_flux: &[ConsFieldsGeneric<D, DOF, Mem>; D],
-        fine_geo: &BlockGeometry<M, f64, D>,
+        fine_flux: &[ConsFieldsGeneric<D, DOF, Mem, Sc>; D],
+        fine_geo: &BlockGeometry<M, Sc, D>,
         dir: usize,
         w: f64,
         ratio: usize,
@@ -672,7 +675,7 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace> FluxRegister<D, DOF, Me
                 {
                     for coord in dom.iter() {
                         let fine_base: [isize; D] = std::array::from_fn(|ax| coord[ax] * r);
-                        let mut sum = 0.0;
+                        let mut sum = Sc::ZERO;
                         for_each_transverse::<D>(dir, ratio, |off| {
                             let mut fc = fine_base;
                             for (ax, o) in off.iter().enumerate() {
@@ -683,10 +686,10 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace> FluxRegister<D, DOF, Me
                             sum += *ff.view().at(fc) * fine_geo.face_area(fc, dir);
                         });
                         let rv = *rf.view().at(coord);
-                        rf.view_mut().set(coord, rv + sum * w);
+                        rf.view_mut().set(coord, rv + sum * Sc::from_f64(w));
                         if cc == 0 {
                             self.debug_fine_den
-                                .set(self.debug_fine_den.get() + sign * sum * w);
+                                .set(self.debug_fine_den.get() + sign * sum.to_f64() * w);
                         }
                     }
                 }
@@ -697,10 +700,10 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace> FluxRegister<D, DOF, Me
     /// apply the accumulated mismatch to the coarse cells abutting the
     /// interface: lo faces correct the cell just below (`u -= R/V`), hi faces
     /// the cell at the face (`u += R/V`).
-    pub fn apply<M: Metric<f64, D> + Copy>(
+    pub fn apply<M: Metric<Sc, D> + Copy>(
         &self,
-        cons: &ConsFieldsGeneric<D, DOF, Mem>,
-        geo: &BlockGeometry<M, f64, D>,
+        cons: &ConsFieldsGeneric<D, DOF, Mem, Sc>,
+        geo: &BlockGeometry<M, Sc, D>,
     ) {
         for ax in 0..D {
             for side in 0..2usize {
@@ -709,14 +712,14 @@ impl<const D: usize, const DOF: usize, Mem: MemorySpace> FluxRegister<D, DOF, Me
                     continue;
                 }
                 if let (Some(reg), Some(dom)) = (&self.faces[idx], &self.domains[idx]) {
-                    let sign: f64 = if side == 0 { -1.0 } else { 1.0 };
+                    let sign = if side == 0 { -Sc::ONE } else { Sc::ONE };
                     for (rf, uf) in comps(reg).into_iter().zip(comps(cons)) {
                         for coord in dom.iter() {
                             let mut cell = coord;
                             if side == 0 {
                                 cell[ax] -= 1;
                             }
-                            let inv_vol = 1.0 / geo.volume(cell);
+                            let inv_vol = Sc::ONE / geo.volume(cell);
                             let u = *uf.view().at(cell);
                             uf.view_mut()
                                 .set(cell, u + sign * *rf.view().at(coord) * inv_vol);

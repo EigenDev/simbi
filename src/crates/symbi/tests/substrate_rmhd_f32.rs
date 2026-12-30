@@ -155,29 +155,30 @@ fn check_work(sim: &Sim) {
 }
 
 #[test]
-fn rk3_transports_both_transverse_components_at_each_stage() {
+fn all_schemes_transport_both_transverse_components_at_each_stage() {
     use symbi::prelude::Solver;
     use symbi_sim::stage::{fold_stage, StageOutcome};
 
     for solver in [Solver::Hlle, Solver::Hlld] {
         for method in [CtMethod::Contact, CtMethod::Uct] {
-            let scheme = Timestepping::Rk3;
-            let mut sim = make_sim(4.0 / 3.0, scheme);
-            let kernels = RmhdSubstrateKernelSet3D::<HostMemory, f32>::new(
-                4.0 / 3.0, CFL.into(), 1.5, &sim.geom.allocated,
-            )
-            .with_solver(solver)
-            .unwrap()
-            .ct_method(method);
-            kernels.prepare_standalone(&mut sim).unwrap();
-            sim.dt = 1.0 / 128.0;
-            kernels.c2p(&sim);
-            kernels.ghost_fill(&sim);
-            kernels.snapshot(&sim);
-            for stage in 0..3 {
-                let args = scheme.stage_args(stage, sim.dt);
-                assert_eq!(fold_stage(&sim, &kernels, args, &mut |_| {}), StageOutcome::Accepted);
-                check_work(&sim);
+            for scheme in [Timestepping::Rk3, Timestepping::Rk2, Timestepping::Euler] {
+                let mut sim = make_sim(4.0 / 3.0, scheme);
+                let kernels = RmhdSubstrateKernelSet3D::<HostMemory, f32>::new(
+                    4.0 / 3.0, CFL.into(), 1.5, &sim.geom.allocated,
+                )
+                .with_solver(solver)
+                .unwrap()
+                .ct_method(method);
+                kernels.prepare_standalone(&mut sim).unwrap();
+                sim.dt = 1.0 / 128.0;
+                kernels.c2p(&sim);
+                kernels.ghost_fill(&sim);
+                kernels.snapshot(&sim);
+                for stage in 0..scheme.stages().len() {
+                    let args = scheme.stage_args(stage, sim.dt);
+                    assert_eq!(fold_stage(&sim, &kernels, args, &mut |_| {}), StageOutcome::Accepted);
+                    check_work(&sim);
+                }
             }
         }
     }

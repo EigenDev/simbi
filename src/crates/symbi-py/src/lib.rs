@@ -63,7 +63,7 @@ use run_checks::{validate_run, validate_tiled_march};
 use run_stack::on_run_stack;
 use seed_agreement::{AgreedSeed, agreed_floors, initial_excision_scales};
 use seed_scope::whole_iterator_reason;
-use symbi::prelude::{Solver, Timestepping};
+use symbi::prelude::Solver;
 use symbi_launch::{LaunchFault, WorkerLaunch};
 use validation::{validate_config_preflight, validate_configuration};
 

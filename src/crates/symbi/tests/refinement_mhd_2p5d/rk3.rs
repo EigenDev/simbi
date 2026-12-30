@@ -76,6 +76,8 @@ fn periodic_seed(
             .with_solver(solver)
             .unwrap()
             .ct_method(method)
+            .with_poynting_energy_flux()
+            .unwrap()
     };
     let coarse = Gas::build(Rmhd, IdealGas { gamma }, Cartesian)
         .cells([N; 2])
@@ -111,6 +113,7 @@ fn periodic_seed(
 }
 
 fn check_balances(
+    scheme: Timestepping,
     coarse: &FieldStore<2, 3, HostMemory, f64>,
     fine: &FieldStore<2, 3, HostMemory, f64>,
     coverage: &symbi_algebra::Domain<2>,
@@ -118,11 +121,11 @@ fn check_balances(
 ) {
     assert_eq!((coarse.iteration, fine.iteration), (2, 4));
     for grid in [coarse, fine] {
-        assert_eq!(grid.timestepping, Timestepping::Rk3);
+        assert_eq!(grid.timestepping, scheme);
         assert_eq!(grid.time, 4.0 * DT);
         assert!(max_div_b(grid) < 1e-12);
     }
-    assert_transfer_invariants(coarse, fine, coverage, "RK3");
+    assert_transfer_invariants(coarse, fine, coverage, "CT");
     let after = leaf_totals(&[(coarse, Some(coverage)), (fine, None)]);
     for (slot, (start, end)) in before.into_iter().zip(after).enumerate() {
         assert!(
@@ -138,27 +141,30 @@ fn relativistic_energy_reflux_uses_the_same_ct_work_as_the_update() {
         (Solver::Hlle, CtMethod::Contact),
         (Solver::Hlld, CtMethod::Uct),
     ] {
-        let mut hier = relativistic(solver, method);
-        let [root, fine] = &hier.levels[..] else {
-            panic!("two levels required")
-        };
-        let before = leaf_totals(&[(&root.state, root.coverage.as_ref()), (&fine.state, None)]);
-        assert!(before[4] > 0.0);
-        for level in &hier.levels {
-            assert!(level.state.fields.mhd.as_ref().unwrap().poynting.is_some());
+        for scheme in [Timestepping::Rk3, Timestepping::Rk2, Timestepping::Euler] {
+            let mut hier = relativistic_with_scheme(solver, method, scheme);
+            let [root, fine] = &hier.levels[..] else {
+                panic!("two levels required")
+            };
+            let before = leaf_totals(&[(&root.state, root.coverage.as_ref()), (&fine.state, None)]);
+            assert!(before[4] > 0.0);
+            for level in &hier.levels {
+                assert!(level.state.fields.mhd.as_ref().unwrap().poynting.is_some());
+            }
+            for _ in 0..2 {
+                hier.step_root_with_dt(2.0 * DT);
+            }
+            let [root, fine] = &hier.levels[..] else {
+                unreachable!()
+            };
+            check_balances(
+                scheme,
+                &root.state,
+                &fine.state,
+                root.coverage.as_ref().unwrap(),
+                before,
+            );
         }
-        for _ in 0..2 {
-            hier.step_root_with_dt(2.0 * DT);
-        }
-        let [root, fine] = &hier.levels[..] else {
-            unreachable!()
-        };
-        check_balances(
-            &root.state,
-            &fine.state,
-            root.coverage.as_ref().unwrap(),
-            before,
-        );
     }
 }
 
@@ -184,12 +190,14 @@ fn newtonian_reflux_preserves_both_closures() {
         iso.step_root_with_dt(2.0 * DT);
     }
     check_balances(
+        Timestepping::Rk3,
         &gas.levels[0].state,
         &gas.levels[1].state,
         gas.levels[0].coverage.as_ref().unwrap(),
         before_gas,
     );
     check_balances(
+        Timestepping::Rk3,
         &iso.levels[0].state,
         &iso.levels[1].state,
         iso.levels[0].coverage.as_ref().unwrap(),

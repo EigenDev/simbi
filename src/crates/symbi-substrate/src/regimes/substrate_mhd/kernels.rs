@@ -555,18 +555,22 @@ where
         self.speed_pass_runs(sim)
     }
 
+    fn bind_grid(&self, sim: &mut FieldStore<D, 3, Mem, Sc>) -> symbi_xpu::Result<()> {
+        if self.transfers_energy(sim) {
+            sim.fields.mhd.as_mut().expect("magnetic grid").alloc_poynting(&sim.geom.allocated)?;
+        }
+        Ok(())
+    }
+
     fn prepare_standalone(&self, sim: &mut FieldStore<D, 3, Mem, Sc>) -> symbi_xpu::Result<()> {
-        // RK3 has its transfer storage from grid allocation. the eligible
-        // standalone RK2 march acquires it here once the solver is known.
-        if sim.timestepping == symbi_sim::state::Timestepping::Rk2
-            && self.poynting_refusal(sim).is_none()
-        {
+        // a direct march resolves eligibility once the solver and grid are together.
+        if self.poynting_refusal(sim).is_none() {
             sim.fields.mhd.as_mut().expect("magnetic grid").alloc_poynting(&sim.geom.allocated)?;
         }
         self.validate_grid(sim, false)
     }
 
-    fn validate_grid(&self, sim: &FieldStore<D, 3, Mem, Sc>, refined: bool) -> symbi_xpu::Result<()> {
+    fn validate_grid(&self, sim: &FieldStore<D, 3, Mem, Sc>, _refined: bool) -> symbi_xpu::Result<()> {
         if !self.transfers_energy(sim) {
             return Ok(());
         }
@@ -575,14 +579,8 @@ where
             code: -1,
             detail: format!("poynting_energy_flux refuses {detail}"),
         };
-        if refined && sim.timestepping != symbi_sim::state::Timestepping::Rk3 {
-            return Err(refuse("a refined hierarchy"));
-        }
         if let Some(reason) = self.transfer_refusal(sim) {
             return Err(refuse(&reason));
-        }
-        if sim.timestepping == symbi_sim::state::Timestepping::Euler {
-            return Err(refuse("a march other than RK2 or RK3"));
         }
         // every RK stage reads the unmodified fan at the edge solve and the
         // transferred flux at the gas update. the curl reads the completed EMF.

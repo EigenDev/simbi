@@ -191,20 +191,12 @@ where
     /// adjacent tiles reconstruct the same interface work from their shared
     /// ghost stencil. a refined hierarchy also needs stage-weighted reflux.
     pub(super) fn poynting_refusal(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> Option<String> {
-        use symbi_sim::state::{BoundaryType, Timestepping};
-        let b = &sim.boundaries;
-        let rk3 = sim.timestepping == Timestepping::Rk3;
-        let tile = sim.geom.whole_span.is_some();
         if let Some(reason) = self.poynting_configuration_refusal() {
             Some(reason)
         } else if transport_metric(&sim.geom) != symbi_geometry::Spacetime::Minkowski {
             Some(format!("the {:?} spacetime", sim.geom.spacetime))
         } else if sim.geom.coords != symbi_geometry::Geometry::Cartesian {
             Some(format!("the {:?} chart", sim.geom.coords))
-        } else if !rk3 && std::any::TypeId::of::<Sc>() != std::any::TypeId::of::<f64>() {
-            Some("single precision outside RK3".into())
-        } else if !rk3 && !tile && (0..D).any(|ax| b.lo(ax) == BoundaryType::CoarseFine || b.hi(ax) == BoundaryType::CoarseFine) {
-            Some("a refined level".to_string())
         } else if sim.immersed.is_some() {
             Some("an immersed body".to_string())
         } else {

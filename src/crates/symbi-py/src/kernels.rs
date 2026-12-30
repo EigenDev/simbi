@@ -16,7 +16,7 @@ use symbi::regimes::substrate_kernels::GradientBc;
 use symbi::regimes::substrate_mhd::MhdSubstrateKernelSet;
 use symbi_hydro::regime::Regime;
 use symbi_sim::state::CtMethod;
-use symbi_sim::substrate_seam::{WithExcision, WithResistivity, WithViscosity};
+use symbi_sim::substrate_seam::{KernelSet, WithExcision, WithResistivity, WithViscosity};
 
 use crate::config::{Config, SourcePayload};
 use crate::sources::{AttachRuntimeSource, EnableSourceFusion, attach_configured_sources, state_law_of};
@@ -171,21 +171,35 @@ pub(super) fn iso_kernels<const D: usize>(
 }
 
 /// bind the selected energy method and its face storage together on a
-/// whole grid or a tile. RK3 grids already own this storage at allocation.
+/// whole grid or a tile. hierarchy construction also binds each child.
 pub(super) fn mhd_root<R: Regime<f64, D>, const D: usize>(
     sub: MhdSubstrateKernelSet<R, DefaultMemory, f64, D>,
     store: &mut symbi_sim::state::FieldStore<D, 3, DefaultMemory, f64>,
     settings: &KernelSettings,
 ) -> Result<MhdSubstrateKernelSet<R, DefaultMemory, f64, D>, String> {
     let kernels = mhd_kernels(sub, settings, LevelRole::Root)?;
-    if settings.poynting_energy_flux {
-        let kernels = kernels.with_poynting_energy_flux()?;
-        let fields = store.fields.mhd.as_mut().ok_or("CT energy requires magnetic fields")?;
-        fields.alloc_poynting(&store.geom.allocated).map_err(|err| err.to_string())?;
-        Ok(kernels)
+    kernels.bind_grid(store).map_err(|err| err.to_string())?;
+    Ok(kernels)
+}
+
+/// the single-precision grid and worker routes share the same solver and storage.
+pub(crate) fn single_mhd<R: Regime<f32, D>, const D: usize>(
+    sub: MhdSubstrateKernelSet<R, DefaultMemory, f32, D>,
+    store: &mut symbi_sim::state::FieldStore<D, 3, DefaultMemory, f32>,
+    cfg: &Config,
+) -> Result<MhdSubstrateKernelSet<R, DefaultMemory, f32, D>, String> {
+    let kernels = sub
+        .theta(build_theta(cfg))
+        .with_solver(cfg.solver)
+        .map_err(|e| format!("substrate/solver: {e:?}"))?
+        .ct_method(cfg.ct_method);
+    let kernels = if cfg.poynting_energy_flux {
+        kernels.with_poynting_energy_flux()?
     } else {
-        Ok(kernels)
-    }
+        kernels
+    };
+    kernels.bind_grid(store).map_err(|err| err.to_string())?;
+    Ok(kernels)
 }
 
 /// the kernel set of one level of a magnetized run (newtonian, relativistic or isothermal MHD): the
@@ -204,6 +218,11 @@ pub(super) fn mhd_kernels<R: Regime<f64, D>, const D: usize>(
         .with_viscosity(settings.viscosity)
         .with_alpha(settings.alpha)
         .with_resistivity(settings.resistivity);
+    let ks = if settings.poynting_energy_flux {
+        ks.with_poynting_energy_flux()?
+    } else {
+        ks
+    };
     let ks = excised(ks, settings, role);
     let ks = attach_configured_sources(ks, settings.sources, settings.spec, &settings.law)?;
     attach_driven_boundaries(ks, settings.driven, settings.spec, |ks, built, params| ks.with_driven_boundary(built, params).0)

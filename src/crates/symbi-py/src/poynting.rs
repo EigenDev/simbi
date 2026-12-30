@@ -12,10 +12,9 @@
 use symbi_sim::state::CtGrid;
 
 use crate::config::{Config, FieldPrecision};
-use crate::{Solver, Timestepping, bodies, field_precision_of};
+use crate::{Solver, bodies, field_precision_of};
 
 pub(super) fn enabled(cfg: &Config) -> Result<bool, String> {
-    let uncut = cfg.decompose.iter().all(Vec::is_empty);
     Ok(cfg.regime == "rmhd"
         && matches!(cfg.dims, 2 | 3)
         && cfg.coord_system == "cartesian"
@@ -23,7 +22,6 @@ pub(super) fn enabled(cfg: &Config) -> Result<bool, String> {
         && cfg.eos_name == "ideal"
         && matches!(cfg.solver, Solver::Hlle | Solver::Hlld)
         && !cfg!(feature = "gpu")
-        && (cfg.n_gpus > 1 || uncut)
         && !cfg.mesh_motion
         && cfg.motion_json.is_none()
         && cfg.viscosity == 0.0
@@ -34,23 +32,11 @@ pub(super) fn enabled(cfg: &Config) -> Result<bool, String> {
         && cfg.equilibrium_json.is_none()
         && cfg.driven_exprs.is_empty()
         && cfg.perturbation_json.is_none()
-        && match cfg.timestepping {
-            Timestepping::Euler => false,
-            Timestepping::Rk2 => {
-                cfg.reconstruction_name == "plm"
-                    && !cfg.refinement_enabled
-                    && cfg.refinement_regions.is_empty()
-                    && CtGrid::poynting_gamma::<f64>(cfg.gamma)
-                    && field_precision_of(cfg)? == FieldPrecision::Double
-            }
-            // checkpoints store gamma at the precision of the grid EOS.
-            Timestepping::Rk3 => {
-                matches!(cfg.reconstruction_name.as_str(), "pcm" | "plm")
-                    && match field_precision_of(cfg)? {
-                        FieldPrecision::Single => CtGrid::poynting_gamma::<f32>(cfg.gamma),
-                        FieldPrecision::Double => CtGrid::poynting_gamma::<f64>(cfg.gamma),
-                    }
-            }
+        && matches!(cfg.reconstruction_name.as_str(), "pcm" | "plm")
+        // a checkpoint stores the EOS parameter in the field precision.
+        && match field_precision_of(cfg)? {
+            FieldPrecision::Single => CtGrid::poynting_gamma::<f32>(cfg.gamma),
+            FieldPrecision::Double => CtGrid::poynting_gamma::<f64>(cfg.gamma),
         })
 }
 

@@ -37,7 +37,7 @@ where
     K: KernelSet<NDIM, DOF, Mem, f64>,
 {
     pub(super) fn refine_levels(
-        coarse: SimStateGeneric<R, NDIM, DOF, M, E, S, Mem>,
+        mut coarse: SimStateGeneric<R, NDIM, DOF, M, E, S, Mem>,
         coarse_kernels: K,
         regions: &[RefinementRegion<NDIM>],
         whole: &[RefinementRegion<NDIM>],
@@ -46,6 +46,7 @@ where
         cut_faces: CutFaces,
         layout: Option<([usize; NDIM], [bool; NDIM])>,
     ) -> symbi_xpu::Result<Self> {
+        coarse_kernels.bind_grid(&mut coarse)?;
         coarse_kernels.validate_grid(&coarse, !whole.is_empty())?;
         assert_eq!(
             regions.len(),
@@ -442,6 +443,18 @@ where
             fine.retry_exclusion = parent.retry_exclusion;
 
             let kernels = make_kernels(&fine);
+            kernels.bind_grid(&mut fine)?;
+            kernels.validate_grid(&fine, true)?;
+            let carries_work = |state: &SimStateGeneric<R, NDIM, DOF, M, E, S, Mem>| {
+                state.fields.mhd.as_ref().is_some_and(|mhd| mhd.poynting.is_some())
+            };
+            if carries_work(parent) != carries_work(&fine) {
+                return Err(symbi_xpu::XpuError {
+                    operation: "refinement",
+                    code: -1,
+                    detail: "parent and child require the same CT energy transport".into(),
+                });
+            }
             let last = levels.last_mut().unwrap();
             last.prim_old = Some(PrimFieldsGeneric::zeros_with_pressure(
                 &last.state.geom.allocated,

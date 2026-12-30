@@ -43,13 +43,8 @@ macro_rules! single_precision_mhd {
         let mut tiles = Vec::with_capacity(partition.n_tiles());
         for flat in 0..partition.n_tiles() {
             let place = whole.place(&partition, symbi::sim::decomp::unflatten(flat, counts));
-            let sim = assembly::magnetized_state!(cfg, $prims, $bufs, $regime, $regime_ty, $d, $geom, $geom_ty, f32, &whole, &place);
-            let kernels = sim
-                .substrate()
-                .theta(kernels::build_theta(cfg))
-                .with_solver(cfg.solver)
-                .map_err(|e| format!("substrate/solver: {e:?}"))?
-                .ct_method(cfg.ct_method);
+            let mut sim = assembly::magnetized_state!(cfg, $prims, $bufs, $regime, $regime_ty, $d, $geom, $geom_ty, f32, &whole, &place);
+            let kernels = kernels::single_mhd(sim.substrate(), &mut sim.store, cfg)?;
             tiles.push((sim, kernels));
         }
         let ng = tiles[0].0.geom.ng;

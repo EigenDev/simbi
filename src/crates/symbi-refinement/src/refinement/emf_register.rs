@@ -59,7 +59,8 @@
 //  reg.apply(&mhd.bface, &inv_dx);
 // =============================================================================
 
-use symbi_algebra::{Domain, Space};
+use symbi_algebra::{Domain, OrderedNumeric, Space};
+use symbi_hydro::Scalar;
 use symbi_grid::Field;
 use symbi_xpu::MemorySpace;
 
@@ -74,7 +75,7 @@ const RATIO: i64 = 2;
 
 /// one accumulator slab: the in-plane edges of direction `tt` on the coverage
 /// side plane (`bb`, `side`).
-struct EdgeSlab<const D: usize, Mem: MemorySpace> {
+struct EdgeSlab<const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric = f64> {
     /// the edge direction as a physical axis: a grid axis in 3D, the missing axis (2) on a
     /// 2.5D grid, whose corner EMF runs along it.
     tt: usize,
@@ -85,21 +86,21 @@ struct EdgeSlab<const D: usize, Mem: MemorySpace> {
     aa: usize,
     side: usize,
     dom: Domain<D>,
-    reg: Field<f64, D, Mem>,
+    reg: Field<Sc, D, Mem>,
     role: FaceRole,
     /// the landing slab of a receiving slab: the neighbor's unit arrives here and is folded
-    inbox: Option<Field<f64, D, Mem>>,
+    inbox: Option<Field<Sc, D, Mem>>,
 }
 
 /// per coarse-fine interface edge-EMF accumulator, slab-field storage.
-pub struct EmfRegister<const D: usize, Mem: MemorySpace> {
-    slabs: Vec<EdgeSlab<D, Mem>>,
+pub struct EmfRegister<const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric = f64> {
+    slabs: Vec<EdgeSlab<D, Mem, Sc>>,
     /// the coverage box (absolute coarse indices) — fixes the outside-face
     /// gather sets.
     coverage: Domain<D>,
 }
 
-impl<const D: usize, Mem: MemorySpace> EmfRegister<D, Mem> {
+impl<const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric> EmfRegister<D, Mem, Sc> {
     /// build the side-plane edge slabs from the coverage box (absolute coarse
     /// indices); planes flush with the coarse interior boundary have no
     /// outside cells and are skipped. in 3D every grid axis carries edges; on a 2.5D grid the
@@ -143,7 +144,7 @@ impl<const D: usize, Mem: MemorySpace> EmfRegister<D, Mem> {
         bb: usize,
         side: usize,
         role: FaceRole,
-    ) -> symbi_xpu::Result<EdgeSlab<D, Mem>> {
+    ) -> symbi_xpu::Result<EdgeSlab<D, Mem, Sc>> {
         let aa = 3 - tt - bb;
         let plane = if side == 0 { coverage.spaces[bb].lo } else { coverage.spaces[bb].hi };
         let dom = Domain::new(std::array::from_fn(|ax| {
@@ -223,7 +224,7 @@ impl<const D: usize, Mem: MemorySpace> EmfRegister<D, Mem> {
     }
 
     /// the contributing slabs: `(plan slot, register field, slab domain)`
-    pub fn contributing(&self) -> Vec<(usize, &Field<f64, D, Mem>, &Domain<D>)> {
+    pub fn contributing(&self) -> Vec<(usize, &Field<Sc, D, Mem>, &Domain<D>)> {
         self.slabs
             .iter()
             .filter(|s| s.role == FaceRole::Contributing)
@@ -232,7 +233,7 @@ impl<const D: usize, Mem: MemorySpace> EmfRegister<D, Mem> {
     }
 
     /// the inboxes of the receiving slabs, keyed like `contributing`
-    pub fn inboxes(&self) -> Vec<(usize, &Field<f64, D, Mem>, &Domain<D>)> {
+    pub fn inboxes(&self) -> Vec<(usize, &Field<Sc, D, Mem>, &Domain<D>)> {
         self.slabs
             .iter()
             .filter(|s| s.role == FaceRole::Receiving)
@@ -250,7 +251,7 @@ impl<const D: usize, Mem: MemorySpace> EmfRegister<D, Mem> {
 
     /// the slabs the contributions plan moves, `2 * D * families` slots: a contributing
     /// slab's register, a receiving slab's inbox, `filler` where this tile has neither
-    pub fn plan_fields<'a>(&'a self, filler: &'a Field<f64, D, Mem>) -> Vec<&'a Field<f64, D, Mem>> {
+    pub fn plan_fields<'a>(&'a self, filler: &'a Field<Sc, D, Mem>) -> Vec<&'a Field<Sc, D, Mem>> {
         let mut out = vec![filler; 2 * D * Self::families().len()];
         for (slot, field, _) in self.contributing().into_iter().chain(self.inboxes()) {
             out[slot] = field;
@@ -262,7 +263,7 @@ impl<const D: usize, Mem: MemorySpace> EmfRegister<D, Mem> {
     pub fn zero_contributions(&self) {
         let name = KernelId::FieldFill { ndim: D as u8 }.name();
         for (_, field, dom) in self.contributing() {
-            dispatch_fields_each::<f64, Mem, D>(name, dom, &[], &[field], &[], &[0.0]);
+            dispatch_fields_each::<Sc, Mem, D>(name, dom, &[], &[field], &[], &[Sc::ZERO]);
         }
     }
 
@@ -270,7 +271,7 @@ impl<const D: usize, Mem: MemorySpace> EmfRegister<D, Mem> {
     pub fn clear_inboxes(&self) {
         let fill = KernelId::FieldFill { ndim: D as u8 }.name();
         for (_, inbox, dom) in self.inboxes() {
-            dispatch_fields_each::<f64, Mem, D>(fill, dom, &[], &[inbox], &[], &[0.0]);
+            dispatch_fields_each::<Sc, Mem, D>(fill, dom, &[], &[inbox], &[], &[Sc::ZERO]);
         }
     }
 
@@ -281,22 +282,22 @@ impl<const D: usize, Mem: MemorySpace> EmfRegister<D, Mem> {
         let ints = [0i32; 3];
         for slab in self.slabs.iter().filter(|s| s.role == FaceRole::Receiving) {
             let inbox = slab.inbox.as_ref().unwrap();
-            dispatch_fields_each::<f64, Mem, D>(axpy, &slab.dom, &[inbox], &[&slab.reg], &ints[..D], &[1.0]);
-            dispatch_fields_each::<f64, Mem, D>(fill, &slab.dom, &[], &[inbox], &[], &[0.0]);
+            dispatch_fields_each::<Sc, Mem, D>(axpy, &slab.dom, &[inbox], &[&slab.reg], &ints[..D], &[Sc::ONE]);
+            dispatch_fields_each::<Sc, Mem, D>(fill, &slab.dom, &[], &[inbox], &[], &[Sc::ZERO]);
         }
     }
 
     /// the slab of edge family `tt` on the plane `(bb, side)` for a gate: its register and domain
-    pub fn slab_of(&self, tt: usize, bb: usize, side: usize) -> Option<(&Field<f64, D, Mem>, &Domain<D>)> {
+    pub fn slab_of(&self, tt: usize, bb: usize, side: usize) -> Option<(&Field<Sc, D, Mem>, &Domain<D>)> {
         self.slabs.iter().find(|s| s.tt == tt && s.bb == bb && s.side == side).map(|s| (&s.reg, &s.dom))
     }
 
     pub fn zero(&self) {
         let name = KernelId::FieldFill { ndim: D as u8 }.name();
         for slab in &self.slabs {
-            dispatch_fields_each::<f64, Mem, D>(name, &slab.dom, &[], &[&slab.reg], &[], &[0.0]);
+            dispatch_fields_each::<Sc, Mem, D>(name, &slab.dom, &[], &[&slab.reg], &[], &[Sc::ZERO]);
             if let Some(inbox) = slab.inbox.as_ref() {
-                dispatch_fields_each::<f64, Mem, D>(name, &slab.dom, &[], &[inbox], &[], &[0.0]);
+                dispatch_fields_each::<Sc, Mem, D>(name, &slab.dom, &[], &[inbox], &[], &[Sc::ZERO]);
             }
         }
     }
@@ -304,17 +305,17 @@ impl<const D: usize, Mem: MemorySpace> EmfRegister<D, Mem> {
     /// subtract the coarse effective EMF: `R -= dt * E_t(edge)`. call after
     /// the coarse level's stage loop (efield then holds the EMF the step's
     /// curl actually applied).
-    pub fn accumulate_coarse(&self, efield: &EfieldFields<D, Mem>, dt: f64) {
+    pub fn accumulate_coarse(&self, efield: &EfieldFields<D, Mem, Sc>, dt: f64) {
         let name = KernelId::FieldAxpyShift { ndim: D as u8 }.name();
         let ints = [0i32; 3];
         for slab in self.slabs.iter().filter(|s| s.role != FaceRole::Contributing) {
-            dispatch_fields_each::<f64, Mem, D>(
+            dispatch_fields_each::<Sc, Mem, D>(
                 name,
                 &slab.dom,
                 &[&efield[slab.slot]],
                 &[&slab.reg],
                 &ints[..D],
-                &[-dt],
+                &[Sc::from_f64(-dt)],
             );
         }
     }
@@ -323,7 +324,7 @@ impl<const D: usize, Mem: MemorySpace> EmfRegister<D, Mem> {
     /// sub-edges of each coarse edge (absolute indices: the sub-edges sit at
     /// `2g` and `2g + e_t`): `R += (dt_f / 2) * (E_f(2g) + E_f(2g + e_t))`.
     /// call after each fine substep's stage loop.
-    pub fn accumulate_fine(&self, efield: &EfieldFields<D, Mem>, dt_f: f64) {
+    pub fn accumulate_fine(&self, efield: &EfieldFields<D, Mem, Sc>, dt_f: f64) {
         for slab in self.slabs.iter().filter(|s| s.role != FaceRole::Receiving) {
             // a 3D coarse edge covers two fine sub-edges, length-averaged; a 2.5D coarse corner
             // edge runs along the missing axis and covers the one coincident fine corner.
@@ -340,13 +341,13 @@ impl<const D: usize, Mem: MemorySpace> EmfRegister<D, Mem> {
             } else {
                 (format!("refine_acc_node_{D}d"), dt_f)
             };
-            dispatch_fields_each::<f64, Mem, D>(
+            dispatch_fields_each::<Sc, Mem, D>(
                 &name,
                 &slab.dom,
                 &[&efield[slab.slot]],
                 &[&slab.reg],
                 &[],
-                &[scale],
+                &[Sc::from_f64(scale)],
             );
         }
     }
@@ -356,18 +357,18 @@ impl<const D: usize, Mem: MemorySpace> EmfRegister<D, Mem> {
     /// edge with the curl coefficient. with the covered faces (interface
     /// included) replaced by the fine restriction, this closes div(curl) = 0
     /// on every outside cell.
-    pub fn apply(&self, bface: &BfaceFields<D, Mem>, inv_dx: &[f64; D]) {
+    pub fn apply(&self, bface: &BfaceFields<D, Mem, Sc>, inv_dx: &[f64; D]) {
         self.apply_with(bface, inv_dx, None);
     }
 
     /// `apply` on a curved spacetime: the GR curl updates a face's B by the curl of the densitized
     /// EMF over the face's own sqrt(gamma), so each corrected face takes the correction on its flux
     /// sqrt(gamma) B, the faces of the slab staged in the face metric's scratch and carried back
-    pub fn apply_densitized(&self, bface: &BfaceFields<D, Mem>, inv_dx: &[f64; D], metric: &super::transfer::FaceMetric<D, Mem>) {
+    pub fn apply_densitized(&self, bface: &BfaceFields<D, Mem, Sc>, inv_dx: &[f64; D], metric: &super::transfer::FaceMetric<D, Mem, Sc>) {
         self.apply_with(bface, inv_dx, Some(metric));
     }
 
-    fn apply_with(&self, bface: &BfaceFields<D, Mem>, inv_dx: &[f64; D], metric: Option<&super::transfer::FaceMetric<D, Mem>>) {
+    fn apply_with(&self, bface: &BfaceFields<D, Mem, Sc>, inv_dx: &[f64; D], metric: Option<&super::transfer::FaceMetric<D, Mem, Sc>>) {
         let name = KernelId::FieldAxpyShift { ndim: D as u8 }.name();
         let product = KernelId::FieldProduct { ndim: D as u8 }.name();
         for slab in self.slabs.iter().filter(|s| s.role != FaceRole::Contributing) {
@@ -413,11 +414,11 @@ impl<const D: usize, Mem: MemorySpace> EmfRegister<D, Mem> {
                 ints[bb] = 1;
             }
             match metric {
-                None => dispatch_fields_each::<f64, Mem, D>(name, &dom, &[&slab.reg], &[&bface[aa]], &ints[..D], &[scale]),
+                None => dispatch_fields_each::<Sc, Mem, D>(name, &dom, &[&slab.reg], &[&bface[aa]], &ints[..D], &[Sc::from_f64(scale)]),
                 Some(m) => {
-                    dispatch_fields_each::<f64, Mem, D>(product, &dom, &[&m.sqrtg[aa], &bface[aa]], &[&m.scratch[aa]], &[], &[]);
-                    dispatch_fields_each::<f64, Mem, D>(name, &dom, &[&slab.reg], &[&m.scratch[aa]], &ints[..D], &[scale]);
-                    dispatch_fields_each::<f64, Mem, D>(product, &dom, &[&m.scratch[aa], &m.inv_sqrtg[aa]], &[&bface[aa]], &[], &[]);
+                    dispatch_fields_each::<Sc, Mem, D>(product, &dom, &[&m.sqrtg[aa], &bface[aa]], &[&m.scratch[aa]], &[], &[]);
+                    dispatch_fields_each::<Sc, Mem, D>(name, &dom, &[&slab.reg], &[&m.scratch[aa]], &ints[..D], &[Sc::from_f64(scale)]);
+                    dispatch_fields_each::<Sc, Mem, D>(product, &dom, &[&m.scratch[aa], &m.inv_sqrtg[aa]], &[&bface[aa]], &[], &[]);
                 }
             }
         }
@@ -427,6 +428,9 @@ impl<const D: usize, Mem: MemorySpace> EmfRegister<D, Mem> {
 // =============================================================================
 // tests
 // =============================================================================
+
+#[cfg(test)]
+mod precision;
 
 #[cfg(test)]
 mod tests {

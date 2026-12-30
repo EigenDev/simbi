@@ -7,6 +7,8 @@
 //   cargo check -p symbi-refinement
 // =============================================================================
 
+use symbi_algebra::OrderedNumeric;
+use symbi_hydro::Scalar;
 use super::{Boundaries, BoundaryType, Domain, KernelId, MemorySpace, Space, dispatch_fields_each};
 
 /// the coarse-fine halo slabs of the staggered face field `bface[d]` in absolute
@@ -73,11 +75,11 @@ pub fn bface_cf_halo_slabs<const D: usize>(
 /// axis pair-averages the coincident/midpoint coarse faces, transverse axes
 /// interpolate with PLM. a transverse halo row reaches two parent
 /// rows beyond the interior and reads the adjoining normal face pair.
-pub fn prolong_face_field<const D: usize, Mem: MemorySpace>(
+pub fn prolong_face_field<const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
     axis: usize,
-    old: &[symbi_grid::Field<f64, D, Mem>],
-    new: &[symbi_grid::Field<f64, D, Mem>],
-    dst: &symbi_grid::Field<f64, D, Mem>,
+    old: &[symbi_grid::Field<Sc, D, Mem>],
+    new: &[symbi_grid::Field<Sc, D, Mem>],
+    dst: &symbi_grid::Field<Sc, D, Mem>,
     region: &Domain<D>,
     alpha: f64,
 ) {
@@ -88,14 +90,14 @@ pub fn prolong_face_field<const D: usize, Mem: MemorySpace>(
     .name();
     // the normal component's time pair first, then each transverse component's, the kernel's
     // read order; the transverse faces carry the divergence-closing cross slopes.
-    let mut inputs: Vec<&symbi_grid::Field<f64, D, Mem>> = vec![&old[axis], &new[axis]];
+    let mut inputs: Vec<&symbi_grid::Field<Sc, D, Mem>> = vec![&old[axis], &new[axis]];
     for t in 0..D {
         if t != axis {
             inputs.push(&old[t]);
             inputs.push(&new[t]);
         }
     }
-    dispatch_fields_each::<f64, Mem, D>(name, region, &inputs, &[dst], &[], &[alpha]);
+    dispatch_fields_each::<Sc, Mem, D>(name, region, &inputs, &[dst], &[], &[Sc::from_f64(alpha)]);
 }
 
 /// the parent faces `prolong_face_field(axis, .., region, ..)` reads, per face component, in
@@ -162,9 +164,9 @@ pub fn face_stencil_boxes<const D: usize>(interior: &Domain<D>, boundaries: &Bou
 /// `2^(D-1)` coincident fine faces) over the coverage face domain — the
 /// coverage extended by one face index on the normal axis, interface faces
 /// included.
-pub fn restrict_bface<const D: usize, Mem: MemorySpace>(
-    fine: &symbi_sim::state::BfaceFields<D, Mem>,
-    coarse: &symbi_sim::state::BfaceFields<D, Mem>,
+pub fn restrict_bface<const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
+    fine: &symbi_sim::state::BfaceFields<D, Mem, Sc>,
+    coarse: &symbi_sim::state::BfaceFields<D, Mem, Sc>,
     coverage: &Domain<D>,
 ) {
     restrict_face_regions(fine, coarse, coverage, None, [[false; 2]; D]);
@@ -174,12 +176,12 @@ pub fn restrict_bface<const D: usize, Mem: MemorySpace>(
 /// face lattice, its reciprocal, and a face-shaped scratch the densitized transfers stage the flux
 /// sqrt(gamma) B in. the GR curl updates a face's B by the curl of the densitized EMF over the
 /// face's own sqrt(gamma), so the flux is the quantity a transfer between levels conserves
-pub struct FaceMetric<const D: usize, Mem: MemorySpace> {
-    pub sqrtg: [symbi_grid::Field<f64, D, Mem>; D],
-    pub inv_sqrtg: [symbi_grid::Field<f64, D, Mem>; D],
-    pub scratch: [symbi_grid::Field<f64, D, Mem>; D],
+pub struct FaceMetric<const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric = f64> {
+    pub sqrtg: [symbi_grid::Field<Sc, D, Mem>; D],
+    pub inv_sqrtg: [symbi_grid::Field<Sc, D, Mem>; D],
+    pub scratch: [symbi_grid::Field<Sc, D, Mem>; D],
     /// a second face-shaped scratch: a prolongation stages both time levels of the parent flux
-    pub scratch_new: [symbi_grid::Field<f64, D, Mem>; D],
+    pub scratch_new: [symbi_grid::Field<Sc, D, Mem>; D],
 }
 
 /// `prolong_face_field` of the densitized face flux: the parent's flux sqrt(gamma) B at both time
@@ -188,35 +190,35 @@ pub struct FaceMetric<const D: usize, Mem: MemorySpace> {
 /// GR curl conserves, so every fine cell of a parent is free of densitized divergence whenever the
 /// parent is
 #[allow(clippy::too_many_arguments)]
-pub fn prolong_face_field_densitized<const D: usize, Mem: MemorySpace>(
+pub fn prolong_face_field_densitized<const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
     axis: usize,
-    old: &[symbi_grid::Field<f64, D, Mem>],
-    new: &[symbi_grid::Field<f64, D, Mem>],
-    parent: &FaceMetric<D, Mem>,
-    fine: &FaceMetric<D, Mem>,
-    dst: &symbi_grid::Field<f64, D, Mem>,
+    old: &[symbi_grid::Field<Sc, D, Mem>],
+    new: &[symbi_grid::Field<Sc, D, Mem>],
+    parent: &FaceMetric<D, Mem, Sc>,
+    fine: &FaceMetric<D, Mem, Sc>,
+    dst: &symbi_grid::Field<Sc, D, Mem>,
     region: &Domain<D>,
     alpha: f64,
 ) {
     let product = KernelId::FieldProduct { ndim: D as u8 }.name();
     for t in 0..D {
         let faces = old[t].domain().clone();
-        dispatch_fields_each::<f64, Mem, D>(product, &faces, &[&parent.sqrtg[t], &old[t]], &[&parent.scratch[t]], &[], &[]);
-        dispatch_fields_each::<f64, Mem, D>(product, &faces, &[&parent.sqrtg[t], &new[t]], &[&parent.scratch_new[t]], &[], &[]);
+        dispatch_fields_each::<Sc, Mem, D>(product, &faces, &[&parent.sqrtg[t], &old[t]], &[&parent.scratch[t]], &[], &[]);
+        dispatch_fields_each::<Sc, Mem, D>(product, &faces, &[&parent.sqrtg[t], &new[t]], &[&parent.scratch_new[t]], &[], &[]);
     }
     prolong_face_field(axis, &parent.scratch, &parent.scratch_new, &fine.scratch[axis], region, alpha);
-    dispatch_fields_each::<f64, Mem, D>(product, region, &[&fine.scratch[axis], &fine.inv_sqrtg[axis]], &[dst], &[], &[]);
+    dispatch_fields_each::<Sc, Mem, D>(product, region, &[&fine.scratch[axis], &fine.inv_sqrtg[axis]], &[dst], &[], &[]);
 }
 
 /// `restrict_bface` of the densitized face flux: each fine face's flux sqrt(gamma)_f B_f, the
 /// coarse face's average of its coincident fine fluxes, and the coarse face field carrying it,
 /// B_c = sum_f (sqrt(gamma)_f B_f) / (n sqrt(gamma)_c). a covered coarse cell's densitized
 /// divergence is then the sum of its children's
-pub fn restrict_bface_densitized<const D: usize, Mem: MemorySpace>(
-    fine: &symbi_sim::state::BfaceFields<D, Mem>,
-    fine_metric: &FaceMetric<D, Mem>,
-    coarse: &symbi_sim::state::BfaceFields<D, Mem>,
-    coarse_metric: &FaceMetric<D, Mem>,
+pub fn restrict_bface_densitized<const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
+    fine: &symbi_sim::state::BfaceFields<D, Mem, Sc>,
+    fine_metric: &FaceMetric<D, Mem, Sc>,
+    coarse: &symbi_sim::state::BfaceFields<D, Mem, Sc>,
+    coarse_metric: &FaceMetric<D, Mem, Sc>,
     coverage: &Domain<D>,
 ) {
     restrict_face_regions(fine, coarse, coverage, Some((fine_metric, coarse_metric)), [[false; 2]; D]);
@@ -224,11 +226,11 @@ pub fn restrict_bface_densitized<const D: usize, Mem: MemorySpace>(
 
 /// average the fine faces onto the parent, reserving shared endpoint
 /// planes for collective restriction during tile-local initialization.
-pub(crate) fn restrict_face_regions<const D: usize, Mem: MemorySpace>(
-    fine: &symbi_sim::state::BfaceFields<D, Mem>,
-    coarse: &symbi_sim::state::BfaceFields<D, Mem>,
+pub(crate) fn restrict_face_regions<const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
+    fine: &symbi_sim::state::BfaceFields<D, Mem, Sc>,
+    coarse: &symbi_sim::state::BfaceFields<D, Mem, Sc>,
     coverage: &Domain<D>,
-    metrics: Option<(&FaceMetric<D, Mem>, &FaceMetric<D, Mem>)>,
+    metrics: Option<(&FaceMetric<D, Mem, Sc>, &FaceMetric<D, Mem, Sc>)>,
     deferred: [[bool; 2]; D],
 ) {
     for dd in 0..D {
@@ -242,15 +244,15 @@ pub(crate) fn restrict_face_regions<const D: usize, Mem: MemorySpace>(
         let faces = coverage.slab(dd, (lo, hi));
         let kernel = KernelId::RefineRestrictFace { axis: dd as u8, ndim: D as u8 }.name();
         let restrict = |src, dst| {
-            dispatch_fields_each::<f64, Mem, D>(kernel, &faces, &[src], &[dst], &[], &[]);
+            dispatch_fields_each::<Sc, Mem, D>(kernel, &faces, &[src], &[dst], &[], &[]);
         };
         if let Some((fm, cm)) = metrics {
             let product = KernelId::FieldProduct { ndim: D as u8 }.name();
-            dispatch_fields_each::<f64, Mem, D>(
+            dispatch_fields_each::<Sc, Mem, D>(
                 product, fine[dd].domain(), &[&fm.sqrtg[dd], &fine[dd]], &[&fm.scratch[dd]], &[], &[],
             );
             restrict(&fm.scratch[dd], &cm.scratch[dd]);
-            dispatch_fields_each::<f64, Mem, D>(
+            dispatch_fields_each::<Sc, Mem, D>(
                 product, &faces, &[&cm.scratch[dd], &cm.inv_sqrtg[dd]], &[&coarse[dd]], &[], &[],
             );
         } else {
@@ -263,9 +265,9 @@ pub(crate) fn restrict_face_regions<const D: usize, Mem: MemorySpace>(
 /// field over `region` — the same kernel the single-level CT corrector runs, on an arbitrary
 /// exec domain. the energy slot of an adiabatic regime selects the kernel and stays unwritten:
 /// the total energy already carries the magnetic energy through the poynting flux.
-pub fn bcell_from_bface_region<const D: usize, const DOF: usize, Mem: MemorySpace>(
-    mhd: &symbi_sim::state::MhdStaggeredFields<D, DOF, Mem>,
-    cons_nrg: Option<&symbi_grid::Field<f64, D, Mem>>,
+pub fn bcell_from_bface_region<const D: usize, const DOF: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
+    mhd: &symbi_sim::state::MhdStaggeredFields<D, DOF, Mem, Sc>,
+    cons_nrg: Option<&symbi_grid::Field<Sc, D, Mem>>,
     region: &Domain<D>,
 ) {
     let name = if cons_nrg.is_some() {
@@ -273,11 +275,11 @@ pub fn bcell_from_bface_region<const D: usize, const DOF: usize, Mem: MemorySpac
     } else {
         format!("imhd_bcell_from_bface_{}d", D)
     };
-    let inputs: Vec<&symbi_grid::Field<f64, D, Mem>> = (0..D).map(|aa| &mhd.bface[aa]).collect();
-    let mut outputs: Vec<&symbi_grid::Field<f64, D, Mem>> =
+    let inputs: Vec<&symbi_grid::Field<Sc, D, Mem>> = (0..D).map(|aa| &mhd.bface[aa]).collect();
+    let mut outputs: Vec<&symbi_grid::Field<Sc, D, Mem>> =
         (0..D).map(|aa| &mhd.bcell[aa]).collect();
     if let Some(nrg) = cons_nrg {
         outputs.push(nrg);
     }
-    dispatch_fields_each::<f64, Mem, D>(&name, region, &inputs, &outputs, &[], &[]);
+    dispatch_fields_each::<Sc, Mem, D>(&name, region, &inputs, &outputs, &[], &[]);
 }

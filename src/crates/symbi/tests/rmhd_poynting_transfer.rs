@@ -568,15 +568,36 @@ fn a_corrected_replay_rebuilds_every_transfer_operand_after_restore() {
 }
 
 #[test]
-fn a_root_with_physical_boundaries_refuses_refinement_before_building_the_child() {
+fn an_explicit_transfer_has_storage_on_the_root_and_each_child() {
     use symbi::sim::refinement::{Hierarchy, ProlongOrder, RefinementRegion};
 
-    let sim = build(Timestepping::Rk2);
-    let k = kernels(&sim, true);
-    let patch = RefinementRegion { x_lo: [0.25; 2], x_hi: [0.75; 2] };
-    let result = Hierarchy::with_refinement(sim, k, &[patch], ProlongOrder::Plm, |_| panic!("constructed a child"));
-    let refused = result.err().expect("the transfer admitted a refined root");
-    assert!(refused.detail.contains("refined hierarchy"), "{refused:?}");
+    for scheme in [Timestepping::Rk2, Timestepping::Euler, Timestepping::Rk3] {
+        let sim = fixture(scheme, false);
+        let k = kernels(&sim, true);
+        let patch = RefinementRegion { x_lo: [0.25; 2], x_hi: [0.75; 2] };
+        let hierarchy = Hierarchy::with_refinement(sim, k, &[patch], ProlongOrder::Plm, |s| kernels(s, true)).unwrap();
+        assert_eq!(hierarchy.levels.len(), 2);
+        for level in &hierarchy.levels {
+            assert!(level.state.fields.mhd.as_ref().unwrap().poynting.is_some());
+            assert_eq!(level.state.timestepping, scheme);
+        }
+    }
+}
+
+#[test]
+fn a_parent_and_child_must_share_one_energy_flux() {
+    use symbi::sim::refinement::{Hierarchy, ProlongOrder, RefinementRegion};
+
+    for coarse_transfer in [true, false] {
+        let sim = fixture(Timestepping::Rk2, false);
+        let root = kernels(&sim, coarse_transfer);
+        let patch = RefinementRegion { x_lo: [0.25; 2], x_hi: [0.75; 2] };
+        let result = Hierarchy::with_refinement(sim, root, &[patch], ProlongOrder::Plm, |s| {
+            kernels(s, !coarse_transfer)
+        });
+        let error = result.err().expect("mixed energy fluxes on a refinement boundary");
+        assert!(error.detail.contains("parent and child"), "{error}");
+    }
 }
 
 #[test]

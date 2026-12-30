@@ -203,7 +203,7 @@ def test_a_corrected_face_crosses_the_worker_cut_and_the_partition_changes_on_re
         with h5py.File(path, "r") as checkpoint:
             meta = checkpoint["metadata"].attrs
             assert meta["timestepping"] == "rk2" and meta["field_precision"] == precision
-            assert bool(meta["poynting_energy_flux"]) == (precision == "f64")
+            assert meta["poynting_energy_flux"]
     # whole grid -> two workers -> whole grid, each from the checkpoint the one before wrote
     done = _launch(script, tmp_path / "onto-workers", layout, "--checkpoint", str(marks[0]))
     handed = _scheduled(tmp_path / "onto-workers")

@@ -103,7 +103,7 @@ def _vortex(regime, dimensions):
     ("regime", "precision", "scheme"),
     [
         ("nmhd", "f32", "rk3"), ("nmhd", "f64", "rk3"), ("imhd", "f64", "rk3"),
-        ("rmhd", "f32", "rk3"), ("rmhd", "f64", "rk3"), ("rmhd", "f64", "rk2"),
+        *(("rmhd", precision, scheme) for precision in ("f32", "f64") for scheme in ("rk1", "rk2", "rk3")),
     ],
 )
 def test_vortex_keeps_the_discrete_divergence_across_driver_cuts(
@@ -146,7 +146,7 @@ def test_vortex_keeps_the_discrete_divergence_across_driver_cuts(
     for path in paths:
         with h5py.File(path, "r") as checkpoint:
             meta = checkpoint["metadata"].attrs
-            assert meta["timestepping"] == scheme and meta["field_precision"] == precision
+            assert meta["timestepping"] == ("euler" if scheme == "rk1" else scheme) and meta["field_precision"] == precision
             assert meta["iteration"] == steps and meta["time"] > 0
             field = checkpoint["level_0/partition_0/hydro/magnetic"]
             assert meta["solver"] == "hlld" and meta["ct_method"] == method
@@ -177,7 +177,8 @@ def test_vortex_keeps_the_discrete_divergence_across_driver_cuts(
 
 
 @ph.cpu_only
-@pytest.mark.parametrize(("scheme", "precision", "last_stage"), [("rk2", "f64", 1), ("rk3", "f32", 2), ("rk3", "f64", 2)])
+@pytest.mark.parametrize(("scheme", "last_stage"), [("rk1", 0), ("rk2", 1), ("rk3", 2)])
+@pytest.mark.parametrize("precision", ["f32", "f64"])
 @pytest.mark.parametrize("method", ["contact", "uct"])
 def test_energy_correction_and_retry_cross_a_worker_cut(tmp_path, scheme, precision, last_stage, method):
     from simbi.simulation.tests.test_launch import _same_state
@@ -194,7 +195,7 @@ def test_energy_correction_and_retry_cross_a_worker_cut(tmp_path, scheme, precis
         assert result.reports() == {rank: (3, retries) for rank in range(workers)}
         with h5py.File(result.final) as checkpoint:
             meta = checkpoint["metadata"].attrs
-            assert meta["poynting_energy_flux"] and meta["timestepping"] == scheme
+            assert meta["poynting_energy_flux"] and meta["timestepping"] == ("euler" if scheme == "rk1" else scheme)
             assert meta["field_precision"] == precision and meta["ct_method"] == method
             level = checkpoint["level_0"]
             return result.final, float(level.attrs["dt"])
@@ -242,12 +243,13 @@ def _leaf_integrals(checkpoint, dimensions, regime):
 
 
 @ph.cpu_only
-@pytest.mark.parametrize(("regime", "reconstruction"), [
-    ("nmhd", "plm"), ("imhd", "plm"), ("rmhd", "plm"), ("rmhd", "pcm"),
+@pytest.mark.parametrize(("regime", "reconstruction", "scheme"), [
+    ("nmhd", "plm", "rk3"), ("imhd", "plm", "rk3"),
+    *(("rmhd", recon, step) for recon in ("pcm", "plm") for step in ("rk1", "rk2", "rk3")),
 ])
 @pytest.mark.parametrize(("dimensions", "method"), [(2, "contact"), (3, "uct")])
-def test_refined_rk3_vortex_subcycles_and_restarts_across_a_cut(
-    tmp_path, regime, dimensions, method, monkeypatch, capfd, reconstruction
+def test_refined_vortex_subcycles_and_restarts_across_a_cut(
+    tmp_path, regime, dimensions, method, monkeypatch, capfd, reconstruction, scheme
 ):
     from simbi.simulation.tests.test_launch_refined import _assert_same_levels
 
@@ -261,7 +263,7 @@ def test_refined_rk3_vortex_subcycles_and_restarts_across_a_cut(
     def march(name, count, **layout):
         directory = tmp_path / name
         problem = problem_type(
-            resolution=cells, data_directory=directory, timestepping="rk3", ct_method=method,
+            resolution=cells, data_directory=directory, timestepping=scheme, ct_method=method,
             refinement_enabled=True, refinement_max_levels=2, refinement_ratios=[2],
             refinement_regions=regions, reconstruction=reconstruction, **layout,
         )
@@ -281,7 +283,8 @@ def test_refined_rk3_vortex_subcycles_and_restarts_across_a_cut(
         for name, total in before.items():
             assert abs(after[name] - total) < 1e-12 * max(1.0, abs(total)), name
         meta = checkpoint["metadata"].attrs
-        assert meta["timestepping"] == "rk3" and meta["ct_method"] == method
+        assert meta["timestepping"] == ("euler" if scheme == "rk1" else scheme)
+        assert meta["ct_method"] == method
         assert meta["reconstruction"] == reconstruction
         assert bool(meta["poynting_energy_flux"]) == (regime == "rmhd")
         assert meta["time"] > 0
