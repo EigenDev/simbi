@@ -11,8 +11,8 @@
 # - the spinning metric and the vertical field are invariant under the quarter
 #   turn about the spin axis, so the accreting gas stays rot90-symmetric to
 #   roundoff (the coordinate-role gate for the kerr CT chain);
-# - a = 0 reduces to the kerr_schild chart outside the frozen clamped core
-#   (the two metrics continue the core differently), decaying outward.
+# - at zero spin the two charts agree at roundoff. a resolved disturbance
+#   confined to the clamped core decays outward.
 # =============================================================================
 import glob
 import os
@@ -114,9 +114,35 @@ class _CartesianKerrMhd3D(SimbiProblem):
         return (gas_state, b_field("b1"), b_field("b2"), b_field("b3"))
 
 
-def _run(spin: float, spacetime: Spacetime = Spacetime.KERR_KS) -> dict[str, np.ndarray]:
+class _CoreContrast(_CartesianKerrMhd3D):
+    """raise the seed density by one percent inside the metric clamp."""
+
+    def initial_primitive_state(self) -> InitialStateType:
+        gas, bx, by, bz = super().initial_primitive_state()
+        radius = _cell_radii()
+        core = radius < 0.5 * MASS
+        assert np.count_nonzero(core) == 8
+
+        def perturbed() -> GasStateGenerator:
+            for row, inside in zip(gas(), core.flat, strict=True):
+                yield (1.01 * row[0], *row[1:]) if inside else row
+
+        return (perturbed, bx, by, bz)
+
+
+def _cell_radii() -> np.ndarray:
+    centers = (np.arange(RES) + 0.5) * (2.0 * L / RES) - L
+    z, y, x = np.meshgrid(centers, centers, centers, indexing="ij")
+    return np.sqrt(x * x + y * y + z * z)
+
+
+def _run(
+    spin: float,
+    spacetime: Spacetime = Spacetime.KERR_KS,
+    problem: type[_CartesianKerrMhd3D] = _CartesianKerrMhd3D,
+) -> dict[str, np.ndarray]:
     d = tempfile.mkdtemp() + "/"
-    p = _CartesianKerrMhd3D(data_directory=Path(d))
+    p = problem(data_directory=Path(d))
     p.kerr_spin = spin
     p.spacetime = spacetime
     runner.run(p, compute_mode="cpu", max_steps=400)
@@ -124,6 +150,9 @@ def _run(spin: float, spacetime: Spacetime = Spacetime.KERR_KS) -> dict[str, np.
     assert finals, f"3d cartesian kerr GRMHD run (a={spin}) crashed"
     out = {}
     with h5py.File(finals[0], "r") as h:
+        assert h["metadata"].attrs["spacetime"] == spacetime.value
+        assert h["level_0"].attrs["time"] == p.end_time
+        assert h["level_0"].attrs["iteration"] > 0
         prims = h["level_0/partition_0/hydro/primitives"]
         halo = (prims["rho"].shape[0] - RES) // 2
         sl = slice(halo, halo + RES)
@@ -188,20 +217,28 @@ def test_cartesian_kerr_mhd_a0_matches_kerr_schild_exterior() -> None:
     a = _run(0.0)
     b = _run(0.0, spacetime=Spacetime.SCHWARZSCHILD_KS)
     assert a["rho"].max() > 1.05 * RHO0, "no accretion; the comparison is vacuous"
-    dd = 2.0 * L / RES
-    xs = (np.arange(RES) + 0.5) * dd - L
-    z, y, x = np.meshgrid(xs, xs, xs, indexing="ij")
-    r = np.sqrt(x * x + y * y + z * z)
-    # the a = 0 kerr metric equals the kerr_schild chart outside the clamped core
-    # (the frozen cores are different consistent continuations); the stiff
-    # magnetized c2p amplifies the core difference more than the hydro chain, so
-    # the exterior band carries a looser bound than the hydro gate, still decaying.
+    r = _cell_radii()
     mid = (r > 0.75) & (r <= 2.0)
     ext = r > 2.0
-    d_mid = np.abs(a["rho"] - b["rho"])[mid].max()
-    d_ext = np.abs(a["rho"] - b["rho"])[ext].max()
-    assert d_mid < 5e-2, f"a=0 kerr vs kerr_schild strong-field mismatch: {d_mid:e}"
-    assert d_ext < 1e-3, f"a=0 kerr vs kerr_schild exterior mismatch: {d_ext:e}"
-    assert d_ext < 0.5 * max(d_mid, 1e-300), (
+    # the two algebraic forms of the metric round differently. the observed
+    # differences after nine RK2 steps are 2, 3 and 4 ulps at each band's
+    # peak density. budget one ulp at that scale per stage in each band.
+    for band in (r <= 0.75, mid, ext):
+        np.testing.assert_allclose(
+            a["rho"][band], b["rho"][band], rtol=0,
+            atol=18 * np.spacing(a["rho"][band].max()), equal_nan=False,
+        )
+
+    # inject a resolved core signal for the decay check. two roundoff-sized
+    # residuals alone have no physically meaningful attenuation ratio.
+    disturbed = _run(0.0, Spacetime.SCHWARZSCHILD_KS, _CoreContrast)
+    response = np.abs(a["rho"] - disturbed["rho"])
+    assert response[r < 0.5 * MASS].max() > 1e-3
+    d_mid = response[mid].max()
+    d_ext = response[ext].max()
+    assert d_mid > 1e3 * np.spacing(a["rho"][mid].max())
+    assert d_mid < 5e-2, f"strong-field core response: {d_mid:e}"
+    assert d_ext < 1e-3, f"exterior core response: {d_ext:e}"
+    assert d_ext < 0.5 * d_mid, (
         f"core disagreement does not decay outward (mid {d_mid:e}, ext {d_ext:e})"
     )

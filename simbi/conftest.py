@@ -1,28 +1,15 @@
 # =============================================================================
 # conftest.py
 #
-# the test-layer contract: python proves wiring, rust proves physics.
+# Python tests exercise configuration, dispatch, execution and checkpoints.
+# Rust integration tests can inspect internal stages and compare numerical
+# results with analytic solutions at matched times.
 #
-# a python test may drive the solver only far enough to show the plumbing connects
-# -- the config validates, the intended dispatch arm is selected, a step completes,
-# the checkpoint carries the expected schema. the moment an assertion is about a
-# number the physics produced (a convergence order, a hold against an analytic
-# solution, a conservation drift), it belongs in a rust integration test, which runs
-# in-process, in parallel, and can see intermediate state a checkpoint never exposes.
+# `_step_budget_guard` checks the step budget on driver calls.
 #
-# this is not a style preference. the python layer is a single process driving an
-# out-of-process solver: it cannot assert on anything but the output file, its tests
-# share one process's global state (one panic under a lock once destroyed 42
-# unrelated tests here), and its expensive cases are small-grid many-step runs that
-# cannot use more than about one core. rust runs 2400+ tests in three minutes for
-# exactly the opposite reasons.
-#
-# the split is enforced, not documented: `_step_budget_guard` fails any driver call
-# that is unbounded or too large. a science run cannot be written as a python test.
-#
-# tiers:
-#   pytest                  -> pure-python logic (no solver)
-#   pytest -m simulation    -> wiring, bounded by the budget below
+# usage:
+#   pytest                  -> ordinary tests
+#   pytest -m simulation    -> native validation and bounded driver calls
 #   pytest -m ""            -> both
 # =============================================================================
 import functools

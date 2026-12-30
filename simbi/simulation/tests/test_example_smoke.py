@@ -1,8 +1,8 @@
 # =============================================================================
 # test_example_smoke.py
 #
-# end-to-end wiring gate: every example config is discovered, forced to a tiny
-# grid, run for a few steps through the real backend, and its final state
+# end-to-end wiring gate: every example config is discovered, run at its own
+# resolution for up to five steps through the real backend, and its final state
 # checked finite and positive. this exercises the full config -> exec dict ->
 # rust build -> kernel dispatch -> checkpoint path per regime/chart/dimension
 # combination, so a dropped config field, an unbaked kernel, a DOF-mismatched
