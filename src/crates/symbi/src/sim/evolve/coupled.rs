@@ -39,7 +39,7 @@ use symbi_sim::stage::{
     MadeApart, StageArgs, StageOutcome, fold_stage_before_update, fold_stage_from_correction,
     fold_stage_through_mark_from,
 };
-use symbi_xpu::{CpuSpace, HostMemory, XpuError};
+use symbi_xpu::{CpuSpace, ExecutionSpace, HostMemory, MemorySpace, XpuError};
 use transfer::Workspace;
 
 type Tree = symbi_refinement::refinement::Hierarchy<
@@ -52,9 +52,10 @@ type Tree = symbi_refinement::refinement::Hierarchy<
     HostMemory,
     Kernels,
 >;
-type Sim = SimStateGeneric<Rmhd, 2, 3, Cartesian, IdealGas<f64>, CpuSpace, HostMemory>;
-type Store = FieldStore<2, 3, HostMemory, f64>;
-type Kernels = RmhdSubstrateKernelSet<HostMemory, f64, 2>;
+type Sim<S = CpuSpace, Mem = HostMemory> =
+    SimStateGeneric<Rmhd, 2, 3, Cartesian, IdealGas<f64>, S, Mem>;
+type Store<Mem = HostMemory> = FieldStore<2, 3, Mem, f64>;
+type Kernels<Mem = HostMemory> = RmhdSubstrateKernelSet<Mem, f64, 2>;
 const EOS: IdealGas<f64> = IdealGas { gamma: 4. / 3. };
 const THETA: f64 = 1.5;
 
@@ -85,20 +86,25 @@ pub struct PredictionCounts {
     pub retries: u64,
 }
 
-/// periodic, uniform square CPU grid with ideal gamma 4/3, PLM theta 1.5,
+/// periodic, uniform square on host or managed storage with ideal gamma 4/3, PLM theta 1.5,
 /// HLLE and contact CT. retain the plan across output times to preserve
 /// the compensated gas increment. a new plan starts with zero carry.
 ///
 /// a one-sided fan or invalid predictor sample retains the ordinary RK3
 /// transfers for the whole grid. first-order correction takes priority.
-pub struct CoupledRk3<'a> {
-    sim: &'a mut Sim,
-    kernels: Kernels,
-    work: Workspace,
+pub struct CoupledRk3<'a, S: ExecutionSpace = CpuSpace, Mem: MemorySpace = HostMemory> {
+    sim: &'a mut Sim<S, Mem>,
+    kernels: Kernels<Mem>,
+    work: Workspace<Mem>,
 }
 
-impl<'a> CoupledRk3<'a> {
-    pub fn new(sim: &'a mut Sim) -> symbi_xpu::Result<Self> {
+impl<'a, S: ExecutionSpace, Mem: MemorySpace> CoupledRk3<'a, S, Mem> {
+    pub fn new(sim: &'a mut Sim<S, Mem>) -> symbi_xpu::Result<Self> {
+        if !Mem::IS_HOST_ACCESSIBLE || S::IS_DEVICE != Mem::IS_DEVICE_ACCESSIBLE {
+            return Err(refusal(
+                "the predictor requires matching execution and host-accessible field storage",
+            ));
+        }
         if sim.timestepping != Timestepping::Rk3 || sim.physics.eos.gamma != EOS.gamma {
             return Err(refusal("requires RK3 and ideal gamma 4/3"));
         }
@@ -139,7 +145,7 @@ impl<'a> CoupledRk3<'a> {
             work: Workspace::new(mesh)?,
         })
     }
-    pub fn state(&self) -> &Sim {
+    pub fn state(&self) -> &Sim<S, Mem> {
         self.sim
     }
     pub fn counts(&self) -> PredictionCounts {
@@ -166,9 +172,10 @@ impl<'a> CoupledRk3<'a> {
     }
 }
 
-impl super::Stages<2, 3, HostMemory, Kernels> for Workspace {
-    fn run(&mut self, s: &Store, k: &Kernels, args: StageArgs) -> StageOutcome {
+impl<Mem: MemorySpace> super::Stages<2, 3, Mem, Kernels<Mem>> for Workspace<Mem> {
+    fn run(&mut self, s: &Store<Mem>, k: &Kernels<Mem>, args: StageArgs) -> StageOutcome {
         let due = fold_stage_before_update(s, k, args, None, &mut |_| {});
+        symbi_exec::engine::device_sync::<Mem>();
         let predicted = self.transfer(s, args);
         let result = self.finish(s, k, args, due, predicted.then_some([0; 2]));
         if result == StageOutcome::RetryStep {
@@ -184,17 +191,18 @@ impl super::Stages<2, 3, HostMemory, Kernels> for Workspace {
     }
 }
 
-impl Workspace {
+impl<Mem: MemorySpace> Workspace<Mem> {
     fn finish(
         &mut self,
-        s: &Store,
-        k: &Kernels,
+        s: &Store<Mem>,
+        k: &Kernels<Mem>,
         args: StageArgs,
         due: symbi_sim::stage::UpdateDue,
         correction: Option<[isize; 2]>,
     ) -> StageOutcome {
         let after = due.apply(s, k, args);
         if let Some(offset) = correction {
+            symbi_exec::engine::device_sync::<Mem>();
             self.accumulate(s, args, offset);
         }
         let marks = fold_stage_through_mark_from(s, k, args, MadeApart::Update(after), &mut |_| {});
@@ -207,7 +215,7 @@ impl Workspace {
     }
 }
 
-fn validate_gas(sim: &Sim) -> symbi_xpu::Result<()> {
+fn validate_gas<S: ExecutionSpace, Mem: MemorySpace>(sim: &Sim<S, Mem>) -> symbi_xpu::Result<()> {
     if sim.has_passive_scalar()
         || sim.has_tracers()
         || sim.has_bodies()

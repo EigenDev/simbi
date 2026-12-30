@@ -7,14 +7,10 @@
 //
 // usage:
 //   let sites = Sites::on(layout);
-//   let entry = sites.allocate::<Staggered>(1);
+//   let entry: Rows<Staggered, Mem> = sites.allocate(1)?;
 // =============================================================================
 use super::tiles::Layout;
-use std::{
-    collections::HashMap,
-    ops::{Index, IndexMut},
-    sync::Arc,
-};
+use std::{collections::HashMap, ops::Index, sync::Arc};
 
 struct Local {
     keys: Vec<usize>,
@@ -78,74 +74,78 @@ impl Sites {
         let n = local.keys.len();
         offset / n * self.stride + local.keys[offset % n]
     }
-    pub fn allocate<T: Default + Clone>(&self, planes: usize) -> Rows<T> {
-        Rows {
+    pub fn allocate<T: Default + Copy + 'static, Mem: MemorySpace>(
+        &self,
+        planes: usize,
+    ) -> Result<Rows<T, Mem>> {
+        let count = self
+            .count()
+            .checked_mul(planes)
+            .ok_or_else(|| super::refusal("predictor row count overflow"))?;
+        let domain = Domain::new([index("site").over(count)]);
+        Ok(Rows {
             sites: self.clone(),
-            data: vec![T::default(); self.count() * planes],
-        }
+            data: Field::zeros(&domain)?,
+        })
     }
 }
 
-#[derive(Clone)]
-pub(super) struct Rows<T> {
+use symbi_algebra::{Domain, index};
+use symbi_grid::Field;
+use symbi_xpu::{HostMemory, MemorySpace, Result};
+
+pub(super) struct Rows<T, Mem: MemorySpace = HostMemory> {
     sites: Sites,
-    data: Vec<T>,
+    data: Field<T, 1, Mem>,
 }
 
-impl<T> Rows<T> {
+impl<T: Copy + Default + 'static, Mem: MemorySpace> Rows<T, Mem> {
+    pub fn set(&mut self, key: usize, value: T) {
+        self.data.set([self.sites.offset(key) as isize], value);
+    }
+
+    pub fn scratch(&self) -> Result<Self> {
+        self.sites.allocate(1)
+    }
+
+    #[cfg(test)]
     pub fn all(data: Vec<T>) -> Self {
-        Self {
-            sites: Sites::all(data.len()),
-            data,
-        }
+        let rows = Sites::all(data.len()).allocate(1).unwrap();
+        rows.data.upload(&data).unwrap();
+        rows
     }
-    pub fn local_rows(&mut self) -> &mut [T] {
-        &mut self.data
-    }
-    pub fn resident(&self) -> &[T] {
-        assert!(self.sites.local.is_none());
-        &self.data
-    }
+
     pub fn contains(&self, ii: usize) -> bool {
         self.sites
             .local
             .as_ref()
-            .is_none_or(|local| local.offsets.contains_key(&ii))
+            .map_or(ii < self.sites.stride, |local| {
+                local.offsets.contains_key(&ii)
+            })
     }
-    pub fn keys(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..self.data.len()).map(|ii| self.sites.key(ii))
+
+    pub fn keys(&self) -> impl Iterator<Item = usize> + use<T, Mem> {
+        let sites = self.sites.clone();
+        (0..self.data.domain().volume()).map(move |ii| sites.key(ii))
     }
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = (usize, &mut T)> {
-        self.data
-            .iter_mut()
-            .enumerate()
-            .map(|(ii, v)| (self.sites.key(ii), v))
-    }
-    pub fn map(&self, f: impl Fn(usize, &T) -> T) -> Self {
-        Self {
-            sites: self.sites.clone(),
-            data: self
-                .keys()
-                .zip(&self.data)
-                .map(|(ii, v)| f(ii, v))
-                .collect(),
+
+    pub fn copy_from(&mut self, source: &Self) {
+        assert_eq!(self.data.domain().volume(), source.data.domain().volume());
+        for ii in self.keys() {
+            self.set(ii, source[ii]);
         }
     }
-    pub fn fill(&mut self, x: T)
-    where
-        T: Clone,
-    {
-        self.data.fill(x);
+
+    pub fn fill(&mut self, value: T) {
+        for ii in self.keys() {
+            self.set(ii, value);
+        }
     }
 }
-impl<T> Index<usize> for Rows<T> {
+
+impl<T: Copy + Default + 'static, Mem: MemorySpace> Index<usize> for Rows<T, Mem> {
     type Output = T;
     fn index(&self, ii: usize) -> &T {
-        &self.data[self.sites.offset(ii)]
-    }
-}
-impl<T> IndexMut<usize> for Rows<T> {
-    fn index_mut(&mut self, ii: usize) -> &mut T {
-        &mut self.data[self.sites.offset(ii)]
+        self.data.at([self.sites.offset(ii) as isize])
     }
 }

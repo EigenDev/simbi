@@ -231,3 +231,149 @@ fn point_operators_and_both_sweeps_run_on_device() {
     exercise_operators::<symbi_xpu::DeviceMemory>();
     assert!(symbi_exec::engine::gpu_launch_count() >= first + 8);
 }
+
+// powers of two keep the face work and flux sums exact in both
+// precisions. the final increment lies below one ulp of its entry.
+fn check_stage_work<Mem: symbi_xpu::MemorySpace>() {
+    let packets = Packets::<Mem>::new(LANES + 7).unwrap();
+    let mut output = Vec::new();
+    packets.apply(
+        SampleKernel::History,
+        &mut output,
+        0..LANES + 7,
+        |_, ii| std::array::from_fn::<_, 26, _>(|jj| (ii + jj) as f64),
+        |out, ii, row: [f64; 13]| {
+            assert_eq!(ii, out.len());
+            out.push(row);
+        },
+    );
+    assert_eq!(output.len(), LANES + 7);
+    for (ii, row) in output.iter().enumerate() {
+        for (jj, &value) in row.iter().enumerate() {
+            assert_eq!(value, (2 * (ii + jj) + 13) as f64 * 0.25);
+        }
+    }
+    let mut edge = 0.;
+    packets.apply(
+        SampleKernel::EdgeTransfer,
+        &mut edge,
+        0..1,
+        |_, _| [2., 0.25],
+        |out, _, [value]| *out = value,
+    );
+    assert_eq!(edge, 2.75);
+    let mut flux = [[0.; 7]; 2];
+    packets.apply(
+        SampleKernel::FaceTransfer,
+        &mut flux,
+        0..2,
+        |_, dd| {
+            let mut row = [0.; 17];
+            row[..6].fill(2.);
+            row[6..12].fill(1.);
+            row[12..].copy_from_slice(&[edge, 1.25, 0.5, 0.25, [-0.5, 0.5][dd]]);
+            row
+        },
+        |out, dd, row| out[dd] = row,
+    );
+    for face in flux {
+        assert_eq!(face[..6], [2.; 6]);
+    }
+    assert_eq!([flux[0][6], flux[1][6]], [2.625, 1.625]);
+    let mut partial = [0.; 6];
+    packets.apply(
+        SampleKernel::Divergence,
+        &mut partial,
+        0..1,
+        |_, _| {
+            let mut row = [0.; 25];
+            for (kk, group) in row[..24].chunks_mut(6).enumerate() {
+                group.fill([4., 2., 1., 0.][kk]);
+            }
+            row[24] = 0.25;
+            row
+        },
+        |out, _, row| *out = row,
+    );
+    assert_eq!(partial, [0.75; 6]);
+    let mut gas = [0.; 6];
+    packets.apply(
+        SampleKernel::ForecastGas,
+        &mut gas,
+        0..1,
+        |_, _| {
+            let mut row = [0.; 31];
+            for (kk, group) in row[..30].chunks_mut(6).enumerate() {
+                group.fill([4., 2., 1., 0., 10.][kk]);
+            }
+            row[30] = 0.25;
+            row
+        },
+        |out, _, row| *out = row,
+    );
+    assert_eq!(gas, [10.75; 6]);
+    let mut field = [0.; 2];
+    packets.apply(
+        SampleKernel::ForecastFace,
+        &mut field,
+        0..2,
+        |_, dd| [[3., 1., 0.25, 5.], [1., 3., 0.25, 5.]][dd],
+        |out, dd, [value]| out[dd] = value,
+    );
+    assert_eq!(field, [5.5, 4.5]);
+    let mut result = [0.; 12];
+    packets.apply(
+        SampleKernel::Accumulate,
+        &mut result,
+        0..1,
+        |_, _| {
+            let mut row = [0.; 44];
+            row[..6].fill(1.);
+            row[18..24].fill(0.5);
+            row[24..30].copy_from_slice(&partial);
+            row[30..36].fill(0.125);
+            row[36..42].copy_from_slice(&[0., 1., 2., 4., 8., 9007199254740992.]);
+            row[42] = 0.5;
+            row[43] = 0.5;
+            row
+        },
+        |out, _, row| *out = row,
+    );
+    assert_eq!(
+        result[..6],
+        [0.375, 1.375, 2.375, 4.375, 8.375, 9007199254740992.]
+    );
+    assert_eq!(result[6..], [0., 0., 0., 0., 0., -0.375]);
+
+    let mut narrow = Packet::<f32, Mem>::new().unwrap();
+    let binding = Binding::new(SampleKernel::Accumulate);
+    for (ii, field) in narrow.columns[..44].iter().enumerate() {
+        field.set(
+            [0],
+            match ii {
+                24..30 => 1.0,
+                36..=41 => 16777216.0,
+                43 => 0.5,
+                _ => 0.0,
+            },
+        );
+    }
+    narrow.launch(&binding, 1, 0.0);
+    for kk in 0..6 {
+        assert_eq!(*narrow.columns[44 + kk].at([0]), 16777216.0);
+        assert_eq!(*narrow.columns[50 + kk].at([0]), -0.5);
+    }
+}
+
+#[test]
+fn stage_history_flux_work_and_compensation_are_consistent() {
+    check_stage_work::<HostMemory>();
+}
+
+#[cfg(any(feature = "cuda", feature = "hip"))]
+#[test]
+fn stage_history_flux_work_and_compensation_run_on_device() {
+    let before = symbi_exec::engine::gpu_launch_count();
+    check_stage_work::<symbi_xpu::DeviceMemory>();
+    assert!(symbi_exec::engine::gpu_launch_count() >= before + 9);
+}

@@ -141,7 +141,7 @@ impl<'a, L: Link> CoupledWorker<'a, L> {
             for (ll, values) in levels.into_iter().enumerate() {
                 let w = &mut plan.stages.work[ll];
                 for (c, row) in cells(h, ll).zip(values.chunks_exact(6)) {
-                    w.carry[w.mesh.index(c)] = row.try_into().unwrap();
+                    w.carry.set(w.mesh.index(c), row.try_into().unwrap());
                 }
             }
         }

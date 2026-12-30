@@ -20,7 +20,7 @@ pub(super) struct Mesh {
 }
 
 impl Mesh {
-    pub fn new(s: &Store, embedded: bool) -> Self {
+    pub fn new<Mem: symbi_xpu::MemorySpace>(s: &Store<Mem>, embedded: bool) -> Self {
         Self::from_domain(&s.geom.interior, embedded)
     }
     pub(super) fn from_domain(domain: &symbi_algebra::Domain<2>, embedded: bool) -> Self {

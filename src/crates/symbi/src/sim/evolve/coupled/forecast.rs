@@ -110,15 +110,19 @@ impl Patch<'_> {
                     buf.set(mesh.cell(ii), values);
                 }
             }
-            let mut points = work[ll - self.base].nodes[0].map(|ii, _| {
-                let r = row(ii);
-                Point {
-                    q: std::array::from_fn(|kk| r[kk]),
-                    b: [r[8], r[9]],
-                    ..Default::default()
-                }
-            });
-            projection.speeds(points.local_rows());
+            let mut points = work[ll - self.base].nodes[0].scratch()?;
+            for ii in points.keys() {
+                let values = row(ii);
+                points.set(
+                    ii,
+                    Point {
+                        q: std::array::from_fn(|kk| values[kk]),
+                        b: [values[8], values[9]],
+                        ..Default::default()
+                    },
+                );
+            }
+            projection.node_speeds(&mut points);
             projected.push(points);
         }
         Ok(Some(projected))
@@ -163,7 +167,9 @@ impl Patch<'_> {
             };
             let scale = self.dt / self.buffers[self.base + ii].layout.dx;
             let solves = Solves::on(&self.buffers[self.base + ii].layout, team, &w.packets);
+            let mut midpoint = w.nodes[0].scratch()?;
             let Some(h) = history::trial(
+                &mut midpoint,
                 &w.nodes[0],
                 end(ii),
                 w.mesh,

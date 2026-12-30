@@ -17,8 +17,14 @@ use super::{
     storage::{Rows, Sites},
     tiles::Layout,
 };
+use symbi_discretize::gv::sampled::SampleKernel;
 
-fn stored(s: &Store, c: [isize; 2], ii: usize, mesh: Mesh) -> Staggered {
+fn stored<Mem: symbi_xpu::MemorySpace>(
+    s: &Store<Mem>,
+    c: [isize; 2],
+    ii: usize,
+    mesh: Mesh,
+) -> Staggered {
     let u = &s.fields.cons;
     let m = s.fields.mhd.as_ref().unwrap();
     // gas is cell-centered. each staggered component owns one
@@ -43,7 +49,12 @@ fn stored(s: &Store, c: [isize; 2], ii: usize, mesh: Mesh) -> Staggered {
         q[7],
     ]
 }
-fn input(s: &Store, c: [isize; 2], ii: usize, mesh: Mesh) -> Point {
+fn input<Mem: symbi_xpu::MemorySpace>(
+    s: &Store<Mem>,
+    c: [isize; 2],
+    ii: usize,
+    mesh: Mesh,
+) -> Point {
     let p = &s.fields.prim;
     let m = s.fields.mhd.as_ref().unwrap();
     let q = [
@@ -67,7 +78,11 @@ fn input(s: &Store, c: [isize; 2], ii: usize, mesh: Mesh) -> Point {
     Point { q, b, w }
 }
 
-pub(super) fn flux(s: &Store, dd: usize, c: [isize; 2]) -> Conserved {
+pub(super) fn flux<Mem: symbi_xpu::MemorySpace>(
+    s: &Store<Mem>,
+    dd: usize,
+    c: [isize; 2],
+) -> Conserved {
     let f = &s.fields.flux[dd];
     [
         *f.den.at(c),
@@ -79,7 +94,12 @@ pub(super) fn flux(s: &Store, dd: usize, c: [isize; 2]) -> Conserved {
     ]
 }
 
-pub(super) fn set_flux(s: &Store, dd: usize, c: [isize; 2], v: Conserved) {
+pub(super) fn set_flux<Mem: symbi_xpu::MemorySpace>(
+    s: &Store<Mem>,
+    dd: usize,
+    c: [isize; 2],
+    v: Conserved,
+) {
     let f = &s.fields.flux[dd];
     f.den.set(c, v[0]);
     f.nrg_field().unwrap().set(c, v[1]);
@@ -92,7 +112,13 @@ pub(super) fn set_flux(s: &Store, dd: usize, c: [isize; 2], v: Conserved) {
 // one canonical sample contains the entry, the recovered node, the
 // corner EMF and both six-component face transfers in axis order.
 type Sample = [f64; 35];
-fn sample(s: &Store, c: [isize; 2], ii: usize, mesh: Mesh, entry: bool) -> Sample {
+fn sample<Mem: symbi_xpu::MemorySpace>(
+    s: &Store<Mem>,
+    c: [isize; 2],
+    ii: usize,
+    mesh: Mesh,
+    entry: bool,
+) -> Sample {
     let mut row = [0.; 35];
     if entry {
         row[..8].copy_from_slice(&stored(s, c, ii, mesh));
@@ -112,56 +138,70 @@ fn sample(s: &Store, c: [isize; 2], ii: usize, mesh: Mesh, entry: bool) -> Sampl
     row
 }
 
-fn induction(s: &Store, c: [isize; 2], dd: usize) -> [f64; 2] {
+fn induction<Mem: symbi_xpu::MemorySpace>(s: &Store<Mem>, c: [isize; 2], dd: usize) -> [f64; 2] {
     let m = s.fields.mhd.as_ref().unwrap();
     let p = m.poynting.as_ref().unwrap();
     [*m.bflux[dd][1 - dd].at(c), *p.face_mag[dd][1 - dd].at(c)]
 }
 
-pub(super) struct Workspace {
+pub(super) struct Workspace<Mem: symbi_xpu::MemorySpace = symbi_xpu::HostMemory> {
     pub(super) mesh: Mesh,
-    pub(super) start: Rows<Staggered>,
-    pub(super) packets: super::packets::Packets,
-    pub(super) projection: super::projection::Projection,
-    pub(super) nodes: [Nodes; 2],
-    pub(super) faces: Rows<Conserved>,
-    pub(super) edges: Rows<f64>,
-    intercept: Rows<f64>,
-    pub(super) carry: Rows<Conserved>,
-    entry_carry: Rows<Conserved>,
-    pending: Rows<Conserved>,
+    pub(super) start: Rows<Staggered, Mem>,
+    pub(super) packets: super::packets::Packets<Mem>,
+    pub(super) projection: super::projection::Projection<f64, Mem>,
+    forecast: Option<super::history::Forecast<Mem>>,
+    pub(super) nodes: [Nodes<Mem>; 2],
+    pub(super) faces: Rows<Conserved, Mem>,
+    pub(super) edges: Rows<f64, Mem>,
+    intercept: Rows<f64, Mem>,
+    pub(super) carry: Rows<Conserved, Mem>,
+    entry_carry: Rows<Conserved, Mem>,
+    pending: Rows<Conserved, Mem>,
     pub(super) corrected: bool,
     pub(super) predicted: bool,
     pub(super) counts: PredictionCounts,
 }
 
-impl Workspace {
+impl<Mem: symbi_xpu::MemorySpace> Workspace<Mem> {
     pub(super) fn new(mesh: Mesh) -> symbi_xpu::Result<Self> {
-        Self::bind(mesh, Sites::all(mesh.size))
+        let sites = Sites::all(mesh.size);
+        let forecast = super::history::Forecast::new(&sites)?;
+        Self::bind(mesh, sites, Some(forecast))
     }
+}
+
+impl Workspace {
     pub(super) fn on(layout: &Layout) -> symbi_xpu::Result<Self> {
-        Self::bind(layout.mesh, Sites::on(layout))
+        Self::bind(layout.mesh, Sites::on(layout), None)
     }
-    fn bind(mesh: Mesh, sites: Sites) -> symbi_xpu::Result<Self> {
+}
+
+impl<Mem: symbi_xpu::MemorySpace> Workspace<Mem> {
+    fn bind(
+        mesh: Mesh,
+        sites: Sites,
+        forecast: Option<super::history::Forecast<Mem>>,
+    ) -> symbi_xpu::Result<Self> {
         Ok(Self {
             packets: super::packets::Packets::new(sites.count())?,
             projection: super::projection::Projection::new(sites.count())?,
             mesh,
-            start: sites.allocate(1),
-            nodes: std::array::from_fn(|_| sites.allocate(1)),
-            faces: sites.allocate(2),
-            edges: sites.allocate(1),
-            intercept: sites.allocate(2),
-            entry_carry: sites.allocate(0),
-            carry: sites.allocate(1),
-            pending: sites.allocate(1),
+            start: sites.allocate(1)?,
+            forecast,
+            nodes: [sites.allocate(1)?, sites.allocate(1)?],
+            faces: sites.allocate(2)?,
+            edges: sites.allocate(1)?,
+            intercept: sites.allocate(2)?,
+            entry_carry: sites.allocate(1)?,
+            carry: sites.allocate(1)?,
+            pending: sites.allocate(1)?,
             corrected: false,
             predicted: false,
             counts: PredictionCounts::default(),
         })
     }
 
-    pub(super) fn transfer(&mut self, s: &Store, args: StageArgs) -> bool {
+    pub(super) fn transfer(&mut self, s: &Store<Mem>, args: StageArgs) -> bool {
         let mesh = self.mesh;
         if args.stage < 2 {
             self.capture(args, s.geom.dx[0], |c| (s, c));
@@ -174,11 +214,12 @@ impl Workspace {
         let Some(mean) = predict(
             a,
             b,
-            self.start.resident(),
+            &self.start,
             mesh,
             args.dt / s.geom.dx[0],
             &self.projection,
             &self.packets,
+            self.forecast.as_mut().expect("single-grid forecast"),
         ) else {
             return false;
         };
@@ -193,7 +234,7 @@ impl Workspace {
         &mut self,
         args: StageArgs,
         dx: f64,
-        at: impl Fn([isize; 2]) -> (&'a Store, [isize; 2]),
+        at: impl Fn([isize; 2]) -> (&'a Store<Mem>, [isize; 2]),
     ) {
         let mesh = self.mesh;
         self.read_samples(
@@ -206,7 +247,9 @@ impl Workspace {
             }),
         );
     }
+}
 
+impl Workspace {
     pub(super) fn collect(
         &mut self,
         args: StageArgs,
@@ -226,7 +269,9 @@ impl Workspace {
         self.read_samples(args, map.dx, Some(map), rows);
         Ok(())
     }
+}
 
+impl<Mem: symbi_xpu::MemorySpace> Workspace<Mem> {
     fn read_samples(
         &mut self,
         args: StageArgs,
@@ -243,46 +288,76 @@ impl Workspace {
         }
         debug_assert!(args.stage < 2);
         let points = &mut self.nodes[args.stage];
-        let join = |x: f64, y: f64| if args.stage == 0 { y } else { 0.25 * (x + y) };
-        for (ii, row) in rows {
+        let start = &mut self.start;
+        let mut state = (&mut self.edges, &mut self.faces);
+        let samples = rows.into_iter().map(|(ii, row)| {
             if args.stage == 0 {
-                self.start[ii] = row[..8].try_into().unwrap();
+                start.set(ii, row[..8].try_into().unwrap());
             }
-            points[ii] = Point {
-                q: row[8..16].try_into().unwrap(),
-                b: [row[16], row[17]],
-                w: [[row[18], row[19]], [row[20], row[21]]],
-            };
-            if mesh.corner(ii) {
-                self.edges[ii] = join(self.edges[ii], row[22]);
-            }
-            for dd in 0..2 {
-                let id = ii + dd * mesh.size;
-                if mesh.face(id, false) {
-                    let f = &mut self.faces[id];
-                    *f = std::array::from_fn(|kk| join(f[kk], row[23 + 6 * dd + kk]));
+            points.set(
+                ii,
+                Point {
+                    q: row[8..16].try_into().unwrap(),
+                    b: [row[16], row[17]],
+                    w: [[row[18], row[19]], [row[20], row[21]]],
+                },
+            );
+            (ii, <[f64; 13]>::try_from(&row[22..]).unwrap())
+        });
+        type History<'a, M> = (&'a mut Rows<f64, M>, &'a mut Rows<Conserved, M>);
+        let publish =
+            |state: &mut History<'_, Mem>, (ii, _): (usize, [f64; 13]), row: [f64; 13]| {
+                if mesh.corner(ii) {
+                    state.0.set(ii, row[0]);
                 }
-            }
-        }
-        // retain the first two conservative increments before the
-        // forecast replaces the face scratch in the last stage.
+                for dd in 0..2 {
+                    let id = ii + dd * mesh.size;
+                    if mesh.face(id, false) {
+                        state
+                            .1
+                            .set(id, std::array::from_fn(|kk| row[1 + 6 * dd + kk]));
+                    }
+                }
+            };
         if args.stage == 0 {
+            for sample in samples {
+                publish(&mut state, sample, sample.1);
+            }
             return;
         }
+        self.packets.apply(
+            SampleKernel::History,
+            &mut state,
+            samples,
+            |history, (ii, current)| {
+                let mut row = [0.; 26];
+                row[0] = history.0[ii];
+                for dd in 0..2 {
+                    row[1 + 6 * dd..7 + 6 * dd].copy_from_slice(&history.1[ii + dd * mesh.size]);
+                }
+                row[13..].copy_from_slice(&current);
+                row
+            },
+            publish,
+        );
+
         let scale = args.dt / dx;
-        for (ii, du) in self.pending.iter_mut() {
-            if !mesh.interior(ii) || map.is_some_and(|m| !m.owns(ii)) {
-                continue;
-            }
-            *du = std::array::from_fn(|kk| {
-                let difference = |dd: usize| {
-                    let base = dd * mesh.size;
-                    self.faces[base + ii][kk] - self.faces[base + mesh.above(ii, dd)][kk]
-                };
-                scale * difference(0) + scale * difference(1)
-            });
-        }
-        return;
+        let sites = self
+            .pending
+            .keys()
+            .filter(|&ii| mesh.interior(ii) && map.is_none_or(|m| m.owns(ii)));
+        self.packets.apply(
+            SampleKernel::Divergence,
+            &mut self.pending,
+            sites,
+            |_, ii| {
+                let mut row = [0.; 25];
+                gather_faces(|face| self.faces[face], mesh, ii, &mut row);
+                row[24] = scale;
+                row
+            },
+            |pending, ii, value: Conserved| pending.set(ii, value),
+        );
     }
 
     // with RK3 weights (1,1,4)/6 the last sample is 3/2 times the
@@ -290,7 +365,7 @@ impl Workspace {
     // every slot before publishing any change to the stage fields.
     pub(super) fn prepare<'a>(
         &mut self,
-        at: impl Fn([isize; 2]) -> (&'a Store, [isize; 2]),
+        at: impl Fn([isize; 2]) -> (&'a Store<Mem>, [isize; 2]),
         mean: View<'_>,
     ) -> bool {
         let mesh = self.mesh;
@@ -299,7 +374,9 @@ impl Workspace {
             induction(s, c, dd)
         })
     }
+}
 
+impl Workspace {
     pub(super) fn resolve(
         &mut self,
         map: &Layout,
@@ -322,7 +399,9 @@ impl Workspace {
         let rows: std::collections::HashMap<_, _> = rows.into_iter().collect();
         Ok(self.correct(mean, Some(map), |ii, dd| rows[&(ii + dd * mesh.size)]))
     }
+}
 
+impl<Mem: symbi_xpu::MemorySpace> Workspace<Mem> {
     fn correct(
         &mut self,
         mean: View<'_>,
@@ -331,41 +410,58 @@ impl Workspace {
     ) -> bool {
         let mesh = self.mesh;
 
-        for (ii, edge) in self.edges.iter_mut() {
-            if !mesh.corner(ii) || map.is_some_and(|m| !m.routes.corners.contains(&ii)) {
-                continue;
-            }
-            let e = mean.edge(ii);
-            *edge = 1.5 * e[0] - *edge;
-            if !edge.is_finite() {
-                return false;
-            }
+        let corners = self
+            .edges
+            .keys()
+            .filter(|&ii| mesh.corner(ii) && map.is_none_or(|m| m.routes.corners.contains(&ii)));
+        let mut finite = true;
+        self.packets.apply(
+            SampleKernel::EdgeTransfer,
+            &mut self.edges,
+            corners,
+            |edges, ii| [mean.edge(ii)[0], edges[ii]],
+            |edges, ii, [value]| {
+                finite &= value.is_finite();
+                edges.set(ii, value);
+            },
+        );
+        if !finite {
+            return false;
         }
-        for (ii, f) in self.faces.iter_mut() {
-            if !mesh.face(ii, false) || map.is_some_and(|m| !m.touches(ii)) {
-                continue;
-            }
-            let dd = ii / mesh.size;
-            let jj = ii % mesh.size;
-            let [flux, resolved] = read(jj, dd);
-            let avg = mean.flux(ii);
-            *f = std::array::from_fn(|kk| 1.5 * avg[kk] - f[kk]);
-            // the intercept includes the covariance of EMF and resolved
-            // field. a replacement corner changes the energy by its change
-            // in mean EMF times the standing face's resolved field.
-            let emf = 0.5 * (self.edges[jj] + self.edges[mesh.above(jj, 1 - dd)]);
-            let oriented = if dd == 0 { -emf } else { emf };
-            let change = (oriented - flux) * resolved;
-            self.intercept[ii] = f[1] - change;
-            f[1] = self.intercept[ii] + change;
-            if !f.iter().all(|x| x.is_finite()) {
-                return false;
-            }
-        }
-        true
+        let faces = self
+            .faces
+            .keys()
+            .filter(|&ii| mesh.face(ii, false) && map.is_none_or(|m| m.touches(ii)));
+        self.packets.apply(
+            SampleKernel::FaceTransfer,
+            &mut self.faces,
+            faces,
+            |history, ii| {
+                let dd = ii / mesh.size;
+                let jj = ii % mesh.size;
+                let [flux, resolved] = read(jj, dd);
+                let mut row = [0.; 17];
+                row[..6].copy_from_slice(&mean.flux(ii));
+                row[6..12].copy_from_slice(&history[ii]);
+                row[12..].copy_from_slice(&[
+                    self.edges[jj],
+                    self.edges[mesh.above(jj, 1 - dd)],
+                    flux,
+                    resolved,
+                    if dd == 0 { -0.5 } else { 0.5 },
+                ]);
+                row
+            },
+            |history, ii, row: [f64; 7]| {
+                finite &= row.iter().all(|value| value.is_finite());
+                self.intercept.set(ii, row[6]);
+                history.set(ii, row[..6].try_into().unwrap());
+            },
+        );
+        finite
     }
 
-    pub(super) fn install(&self, s: &Store, offset: [isize; 2]) {
+    pub(super) fn install(&self, s: &Store<Mem>, offset: [isize; 2]) {
         let mesh = self.mesh;
         let m = s.fields.mhd.as_ref().unwrap();
         let p = m.poynting.as_ref().unwrap();
@@ -386,7 +482,7 @@ impl Workspace {
 
     // compensate the addition to the step entry. a rejected attempt
     // overwrites scratch only. the face curl remains owned by CT.
-    pub(super) fn accumulate(&mut self, s: &Store, args: StageArgs, offset: [isize; 2]) {
+    pub(super) fn accumulate(&mut self, s: &Store<Mem>, args: StageArgs, offset: [isize; 2]) {
         let mesh = self.mesh;
         let m = s.fields.mhd.as_ref().unwrap();
         let u = &s.fields.cons;
@@ -399,29 +495,38 @@ impl Workspace {
             &m.bcell[2],
         ];
         let scale = args.dt / s.geom.dx[0];
-        for c in s.geom.interior.iter() {
-            let ii = mesh.index(std::array::from_fn(|dd| c[dd] + offset[dd]));
-            for (kk, field) in fields.iter().enumerate() {
-                let mut value = self.pending[ii][kk];
-                for dd in 0..2 {
-                    let base = dd * mesh.size;
-                    value += scale
-                        * (self.faces[base + ii][kk] - self.faces[base + mesh.above(ii, dd)][kk]);
+        let cells = s.geom.interior.iter().map(|cell| {
+            let ii = mesh.index(std::array::from_fn(|dd| cell[dd] + offset[dd]));
+            (cell, ii)
+        });
+        self.packets.apply(
+            SampleKernel::Accumulate,
+            &mut self.pending,
+            cells,
+            |pending, (_, ii)| {
+                let mut row = [0.; 44];
+                gather_faces(|face| self.faces[face], mesh, ii, &mut row);
+                row[24..30].copy_from_slice(&pending[ii]);
+                row[30..36].copy_from_slice(&self.carry[ii]);
+                row[36..42].copy_from_slice(&self.start[ii][..6]);
+                row[42] = scale;
+                row[43] = args.ac;
+                row
+            },
+            |pending, (cell, ii), result: [f64; 12]| {
+                for (field, value) in fields.iter().zip(result) {
+                    field.set(cell, value);
                 }
-                let y = args.ac * value - self.carry[ii][kk];
-                let start = self.start[ii][kk];
-                let total = start + y;
-                self.pending[ii][kk] = (total - start) - y;
-                field.set(c, total);
-            }
-        }
+                pending.set(ii, result[6..].try_into().unwrap());
+            },
+        );
     }
 
     pub(super) fn save_carry(&mut self) {
-        self.entry_carry.clone_from(&self.carry);
+        self.entry_carry.copy_from(&self.carry);
     }
     pub(super) fn restore_carry(&mut self) {
-        self.carry.clone_from(&self.entry_carry);
+        self.carry.copy_from(&self.entry_carry);
     }
     pub(super) fn advance_carry(&mut self) {
         std::mem::swap(&mut self.pending, &mut self.carry);
@@ -439,5 +544,20 @@ impl Workspace {
                 self.counts.ordinary += 1;
             }
         }
+    }
+}
+
+// the low face of the next cell owns the high transfer at a periodic cut.
+pub(super) fn gather_faces(
+    flux: impl Fn(usize) -> Conserved,
+    mesh: Mesh,
+    ii: usize,
+    row: &mut [f64],
+) {
+    for dd in 0..2 {
+        let base = dd * mesh.size;
+        let offset = 12 * dd;
+        row[offset..offset + 6].copy_from_slice(&flux(base + ii));
+        row[offset + 6..offset + 12].copy_from_slice(&flux(base + mesh.above(ii, dd)));
     }
 }

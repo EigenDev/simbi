@@ -14,6 +14,7 @@ use super::mesh::Mesh;
 use super::panels::{Time, Trace};
 #[cfg(test)]
 use symbi_discretize::constrained_transport::{continuous_contact_emf, lab_density};
+use symbi_discretize::gv::sampled::SampleKernel;
 
 // one circulation and four oriented contributions to face work. integrate
 // the product before averaging so the field and EMF can evolve together.
@@ -136,6 +137,19 @@ pub(super) trait Transfers: Copy {
     fn mesh(self) -> Mesh;
     fn emf(self, ii: usize) -> f64;
     fn flux(self, face: usize) -> Conserved;
+    fn gas_row(self, ii: usize, entry: Staggered, scale: f64) -> [f64; 31] {
+        let mut row = [0.; 31];
+        super::transfer::gather_faces(|face| self.flux(face), self.mesh(), ii, &mut row);
+        row[24..30].copy_from_slice(&entry[..6]);
+        row[30] = scale;
+        row
+    }
+    fn face_row(self, ii: usize, dd: usize, entry: Staggered, scale: f64) -> [f64; 4] {
+        let lo = self.emf(ii);
+        let hi = self.emf(self.mesh().above(ii, 1 - dd));
+        let [left, right] = if dd == 0 { [lo, hi] } else { [hi, lo] };
+        [left, right, scale, entry[6 + dd]]
+    }
     fn magnetic(self, ii: usize, dd: usize, scale: f64) -> f64 {
         scale * curl(dd, self.emf(ii), self.emf(self.mesh().above(ii, 1 - dd)))
     }
@@ -177,52 +191,85 @@ impl Transfers for &super::Workspace {
     }
 }
 
-fn points(
-    grid: View<'_>,
-    start: &[Staggered],
-    scale: f64,
-    projection: &super::projection::Projection,
-) -> Option<Nodes> {
-    let mesh = grid.own.mesh;
-    let next: Vec<Staggered> = start
-        .iter()
-        .enumerate()
-        .map(|(ii, a)| {
-            let du = grid.inc(ii, scale);
-            std::array::from_fn(|kk| {
-                a[kk]
-                    + if kk < 6 {
-                        du[kk]
-                    } else {
-                        grid.magnetic(ii, kk - 6, scale)
-                    }
-            })
+// on a single grid the same projected nodes and face scratch cover
+// every step. a hierarchy supplies its own level and interface buffers.
+pub(super) struct Forecast<Mem: symbi_xpu::MemorySpace> {
+    mid: Nodes<Mem>,
+    end: Nodes<Mem>,
+    next: super::storage::Rows<Staggered, Mem>,
+}
+
+impl<Mem: symbi_xpu::MemorySpace> Forecast<Mem> {
+    pub fn new(sites: &super::storage::Sites) -> symbi_xpu::Result<Self> {
+        Ok(Self {
+            mid: sites.allocate(1)?,
+            end: sites.allocate(1)?,
+            next: sites.allocate(1)?,
         })
-        .collect();
-    let mut result = vec![Point::default(); next.len()];
+    }
+}
+
+fn points<Mem: symbi_xpu::MemorySpace>(
+    grid: View<'_>,
+    start: &super::storage::Rows<Staggered, Mem>,
+    scale: f64,
+    projection: &super::projection::Projection<f64, Mem>,
+    packets: &super::packets::Packets<Mem>,
+    next: &mut super::storage::Rows<Staggered, Mem>,
+    points: &mut Nodes<Mem>,
+) -> Option<()> {
+    let mesh = grid.own.mesh;
+    packets.apply(
+        SampleKernel::ForecastGas,
+        next,
+        start.keys(),
+        |_, ii| grid.gas_row(ii, start[ii], scale),
+        |rows, ii, gas: Conserved| {
+            let mut row = start[ii];
+            row[..6].copy_from_slice(&gas);
+            rows.set(ii, row);
+        },
+    );
+    packets.apply(
+        SampleKernel::ForecastFace,
+        next,
+        start.keys().flat_map(|ii| [(ii, 0), (ii, 1)]),
+        |_, (ii, dd)| grid.face_row(ii, dd, start[ii], scale),
+        |rows, (ii, dd), [value]| {
+            let mut row = rows[ii];
+            row[6 + dd] = value;
+            rows.set(ii, row);
+        },
+    );
     projection.recover(
-        next.len(),
+        mesh.size,
         |ii| {
-            let r = &next[ii];
-            let b = [0, 1].map(|dd| 0.5 * (r[6 + dd] + next[mesh.above(ii, dd)][6 + dd]));
-            (std::array::from_fn(|kk| r[kk]), b)
+            let row = &next[ii];
+            let field = [0, 1].map(|dd| 0.5 * (row[6 + dd] + next[mesh.above(ii, dd)][6 + dd]));
+            (std::array::from_fn(|kk| row[kk]), field)
         },
         |ii, q| {
-            result[ii].q = q;
-            result[ii].b = [next[ii][6], next[ii][7]];
+            points.set(
+                ii,
+                Point {
+                    q,
+                    b: [next[ii][6], next[ii][7]],
+                    ..Default::default()
+                },
+            );
         },
     )?;
-    projection.speeds(&mut result);
-    Some(Nodes::all(result))
+    projection.node_speeds(points);
+    Some(())
 }
-pub(super) fn build_history(
-    nodes: [&Nodes; 3],
+pub(super) fn build_history<Mem: symbi_xpu::MemorySpace>(
+    nodes: [&Nodes<Mem>; 3],
     mesh: Mesh,
     ghosts: &super::ghost::Ghosts,
     prev: Option<View<'_>>,
     child: Option<Child<'_>>,
     scale: f64,
-    mut solves: Solves,
+    mut solves: Solves<'_, Mem>,
 ) -> symbi_xpu::Result<Option<History>> {
     // an indexed collection preserves lattice order. each solve owns its
     // knots and quadrature. the edge pass reads completed face traces.
@@ -253,16 +300,18 @@ pub(super) fn build_history(
 // the entry and Euler states give an affine trial path in physical time.
 // integrate its shared transfers, recover at half and full time, then use
 // the first history to correct the switch times along the quadratic path.
-pub(super) fn predict(
-    nodes: &Nodes,
-    euler: &Nodes,
-    start: &[Staggered],
+pub(super) fn predict<Mem: symbi_xpu::MemorySpace>(
+    nodes: &Nodes<Mem>,
+    euler: &Nodes<Mem>,
+    start: &super::storage::Rows<Staggered, Mem>,
     mesh: Mesh,
     scale: f64,
-    projection: &super::projection::Projection,
-    packets: &super::packets::Packets,
+    projection: &super::projection::Projection<f64, Mem>,
+    packets: &super::packets::Packets<Mem>,
+    scratch: &mut Forecast<Mem>,
 ) -> Option<History> {
     let first = trial(
+        &mut scratch.mid,
         nodes,
         euler,
         mesh,
@@ -273,10 +322,26 @@ pub(super) fn predict(
     )
     .expect("resident history")?;
     let view = first.view(None);
-    let mid = points(view.at(Time::Mid), start, scale, projection)?;
-    let end = points(view, start, scale, projection)?;
+    points(
+        view.at(Time::Mid),
+        start,
+        scale,
+        projection,
+        packets,
+        &mut scratch.next,
+        &mut scratch.mid,
+    )?;
+    points(
+        view,
+        start,
+        scale,
+        projection,
+        packets,
+        &mut scratch.next,
+        &mut scratch.end,
+    )?;
     build_history(
-        [nodes, &mid, &end],
+        [nodes, &scratch.mid, &scratch.end],
         mesh,
         &Default::default(),
         Some(view),
@@ -286,27 +351,32 @@ pub(super) fn predict(
     )
     .expect("resident history")
 }
-pub(super) fn trial(
-    nodes: &Nodes,
-    euler: &Nodes,
+pub(super) fn trial<Mem: symbi_xpu::MemorySpace>(
+    mid: &mut Nodes<Mem>,
+    nodes: &Nodes<Mem>,
+    euler: &Nodes<Mem>,
     mesh: Mesh,
     scale: f64,
     child: Option<&History>,
     ghosts: &super::ghost::Ghosts,
-    solves: Solves,
+    solves: Solves<'_, Mem>,
 ) -> symbi_xpu::Result<Option<History>> {
-    let mid = nodes.map(|ii, a| {
+    for ii in nodes.keys() {
+        let a = &nodes[ii];
         let b = &euler[ii];
         let pair = |x: Pair, y: Pair| std::array::from_fn(|kk| 0.5 * (x[kk] + y[kk]));
-        Point {
-            q: std::array::from_fn(|kk| 0.5 * (a.q[kk] + b.q[kk])),
-            b: pair(a.b, b.b),
-            w: std::array::from_fn(|dd| pair(a.w[dd], b.w[dd])),
-        }
-    });
+        mid.set(
+            ii,
+            Point {
+                q: std::array::from_fn(|kk| 0.5 * (a.q[kk] + b.q[kk])),
+                b: pair(a.b, b.b),
+                w: std::array::from_fn(|dd| pair(a.w[dd], b.w[dd])),
+            },
+        );
+    }
 
     build_history(
-        [nodes, &mid, euler],
+        [nodes, mid, euler],
         mesh,
         ghosts,
         None,

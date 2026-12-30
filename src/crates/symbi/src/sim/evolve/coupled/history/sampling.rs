@@ -20,8 +20,8 @@ use super::super::{
 use super::{Child, View};
 use symbi_discretize::gv::sampled::{SampleKernel, corner_row, face_row};
 
-pub(super) struct Samples<'a> {
-    pub nodes: [&'a Nodes; 3],
+pub(super) struct Samples<'a, Mem: symbi_xpu::MemorySpace> {
+    pub nodes: [&'a Nodes<Mem>; 3],
     pub mesh: Mesh,
     pub ghosts: &'a Ghosts,
 }
@@ -41,10 +41,10 @@ fn fan(row: &[f64; 18], output: [f64; 8]) -> Fan {
     ]
 }
 
-impl Samples<'_> {
+impl<Mem: symbi_xpu::MemorySpace> Samples<'_, Mem> {
     pub fn faces(
         &self,
-        lane: &mut Lane<'_>,
+        lane: &mut Lane<'_, impl symbi_xpu::MemorySpace>,
         indices: &[usize],
         prev: Option<View<'_>>,
         scale: f64,
@@ -122,7 +122,7 @@ impl Samples<'_> {
 
     pub fn edges(
         &self,
-        lane: &mut Lane<'_>,
+        lane: &mut Lane<'_, impl symbi_xpu::MemorySpace>,
         indices: &[usize],
         faces: &super::Traces<10>,
         child: Option<Child<'_>>,

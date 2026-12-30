@@ -51,8 +51,12 @@ pub(super) struct Stencil {
     normal: f64,
     w: [Pair; 2],
 }
-pub(super) type Nodes = super::storage::Rows<Point>;
-pub(super) fn read(points: &Nodes, ii: usize, mesh: super::mesh::Mesh) -> Stencil {
+pub(super) type Nodes<Mem = symbi_xpu::HostMemory> = super::storage::Rows<Point, Mem>;
+pub(super) fn read(
+    points: &Nodes<impl symbi_xpu::MemorySpace>,
+    ii: usize,
+    mesh: super::mesh::Mesh,
+) -> Stencil {
     let dd = ii / mesh.size;
     let cells = [-2, -1, 0, 1].map(|shift| points[mesh.neighbor(ii, dd, shift)]);
     Stencil {
@@ -139,7 +143,7 @@ impl Path<'_> {
         &self,
         times: impl IntoIterator<Item = f64>,
         dd: usize,
-        lane: &Lane<'_>,
+        lane: &Lane<'_, impl symbi_xpu::MemorySpace>,
     ) -> Vec<Stencil> {
         let mut points = Vec::new();
         let mut slots = Vec::new();
@@ -166,7 +170,11 @@ impl Path<'_> {
         }
         result
     }
-    pub(super) fn partitions(&self, dd: usize, lane: &Lane<'_>) -> Vec<f64> {
+    pub(super) fn partitions(
+        &self,
+        dd: usize,
+        lane: &Lane<'_, impl symbi_xpu::MemorySpace>,
+    ) -> Vec<f64> {
         let mut knots = Vec::new();
         for g in self.1.iter().flatten() {
             g.cuts(&mut knots);
@@ -220,7 +228,7 @@ impl Path<'_> {
         &self,
         dd: usize,
         cuts: &[f64],
-        lane: &mut Lane<'_>,
+        lane: &mut Lane<'_, impl symbi_xpu::MemorySpace>,
         defect: impl Fn(usize, f64) -> Option<[f64; 16]>,
     ) -> Option<Option<Correction>> {
         if cuts.is_empty() {

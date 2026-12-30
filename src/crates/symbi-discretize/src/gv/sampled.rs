@@ -30,15 +30,29 @@ pub enum SampleKernel {
     Corner,
     Reconstruct,
     Tangent,
+    History,
+    EdgeTransfer,
+    FaceTransfer,
+    Divergence,
+    Accumulate,
+    ForecastGas,
+    ForecastFace,
 }
 
 impl SampleKernel {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 12] = [
         Self::FanX,
         Self::FanY,
         Self::Corner,
         Self::Reconstruct,
         Self::Tangent,
+        Self::History,
+        Self::EdgeTransfer,
+        Self::FaceTransfer,
+        Self::Divergence,
+        Self::Accumulate,
+        Self::ForecastGas,
+        Self::ForecastFace,
     ];
 
     pub fn shape(self) -> (usize, usize) {
@@ -47,6 +61,13 @@ impl SampleKernel {
             Self::Corner => (46, 5),
             Self::Reconstruct => (32, 16),
             Self::Tangent => (16, 8),
+            Self::History => (26, 13),
+            Self::EdgeTransfer => (2, 1),
+            Self::FaceTransfer => (17, 7),
+            Self::Divergence => (25, 6),
+            Self::Accumulate => (44, 12),
+            Self::ForecastGas => (31, 6),
+            Self::ForecastFace => (4, 1),
         }
     }
 
@@ -57,6 +78,21 @@ impl SampleKernel {
             Self::Corner => "rmhd_sample_corner",
             Self::Reconstruct => "rmhd_sample_plm",
             Self::Tangent => "rmhd_sample_tangent",
+            Self::History => "rmhd_sample_history",
+            Self::EdgeTransfer => "rmhd_sample_edge_transfer",
+            Self::FaceTransfer => "rmhd_sample_face_transfer",
+            Self::Divergence => "rmhd_sample_divergence",
+            Self::Accumulate => "rmhd_sample_accumulate",
+            Self::ForecastGas => "rmhd_sample_forecast_gas",
+            Self::ForecastFace => "rmhd_sample_forecast_face",
+        }
+    }
+
+    pub fn parameter(self) -> Option<&'static str> {
+        match self {
+            Self::FanX | Self::FanY | Self::Tangent => Some("gamma"),
+            Self::Reconstruct => Some("theta"),
+            _ => None,
         }
     }
 
@@ -70,6 +106,16 @@ impl SampleKernel {
             Self::Corner => writes(circulation(inputs(cx))),
             Self::Reconstruct => writes(reconstruct(cx.scalar("theta"), inputs(cx))),
             Self::Tangent => writes(response(cx.scalar("gamma"), inputs(cx))),
+            Self::History => writes(history(inputs(cx))),
+            Self::EdgeTransfer => writes([last(inputs(cx))]),
+            Self::FaceTransfer => writes(face_transfer(inputs(cx))),
+            Self::Divergence => writes(divergence(inputs(cx))),
+            Self::Accumulate => writes(accumulate(inputs(cx))),
+            Self::ForecastGas => writes(forecast_gas(inputs(cx))),
+            Self::ForecastFace => {
+                let [left, right, scale, entry] = inputs(cx);
+                writes([entry + scale * (left - right)])
+            }
         })
     }
 }
@@ -93,6 +139,62 @@ fn writes<const N: usize>(values: [Gv<'_>; N]) -> Vec<KernelWrite> {
         .enumerate()
         .map(|(ii, value)| KernelWrite::new(format!("sample_out_{ii}"), output(ii), value.node()))
         .collect()
+}
+
+// face channels follow the conserved update order. the first column is
+// the coincident corner circulation. both use the same first two RK weights.
+fn history<Sc: Scalar>(row: [Sc; 26]) -> [Sc; 13] {
+    std::array::from_fn(|kk| Sc::from_f64(0.25) * (row[kk] + row[13 + kk]))
+}
+
+fn last<Sc: Scalar>([mean, history]: [Sc; 2]) -> Sc {
+    Sc::from_f64(1.5) * mean - history
+}
+
+// the intercept carries the covariance of the EMF and resolved field.
+// replacing a corner changes its work with the standing face's field.
+fn face_transfer<Sc: Scalar>(row: [Sc; 17]) -> [Sc; 7] {
+    let emf = row[16] * (row[12] + row[13]);
+    let work = (emf - row[14]) * row[15];
+    let mut flux = [Sc::ZERO; 7];
+    for kk in 0..6 {
+        flux[kk] = last([row[kk], row[6 + kk]]);
+    }
+    flux[6] = flux[1] - work;
+    flux[1] = flux[6] + work;
+    flux
+}
+
+// each axis contributes its incident low and high faces in that order.
+// the running sum fixes the order of roundoff at the final RK stage.
+fn add_faces<Sc: Scalar>(row: &[Sc], kk: usize, scale: Sc, initial: Option<Sc>) -> Sc {
+    let dx = scale * (row[kk] - row[6 + kk]);
+    let dy = scale * (row[12 + kk] - row[18 + kk]);
+    initial.map_or(dx, |value| value + dx) + dy
+}
+
+// the time integral reaches the requested node before it is added to
+// the entry state. each face already includes the integrated corner work.
+fn forecast_gas<Sc: Scalar>(row: [Sc; 31]) -> [Sc; 6] {
+    std::array::from_fn(|kk| row[24 + kk] + add_faces(&row, kk, row[30], Some(Sc::ZERO)))
+}
+
+fn divergence<Sc: Scalar>(row: [Sc; 25]) -> [Sc; 6] {
+    std::array::from_fn(|kk| add_faces(&row, kk, row[24], None))
+}
+
+// the increment, rounding carry and step entry are stored in separate
+// planes. the pending residual becomes the next carry on acceptance.
+fn accumulate<Sc: Scalar>(row: [Sc; 44]) -> [Sc; 12] {
+    let mut result = [Sc::ZERO; 12];
+    for kk in 0..6 {
+        let value = add_faces(&row, kk, row[42], Some(row[24 + kk]));
+        let delta = row[43] * value - row[30 + kk];
+        let start = row[36 + kk];
+        result[kk] = start + delta;
+        result[6 + kk] = (result[kk] - start) - delta;
+    }
+    result
 }
 
 /// two physical states in density, pressure, velocity, magnetic order,

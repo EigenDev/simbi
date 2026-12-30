@@ -185,18 +185,34 @@ impl Buffer {
     }
 
     pub fn advance(&self, w: &Workspace, view: impl Transfers, scale: f64) {
-        for b in &self.blocks {
-            for c in b.cells.iter() {
-                let ii = w.mesh.index(c);
-                for (kk, delta) in view.inc(ii, scale).into_iter().enumerate() {
-                    b.fields[kk].set(c, w.start[ii][kk] + delta);
-                }
-            }
+        use symbi_discretize::gv::sampled::SampleKernel;
+        for block in &self.blocks {
+            w.packets.apply(
+                SampleKernel::ForecastGas,
+                &mut (),
+                block.cells.iter(),
+                |_, cell| {
+                    let ii = w.mesh.index(cell);
+                    view.gas_row(ii, w.start[ii], scale)
+                },
+                |_, cell, gas: [f64; 6]| {
+                    for (field, value) in block.fields.iter().zip(gas) {
+                        field.set(cell, value);
+                    }
+                },
+            );
             for dd in 0..2 {
-                for c in b.cells.extend(dd, 0, 1).iter() {
-                    let ii = w.mesh.index(c);
-                    b.faces[dd].set(c, w.start[ii][6 + dd] + view.magnetic(ii, dd, scale));
-                }
+                let faces = block.cells.extend(dd, 0, 1);
+                w.packets.apply(
+                    SampleKernel::ForecastFace,
+                    &mut (),
+                    faces.iter(),
+                    |_, cell| {
+                        let ii = w.mesh.index(cell);
+                        view.face_row(ii, dd, w.start[ii], scale)
+                    },
+                    |_, cell, [value]| block.faces[dd].set(cell, value),
+                );
             }
         }
     }

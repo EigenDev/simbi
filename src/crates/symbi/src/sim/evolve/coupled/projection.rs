@@ -146,6 +146,26 @@ impl<Mem: symbi_xpu::MemorySpace> Projection<f64, Mem> {
         Some(())
     }
 
+    /// work in bounded groups in worker-local order, including imported neighbors.
+    pub fn node_speeds(&self, rows: &mut super::fan::Nodes<Mem>) {
+        let mut keys = rows.keys();
+        let mut block = Vec::with_capacity(self.layout.volume());
+        let mut points = Vec::with_capacity(self.layout.volume());
+        loop {
+            block.clear();
+            points.clear();
+            block.extend(keys.by_ref().take(self.layout.volume()));
+            if block.is_empty() {
+                return;
+            }
+            points.extend(block.iter().map(|&ii| rows[ii]));
+            self.speeds(&mut points);
+            for (&ii, &point) in block.iter().zip(&points) {
+                rows.set(ii, point);
+            }
+        }
+    }
+
     /// the quartic uses the prolonged primitive at the sampled clock.
     /// inactive corners carry NaN characteristics to the fan guard.
     pub fn speeds(&self, points: &mut [Point]) {

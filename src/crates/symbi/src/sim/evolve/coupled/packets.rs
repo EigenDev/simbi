@@ -18,11 +18,11 @@ use symbi_exec::{layout::expect_manifest, policy::dispatch_fields};
 use symbi_grid::Field;
 use symbi_xpu::{HostMemory, MemoryStorage, Result};
 
-// the widest operator has 46 inputs and five outputs. each 256-lane
-// packet reuses 102 KiB of f64 columns across the five sample operators.
+// the widest operator consumes 44 columns and writes 12. the point
+// operators share one set of columns per lane across the entire step.
 // wave-speed queries use a separate two-dimensional point layout.
 const LANES: usize = 256;
-const COLUMNS: usize = 51;
+const COLUMNS: usize = 56;
 const TRACES: usize = 64;
 
 struct Binding {
@@ -34,10 +34,11 @@ struct Binding {
 impl Binding {
     fn new(op: SampleKernel) -> Self {
         let (input, output) = op.shape();
+        assert!(input + output <= COLUMNS);
         let manifest = expect_manifest(op.name());
         assert_eq!(
             manifest.scalars.len(),
-            usize::from(op != SampleKernel::Corner)
+            usize::from(op.parameter().is_some())
         );
         let mut reads = Vec::new();
         let mut writes = Vec::new();
@@ -84,7 +85,7 @@ impl<Sc: Scalar + OrderedNumeric, Mem: MemoryStorage> Packet<Sc, Mem> {
                 .map(|&ii| &self.columns[ii])
                 .collect::<Vec<_>>()
         };
-        let scalars = if binding.op == SampleKernel::Corner {
+        let scalars = if binding.op.parameter().is_none() {
             &[][..]
         } else {
             std::slice::from_ref(&parameter)
@@ -144,14 +145,20 @@ impl<Mem: symbi_xpu::MemorySpace> Lane<'_, Mem> {
     }
 }
 
-pub(super) struct Packets {
+pub(super) struct Packets<Mem: symbi_xpu::MemorySpace = HostMemory> {
     kernels: [Binding; SampleKernel::ALL.len()],
-    scratch: Vec<Mutex<Packet>>,
+    scratch: Vec<Mutex<Packet<f64, Mem>>>,
 }
 
-impl Packets {
+impl<Mem: symbi_xpu::MemorySpace> Packets<Mem> {
     pub fn new(count: usize) -> Result<Self> {
-        let n = count.div_ceil(TRACES).min(rayon::current_num_threads());
+        // a device submission stays on the thread holding the selected context.
+        let workers = if Mem::IS_DEVICE_ACCESSIBLE {
+            1
+        } else {
+            rayon::current_num_threads()
+        };
+        let n = count.max(1).div_ceil(TRACES).min(workers);
         Ok(Self {
             kernels: SampleKernel::ALL.map(Binding::new),
             scratch: (0..n)
@@ -159,38 +166,71 @@ impl Packets {
                 .collect::<Result<_>>()?,
         })
     }
+    /// read a bounded group of independent sites, run its point operator
+    /// and publish the results before the scratch columns are reused.
+    pub(super) fn apply<const INPUT: usize, const OUTPUT: usize, State, Key: Copy>(
+        &self,
+        op: SampleKernel,
+        state: &mut State,
+        mut sites: impl Iterator<Item = Key>,
+        read: impl Fn(&State, Key) -> [f64; INPUT],
+        mut write: impl FnMut(&mut State, Key, [f64; OUTPUT]),
+    ) {
+        let binding = &self.kernels[op as usize];
+        assert!(op.parameter().is_none());
+        assert_eq!(op.shape(), (INPUT, OUTPUT));
+        let mut packet = self.scratch[0].lock().unwrap();
+        let mut keys = Vec::with_capacity(LANES);
+        loop {
+            keys.clear();
+            keys.extend(sites.by_ref().take(LANES));
+            if keys.is_empty() {
+                return;
+            }
+            for (ii, &key) in keys.iter().enumerate() {
+                for (field, value) in packet.columns.iter().zip(read(state, key)) {
+                    field.set([ii as isize], value);
+                }
+            }
+            packet.launch(binding, keys.len(), 0.0);
+            for (ii, &key) in keys.iter().enumerate() {
+                let row = std::array::from_fn(|kk| *packet.columns[INPUT + kk].at([ii as isize]));
+                write(state, key, row);
+            }
+        }
+    }
+
     pub fn integrate<const N: usize>(
         &self,
         count: usize,
         site: impl Fn(usize) -> usize + Sync,
-        solve: impl Fn(&mut Lane<'_>, &[usize]) -> Option<Vec<Option<Trace<N>>>> + Sync,
+        solve: impl Fn(&mut Lane<'_, Mem>, &[usize]) -> Option<Vec<Option<Trace<N>>>> + Sync,
     ) -> Option<Vec<Option<Trace<N>>>> {
         if count == 0 {
             return Some(Vec::new());
         }
         let width = count.div_ceil(self.scratch.len());
-        let pieces: Option<Vec<_>> = self
-            .scratch
-            .par_iter()
-            .enumerate()
-            .map(|(ii, scratch)| {
-                let mut packet = scratch.lock().unwrap();
-                let mut lane = Lane {
-                    kernels: &self.kernels,
-                    packet: &mut packet,
-                };
-                let start = ii * width;
-                let stop = (start + width).min(count);
-                let mut result = Vec::with_capacity(stop.saturating_sub(start));
-                for first in (start..stop).step_by(TRACES) {
-                    let ids: Vec<_> = (first..(first + TRACES).min(stop)).map(&site).collect();
-                    let rows = solve(&mut lane, &ids)?;
-                    assert_eq!(rows.len(), ids.len());
-                    result.extend(rows);
-                }
-                Some(result)
-            })
-            .collect();
+        let integrate = |(ii, scratch): (usize, &Mutex<Packet<f64, Mem>>)| {
+            let mut packet = scratch.lock().unwrap();
+            let mut lane = Lane {
+                kernels: &self.kernels,
+                packet: &mut packet,
+            };
+            let start = ii * width;
+            let stop = (start + width).min(count);
+            let mut result = Vec::with_capacity(stop.saturating_sub(start));
+            for first in (start..stop).step_by(TRACES) {
+                let ids: Vec<_> = (first..(first + TRACES).min(stop)).map(&site).collect();
+                let rows = solve(&mut lane, &ids)?;
+                assert_eq!(rows.len(), ids.len());
+                result.extend(rows);
+            }
+            Some(result)
+        };
+        if self.scratch.len() == 1 {
+            return integrate((0, &self.scratch[0]));
+        }
+        let pieces: Option<Vec<_>> = self.scratch.par_iter().enumerate().map(integrate).collect();
         Some(pieces?.into_iter().flatten().collect())
     }
 }

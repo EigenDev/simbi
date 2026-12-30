@@ -147,12 +147,12 @@ impl<const N: usize> Traces<N> {
 
 // a face solve belongs to its high-side cell. after the face exchange,
 // each corner reads four completed histories, including remote knots.
-pub(super) enum Solves<'a> {
-    Resident(&'a Packets),
-    Sharded(&'a Layout, &'a mut dyn Exchange, &'a Packets),
+pub(super) enum Solves<'a, Mem: symbi_xpu::MemorySpace = symbi_xpu::HostMemory> {
+    Resident(&'a Packets<Mem>),
+    Sharded(&'a Layout, &'a mut dyn Exchange, &'a Packets<Mem>),
 }
-impl<'a> Solves<'a> {
-    pub fn on(map: &'a Layout, team: &'a mut Team, packets: &'a Packets) -> Self {
+impl<'a, Mem: symbi_xpu::MemorySpace> Solves<'a, Mem> {
+    pub fn on(map: &'a Layout, team: &'a mut Team, packets: &'a Packets<Mem>) -> Self {
         match team {
             Team::Local => Self::Resident(packets),
             Team::Workers(net) => Self::Sharded(map, *net, packets),
@@ -162,7 +162,7 @@ impl<'a> Solves<'a> {
         &mut self,
         len: usize,
         route: impl Fn(&super::routes::Routes) -> &Route,
-        solve: impl Fn(&mut Lane<'_>, &[usize]) -> Option<Vec<Option<Trace<N>>>> + Sync,
+        solve: impl Fn(&mut Lane<'_, Mem>, &[usize]) -> Option<Vec<Option<Trace<N>>>> + Sync,
     ) -> Result<Option<Traces<N>>> {
         let (map, net, packets) = match self {
             Self::Resident(packets) => {
