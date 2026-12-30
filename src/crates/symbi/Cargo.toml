@@ -7,6 +7,7 @@ edition = "2024"
 bench = false
 
 [features]
+coupled-device = ["dep:symbi-aot", "symbi-substrate/coupled-device", "symbi-sim/coupled-device"]
 default = []
 # the strong-field convergence studies in tests/mhd_slip_schedule.rs (48- and 96-cell grids, minutes
 # to tens of minutes in release). run with:
@@ -19,6 +20,7 @@ hip = ["gpu", "symbi-xpu/hip", "symbi-grid/hip", "symbi-exec/hip", "symbi-sim/hi
 hdf5 = []  # placeholder for symbi-py compat
 
 [dependencies]
+symbi-aot = { path = "../symbi-aot", optional = true }
 # fork-join scans and reductions on host partitions
 rayon = "1"
 symbi-algebra = { path = "../symbi-algebra" }
@@ -40,6 +42,7 @@ symbi-refinement = { path = "../symbi-refinement" }
 symbi-discretize = { path = "../symbi-discretize" }
 
 [dev-dependencies]
+libloading = "0.8"
 symbi-march = { path = "../symbi-march" }
 # crates the integration tests, benches and examples name directly
 symbi-aot = { path = "../symbi-aot" }

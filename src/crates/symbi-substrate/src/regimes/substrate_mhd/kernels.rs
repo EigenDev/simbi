@@ -570,7 +570,7 @@ where
         self.validate_grid(sim, false)
     }
 
-    fn validate_grid(&self, sim: &FieldStore<D, 3, Mem, Sc>, _refined: bool) -> symbi_xpu::Result<()> {
+    fn validate_grid(&self, sim: &FieldStore<D, 3, Mem, Sc>, refined: bool) -> symbi_xpu::Result<()> {
         if !self.transfers_energy(sim) {
             return Ok(());
         }
@@ -579,6 +579,9 @@ where
             code: -1,
             detail: format!("poynting_energy_flux refuses {detail}"),
         };
+        if Mem::IS_DEVICE_ACCESSIBLE && refined {
+            return Err(refuse("a refined device grid"));
+        }
         if let Some(reason) = self.transfer_refusal(sim) {
             return Err(refuse(&reason));
         }

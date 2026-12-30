@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
+coupled-device = []
 default = []
 gpu = ["symbi-xpu/gpu", "symbi-grid/gpu"]
 cuda = ["gpu", "symbi-xpu/cuda", "symbi-grid/cuda"]

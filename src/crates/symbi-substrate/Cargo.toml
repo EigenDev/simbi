@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
+coupled-device = ["symbi-sim/coupled-device"]
 default = []
 recovery-fusion = ["symbi-aot/recovery-fusion"]
 snapshot-fusion = ["symbi-aot/snapshot-fusion"]

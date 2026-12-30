@@ -1397,6 +1397,7 @@ dependencies = [
  "either",
  "hashbrown 0.16.1",
  "hdf5-metno",
+ "libloading",
  "rayon",
  "serde",
  "symbi-algebra",

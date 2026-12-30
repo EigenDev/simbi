@@ -24,7 +24,7 @@ pub(super) trait Stages<const D: usize, const DOF: usize, Mem: MemoryStorage, K,
         store: &FieldStore<D, DOF, Mem, Sc>,
         kernels: &K,
         args: StageArgs,
-    ) -> StageOutcome;
+    ) -> symbi_xpu::Result<StageOutcome>;
     fn accept(&mut self) {}
 }
 
@@ -38,8 +38,8 @@ impl<const D: usize, const DOF: usize, Mem: MemoryStorage, Sc: Scalar + OrderedN
         store: &FieldStore<D, DOF, Mem, Sc>,
         kernels: &K,
         args: StageArgs,
-    ) -> StageOutcome {
-        fold_stage(store, kernels, args, &mut |_| {})
+    ) -> symbi_xpu::Result<StageOutcome> {
+        Ok(fold_stage(store, kernels, args, &mut |_| {}))
     }
 }
 
@@ -48,7 +48,7 @@ pub(super) fn step<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc, K>(
     k: &K,
     mut freezes: Option<&mut StageFreezes>,
     stages: &mut impl Stages<D, DOF, Mem, K, Sc>,
-) -> bool
+) -> symbi_xpu::Result<bool>
 where
     Sc: Scalar + OrderedNumeric,
     R: Regime<Sc, D>,
@@ -101,10 +101,10 @@ where
         // nothing has touched cons since, so u_n already holds the stage input. flag it and skip the
         // `snapshot_stage` copy — `stage_input()` binds u_n for this stage. forward-Euler (n == 1)
         // takes no snapshot, so u_n is stale there and the copy stands.
-        let outcome = stages.run(&sim.store, k, planned.args);
+        let outcome = stages.run(&sim.store, k, planned.args)?;
         if outcome == symbi_sim::stage::StageOutcome::RetryStep {
             sim.motion = motion_n;
-            return true;
+            return Ok(true);
         }
         if let Some(freezes) = freezes.as_deref_mut() {
             freezes.stage(stage.index);
@@ -197,5 +197,5 @@ where
         .unwrap_or_else(|detail| panic!("continuous tracer boundary injection: {detail}"));
     }
     sim.motion = motion_n;
-    false
+    Ok(false)
 }

@@ -51,7 +51,7 @@ use crate::sim::driver::{
     StageStorage, StepPlan, bind_stage_motion, local_timestep, march_local, prof,
 };
 
-use symbi_sim::step_transaction::{RootAttempt, take_local_step, take_root_step_report};
+use symbi_sim::step_transaction::{RootAttempt, take_root_step_report};
 
 use symbi_sim::timestep_record::{
     CANDIDATE_CAPACITY, Depletion, DepletionSource, NoDepletion, ReservoirConditions, STAGE_CAPACITY, StageCondition, StepLimit, StepRecord,
@@ -109,7 +109,7 @@ pub fn step_once<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc>(
         freezes: None,
         stage: &mut Ordinary,
     };
-    if let Err(halt) = take_local_step(&mut attempt, &guard, dt, time) {
+    if let Err(halt) = take_root_step_report(&mut attempt, &guard, dt, time).expect("ordinary stages").into_result() {
         panic!("{}", halt.detail());
     }
 }
@@ -145,7 +145,7 @@ where
     K: KernelSet<D, DOF, Mem, Sc>,
     F: Stages<D, DOF, Mem, K, Sc>,
 {
-    type Error = std::convert::Infallible;
+    type Error = symbi_xpu::XpuError;
 
     fn rejectable(&mut self) -> bool {
         self.kernels.fofc_active()
@@ -164,7 +164,15 @@ where
     }
 
     fn run(&mut self, _dt: f64) -> Result<bool, Self::Error> {
-        Ok(!step(self.sim, self.kernels, self.freezes.as_deref_mut(), self.stage))
+        match step(self.sim, self.kernels, self.freezes.as_deref_mut(), self.stage) {
+            Ok(retry) => Ok(!retry),
+            Err(error) => {
+                if self.restorable {
+                    self.restore()?;
+                }
+                Err(error)
+            }
+        }
     }
 
     fn evidence(&mut self, rejections: u32) -> Vec<String> {
@@ -443,7 +451,7 @@ where
             freezes,
             stage: &mut *stage,
         };
-        let Ok(report) = take_root_step_report(&mut attempt, &guard, agreed.dt, time);
+        let report = take_root_step_report(&mut attempt, &guard, agreed.dt, time)?;
         let rejected = report.rejected;
         let dt = report.into_result().map_err(|halt| {
             let detail = if limiting && matches!(halt, symbi_sim::step_transaction::StepHalt::Timestep { .. }) {

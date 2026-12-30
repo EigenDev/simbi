@@ -10,6 +10,8 @@
 // =============================================================================
 
 mod buffer;
+#[cfg(any(test, all(feature = "gpu", feature = "coupled-device")))]
+mod device;
 mod exchange;
 mod fan;
 mod forecast;
@@ -89,10 +91,10 @@ pub struct PredictionCounts {
     pub retries: u64,
 }
 
-/// the admitted full march uses host f32 or f64 fields on a periodic uniform
+/// the full march uses f32 or f64 fields on a periodic uniform
 /// square with ideal gamma 4/3, PLM theta 1.5, HLLE and contact CT.
-/// sample operators also accept managed buffers. the adaptive panel
-/// schedule and partition exchanges run on the host.
+/// the coupled-device feature runs single-grid forecasts on managed device
+/// buffers. hierarchy and worker plans use host fields.
 /// retain the plan across output times to preserve
 /// the compensated gas increment. a new plan starts with zero carry.
 ///
@@ -106,7 +108,7 @@ pub struct CoupledRk3<
 > {
     sim: &'a mut Sim<S, Mem, Sc>,
     kernels: Kernels<Mem, Sc>,
-    work: Workspace<Mem, Sc>,
+    work: Single<Mem, Sc>,
 }
 
 impl<'a, S: ExecutionSpace, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>
@@ -144,6 +146,10 @@ impl<'a, S: ExecutionSpace, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>
                 "requires one periodic uniform Cartesian square of at least four cells per side",
             ));
         }
+        #[cfg(feature = "gpu")]
+        if S::IS_DEVICE && sim.ctx.exec.device_id() != i64::from(symbi_xpu::current_device()) {
+            return Err(refusal("the grid belongs to another device"));
+        }
         validate_gas(sim)?;
         let kernels = Kernels::new(
             sim.physics.eos.gamma.to_f64(),
@@ -157,18 +163,27 @@ impl<'a, S: ExecutionSpace, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>
         .with_poynting_energy_flux()
         .map_err(|e| refusal(&e))?;
         kernels.validate_grid(sim, false)?;
-        let mesh = mesh::Mesh::new(sim, false);
-        Ok(Self {
-            sim,
-            kernels,
-            work: Workspace::new(mesh)?,
-        })
+        let work = if S::IS_DEVICE {
+            #[cfg(all(feature = "gpu", feature = "coupled-device"))]
+            {
+                Single::Device(device::Plan::managed(sim)?)
+            }
+            #[cfg(not(all(feature = "gpu", feature = "coupled-device")))]
+            return Err(refusal("requires the coupled-device feature"));
+        } else {
+            Single::Host(Box::new(Workspace::new(mesh::Mesh::new(sim, false))?))
+        };
+        Ok(Self { sim, kernels, work })
     }
     pub fn state(&self) -> &Sim<S, Mem, Sc> {
         self.sim
     }
     pub fn counts(&self) -> PredictionCounts {
-        self.work.counts
+        match &self.work {
+            Single::Host(work) => work.counts,
+            #[cfg(any(test, all(feature = "gpu", feature = "coupled-device")))]
+            Single::Device(work) => work.counts,
+        }
     }
     /// advance to a physical time, applying the grid CFL and maximum timestep.
     /// each accepted root step commits its own compensation and counters.
@@ -178,8 +193,12 @@ impl<'a, S: ExecutionSpace, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>
                 "requires a finite target at or after the current time",
             ));
         }
+        #[cfg(any(test, all(feature = "gpu", feature = "coupled-device")))]
+        if let Single::Device(work) = &self.work {
+            work.check_device()?;
+        }
         let k = &self.kernels;
-        march(
+        let result = march(
             self.sim,
             k,
             stop,
@@ -187,28 +206,61 @@ impl<'a, S: ExecutionSpace, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>
             |_| {},
             None::<Recording<'_, NoDepletion>>,
             &mut self.work,
-        )
+        );
+        symbi_exec::engine::device_sync::<Mem>();
+        result
     }
 }
 
+enum Single<Mem: MemorySpace, Sc: Scalar + OrderedNumeric> {
+    Host(Box<Workspace<Mem, Sc>>),
+    #[cfg(any(test, all(feature = "gpu", feature = "coupled-device")))]
+    Device(device::Plan<Mem>),
+}
+
 impl<Mem: MemorySpace, Sc: Scalar + OrderedNumeric> super::Stages<2, 3, Mem, Kernels<Mem, Sc>, Sc>
-    for Workspace<Mem, Sc>
+    for Single<Mem, Sc>
 {
-    fn run(&mut self, s: &Store<Mem, Sc>, k: &Kernels<Mem, Sc>, args: StageArgs) -> StageOutcome {
+    fn run(
+        &mut self,
+        s: &Store<Mem, Sc>,
+        k: &Kernels<Mem, Sc>,
+        args: StageArgs,
+    ) -> symbi_xpu::Result<StageOutcome> {
         let due = fold_stage_before_update(s, k, args, None, &mut |_| {});
-        symbi_exec::engine::device_sync::<Mem>();
-        let predicted = self.transfer(s, args);
-        let result = self.finish(s, k, args, due, predicted.then_some([0; 2]));
-        if result == StageOutcome::RetryStep {
-            self.counts.retries += 1;
-        } else if args.stage == 2 {
-            self.predicted = predicted;
+        let predicted = match self {
+            Single::Host(work) => work.transfer(s, args),
+            #[cfg(any(test, all(feature = "gpu", feature = "coupled-device")))]
+            Single::Device(work) => work.transfer(s, args)?,
+        };
+        let after = due.apply(s, k, args);
+        if predicted {
+            match self {
+                Single::Host(work) => work.accumulate(s, args, [0; 2]),
+                #[cfg(any(test, all(feature = "gpu", feature = "coupled-device")))]
+                Single::Device(work) => work.accumulate(s, args)?,
+            }
         }
-        result
+        let (counts, corrected, used) = match self {
+            Single::Host(work) => (&mut work.counts, &mut work.corrected, &mut work.predicted),
+            #[cfg(any(test, all(feature = "gpu", feature = "coupled-device")))]
+            Single::Device(work) => (&mut work.counts, &mut work.corrected, &mut work.predicted),
+        };
+        let result = finish_update(s, k, args, after, corrected);
+        if result == StageOutcome::RetryStep {
+            counts.retries += 1;
+        } else if args.stage == 2 {
+            *used = predicted;
+        }
+        Ok(result)
     }
 
     fn accept(&mut self) {
-        self.commit();
+        match self {
+            Single::Host(work) => work.commit(),
+            #[cfg(any(test, all(feature = "gpu", feature = "coupled-device")))]
+            Single::Device(work) => work.commit(),
+        }
     }
 }
 
@@ -223,17 +275,26 @@ impl<Mem: MemorySpace, Sc: Scalar + OrderedNumeric> Workspace<Mem, Sc> {
     ) -> StageOutcome {
         let after = due.apply(s, k, args);
         if let Some(offset) = correction {
-            symbi_exec::engine::device_sync::<Mem>();
             self.accumulate(s, args, offset);
         }
-        let marks = fold_stage_through_mark_from(s, k, args, MadeApart::Update(after), &mut |_| {});
-        self.corrected |= marks > 0;
-        let result = fold_stage_from_correction(s, k, args, false, &mut |_| {});
-        if symbi_sim::conservation_ledger::scope_is_open() {
-            symbi_sim::conservation_ledger::close_stage();
-        }
-        result
+        finish_update(s, k, args, after, &mut self.corrected)
     }
+}
+
+fn finish_update<Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(
+    s: &Store<Mem, Sc>,
+    k: &Kernels<Mem, Sc>,
+    args: StageArgs,
+    after: symbi_sim::stage::AfterUpdate,
+    corrected: &mut bool,
+) -> StageOutcome {
+    let marks = fold_stage_through_mark_from(s, k, args, MadeApart::Update(after), &mut |_| {});
+    *corrected |= marks > 0;
+    let result = fold_stage_from_correction(s, k, args, false, &mut |_| {});
+    if symbi_sim::conservation_ledger::scope_is_open() {
+        symbi_sim::conservation_ledger::close_stage();
+    }
+    result
 }
 
 fn validate_gas<S: ExecutionSpace, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>(

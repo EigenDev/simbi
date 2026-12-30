@@ -173,7 +173,12 @@ where
             Some(format!("the {} regime", R::SPEC.name))
         } else if !matches!(D, 2 | 3) {
             Some(format!("a {D}-dimensional grid"))
-        } else if Mem::IS_DEVICE_ACCESSIBLE {
+        } else if Mem::IS_DEVICE_ACCESSIBLE
+            && !(cfg!(all(feature = "gpu", feature = "coupled-device"))
+                && Mem::IS_HOST_ACCESSIBLE && D == 2 && self.poynting_energy_flux
+                && self.solver == Solver::Hlle && self.ct_method == CtMethod::Contact
+                && self.theta == 1.5)
+        {
             Some("a device backend".into())
         } else if !symbi_sim::state::CtGrid::poynting_gamma::<Sc>(self.eos_param.value()) || self.dual_energy.is_some() {
             Some("a closure other than the ideal gas at gamma = 4/3".into())
@@ -193,6 +198,13 @@ where
     pub(super) fn poynting_refusal(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> Option<String> {
         if let Some(reason) = self.poynting_configuration_refusal() {
             Some(reason)
+        } else if Mem::IS_DEVICE_ACCESSIBLE && (!sim.timestepping.requires_poynting(R::SPEC)
+            || sim.geom.maps.is_some() || sim.geom.whole_span.is_some()
+            || sim.geom.interior.shape()[0] != sim.geom.interior.shape()[1]
+            || sim.geom.dx[0] != sim.geom.dx[1]
+            || sim.boundaries.0.iter().flatten().any(|b| !matches!(b, symbi_sim::state::BoundaryType::Periodic)))
+        {
+            Some("a device grid outside the periodic square RK3 predictor".into())
         } else if transport_metric(&sim.geom) != symbi_geometry::Spacetime::Minkowski {
             Some(format!("the {:?} spacetime", sim.geom.spacetime))
         } else if sim.geom.coords != symbi_geometry::Geometry::Cartesian {

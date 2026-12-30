@@ -108,7 +108,7 @@ where
     where
         Mem: MemorySpace,
     {
-        timestepping.validate_for(R::SPEC, super::CtGrid::of::<D, Sc, Mem>(&metric, &eos)).map_err(|err| symbi_xpu::XpuError {
+        timestepping.validate_storage::<Mem>(R::SPEC, super::CtGrid::of::<D, Sc, Mem>(&metric, &eos)).map_err(|err| symbi_xpu::XpuError {
             operation: "configure time integration",
             code: -1,
             detail: err.to_string(),

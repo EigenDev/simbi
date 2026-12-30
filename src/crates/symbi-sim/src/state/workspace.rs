@@ -62,10 +62,33 @@ impl Timestepping {
     }
 
     pub fn validate_for(self, regime: &symbi_hydro::RegimeSpec, grid: CtGrid) -> Result<(), super::ConfigError> {
+        self.validate_ct(regime, grid, false)
+    }
+
+    // managed storage for the explicit coupled predictor has a stricter
+    // solver and boundary check when the kernel set binds to the state.
+    pub(super) fn validate_storage<Mem: symbi_xpu::MemoryStorage>(
+        self,
+        regime: &symbi_hydro::RegimeSpec,
+        grid: CtGrid,
+    ) -> Result<(), super::ConfigError> {
+        let coupled = cfg!(all(feature = "gpu", feature = "coupled-device"))
+            && Mem::IS_DEVICE_ACCESSIBLE
+            && Mem::IS_HOST_ACCESSIBLE;
+        self.validate_ct(regime, grid, coupled)
+    }
+
+    fn validate_ct(
+        self,
+        regime: &symbi_hydro::RegimeSpec,
+        grid: CtGrid,
+        coupled: bool,
+    ) -> Result<(), super::ConfigError> {
+        let predictor = coupled && grid.dimensions == 2 && self.requires_poynting(regime);
         if self == Self::Rk3 && regime.is_mhd
             && (!matches!(grid.dimensions, 2 | 3)
                 || !grid.flat_cartesian
-                || grid.device
+                || (grid.device && !predictor)
                 || (self.requires_poynting(regime) && !grid.poynting_energy_flux))
         {
             return Err(super::ConfigError::Rk3ConstrainedTransport);

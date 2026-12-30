@@ -275,7 +275,7 @@ where
             });
         }
         self.timestepping
-            .validate_for(R::SPEC, super::CtGrid::of::<D, Sc, Mem>(&self.metric, &self.eos))?;
+            .validate_storage::<Mem>(R::SPEC, super::CtGrid::of::<D, Sc, Mem>(&self.metric, &self.eos))?;
         let sim = SimStateGeneric::new(
             self.regime,
             self.eos,
