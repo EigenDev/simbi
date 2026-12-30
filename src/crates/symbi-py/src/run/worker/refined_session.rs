@@ -37,24 +37,25 @@ use crate::run::layout::{
 /// two temporal levels of the parent face stencil; the refined transaction with the checkpoints
 /// of both levels at the linear cadence, a final checkpoint, and a restart onto any partition
 #[allow(clippy::too_many_arguments)]
-pub(super) fn refined_session<R, const D: usize, const DOF: usize, M, E, K>(
+pub(super) fn refined_session<R, const D: usize, const DOF: usize, M, E, K, Sc>(
     cfg: &Config,
     launch: &WorkerLaunch,
     fault: LaunchFault,
     drained: std::time::Duration,
     build_clock: std::time::Instant,
     layout: &RefinedLayout<D>,
-    mut tiles: Vec<Hierarchy<R, D, DOF, M, E, DefaultSpace, DefaultMemory, K>>,
-    seed_target: Option<&mut dyn FnMut(&Hierarchy<R, D, DOF, M, E, DefaultSpace, DefaultMemory, K>) -> Result<(), String>>,
-    on_seeded: impl FnMut(&mut Hierarchy<R, D, DOF, M, E, DefaultSpace, DefaultMemory, K>) -> Result<(), String>,
+    mut tiles: Vec<Hierarchy<R, D, DOF, M, E, DefaultSpace, DefaultMemory, K, Sc>>,
+    seed_target: Option<&mut dyn FnMut(&Hierarchy<R, D, DOF, M, E, DefaultSpace, DefaultMemory, K, Sc>) -> Result<(), String>>,
+    on_seeded: impl FnMut(&mut Hierarchy<R, D, DOF, M, E, DefaultSpace, DefaultMemory, K, Sc>) -> Result<(), String>,
 ) -> Result<(), String>
 where
-    R: Regime<f64, D, Energy = <R as Regime<f64, DOF>>::Energy> + Regime<f64, DOF> + Copy,
-    M: Metric<f64, D> + Metric<f64, DOF> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
-    K: KernelSet<D, DOF, DefaultMemory, f64>,
-    <R as Regime<f64, DOF>>::Cons: symbi_hydro::state::SeedableCons<f64, DOF>,
-    <R as Regime<f64, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<f64, DOF>,
+    Sc: symbi_sim::distributed_checkpoint::BlockScalar,
+    R: Regime<Sc, D, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF> + Copy,
+    M: Metric<Sc, D> + Metric<Sc, DOF> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
+    K: KernelSet<D, DOF, DefaultMemory, Sc>,
+    <R as Regime<Sc, DOF>>::Cons: symbi_hydro::state::SeedableCons<Sc, DOF>,
+    <R as Regime<Sc, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, DOF>,
 {
     use symbi::sim::decomp::{LocalCopy, plan_cons_schema, stage_schema, unflatten};
     use symbi::sim::refinement::launched::{
@@ -122,12 +123,12 @@ where
     // the register slots: the conserved gas fields, on a magnetized plane the out-of-plane cell
     // field, and the unit's coefficient
     let n_comp = cons_schema.len() + if magnetized { DOF - D } else { 0 } + 1;
-    let flux_plan = ExchangePlan::flux_contributions(partition, &open, patch, ng, n_comp).map_err(|e| e.to_string())?;
+    let flux_plan = ExchangePlan::flux_contributions(partition, &open, patch, ng, n_comp).map_err(|e| e.to_string())?.held_in(Sc::ELEMENT);
     let mut digests = vec![root_plan.digest, seed_plan.digest, fine_plan.digest, flux_plan.digest];
     let magnetized_plans = if magnetized {
-        let emf = ExchangePlan::emf_contributions(partition, &open, patch, ng).map_err(|e| e.to_string())?;
-        let faces = ExchangePlan::interface_faces(partition, &open, patch, ng).map_err(|e| e.to_string())?;
-        let corrected = ExchangePlan::corrected_faces(partition, &open, patch, ng).map_err(|e| e.to_string())?;
+        let emf = ExchangePlan::emf_contributions(partition, &open, patch, ng).map_err(|e| e.to_string())?.held_in(Sc::ELEMENT);
+        let faces = ExchangePlan::interface_faces(partition, &open, patch, ng).map_err(|e| e.to_string())?.held_in(Sc::ELEMENT);
+        let corrected = ExchangePlan::corrected_faces(partition, &open, patch, ng).map_err(|e| e.to_string())?.held_in(Sc::ELEMENT);
         // every refined tile's stencil boxes in whole-grid face indices, derived from the
         // partition and the patch
         let mut boxes: Vec<Option<Vec<[Span; D]>>> = Vec::with_capacity(n_root);
@@ -150,7 +151,7 @@ where
         // the parent face stencil of a patch spanning a periodic axis reads past the domain face,
         // at the periodic image of the faces, on an uncut axis the tile's own
         let periodic = symbi::sim::decomp::Topology::wrapping(periodic);
-        let stencil = ExchangePlan::face_stencil(partition, &periodic, &boxes, ng).map_err(|e| e.to_string())?;
+        let stencil = ExchangePlan::face_stencil(partition, &periodic, &boxes, ng).map_err(|e| e.to_string())?.held_in(Sc::ELEMENT);
         digests.extend([emf.digest, faces.digest, corrected.digest, stencil.digest]);
         Some((emf, faces, corrected, stencil))
     } else {
@@ -164,7 +165,7 @@ where
         let boxes = symbi::sim::refinement::launched::prim_stencil_boxes(partition, patch, ng, ng + 1, prolong_order_for(&cfg.reconstruction_name), std::array::from_fn(|ax| wrap.is_periodic(ax)));
         if boxes.iter().any(Option::is_some) {
             let schema = (0..cons_schema.len()).fold(symbi_sim::atlas::FieldSchema::new(), |schema, k| schema.cell(&format!("prim_stencil_{k}")));
-            let plan = ExchangePlan::cell_stencil(partition, &wrap, &boxes, &schema, ng).map_err(|e| e.to_string())?;
+            let plan = ExchangePlan::cell_stencil(partition, &wrap, &boxes, &schema, ng).map_err(|e| e.to_string())?.held_in(Sc::ELEMENT);
             digests.push(plan.digest);
             Some(plan)
         } else {
@@ -217,7 +218,7 @@ where
     let band_plans: Vec<ExchangePlan<D>> = if band_seams.is_empty() {
         Vec::new()
     } else {
-        level_plans(&symbi_sim::decomp::plan_band_schema())?
+        level_plans(&symbi_sim::decomp::plan_band_schema().held_in(Sc::ELEMENT))?
     };
     digests.extend(band_plans.iter().map(|p| p.digest));
     let nested_seed_plans = levels.iter().take(nested.len())
@@ -254,7 +255,7 @@ where
             }
             let topology = symbi::sim::decomp::Topology::wrapping(parent.spans);
             ExchangePlan::face_stencil_shifted(parent_part, &topology, &boxes, ng + 1, &|t: TileId| frames[t.0 as usize])
-                .map(Some)
+                .map(|plan| Some(plan.held_in(Sc::ELEMENT)))
                 .map_err(|e| e.to_string())
         })
         .collect::<Result<_, String>>()?;
@@ -273,14 +274,14 @@ where
         }
         // the gas register slots and the unit's coefficient
         let flux = ExchangePlan::flux_contributions_shifted(parent_part, &open, rel, ng + 1, cons_schema.len() + 1, &|t: TileId| frames[t.0 as usize])
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?.held_in(Sc::ELEMENT);
         nested_flux_plans.push((flux.transfers().count() > 0).then_some(flux));
         let boxes = symbi::sim::refinement::launched::prim_stencil_boxes(parent_part, rel, ng + 1, ng + 1, prolong_order_for(&cfg.reconstruction_name), [false; D]);
         nested_prim_plans.push(if boxes.iter().any(Option::is_some) {
             let schema = (0..cons_schema.len()).fold(symbi_sim::atlas::FieldSchema::new(), |schema, k| schema.cell(&format!("prim_stencil_{k}")));
             Some(
                 ExchangePlan::cell_stencil_shifted(parent_part, &open, &boxes, &schema, ng + 1, &|t: TileId| frames[t.0 as usize])
-                    .map_err(|e| e.to_string())?,
+                    .map_err(|e| e.to_string())?.held_in(Sc::ELEMENT),
             )
         } else {
             None
@@ -314,8 +315,8 @@ where
         let part = &finest.grid.partition;
         let frames = &finest.frames;
         let topology = if depth == 2 { &finest.topology } else { &open };
-        let shared = symbi_sim::atlas::ExchangePlan::shared_faces_shifted(part, topology, ng + 1, &|t: TileId| frames[t.0 as usize]).map_err(|e| e.to_string())?;
-        let schema = symbi_sim::atlas::FieldSchema::new().cell("slip");
+        let shared = symbi_sim::atlas::ExchangePlan::shared_faces_shifted(part, topology, ng + 1, &|t: TileId| frames[t.0 as usize]).map_err(|e| e.to_string())?.held_in(Sc::ELEMENT);
+        let schema = symbi_sim::atlas::FieldSchema::new().cell("slip").held_in(Sc::ELEMENT);
         let cells = ExchangePlan::compile_shifted(part, topology, &schema, ng + 1, &|t: TileId| frames[t.0 as usize]).map_err(|e| e.to_string())?;
         digests.extend([shared.digest, cells.digest]);
         Some((shared, cells))
@@ -417,7 +418,7 @@ where
     all.extend(slip_shared.iter());
     all.extend(slip_cells.iter());
     let built = build_clock.elapsed();
-    let (mut fabric, connected) = connection::open(launch, &all, plan_digest, symbi_fabric::Element::F64)?;
+    let (mut fabric, connected) = connection::open(launch, &all, plan_digest, Sc::ELEMENT)?;
     record_line(&format!(
         "SIMBI launch startup: worker={}/{} drain={:.3}s build={:.3}s connect={:.3}s refined=1",
         launch.worker, launch.workers, drained.as_secs_f64(), built.as_secs_f64(), connected.as_secs_f64(),
@@ -498,7 +499,7 @@ where
     }
     let identity = PhysicsIdentity::of(&tiles[0].levels[0].state);
     let refined_cfg = RefinedConfig {
-        base: worker_config(cfg, RegimeKind::of::<f64, D, R>(), fault.injection),
+        base: worker_config(cfg, RegimeKind::of::<Sc, D, R>(), fault.injection),
         invalid_level_cfl_at: None,
         fine_trouble_at: None,
         contribution_fault: None,
@@ -520,7 +521,7 @@ where
     let certified = std::cell::Cell::new(None::<u64>);
     // a crash file's restartable mark, set before the crash write; ordinary checkpoints carry none
     let crash_mark = std::cell::Cell::new(None);
-    let write = |tiles: &[Hierarchy<R, D, DOF, M, E, DefaultSpace, DefaultMemory, K>], fabric: &mut symbi_fabric::Fabric<_>, path: &str, cp_index: u64, accepted: u64| -> Result<(), WorkerError> {
+    let write = |tiles: &[Hierarchy<R, D, DOF, M, E, DefaultSpace, DefaultMemory, K, Sc>], fabric: &mut symbi_fabric::Fabric<_>, path: &str, cp_index: u64, accepted: u64| -> Result<(), WorkerError> {
         let audit = certified.get() != Some(accepted);
         certified.set(Some(accepted));
         let extras = metadata::failure_checkpoint_metadata(cfg, cp_index, crash_mark.get());

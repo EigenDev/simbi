@@ -398,21 +398,15 @@ macro_rules! build_and_run_magnetized_decomposed_refined {
                 seed_run_state(&mut sim, cfg)?;
                 let sub = kernels::mhd_kernels(sim.substrate(), &settings, kernels::LevelRole::Root).map_err(|e| format!("tile {flat}: {e}"))?;
                 let ring = whole.topology(counts);
-                let mut h = if tile_regions.is_empty() {
-                    Hierarchy::single(sim, sub)
-                } else {
-                    // the build sees the whole grid and its wrapping axes: a patch spanning a
-                    // periodic axis cut into tiles has no face along it and wraps across the seam
-                    let (clipped, whole_patch): (Vec<_>, Vec<_>) = tile_regions.iter().copied().unzip();
-                    Hierarchy::with_refinement_placed(sim, sub, &clipped, &whole_patch, prolong, kernels_of, n, std::array::from_fn(|ax| ring.is_periodic(ax)), symbi::sim::refinement::CutFaces::Contribute)
-                        .map_err(|e| format!("tile {flat} refinement build: {e:?}"))?
-                };
+                let mut h = crate::run::refined::contributing_tile(
+                    sim, sub, tile_regions, prolong, kernels_of, n, tile_lo,
+                    std::array::from_fn(|ax| ring.is_periodic(ax)),
+                ).map_err(|err| format!("tile {flat} refinement build: {err:?}"))?;
                 // the sinks on each tile's finest level at their global positions, gravity-only
                 // proxies below, as on the single hierarchy
                 if bodies::carries_bodies(cfg) {
                     h = h.try_with_bodies(bodies::build_bodies_and_horizon::<$d>(cfg)).map_err(|e| format!("tile {flat}: {e}"))?;
                 }
-                h.set_root_layout(n, tile_lo, std::array::from_fn(|ax| ring.is_periodic(ax)));
                 Ok(h)
             })?;
             tiles.push(built);
@@ -422,20 +416,7 @@ macro_rules! build_and_run_magnetized_decomposed_refined {
             let $closure_tiles = &mut tiles;
             $closure;
         }
-        // the fine levels seed from their parents once every tile exists and the root cut halos are
-        // exchanged; prime audits each level's recovery after the seed
-        {
-            let devices: Vec<i32> = (0..tiles.len() as i32).collect();
-            #[cfg(feature = "gpu")]
-            let seed_transport = symbi::sim::decomp::PeerCopy;
-            #[cfg(not(feature = "gpu"))]
-            let seed_transport = symbi::sim::decomp::LocalCopy;
-            symbi::sim::refinement::seed_decomposed_fine_from_coarse(&tiles, counts, &devices, &seed_transport)
-                .map_err(|e| format!("decomposed fine seed: {e:?}"))?;
-            for (k, h) in tiles.iter_mut().enumerate() {
-                symbi::symbi_xpu::with_device(devices[k], || h.prime());
-            }
-        }
+        crate::run::refined::prime_magnetic_tiles(&mut tiles, counts)?;
         let offsets = layout::tile_offsets(&partition);
         let grid = layout::decomposed_grid::<$d>(cfg, tiles[0].levels[0].state.geom.ng);
         // the population seeds once from the whole seeded hierarchy, as the single hierarchy seeds

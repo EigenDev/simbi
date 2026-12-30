@@ -7,7 +7,7 @@
 //  run_refined_decomposed_loop
 // =============================================================================
 
-use symbi::prelude::{ExecutionSpace, KernelSet, MemorySpace, Metric};
+use symbi::prelude::{DefaultMemory, DefaultSpace, ExecutionSpace, KernelSet, MemorySpace, Metric};
 use symbi::sim::refinement::Hierarchy;
 use symbi_hydro::regime::Regime;
 
@@ -25,28 +25,87 @@ use crate::checkpoint::{
 use crate::config::Config;
 use crate::report::DecomposedReporter;
 
+/// the root and its clipped refinement regions have one placement on the
+/// global lattice. a tile entirely outside the patch keeps its root alone.
+pub(super) fn contributing_tile<R, const D: usize, M, E, K, Sc>(
+    sim: symbi::sim::state::SimStateGeneric<R, D, 3, M, E, DefaultSpace, DefaultMemory, Sc>,
+    kernels: K,
+    regions: Vec<(symbi::sim::refinement::RefinementRegion<D>, symbi::sim::refinement::RefinementRegion<D>)>,
+    prolong: symbi::sim::refinement::ProlongOrder,
+    make: impl Fn(&symbi::sim::state::SimStateGeneric<R, D, 3, M, E, DefaultSpace, DefaultMemory, Sc>) -> K,
+    cells: [usize; D],
+    offset: [usize; D],
+    wraps: [bool; D],
+) -> symbi::symbi_xpu::Result<Hierarchy<R, D, 3, M, E, DefaultSpace, DefaultMemory, K, Sc>>
+where
+    Sc: symbi_sim::checkpoint::FieldScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
+    K: KernelSet<D, 3, DefaultMemory, Sc>,
+{
+    if regions.is_empty() {
+        let mut tile = Hierarchy::single(sim, kernels);
+        tile.set_root_layout(cells, offset, wraps);
+        return Ok(tile);
+    }
+    let (clipped, patch): (Vec<_>, Vec<_>) = regions.into_iter().unzip();
+    Hierarchy::with_refinement_placed(
+        sim, kernels, &clipped, &patch, prolong, make, cells, wraps,
+        symbi::sim::refinement::CutFaces::Contribute,
+    )
+}
+
+/// a fine cell next to a cut needs the neighbor's conserved root state.
+pub(super) fn prime_magnetic_tiles<R, const D: usize, M, E, K, Sc>(
+    tiles: &mut [Hierarchy<R, D, 3, M, E, DefaultSpace, DefaultMemory, K, Sc>],
+    counts: [usize; D],
+) -> Result<(), String>
+where
+    Sc: symbi_sim::checkpoint::FieldScalar,
+    R: Regime<Sc, D, Energy = <R as Regime<Sc, 3>>::Energy> + Regime<Sc, 3> + Copy,
+    M: Metric<Sc, D> + Metric<Sc, 3> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
+    K: KernelSet<D, 3, DefaultMemory, Sc>,
+    <R as Regime<Sc, 3>>::Cons: symbi_hydro::state::SeedableCons<Sc, 3>,
+    <R as Regime<Sc, 3>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, 3>,
+{
+    let devices: Vec<i32> = (0..tiles.len() as i32).collect();
+    #[cfg(feature = "gpu")]
+    let transport = symbi::sim::decomp::PeerCopy;
+    #[cfg(not(feature = "gpu"))]
+    let transport = symbi::sim::decomp::LocalCopy;
+    symbi::sim::refinement::seed_decomposed_fine_from_coarse(tiles, counts, &devices, &transport)
+        .map_err(|e| format!("decomposed fine seed: {e:?}"))?;
+    for (ii, tile) in tiles.iter_mut().enumerate() {
+        symbi::symbi_xpu::with_device(devices[ii], || tile.prime());
+    }
+    Ok(())
+}
+
 /// the multi-gpu (gpus>1) refined path: decompose a nested static-refinement hierarchy. each tile
 /// is a per-tile `Hierarchy` (its root slab + the global refinement regions clipped to that slab,
 /// down to the first region it misses); `evolve_hierarchy_decomposed` drives them in lockstep with
 /// a halo exchange on every level, reproducing the single hierarchy bit for bit. for output, each
 /// level is written from the sub-grid of the tiles carrying it (a decomposition of the global
 /// level) through the partitioned multi-level checkpoint writer.
-pub(super) fn run_refined_decomposed_loop<R, const D: usize, const DOF: usize, M, E, S, Mem, K>(
+pub(super) fn run_refined_decomposed_loop<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc>(
     cfg: &Config,
-    mut tiles: Vec<Hierarchy<R, D, DOF, M, E, S, Mem, K>>,
+    mut tiles: Vec<Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>>,
     root_offsets: Vec<[isize; D]>,
     root_grid: symbi_sim::checkpoint::GlobalGrid<D>,
     counts: [usize; D],
 ) -> Result<symbi_sim::run_diagnostics::RunDiagnostics, String>
 where
-    R: Regime<f64, D, Energy = <R as Regime<f64, DOF>>::Energy> + Regime<f64, DOF> + Copy,
-    M: Metric<f64, D> + Metric<f64, DOF> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
+    Sc: symbi_sim::distributed_checkpoint::BlockScalar,
+    R: Regime<Sc, D, Energy = <R as Regime<Sc, DOF>>::Energy> + Regime<Sc, DOF> + Copy,
+    M: Metric<Sc, D> + Metric<Sc, DOF> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
     S: ExecutionSpace,
     Mem: MemorySpace + Sync,
-    K: KernelSet<D, DOF, Mem, f64>,
-    <R as Regime<f64, DOF>>::Cons: symbi_hydro::state::SeedableCons<f64, DOF>,
-    <R as Regime<f64, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<f64, DOF>,
+    K: KernelSet<D, DOF, Mem, Sc>,
+    <R as Regime<Sc, DOF>>::Cons: symbi_hydro::state::SeedableCons<Sc, DOF>,
+    <R as Regime<Sc, DOF>>::Prim: symbi_hydro::state::PrimFromSlots<Sc, DOF>,
 {
     use symbi::sim::decomp::enable_peer_mesh;
     use symbi::sim::refinement::{evolve_hierarchy_decomposed, fine_subgrid_of_level};
@@ -252,7 +311,7 @@ where
 
     // gather each level of the decomposed tiles into the global hierarchy (root over `counts`, fine
     // over the fine sub-grid), then write all the global levels through the multi-level writer.
-    let write_cp = |tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K>], path: &str, cp_index: u64, crash_mark: Option<bool>| {
+    let write_cp = |tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>], path: &str, cp_index: u64, crash_mark: Option<bool>| {
         let mut levels = vec![LevelTiles {
             tiles: tiles
                 .iter()

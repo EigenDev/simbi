@@ -188,6 +188,16 @@ pub(crate) fn single_mhd<R: Regime<f32, D>, const D: usize>(
     store: &mut symbi_sim::state::FieldStore<D, 3, DefaultMemory, f32>,
     cfg: &Config,
 ) -> Result<MhdSubstrateKernelSet<R, DefaultMemory, f32, D>, String> {
+    let kernels = single_mhd_level(sub, cfg)?;
+    kernels.bind_grid(store).map_err(|err| err.to_string())?;
+    Ok(kernels)
+}
+
+/// each AMR level binds its own grid after the hierarchy places it.
+pub(crate) fn single_mhd_level<R: Regime<f32, D>, const D: usize>(
+    sub: MhdSubstrateKernelSet<R, DefaultMemory, f32, D>,
+    cfg: &Config,
+) -> Result<MhdSubstrateKernelSet<R, DefaultMemory, f32, D>, String> {
     let kernels = sub
         .theta(build_theta(cfg))
         .with_solver(cfg.solver)
@@ -198,7 +208,6 @@ pub(crate) fn single_mhd<R: Regime<f32, D>, const D: usize>(
     } else {
         kernels
     };
-    kernels.bind_grid(store).map_err(|err| err.to_string())?;
     Ok(kernels)
 }
 

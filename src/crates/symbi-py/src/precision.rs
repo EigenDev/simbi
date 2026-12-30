@@ -39,7 +39,7 @@ pub(super) fn field_precision_of(cfg: &Config) -> Result<FieldPrecision, String>
 }
 
 /// the first property of this run that a single-precision march leaves to double precision, or
-/// `None` for a run it carries: an unrefined magnetized ideal gas (relativistic or newtonian
+/// `None` for a run it carries: a magnetized ideal gas (relativistic or newtonian
 /// MHD) on one host grid of a flat cartesian box or the cartesian kerr-schild box, or the
 /// gas on a flat cartesian grid, or the newtonian ideal gas on the spherical (r, theta) shell, or
 /// the newtonian, special-relativistic or isothermal gas on the axisymmetric cylindrical (r, z)
@@ -47,7 +47,7 @@ pub(super) fn field_precision_of(cfg: &Config) -> Result<FieldPrecision, String>
 pub(super) fn single_precision_refusal(cfg: &Config) -> Option<String> {
     let named = |what: &str| {
         Some(format!(
-            "field_precision = f32 with {what}: single-precision fields run on an unrefined host grid of a magnetized ideal gas or of the flat plane of a newtonian, special-relativistic or isothermal gas or of the flat line or box or the spherical (r, theta) shell of a newtonian gas or of the cylindrical (r, z) plane of a newtonian, special-relativistic or isothermal gas, whole, cut into in-process tiles or held by launched workers, the flat newtonian plane with a passive scalar among them; this combination runs in f64"
+            "field_precision = f32 with {what}: single-precision fields run on a host grid of a magnetized ideal gas (including refined Cartesian planes and boxes) or of the flat plane of a newtonian, special-relativistic or isothermal gas or of the flat line or box or the spherical (r, theta) shell of a newtonian gas or of the cylindrical (r, z) plane of a newtonian, special-relativistic or isothermal gas, whole, cut into in-process tiles or held by launched workers, the flat newtonian plane with a passive scalar among them; this combination runs in f64"
         ))
     };
     if cfg!(feature = "gpu") {
@@ -115,8 +115,16 @@ pub(super) fn single_precision_refusal(cfg: &Config) -> Option<String> {
             cfg.spacetime, cfg.dims
         ));
     }
-    if cfg.refinement_enabled {
-        return named("mesh refinement");
+    if cfg.refinement_enabled
+        && (cfg!(feature = "gpu")
+            || !flat
+            || !matches!(cfg.dims, 2 | 3)
+            || !matches!(cfg.regime.as_str(), "nmhd" | "rmhd")
+            || !cfg.census_jsons.is_empty())
+    {
+        return named(
+            "mesh refinement outside two- or three-dimensional Cartesian ideal MHD on the host without a census",
+        );
     }
     if cfg.eos_name != "ideal" {
         return named(&format!("the {} equation of state", cfg.eos_name));

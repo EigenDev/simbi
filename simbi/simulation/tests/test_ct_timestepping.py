@@ -243,13 +243,17 @@ def _leaf_integrals(checkpoint, dimensions, regime):
 
 
 @ph.cpu_only
-@pytest.mark.parametrize(("regime", "reconstruction", "scheme"), [
-    ("nmhd", "plm", "rk3"), ("imhd", "plm", "rk3"),
-    *(("rmhd", recon, step) for recon in ("pcm", "plm") for step in ("rk1", "rk2", "rk3")),
+@pytest.mark.parametrize(("regime", "reconstruction", "scheme", "precision"), [
+    ("imhd", "plm", "rk3", "f64"),
+    *(("nmhd", "plm", "rk3", width) for width in ("f32", "f64")),
+    *(("rmhd", recon, step, width)
+      for recon in ("pcm", "plm")
+      for step in ("rk1", "rk2", "rk3")
+      for width in ("f32", "f64")),
 ])
 @pytest.mark.parametrize(("dimensions", "method"), [(2, "contact"), (3, "uct")])
 def test_refined_vortex_subcycles_and_restarts_across_a_cut(
-    tmp_path, regime, dimensions, method, monkeypatch, capfd, reconstruction, scheme
+    tmp_path, regime, dimensions, method, monkeypatch, capfd, reconstruction, scheme, precision
 ):
     from simbi.simulation.tests.test_launch_refined import _assert_same_levels
 
@@ -260,12 +264,14 @@ def test_refined_vortex_subcycles_and_restarts_across_a_cut(
     steps = 2
     regions = [[0.25, 0.75] * dimensions]
 
+    dtype = np.dtype({"f32": "float32", "f64": "float64"}[precision])
+
     def march(name, count, **layout):
         directory = tmp_path / name
         problem = problem_type(
             resolution=cells, data_directory=directory, timestepping=scheme, ct_method=method,
             refinement_enabled=True, refinement_max_levels=2, refinement_ratios=[2],
-            refinement_regions=regions, reconstruction=reconstruction, **layout,
+            refinement_regions=regions, reconstruction=reconstruction, field_precision=precision, **layout,
         )
         validate_problem(problem, compute_mode="cpu")
         run(problem, compute_mode="cpu", max_steps=count)
@@ -280,14 +286,18 @@ def test_refined_vortex_subcycles_and_restarts_across_a_cut(
         after = _leaf_integrals(checkpoint, dimensions, regime)
         # the unit box has order-one density, pressure and magnetic field.
         # scale vanishing momentum and vertical flux by the same unit.
+        # one coarse and two fine steps per interval, up to three RK stages
+        # each, plus restriction and reflux. sum the stored fields in double.
+        tolerance = 1e-12 if precision == "f64" else 16 * steps * np.finfo(dtype).eps
         for name, total in before.items():
-            assert abs(after[name] - total) < 1e-12 * max(1.0, abs(total)), name
+            assert abs(after[name] - total) < tolerance * max(1.0, abs(total)), name
         meta = checkpoint["metadata"].attrs
         assert meta["timestepping"] == ("euler" if scheme == "rk1" else scheme)
         assert meta["ct_method"] == method
         assert meta["reconstruction"] == reconstruction
         assert bool(meta["poynting_energy_flux"]) == (regime == "rmhd")
         assert meta["time"] > 0
+        assert meta["field_precision"] == precision
         for level, ratio in [("level_0", 1), ("level_1", 2)]:
             grid = checkpoint[level]
             assert grid.attrs["time"] == meta["time"]
@@ -296,6 +306,7 @@ def test_refined_vortex_subcycles_and_restarts_across_a_cut(
             gas = grid["partition_0/hydro/primitives"]
             for name in ("rho",) if regime == "imhd" else ("rho", "pre"):
                 values = gas[name][(slice(ng, -ng),) * dimensions]
+                assert values.dtype == dtype
                 assert np.isfinite(values).all() and np.min(values) > 0.0
             field = grid["partition_0/hydro/magnetic"]
             # both levels span the same number of cells in each direction.
@@ -303,13 +314,14 @@ def test_refined_vortex_subcycles_and_restarts_across_a_cut(
             scale = 0.0
             for dd in range(dimensions):
                 faces = field[f"B{dd + 1}/data"][()]
-                part = ratio * cells[dd] * np.diff(faces, axis=-1 - dd)
+                assert faces.dtype == dtype
+                part = ratio * cells[dd] * np.diff(faces.astype(np.float64), axis=-1 - dd)
                 assert part.shape == divergence.shape
                 if dd == 0:
                     assert np.max(np.abs(part)) > 1e-4
                 divergence += part
                 scale += ratio * cells[dd] * np.max(np.abs(faces))
-            assert np.max(np.abs(divergence)) < 32 * ratio * steps * np.finfo(float).eps * scale
+            assert np.max(np.abs(divergence)) < 32 * ratio * steps * np.finfo(dtype).eps * scale
 
     tiles = march("tiles", steps, gpus=2, decompose=cuts)
     assert "running 2 host tiles" in capfd.readouterr().err
@@ -337,21 +349,34 @@ class RefinedVortex(Base):
     )
     assert resumed.exits == {0: 0, 1: 0}
     with h5py.File(resumed.final) as checkpoint:
+        assert checkpoint["metadata"].attrs["field_precision"] == precision
         assert checkpoint["metadata"].attrs["reconstruction"] == reconstruction
     _assert_same_levels(reference, resumed.final, "repartitioned restart")
 
 
 @ph.cpu_only
 @pytest.mark.parametrize("regime", ["nmhd", "rmhd"])
-def test_refined_rk3_keeps_the_double_precision_hierarchy_requirement(tmp_path, regime):
+def test_refined_rk3_refuses_a_precision_mismatch_before_writing(tmp_path, regime):
     problem = _vortex(regime, 2)(
         resolution=(24, 24, 1), data_directory=tmp_path, timestepping="rk3",
         field_precision="f32", refinement_enabled=True, refinement_max_levels=2,
         refinement_ratios=[2], refinement_regions=[[0.25, 0.75] * 2],
     )
-    reason = "field_precision = f32 with mesh refinement"
-    with pytest.raises(ValueError, match=reason):
-        validate_problem(problem, compute_mode="cpu")
-    with pytest.raises(RuntimeError, match=reason):
-        run(problem, compute_mode="cpu", max_steps=1)
-    assert not list(tmp_path.rglob("*.h5"))
+    validate_problem(problem, compute_mode="cpu")
+    run(problem, compute_mode="cpu", max_steps=1)
+    (saved,) = tmp_path.glob("*.final.h5")
+    with h5py.File(saved, "r+") as checkpoint:
+        hydro = checkpoint["level_1"]
+        original = hydro["conserved/den"][()]
+        assert original.dtype == np.float32
+        del hydro["conserved/den"]
+        hydro.create_dataset("conserved/den", data=original.astype(np.float64))
+    output = tmp_path / "mismatched"
+    again = _vortex(regime, 2)(
+        resolution=(24, 24, 1), data_directory=output, checkpoint_file=str(saved), timestepping="rk3",
+        field_precision="f32", refinement_enabled=True, refinement_max_levels=2,
+        refinement_ratios=[2], refinement_regions=[[0.25, 0.75] * 2],
+    )
+    with pytest.raises(RuntimeError, match=r"level_1.*den.*(f32|float32)"):
+        run(again, compute_mode="cpu", max_steps=2)
+    assert not list(output.rglob("*.h5"))

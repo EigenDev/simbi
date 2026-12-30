@@ -104,20 +104,21 @@ where
 /// face on a cut as a contributing register face), or the receiving register of the shell beside
 /// the patch; a magnetized tile carries the step-entry faces its neighbors' parent face stencils
 /// gather, and a refined one the stencil itself
-fn refined_tile<R, const D: usize, const DOF: usize, M, E, K>(
+fn refined_tile<R, const D: usize, const DOF: usize, M, E, K, Sc>(
     cfg: &Config,
     layout: &RefinedLayout<D>,
     flat: usize,
     grid: &WholeGrid<D>,
     tile: &PlacedTile<D>,
-    sim: SimDefaultGeneric<R, D, DOF, M, E>,
-    kernels_of: impl Fn(&SimDefaultGeneric<R, D, DOF, M, E>, kernels::LevelRole) -> K,
-) -> Result<Hierarchy<R, D, DOF, M, E, DefaultSpace, DefaultMemory, K>, String>
+    sim: symbi::sim::state::SimStateGeneric<R, D, DOF, M, E, DefaultSpace, DefaultMemory, Sc>,
+    kernels_of: impl Fn(&symbi::sim::state::SimStateGeneric<R, D, DOF, M, E, DefaultSpace, DefaultMemory, Sc>, kernels::LevelRole) -> K,
+) -> Result<Hierarchy<R, D, DOF, M, E, DefaultSpace, DefaultMemory, K, Sc>, String>
 where
-    R: Regime<f64, D> + Copy,
-    M: Metric<f64, D> + Copy + Send + Sync,
-    E: symbi_hydro::eos::EosFor<f64, <R as Regime<f64, D>>::Energy> + Copy + Send + Sync,
-    K: KernelSet<D, DOF, DefaultMemory, f64>,
+    Sc: symbi_sim::distributed_checkpoint::BlockScalar,
+    R: Regime<Sc, D> + Copy,
+    M: Metric<Sc, D> + Copy + Send + Sync,
+    E: symbi_hydro::eos::EosFor<Sc, <R as Regime<Sc, D>>::Energy> + Copy + Send + Sync,
+    K: KernelSet<D, DOF, DefaultMemory, Sc>,
 {
     use symbi::sim::refinement::launched::receiving_faces_of_tile;
     use symbi_sim::atlas::TileId;
@@ -234,6 +235,37 @@ pub(super) fn run_refined_worker_process(
     drained: std::time::Duration,
 ) -> Result<(), String> {
     use symbi::sim::decomp::unflatten;
+    if crate::field_precision_of(cfg)? == crate::config::FieldPrecision::Single {
+        use crate::run::assembly;
+        use symbi_seed::magnetic::{cell_field, face_avg_cell_b};
+        use symbi_seed::rows::{OwnedRows, tile_magnetic};
+        let build_clock = std::time::Instant::now();
+        macro_rules! held_mhd {
+            ($regime:ident, $d:literal) => {{
+                let layout = refined_layout::<$d>(cfg, launch, prims.len())?;
+                let whole = layout::whole_grid::<$d>(cfg);
+                let mut tiles = Vec::with_capacity(layout.mine.len());
+                for &flat in &layout.mine {
+                    let place = whole.place(&layout.partition, unflatten(flat, layout.partition.counts()));
+                    let sim = assembly::magnetized_state!(
+                        cfg, prims, bufs, $regime, $regime, $d, Cartesian, Cartesian, f32, &whole, &place
+                    ).with_rollback_snapshot().map_err(|err| format!("tile {flat} rollback snapshot: {err:?}"))?;
+                    kernels::single_mhd_level(sim.substrate(), cfg)?;
+                    tiles.push(refined_tile(cfg, &layout, flat, &whole, &place, sim,
+                        |level, _| kernels::single_mhd_level(level.substrate(), cfg).expect("solver admitted on the root"),
+                    )?);
+                }
+                refined_session(cfg, launch, fault, drained, build_clock, &layout, tiles, None, |_| Ok(()))
+            }};
+        }
+        return match (cfg.regime.as_str(), cfg.dims) {
+            ("nmhd", 2) => held_mhd!(NewtonianMhd, 2),
+            ("nmhd", 3) => held_mhd!(NewtonianMhd, 3),
+            ("rmhd", 2) => held_mhd!(Rmhd, 2),
+            ("rmhd", 3) => held_mhd!(Rmhd, 3),
+            other => Err(format!("single-precision refinement has no {other:?} worker")),
+        };
+    }
     // the arms of one grid dimension
     macro_rules! refined_worker_of_dims {
         ($d:literal) => {{

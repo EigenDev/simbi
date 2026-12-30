@@ -62,9 +62,9 @@ fn retry_guard_of(cfg: &Config) -> symbi_sim::retry_guard::RetryGuard {
 /// the retry guard's opening report for a run whose root store is `store`. both lines go to the
 /// run log; each reaches stderr when it departs from the default run: thresholds other than the
 /// defaults, a severe streak carried over, thresholds changed on restart, a retry exclusion
-fn announce_retry_guard<const D: usize, const DOF: usize, Mem: symbi::symbi_xpu::MemorySpace>(
+fn announce_retry_guard<const D: usize, const DOF: usize, Mem: symbi::symbi_xpu::MemorySpace, Sc: symbi_sim::checkpoint::FieldScalar>(
     cfg: &Config,
-    store: &symbi_sim::state::FieldStore<D, DOF, Mem, f64>,
+    store: &symbi_sim::state::FieldStore<D, DOF, Mem, Sc>,
 ) {
     let guard = store.retry_guard;
     let changed = store.retry_guard_recorded.is_some_and(|recorded| recorded != guard);
@@ -108,8 +108,8 @@ fn step_cap_reached(cfg: &Config, iteration: u64) -> bool {
 /// pin a state's clock to the run's start time and give it the user timestep clamp. the march
 /// advances from start_time, the checkpoint's time on a restart, and every level, tile and worker
 /// clamps its step alike.
-fn pin_run_clock<const D: usize, const DOF: usize, Mem: MemorySpace>(
-    store: &mut symbi_sim::state::FieldStore<D, DOF, Mem, f64>,
+fn pin_run_clock<const D: usize, const DOF: usize, Mem: MemorySpace, Sc: symbi_sim::checkpoint::FieldScalar>(
+    store: &mut symbi_sim::state::FieldStore<D, DOF, Mem, Sc>,
     cfg: &Config,
 ) {
     store.time = cfg.start_time;
@@ -120,8 +120,8 @@ fn pin_run_clock<const D: usize, const DOF: usize, Mem: MemorySpace>(
 /// the scale-factor scalars or the traced a(t) law, sampled at the physical start time. every
 /// single grid, level, tile and worker seeds through it, so all advance the identical law in
 /// lockstep. a resumed state keeps the motion its checkpoint restored and only re-pins its clock.
-fn seed_run_state<const D: usize, const DOF: usize, Mem: MemorySpace>(
-    store: &mut symbi_sim::state::FieldStore<D, DOF, Mem, f64>,
+fn seed_run_state<const D: usize, const DOF: usize, Mem: MemorySpace, Sc: symbi_sim::checkpoint::FieldScalar>(
+    store: &mut symbi_sim::state::FieldStore<D, DOF, Mem, Sc>,
     cfg: &Config,
 ) -> Result<(), String> {
     pin_run_clock(store, cfg);

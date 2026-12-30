@@ -40,10 +40,37 @@ macro_rules! single_precision_mhd {
         let whole = layout::whole_grid::<$d>(cfg);
         let partition = layout::tile_partition(whole.cells, cfg)?;
         let counts = partition.counts();
+        let build = |flat: usize| -> Result<_, String> {
+            let place = whole.place(&partition, symbi::sim::decomp::unflatten(flat, counts));
+            let state = assembly::magnetized_state!(cfg, $prims, $bufs, $regime, $regime_ty, $d, $geom, $geom_ty, f32, &whole, &place);
+            Ok((state, place))
+        };
+        if cfg.refinement_enabled {
+            use crate::run::refined::{contributing_tile, prime_magnetic_tiles, run_refined_decomposed_loop};
+            let regions = layout::refinement_regions_nd::<$d>(&cfg.refinement_regions)?;
+            let prolong = layout::prolong_order_for(&cfg.reconstruction_name);
+            let ring = whole.topology(counts);
+            let wraps = std::array::from_fn(|ax| ring.is_periodic(ax));
+            let mut hierarchy = Vec::with_capacity(partition.n_tiles());
+            for flat in 0..partition.n_tiles() {
+                let (mut state, place) = build(flat)?;
+                crate::run::seed_run_state(&mut state, cfg)?;
+                let root = kernels::single_mhd_level(state.substrate(), cfg)?;
+                let clipped = layout::clip_regions_to_tile(&regions, &whole, &place);
+                let tile = contributing_tile(
+                    state, root, clipped, prolong,
+                    |fine| kernels::single_mhd_level(fine.substrate(), cfg).expect("solver admitted on the root"),
+                    whole.cells, place.offset, wraps,
+                ).map_err(|err| format!("tile {flat} refinement build: {err:?}"))?;
+                hierarchy.push(tile);
+            }
+            prime_magnetic_tiles(&mut hierarchy, counts)?;
+            let grid = layout::decomposed_grid::<$d>(cfg, hierarchy[0].levels[0].state.geom.ng);
+            return run_refined_decomposed_loop(cfg, hierarchy, layout::tile_offsets(&partition), grid, counts);
+        }
         let mut tiles = Vec::with_capacity(partition.n_tiles());
         for flat in 0..partition.n_tiles() {
-            let place = whole.place(&partition, symbi::sim::decomp::unflatten(flat, counts));
-            let mut sim = assembly::magnetized_state!(cfg, $prims, $bufs, $regime, $regime_ty, $d, $geom, $geom_ty, f32, &whole, &place);
+            let (mut sim, _) = build(flat)?;
             let kernels = kernels::single_mhd(sim.substrate(), &mut sim.store, cfg)?;
             tiles.push((sim, kernels));
         }
