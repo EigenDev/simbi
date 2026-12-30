@@ -505,3 +505,13 @@ fn field_reduction_ops_and_precisions() {
     assert!(!maxf.source.contains("buf_extent"));
     assert!(maxf.source.contains("__symbi_View field0"));
 }
+
+#[test]
+fn single_precision_exact_sums_read_native_bits_in_every_dimension() {
+    for dimensions in 1..=3 {
+        let kernel = render_field_exact_sum("sum", dimensions, Precision::F32);
+        assert!(kernel.source.contains("float* __restrict__ data"));
+        assert!(kernel.source.contains("__float_as_uint("));
+        assert!(!kernel.source.contains("double"), "{}", kernel.source);
+    }
+}

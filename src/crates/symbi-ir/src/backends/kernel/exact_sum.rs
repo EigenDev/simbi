@@ -13,14 +13,39 @@ use super::{
     Target,
 };
 
-/// render the block pass of the exact device sum: every cell of the dispatch window decomposes
-/// into three signed 32-bit digit slices exactly as `symbi_algebra::exact_sum::term_digits` does
-/// (mantissa shifted by position mod 32 from digit position / 32, position = biased exponent - 1,
-/// 0 for a subnormal) and adds them into the block's 70 shared 64-bit digits with integer atomic
-/// adds; the term's flags or into the block's flag word. integer addition is associative, so a
-/// block's digits are the same for every thread schedule. each block writes its
-/// EXACT_SUM_WORDS words to `partials[block * EXACT_SUM_WORDS ..]`. a digit sum of fewer than
-/// 2^31 terms stays inside an i64.
+/// align a field's integer mantissa to the accumulator's least significant
+/// bit, the smallest binary64 subnormal. a binary32 subnormal starts 925
+/// places higher. the exponent adds the same shift for either format.
+fn emit_term(out: &mut String, precision: Precision, flat: &str) {
+    const UNIT: i32 = f64::MIN_EXP - f64::MANTISSA_DIGITS as i32;
+    let (load, sign, digits, min_exp) = match precision {
+        Precision::F32 => ("__float_as_uint", 31, f32::MANTISSA_DIGITS, f32::MIN_EXP),
+        Precision::F64 => ("__double_as_longlong", 63, f64::MANTISSA_DIGITS, f64::MIN_EXP),
+    };
+    let offset = min_exp - digits as i32 - UNIT;
+    let fraction_bits = digits - 1;
+    let fraction_mask = (1u64 << fraction_bits) - 1;
+    let exponent_mask = (1u64 << (sign - fraction_bits)) - 1;
+    out.push_str(&format!(
+        r"        unsigned long long bits = (unsigned long long){load}(field0.data[{flat}]);
+        int negative = (int)(bits >> {sign});
+        unsigned long long exponent = (bits >> {fraction_bits}) & {exponent_mask:#x}ull;
+        unsigned long long fraction = bits & {fraction_mask:#x}ull;
+        unsigned long long flags = 16ull;
+        if (exponent == {exponent_mask:#x}ull) {{
+            flags |= 8ull | (fraction != 0ull ? 1ull : (negative ? 4ull : 2ull));
+        }} else {{
+            if (!(exponent == 0ull && fraction == 0ull && negative)) flags |= 8ull;
+            unsigned long long mantissa = exponent == 0ull ? fraction : (fraction | (1ull << {fraction_bits}));
+            unsigned int position = {offset}u + (exponent == 0ull ? 0u : (unsigned int)(exponent - 1ull));
+"
+    ));
+}
+
+/// each cell of the dispatch window contributes three signed 32-bit
+/// slices and flags. integer atomics give each scheduling order the
+/// same 70 digit partial. each block writes EXACT_SUM_WORDS words.
+/// a digit sum of fewer than 2^31 terms stays inside an i64.
 ///
 /// ABI: field0 (the view struct), total_cells, grid_size_{0..}, dom_lo_{0..}, partials
 pub fn render_field_exact_sum(kernel_name: &str, ndim: usize, precision: Precision) -> KernelDescriptor {
@@ -70,19 +95,8 @@ pub fn render_field_exact_sum(kernel_name: &str, ndim: usize, precision: Precisi
     out.push('\n');
     let comps: &[&str] = &["ii", "jj", "kk"][..ndim];
     let flat = emit::emit_flat_index(emit::IndexLang::Cuda, ndim as u8, 0, comps);
-    out.push_str(&format!("        double x = (double)field0.data[{flat}];\n"));
+    emit_term(&mut out, precision, &flat);
     out.push_str(concat!(
-        "        unsigned long long bits = (unsigned long long)__double_as_longlong(x);\n",
-        "        int negative = (int)(bits >> 63);\n",
-        "        unsigned long long exponent = (bits >> 52) & 0x7ffull;\n",
-        "        unsigned long long fraction = bits & 0xfffffffffffffull;\n",
-        "        unsigned long long flags = 16ull;\n",
-        "        if (exponent == 0x7ffull) {\n",
-        "            flags |= 8ull | (fraction != 0ull ? 1ull : (negative ? 4ull : 2ull));\n",
-        "        } else {\n",
-        "            if (!(exponent == 0ull && fraction == 0ull && negative)) flags |= 8ull;\n",
-        "            unsigned long long mantissa = exponent == 0ull ? fraction : (fraction | (1ull << 52));\n",
-        "            unsigned int position = exponent == 0ull ? 0u : (unsigned int)(exponent - 1ull);\n",
         "            if (mantissa != 0ull) {\n",
         "                unsigned int k = position / 32u;\n",
         "                unsigned int r = position % 32u;\n",

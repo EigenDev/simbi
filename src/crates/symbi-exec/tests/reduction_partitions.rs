@@ -138,3 +138,27 @@ fn a_partial_block_preserves_extrema_and_an_empty_bin() {
     check(f32::MAX);
     check(f64::MAX);
 }
+
+#[test]
+fn exact_sum_places_each_binary32_exponent_in_the_shared_accumulator() {
+    use symbi_algebra::{Domain, Space};
+    use symbi_exec::engine::field_sum_exact;
+    use symbi_grid::Field;
+    use symbi_xpu::DefaultMemory;
+
+    let window = Domain::new([Space { name: "x".into(), lo: 0, hi: 255 }]);
+    let field = Field::<f32, 1, DefaultMemory>::zeros(&window).unwrap();
+    for sign in [0, 1 << 31] {
+        for fraction in [0, 1, (1 << 23) - 1] {
+            let mut expected = ExactSum::new();
+            for [exponent] in window.iter() {
+                let bits = sign | ((exponent as u32) << 23) | fraction;
+                let value = f32::from_bits(bits);
+                field.set([exponent], value);
+                expected.add(f64::from(value));
+            }
+            let sum = field_sum_exact(&field, &window);
+            assert_eq!(sum.to_words(), expected.to_words(), "sign={sign} fraction={fraction}");
+        }
+    }
+}
