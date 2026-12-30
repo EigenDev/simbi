@@ -1,46 +1,13 @@
 // =============================================================================
 // gpu_source_kernel.rs
 //
-// **the GPU runtime hook**, symmetric to `SourceEvaluator` for CPU. takes a
-// `SimulationLaws` + dimension, emits ready-to-NVRTC CUDA source for one
-// `__global__` kernel per (field, dim) — the kernel reads per-cell state
-// from input buffers, computes every source-term component for that field,
-// and writes to per-component output buffers.
-//
-// **the symmetry made structural:**
-//   SourceEvaluator        GpuSourceKernel
-//   ------------------     --------------------------
-//   scalarize + interp     Homomorphism<Cuda> + NVRTC
-//   per-cell eval(values)  per-domain `__global__` launch
-//   f64 outputs            double* output buffers
-//
-// the IR is the same `SourceProgram.graph()` for both paths. the difference is
-// the lowering target — A1 in action.
-//
-// **scope (what's structurally tested):**
-//   - the wrapped CUDA source emits correctly and is parseable.
-//   - the kernel signature matches the runtime ABI conventions
-//     (input buffer per param, output buffer per component, cell-count
-//     uniform).
-//   - multiple components are namespaced via scope blocks so the
-//     `_v_<idx>` temps from per-component emits don't collide.
-//
-// **out of scope (handled by runtime invocation):**
-//   - actually NVRTC-compiling the source — needs GPU hardware.
-//     `symbi-xpu`'s `DISPATCHER.jit_kernel_keyed(source, key, name)` does
-//     this when activated; calling it from here is mechanical.
-//   - the launch (cell-grid loop). standard CUDA practice; the kernel
-//     body is the load-bearing piece.
+// one device kernel per source field. the scalar type selects the field
+// width of every input, intermediate and output. the parameter order
+// follows the lowered graph shared with the CPU evaluator.
 //
 // usage:
-//   use symbi_hydro::{NEWTONIAN_SPEC, SimulationLaws,
-//                     point_mass_gravity_sources, GpuSourceKernel};
-//
-//   let sim = SimulationLaws::new(&NEWTONIAN_SPEC)
-//       .with_gravity(point_mass_gravity_sources(3, true));
-//   let kern = GpuSourceKernel::new(&sim, 3)?;
-//   let src = kern.cuda_source("mom").expect("mom has overlay");
-//   // -> NVRTC.compile(src, "mom_source") on the runtime side.
+//   let kernels = TypedGpuSourceKernel::<f32>::new(&laws, 3)?;
+//   let source = kernels.cuda_source("mom").unwrap();
 // =============================================================================
 
 use std::collections::HashMap;
@@ -144,34 +111,6 @@ impl<Sc: FieldFloat> TypedGpuSourceKernel<Sc> {
         self.field_kernels.keys().map(|k| k.as_str())
     }
 }
-
-// ---- private: wrap the primary per-cell emit into a __global__ --------------
-//
-// the CUDA wrapper layout (the source ABI) is built by the primary path's
-// `symbi_ir::backends::cuda::emit_source_kernel` — scalarize + emit_stmt /
-// emit_expr, the same machinery the stencil kernel path uses. the source
-// shape:
-//
-//   extern "C" __global__ void <field>_source(
-//       const double* param_0, ... const double* param_<N-1>,  // inputs
-//       double* out_0,          ... double* out_<M-1>,         // outputs
-//       unsigned int n_cells                                    // grid size
-//   ) {
-//       unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-//       if (i >= n_cells) return;
-//       auto <name> = param_<k>[i];                            // per-cell reads
-//       ...
-//       { /* component k */ <body> out_<k>[i] = <result>; }    // scoped emit
-//   }
-//
-// the source builders (source_spec.rs) emit only Const / Param / ElementWise /
-// Transcendental(Cos,Sin) / Select — all of which scalarize + emit cleanly on
-// the primary path. there is no higher-order Op (LoadAt / IterateInline) on
-// this path, so the `UnsupportedOp` fallback has no live consumer.
-
-// =============================================================================
-// tests — structural correctness of the wrapped CUDA source.
-// =============================================================================
 
 #[cfg(test)]
 mod tests {

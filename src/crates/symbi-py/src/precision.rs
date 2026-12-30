@@ -38,12 +38,9 @@ pub(super) fn field_precision_of(cfg: &Config) -> Result<FieldPrecision, String>
     }
 }
 
-/// the first property of this run that a single-precision march leaves to double precision, or
-/// `None` for a run it carries: a magnetized ideal gas (relativistic or newtonian
-/// MHD) on one host grid of a flat cartesian box or the cartesian kerr-schild box, or the
-/// gas on a flat cartesian grid, or the newtonian ideal gas on the spherical (r, theta) shell, or
-/// the newtonian, special-relativistic or isothermal gas on the axisymmetric cylindrical (r, z)
-/// plane, with no side-car held in double precision.
+/// report the first constraint on a single-precision march. flat Cartesian
+/// ideal MHD supports refined host grids on one or more tiles and workers.
+/// other regimes and devices have their own chart and field requirements.
 pub(super) fn single_precision_refusal(cfg: &Config) -> Option<String> {
     let named = |what: &str| {
         Some(format!(

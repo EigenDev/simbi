@@ -1,25 +1,12 @@
 // =============================================================================
 // gpu_launcher.rs
 //
-// **the GPU launch wiring**, gated behind `--features cuda`. takes the CUDA
-// source emitted by `GpuSourceKernel`, JIT-compiles via NVRTC (no nvcc, no
-// host C++ compiler required — `DISPATCHER.jit_kernel_keyed` owns the
-// compiler), launches over a 1D thread grid, and reads back per-component
-// output buffers.
+// dispatch a per-cell source on the active CUDA or HIP device. unified
+// buffers live through synchronization and the host reads the completed
+// component vectors in the field precision.
 //
-// **the symmetry**:
-//   - `TypedSourceEvaluator::eval(field, values)` — CPU, field-width vector.
-//   - `launch_source_kernel(...)`            — GPU, field-width buffers.
-//
-// the IR is the same `SourceProgram.graph()` for both paths (A1). this layer
-// is the GPU dispatch; the CPU equivalent's interpreter call is its peer.
-//
-// **what's tested separately** (`tests/gpu_source_launch.rs`):
-//   - the launched kernel produces ULP-equivalent results to the CPU
-//     evaluator on a real grid.
-//   - argument packing order matches the GPU ABI declared by
-//     `GpuSourceKernel.params_for` / `output_count`.
-//   - unified memory routes input + output through one allocator.
+// usage:
+//   let force = launch_source_kernel(&kernels, "mom", &inputs, cells);
 // =============================================================================
 
 use symbi_xpu::runtime::GpuRuntime;
@@ -34,29 +21,10 @@ use crate::gpu_source_kernel::TypedGpuSourceKernel;
 /// blocks); the source kernels are simple enough that 64 is plenty.
 const BLOCK_SIZE: u32 = 64;
 
-/// launch one `__global__` kernel for `field` over `n_cells` threads.
-///
-/// **input contract** (matches `GpuSourceKernel.params_for(field)` order):
-///   `input_buffers` — one `Vec<Sc>` per declared param, each of length
-///   `n_cells` (one cell-value per thread index).
-///
-/// **output contract** (matches `GpuSourceKernel.output_count(field)`):
-///   returns `Vec<Vec<Sc>>` — one output buffer per source component,
-///   each of length `n_cells`.
-///
-/// **panics** if `field` is not in the kernel's table, if `input_buffers`
-/// don't match the declared param count, or if any input buffer's length
-/// doesn't equal `n_cells`. these are programmer errors caught early —
-/// the runtime contract is precise; a mismatch is an unrecoverable bug.
-///
-/// # Safety
-///
-/// the kernel is `extern "C" __global__` declared in
-/// `GpuSourceKernel::cuda_source`; the param/output buffer ABI matches
-/// what this function packs (one `const double*` per param, one
-/// `double*` per output, `unsigned int n_cells` last). misuse via a
-/// hand-edited kernel string is the only way to break ABI; that's why
-/// callers obtain the source through `GpuSourceKernel`.
+/// each input in `params_for` order and each output component has
+/// `n_cells` entries. the ABI passes pointers to these buffers, then the
+/// cell count as a u32. the kernel type fixes the pointer element width.
+/// a shape mismatch or an unrepresentable cell count panics before launch.
 pub fn launch_source_kernel<Sc: symbi_ir::emit::FieldFloat>(
     kernel: &TypedGpuSourceKernel<Sc>,
     field: &str,
@@ -127,7 +95,7 @@ pub fn launch_source_kernel<Sc: symbi_ir::emit::FieldFloat>(
     let jit_kernel = current_dispatcher().jit_kernel_keyed(source, &cache_key, entry_name);
 
     // pack arguments in the order declared by the wrapped __global__:
-    //   const double* param_0, ..., double* out_0, ..., unsigned int n_cells.
+    //   const Sc* param_0, ..., Sc* out_0, ..., unsigned int n_cells.
     // `KernelArgs::push(&val)` copies the value; pointers are the addressable
     // device-side ptrs of the unified blocks.
     let input_ptrs: Vec<u64> = input_blocks

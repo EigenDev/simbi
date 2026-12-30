@@ -86,8 +86,11 @@ pub struct PredictionCounts {
     pub retries: u64,
 }
 
-/// periodic, uniform square on host or managed storage with ideal gamma 4/3, PLM theta 1.5,
-/// HLLE and contact CT. retain the plan across output times to preserve
+/// the admitted full march uses host f64 fields on a periodic uniform
+/// square with ideal gamma 4/3, PLM theta 1.5, HLLE and contact CT.
+/// sample operators also accept managed buffers. the adaptive panel
+/// schedule and partition exchanges run on the host.
+/// retain the plan across output times to preserve
 /// the compensated gas increment. a new plan starts with zero carry.
 ///
 /// a one-sided fan or invalid predictor sample retains the ordinary RK3

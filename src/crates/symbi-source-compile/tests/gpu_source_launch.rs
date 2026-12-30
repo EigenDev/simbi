@@ -1,22 +1,12 @@
 // =============================================================================
 // gpu_source_launch.rs
 //
-// **end-to-end GPU launch test for spec-driven sources** — the
-// load-bearing claim:
+// launch compiled source laws on a CUDA or HIP device. compare each
+// component with the CPU evaluator and test the f32 buffer layout on
+// exact point-mass data across a partial thread block.
 //
-//   the same spec data, lowered through `Homomorphism<Cuda>`, NVRTC-
-//   compiled, and launched on actual GPU hardware, produces ULP-equivalent
-//   results to the CPU `SourceEvaluator` path on the same SimulationLaws.
-//
-// proves the A1 homomorphism law for the GPU lowering target by witnessing
-// it numerically: spec data -> CPU eval == spec data -> GPU launch (modulo
-// nvcc/NVRTC FMA fusion drift, which is ULP-bounded).
-//
-// run (in the cuda-enabled environment, e.g., symbi-cuda distrobox):
-//   cargo test -p symbi-hydro --features cuda --test gpu_source_launch
-//
-// the test is gated behind `--features cuda`; without the feature this
-// file compiles to nothing.
+// usage:
+//   cargo test -p symbi-source-compile --features cuda --test gpu_source_launch
 // =============================================================================
 
 #![cfg(feature = "gpu")]
@@ -228,4 +218,48 @@ fn gpu_launch_composed_overlays_sums_additively_on_hardware() {
             );
         }
     }
+}
+
+#[test]
+fn gravity_uses_native_f32_buffers_across_a_partial_device_block() {
+    use symbi_source_compile::TypedGpuSourceKernel;
+    // unit radius and unit GM give a signed acceleration of one. varying
+    // dyadic densities distinguish every input and output lane exactly.
+    const CELLS: usize = 131;
+    let laws =
+        SimulationLaws::new(&NEWTONIAN_SPEC).with_gravity(point_mass_gravity_sources(3, false));
+    let kernel = TypedGpuSourceKernel::<f32>::new(&laws, 3).unwrap();
+    let params = kernel.params_for("mom").unwrap();
+    let density = |ii: usize| 1.0_f32 + ii as f32 / 256.;
+    let side = |ii: usize| if ii % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+    let mut columns = vec![vec![0_f32; CELLS]; params.len()];
+    for (name, column) in params.iter().zip(&mut columns) {
+        for (ii, value) in column.iter_mut().enumerate() {
+            if name == law_params::RHO {
+                *value = density(ii);
+            } else if name == gravity_params::GM {
+                *value = 1.;
+            } else if *name == source_params::x(ii % 3) {
+                *value = side(ii);
+            }
+        }
+    }
+    let output = launch_source_kernel(&kernel, "mom", &columns, CELLS);
+    assert_eq!(output.len(), 3);
+    for (axis, component) in output.iter().enumerate() {
+        assert_eq!(component.len(), CELLS);
+        for (ii, &value) in component.iter().enumerate() {
+            let want = if ii % 3 == axis {
+                -side(ii) * density(ii)
+            } else {
+                0.
+            };
+            assert_eq!(value, want, "axis {axis} cell {ii}");
+        }
+    }
+    let empty = vec![Vec::new(); params.len()];
+    assert_eq!(
+        launch_source_kernel(&kernel, "mom", &empty, 0),
+        vec![Vec::<f32>::new(); 3]
+    );
 }
