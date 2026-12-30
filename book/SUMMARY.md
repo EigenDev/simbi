@@ -34,3 +34,18 @@
   - [Checking an extension](symbi/verification.md)
 - [Further reading on physics and numerical methods](reading.md)
 - [Troubleshooting](support.md)
+
+# The design reference
+
+- [Coming back to SIMBI](foundations/returning.md)
+- [Why Rust](foundations/why-rust.md)
+- [Why a graph](foundations/why-graph.md)
+- [Glossary](foundations/glossary.md)
+- [The workspace](foundations/workspace.md)
+- [Governing equations](foundations/equations.md)
+- [The discretization](foundations/discretization.md)
+- [Constrained transport](foundations/constrained-transport.md)
+- [The compiler](foundations/compiler.md)
+- [How a step runs](foundations/stepping.md)
+- [The checkpoint format](foundations/checkpoint-format.md)
+- [Verification](foundations/verification.md)

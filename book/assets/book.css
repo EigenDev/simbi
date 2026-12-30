@@ -1,0 +1,17 @@
+/* layout rules for rendered math and diagrams */
+/* display equations wider than the column scroll sideways on narrow screens */
+.katex-display {
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 0.25em 0;
+}
+
+/* on narrow screens, wide diagrams keep a legible size and scroll sideways */
+@media (max-width: 600px) {
+    pre.mermaid {
+        overflow-x: auto;
+    }
+    pre.mermaid svg {
+        min-width: 520px;
+    }
+}

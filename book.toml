@@ -10,3 +10,14 @@ create-missing = false
 
 [output.html]
 git-repository-url = "https://github.com/EigenDev/simbi"
+additional-css = ["book/assets/book.css"]
+additional-js = ["book/assets/mermaid.min.js", "book/assets/mermaid-init.js"]
+
+# math in the chapters is written as $...$ and $$...$$ and rendered to static HTML at build
+# time by mdbook-katex (cargo install mdbook-katex --version 0.10.0 --locked)
+[preprocessor.katex]
+after = ["links"]
+throw-on-error = true
+
+[preprocessor.mermaid]
+command = "mdbook-mermaid"
