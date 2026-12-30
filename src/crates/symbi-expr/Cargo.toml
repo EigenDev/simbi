@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+symbi-carrier = { path = "../symbi-carrier" }
 # the python -> json -> rust source front door: serde round-trips the serialized DAG
 # (SourceConfig / NodeDesc), serde_json is the wire format. same pair symbi-ir uses.
 serde = { version = "1", features = ["derive"] }

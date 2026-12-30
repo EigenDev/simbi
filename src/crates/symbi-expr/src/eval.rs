@@ -23,17 +23,17 @@ pub(crate) const MAX_REGISTERS: usize = 256;
 ///
 /// registers 0-3 are pre-loaded with (x1, x2, x3, t).
 /// results are copied from output_regs into the outputs slice.
-pub fn evaluate(
+pub fn evaluate<Sc: symbi_carrier::Scalar + PartialOrd>(
     instrs: &[Instr],
     output_regs: &[usize],
-    x1: f64,
-    x2: f64,
-    x3: f64,
-    t: f64,
+    x1: Sc,
+    x2: Sc,
+    x3: Sc,
+    t: Sc,
     params: &[f64],
-    outputs: &mut [f64],
+    outputs: &mut [Sc],
 ) {
-    let mut regs = [0.0f64; MAX_REGISTERS];
+    let mut regs = [Sc::ZERO; MAX_REGISTERS];
     regs[0] = x1;
     regs[1] = x2;
     regs[2] = x3;
@@ -47,8 +47,8 @@ pub fn evaluate(
 
         regs[dd] = match instr.op {
             // leaf
-            Op::Constant => instr.imm_f64,
-            Op::Parameter => params[instr.imm_idx],
+            Op::Constant => Sc::from_f64(instr.imm_f64),
+            Op::Parameter => Sc::from_f64(params[instr.imm_idx]),
             Op::VariableX1 | Op::VariableX2 | Op::VariableX3 | Op::VariableT => {
                 unreachable!("variable ops should not appear in instruction stream")
             }
@@ -71,64 +71,64 @@ pub fn evaluate(
             Op::Pow => s0.powf(s1),
             Op::Neg => -s0,
 
-            // comparison (1.0 = true, 0.0 = false)
+            // comparison (Sc::ONE = true, Sc::ZERO = false)
             Op::Lt => {
                 if s0 < s1 {
-                    1.0
+                    Sc::ONE
                 } else {
-                    0.0
+                    Sc::ZERO
                 }
             }
             Op::Gt => {
                 if s0 > s1 {
-                    1.0
+                    Sc::ONE
                 } else {
-                    0.0
+                    Sc::ZERO
                 }
             }
             // exact IEEE equality, as the compiled kernels compare
             Op::Eq => {
                 if s0 == s1 {
-                    1.0
+                    Sc::ONE
                 } else {
-                    0.0
+                    Sc::ZERO
                 }
             }
             Op::Le => {
                 if s0 <= s1 {
-                    1.0
+                    Sc::ONE
                 } else {
-                    0.0
+                    Sc::ZERO
                 }
             }
             Op::Ge => {
                 if s0 >= s1 {
-                    1.0
+                    Sc::ONE
                 } else {
-                    0.0
+                    Sc::ZERO
                 }
             }
 
             // logical (nonzero = true)
             Op::And => {
-                if s0 != 0.0 && s1 != 0.0 {
-                    1.0
+                if s0 != Sc::ZERO && s1 != Sc::ZERO {
+                    Sc::ONE
                 } else {
-                    0.0
+                    Sc::ZERO
                 }
             }
             Op::Or => {
-                if s0 != 0.0 || s1 != 0.0 {
-                    1.0
+                if s0 != Sc::ZERO || s1 != Sc::ZERO {
+                    Sc::ONE
                 } else {
-                    0.0
+                    Sc::ZERO
                 }
             }
             Op::Not => {
-                if s0 == 0.0 {
-                    1.0
+                if s0 == Sc::ZERO {
+                    Sc::ONE
                 } else {
-                    0.0
+                    Sc::ZERO
                 }
             }
 
@@ -151,12 +151,12 @@ pub fn evaluate(
             Op::Acosh => s0.acosh(),
             Op::Atanh => s0.atanh(),
             Op::Sgn => {
-                if s0 > 0.0 {
-                    1.0
-                } else if s0 < 0.0 {
-                    -1.0
+                if s0 > Sc::ZERO {
+                    Sc::ONE
+                } else if s0 < Sc::ZERO {
+                    -Sc::ONE
                 } else {
-                    0.0
+                    Sc::ZERO
                 }
             }
             Op::Ceil => s0.ceil(),
@@ -165,12 +165,12 @@ pub fn evaluate(
             // math (binary)
             Op::Min => s0.min(s1),
             Op::Max => s0.max(s1),
-            Op::Mod => s0 % s1,
+            Op::Mod => s0.fmod(s1),
             Op::Atan2 => s0.atan2(s1),
 
             // ternary
             Op::IfThenElse => {
-                if s0 != 0.0 {
+                if s0 != Sc::ZERO {
                     s1
                 } else {
                     s2
@@ -225,22 +225,31 @@ impl Expression {
 
     /// evaluate at a point, returning all outputs as a Vec.
     pub fn eval(&self, x1: f64, x2: f64, x3: f64, t: f64) -> Vec<f64> {
-        let mut out = vec![0.0; self.output_regs.len()];
-        evaluate(
-            &self.instrs,
-            &self.output_regs,
-            x1,
-            x2,
-            x3,
-            t,
-            &self.params,
-            &mut out,
-        );
+        self.eval_at(x1, x2, x3, t)
+    }
+
+    /// execute each register instruction in the field scalar.
+    pub fn eval_at<Sc: symbi_carrier::Scalar + PartialOrd>(
+        &self,
+        x1: Sc,
+        x2: Sc,
+        x3: Sc,
+        t: Sc,
+    ) -> Vec<Sc> {
+        let mut out = vec![Sc::ZERO; self.output_regs.len()];
+        self.eval_into(x1, x2, x3, t, &mut out);
         out
     }
 
     /// evaluate at a point, writing outputs into the provided slice.
-    pub fn eval_into(&self, x1: f64, x2: f64, x3: f64, t: f64, out: &mut [f64]) {
+    pub fn eval_into<Sc: symbi_carrier::Scalar + PartialOrd>(
+        &self,
+        x1: Sc,
+        x2: Sc,
+        x3: Sc,
+        t: Sc,
+        out: &mut [Sc],
+    ) {
         evaluate(
             &self.instrs,
             &self.output_regs,
@@ -295,6 +304,25 @@ mod tests {
         assert!(approx(out[1], 2.0));
         assert!(approx(out[2], 3.0));
         assert!(approx(out[3], 4.0));
+    }
+
+    #[test]
+    fn coordinate_registers_round_constants_parameters_and_intermediate_results_at_field_width() {
+        let mut dag = Dag::new();
+        let coordinate = dag.var_x1();
+        let unit = dag.param(0);
+        let sum = dag.add(coordinate, unit);
+        let increment = dag.sub(sum, coordinate);
+        let different_widths = dag.constant(16_777_217.0);
+        let mut expression = dag.compile(&[increment, different_widths]);
+        expression.set_params(&[1.0]);
+        let mut single = [f32::NAN; 2];
+        expression.eval_into(16_777_216.0_f32, 0., 0., 0., &mut single);
+        assert_eq!(single, [0., 16_777_216.]);
+        assert_eq!(
+            expression.eval(16_777_216.0_f64, 0., 0., 0.),
+            [1., 16_777_217.]
+        );
     }
 
     #[test]
@@ -403,12 +431,36 @@ mod tests {
         let eq = dag.binary(Op::Eq, x, y);
         let expr = dag.compile(&[eq]);
         let one_ulp = f64::from_bits(1.0f64.to_bits() + 1);
-        assert_eq!(expr.eval(1.0, 1.0, 0.0, 0.0)[0], 1.0, "a value equals itself");
-        assert_eq!(expr.eval(0.0, -0.0, 0.0, 0.0)[0], 1.0, "the two zeros are equal");
-        assert_eq!(expr.eval(1.0, one_ulp, 0.0, 0.0)[0], 0.0, "values one ulp apart are distinct");
-        assert_eq!(expr.eval(0.0, 5.0e-15, 0.0, 0.0)[0], 0.0, "values 5e-15 apart (inside the old window) are distinct");
-        assert_eq!(expr.eval(0.0, 2.0e-14, 0.0, 0.0)[0], 0.0, "values 2e-14 apart (outside the old window) are distinct");
-        assert_eq!(expr.eval(f64::NAN, f64::NAN, 0.0, 0.0)[0], 0.0, "a NaN equals nothing");
+        assert_eq!(
+            expr.eval(1.0, 1.0, 0.0, 0.0)[0],
+            1.0,
+            "a value equals itself"
+        );
+        assert_eq!(
+            expr.eval(0.0, -0.0, 0.0, 0.0)[0],
+            1.0,
+            "the two zeros are equal"
+        );
+        assert_eq!(
+            expr.eval(1.0, one_ulp, 0.0, 0.0)[0],
+            0.0,
+            "values one ulp apart are distinct"
+        );
+        assert_eq!(
+            expr.eval(0.0, 5.0e-15, 0.0, 0.0)[0],
+            0.0,
+            "values 5e-15 apart (inside the old window) are distinct"
+        );
+        assert_eq!(
+            expr.eval(0.0, 2.0e-14, 0.0, 0.0)[0],
+            0.0,
+            "values 2e-14 apart (outside the old window) are distinct"
+        );
+        assert_eq!(
+            expr.eval(f64::NAN, f64::NAN, 0.0, 0.0)[0],
+            0.0,
+            "a NaN equals nothing"
+        );
     }
 
     #[test]
