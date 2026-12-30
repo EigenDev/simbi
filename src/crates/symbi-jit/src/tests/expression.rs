@@ -88,3 +88,31 @@ fn unsupported_node_is_rejected_not_miscompiled() {
     };
     assert!(matches!(compile(&lowered), Err(JitError::Unsupported(_))));
 }
+
+#[test]
+fn field_precision_controls_each_intermediate_and_output_stride() {
+    let mut graph = Graph::new();
+    let large = p(&mut graph, "large");
+    let unit = p(&mut graph, "unit");
+    let sum = graph.element_wise(ElementWiseOp::Add, vec![large, unit], None);
+    let difference = graph.element_wise(ElementWiseOp::Sub, vec![sum, large], None);
+    let lowered = scalarize(&graph, difference, "rounding");
+    let inputs: Vec<f32> = lowered
+        .params
+        .iter()
+        .map(|param| match param.name.as_str() {
+            "large" => 16777216.0,
+            "unit" => 1.0,
+            name => panic!("unexpected input {name}"),
+        })
+        .collect();
+    assert_eq!(inputs.len(), 2);
+    let wide: Vec<_> = inputs.iter().copied().map(f64::from).collect();
+    assert_eq!(Cpu.eval_at(&lowered, &wide), [1.0]);
+    assert_eq!(Cpu.eval_at(&lowered, &inputs), [0.0]);
+    let mut output = [-5.0_f32; 3];
+    compile_for::<f32>(&lowered)
+        .unwrap()
+        .call(&inputs, &mut output[1..2]);
+    assert_eq!(output, [-5.0, 0.0, -5.0]);
+}

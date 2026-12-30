@@ -22,7 +22,7 @@ pub(super) fn translate_stmts(
     b: &mut FunctionBuilder,
     stmts: &[ScalarStmt],
     vars: &mut HashMap<String, LocalSlot>,
-    shims: &HashMap<&'static str, (cranelift_codegen::ir::FuncRef, usize)>,
+    shims: &super::MathCalls,
     stencil: &StencilCtx,
     next_var: &mut u32,
     loop_exit: Option<Block>,

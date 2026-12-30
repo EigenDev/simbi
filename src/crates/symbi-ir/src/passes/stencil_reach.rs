@@ -256,21 +256,21 @@ fn component_reach(e: &ScalarExpr, axis: usize, env: &AffineEnv, lets: &LetExprs
 /// recursively collect every FieldLoadAt in an expression tree into the report.
 /// components are walked too: a nested load used as an index is itself recorded
 /// (and the outer component that contains it classifies as Unbounded).
-fn visit_expr(e: &ScalarExpr, env: &AffineEnv, lets: &LetExprs, report: &mut ReachReport) {
+fn visit_expr(
+    e: &ScalarExpr,
+    env: &AffineEnv,
+    lets: &LetExprs,
+    record: &mut impl FnMut(&str, &[ScalarExpr], &AffineEnv, &LetExprs),
+) {
     if let ScalarExpr::FieldLoadAt {
         field_key,
         components,
     } = e
     {
-        let axes: Vec<AxisReach> = components
-            .iter()
-            .enumerate()
-            .map(|(ax, comp)| component_reach(comp, ax, env, lets))
-            .collect();
-        report.record(field_key, &axes);
+        record(field_key, components, env, lets);
     }
     for child in e.children() {
-        visit_expr(child, env, lets, report);
+        visit_expr(child, env, lets, record);
     }
 }
 
@@ -282,17 +282,17 @@ fn visit_stmts(
     stmts: &[ScalarStmt],
     env: &mut AffineEnv,
     lets: &mut LetExprs,
-    report: &mut ReachReport,
+    record: &mut impl FnMut(&str, &[ScalarExpr], &AffineEnv, &LetExprs),
 ) {
     for stmt in stmts {
         // sub-bodies first: a Scope's result references lets declared inside
         // its own body, so the body's bindings must be in the environment
         // before the immediate expression is classified.
         for body in stmt.child_stmt_bodies() {
-            visit_stmts(body, env, lets, report);
+            visit_stmts(body, env, lets, record);
         }
         if let Some(e) = stmt.child_expr() {
-            visit_expr(e, env, lets, report);
+            visit_expr(e, env, lets, record);
         }
         if let ScalarStmt::Let { name, value, .. } = stmt {
             if let Some(f) = affine(value, env) {
@@ -307,13 +307,53 @@ fn visit_stmts(
 /// FieldLoadAt in the body and the output expressions, classified and joined.
 pub fn stencil_reach(k: &KernelScalarized) -> ReachReport {
     let mut report = ReachReport::default();
+    visit_loads(k, |key, components, env, lets| {
+        let axes: Vec<_> = components
+            .iter()
+            .enumerate()
+            .map(|(ax, comp)| component_reach(comp, ax, env, lets))
+            .collect();
+        report.record(key, &axes);
+    });
+    report
+}
+
+/// signed ghost depths for callers with one shared layout and affine indices.
+/// absolute and data-dependent addressing require a separate bounds proof.
+pub fn stencil_halo(kernel: &KernelScalarized, ndim: usize) -> Option<Vec<(u32, u32)>> {
+    let mut halo = Some(vec![(0, 0); ndim]);
+    visit_loads(kernel, |_, components, env, _| {
+        let Some(depths) = halo.as_mut() else { return };
+        if components.len() != ndim {
+            halo = None;
+            return;
+        }
+        for (axis, component) in components.iter().enumerate() {
+            let Some(offset) = affine(component, env)
+                .filter(|form| form.is_unit_stencil(axis))
+                .and_then(|form| i32::try_from(form.constant).ok())
+            else {
+                halo = None;
+                return;
+            };
+            let (low, high) = &mut depths[axis];
+            let depth = if offset < 0 { low } else { high };
+            *depth = (*depth).max(offset.unsigned_abs());
+        }
+    });
+    halo
+}
+
+fn visit_loads(
+    k: &KernelScalarized,
+    mut record: impl FnMut(&str, &[ScalarExpr], &AffineEnv, &LetExprs),
+) {
     let mut env = AffineEnv::new();
     let mut lets = LetExprs::new();
-    visit_stmts(&k.body, &mut env, &mut lets, &mut report);
+    visit_stmts(&k.body, &mut env, &mut lets, &mut record);
     for out in &k.outputs {
-        visit_expr(out, &env, &lets, &mut report);
+        visit_expr(out, &env, &lets, &mut record);
     }
-    report
 }
 
 #[cfg(test)]

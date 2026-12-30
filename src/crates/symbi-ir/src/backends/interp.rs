@@ -26,23 +26,26 @@ use crate::passes::scalarize::{
     BinaryKind, LoweredFn, ScalarExpr, ScalarStmt, UnaryKind, scalarize_kernel,
 };
 
-/// a scalar value during interpretation: a float, or a boolean (from
-/// comparisons / classifications, consumed by `Select` and bitwise-logical ops).
+use crate::emit::FieldFloat;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Value {
-    F(f64),
+enum Value<Sc> {
+    // address arithmetic keeps its integer width until a field conversion.
+    Index(i64),
+    F(Sc),
     B(bool),
 }
 
-impl Value {
-    fn as_f(self) -> f64 {
+impl<Sc: FieldFloat> Value<Sc> {
+    fn as_f(self) -> Sc {
         match self {
+            Value::Index(ii) => Sc::from_f64(ii as f64),
             Value::F(x) => x,
             Value::B(b) => {
                 if b {
-                    1.0
+                    Sc::ONE
                 } else {
-                    0.0
+                    Sc::ZERO
                 }
             }
         }
@@ -50,17 +53,18 @@ impl Value {
     fn as_b(self) -> bool {
         match self {
             Value::B(b) => b,
-            Value::F(x) => x != 0.0,
+            Value::Index(ii) => ii != 0,
+            Value::F(x) => x != Sc::ZERO,
         }
     }
 }
 
-type Env = HashMap<String, Value>;
+type Env<Sc> = HashMap<String, Value<Sc>>;
 
 /// resolves a stencil field read `field_key[coord]` to its value, for the
 /// kernel interpreter. `None` in the elemental path, whose graphs are
 /// FieldLoadAt-free. the coord is one integer index per spatial axis.
-type FieldRead<'a> = Option<&'a dyn Fn(&str, &[i64]) -> f64>;
+type FieldRead<'a, Sc> = Option<&'a dyn Fn(&str, &[i64]) -> Sc>;
 
 /// a compute backend for the scalarized IR. `Cpu` interprets in-process; the
 /// GPU instances emit + JIT + dispatch (see the module header).
@@ -75,6 +79,13 @@ pub struct Cpu;
 
 impl Backend for Cpu {
     fn eval_elemental(&self, f: &LoweredFn, inputs: &[f64]) -> Vec<f64> {
+        self.eval_at(f, inputs)
+    }
+}
+
+impl Cpu {
+    /// evaluate in the field precision, including intermediates and math calls.
+    pub fn eval_at<Sc: FieldFloat>(&self, f: &LoweredFn, inputs: &[Sc]) -> Vec<Sc> {
         assert_eq!(
             f.params.len(),
             inputs.len(),
@@ -111,7 +122,7 @@ enum Flow {
     Break,
 }
 
-fn exec_stmt(stmt: &ScalarStmt, env: &mut Env, fr: FieldRead) -> Flow {
+fn exec_stmt<Sc: FieldFloat>(stmt: &ScalarStmt, env: &mut Env<Sc>, fr: FieldRead<'_, Sc>) -> Flow {
     match stmt {
         ScalarStmt::Let { name, value, .. }
         | ScalarStmt::LetMut {
@@ -138,7 +149,7 @@ fn exec_stmt(stmt: &ScalarStmt, env: &mut Env, fr: FieldRead) -> Flow {
             use crate::dim::DimExpr;
             let DimExpr::Literal(n) = bound;
             'outer: for i in 0..*n {
-                env.insert(iter.clone(), Value::F(i as f64));
+                env.insert(iter.clone(), Value::Index(i as i64));
                 for s in body {
                     if exec_stmt(s, env, fr) == Flow::Break {
                         break 'outer;
@@ -205,7 +216,7 @@ fn exec_stmt(stmt: &ScalarStmt, env: &mut Env, fr: FieldRead) -> Flow {
     }
 }
 
-fn eval_expr(e: &ScalarExpr, env: &Env, fr: FieldRead) -> Value {
+fn eval_expr<Sc: FieldFloat>(e: &ScalarExpr, env: &Env<Sc>, fr: FieldRead<'_, Sc>) -> Value<Sc> {
     match e {
         ScalarExpr::Const(c) => eval_const(c),
         ScalarExpr::Var(name) => *env
@@ -214,10 +225,12 @@ fn eval_expr(e: &ScalarExpr, env: &Env, fr: FieldRead) -> Value {
         ScalarExpr::BinOp(op, a, b) => {
             eval_binop(*op, eval_expr(a, env, fr), eval_expr(b, env, fr))
         }
-        ScalarExpr::UnaryOp(UnaryKind::Neg, a) => Value::F(-eval_expr(a, env, fr).as_f()),
+        ScalarExpr::UnaryOp(UnaryKind::Neg, a) => match eval_expr(a, env, fr) {
+            Value::Index(ii) => Value::Index(-ii),
+            value => Value::F(-value.as_f()),
+        },
         ScalarExpr::UnaryOp(UnaryKind::Not, a) => Value::B(!eval_expr(a, env, fr).as_b()),
-        // numeric promotion: the interpreter is f64-based, so the int->float cast is
-        // the identity (the value is already evaluated as f64).
+        // promote integer coordinates at the field precision.
         ScalarExpr::Cast { value, .. } => Value::F(eval_expr(value, env, fr).as_f()),
         ScalarExpr::Select { cond, then, else_ } => {
             if eval_expr(cond, env, fr).as_b() {
@@ -231,8 +244,16 @@ fn eval_expr(e: &ScalarExpr, env: &Env, fr: FieldRead) -> Value {
             method,
             args,
         } => {
-            let recv = eval_expr(receiver, env, fr).as_f();
-            let argv: Vec<f64> = args.iter().map(|a| eval_expr(a, env, fr).as_f()).collect();
+            let receiver = eval_expr(receiver, env, fr);
+            if let (Value::Index(numerator), "div_euclid", [denominator]) =
+                (receiver, method.as_str(), args.as_slice())
+            {
+                if let Value::Index(divisor) = eval_expr(denominator, env, fr) {
+                    return Value::Index(numerator.div_euclid(divisor));
+                }
+            }
+            let recv = receiver.as_f();
+            let argv: Vec<Sc> = args.iter().map(|a| eval_expr(a, env, fr).as_f()).collect();
             eval_method(recv, method, &argv)
         }
         ScalarExpr::FieldLoadAt {
@@ -244,7 +265,10 @@ fn eval_expr(e: &ScalarExpr, env: &Env, fr: FieldRead) -> Value {
             });
             let coord: Vec<i64> = components
                 .iter()
-                .map(|c| eval_expr(c, env, fr).as_f().round() as i64)
+                .map(|component| match eval_expr(component, env, fr) {
+                    Value::Index(ii) => ii,
+                    value => value.as_f().to_f64().round() as i64,
+                })
                 .collect();
             Value::F(read(field_key, &coord))
         }
@@ -258,18 +282,32 @@ fn eval_expr(e: &ScalarExpr, env: &Env, fr: FieldRead) -> Value {
     }
 }
 
-fn eval_const(c: &ConstValue) -> Value {
+fn eval_const<Sc: FieldFloat>(c: &ConstValue) -> Value<Sc> {
     match c {
-        ConstValue::F64(v) => Value::F(*v),
-        ConstValue::F32(v) => Value::F(*v as f64),
-        ConstValue::I32(v) => Value::F(*v as f64),
-        ConstValue::U32(v) => Value::F(*v as f64),
+        ConstValue::F64(v) => Value::F(Sc::from_f64(*v)),
+        ConstValue::F32(v) => Value::F(Sc::from_f64(*v as f64)),
+        ConstValue::I32(v) => Value::Index(i64::from(*v)),
+        ConstValue::U32(v) => Value::Index(i64::from(*v)),
         ConstValue::Bool(b) => Value::B(*b),
     }
 }
 
-fn eval_binop(op: BinaryKind, a: Value, b: Value) -> Value {
+fn eval_binop<Sc: FieldFloat>(op: BinaryKind, a: Value<Sc>, b: Value<Sc>) -> Value<Sc> {
     use BinaryKind::*;
+    if let (Value::Index(lhs), Value::Index(rhs)) = (a, b) {
+        match op {
+            Add => return Value::Index(lhs + rhs),
+            Sub => return Value::Index(lhs - rhs),
+            Mul => return Value::Index(lhs * rhs),
+            Eq => return Value::B(lhs == rhs),
+            Ne => return Value::B(lhs != rhs),
+            Lt => return Value::B(lhs < rhs),
+            Le => return Value::B(lhs <= rhs),
+            Gt => return Value::B(lhs > rhs),
+            Ge => return Value::B(lhs >= rhs),
+            _ => {}
+        }
+    }
     match op {
         Add => Value::F(a.as_f() + b.as_f()),
         Sub => Value::F(a.as_f() - b.as_f()),
@@ -287,24 +325,23 @@ fn eval_binop(op: BinaryKind, a: Value, b: Value) -> Value {
     }
 }
 
-fn eval_method(recv: f64, method: &str, args: &[f64]) -> Value {
+fn eval_method<Sc: FieldFloat>(recv: Sc, method: &str, args: &[Sc]) -> Value<Sc> {
     match method {
         "sqrt" => Value::F(recv.sqrt()),
         // abs/min/max use the plain `a<b?a:b` ternary (the NaN-symmetric
         // f64::abs/min/max would diverge) — so the interpreter
         // matches the cuda emit, the cranelift jit, and the f64/f32 `Numeric`
         // carrier bit-for-bit at NaN / signed-zero.
-        "abs" => Value::F(if recv < 0.0 { -recv } else { recv }),
+        "abs" => Value::F(if recv < Sc::ZERO { -recv } else { recv }),
         "min" => Value::F(if recv < args[0] { recv } else { args[0] }),
         "max" => Value::F(if recv > args[0] { recv } else { args[0] }),
         "floor" => Value::F(recv.floor()),
         "ceil" => Value::F(recv.ceil()),
         "round" => Value::F(recv.round()),
         "trunc" => Value::F(recv.trunc()),
-        // integer floor division held in the f64-based interpreter: the operands
-        // are exact small integers, so floor(a/b) is the exact euclidean quotient.
+        // field-valued integral operands share the floor-division rule.
         "div_euclid" => Value::F((recv / args[0]).floor()),
-        "fmod" => Value::F(recv % args[0]),
+        "fmod" => Value::F(recv.fmod(args[0])),
         "sin" => Value::F(recv.sin()),
         "cos" => Value::F(recv.cos()),
         "tan" => Value::F(recv.tan()),
@@ -324,9 +361,9 @@ fn eval_method(recv: f64, method: &str, args: &[f64]) -> Value {
         "acosh" => Value::F(recv.acosh()),
         "atanh" => Value::F(recv.atanh()),
         "powf" => Value::F(recv.powf(args[0])),
-        "powi" => Value::F(recv.powi(args[0] as i32)),
+        "powi" => Value::F(recv.powi(args[0].to_f64() as i32)),
         "hypot" => Value::F(recv.hypot(args[0])),
-        "is_finite" => Value::B(recv.is_finite()),
+        "is_finite" => Value::B(recv.is_finite_mask()),
         "is_nan" => Value::B(recv.is_nan()),
         other => panic!("interp: unsupported method '.{other}()'"),
     }
@@ -334,7 +371,7 @@ fn eval_method(recv: f64, method: &str, args: &[f64]) -> Value {
 
 // ---- kernel interpreter (the stencil case, over host buffers) -----------
 //
-// runs a scalarized kernel over a domain on host f64 buffers: iterates the
+// runs a scalarized kernel over a domain on host field buffers: iterates the
 // cells, resolves field reads (cell loads + stencil-shifted `FieldLoadAt`),
 // evaluates the shared body, and writes the per-cell outputs. the same
 // `KernelEmitInputs` spec either emits CUDA (`emit_kernel_from_lowering`) or
@@ -346,15 +383,15 @@ fn eval_method(recv: f64, method: &str, args: &[f64]) -> Value {
 /// a read-only host field buffer with its view-ABI layout: `lo[axis]` is the
 /// buffer's per-axis origin, `extent[axis]` its per-axis size (the stride
 /// source). indexing matches `emit::emit_flat_index`.
-pub struct CpuField<'a> {
-    pub data: &'a [f64],
+pub struct CpuField<'a, Sc = f64> {
+    pub data: &'a [Sc],
     pub lo: &'a [i32],
     pub extent: &'a [u32],
 }
 
 /// a writable host field buffer (the kernel's output target).
-pub struct CpuFieldMut<'a> {
-    pub data: &'a mut [f64],
+pub struct CpuFieldMut<'a, Sc = f64> {
+    pub data: &'a mut [Sc],
     pub lo: &'a [i32],
     pub extent: &'a [u32],
 }
@@ -371,7 +408,12 @@ fn flat_index(coord: &[i64], lo: &[i32], extent: &[u32], ndim: usize) -> usize {
     symbi_algebra::strides_from_extent(&ext_i64[..ndim], &mut strides[..ndim]);
     let mut idx: i64 = 0;
     for ax in 0..ndim {
-        idx += (coord[ax] - lo[ax] as i64) * strides[ax];
+        let offset = coord[ax] - i64::from(lo[ax]);
+        assert!(
+            (0..ext_i64[ax]).contains(&offset),
+            "stencil read outside field along axis {ax}"
+        );
+        idx += offset * strides[ax];
     }
     assert!(
         idx >= 0,
@@ -384,13 +426,13 @@ impl Cpu {
     /// run a scalarized kernel over the domain `[dom_lo, dom_lo + grid_size)`
     /// per axis. `inputs` / `outputs` / `scalars` line up with `spec`'s
     /// `field_inputs` / `field_writes` / `scalar_params`.
-    pub fn run_kernel(
+    pub fn run_kernel<Sc: FieldFloat>(
         &self,
         graph: &Graph,
         spec: &KernelEmitInputs,
-        inputs: &[CpuField],
-        outputs: &mut [CpuFieldMut],
-        scalars: &[f64],
+        inputs: &[CpuField<'_, Sc>],
+        outputs: &mut [CpuFieldMut<'_, Sc>],
+        scalars: &[Sc],
         grid_sizes: &[u32],
         dom_los: &[i32],
     ) {
@@ -410,11 +452,11 @@ impl Cpu {
         let sc = scalarize_kernel(graph, &output_nodes);
 
         // field_key -> input buffer, for cell loads and stencil reads.
-        let mut in_map: HashMap<&str, &CpuField> = HashMap::new();
+        let mut in_map: HashMap<&str, &CpuField<'_, Sc>> = HashMap::new();
         for ((key, _), buf) in spec.field_inputs.iter().zip(inputs.iter()) {
             in_map.insert(key.as_str(), buf);
         }
-        let field_read = |key: &str, coord: &[i64]| -> f64 {
+        let field_read = |key: &str, coord: &[i64]| -> Sc {
             let f = in_map
                 .get(key)
                 .unwrap_or_else(|| panic!("interp: no buffer for field '{key}'"));
@@ -435,7 +477,7 @@ impl Cpu {
             // per-cell environment: coord components, field cell loads, scalars.
             let mut env = Env::new();
             for ax in 0..ndim {
-                env.insert(format!("_coord_{ax}"), Value::F(coord[ax] as f64));
+                env.insert(format!("_coord_{ax}"), Value::Index(coord[ax]));
             }
             for (key, _) in spec.field_inputs {
                 env.insert(

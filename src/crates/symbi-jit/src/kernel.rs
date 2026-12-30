@@ -7,14 +7,12 @@
 //   cargo check -p symbi-jit
 // =============================================================================
 
-use cranelift_codegen::settings::Configurable;
-use cranelift_codegen::settings;
 use cranelift_codegen::ir::InstBuilder;
 use cranelift_module::Module;
-use super::{
-    AbiParam, CodeMemory, CompiledKernel, FuncId, FunctionBuilder, FunctionBuilderContext, HashMap,
-    JITBuilder, JITModule, JitError, Linkage, LocalSlot, MemFlags, ScalarExpr, Signature,
-    StencilCtx, Value, collect_let_defs, emit_flat_index, shim_table, shim_table_f32,
+use super::{native_module,
+    AbiParam, CompiledKernel, FunctionBuilder, FunctionBuilderContext, HashMap,
+    JitError, Linkage, LocalSlot, MemFlags, ScalarExpr, Signature,
+    StencilCtx, Value, collect_let_defs, emit_flat_index,
     translate_expr, translate_stmts, types,
 };
 
@@ -54,11 +52,7 @@ pub fn compile_kernel_prec(
     ndim: usize,
     precision: symbi_ir::emit::Precision,
 ) -> Result<CompiledKernel, JitError> {
-    let fty = if matches!(precision, symbi_ir::emit::Precision::F32) {
-        types::F32
-    } else {
-        types::F64
-    };
+    let fty = super::float_type(precision);
     let fbytes = fty.bytes() as i64;
     let write_nodes: Vec<symbi_ir::graph::NodeId> =
         field_writes.iter().map(|write| write.value).collect();
@@ -70,51 +64,11 @@ pub fn compile_kernel_prec(
         .map(|(i, k)| (k.as_str().to_string(), i))
         .collect();
 
-    // ---- module + shims (same setup as `compile`) ----
-    let mut flags = settings::builder();
-    flags.set("use_colocated_libcalls", "false").unwrap();
-    flags.set("is_pic", "false").unwrap();
-    // optimize: the JIT'd kernel runs the whole per-cell body (godunov + source) per cell, so the
-    // codegen quality matters — Cranelift defaults to `opt_level=none`, which leaves it well behind
-    // the AOT rustc `-O` kernels. "speed" enables GVN / licm / redundant-load elimination / better
-    // regalloc without FP reassociation or auto-FMA (Cranelift never contracts FMA), so the
-    // bit-identity still holds (interp == cranelift).
-    flags.set("opt_level", "speed").unwrap();
-    let isa = cranelift_native::builder()
-        .map_err(|e| JitError::Codegen(format!("native isa: {e}")))?
-        .finish(settings::Flags::new(flags))
-        .map_err(|e| JitError::Codegen(format!("isa finish: {e}")))?;
-    // the transcendental shims at the runtime precision (f32 kernel -> native f32 libm shims, so
-    // no promote/demote around the call). one JITModule per compile, so same-named f32/f64 symbols
-    // never collide.
-    let shims = if fty == types::F32 {
-        shim_table_f32()
-    } else {
-        shim_table()
-    };
-    let mut jb = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
-    for (name, _, ptr) in shims {
-        jb.symbol(*name, *ptr);
-    }
-    let mut memory = CodeMemory(Some(JITModule::new(jb)));
+    let (mut memory, shim_ids) = native_module(fty)?;
     let module = memory.0.as_mut().unwrap();
     let ptr_ty = module.target_config().pointer_type();
     let psz = ptr_ty.bytes() as i32;
 
-    let mut shim_ids: HashMap<&'static str, (FuncId, usize)> = HashMap::new();
-    for (name, arity, _) in shims {
-        let mut sig = module.make_signature();
-        for _ in 0..*arity {
-            sig.params.push(AbiParam::new(fty));
-        }
-        sig.returns.push(AbiParam::new(fty));
-        let id = module
-            .declare_function(name, Linkage::Import, &sig)
-            .map_err(|e| JitError::Codegen(format!("declare shim '{name}': {e}")))?;
-        shim_ids.insert(name, (id, *arity));
-    }
-
-    // ---- entry: fn(coord, lo, extent, in_bufs, scalars, out_bufs) — 6 pointers ----
     let mut ctx = module.make_context();
     ctx.func.signature = Signature::new(module.target_config().default_call_conv);
     for _ in 0..6 {
@@ -137,6 +91,7 @@ pub fn compile_kernel_prec(
         let fref = module.declare_func_in_func(*id, b.func);
         shim_refs.insert(name, (fref, *arity));
     }
+    let shim_refs = super::MathCalls { fty, functions: shim_refs };
 
     // load coord / lo / extent into i64 registers.
     let mut coord_i = Vec::with_capacity(ndim);
@@ -217,6 +172,9 @@ pub fn compile_kernel_prec(
         let base = b
             .ins()
             .load(ptr_ty, MemFlags::trusted(), out_bufs, k as i32 * psz);
+        if b.func.dfg.value_type(v) != fty {
+            return Err(JitError::Unsupported("kernel output must be floating point".into()));
+        }
         let addr = b.ins().iadd(base, idx0_off);
         b.ins().store(MemFlags::trusted(), v, addr, 0);
     }
@@ -252,6 +210,8 @@ pub fn compile_kernel_prec(
 
     Ok(CompiledKernel {
         _module: memory,
+        halo: symbi_ir::passes::stencil_reach::stencil_halo(&sc, ndim),
+        precision,
         cell,
         ndim,
         n_in,

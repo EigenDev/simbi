@@ -334,3 +334,121 @@ fn kernel_run_parallel_matches_serial_and_interp() {
         }
     }
 }
+
+fn east_neighbor() -> (Graph, symbi_ir::KernelWrite) {
+    let mut graph = Graph::new();
+    let xx = graph.add_scalar_param("_coord_0", ElementTy::I32);
+    let yy = graph.add_scalar_param("_coord_1", ElementTy::I32);
+    let one = graph.add_const(ConstValue::I32(1), None);
+    let east = graph.element_wise(ElementWiseOp::Add, vec![xx, one], None);
+    let sample = graph.load_at(symbi_ir::Symbol::intern("state"), vec![east, yy], None);
+    (graph, symbi_ir::KernelWrite::new("out", "out", sample))
+}
+
+#[test]
+fn one_sided_stencil_checks_the_halo_before_reading_the_next_row() {
+    let (graph, write) = east_neighbor();
+    let kernel = compile_kernel(&graph, &["state".into()], &[], &[write], 2).unwrap();
+    let input = [1., 2., 3., 4.];
+    let mut output = [0.; 4];
+    kernel.run(
+        &[1, 2],
+        &[0, 0],
+        &[0; 2],
+        &[2; 2],
+        &[&input],
+        &[],
+        &mut [&mut output],
+    );
+    assert_eq!(output, [2., 0., 4., 0.]);
+    for parallel in [false, true] {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let run = if parallel {
+                crate::CompiledKernel::run_parallel
+            } else {
+                crate::CompiledKernel::run
+            };
+            run(
+                &kernel,
+                &[1, 1],
+                &[1, 0],
+                &[0; 2],
+                &[2; 2],
+                &[&input],
+                &[],
+                &mut [&mut output],
+            );
+        }));
+        assert!(
+            result.is_err(),
+            "the east neighbor crossed the row boundary"
+        );
+        assert_eq!(output, [2., 0., 4., 0.]);
+    }
+}
+
+#[test]
+fn single_precision_neighbor_addresses_keep_integer_coordinates() {
+    use symbi_ir::backends::interp::{CpuField, CpuFieldMut};
+    use symbi_ir::backends::kernel::KernelEmitInputs;
+    use symbi_ir::emit::{Precision, Target, TargetConfig};
+
+    let (graph, write) = east_neighbor();
+    let spec = KernelEmitInputs {
+        kernel_name: "east",
+        coalesce_layout: false,
+        ndim: 2,
+        target: TargetConfig {
+            target: Target::Cuda,
+            precision: Precision::F32,
+        },
+        field_inputs: &[("state".into(), "state".into())],
+        scalar_params: &[],
+        field_writes: &[write],
+        coord_components: &[0, 1],
+        device_preamble: &[],
+        tile_spec: None,
+    };
+    let lo = [1 << 24, -3];
+    let extent = [3, 2];
+    let input = [1_f32, 2., 3., 4., 5., 6.];
+    let mut interpreted = [0_f32; 6];
+    let mut compiled = [0_f32; 6];
+    Cpu.run_kernel(
+        &graph,
+        &spec,
+        &[CpuField {
+            data: &input,
+            lo: &lo,
+            extent: &extent,
+        }],
+        &mut [CpuFieldMut {
+            data: &mut interpreted,
+            lo: &lo,
+            extent: &extent,
+        }],
+        &[],
+        &[2; 2],
+        &lo,
+    );
+    let kernel = crate::compile_kernel_prec(
+        &graph,
+        &["state".into()],
+        &[],
+        spec.field_writes,
+        2,
+        Precision::F32,
+    )
+    .unwrap();
+    kernel.run_parallel(
+        &[2; 2],
+        &lo,
+        &lo,
+        &extent,
+        &[&input],
+        &[],
+        &mut [&mut compiled],
+    );
+    assert_eq!(interpreted, [2., 3., 0., 5., 6., 0.]);
+    assert_eq!(compiled, interpreted);
+}

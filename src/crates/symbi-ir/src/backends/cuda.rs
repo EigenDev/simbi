@@ -70,15 +70,27 @@ pub fn emit_source_kernel(
     outputs: &[NodeId],
     entry_name: &str,
 ) -> String {
+    emit_source_kernel_at(graph, params, outputs, entry_name, crate::emit::Precision::F64)
+}
+
+/// bind the pointers and the full source expression to one field width.
+pub fn emit_source_kernel_at(
+    graph: &Graph,
+    params: &[String],
+    outputs: &[NodeId],
+    entry_name: &str,
+    precision: crate::emit::Precision,
+) -> String {
+    let element = precision.c_type();
     let mut s = String::new();
 
     // signature.
     s.push_str(&format!("extern \"C\" __global__ void {entry_name}(\n"));
     for k in 0..params.len() {
-        s.push_str(&format!("    const double* param_{k},\n"));
+        s.push_str(&format!("    const {element}* param_{k},\n"));
     }
     for k in 0..outputs.len() {
-        s.push_str(&format!("    double* out_{k},\n"));
+        s.push_str(&format!("    {element}* out_{k},\n"));
     }
     s.push_str("    unsigned int n_cells\n");
     s.push_str(") {\n");
@@ -104,7 +116,7 @@ pub fn emit_source_kernel(
         let f = scalarize(graph, out_node, "source_term");
         for stmt in &f.body {
             s.push_str("        ");
-            emit_stmt(&mut s, stmt);
+            emit_stmt_at(&mut s, stmt, precision);
             s.push('\n');
         }
         debug_assert_eq!(
@@ -113,7 +125,7 @@ pub fn emit_source_kernel(
             "source-kernel output node must be rank-0 (one scalar component)",
         );
         s.push_str(&format!("        out_{k}[i] = "));
-        emit_expr(&mut s, &f.results[0]);
+        emit_expr_at(&mut s, &f.results[0], precision);
         s.push_str(";\n");
         s.push_str("    }\n");
     }

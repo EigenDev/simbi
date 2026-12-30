@@ -123,12 +123,10 @@ pub(super) fn translate_expr(
     b: &mut FunctionBuilder,
     expr: &ScalarExpr,
     vars: &HashMap<String, LocalSlot>,
-    shims: &HashMap<&'static str, (cranelift_codegen::ir::FuncRef, usize)>,
+    shims: &super::MathCalls,
     stencil: Option<&StencilCtx>,
 ) -> Result<Value, JitError> {
-    // the runtime float type: F64 default; F32 for a reduced-precision kernel run. the scalar-fn
-    // path (no stencil) is always f64.
-    let fty = stencil.map_or(types::F64, |s| s.fty);
+    let fty = shims.fty;
     Ok(match expr {
         ScalarExpr::Const(c) => match c {
             ConstValue::F64(v) => fconst(b, fty, *v),
@@ -224,7 +222,7 @@ pub(super) fn translate_expr(
                 _ => {}
             }
             // everything else goes through the std shim (bit-identical to the interpreter).
-            let (fref, arity) = *shims
+            let (fref, arity) = *shims.functions
                 .get(method.as_str())
                 .ok_or_else(|| JitError::Unsupported(format!("method '.{method}()'")))?;
             let mut call_args = Vec::with_capacity(arity);

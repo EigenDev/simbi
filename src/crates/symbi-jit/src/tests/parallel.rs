@@ -336,3 +336,48 @@ fn run_cover_raw_matches_run_parallel_raw_3d() {
         }
     }
 }
+
+#[test]
+fn single_precision_stencil_checks_buffer_width_before_dispatch() {
+    let mut graph = Graph::new();
+    let source = p(&mut graph, "in");
+    let twice = graph.element_wise(ElementWiseOp::Add, vec![source, source], None);
+    let kernel = compile_kernel_prec(
+        &graph,
+        &["in".into()],
+        &[],
+        &[symbi_ir::KernelWrite::new("out", "out", twice)],
+        1,
+        symbi_ir::emit::Precision::F32,
+    )
+    .unwrap();
+    let values = [-1.0_f32, 3.0, -2.0, 0.25];
+    let mut serial = [13.0_f32; 4];
+    let mut parallel = serial;
+    kernel.run(&[2], &[1], &[0], &[4], &[&values], &[], &mut [&mut serial]);
+    kernel.run_parallel(
+        &[2],
+        &[1],
+        &[0],
+        &[4],
+        &[&values],
+        &[],
+        &mut [&mut parallel],
+    );
+    assert_eq!(serial, [13.0, 6.0, -4.0, 13.0]);
+    assert_eq!(parallel, serial);
+    let mut wide = [13.0_f64; 4];
+    let invalid = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        kernel.run_parallel(
+            &[2],
+            &[1],
+            &[0],
+            &[4],
+            &[&[1.0_f64; 4]],
+            &[],
+            &mut [&mut wide],
+        );
+    }));
+    assert!(invalid.is_err());
+    assert_eq!(wide, [13.0; 4]);
+}

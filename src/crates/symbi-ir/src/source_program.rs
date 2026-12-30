@@ -99,11 +99,21 @@ impl SourceProgram {
     /// given entry name: one input pointer per param, one output pointer per
     /// output, elementwise over `n_cells`.
     pub fn cuda_source_kernel(&self, entry_name: &str) -> String {
-        crate::backends::cuda::emit_source_kernel(
+        self.cuda_source_kernel_at(entry_name, crate::emit::Precision::F64)
+    }
+
+    /// render an elemental kernel whose inputs, operations and results share one precision.
+    pub fn cuda_source_kernel_at(
+        &self,
+        entry_name: &str,
+        precision: crate::emit::Precision,
+    ) -> String {
+        crate::backends::cuda::emit_source_kernel_at(
             &self.graph,
             &self.params,
             &self.outputs,
             entry_name,
+            precision,
         )
     }
 }

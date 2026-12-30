@@ -7,7 +7,7 @@
 //   cargo check -p symbi-jit
 // =============================================================================
 
-use super::CodeMemory;
+use super::{CodeMemory, FieldFloat, Precision};
 
 // =============================================================================
 // stencil kernels: JIT a scalarized kernel — cell loads + `FieldLoadAt`
@@ -29,6 +29,8 @@ pub struct CompiledKernel {
         *const f64,        // scalars [n_scalar]
         *mut *mut f64,     // output buffer bases [n_out]
     ),
+    pub(super) precision: Precision,
+    pub(super) halo: Option<Vec<(u32, u32)>>,
     pub(super) ndim: usize,
     pub(super) n_in: usize,
     pub(super) n_out: usize,
@@ -52,27 +54,69 @@ unsafe impl Send for SharedBufs {}
 unsafe impl Sync for SharedBufs {}
 
 impl CompiledKernel {
+    /// check the field ABI and the output window before erasing the element type.
+    #[allow(clippy::too_many_arguments)]
+    fn validate_layout<Sc: FieldFloat>(
+        &self,
+        grid: &[u32],
+        start: &[i32],
+        lo: &[i32],
+        extent: &[u32],
+        inputs: &[&[Sc]],
+        scalars: &[f64],
+        outputs: &[&mut [Sc]],
+    ) {
+        assert_eq!(
+            Sc::PRECISION,
+            self.precision,
+            "kernel field precision mismatch"
+        );
+        assert_eq!(inputs.len(), self.n_in);
+        assert_eq!(outputs.len(), self.n_out);
+        assert_eq!(scalars.len(), self.n_scalar);
+        for length in [grid.len(), start.len(), lo.len(), extent.len()] {
+            assert_eq!(length, self.ndim);
+        }
+        let halo = self
+            .halo
+            .as_deref()
+            .expect("safe stencil dispatch requires bounded relative indices");
+        let mut volume = 1usize;
+        for dd in 0..self.ndim {
+            let offset = i64::from(start[dd]) - i64::from(lo[dd]);
+            let (left, right) = halo[dd];
+            let end = offset + i64::from(grid[dd]);
+            assert!(
+                offset >= i64::from(left) && end + i64::from(right) <= i64::from(extent[dd]),
+                "kernel stencil exceeds field on axis {dd}"
+            );
+            volume = volume
+                .checked_mul(extent[dd] as usize)
+                .expect("field volume overflow");
+        }
+        assert!(inputs.iter().all(|field| field.len() >= volume));
+        assert!(outputs.iter().all(|field| field.len() >= volume));
+    }
+
     /// map the per-cell kernel over `[dom_lo, dom_lo + grid)`, in the same order as
     /// `Cpu::run_kernel`. all input/output buffers share the `(lo, extent)` layout (v1-kernel).
     #[allow(clippy::too_many_arguments)]
-    pub fn run(
+    pub fn run<Sc: FieldFloat>(
         &self,
         grid_sizes: &[u32],
         dom_los: &[i32],
         lo: &[i32],
         extent: &[u32],
-        in_bufs: &[&[f64]],
+        in_bufs: &[&[Sc]],
         scalars: &[f64],
-        out_bufs: &mut [&mut [f64]],
+        out_bufs: &mut [&mut [Sc]],
     ) {
-        assert_eq!(grid_sizes.len(), self.ndim);
-        assert_eq!(in_bufs.len(), self.n_in);
-        assert_eq!(out_bufs.len(), self.n_out);
-        assert_eq!(scalars.len(), self.n_scalar);
+        self.validate_layout(grid_sizes, dom_los, lo, extent, in_bufs, scalars, out_bufs);
         let lo_i: Vec<i64> = lo.iter().map(|&x| x as i64).collect();
         let ext_i: Vec<i64> = extent.iter().map(|&x| x as i64).collect();
-        let in_ptrs: Vec<*const f64> = in_bufs.iter().map(|b| b.as_ptr()).collect();
-        let mut out_ptrs: Vec<*mut f64> = out_bufs.iter_mut().map(|b| b.as_mut_ptr()).collect();
+        let in_ptrs: Vec<*const f64> = in_bufs.iter().map(|b| b.as_ptr().cast()).collect();
+        let mut out_ptrs: Vec<*mut f64> =
+            out_bufs.iter_mut().map(|b| b.as_mut_ptr().cast()).collect();
         let ndim = self.ndim;
         let ext: Vec<usize> = grid_sizes.iter().map(|&g| g as usize).collect();
         let total: usize = ext.iter().product();
@@ -105,20 +149,19 @@ impl CompiledKernel {
     /// reordering independent per-cell ops changes no single cell's value. this is the production
     /// driver for the fused godunov+source kernel; `run` stays the serial oracle.
     #[allow(clippy::too_many_arguments)]
-    pub fn run_parallel(
+    pub fn run_parallel<Sc: FieldFloat>(
         &self,
         grid_sizes: &[u32],
         dom_los: &[i32],
         lo: &[i32],
         extent: &[u32],
-        in_bufs: &[&[f64]],
+        in_bufs: &[&[Sc]],
         scalars: &[f64],
-        out_bufs: &mut [&mut [f64]],
+        out_bufs: &mut [&mut [Sc]],
     ) {
-        assert_eq!(in_bufs.len(), self.n_in);
-        assert_eq!(out_bufs.len(), self.n_out);
-        let in_bases: Vec<*const f64> = in_bufs.iter().map(|b| b.as_ptr()).collect();
-        let out_bases: Vec<*mut f64> = out_bufs.iter_mut().map(|b| b.as_mut_ptr()).collect();
+        self.validate_layout(grid_sizes, dom_los, lo, extent, in_bufs, scalars, out_bufs);
+        let in_bases: Vec<*const f64> = in_bufs.iter().map(|b| b.as_ptr().cast()).collect();
+        let out_bases: Vec<*mut f64> = out_bufs.iter_mut().map(|b| b.as_mut_ptr().cast()).collect();
         // safety: `run_parallel` is given distinct (non-aliasing) input + output slices by the
         // borrow checker, so the raw bases below alias nothing. (the in-place dispatch path uses
         // `run_parallel_raw` directly, where aliasing a read+write buffer is intentional + sound.)

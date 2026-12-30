@@ -24,6 +24,7 @@ fn assert_jit_matches_interp(build: impl Fn(&mut Graph) -> NodeId) {
     let out = build(&mut g);
     let lowered = scalarize(&g, out, "jit_test");
     let compiled = compile(&lowered).expect("jit compile");
+    let single = compile_for::<f32>(&lowered).unwrap();
     let n = lowered.params.len();
     assert_eq!(compiled.n_inputs(), n);
     assert_eq!(compiled.n_outputs(), 1);
@@ -51,6 +52,14 @@ fn assert_jit_matches_interp(build: impl Fn(&mut Graph) -> NodeId) {
 
     for _ in 0..4000 {
         let inputs: Vec<f64> = (0..n).map(|_| next()).collect();
+        let narrow: Vec<_> = inputs.iter().map(|&value| value as f32).collect();
+        let expected = Cpu.eval_at(&lowered, &narrow)[0];
+        let mut actual = [0.0_f32];
+        single.call(&narrow, &mut actual);
+        assert!(
+            expected.to_bits() == actual[0].to_bits() || (expected.is_nan() && actual[0].is_nan()),
+            "f32 inputs {narrow:?}, interpreter {expected}, native {actual:?}",
+        );
         let want = Cpu.eval_elemental(&lowered, &inputs)[0];
         let mut got = [0.0f64];
         compiled.call(&inputs, &mut got);

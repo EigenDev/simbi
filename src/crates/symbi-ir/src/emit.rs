@@ -25,6 +25,50 @@ pub enum Precision {
     F64,
 }
 
+mod native {
+    pub trait Sealed {}
+    impl Sealed for f32 {}
+    impl Sealed for f64 {}
+}
+
+/// a native field element with a matching code generator and buffer ABI.
+/// sealing the two layouts makes pointer strides a property of the field type.
+pub trait FieldFloat:
+    native::Sealed + symbi_carrier::Scalar<Mask = bool> + symbi_algebra::OrderedNumeric
+{
+    const PRECISION: Precision;
+    fn round(self) -> Self;
+    fn trunc(self) -> Self;
+    fn exp2(self) -> Self;
+    fn log2(self) -> Self;
+    fn hypot(self, other: Self) -> Self;
+}
+
+macro_rules! field_float {
+    ($ty:ty, $precision:ident) => {
+        impl FieldFloat for $ty {
+            const PRECISION: Precision = Precision::$precision;
+            fn round(self) -> Self {
+                self.round()
+            }
+            fn trunc(self) -> Self {
+                self.trunc()
+            }
+            fn exp2(self) -> Self {
+                self.exp2()
+            }
+            fn log2(self) -> Self {
+                self.log2()
+            }
+            fn hypot(self, other: Self) -> Self {
+                self.hypot(other)
+            }
+        }
+    };
+}
+field_float!(f32, F32);
+field_float!(f64, F64);
+
 impl Precision {
     /// the element type this emission precision selects; the C spelling and every
     /// other property come from `ElementTy`, the one table.
