@@ -34,7 +34,7 @@ use crate::prelude::Solver;
 use crate::regimes::substrate_rmhd::RmhdSubstrateKernelSet;
 use crate::sim::state::*;
 use geometry::{Pair, Primitive};
-pub use hierarchy::{CoupledHierarchy, CoupledTiles, CoupledWorker};
+pub use hierarchy::{CoupledHierarchy, CoupledLaunch, CoupledTiles, CoupledWorker};
 pub use hierarchy::output::{CoupledSample, evolve_coupled};
 use symbi_algebra::OrderedNumeric;
 use symbi_carrier::Scalar;

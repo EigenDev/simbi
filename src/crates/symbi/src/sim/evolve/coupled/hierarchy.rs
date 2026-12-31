@@ -11,7 +11,7 @@
 pub(super) mod output;
 mod worker;
 use symbi_xpu::{CpuSpace, ExecutionSpace, HostMemory, MemorySpace};
-pub use worker::CoupledWorker;
+pub use worker::{CoupledLaunch, CoupledWorker};
 mod partition;
 mod subcycle;
 pub use partition::CoupledTiles;

@@ -13,7 +13,7 @@
 // =============================================================================
 
 mod coupled;
-pub use coupled::{CoupledHierarchy, CoupledRk3, CoupledSample, CoupledTiles, CoupledWorker, PredictionCounts, evolve_coupled};
+pub use coupled::{CoupledHierarchy, CoupledLaunch, CoupledRk3, CoupledSample, CoupledTiles, CoupledWorker, PredictionCounts, evolve_coupled};
 
 mod attempt;
 use symbi_algebra::OrderedNumeric;

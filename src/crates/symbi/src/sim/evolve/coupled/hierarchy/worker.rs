@@ -11,6 +11,8 @@
 //   plan.advance_to(stop)?;
 // =============================================================================
 mod checkpoint;
+mod launch;
+pub use launch::CoupledLaunch;
 mod restart;
 #[cfg(test)]
 mod tests;
@@ -250,6 +252,18 @@ impl<'a, L: Link, Sc: BlockScalar, S: ExecutionSpace, Mem: MemorySpace>
     /// all workers enter with the same finite endpoint. late marks reject
     /// the root interval on every worker, including root-only owners.
     pub fn advance_to(&mut self, stop: f64) -> Result<()> {
+        self.agree_target(stop)?;
+        self.advance(stop, false)
+    }
+
+    /// a signal on any worker stops the team at the shared root clock.
+    fn stop_requested(&mut self, local: bool) -> Result<bool> {
+        self.net
+            .reduce(symbi_fabric::OpKind::Any, u64::from(local))
+            .map(|flag| flag != 0)
+    }
+
+    fn agree_target(&mut self, stop: f64) -> Result<()> {
         let net = &mut self.net;
         let leader = [(0, stop.to_bits())];
         let entries = if net.fabric.me() == WorkerId(0) {
@@ -266,7 +280,16 @@ impl<'a, L: Link, Sc: BlockScalar, S: ExecutionSpace, Mem: MemorySpace>
                 "workers require a common finite target at or after the root clock",
             ));
         }
-        self.stages
-            .advance_tiles(self.tiles.states_mut(), stop, &mut Team::Workers(net))
+        Ok(())
+    }
+
+    fn advance(&mut self, stop: f64, single_interval: bool) -> Result<()> {
+        let net = &mut self.net;
+        self.stages.advance_tiles(
+            self.tiles.states_mut(),
+            stop,
+            single_interval,
+            &mut Team::Workers(net),
+        )
     }
 }

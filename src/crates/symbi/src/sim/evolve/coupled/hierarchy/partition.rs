@@ -96,11 +96,12 @@ impl<Sc: BlockScalar, Mem: MemorySpace> Composite<Sc, Mem> {
         &mut self,
         tiles: &mut [Tree<Sc, impl ExecutionSpace, Mem>],
         stop: f64,
+        single_interval: bool,
         team: &mut Team,
     ) -> symbi_xpu::Result<()> {
         let check = super::super::placement(&tiles[0].levels[0].state);
         team.ready(check)?;
-        let result = self.march_tiles(tiles, stop, team);
+        let result = self.march_tiles(tiles, stop, single_interval, team);
         symbi_exec::engine::device_sync::<Mem>();
         result
     }
@@ -108,6 +109,7 @@ impl<Sc: BlockScalar, Mem: MemorySpace> Composite<Sc, Mem> {
         &mut self,
         tiles: &mut [Tree<Sc, impl ExecutionSpace, Mem>],
         stop: f64,
+        single_interval: bool,
         team: &mut Team,
     ) -> symbi_xpu::Result<()> {
         while tiles[0].levels[0].state.time < stop {
@@ -131,6 +133,9 @@ impl<Sc: BlockScalar, Mem: MemorySpace> Composite<Sc, Mem> {
                     self.refresh_team(tiles, team)?;
                 }
                 return Err(e);
+            }
+            if single_interval {
+                break;
             }
         }
         Ok(())
@@ -251,6 +256,6 @@ impl<'a, Sc: BlockScalar, S: ExecutionSpace, Mem: MemorySpace> CoupledTiles<'a, 
             ));
         }
         self.stages
-            .advance_tiles(self.tiles, stop, &mut Team::Local)
+            .advance_tiles(self.tiles, stop, false, &mut Team::Local)
     }
 }
