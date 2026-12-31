@@ -17,7 +17,7 @@ use symbi_sim::checkpoint::{self, Metadata};
 use symbi_sim::distributed_checkpoint::BlockScalar;
 use symbi_xpu::{ExecutionSpace, MemorySpace, Result};
 
-fn dataset(origin: [isize; 2]) -> String {
+pub(super) fn dataset(origin: [isize; 2]) -> String {
     format!("coupled_rk3_carry_v1_{}_{}", origin[0], origin[1])
 }
 
@@ -110,7 +110,7 @@ pub(super) fn resume_levels<Sc: BlockScalar, Mem: MemorySpace>(
 // the checkpoint spans the allocated grid. the predictor refreshes its
 // two-cell stencil. fill the remaining fine padding from the accepted
 // parent at the same clock, leaving every stencil value intact.
-fn fill_padding<Sc: BlockScalar, Mem: MemorySpace>(tree: &Tree<Sc, impl ExecutionSpace, Mem>) {
+pub(super) fn fill_padding<Sc: BlockScalar, Mem: MemorySpace>(tree: &Tree<Sc, impl ExecutionSpace, Mem>) {
     let order = tree.prolong_order;
     for pair in tree.levels.windows(2) {
         let coarse = &pair[0].state;

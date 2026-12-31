@@ -181,7 +181,7 @@ where
 /// reduces over positive finite numbers (a worker holding no fine tile contributes the largest
 /// finite number); every holder compares the agreed words with its own, and one vote refuses
 /// the checkpoint on any disagreement, or when no worker holds a fine tile
-pub(super) fn agree_fine_clock<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc, L>(
+pub fn agree_fine_clock<R, const D: usize, const DOF: usize, M, E, S, Mem, K, Sc, L>(
     tiles: &[Hierarchy<R, D, DOF, M, E, S, Mem, K, Sc>],
     level: usize,
     fabric: &mut Fabric<L>,

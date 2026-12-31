@@ -60,6 +60,7 @@ use symbi_sim::worker::{
     PlanPart, WorkerError, WorkerReport, WorkerTiming, exchange_point_plans, fail,
 };
 use symbi_xpu::{ExecutionSpace, MemorySpace, with_device};
+pub use tail::agree_fine_clock;
 use tail::{continuous_tail, launched_level_census, refined_body_step};
 
 /// evolve this worker's hierarchies from the configured start until the final time or

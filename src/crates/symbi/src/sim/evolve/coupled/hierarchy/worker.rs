@@ -10,6 +10,7 @@
 //       tiles, ids, &partition, &mut fabric, timeout)?;
 //   plan.advance_to(stop)?;
 // =============================================================================
+mod checkpoint;
 mod restart;
 #[cfg(test)]
 mod tests;

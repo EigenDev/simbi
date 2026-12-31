@@ -60,6 +60,17 @@ impl<'a, L: Link, Sc: BlockScalar, S: ExecutionSpace, Mem: MemorySpace>
             .flat_map(|h| &h.levels)
             .try_for_each(|l| super::super::super::placement(&l.state))
             .and_then(|()| load(&mut tiles, paths));
+        Self::from_loaded(tiles, ids, partition, fabric, timeout, loaded)
+    }
+
+    pub(super) fn from_loaded(
+        tiles: Vec<Tree<Sc, S, Mem>>,
+        ids: &[usize],
+        partition: &Partition<2>,
+        fabric: &'a mut Fabric<L>,
+        timeout: Duration,
+        loaded: Result<Vec<Vec<Vec<Sc>>>>,
+    ) -> Result<Self> {
         let failed = fabric
             .collective(OpKind::Any, u64::from(loaded.is_err()), timeout)
             .map_err(|e| refusal(&format!("restart vote failed: {e}")))?;
