@@ -17,8 +17,8 @@ mod subcycle;
 pub use partition::CoupledTiles;
 
 use super::{
-    BoundaryType, CtMethod, EOS, KernelSet, PredictionCounts, Solver, StageArgs, StageOutcome,
-    THETA, Timestepping, Tree, Workspace, buffer::Buffer, fold_stage_before_update,
+    BoundaryType, EOS, KernelSet, PredictionCounts, StageArgs, StageOutcome,
+    Timestepping, Tree, Workspace, admission, buffer::Buffer, fold_stage_before_update,
     forecast::forecast, interface::Interface, refusal, tiles::Layout,
 };
 use symbi_sim::distributed_checkpoint::BlockScalar;
@@ -86,9 +86,7 @@ fn validate_method<Sc: BlockScalar, Mem: MemorySpace>(
     let k = &level.kernels;
     if s.physics.eos.gamma != Sc::from_f64(EOS.gamma)
         || !symbi_sim::state::CtGrid::poynting_gamma::<Sc>(k.eos_param.value())
-        || k.solver != Solver::Hlle
-        || k.ct_method != CtMethod::Contact
-        || k.theta != THETA
+        || !admission::supports_method(k.solver, k.theta, k.ct_method)
     {
         return Err(refusal(
             "requires ideal gamma 4/3, PLM theta 1.5, HLLE and contact CT on every level",
@@ -174,19 +172,16 @@ fn validate<Sc: BlockScalar, Mem: MemorySpace>(
                 .coverage
                 .as_ref()
                 .ok_or_else(|| refusal("missing refinement coverage"))?;
-            // two ghost rows use one parent cell plus the PPM radius of two.
             for dd in 0..2 {
                 let domain = &parent.state.geom.interior.spaces[dd];
                 let patch = &cov.spaces[dd];
                 let fine = &s.geom.interior.spaces[dd];
-                if (!tiled && (patch.lo - domain.lo < 3 || domain.hi - patch.hi < 3))
+                if (!tiled && !admission::interior_patch(domain.lo..domain.hi, patch.lo..patch.hi))
                     || fine.lo != 2 * patch.lo
                     || fine.hi != 2 * patch.hi
                     || dx[dd] * 2. != parent.state.geom.dx[dd]
                 {
-                    return Err(refusal(
-                        "requires aligned ratio-two patches with three parent cells of clearance",
-                    ));
+                    return Err(refusal(admission::PATCH_REQUIREMENT));
                 }
             }
         }

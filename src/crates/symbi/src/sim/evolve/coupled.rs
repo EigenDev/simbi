@@ -9,6 +9,7 @@
 //   plan.advance_to(stop)?;
 // =============================================================================
 
+pub mod admission;
 mod buffer;
 #[cfg(any(test, all(feature = "gpu", feature = "coupled-device")))]
 mod device;
@@ -63,7 +64,7 @@ type Sim<S = CpuSpace, Mem = HostMemory, Sc = f64> =
 type Store<Mem = HostMemory, Sc = f64> = FieldStore<2, 3, Mem, Sc>;
 type Kernels<Mem = HostMemory, Sc = f64> = RmhdSubstrateKernelSet<Mem, Sc, 2>;
 const EOS: IdealGas<f64> = IdealGas { gamma: 4. / 3. };
-const THETA: f64 = 1.5;
+use admission::THETA;
 
 fn valid(q: &Primitive) -> bool {
     q.iter().all(|x| x.is_finite())
@@ -121,14 +122,8 @@ impl<'a, S: ExecutionSpace, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>
         {
             return Err(refusal("requires RK3 and ideal gamma 4/3"));
         }
-        let [n, m] = sim.geom.interior.shape();
-        let [dx, dy] = sim.geom.dx;
-        if n != m
-            || n < 4
+        if !admission::square(sim.geom.interior.shape(), sim.geom.dx)
             || sim.geom.interior.iter().next() != Some([0, 0])
-            || dx != dy
-            || !dx.is_finite()
-            || dx <= 0.
             || sim.geom.maps.is_some()
             || sim.geom.whole_span.is_some()
             || sim.geom.coords != symbi_geometry::Geometry::Cartesian
@@ -150,9 +145,9 @@ impl<'a, S: ExecutionSpace, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>
             THETA,
             &sim.geom.allocated,
         )
-        .with_solver(Solver::Hlle)
+        .with_solver(admission::FAN)
         .map_err(|e| refusal(&e.to_string()))?
-        .ct_method(CtMethod::Contact)
+        .ct_method(admission::EDGE)
         .with_poynting_energy_flux()
         .map_err(|e| refusal(&e))?;
         kernels.validate_grid(sim, false)?;

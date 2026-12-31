@@ -13,6 +13,7 @@
 // =============================================================================
 
 mod coupled;
+pub use coupled::admission as coupled_admission;
 pub use coupled::{CoupledHierarchy, CoupledLaunch, CoupledRk3, CoupledSample, CoupledTiles, CoupledWorker, PredictionCounts, evolve_coupled};
 
 mod attempt;
