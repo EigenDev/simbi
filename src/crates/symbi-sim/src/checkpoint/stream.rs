@@ -491,6 +491,15 @@ impl CheckpointStream {
         Ok(Self { stream, budget })
     }
 
+    pub(crate) fn declare_step<Sc: FieldScalar>(
+        &mut self,
+        group: &str,
+        name: &str,
+        shape: &[usize],
+    ) -> Result<()> {
+        self.stream.declare::<Sc>(group, name, shape)
+    }
+
     pub fn budget(&self) -> usize {
         self.budget
     }

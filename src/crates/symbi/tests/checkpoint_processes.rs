@@ -344,9 +344,34 @@ fn run_worker(arm: &Arm, me: WorkerId, out: PathBuf) -> Result<(), WorkerError> 
                 writers,
             };
             let before = fabric.buffer_bytes();
-            distributed_checkpoint::<Newtonian, 2, 2, HostMemory, _, _>(
-                fabric, &plan, &placement, &identity, &level, &tiles, &req,
-            )
+            if let Some(history) = env_u64("W_STEP_HISTORY") {
+                use symbi_sim::checkpoint::owned_block_count;
+                use symbi_sim::distributed_checkpoint::{LevelPlan, StepField, distributed_checkpoint_with_step};
+                let mut req = req;
+                let plans = [LevelPlan { plan: &plan, placement: &placement, origin: [0; 2], tile_ids: &tiles }];
+                let step = StepField {
+                    name: "history",
+                    width: 6,
+                    read: &|_level, [xx, yy], row: &mut [f64]| {
+                        for (ii, value) in row.iter_mut().enumerate() {
+                            *value = ((yy * N as isize + xx) as usize * 6 + ii) as f64;
+                        }
+                    },
+                };
+                if history == 2 && me == WorkerId(1) {
+                    // each tile sends its first history box after all its ordinary fields.
+                    req.drop_block = Some(owned_block_count::<Newtonian, 2, 2, HostMemory, _>(
+                        &level.tiles[0], &level.grid, BUDGET,
+                    ));
+                }
+                distributed_checkpoint_with_step::<Newtonian, 2, 2, HostMemory, _, _>(
+                    fabric, &plans, &identity, &[level], Some(&step), &req,
+                )
+            } else {
+                distributed_checkpoint::<Newtonian, 2, 2, HostMemory, _, _>(
+                    fabric, &plan, &placement, &identity, &level, &tiles, &req,
+                )
+            }
             .map_err(|e| WorkerError::Checkpoint(e.to_string()))?;
             if fabric.buffer_bytes() != before {
                 return Err(WorkerError::Checkpoint(
@@ -1218,4 +1243,39 @@ fn an_owner_killed_between_two_of_its_boxes_leaves_the_published_checkpoint_whol
     assert_all_ok(&resumed);
     assert_tiles_match(&resumed, &end_state, "restarted from the replacement");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn step_history_must_be_complete_before_either_writer_publishes() {
+    let test = "step_history_must_be_complete_before_either_writer_publishes";
+    if in_worker_role() {
+        worker_main(test);
+    }
+    for owners in [false, true] {
+        for history in [1, 2] {
+            let dir = scratch(test, &format!("history_{owners}_{history}"));
+            let mut env = if owners { owners_env(&dir) } else { ckpt_env(&dir) };
+            env.push(("W_STEP_HISTORY", history.to_string()));
+            let outcomes = run_arm(test, &dir, &ragged_three(), &env);
+            let path = dir.join("ckpt.h5");
+            if history == 1 {
+                assert_all_ok(&outcomes);
+                let data = symbi_sim::checkpoint::read_step_array::<f64>(
+                    path.to_str().unwrap(), "level_0/history", &[N, N, 6],
+                ).unwrap();
+                assert_eq!(data.len(), N * N * 6);
+                for (ii, value) in data.into_iter().enumerate() {
+                    assert_eq!(value, ii as f64);
+                }
+            } else {
+                assert!(outcomes.iter().all(|result| result.code != Some(0)));
+                let reason = if owners { "a worker reported a failed write" } else { "ledger is incomplete" };
+                assert!(outcomes[0].stderr.contains(reason), "{}", outcomes[0].stderr);
+                assert!(!path.exists());
+            }
+            assert!(!owners_temporary(&dir).exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }

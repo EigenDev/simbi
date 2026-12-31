@@ -75,7 +75,7 @@ pub use symbi_march::time_at_or_after;
 /// checkpoint layout, so numpy `arr.reshape((Nz, Ny, Nx))` puts physical x on the horizontal
 /// `imshow` axis. gather (`extract_field`) and scatter (`restore_field`) must share this one
 /// walk: if their orders diverge, a written-then-loaded D>=2 field comes back transposed.
-fn for_each_cell_axis0<const D: usize>(
+pub(crate) fn for_each_cell_axis0<const D: usize>(
     domain: &symbi_algebra::Domain<D>,
     mut visit: impl FnMut([isize; D]),
 ) {
@@ -328,6 +328,17 @@ where
 
 /// read all components of an integrator dataset at their stored precision.
 pub fn read_step_array<Sc: FieldScalar>(path: &str, name: &str, shape: &[usize]) -> Result<Vec<Sc>> {
+    read_step_slab(path, name, shape, &vec![0; shape.len()], shape)
+}
+
+/// verify the global integrator shape before reading a tile at field precision.
+pub fn read_step_slab<Sc: FieldScalar>(
+    path: &str,
+    name: &str,
+    shape: &[usize],
+    start: &[usize],
+    count: &[usize],
+) -> Result<Vec<Sc>> {
     let path = Path::new(path);
     let actual = symbi_io::dataset_shape(path, name)?;
     if actual != shape {
@@ -337,7 +348,7 @@ pub fn read_step_array<Sc: FieldScalar>(path: &str, name: &str, shape: &[usize])
             actual,
         });
     }
-    symbi_io::read_slab(path, name, &vec![0; shape.len()], shape)
+    symbi_io::read_slab(path, name, start, count)
 }
 
 /// write every level of a hierarchy, each held whole by one state, into one file: `levels[0]`

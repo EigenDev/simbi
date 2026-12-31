@@ -22,10 +22,14 @@
 //      &level, &tile_ids, &CheckpointRequest { .. })?;
 // =============================================================================
 
+mod step;
+pub use step::StepField;
+use step::{blocks, declare, paths};
+
 use crate::atlas::{ExchangePlan, Placement, TileId, domain_of};
 use crate::checkpoint::{
     CheckpointStream, GlobalGrid, LevelTiles, PhysicsIdentity, cell_datasets, chunk_region,
-    dataset_paths, owned_blocks, owned_cell_region, owned_face_region, slab_start_and_count,
+    owned_cell_region, owned_face_region, slab_start_and_count,
     touches_domain_edges,
 };
 use std::time::{Duration, Instant};
@@ -193,6 +197,7 @@ fn decode_block<const D: usize>(payload: &[u8]) -> Option<Block<'_>> {
 
 /// one (tile, dataset) entry of the coverage ledger.
 struct Entry {
+    components: Option<usize>,
     owned_start: Vec<usize>,
     owned_count: Vec<usize>,
     expected: usize,
@@ -202,6 +207,18 @@ struct Entry {
 }
 
 impl Entry {
+    // the wire carries a spatial box. each cell supplies the entire
+    // contiguous component axis for a vector-valued step field.
+    fn slab(&self, start: &[usize], count: &[usize]) -> (Vec<usize>, Vec<usize>) {
+        let mut start = start.to_vec();
+        let mut count = count.to_vec();
+        if let Some(width) = self.components {
+            start.push(0);
+            count.push(width);
+        }
+        (start, count)
+    }
+
     fn inside(&self, start: &[usize], count: &[usize]) -> bool {
         start
             .iter()
@@ -232,6 +249,7 @@ fn build_ledger<R, const D: usize, const DOF: usize, Mem, Sc>(
     authority: &crate::state::FieldStore<D, DOF, Mem, Sc>,
     budget: usize,
     origin: [isize; D],
+    step: Option<&StepField<'_, D, Sc>>,
 ) -> Vec<Vec<Entry>>
 where
     R: Regime<Sc, D>,
@@ -239,7 +257,7 @@ where
     Sc: BlockScalar,
 {
     let n_cell = cell_datasets::<R, D, DOF, Mem, _>(authority).len();
-    let n_datasets = dataset_paths::<R, D, DOF, Mem, _>(0, authority).len();
+    let n_datasets = crate::checkpoint::dataset_paths::<R, D, DOF, Mem, _>(0, authority).len();
     let ng = grid.ng as isize;
     plan.tiles
         .iter()
@@ -250,12 +268,17 @@ where
             let offset: [isize; D] = std::array::from_fn(|ax| layout.offset[ax] + origin[ax]);
             let (first, last) = touches_domain_edges(&offset, &size, grid);
             let shift: [isize; D] = std::array::from_fn(|ax| offset[ax] - layout.interior[ax].lo - grid.interior_lo[ax]);
-            (0..n_datasets)
+            (0..n_datasets + usize::from(step.is_some()))
                 .map(|i| {
                     let (region, file_of): (_, Box<dyn Fn(usize, isize) -> usize>) = if i < n_cell {
                         (
                             owned_cell_region(&interior, &alloc, &first, &last),
                             Box::new(move |ax, c| (c + shift[ax] + ng) as usize),
+                        )
+                    } else if i == n_datasets {
+                        (
+                            interior.clone(),
+                            Box::new(move |ax, c| (c + shift[ax]) as usize),
                         )
                     } else {
                         (
@@ -264,8 +287,10 @@ where
                         )
                     };
                     let (owned_start, owned_count) = slab_start_and_count(&region, &*file_of);
-                    let capacity = chunk_region(&region, budget).len();
+                    let components = step.filter(|_| i == n_datasets).map(|field| field.width);
+                    let capacity = chunk_region(&region, budget / components.unwrap_or(1)).len();
                     Entry {
+                        components,
                         owned_start,
                         owned_count,
                         expected: region.volume(),
@@ -284,7 +309,7 @@ where
 /// recorded box, and must fit the ledger's capacity.
 fn admit_block<Sc: BlockScalar>(
     ledger: &mut [Vec<Entry>],
-    datasets: &[String],
+    path: &str,
     placement: &Placement,
     stream: &mut CheckpointStream,
     from: WorkerId,
@@ -308,7 +333,8 @@ fn admit_block<Sc: BlockScalar>(
         )));
     };
     let volume: usize = block.count.iter().product();
-    if block.data.len() != Sc::BYTES * volume || volume > budget || volume == 0 {
+    let size = volume.saturating_mul(entry.components.unwrap_or(1));
+    if size > budget || volume == 0 || block.data.len() != Sc::BYTES * size {
         return Err(reject(format!(
             "block of {} bytes for a box of {volume} cells of {} bytes each",
             block.data.len(),
@@ -334,13 +360,8 @@ fn admit_block<Sc: BlockScalar>(
         )));
     }
     let values: Vec<Sc> = block.data.chunks_exact(Sc::BYTES).map(Sc::get).collect();
-    stream
-        .block(
-            &datasets[block.dataset],
-            &block.start,
-            &block.count,
-            &values,
-        )
+    let (start, count) = entry.slab(&block.start, &block.count);
+    stream.block(path, &start, &count, &values)
         .map_err(|e| FabricError::protocol(from, format!("write of a block failed: {e}")))?;
     entry.boxes.push((block.start.clone(), block.count.clone()));
     entry.received += volume;
@@ -355,6 +376,7 @@ fn admit_block<Sc: BlockScalar>(
 fn write_owned<R, const D: usize, const DOF: usize, Mem, Sc>(
     plans: &[LevelPlan<'_, D>],
     levels: &[LevelTiles<'_, D, DOF, Mem, Sc>],
+    step: Option<&StepField<'_, D, Sc>>,
     req: &CheckpointRequest<'_>,
 ) -> Result<bool, IoError>
 where
@@ -371,8 +393,8 @@ where
         if level.tiles.is_empty() {
             continue;
         }
-        let paths = dataset_paths::<R, D, DOF, Mem, _>(li, level.template());
-        let mut ledger = build_ledger::<R, D, DOF, Mem, Sc>(p.plan, &level.grid, level.template(), budget, p.origin);
+        let paths = paths::<R, D, DOF, Mem, _>(li, level.template(), step);
+        let mut ledger = build_ledger::<R, D, DOF, Mem, Sc>(p.plan, &level.grid, level.template(), budget, p.origin, step);
         for (tile, view) in p.tile_ids.iter().zip(&level.tiles) {
             let entries = &mut ledger[tile.0 as usize];
             let mut sink = |path: &str, start: &[usize], count: &[usize], data: &[Sc]| {
@@ -389,7 +411,7 @@ where
                 let repeats = if this == 0 && req.duplicate_first_block { 2 } else { 1 };
                 for _ in 0..repeats {
                     let volume: usize = count.iter().product();
-                    if data.len() != volume || volume > budget || volume == 0 {
+                    if data.len() != volume * entry.components.unwrap_or(1) || data.len() > budget || volume == 0 {
                         return Err(IoError::Backend(format!("a box of {volume} cells carrying {} values for {tile:?}", data.len())));
                     }
                     if !entry.inside(start, count) {
@@ -401,13 +423,14 @@ where
                     if entry.boxes.len() >= entry.capacity {
                         return Err(IoError::Backend(format!("more boxes than the ledger holds for {tile:?}")));
                     }
-                    writer.write_slab(path, start, count, data)?;
+                    let (file_start, file_count) = entry.slab(start, count);
+                    writer.write_slab(path, &file_start, &file_count, data)?;
                     entry.boxes.push((start.to_vec(), count.to_vec()));
                     entry.received += volume;
                 }
                 Ok(())
             };
-            owned_blocks::<R, D, DOF, Mem, _>(li, view, &level.grid, budget, &mut sink)?;
+            blocks::<R, D, DOF, Mem, _>(li, view, &level.grid, step, budget, &mut sink)?;
             complete &= entries.iter().all(Entry::complete);
         }
     }
@@ -443,6 +466,7 @@ fn owners_checkpoint<R, const D: usize, const DOF: usize, Mem, Sc, L>(
     plans: &[LevelPlan<'_, D>],
     identity: &PhysicsIdentity,
     levels: &[LevelTiles<'_, D, DOF, Mem, Sc>],
+    step: Option<&StepField<'_, D, Sc>>,
     req: &CheckpointRequest<'_>,
     population: Option<&[crate::tracers::TracerSet<D>]>,
     continuous: Option<&[crate::tracers::ContinuousTracerSet<D, Mem>]>,
@@ -456,13 +480,14 @@ where
     let workers = plans[0].placement.workers as usize;
     if fabric.is_coordinator() {
         let opened = CheckpointStream::open_shared::<R, D, DOF, Mem, _>(identity, levels, req.path, req.extras, req.budget, population, continuous)
+            .and_then(|stream| declare(stream, levels, step))
             .and_then(CheckpointStream::seal);
         let ok = fabric.collective(OpKind::CheckpointOpen, u64::from(opened.is_ok()), req.deadline)?;
         let sealed = opened?;
         if ok == 0 {
             return Err(CheckpointError::Refused("a worker could not begin the checkpoint".into()));
         }
-        let written = write_owned::<R, D, DOF, Mem, Sc>(plans, levels, req);
+        let written = write_owned::<R, D, DOF, Mem, Sc>(plans, levels, step, req);
         let start = Instant::now();
         while fabric.contributions_to_current() < workers - 1 {
             fabric.service()?;
@@ -494,7 +519,7 @@ where
         if ok == 0 {
             return Err(CheckpointError::Refused("the coordinator could not open the checkpoint".into()));
         }
-        let written = write_owned::<R, D, DOF, Mem, Sc>(plans, levels, req);
+        let written = write_owned::<R, D, DOF, Mem, Sc>(plans, levels, step, req);
         let vote = matches!(written, Ok(true)) && !req.vote_no;
         // a peer that learns of the refusal first may end the session before the close reaches
         // this worker; the worker whose write failed names that failure either way
@@ -601,6 +626,27 @@ where
     Sc: BlockScalar,
     L: Link,
 {
+    distributed_checkpoint_with_step::<R, D, DOF, Mem, Sc, L>(fabric, plans, identity, levels, None, req)
+}
+
+/// publish the step history in the same coverage ledger and vote as the fields.
+pub fn distributed_checkpoint_with_step<R, const D: usize, const DOF: usize, Mem, Sc, L>(
+    fabric: &mut Fabric<L>,
+    plans: &[LevelPlan<'_, D>],
+    identity: &PhysicsIdentity,
+    levels: &[LevelTiles<'_, D, DOF, Mem, Sc>],
+    step: Option<&StepField<'_, D, Sc>>,
+    req: &CheckpointRequest<'_>,
+) -> Result<(), CheckpointError>
+where
+    R: Regime<Sc, D>,
+    Mem: MemorySpace,
+    Sc: BlockScalar,
+    L: Link,
+{
+    if step.is_some_and(|field| field.width == 0 || field.width > req.budget) {
+        return Err(CheckpointError::Refused("step field must fit one cell in the staging budget".into()));
+    }
     assert_eq!(plans.len(), levels.len(), "one plan per level");
     for (p, l) in plans.iter().zip(levels) {
         assert_eq!(l.tiles.len(), p.tile_ids.len(), "tiles and ids are parallel");
@@ -617,7 +663,7 @@ where
     // every level's datasets, numbered in level order: (level, index within the level, path)
     let mut datasets: Vec<(usize, usize, String)> = Vec::new();
     for (li, level) in levels.iter().enumerate() {
-        for (di, path) in dataset_paths::<R, D, DOF, Mem, _>(li, level.template()).into_iter().enumerate() {
+        for (di, path) in paths::<R, D, DOF, Mem, _>(li, level.template(), step).into_iter().enumerate() {
             datasets.push((li, di, path));
         }
     }
@@ -666,7 +712,7 @@ where
         Some(sets)
     };
     if req.writers == CheckpointWriters::Owners {
-        return owners_checkpoint::<R, D, DOF, Mem, Sc, L>(fabric, plans, identity, levels, req, population.as_deref(), continuous.as_deref());
+        return owners_checkpoint::<R, D, DOF, Mem, Sc, L>(fabric, plans, identity, levels, step, req, population.as_deref(), continuous.as_deref());
     }
     if fabric.is_coordinator() {
         let opened = CheckpointStream::open::<R, D, DOF, Mem, _>(
@@ -677,7 +723,7 @@ where
             budget,
             population.as_deref(),
             continuous.as_deref(),
-        );
+        ).and_then(|stream| declare(stream, levels, step));
         let ok = fabric.collective(OpKind::CheckpointOpen, u64::from(opened.is_ok()), req.deadline)?;
         let mut stream = opened?;
         if ok == 0 {
@@ -686,15 +732,14 @@ where
         let mut ledgers: Vec<Vec<Vec<Entry>>> = plans
             .iter()
             .zip(levels)
-            .map(|(p, l)| build_ledger::<R, D, DOF, Mem, Sc>(p.plan, &l.grid, l.template(), budget, p.origin))
+            .map(|(p, l)| build_ledger::<R, D, DOF, Mem, Sc>(p.plan, &l.grid, l.template(), budget, p.origin, step))
             .collect();
         let admit = |ledgers: &mut Vec<Vec<Vec<Entry>>>, stream: &mut CheckpointStream, from: WorkerId, block: &Block<'_>| {
-            let Some((li, di, _)) = datasets.get(block.dataset) else {
+            let Some((li, di, path)) = datasets.get(block.dataset) else {
                 return Err(FabricError::protocol(from, format!("block for unknown dataset {}", block.dataset)));
             };
             let local = Block { dataset: *di, tile: block.tile, start: block.start.clone(), count: block.count.clone(), data: block.data };
-            let level_paths: Vec<String> = datasets.iter().filter(|(l, _, _)| l == li).map(|(_, _, p)| p.clone()).collect();
-            admit_block::<Sc>(&mut ledgers[*li], &level_paths, plans[*li].placement, stream, from, &local, budget)
+            admit_block::<Sc>(&mut ledgers[*li], path, plans[*li].placement, stream, from, &local, budget)
         };
         let me = fabric.me();
         for (li, (p, level)) in plans.iter().zip(levels).enumerate() {
@@ -705,7 +750,7 @@ where
                     let block = decode_block::<D>(&bytes).expect("an encoded block decodes");
                     admit(&mut ledgers, &mut stream, me, &block).map_err(|e| IoError::Backend(e.to_string()))
                 };
-                owned_blocks::<R, D, DOF, Mem, _>(li, view, &level.grid, budget, &mut sink)?;
+                blocks::<R, D, DOF, Mem, _>(li, view, &level.grid, step, budget, &mut sink)?;
             }
         }
         let start = Instant::now();
@@ -773,7 +818,7 @@ where
                     }
                     Ok(())
                 };
-                owned_blocks::<R, D, DOF, Mem, _>(li, view, &level.grid, budget, &mut sink)?;
+                blocks::<R, D, DOF, Mem, _>(li, view, &level.grid, step, budget, &mut sink)?;
             }
         }
         let vote = sent_ok && !req.vote_no;
