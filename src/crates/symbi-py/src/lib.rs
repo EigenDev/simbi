@@ -315,9 +315,9 @@ fn run_simulation(
     let diagnostics = py
         .detach(|| {
             on_run_stack(|| {
+                explain_run_plan(plan.seed_config(), rows_read);
                 let execution = plan.bind(&prims)?;
                 metadata::seed_conservation_ledger(execution.cfg);
-                explain_run_plan(execution.cfg, rows_read);
                 run::dispatch_and_run(execution, &bfields)
             })
         })
