@@ -51,8 +51,9 @@ impl OwnedRows {
     /// number the tile's cells and share the width of the rows already held; a tile's values
     /// of another count or width are refused with the counts
     pub fn hold_rows(&mut self, flat: usize, shape: &[usize], width: usize, rows: Vec<f64>) -> Result<(), String> {
-        let cells = shape.iter().product::<usize>();
-        let expected = cells * width;
+        let overflow = || format!("the dimensions of tile {flat} overflow the row buffer size");
+        let cells = shape.iter().copied().try_fold(1usize, usize::checked_mul).ok_or_else(overflow)?;
+        let expected = cells.checked_mul(width).ok_or_else(overflow)?;
         if width == 0 || rows.len() != expected || (self.width != 0 && self.width != width) {
             return Err(format!("the cells of tile {flat} came back as {} values of rows {width} wide; its {cells} cells need {expected}", rows.len()));
         }
@@ -274,6 +275,17 @@ mod owned_row_tests {
         assert_eq!(misread(&held, &PLANE[..1], 5, |flat, at| Some((flat, at))), 0);
         assert_eq!(held.any_row(), row_of(flat, [0, 0], 5));
         assert_eq!(OwnedRows::default().any_row(), Vec::<f64>::new());
+    }
+
+    #[test]
+    fn a_worker_refuses_an_unrepresentable_tile_before_storing_any_rows() {
+        let mut held = OwnedRows::default();
+        let oversized = usize::MAX / 2 + 1;
+        for (shape, width) in [([2, 1], oversized), ([2, oversized], 1)] {
+            let error = held.hold_rows(7, &shape, width, Vec::new()).unwrap_err();
+            assert!(error.contains("tile 7") && error.contains("overflow"), "{error}");
+            assert_eq!((held.width(), held.cells()), (0, 0));
+        }
     }
 
     /// a resumed worker's one row stands in every cell of every tile, beside a zero field on
