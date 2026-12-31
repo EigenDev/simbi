@@ -19,7 +19,7 @@
 [![CUDA](https://img.shields.io/badge/CUDA-supported-76B900.svg?style=for-the-badge&logo=nvidia)](https://developer.nvidia.com/cuda-toolkit)
 [![ROCm](https://img.shields.io/badge/ROCm-supported-ED1C24.svg?style=for-the-badge&logo=amd)](https://rocm.docs.amd.com/)
 
-**[Quick Start](#quick-start) · [The SIMBI Book](book/SUMMARY.md) · [Gallery](#simulation-gallery) · [Publications](#publications)**
+**[Quick Start](#quick-start) · [The SIMBI Book](book/SUMMARY.md) · [Release notes](RELEASE_NOTES.md) · [Gallery](#simulation-gallery) · [Publications](#publications)**
 
 </div>
 
@@ -44,9 +44,9 @@ Need uv? Grab it:
 curl -LsSf https://astral.sh/uv/install.sh | sh
 ```
 
-You'll need Python 3.13 or newer, Rust, and HDF5. See [Installation](book/installation.md) for the details.
+You'll need Python 3.13 or newer, Rust, a C compiler, and CMake. The build compiles its own copy of HDF5. See [Installation](book/installation.md) for the details.
 
-From the repository root, you can build SIMBI, run the Marti and Muller relativistic shock tube on the CPU, and plot the result in a few commands.
+I keep the [examples](simbi_configs/examples) in the repository. From the repository root, you can build SIMBI, run the Marti and Muller relativistic shock tube on the CPU, and plot the result in a few commands.
 
 ```bash
 # create the environment and build the rust backend, all in one shot
@@ -79,7 +79,7 @@ Where do you go from a shock tube? Try a [relativistic blast wave](book/examples
 
 | I want to… | Start here |
 |:--|:--|
-| See what SIMBI can do | [Overview](book/overview.md) · [What runs where](book/physics.md#what-runs-where) |
+| See what SIMBI can do | [Overview](book/overview.md) · [What runs where](book/physics.md#what-runs-where) · [Magnetic integrators](CAPABILITIES.md) |
 | Get a simulation running | [Installation](book/installation.md) · [Running a simulation](book/running.md) · [Troubleshooting](book/support.md) |
 | Set up my own problem | [Python configuration](book/configuration.md) · [Sources, bodies, and moving meshes](book/sources.md) |
 | Pick a solver or a grid | [Regimes and coordinates](book/physics.md) · [Numerical methods](book/numerics.md) · [Mesh refinement](book/refinement.md) |
@@ -87,7 +87,7 @@ Where do you go from a shock tube? Try a [relativistic blast wave](book/examples
 | Look at the results | [Plots and movies](book/visualization.md) · [Profiles and tracers](book/diagnostics.md) · [Afterglows](book/afterglow.md) |
 | Dig into the code | [SYMBI and the Rust backend](book/symbi.md) · [Further reading](book/reading.md) |
 
-[Read the book on GitHub](book/SUMMARY.md) or run `mdbook serve` from the repository root if you have [mdBook](https://rust-lang.github.io/mdBook/) installed.
+[Read the book on GitHub](book/SUMMARY.md) or serve it locally. You'll need [mdBook](https://rust-lang.github.io/mdBook/), `mdbook-katex`, and `mdbook-mermaid`. Then run `mdbook serve` from the repository root.
 
 ## Simulation Gallery
 
