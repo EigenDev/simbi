@@ -4,7 +4,7 @@
 // place flat tiles on the configured grid, including polar seams.
 //
 // usage:
-//  let layout = FlatLayout::<2>::new(cfg, launch, cells)?;
+//  let layout = FlatLayout::<2>::new(cfg, assigned)?;
 // =============================================================================
 
 use symbi::sim::decomp::{Partition, PolarSeam, Topology, unflatten};
@@ -12,7 +12,9 @@ use symbi_fabric::WorkerId;
 use symbi_sim::atlas::Placement;
 use symbi_sim::placement::{PlacedTile, WholeGrid};
 
-use crate::WorkerLaunch;
+use crate::run::partition::{Root, Select};
+use symbi_launch::Assignment;
+use std::sync::Arc;
 use crate::config::Config;
 use crate::run::layout;
 
@@ -29,7 +31,7 @@ pub(super) fn root_shape<const D: usize>(cfg: &Config, rows: Option<usize>) -> R
 
 pub(crate) struct FlatLayout<const D: usize> {
     pub(super) whole: WholeGrid<D>,
-    pub(crate) partition: Partition<D>,
+    pub(crate) partition: Arc<Partition<D>>,
     pub(super) topology: Topology<D>,
     pub(super) placement: Placement,
     pub(super) me: WorkerId,
@@ -39,9 +41,12 @@ pub(crate) struct FlatLayout<const D: usize> {
 }
 
 impl<const D: usize> FlatLayout<D> {
-    pub(crate) fn new(cfg: &Config, launch: &WorkerLaunch, cells: [usize; D]) -> Result<Self, String> {
-        let partition = layout::tile_partition(cells, cfg)?;
-        let (placement, me, mine) = launch.held_tiles(partition.n_tiles())?;
+    pub(crate) fn new(cfg: &Config, assigned: Assignment) -> Result<Self, String>
+    where
+        Root: Select<D>,
+    {
+        let partition = cfg.partition::<D>()?.clone();
+        let Assignment { placement, me, mine } = assigned;
         let whole = layout::whole_grid::<D>(cfg);
         let topology = layout::chart_topology(cfg, &whole, partition.counts());
         let seam = layout::polar_seam::<D>(
@@ -89,7 +94,7 @@ mod tests {
             |axis, ii| partition.tile_range(axis, ii).1);
         assert_eq!(seam.as_ref().unwrap().slabs, [9, 15]);
         let offsets = layout::tile_offsets(&partition);
-        let layout = FlatLayout { whole, partition, topology, placement, me, mine, offsets, seam };
+        let layout = FlatLayout { whole, partition: partition.into(), topology, placement, me, mine, offsets, seam };
         let mut expected = layout.place(1);
         assert_eq!(expected.offset, [0, 9, 0]);
         assert_eq!(expected.cells, [8, 15, 5]);

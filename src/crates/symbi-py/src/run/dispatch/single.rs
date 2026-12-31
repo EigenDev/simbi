@@ -38,10 +38,10 @@ macro_rules! single_precision_mhd {
     ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty) => {{
         let cfg: &Config = $cfg;
         let whole = layout::whole_grid::<$d>(cfg);
-        let partition = layout::tile_partition(whole.cells, cfg)?;
+        let partition = cfg.partition::<$d>()?;
         let counts = partition.counts();
         let build = |flat: usize| -> Result<_, String> {
-            let place = whole.place(&partition, symbi::sim::decomp::unflatten(flat, counts));
+            let place = whole.place(partition, symbi::sim::decomp::unflatten(flat, counts));
             let state = assembly::magnetized_state!(cfg, $prims, $bufs, $regime, $regime_ty, $d, $geom, $geom_ty, f32, &whole, &place);
             Ok((state, place))
         };
@@ -66,7 +66,7 @@ macro_rules! single_precision_mhd {
             }
             prime_magnetic_tiles(&mut hierarchy, counts)?;
             let grid = layout::decomposed_grid::<$d>(cfg, hierarchy[0].levels[0].state.geom.ng);
-            return run_refined_decomposed_loop(cfg, hierarchy, layout::tile_offsets(&partition), grid, counts);
+            return run_refined_decomposed_loop(cfg, hierarchy, layout::tile_offsets(partition), grid, counts);
         }
         let mut tiles = Vec::with_capacity(partition.n_tiles());
         for flat in 0..partition.n_tiles() {
@@ -76,7 +76,7 @@ macro_rules! single_precision_mhd {
         }
         let ng = tiles[0].0.geom.ng;
         let schedule = symbi::sim::decomp::Schedule::derive(counts, ng, &layout::chart_topology(cfg, &whole, counts));
-        run_grid_loop(tiles, layout::tile_offsets(&partition), layout::decomposed_grid::<$d>(cfg, ng), &schedule, cfg)
+        run_grid_loop(tiles, layout::tile_offsets(partition), layout::decomposed_grid::<$d>(cfg, ng), &schedule, cfg)
     }};
 }
 
@@ -103,17 +103,17 @@ pub(super) fn single_precision_run(cfg: &Config, prims: &[Vec<f64>], bufs: &[Vec
         };
         (@tiles $d:literal, |$whole:ident, $place:ident| $tile:expr) => {{
             let whole = layout::whole_grid::<$d>(cfg);
-            let partition = layout::tile_partition(whole.cells, cfg)?;
+            let partition = cfg.partition::<$d>()?;
             let counts = partition.counts();
             let mut tiles = Vec::with_capacity(partition.n_tiles());
             for flat in 0..partition.n_tiles() {
-                let place = whole.place(&partition, symbi::sim::decomp::unflatten(flat, counts));
+                let place = whole.place(partition, symbi::sim::decomp::unflatten(flat, counts));
                 let ($whole, $place) = (&whole, &place);
                 tiles.push($tile);
             }
             let ng = tiles[0].0.geom.ng;
             let schedule = symbi::sim::decomp::Schedule::derive(counts, ng, &layout::chart_topology(cfg, &whole, counts));
-            run_grid_loop(tiles, layout::tile_offsets(&partition), layout::decomposed_grid::<$d>(cfg, ng), &schedule, cfg)
+            run_grid_loop(tiles, layout::tile_offsets(partition), layout::decomposed_grid::<$d>(cfg, ng), &schedule, cfg)
         }};
     }
     match (cfg.regime.as_str(), cfg.spacetime.as_str()) {

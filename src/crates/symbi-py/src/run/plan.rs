@@ -11,6 +11,7 @@
 // =============================================================================
 
 use super::layout;
+use super::partition::Root;
 use super::worker::placement::FlatLayout;
 use crate::config::{Config, FieldPrecision};
 use crate::kernels;
@@ -21,7 +22,7 @@ use crate::run_checks::{validate_gpu_request, validate_run, validate_seed, valid
 use crate::validation::validate_config_checks;
 use symbi::sim::evolve::coupled_admission;
 use symbi::sim::refinement::ProlongOrder;
-use symbi_launch::WorkerLaunch;
+use symbi_launch::{Assignment, TileBox, WorkerLaunch};
 
 /// configuration errors precede seed access. a worker with an unsupported
 /// placement gives a more specific first-row error precedence when available.
@@ -50,8 +51,8 @@ pub(crate) enum Worker {
         layout: FlatLayout<2>,
         patches: Vec<[(usize, usize); 2]>,
     },
-    Refined,
-    Flat,
+    Refined(Assignment),
+    Flat(Assignment),
 }
 
 pub(crate) struct Plan<'a, Driver> {
@@ -80,32 +81,6 @@ fn patches(cfg: &Config) -> Result<Vec<[(usize, usize); 2]>, String> {
     }
 }
 
-type TileBox = (usize, Vec<usize>, Vec<usize>);
-
-/// check the partition before reading the seed. workers request their own
-/// tile boxes from the partition. a local run reads whole-grid generators.
-fn plan_tiles(cfg: &Config, worker: Option<&WorkerLaunch>) -> Result<Vec<TileBox>, String> {
-    fn boxes<const D: usize>(
-        cfg: &Config,
-        worker: Option<&WorkerLaunch>,
-    ) -> Result<Vec<TileBox>, String> {
-        let cells = std::array::from_fn::<_, D, _>(|axis| cfg.n_cells[axis]);
-        let partition = layout::tile_partition(cells, cfg)?;
-        match worker {
-            Some(worker) => worker.owned_tile_boxes(&partition),
-            None => Ok(Vec::new()),
-        }
-    }
-    match cfg.dims {
-        1 => boxes::<1>(cfg, worker),
-        2 => boxes::<2>(cfg, worker),
-        3 => boxes::<3>(cfg, worker),
-        dims => Err(format!(
-            "a {dims}-dimensional grid is outside the supported tile layouts"
-        )),
-    }
-}
-
 impl<'a> Plan<'a, Local> {
     pub(crate) fn local(cfg: &'a mut Config) -> Result<Self, Refusal> {
         if cfg.coupled_rk3 && (cfg.n_gpus > 1 || cfg.decompose.iter().any(|axis| !axis.is_empty()))
@@ -116,6 +91,9 @@ impl<'a> Plan<'a, Local> {
         }
         validate_gpu_request(cfg.n_gpus).map_err(Refusal::Configuration)?;
         admit(cfg)?;
+        if cfg.n_gpus > 1 || (!cfg.coupled_rk3 && cfg.field_precision == FieldPrecision::Single) {
+            cfg.root = Some(Root::resolve(cfg).map_err(Refusal::Run)?);
+        }
         if cfg.n_gpus > 1 {
             validate_tiled_march(cfg).map_err(Refusal::Run)?;
             validate_tiled_balance(cfg).map_err(Refusal::Run)?;
@@ -134,9 +112,6 @@ impl<'a> Plan<'a, Local> {
         } else {
             Local::DoublePrecision
         };
-        if cfg.n_gpus > 1 || matches!(driver, Local::SinglePrecision) {
-            plan_tiles(cfg, None).map_err(Refusal::Run)?;
-        }
         Ok(Self {
             cfg,
             driver,
@@ -151,26 +126,29 @@ impl<'a> Plan<'a, Worker> {
         launch: &WorkerLaunch,
     ) -> Result<(Self, Vec<TileBox>), Refusal> {
         admit(cfg)?;
+        launch.bind_address().map_err(Refusal::Run)?;
+        let root = Root::resolve(cfg).map_err(Refusal::Run)?;
+        let (assigned, boxes) = match &root {
+            Root::Line(partition) => launch.assign(partition),
+            Root::Plane(partition) => launch.assign(partition),
+            Root::Volume(partition) => launch.assign(partition),
+        }
+        .map_err(Refusal::Run)?;
+        cfg.root = Some(root);
         validate_tiled_march(cfg).map_err(Refusal::Placement)?;
         let experimental = launch_scope(cfg, launch.workers).map_err(Refusal::Placement)?;
         let driver = if cfg.coupled_rk3 {
-            let layout = FlatLayout::new(cfg, launch, [cfg.n_cells[0], cfg.n_cells[1]])
-                .map_err(Refusal::Placement)?;
+            let layout = FlatLayout::<2>::new(cfg, assigned).map_err(Refusal::Placement)?;
             let patches = patches(cfg).map_err(Refusal::Placement)?;
             ProlongOrder::Ppm
                 .check_partition_halos(&layout.partition, &patches, kernels::ghost_width(cfg))
                 .map_err(Refusal::Placement)?;
             Worker::Coupled { layout, patches }
         } else if cfg.refinement_enabled {
-            Worker::Refined
+            Worker::Refined(assigned)
         } else {
-            Worker::Flat
+            Worker::Flat(assigned)
         };
-        let boxes = match &driver {
-            Worker::Coupled { layout, .. } => launch.owned_tile_boxes(&layout.partition),
-            _ => plan_tiles(cfg, Some(launch)),
-        }
-        .map_err(Refusal::Placement)?;
         Ok((
             Self {
                 cfg,

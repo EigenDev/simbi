@@ -198,6 +198,7 @@ pub(super) struct Config {
     // per axis; one list per dimension). empty = the balanced longest-axis heuristic.
     // the tile count the cuts imply must equal `n_gpus`: each tile binds one device.
     pub(super) decompose: Vec<Vec<usize>>,
+    pub(super) root: Option<crate::run::partition::Root>,
 }
 
 pub(super) struct SourcePayload {

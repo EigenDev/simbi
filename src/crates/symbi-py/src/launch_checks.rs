@@ -8,9 +8,8 @@
 // =============================================================================
 
 use crate::config::{BodyParams, Config, FieldPrecision};
-use crate::run::layout::{
-    axis_maps, patch_on_periodic_face, refinement_regions_nd, tile_partition,
-};
+use crate::run::layout::{axis_maps, patch_on_periodic_face, refinement_regions_nd};
+use symbi::sim::decomp::Partition;
 use symbi::prelude::{BoundaryType, Timestepping};
 use symbi_sim::state::CtMethod;
 
@@ -53,8 +52,8 @@ pub(super) fn validate_tiled_balance(cfg: &Config) -> Result<(), String> {
     }
     if cfg.refinement_enabled {
         let crossings = match cfg.dims {
-            2 => cuts_in_balanced_bands::<2>(cfg)?,
-            _ => cuts_in_balanced_bands::<3>(cfg)?,
+            2 => cuts_in_balanced_bands::<2>(cfg, cfg.partition::<2>()?)?,
+            _ => cuts_in_balanced_bands::<3>(cfg, cfg.partition::<3>()?)?,
         };
         // the tiles carry a band's chains across every cut inside it, hop by hop from the seam, and
         // from a root cut on the patch face, where the tile across the cut refluxes and recovers the
@@ -87,12 +86,13 @@ pub(super) fn validate_tiled_balance(cfg: &Config) -> Result<(), String> {
 /// opens the band point of each at every restriction into its level
 pub(super) fn launched_band_seams<const D: usize>(
     cfg: &Config,
+    partition: &Partition<D>,
 ) -> Result<Vec<symbi_sim::phase_table::BandHops>, String> {
     if !cfg.wb_reconstruction || !cfg.refinement_enabled {
         return Ok(Vec::new());
     }
     let mut seams: Vec<symbi_sim::phase_table::BandHops> = Vec::new();
-    for c in cuts_in_balanced_bands::<D>(cfg)?.iter() {
+    for c in cuts_in_balanced_bands(cfg, partition)?.iter() {
         let (level, axis) = (c.level as u8, c.axis as u8);
         let i = match seams
             .iter()
@@ -149,15 +149,17 @@ struct BandCrossing {
 /// unrolled chain; a seam lies wherever the patch face is inside the domain. region `ii` refines
 /// level `ii`, whose cells are the root cells split by 2^ii, so a root cut at `c` falls on
 /// level-`ii` cell `c * 2^ii`
-fn cuts_in_balanced_bands<const D: usize>(cfg: &Config) -> Result<Vec<BandCrossing>, String> {
+fn cuts_in_balanced_bands<const D: usize>(
+    cfg: &Config,
+    partition: &Partition<D>,
+) -> Result<Vec<BandCrossing>, String> {
     let reach = match cfg.reconstruction_name.as_str() {
         "pcm" => 1,
         "ppm" => 3,
         _ => 2,
     };
     let band = (reach + 2).min(symbi::WB_CF_CHAIN_MAX as usize);
-    let n: [usize; D] = std::array::from_fn(|ax| cfg.n_cells[ax]);
-    let partition = tile_partition(n, cfg)?;
+    let n = partition.n_cells();
     let counts = partition.counts();
     let regions = refinement_regions_nd::<D>(&cfg.refinement_regions)?;
     let mut crossings = Vec::new();
@@ -410,8 +412,8 @@ fn validate_refined_launch_scope(cfg: &Config) -> Result<(), String> {
     // a deeper run is refused here, before any session is built, never truncated
     let stages = cfg.timestepping.stages().len() as u8;
     let band_seams = match cfg.dims {
-        2 => launched_band_seams::<2>(cfg)?,
-        3 => launched_band_seams::<3>(cfg)?,
+        2 => launched_band_seams::<2>(cfg, cfg.partition::<2>()?)?,
+        3 => launched_band_seams::<3>(cfg, cfg.partition::<3>()?)?,
         _ => Vec::new(),
     };
     if let Err(e) =

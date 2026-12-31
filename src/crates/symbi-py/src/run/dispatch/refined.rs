@@ -61,7 +61,7 @@ macro_rules! build_and_run_hydro_decomposed_refined {
         }
         // the dye spans the root grid in the order of the rows; each tile reads its own cells
         check_whole_grid_dye(&cfg.chi_ic, total)?;
-        let partition = layout::tile_partition(n, cfg)?;
+        let partition = cfg.partition::<$d>()?;
         let counts = partition.counts();
         let dx: [f64; $d] = std::array::from_fn(|ax| cfg.dx[ax]);
         let ntiles: usize = counts.iter().product();
@@ -71,7 +71,7 @@ macro_rules! build_and_run_hydro_decomposed_refined {
         // and every level's patch in its parent's cells with the tile grid of each refined level
         let root_patch = layout::launch_patch::<$d>(cfg)?;
         let patches = layout::nested_patches::<$d>(cfg)?;
-        let level_partitions = symbi::sim::refinement::launched::nested_partitions(&partition, &patches)?;
+        let level_partitions = symbi::sim::refinement::launched::nested_partitions(partition, &patches)?;
         // immersed bodies give each tile's own deepest level the full bodies; the body couples to
         // the run's finest level alone, so a tile holding fewer levels adds no reaction
 
@@ -81,7 +81,7 @@ macro_rules! build_and_run_hydro_decomposed_refined {
         for flat in 0..ntiles {
             let tc = unflatten(flat, counts);
             // the tile's place on the whole grid, and the refinement regions its extent holds
-            let tile = whole.place(&partition, tc);
+            let tile = whole.place(partition, tc);
             let tile_lo = tile.offset;
             let tile_regions = layout::clip_regions_to_tile::<$d>(&regions, &whole, &tile);
             let dev = flat as i32;
@@ -124,7 +124,7 @@ macro_rules! build_and_run_hydro_decomposed_refined {
                 // corrects
                 let mut h = if tile_regions.is_empty() {
                     let h = Hierarchy::single(sim, sub);
-                    match receiving_faces_of_tile(&partition, root_patch, TileId(flat as u32)) {
+                    match receiving_faces_of_tile(partition, root_patch, TileId(flat as u32)) {
                         Some((patch_local, faces)) => h
                             .with_receiving_register(&patch_local, faces)
                             .map_err(|e| format!("tile {flat} receiving register: {e:?}"))?,
@@ -143,7 +143,7 @@ macro_rules! build_and_run_hydro_decomposed_refined {
                 let finest = h.levels.len() - 1;
                 if finest >= 1 && finest < patches.len() {
                     if let Some((patch_local, faces)) = symbi::sim::refinement::launched::nested_receiving_faces_of_tile(
-                        &partition,
+                        partition,
                         &level_partitions,
                         &patches,
                         TileId(flat as u32),
@@ -270,7 +270,7 @@ macro_rules! build_and_run_hydro_decomposed_refined {
             symbi::sim::refinement::prime_decomposed_levels(&mut tiles, counts, &devices, &seed_transport)?;
         }
 
-        let offsets = layout::tile_offsets(&partition);
+        let offsets = layout::tile_offsets(partition);
         let grid = layout::decomposed_grid::<$d>(cfg, tiles[0].levels[0].state.geom.ng);
         // the population seeds once from the whole seeded hierarchy, as the single hierarchy seeds
         // its own, and each tile keeps the records its cells own; the whole hierarchy lives for that
@@ -343,7 +343,7 @@ macro_rules! build_and_run_magnetized_decomposed_refined {
         if bufs.len() < 3 {
             return Err(format!("mhd needs 3 staggered b-field generators, got {}", bufs.len()));
         }
-        let partition = layout::tile_partition(n, cfg)?;
+        let partition = cfg.partition::<$d>()?;
         let counts = partition.counts();
         let dx: [f64; $d] = std::array::from_fn(|ax| cfg.dx[ax]);
         let ntiles: usize = counts.iter().product();
@@ -370,7 +370,7 @@ macro_rules! build_and_run_magnetized_decomposed_refined {
         for flat in 0..ntiles {
             let tc = unflatten(flat, counts);
             // the tile's place on the whole grid, and the refinement regions its extent holds
-            let tile = whole.place(&partition, tc);
+            let tile = whole.place(partition, tc);
             let (tile_lo, m) = (tile.offset, tile.cells);
             let tile_regions = layout::clip_regions_to_tile::<$d>(&regions, &whole, &tile);
             let dev = flat as i32;
@@ -417,7 +417,7 @@ macro_rules! build_and_run_magnetized_decomposed_refined {
             $closure;
         }
         crate::run::refined::prime_magnetic_tiles(&mut tiles, counts)?;
-        let offsets = layout::tile_offsets(&partition);
+        let offsets = layout::tile_offsets(partition);
         let grid = layout::decomposed_grid::<$d>(cfg, tiles[0].levels[0].state.geom.ng);
         // the population seeds once from the whole seeded hierarchy, as the single hierarchy seeds
         // its own, and each tile keeps the records its cells own; the whole hierarchy lives for that

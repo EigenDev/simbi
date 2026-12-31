@@ -45,7 +45,7 @@ macro_rules! build_and_run_iso_decomposed {
             return Err(format!("prim_gen yielded {} cells, expected {total}", prims.len()));
         }
         check_whole_grid_dye(&cfg.chi_ic, total)?;
-        let partition = layout::tile_partition(n, cfg)?;
+        let partition = cfg.partition::<$d>()?;
         let counts = partition.counts();
         let ntiles: usize = counts.iter().product();
         let whole = layout::whole_grid::<$d>(cfg);
@@ -56,7 +56,7 @@ macro_rules! build_and_run_iso_decomposed {
             let tc = unflatten(flat, counts);
             // the tile's place on the whole grid: its first cell, its cells and the boundaries its
             // faces carry; every position it evaluates is the whole grid's bit for bit
-            let tile = whole.place(&partition, tc);
+            let tile = whole.place(partition, tc);
             let tile_lo = tile.offset;
             let dev = flat as i32;
             let built = symbi::symbi_xpu::with_device(dev, || -> Result<(Sim, _), String> {
@@ -107,7 +107,7 @@ macro_rules! build_and_run_iso_decomposed {
             tiles.push(built);
         }
 
-        let offsets = layout::tile_offsets(&partition);
+        let offsets = layout::tile_offsets(partition);
         // the tracer population is the single grid's: the densities the whole grid's rows
         // state, which an isothermal gas conserves, apportion it, and each tile constructs the
         // tracers of its own cells

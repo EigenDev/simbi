@@ -388,6 +388,7 @@ pub(super) fn parse_config(dict: &Bound<'_, PyDict>) -> PyResult<Config> {
             .and_then(|v| v.extract::<usize>().ok())
             .unwrap_or(1)
             .max(1),
+        root: None,
         decompose: dict
             .get_item("decompose")
             .ok()

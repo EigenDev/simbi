@@ -14,7 +14,7 @@ use symbi_geometry::MotionState;
 use symbi_sim::placement::{PlacedTile, WholeGrid};
 
 use crate::config::Config;
-use crate::kernels::ghost_width;
+use super::partition::{Root, Select};
 
 /// build `Boundaries<D>` from the flat (lo, hi per axis) config list, defaulting
 /// to outflow for any face the config didn't specify.
@@ -204,52 +204,6 @@ pub(super) fn motion_state(cfg: &Config) -> MotionState<f64> {
     }
 }
 
-/// the tile partition for a decomposed run: the config's explicit per-axis cuts when
-/// given, the balanced longest-axis heuristic otherwise. an explicit partition must
-/// yield exactly `n_gpus` tiles, since each tile binds one device, and every partition
-/// must carry the declared boundaries: an axis periodic on one face only stays uncut.
-pub(crate) fn tile_partition<const D: usize>(n: [usize; D], cfg: &Config) -> Result<Partition<D>, String> {
-    let partition = if cfg.decompose.is_empty() {
-        Partition::auto(n, cfg.n_gpus)?
-    } else {
-        if cfg.decompose.len() != D {
-            return Err(format!(
-                "decompose carries {} axis cut lists for a {D}-dimensional run",
-                cfg.decompose.len()
-            ));
-        }
-        let cuts: [Vec<usize>; D] = std::array::from_fn(|ax| cfg.decompose[ax].clone());
-        let partition = Partition::explicit(n, cuts)?;
-        if partition.n_tiles() != cfg.n_gpus {
-            return Err(format!(
-                "decompose yields {} tiles for {} gpus; each tile binds one device",
-                partition.n_tiles(),
-                cfg.n_gpus
-            ));
-        }
-        partition
-    };
-    // the declared boundaries the cuts must carry
-    whole_grid::<D>(cfg).admits_cuts(partition.counts())?;
-    // a tile's halo fills from the tiles beside it, so every tile spans at least the halo width
-    let ng = ghost_width(cfg);
-    let counts = partition.counts();
-    for ax in 0..D {
-        for k in 0..counts[ax] {
-            let mut tc = [0; D];
-            tc[ax] = k;
-            let width = partition.tile_extents(tc)[ax].1;
-            if width < ng {
-                return Err(format!(
-                    "tile {k} along axis {ax} spans {width} cell(s), fewer than the {ng}-cell halo the \
-                     tiles beside it fill; place the cuts so every tile spans at least {ng} cells"
-                ));
-            }
-        }
-    }
-    Ok(partition)
-}
-
 pub(crate) fn axis_maps<const D: usize>(cfg: &Config) -> Option<[symbi_geometry::AxisMap; D]> {
     use symbi_geometry::AxisMap;
     let spacings = [&cfg.x1_spacing, &cfg.x2_spacing, &cfg.x3_spacing];
@@ -340,11 +294,13 @@ pub(super) fn tile_offsets<const D: usize>(partition: &Partition<D>) -> Vec<[isi
 /// the first periodic axis cut into tiles whose domain face the launch's refined patch reaches,
 /// short of a patch spanning the whole axis: that patch has no face along it and its level, its
 /// staggered faces included, wraps across the tiles as the root does
-pub(crate) fn patch_on_periodic_face<const D: usize>(cfg: &Config) -> Result<Option<usize>, String> {
+pub(crate) fn patch_on_periodic_face<const D: usize>(cfg: &Config) -> Result<Option<usize>, String>
+where
+    Root: Select<D>,
+{
     let whole = whole_grid::<D>(cfg);
     let patch = launch_patch::<D>(cfg)?;
-    let n: [usize; D] = std::array::from_fn(|ax| cfg.n_cells[ax]);
-    let counts = tile_partition(n, cfg)?.counts();
+    let counts = cfg.partition::<D>()?.counts();
     Ok((0..D).find(|&ax| {
         let spans = patch[ax].0 == 0 && patch[ax].1 >= cfg.n_cells[ax];
         whole.periodic(ax) && counts[ax] > 1 && (patch[ax].0 == 0 || patch[ax].1 >= cfg.n_cells[ax]) && !spans

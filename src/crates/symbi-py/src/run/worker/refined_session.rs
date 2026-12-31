@@ -214,7 +214,7 @@ where
     // the balanced bands a cut runs inside: at each such seam's band point the restricted density
     // and the band equilibria cross the cuts on the plans of the band's coarse and fine levels,
     // each on its level's partition with the level's own ghost width
-    let band_seams = launched_band_seams::<D>(cfg)?;
+    let band_seams = launched_band_seams::<D>(cfg, partition)?;
     let band_plans: Vec<ExchangePlan<D>> = if band_seams.is_empty() {
         Vec::new()
     } else {

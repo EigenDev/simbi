@@ -124,21 +124,23 @@ pub(crate) fn run_worker_process(
     let execution = plan.bind(prims)?;
     let cfg = execution.cfg;
     crate::checkpoint::metadata::seed_conservation_ledger(cfg);
-    match execution.driver {
+    let assigned = match execution.driver {
         Worker::Coupled { layout, patches } => {
             return super::coupled::run(cfg, launch, &fault, prims, owned, bufs, &layout, &patches);
         }
-        Worker::Refined => return run_refined_worker_process(cfg, prims, bufs, launch, fault, drained),
-        Worker::Flat => {}
-    }
+        Worker::Refined(assigned) => {
+            return run_refined_worker_process(cfg, prims, bufs, launch, assigned, fault, drained);
+        }
+        Worker::Flat(assigned) => assigned,
+    };
     if cfg.population_restored {
         tracers::report_tracer_seed(launch, "checkpoint", 0, 0, 0, 0, 0);
     }
     macro_rules! worker_of_dims {
         ($d:tt) => {{
-            let cells = root_shape::<$d>(cfg, owned.is_none().then_some(prims.len()))?;
+            root_shape::<$d>(cfg, owned.is_none().then_some(prims.len()))?;
             let build_clock = std::time::Instant::now();
-            let layout = FlatLayout::new(cfg, launch, cells)?;
+            let layout = FlatLayout::<$d>::new(cfg, assigned)?;
             let single = (cfg.field_precision == FieldPrecision::Single) ^ fault.other_precision;
             let worker = FlatWorker { velocities: execution.velocities, cfg, launch, fault, drained, build_clock, layout, prims, owned, agreed, bufs };
             if single {

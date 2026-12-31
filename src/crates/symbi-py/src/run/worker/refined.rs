@@ -37,22 +37,31 @@ use crate::kernels;
 use crate::run::seed_run_state;
 use crate::run::assembly;
 use crate::run::layout;
+use crate::run::partition::{Root, Select};
+use symbi_launch::Assignment;
 
 /// the root tiling of a refined launch as this worker sees it: the partition, the owners of its
 /// tiles, the tiles this worker holds, and the refined patch in root cells
 pub(super) struct RefinedLayout<const D: usize> {
     pub(super) n: [usize; D],
-    pub(super) partition: symbi::sim::decomp::Partition<D>,
+    pub(super) partition: std::sync::Arc<symbi::sim::decomp::Partition<D>>,
     pub(super) placement: symbi_sim::atlas::Placement,
     pub(super) me: symbi_fabric::WorkerId,
     pub(super) mine: Vec<usize>,
     pub(super) patch: [(usize, usize); D],
 }
 
-fn refined_layout<const D: usize>(cfg: &Config, launch: &WorkerLaunch, cells: usize) -> Result<RefinedLayout<D>, String> {
+fn refined_layout<const D: usize>(
+    cfg: &Config,
+    assigned: Assignment,
+    cells: usize,
+) -> Result<RefinedLayout<D>, String>
+where
+    Root: Select<D>,
+{
     let n = super::placement::root_shape::<D>(cfg, Some(cells))?;
-    let partition = layout::tile_partition(n, cfg)?;
-    let (placement, me, mine) = launch.held_tiles(partition.n_tiles())?;
+    let partition = cfg.partition::<D>()?.clone();
+    let Assignment { placement, me, mine } = assigned;
     let patch = layout::launch_patch::<D>(cfg)?;
     Ok(RefinedLayout { n, partition, placement, me, mine, patch })
 }
@@ -231,6 +240,7 @@ pub(super) fn run_refined_worker_process(
     prims: &[Vec<f64>],
     bufs: &[Vec<f64>],
     launch: &WorkerLaunch,
+    assigned: Assignment,
     fault: LaunchFault,
     drained: std::time::Duration,
 ) -> Result<(), String> {
@@ -242,7 +252,7 @@ pub(super) fn run_refined_worker_process(
         let build_clock = std::time::Instant::now();
         macro_rules! held_mhd {
             ($regime:ident, $d:literal) => {{
-                let layout = refined_layout::<$d>(cfg, launch, prims.len())?;
+                let layout = refined_layout::<$d>(cfg, assigned, prims.len())?;
                 let whole = layout::whole_grid::<$d>(cfg);
                 let mut tiles = Vec::with_capacity(layout.mine.len());
                 for &flat in &layout.mine {
@@ -270,7 +280,7 @@ pub(super) fn run_refined_worker_process(
     macro_rules! refined_worker_of_dims {
         ($d:literal) => {{
     let build_clock = std::time::Instant::now();
-            let layout = refined_layout::<$d>(cfg, launch, prims.len())?;
+            let layout = refined_layout::<$d>(cfg, assigned, prims.len())?;
             let n = layout.n;
             let counts = layout.partition.counts();
             // each held tile's place on the whole grid

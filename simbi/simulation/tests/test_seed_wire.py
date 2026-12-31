@@ -425,6 +425,51 @@ def test_admitted_unequal_tiles_use_the_planned_cut(tmp_path, monkeypatch, capfd
         assert run["level_0"].attrs["iteration"] == 1
 
 
+def _worker_request(tmp_path, **changes):
+    return dict(
+        worker=0,
+        workers=2,
+        owner=[0, 1],
+        cuts=[[3], []],
+        rendezvous=str(tmp_path / "workers.addr"),
+        credential=0,
+        bind="127.0.0.1",
+        advertise="127.0.0.1",
+        staging_cells=0,
+    ) | changes
+
+
+@pytest.mark.simulation
+@pytest.mark.parametrize(("changes", "reason"), [
+    (dict(owner=[0, 2]), "tile owner WorkerId(2)"),
+    (dict(owner=[0, 0]), "worker 1 holds no tile"),
+    (dict(worker=2), "worker 2 is outside the 2 workers"),
+    (dict(owner=[0, 2**32 + 1]), "tile owner 4294967297 exceeds"),
+    (dict(bind="invalid-address"), "bind address 'invalid-address'"),
+    (dict(cuts=[[1], []]), "fewer than the 2-cell halo"),
+])
+def test_worker_preflight_precedes_seed_and_rendezvous(tmp_path, changes, reason):
+    plane, _ = _counting_plane(0, ROW_OF_TWO)
+    problem = plane(data_directory=str(tmp_path / "out"))
+    pulls = []
+
+    def unread():
+        pulls.append(1)
+        raise AssertionError("an invalid worker request started seeding")
+        yield
+
+    with pytest.raises(RuntimeError) as refused:
+        runner._load_backend("cpu").launch_worker(
+            prim_gen=unread(),
+            staggered_bfields=[],
+            sim_info=runner.to_execution_dict(problem),
+            launch=_worker_request(tmp_path, **changes),
+        )
+    assert reason in str(refused.value)
+    assert not pulls
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.mark.parametrize("spacetime", ["minkowski", "schwarzschild_ks", "kerr_ks"])
 def test_a_relativistic_plane_keeps_one_delta_per_grid_axis(spacetime: str) -> None:
     _validate_perturbation_payload(plane_payload(4, regime="rhd", spacetime=spacetime))

@@ -12,6 +12,7 @@ mod dispatch;
 mod grid;
 pub(super) mod layout;
 mod local;
+pub(crate) mod partition;
 pub(crate) mod plan;
 mod refined;
 mod tiled;

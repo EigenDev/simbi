@@ -12,7 +12,7 @@ use super::mesh_checks::{validate_mesh_motion, validate_passive_scalar};
 use super::validation::alpha_key_verdict;
 use crate::bodies::admission;
 use crate::config::{BodyParams, Config};
-use crate::run::layout::{refinement_regions_nd, tile_partition, whole_grid, wrap_capability};
+use crate::run::layout::{refinement_regions_nd, whole_grid, wrap_capability};
 use symbi::prelude::BoundaryType;
 
 /// these checks depend on fields supplied by generators or a checkpoint.
@@ -397,12 +397,15 @@ pub(super) fn validate_tiled_march(cfg: &Config) -> Result<(), String> {
 /// face alone would wrap onto its own opposite side
 fn nested_patch_on_cut_periodic_face<const D: usize>(
     cfg: &Config,
-) -> Result<Option<usize>, String> {
+) -> Result<Option<usize>, String>
+where
+    crate::run::partition::Root: crate::run::partition::Select<D>,
+{
     let whole = whole_grid::<D>(cfg);
     let regions = refinement_regions_nd::<D>(&cfg.refinement_regions)?;
     let cell = |x: f64, ax: usize| ((x - cfg.x_lo[ax]) / cfg.dx[ax]).round() as isize;
     let n: [usize; D] = std::array::from_fn(|ax| cfg.n_cells[ax]);
-    let counts = tile_partition(n, cfg)?.counts();
+    let counts = cfg.partition::<D>()?.counts();
     for region in regions.iter().skip(1) {
         for ax in (0..D).filter(|&ax| counts[ax] > 1 && whole.periodic(ax)) {
             let (lo, hi) = (
