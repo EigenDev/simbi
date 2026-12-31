@@ -307,7 +307,7 @@ fn run_simulation(
             None => initial_excision_scales(prims.values()).map_err(PyValueError::new_err)?,
         };
     }
-    let mut bfields = drain_bfields(cfg, staggered_bfields)?;
+    let (mut bfields, _) = drain_bfields(cfg, staggered_bfields)?;
     seat_whole_pole_rows(cfg, &mut bfields);
 
     // the solve is pure rust with no python access — release the gil so rayon

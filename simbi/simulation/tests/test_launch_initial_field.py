@@ -304,14 +304,25 @@ def test_workers_evaluating_their_own_cells_and_faces_publish_the_single_grids_s
     _same_state(resumed.final, final, "three workers resumed from two under other cuts")
 
 
-def test_a_field_stated_as_whole_grid_iterators_is_walked_in_full_by_every_worker(tmp_path: Path, reference, iterated: Path) -> None:
+@pytest.mark.parametrize("padded", [True, False], ids=["padded", "compact"])
+def test_a_field_stated_as_whole_grid_iterators_is_walked_in_full_by_every_worker(
+    tmp_path: Path, reference, iterated: Path, regime: str, padded: bool,
+) -> None:
     initial, final = reference
+    if not padded:
+        compact = ITERATORS.replace('nk + (bn == "bz")', 'nk')
+        assert compact != ITERATORS
+        iterated = _written(compact, regime, tmp_path / "compact.py")
     run, state, field = _launched(iterated, tmp_path / "two", STEPS, 2, cuts=CUTS, owner=OWNER)
-    # the legacy bz iterator yields a second layer of cells, which the backend drains and leaves unread
-    walked = sum(_points(RESOLUTION)) + CELLS
+    # padded Bz repeats the transverse plane. each worker checks both copies and stores one.
+    retained = sum(_points(RESOLUTION))
+    walked = retained + CELLS if padded else retained
+    owned = {0: [(27, 25), (17, 11)], 1: [(17, 25), (27, 11)]}
     for worker in (0, 1):
         assert state[worker][:3] == ("whole-grid-iterator", CELLS, CELLS) and "iterator over the whole grid" in state[worker][5], f"worker {worker}: {state[worker]}"
-        assert field[worker][:3] == ("whole-grid-iterator", walked, walked) and 0 < field[worker][3] < sum(_points(RESOLUTION)), f"worker {worker}: {field[worker]}"
+        points = sum(sum(_points(shape)) for shape in owned[worker])
+        assert 0 < points < retained
+        assert field[worker] == ("whole-grid-iterator", walked, retained, points, retained), f"worker {worker}: {field[worker]}"
     assert sorted(int(worker) for worker in FACTORY.findall(run.stderr)) == [0, 1], "each worker calls the whole-grid factory once"
     _same_state(_files(tmp_path / "two")[0], initial, "the initial state of the iterated vortex on two workers")
     _same_state(run.final, final, "the iterated vortex on two workers")

@@ -295,7 +295,7 @@ pub(super) fn launch_worker(
             };
             let resumed = cfg.restart_path.is_some();
             if resumed && !reduce_scales {
-                report.print(["checkpoint", "checkpoint"], 0, 0, "the checkpoint restores every field of the worker's tiles: no value is reduced and no cell evaluated");
+                report.print(["checkpoint", "checkpoint"], 0, Default::default(), "the checkpoint restores every field of the worker's tiles: no value is reduced and no cell evaluated");
             } else {
                 agreed = Some(AgreedSeed {
                     largest,
@@ -327,12 +327,12 @@ pub(super) fn launch_worker(
                         )));
                     }
                     let held = OwnedRows::standing(row);
-                    report.print(["checkpoint", "checkpoint"], 1, 0, "the checkpoint restores every field of the worker's tiles: the first owned cell is evaluated for the row contract");
+                    report.print(["checkpoint", "checkpoint"], 1, Default::default(), "the checkpoint restores every field of the worker's tiles: the first owned cell is evaluated for the row contract");
                     held
                 }
                 _ => {
-                    let (held, evaluated) = evaluate_owned(cells, points, &boxes, pole_ring(cfg))?;
-                    report.print(["owned-cells", "owned-points"], held.cells(), evaluated, "the config states its initial state cell by cell: each worker evaluates the cells of its own tiles");
+                    let (held, counts) = evaluate_owned(cells, points, &boxes, pole_ring(cfg))?;
+                    report.print(["owned-cells", "owned-points"], held.cells(), counts, "the config states its initial state cell by cell: each worker evaluates the cells of its own tiles");
                     held
                 }
             };
@@ -351,21 +351,21 @@ pub(super) fn launch_worker(
         {
             let row = first_row(&mut prim_gen.try_iter()?)?;
             let held = OwnedRows::standing(row);
-            report.print(["checkpoint", "checkpoint"], 1, 0, "the checkpoint restores every field of the worker's tiles: the iterator's first row is read for the row contract");
+            report.print(["checkpoint", "checkpoint"], 1, Default::default(), "the checkpoint restores every field of the worker's tiles: the iterator's first row is read for the row contract");
             (PrimitiveRows::representative(cfg, held.any_row())?, Some(held), Vec::new())
         }
         _ => {
-            let mut bufs = match early {
-                Some(bufs) => bufs,
+            let (mut bufs, counts) = match early {
+                Some(fields) => fields,
                 None if magnetized => drain_bfields(cfg, staggered_bfields)?,
-                None => Vec::new(),
+                None => Default::default(),
             };
             seat_whole_pole_rows(cfg, &mut bufs);
             let prims = PrimitiveRows::read(cfg, prim_gen)?;
             report.print(
                 ["whole-grid-iterator", "whole-grid-iterator"],
                 prims.values().len(),
-                bufs.iter().map(Vec::len).sum(),
+                counts,
                 reason.unwrap_or("the config supplies a whole-grid iterator"),
             );
             (prims, None, bufs)

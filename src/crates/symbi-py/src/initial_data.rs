@@ -17,6 +17,14 @@ use symbi_seed::rows::OwnedRows;
 mod generators;
 pub(crate) use generators::{PrimitiveRows, drain_bfields, drain_cohort, drain_dye, first_row};
 
+/// a repeated transverse plane and the extra pole ring samples contribute
+/// to the generator work. only the seed buffers occupy storage afterward.
+#[derive(Default)]
+pub(crate) struct MagneticPoints {
+    pub(crate) evaluated: usize,
+    pub(crate) retained: usize,
+}
+
 /// the physical component each of the three magnetic generators of a configuration holds, in
 /// generator order. the generator of grid axis `d` holds the component along that axis on the
 /// faces across it, and the generators out of the grid hold the remaining components at the
@@ -69,9 +77,9 @@ pub(super) fn evaluate_owned(
     points: Option<&Bound<'_, PyAny>>,
     boxes: &[(usize, Vec<usize>, Vec<usize>)],
     poles: Option<PoleRing>,
-) -> PyResult<(OwnedRows, usize)> {
+) -> PyResult<(OwnedRows, MagneticPoints)> {
     let mut held = OwnedRows::default();
-    let mut points_evaluated = 0usize;
+    let mut counts = MagneticPoints::default();
     for (flat, lo, shape) in boxes {
         if let Some(points) = points {
             let mut components = Vec::with_capacity(3);
@@ -87,7 +95,8 @@ pub(super) fn evaluate_owned(
                         extent.iter().product::<usize>()
                     )));
                 }
-                points_evaluated += values.len();
+                counts.evaluated += values.len();
+                counts.retained += values.len();
                 components.push(values);
             }
             // a tile beside a pole asks for the whole ring of azimuthal faces at its radial
@@ -116,7 +125,7 @@ pub(super) fn evaluate_owned(
                             m[0] * (ring.n_phi + 1)
                         )));
                     }
-                    points_evaluated += around.len();
+                    counts.evaluated += around.len();
                     seat_pole_rows(&ring, &mut components[1], at, m, side, &|ii, kk| {
                         around[ii + m[0] * kk]
                     });
@@ -129,7 +138,7 @@ pub(super) fn evaluate_owned(
         held.hold_rows(*flat, shape, width, rows)
             .map_err(PyValueError::new_err)?;
     }
-    Ok((held, points_evaluated))
+    Ok((held, counts))
 }
 
 #[cfg(test)]

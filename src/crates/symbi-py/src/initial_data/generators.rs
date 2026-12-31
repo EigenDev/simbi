@@ -8,6 +8,7 @@
 //   let rows = PrimitiveRows::read(cfg, prim_gen)?;
 // =============================================================================
 
+use super::MagneticPoints;
 use crate::config::Config;
 use crate::run::plan::check_sample;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -105,7 +106,7 @@ fn magnetic_component(
     axis: usize,
     grid: &[usize],
     stream: &Bound<'_, PyAny>,
-) -> PyResult<Vec<f64>> {
+) -> PyResult<(Vec<f64>, usize)> {
     if grid.get(axis) == Some(&usize::MAX) {
         return Err(PyValueError::new_err(format!(
             "magnetic component {axis} exceeds the addressable grid size"
@@ -143,12 +144,16 @@ fn magnetic_component(
             "magnetic component {axis} has an incomplete repeated plane of {repeated} values, expected {expected}"
         )));
     }
-    Ok(values)
+    Ok((values, repeated))
 }
 
-pub(crate) fn drain_bfields(cfg: &Config, staggered: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<f64>>> {
+pub(crate) fn drain_bfields(
+    cfg: &Config,
+    staggered: &Bound<'_, PyAny>,
+) -> PyResult<(Vec<Vec<f64>>, MagneticPoints)> {
     let magnetized = matches!(cfg.regime.as_str(), "nmhd" | "imhd" | "rmhd");
     let mut fields = Vec::new();
+    let mut counts = MagneticPoints::default();
     for (axis, stream) in staggered.try_iter()?.enumerate() {
         let stream = stream?;
         if axis >= 3 {
@@ -156,7 +161,10 @@ pub(crate) fn drain_bfields(cfg: &Config, staggered: &Bound<'_, PyAny>) -> PyRes
                 "expected three magnetic components",
             ));
         }
-        fields.push(magnetic_component(axis, cells(cfg), &stream)?);
+        let (values, repeated) = magnetic_component(axis, cells(cfg), &stream)?;
+        counts.evaluated += values.len() + repeated;
+        counts.retained += values.len();
+        fields.push(values);
     }
     if magnetized && fields.len() != 3 {
         return Err(PyRuntimeError::new_err(format!(
@@ -164,7 +172,7 @@ pub(crate) fn drain_bfields(cfg: &Config, staggered: &Bound<'_, PyAny>) -> PyRes
             fields.len()
         )));
     }
-    Ok(fields)
+    Ok((fields, counts))
 }
 
 /// retain the first excess value so the seeder can give its route and count.

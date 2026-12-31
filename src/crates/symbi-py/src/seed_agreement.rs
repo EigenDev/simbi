@@ -8,7 +8,7 @@
 //   use crate::seed_agreement::AgreedSeed;
 // =============================================================================
 
-use super::initial_data::{PoleRing, evaluate_owned};
+use super::initial_data::{MagneticPoints, PoleRing, evaluate_owned};
 use super::report_excision_scales;
 use pyo3::prelude::*;
 use symbi_seed::rows::OwnedRows;
@@ -42,7 +42,7 @@ impl InitialReport {
 
     /// one line for the rows and, for a magnetized run, one for the points, each one write so
     /// the lines of concurrent workers sharing a stream stay whole
-    pub(super) fn print(&self, source: [&str; 2], rows: usize, points: usize, reason: &str) {
+    pub(super) fn print(&self, source: [&str; 2], rows: usize, points: MagneticPoints, reason: &str) {
         use std::io::Write;
         if !std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1") {
             return;
@@ -54,8 +54,8 @@ impl InitialReport {
         let _ = std::io::stderr().write_all(line.as_bytes());
         if let Some((owned_points, global_points)) = self.points {
             let line = format!(
-                "SIMBI initial field: worker={}/{} source={} points_evaluated={points} points_retained={points} owned_points={owned_points} global_points={global_points}\n",
-                self.worker, self.workers, source[1]
+                "SIMBI initial field: worker={}/{} source={} points_evaluated={} points_retained={} owned_points={owned_points} global_points={global_points}\n",
+                self.worker, self.workers, source[1], points.evaluated, points.retained
             );
             let _ = std::io::stderr().write_all(line.as_bytes());
         }
@@ -175,7 +175,7 @@ impl AgreedSeed {
             ));
         }
         // a resumed worker evaluates its rows alone: the checkpoint restores the faces
-        let (held, points) = Python::attach(|py| -> PyResult<(OwnedRows, usize)> {
+        let (held, points) = Python::attach(|py| -> PyResult<(OwnedRows, MagneticPoints)> {
             if let Some((_, under)) = &self.stages {
                 under.bind(py).call1((values.clone(),))?;
             }
@@ -220,7 +220,7 @@ impl AgreedSeed {
             self.report.print(
                 ["checkpoint", "checkpoint"],
                 held.cells(),
-                0,
+                MagneticPoints::default(),
                 "the checkpoint restores every field of the worker's tiles: the cells of its tiles are evaluated for the scales of the excision floors, which follow the initial state",
             );
             return Ok(Seeded { held: None, scales });
