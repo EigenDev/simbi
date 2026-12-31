@@ -12,13 +12,20 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use symbi_fabric::rendezvous::{Identity, Rendezvous, connect};
-use symbi_fabric::{Digest, Element, Fabric, TcpLink, WorkerId};
+use symbi_fabric::{Digest, Element, Fabric, TcpLink};
 use symbi_sim::distributed_checkpoint::block_credit_for;
 use symbi_sim::plan_exchange::{PlanExchange, fabric_for};
 
 use crate::WorkerLaunch;
 
 impl WorkerLaunch {
+    /// each worker binds a local socket before advertising its address to peers.
+    pub fn bind_address(&self) -> Result<IpAddr, String> {
+        self.bind
+            .parse()
+            .map_err(|err| format!("bind address '{}': {err}", self.bind))
+    }
+
     /// the checkpoint writer and its peers reserve at least one cell per block.
     pub fn checkpoint_budget(&self) -> usize {
         self.staging_cells.max(1)
@@ -33,12 +40,10 @@ fn rendezvous<const D: usize>(
     plan_digest: Digest,
     field_element: Element,
 ) -> Result<Rendezvous, String> {
-    let bind: IpAddr = launch
-        .bind
-        .parse()
-        .map_err(|e| format!("bind address '{}': {e}", launch.bind))?;
+    let bind = launch.bind_address()?;
+    let (me, workers) = launch.ranks()?;
     Ok(Rendezvous {
-        me: WorkerId(launch.worker as u32),
+        me,
         coordinator: SocketAddr::new(bind, 0),
         announce: Some(launch.rendezvous.clone().into()),
         bind: Some(bind),
@@ -51,7 +56,7 @@ fn rendezvous<const D: usize>(
             placement_digest: root.placement().digest(),
             phase_table_digest: root.table().digest(),
             ng: root.plan().reach as u32,
-            workers: launch.workers as u32,
+            workers,
             block_credit: block_credit_for(launch.checkpoint_budget(), D),
             field_element,
         },
@@ -98,6 +103,7 @@ pub fn open<const D: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use symbi_fabric::WorkerId;
     use symbi_sim::atlas::{ExchangePlan, FieldSchema, Placement};
     use symbi_sim::decomp::{Partition, Topology};
     use symbi_sim::phase_table::PhaseTable;

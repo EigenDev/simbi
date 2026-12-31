@@ -11,17 +11,25 @@ use crate::WorkerLaunch;
 use symbi_fabric::WorkerId;
 use symbi_sim::atlas::Placement;
 
+pub type TileBox = (usize, Vec<usize>, Vec<usize>);
+
+/// the same root tile ids drive the worker's seed requests and exchanges.
+pub struct Assignment {
+    pub placement: Placement,
+    pub me: WorkerId,
+    pub mine: Vec<usize>,
+}
+
 impl WorkerLaunch {
-    /// the seed generator needs tile bounds before the session checks worker placement.
-    pub fn owned_tile_boxes<const D: usize>(
+    pub fn assign<const D: usize>(
         &self,
         partition: &symbi_sim::decomp::Partition<D>,
-    ) -> Result<Vec<(usize, Vec<usize>, Vec<usize>)>, String> {
-        self.check_tile_count(partition.n_tiles())?;
+    ) -> Result<(Assignment, Vec<TileBox>), String> {
+        let (placement, me, mine) = self.held_tiles(partition.n_tiles())?;
         let counts = partition.counts();
-        Ok((0..partition.n_tiles())
-            .filter(|&flat| self.owner[flat] == self.worker)
-            .map(|flat| {
+        let boxes = mine
+            .iter()
+            .map(|&flat| {
                 let extents = partition.tile_extents(symbi_sim::decomp::unflatten(flat, counts));
                 (
                     flat,
@@ -29,7 +37,38 @@ impl WorkerLaunch {
                     extents.iter().map(|&(_, size)| size).collect(),
                 )
             })
-            .collect())
+            .collect();
+        Ok((
+            Assignment {
+                placement,
+                me,
+                mine,
+            },
+            boxes,
+        ))
+    }
+
+    pub fn owned_tile_boxes<const D: usize>(
+        &self,
+        partition: &symbi_sim::decomp::Partition<D>,
+    ) -> Result<Vec<TileBox>, String> {
+        self.assign(partition).map(|(_, boxes)| boxes)
+    }
+
+    pub(crate) fn ranks(&self) -> Result<(WorkerId, u32), String> {
+        let workers = u32::try_from(self.workers).map_err(|_| {
+            format!(
+                "worker count {} exceeds the launch wire range",
+                self.workers
+            )
+        })?;
+        if self.worker >= self.workers {
+            return Err(format!(
+                "worker {} is outside the {workers} workers",
+                self.worker
+            ));
+        }
+        Ok((WorkerId(self.worker as u32), workers))
     }
 
     fn check_tile_count(&self, count: usize) -> Result<(), String> {
@@ -45,18 +84,23 @@ impl WorkerLaunch {
     /// root tiles in global tile order, including disjoint assignments.
     pub fn held_tiles(&self, count: usize) -> Result<(Placement, WorkerId, Vec<usize>), String> {
         self.check_tile_count(count)?;
-        let owners = self.owner.iter().map(|&ww| WorkerId(ww as u32)).collect();
-        let placement = Placement::new(self.workers as u32, owners)?;
-        let me = WorkerId(self.worker as u32);
+        let (me, workers) = self.ranks()?;
+        let owners = self
+            .owner
+            .iter()
+            .map(|&ww| {
+                u32::try_from(ww)
+                    .map(WorkerId)
+                    .map_err(|_| format!("tile owner {ww} exceeds the launch wire range"))
+            })
+            .collect::<Result<_, _>>()?;
+        let placement = Placement::new(workers, owners)?;
         let mine: Vec<_> = placement
             .owner
             .iter()
             .enumerate()
             .filter_map(|(flat, &owner)| (owner == me).then_some(flat))
             .collect();
-        if mine.is_empty() {
-            return Err(format!("worker {} holds no tile", self.worker));
-        }
         Ok((placement, me, mine))
     }
 }
@@ -91,6 +135,41 @@ mod tests {
         assert_eq!(me, WorkerId(1));
         assert_eq!(mine, [1, 2, 4]);
         assert_eq!(placement.owner, [0, 1, 1, 0, 1].map(WorkerId));
+    }
+
+    #[test]
+    fn seed_boxes_require_the_same_owners_as_the_root_exchange() {
+        let partition = symbi_sim::decomp::Partition::explicit([8], [vec![3]]).unwrap();
+        let mut launch = test_launch();
+        for (worker, owner, reason) in [
+            (0, vec![0, 2], "tile owner WorkerId(2)"),
+            (0, vec![0, 0], "worker 1 holds no tile"),
+            (2, vec![0, 1], "worker 2"),
+        ] {
+            launch.worker = worker;
+            launch.owner = owner;
+            assert!(
+                launch
+                    .owned_tile_boxes(&partition)
+                    .unwrap_err()
+                    .contains(reason)
+            );
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_rank_outside_the_wire_range_cannot_alias_a_valid_worker() {
+        let oversized = u32::MAX as usize + 1;
+        let mut launch = test_launch();
+        launch.worker = oversized + 1;
+        assert!(launch.held_tiles(2).is_err());
+        launch.worker = 1;
+        launch.owner = vec![oversized, 1];
+        assert!(launch.held_tiles(2).is_err());
+        launch.owner = vec![0, 1];
+        launch.workers = oversized + 2;
+        assert!(launch.held_tiles(2).is_err());
     }
 
     #[test]

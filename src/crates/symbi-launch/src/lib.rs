@@ -16,6 +16,7 @@ mod placement;
 pub use exchange::ExchangeSequence;
 pub use fault::LaunchFault;
 pub use level::Level;
+pub use placement::{Assignment, TileBox};
 
 /// the launch parameters one worker of a `simbi launch` session receives.
 pub struct WorkerLaunch {
