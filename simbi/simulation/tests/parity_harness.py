@@ -307,7 +307,6 @@ def launch(script: str | Path, out: Path, workers: int, cuts=None, shape=None, a
             _record(label, full, None, time.monotonic() - start, f"timeout after {timeout} s")
             raise Timeout(f"{label}: no exit within {timeout} s") from e
         exits = {int(w): int(c) for w, c in EXIT.findall(done.stdout)}
-        result = Launch(out, done.returncode, done.stdout, done.stderr, exits)
     elif SRUN:
         nodes = min(NODES, workers)
         full = ["srun", f"-N{nodes}", f"-n{workers}", f"-c{CPUS_PER_TASK}"]
@@ -319,12 +318,13 @@ def launch(script: str | Path, out: Path, workers: int, cuts=None, shape=None, a
         except subprocess.TimeoutExpired as e:
             _record(label, full, None, time.monotonic() - start, f"timeout after {timeout} s")
             raise Timeout(f"{label}: no exit within {timeout} s") from e
-        result = Launch(out, done.returncode, done.stdout, done.stderr, {w: done.returncode for w in range(workers)})
+        exits = {rank: done.returncode for rank in range(workers)}
     else:
-        full, result = _emulated_scheduler([sys.executable, *cmd], workers, environ, timeout, label, start)
-        done = subprocess.CompletedProcess(full, result.returncode, result.stdout, result.stderr)
+        full = [sys.executable, *cmd]
+        done, exits = _emulated_scheduler(full, workers, environ, timeout, label, start)
     _record(label, full, done, time.monotonic() - start)
-    result.files = {p.name: p for p in out.glob("*.h5")} if out.exists() else {}
+    files = {p.name: p for p in out.glob("*.h5")}
+    result = Launch(out, done.returncode, done.stdout, done.stderr, exits, files)
     hosts = result.hosts()
     if hosts:
         observed_launch_hosts.setdefault(_current_test(), []).append(sorted(set(hosts.values())))
@@ -347,7 +347,7 @@ def launch(script: str | Path, out: Path, workers: int, cuts=None, shape=None, a
 
 
 def _emulated_scheduler(cmd: list[str], workers: int, environ: dict[str, str], timeout: float, label: str,
-                        start: float) -> tuple[list[str], Launch]:
+                        start: float) -> tuple[subprocess.CompletedProcess[str], dict[int, int]]:
     """one process per worker with the scheduler's rank and size variables, each the leader of its
     own process group, killed with its group on a timeout"""
     procs = []
@@ -380,7 +380,7 @@ def _emulated_scheduler(cmd: list[str], workers: int, environ: dict[str, str], t
     stdout = "".join(o for o, _ in outs)
     stderr = "".join(e for _, e in outs)
     code = 0 if all(c == 0 for c in exits.values()) else 1
-    return cmd, Launch(Path(), code, stdout, stderr, exits)
+    return subprocess.CompletedProcess(cmd, code, stdout, stderr), exits
 
 
 # ------------------------------------------------------------------------------------------------

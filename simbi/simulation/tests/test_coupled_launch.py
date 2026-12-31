@@ -123,6 +123,7 @@ def test_one_workers_invalid_fine_history_refuses_the_collective_restart(tmp_pat
         args=["--checkpoint", str(first), "--max-steps", "5"], timeout=120, expect_ok=False,
     )
     assert failed.returncode and set(failed.exits) == {0, 1} and all(failed.exits.values())
+    assert failed.out == tmp_path / "bad"
     error = " ".join(failed.stderr.split())
     assert "nonfinite RK3 carry" in error and "level_1" in error and "panicked" not in error
     if ph.PLACEMENT == "scheduler" and not ph.SRUN:
@@ -177,6 +178,7 @@ def test_a_patch_on_the_cut_requires_a_deeper_prolongation_halo(tmp_path):
         args=["--max-steps", "5"], timeout=120, expect_ok=False,
     )
     assert failed.returncode and "prolongation stencil reaches" in " ".join(failed.stderr.split())
+    assert failed.out == tmp_path / "short"
     if ph.PLACEMENT == "scheduler" and not ph.SRUN:
         assert failed.exits == {0: 1, 1: 1}
         assert " ".join(failed.stderr.split()).count("prolongation stencil reaches") == 2
@@ -190,4 +192,5 @@ def test_a_flat_launch_refuses_a_nested_checkpoint(tmp_path):
         args=["--checkpoint", str(first), "--max-steps", "5"], timeout=120, expect_ok=False,
     )
     assert failed.returncode and "incompatible refinement depth" in " ".join(failed.stderr.split())
+    assert failed.out == tmp_path / "flat"
     assert "panicked" not in failed.stderr and not list(failed.out.rglob("*.h5"))
