@@ -326,7 +326,9 @@ def test_magnetic_generator_shape_is_checked_before_indexing(tmp_path, axis, len
     def incorrect_field():
         for ii in range(length + extra):
             consumed.append(ii)
-            yield 0.25
+            # a repeated transverse plane can start here. a different value
+            # makes the first excess point decisive on every axis.
+            yield 0.5 if ii == length else 0.25
         if extra > 0:
             raise AssertionError("read beyond the first excess magnetic value")
 
@@ -342,4 +344,59 @@ def test_magnetic_generator_shape_is_checked_before_indexing(tmp_path, axis, len
     assert f"magnetic component {axis}" in str(refused.value)
     assert f"expected {length}" in str(refused.value)
     assert len(consumed) == length + extra
+    assert not list(tmp_path.rglob("*.h5"))
+
+
+@pytest.mark.simulation
+def test_repeated_transverse_plane_matches_the_compact_seed(tmp_path, monkeypatch):
+    from itertools import chain
+
+    reference = _run(tmp_path / "compact", cap=1)
+    original = PeriodicFlow.initial_primitive_state
+
+    def padded_seed(self):
+        gas, bx, by, bz = original(self)
+        plane = list(bz())
+        assert len(plane) == 256 and min(plane) < max(plane)
+        return gas, bx, by, lambda: chain(plane, plane)
+
+    monkeypatch.setattr(PeriodicFlow, "initial_primitive_state", padded_seed)
+    result = _run(tmp_path / "padded", cap=1)
+    with h5py.File(reference) as compact, h5py.File(result) as padded:
+        assert compact["level_0"].attrs["iteration"] == padded["level_0"].attrs["iteration"] == 1
+        _assert_same_fields(compact, padded)
+
+
+@pytest.mark.simulation
+@pytest.mark.parametrize(("padding", "reason"), [
+    (1, "incomplete"), (255, "incomplete"), (256, "differs"), (257, "excess"),
+])
+def test_transverse_padding_must_repeat_one_complete_plane(tmp_path, padding, reason):
+    problem = _line(tmp_path / "out")
+    gas, faces = runner._get_iterators(problem)
+    plane = list(faces[2])
+    assert len(plane) == 256 and plane[-1] != 0.0
+    consumed = []
+
+    def invalid():
+        yield from plane
+        for ii in range(padding):
+            consumed.append(ii)
+            if padding == len(plane) and ii == padding - 1:
+                yield -plane[ii]
+            else:
+                yield plane[ii % len(plane)]
+        if padding >= len(plane):
+            raise AssertionError("read past the first inconsistent or excess value")
+
+    faces[2] = invalid()
+    with pytest.raises(RuntimeError, match=f"magnetic component 2.*{reason}"):
+        runner._load_backend("cpu").run_simulation(
+            prim_gen=gas,
+            staggered_bfields=faces,
+            sim_info=runner.to_execution_dict(problem),
+            a=lambda t: 1.0,
+            adot=lambda t: 0.0,
+        )
+    assert len(consumed) == padding
     assert not list(tmp_path.rglob("*.h5"))

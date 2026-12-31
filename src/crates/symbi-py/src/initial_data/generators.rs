@@ -2,7 +2,7 @@
 // generators.rs
 //
 // read whole-grid initial fields in axis-0-fastest order. the grid bounds
-// each stream, including one extra pull to detect excess input.
+// each stream, including any transverse copy and one pull for excess data.
 //
 // usage:
 //   let rows = PrimitiveRows::read(cfg, prim_gen)?;
@@ -98,8 +98,54 @@ pub(crate) fn first_row(items: &mut Bound<'_, pyo3::types::PyIterator>) -> PyRes
         .extract()
 }
 
-/// each component has an extra point on its grid axis. transverse components
-/// in a lower-dimensional run have one value per cell.
+/// a grid axis carries faces. an inactive axis carries cell values, which
+/// generators on a padded three-axis grid repeat on both sides of the cell.
+/// compare the second copy in stream order while retaining just the first.
+fn magnetic_component(
+    axis: usize,
+    grid: &[usize],
+    stream: &Bound<'_, PyAny>,
+) -> PyResult<Vec<f64>> {
+    if grid.get(axis) == Some(&usize::MAX) {
+        return Err(PyValueError::new_err(format!(
+            "magnetic component {axis} exceeds the addressable grid size"
+        )));
+    }
+    let expected = count(&staggered_shape(axis, grid))?;
+    let mut values = Vec::new();
+    let mut repeated = 0;
+    for value in stream.try_iter()? {
+        let value = value?;
+        if values.len() < expected {
+            values.push(value.extract::<f64>()?);
+            continue;
+        }
+        if axis < grid.len() || repeated == expected {
+            return Err(PyRuntimeError::new_err(format!(
+                "magnetic component {axis} yielded excess data, expected {expected} values"
+            )));
+        }
+        if value.extract::<f64>()? != values[repeated] {
+            return Err(PyRuntimeError::new_err(format!(
+                "magnetic component {axis} differs at transverse cell {repeated} on the repeated plane, expected {expected} matching values"
+            )));
+        }
+        repeated += 1;
+    }
+    if values.len() != expected {
+        return Err(PyRuntimeError::new_err(format!(
+            "magnetic component {axis} yielded {} values, expected {expected}",
+            values.len()
+        )));
+    }
+    if repeated != 0 && repeated != expected {
+        return Err(PyRuntimeError::new_err(format!(
+            "magnetic component {axis} has an incomplete repeated plane of {repeated} values, expected {expected}"
+        )));
+    }
+    Ok(values)
+}
+
 pub(crate) fn drain_bfields(cfg: &Config, staggered: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<f64>>> {
     let magnetized = matches!(cfg.regime.as_str(), "nmhd" | "imhd" | "rmhd");
     let mut fields = Vec::new();
@@ -110,30 +156,7 @@ pub(crate) fn drain_bfields(cfg: &Config, staggered: &Bound<'_, PyAny>) -> PyRes
                 "expected three magnetic components",
             ));
         }
-        if cells(cfg).get(axis) == Some(&usize::MAX) {
-            return Err(PyValueError::new_err(format!(
-                "magnetic component {axis} exceeds the addressable grid size"
-            )));
-        }
-        let shape = staggered_shape(axis, cells(cfg));
-        let expected = count(&shape)?;
-        let mut values = Vec::new();
-        for value in stream.try_iter()? {
-            let value = value?;
-            if values.len() == expected {
-                return Err(PyRuntimeError::new_err(format!(
-                    "magnetic component {axis} yielded excess data, expected {expected} values"
-                )));
-            }
-            values.push(value.extract()?);
-        }
-        if values.len() != expected {
-            return Err(PyRuntimeError::new_err(format!(
-                "magnetic component {axis} yielded {} values, expected {expected}",
-                values.len()
-            )));
-        }
-        fields.push(values);
+        fields.push(magnetic_component(axis, cells(cfg), &stream)?);
     }
     if magnetized && fields.len() != 3 {
         return Err(PyRuntimeError::new_err(format!(
