@@ -278,3 +278,37 @@ def test_fine_padding_is_published_without_steering_the_march(tmp_path):
     assert clocks == {0.0, STEP, 2 * STEP, 3 * STEP}
     with h5py.File(sparse) as left, h5py.File(frequent) as right:
         _assert_same_fields(left, right)
+
+
+@pytest.mark.simulation
+def test_reduced_worker_checks_the_real_rmhd_row_after_agreement(tmp_path):
+    from math import prod
+
+    problem = _line(tmp_path / "out", coupled_rk3=False, timestepping="rk2")
+    observed = []
+
+    def cells(lo, shape):
+        observed.append("cells")
+        return 4, [1.0, 0.0, 0.0, 1.0] * prod(shape)
+
+    def points(component, lo, shape):
+        return [0.0] * prod(shape)
+
+    with pytest.raises(RuntimeError, match="a primitive row of 4 entries on the rmhd regime"):
+        runner._load_backend("cpu").launch_worker(
+            prim_gen=iter(()),
+            staggered_bfields=[],
+            sim_info=runner.to_execution_dict(problem),
+            launch=dict(
+                worker=0, workers=1, owner=[0], cuts=[[], []],
+                rendezvous=str(tmp_path / "workers.addr"), credential=0,
+                bind="127.0.0.1", advertise="127.0.0.1", staging_cells=0,
+            ),
+            prim_cells=cells,
+            face_points=points,
+            reductions=dict(
+                kinds=["max"], local=lambda *_: 1.0, bind=observed.append,
+            ),
+        )
+    assert observed == [[1.0], "cells"]
+    assert not list(tmp_path.rglob("*.h5"))

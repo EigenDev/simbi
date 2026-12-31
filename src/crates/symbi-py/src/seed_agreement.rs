@@ -118,6 +118,7 @@ impl AgreedSeed {
     /// number of times, the stages and the excision being the run's
     pub(super) fn seed(
         &self,
+        cfg: &crate::config::Config,
         agree: &mut dyn FnMut(bool, f64) -> Result<f64, String>,
     ) -> Result<Seeded, String> {
         let explain = std::env::var("SIMBI_EXPLAIN_PLAN").is_ok_and(|v| v == "1");
@@ -191,6 +192,9 @@ impl AgreedSeed {
                 self.report.worker
             )
         })?;
+        // the reduction supplies the first physical row after the session opens.
+        // a width refusal travels through the same abort as a failed reduction.
+        crate::row_layout::validate_row(cfg, held.width())?;
         let scales = if self.excised {
             let (mut rho, mut pre) = (f64::INFINITY, f64::INFINITY);
             for rows in held.tile_rows() {

@@ -178,7 +178,7 @@ where
         // a worker that ends on a peer's word leaves the telling to that peer, whose reason
         // every worker then holds first-hand
         let peer_ended = std::cell::Cell::new(false);
-        let seeded = seed.seed(&mut |largest, local| {
+        let seeded = seed.seed(cfg, &mut |largest, local| {
             let listed = fabric.assemble_windowed(workers, &[(u64::from(me.0), local.to_bits())], DEADLINE).map_err(|e| {
                 peer_ended.set(matches!(e, symbi_fabric::FabricError::PeerAborted { .. }));
                 format!("worker {} agreeing on an initial value: {e}", me.0)
