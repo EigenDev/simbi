@@ -138,8 +138,8 @@ pass). A driver that does not support a post-step operator refuses the run by na
 
 `StepPlan` turns a Shu-Osher table into planned stages. Each carries $\Delta t$, $a_0$, $a_c$, its index,
 its exit clock (RK3 visits 0, 1, 1/2 and ends at 1), and its flux weight $w_i = a_{c,i}\prod_{k>i}a_{c,k}$. A
-stage tag tells constrained transport whether a stage is an Euler step, a predictor, a corrector,
-or an interior stage.
+stage tag, passed to the first-order correction, marks a stage as an Euler step, the first, the
+last, or an interior stage.
 
 Snapshots: the step entry fills `u_n` (and the step-entry field); `snapshot_stage` fills `u_stage`,
 which at stage 0 is the same storage as `u_n`; the rollback capture saves everything a rejected
@@ -212,13 +212,13 @@ overwrites the file it resumed from.
 
 | Driver | Where | What it runs |
 |---|---|---|
-| `evolve` | `symbi/src/sim/evolve.rs` | one grid in double precision, with bodies, tracers, mesh motion, and post-step operators. The Rust `Problem` surface uses it |
+| `evolve` | `symbi/src/sim/evolve.rs` | one grid in `f32` or `f64`. The Rust `Problem` surface uses it in `f64` |
 | `grid_march` | `symbi/src/sim/grid_march.rs` | one unrefined grid, whole or tiled, in `f32` or `f64` (the clock stays `f64`). Refuses tracers, bodies, motion, and viscosity by name |
 | in-process tiles | `symbi-sim/src/decomp/` | a grid cut into tiles in one process, one per GPU on a multi-GPU run |
-| hierarchy | `symbi-refinement/src/refinement/hierarchy/` | the refinement hierarchy. The Python runner uses it for every single-process double-precision run; a one-level hierarchy reproduces `evolve` bit for bit |
+| hierarchy | `symbi-refinement/src/refinement/hierarchy/` | a grid and its fixed refinement levels, including the one-level case |
 | workers | `symbi-sim/src/worker/`, `symbi-refinement/src/refinement/launched.rs` | separate processes started by `simbi launch` |
 
-They share the stage table, the step plans, timestep agreement, the step transaction, the collective
+The ordinary drivers share the stage table, the step plans, timestep agreement, the step transaction, the collective
 stage, the post-step table, the checkpoint cadence, and the ledgers. They differ in how data moves
 (nothing, an in-process copy, or the process fabric), what a rollback restores (one grid's fields, or
 every level), whether a panic can be contained (only on one thread), and which side features they
@@ -227,6 +227,12 @@ support.
 The worker step has four collective operations over the fabric: the timestep minimum, the any-troubled
 vote, one combined freeze-and-retry word, and the compact receipts. A fatal error on one worker is
 relayed to every peer before it returns.
+
+The [coupled RK3 predictor](constrained-transport.md#coupled-prediction) in
+`symbi/src/sim/evolve/coupled/` keeps a plan across accepted intervals. It uses the step
+transaction for the clock and retries. Each worker holds its own tiles and exchanges the data
+needed at their boundaries. The plan publishes a checkpoint when all levels agree on the root
+time.
 
 ## Decomposition
 
@@ -309,17 +315,18 @@ compared bit for bit.
 
 ## From Python to a driver
 
-`run_simulation` in `symbi-py`:
+Python supplies a configuration and the generators for the initial data. The Rust binding
+chooses the driver in `symbi-py/src/run/plan.rs`.
 
-1. parses the configuration dictionary into a `Config` and refuses keys the method decides itself
-   (`poynting_energy_flux`, for example, is derived, never set);
-2. validates the configuration alone (`validate_config_preflight`);
-3. drains the initial-condition generators, rows in axis-0-fastest order, and samples the scale
-   factor;
-4. releases the GIL and dispatches: semantic admission (`validate_run`), then a match on the regime
-   to macros that monomorphize over regime, dimension, components, and chart, the `SimState::build`
-   chain (`.cells .origin .spacing .ghosts .coord_maps .boundaries .cfl .timestepping .allocate()
-   .set_initial_indexed(...)`), and the driver loop.
+1. `Plan::local` and `Plan::worker` share the configuration and run checks. The binding derives
+   the Poynting flux selection from the problem and backend.
+2. A local plan chooses the coupled predictor or the ordinary precision-specific path. A worker
+   plan resolves the partition and its owned boxes, then selects a flat, refined, or coupled
+   driver. The layout determines whether each refinement stencil fits.
+3. The seed checks use the primitive row width to determine the number of velocity components.
+   `Plan::bind` attaches the rows to the selected driver. A worker whose seed depends on a
+   collective reduction checks the physical rows once the workers agree on the reduced values.
+4. The driver builds the grid or hierarchy and starts the march.
 
 The Rust `Problem` surface in `symbi/src/problem.rs` is the start of a Rust-only interface. It covers
 a one-dimensional Cartesian Newtonian ideal gas on the host: a `Problem` trait (regime, geometry,

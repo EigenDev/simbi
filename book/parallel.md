@@ -99,16 +99,21 @@ and output cadence fixed while changing only the device count and cuts. Speedup
 depends on the workload, tile sizes, and device interconnect. Record the startup
 backend/config identities alongside the timings when comparing layouts.
 
-## Multi-process CPU runs
+## Multi-process runs
 
-`simbi launch` evolves one problem across CPU worker processes, with one tile
-per worker. Workers exchange boundary data over TCP without MPI. The launcher
-can start the workers on one host, or a scheduler can start them across hosts.
+`simbi launch` runs a single problem across worker processes. Workers exchange boundary data
+over TCP. The local launcher starts them on one host. A scheduler can start them across hosts.
 
-GPU decomposition uses `simbi run --mode gpu --ngpus N` within one node;
-`simbi launch` does not accept GPU workers. The launch path checks the requested
-regime, grid, operators, and partition at startup and refuses unsupported
-combinations by name.
+For `--mode gpu` the local launcher assigns one visible GPU to each worker. Under a scheduler,
+give each task one GPU. The [coupled RK3 predictor](numerics.md#coupled-rk3) uses this route
+for multiple GPUs and for CPU partitions. Use at least two workers for a coupled launch.
+For one resident grid or hierarchy use `simbi run`.
+
+The default assignment gives tile `k` to worker `k`. On an unrefined CPU run or a coupled
+launch, `owner` in `[partition]` can assign several tiles to one worker. For example,
+`shape = [3, 1]` and `owner = [0, 1, 0]` give the first and last tile to worker 0 and the
+middle tile to worker 1. Each worker needs at least one tile. The launch checks the partition
+and stencil requirements before marching.
 
 A magnetized run checks agreement between the two copies of every shared face
 after the initial exchange and before every checkpoint. Set
@@ -162,14 +167,14 @@ srun --nodes=2 --ntasks=2 simbi launch /path/to/problem.py --layout two-node.tom
 
 The transport is unencrypted TCP, intended for a trusted allocation.
 
-Problem flags pass through as they do for `simbi run`. In local mode, the launcher
-starts the workers, prints each worker's pid and exit code, and exits nonzero if
-any worker did; interrupting the launcher ends every worker. Checkpoints are
-written by the coordinator worker with the same names and layout as a
-single-grid run, so a run started on one partition resumes on another with
-`--checkpoint`. The workers agree on the build, the resolved configuration,
-the partition, and the placement before any data moves, and refuse the
-session otherwise.
+Problem flags pass through as they do for `simbi run`. In local mode, the launcher prints
+each worker's pid and exit code. A failed worker gives the launcher a nonzero exit status.
+The workers check the build, resolved configuration, partition, and placement at startup.
+
+By default the coordinator collects the checkpoint blocks. With
+`SIMBI_CHECKPOINT_WRITERS=owners` each worker writes its own blocks to the shared file.
+Both modes use the [global layout](foundations/checkpoint-format.md#who-writes-what),
+so you can resume on another compatible partition with `--checkpoint`.
 
 ---
 

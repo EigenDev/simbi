@@ -4,11 +4,9 @@ Checkpoints are named `<res>.chkpt.<time>.h5` — resolution as the per-axis int
 with `x`, then the sim time with the decimal rendered as `_` and zero-padded so a directory listing
 sorts chronologically. So `128x128.chkpt.000_400.h5`, `64x64x64.chkpt.009_000.h5`. Instead of a
 time you may see `final` (clean finish), `interrupted` (Ctrl-C, a scheduler eviction, or `q` in the
-TUI), or `crashed` (the solver stopped after an error). All three can be used to restart a run, so
-a job that reaches its wall-clock limit still leaves a usable checkpoint.
-
-> If you use globs, note that `*.chkpt.final*.h5` only exists after a clean finish. A job stopped at
-> its wall-clock limit writes an `interrupted` checkpoint instead.
+TUI), or `crashed` (the solver stopped after an error). Use a `final` or `interrupted` file to resume.
+A `crashed` file marked `restartable = false` is a diagnostic snapshot. The
+[restart checks](foundations/checkpoint-format.md#restart-rules) reject it.
 
 Resuming with `--checkpoint` picks up the sim clock and the checkpoint numbering, so you get
 `031, 032, ...` alongside the earlier files. `end_time` becomes the larger of yours and
@@ -42,7 +40,15 @@ snapshot is removed when the run ends.
 
 ## Checkpoints on many GPUs
 
-A decomposed run writes the same file a single grid writes: every tile streams its own block of each global dataset through a host staging buffer capped by `SYMBI_CHECKPOINT_STAGING_MB` (64 MB by default, a hard cap: blocks are cut across as many axes as it takes), the file is built under a temporary name and takes its final name only after every write succeeded, and a failed write fails the run. The file carries the global grid alone, so a run resumes from it under any partition: one GPU to eight, eight to one, or eight to a different set of cuts. One exception to the no-whole-grid rule remains: a run with tracers builds the whole grid once at initialization to seed and split the population, then drops it.
+A decomposed run writes global datasets. Tiles stream their blocks through a host buffer
+capped by `SYMBI_CHECKPOINT_STAGING_MB` (64 MB by default). The file takes its final name
+after every write succeeds. Runs with tracers also build a whole grid at initialization to
+seed and distribute the particles.
+
+You can change the partition on restart if the new layout supports the saved method and
+precision. For RMHD, check `poynting_energy_flux` and `coupled_rk3` in `metadata`.
+A coupled restart also needs the [predictor residuals](foundations/checkpoint-format.md#coupled-predictor-state)
+on every level.
 
 ---
 

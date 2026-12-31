@@ -28,8 +28,9 @@ coefficients $(a_0, a_c)$ are the Shu-Osher form of each scheme, with $a_0 + a_c
 | `RK2` (SSP, default) | $(0, 1),\ (\tfrac12, \tfrac12)$ | 0, 1 |
 | `RK3` (SSP, Shu & Osher 1988) | $(0, 1),\ (\tfrac34, \tfrac14),\ (\tfrac13, \tfrac23)$ | 0, 1, $\tfrac12$ |
 
-MHD runs with constrained transport support `RK1` and `RK2` only; see
-[Constrained transport](constrained-transport.md#constrained-transport-in-the-stage).
+Constrained transport advances the faces with the same [stage weights](constrained-transport.md#stage-weights).
+Ordinary RK3 with CT runs on flat Cartesian CPU grids in 2D and 3D. The
+[coupled RMHD predictor](constrained-transport.md#coupled-prediction) has its own CPU and GPU paths.
 
 Each stage is a convex combination of forward-Euler steps, so any property a forward-Euler step
 preserves under the CFL limit (positivity, a maximum principle) the whole scheme preserves. One

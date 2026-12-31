@@ -105,6 +105,20 @@ order.
 | excision | `excision_rho_scale` and `excision_pre_scale`, both or neither |
 | crash files | `restartable` |
 
+### Coupled predictor state
+
+On a coupled run `/metadata` contains `coupled_rk3 = true`. Three counters classify accepted
+root steps in the current run segment. `coupled_predicted` counts steps using predicted
+transfers, `coupled_ordinary` counts steps using ordinary RK3 transfers, and
+`coupled_corrected` counts steps with first-order correction. Each step appears in one count.
+`coupled_retries` counts retries separately. The counters start over after a restart.
+
+Each level stores the residuals of the compensated sums in
+`/level_{i}/coupled_rk3_carry_v1_<x>_<y>`. The suffix gives the grid origin in cell indices.
+A collective checkpoint assembles the whole level under `coupled_rk3_carry_v1_0_0`.
+The shape is `[ny, nx, 6]` in field precision, with six adjacent values per interior cell.
+These residuals are part of the restart state.
+
 ### Conservation ledger
 
 | Attribute | Content |
@@ -209,14 +223,16 @@ untouched. It refuses, with a message naming the mismatch:
   relative $10^{-9}$;
 - a different `halo_width`;
 - a run with a passive scalar against a file without `conserved/chi`;
-- for RMHD, a different `poynting_energy_flux` (a missing attribute reads as false);
+- for RMHD, a change in `poynting_energy_flux` or `coupled_rk3` (absent flags read as false);
+- for coupled RK3, a different refinement depth, incomplete magnetic faces, or missing,
+  misshapen, or nonfinite predictor residuals;
 - excision scales given singly, or not positive and finite.
 
 On a successful restart, the clock comes from the level (`dt` from the level or, failing that, from
 `metadata`). The retry guard's streak carries over. Primitives load from the file instead of being
 recovered again. A resumed run writes no opening checkpoint, and `max_steps` counts the restored
-iterations. A restart may run with more levels than the file has; the missing levels are seeded
-from their parents.
+iterations. The ordinary driver can initialize additional levels from their parents on restart.
+Coupled RK3 requires the recorded levels and their residuals.
 
 ## Reading a checkpoint by hand
 

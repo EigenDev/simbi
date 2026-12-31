@@ -4,13 +4,13 @@
 
 - A Rust toolchain (cargo), the easy way is [rustup](https://rustup.rs)
 - Python 3.13 or newer
-- HDF5 (it gets linked into the extension)
-- For NVIDIA GPU execution, a driver providing `libcuda` and `libnvrtc`
+- A C compiler and CMake to build the bundled HDF5 library
+- For NVIDIA GPU execution, a driver providing `libcuda` and the CUDA toolkit's `libnvrtc`
 - For AMD GPU execution, ROCm providing `libamdhip64` and `libhiprtc`
 - On Linux, `patchelf` (uv and maturin will tell you if it is missing)
 
 Kernels compile at run time with NVRTC on NVIDIA devices and hipRTC on AMD
-devices, so a separate CUDA or HIP compiler toolchain is not required.
+devices. SIMBI loads the runtime compiler for the selected backend.
 
 ## The uv way (recommended)
 
@@ -100,9 +100,9 @@ The CPU and GPU extensions coexist as separate modules (`cpu_ext` and `gpu_ext`)
 both installed and pick the backend at run time with `--mode cpu` or `--mode gpu`. The CPU path
 threads with rayon, so size it with `RAYON_NUM_THREADS` if you want to pin it.
 
-If you build a GPU backend into a fresh clone, pass `--with-cpu` to keep a CPU extension around too;
-otherwise `--mode cpu` finds nothing and drops into demo mode. `--cuda` and `--hip` are alternatives:
-whichever you build last owns `gpu_ext`.
+On a fresh clone, pass `--with-cpu` to the GPU install if you also want `--mode cpu`.
+The CLI exits with an error when the requested extension is missing. CUDA and HIP share the
+module name `gpu_ext`, so the last GPU build selects the GPU backend.
 
 ## Cleaning up
 

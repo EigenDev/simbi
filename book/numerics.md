@@ -72,33 +72,45 @@ There are also two dataclass boundaries you can drop into the per-face list alon
   levels use Berger-Colella subcycling
 - `RK3`, third-order SSP Runge-Kutta ([Shu 1988](https://doi.org/10.1137/0909073))
 
+For ordinary RK3 with constrained transport, use a flat, uniformly spaced 2D or 3D Cartesian
+grid on the CPU. The relativistic solver also needs the energy transport described below.
+To pair RK3 with PLM, specify `--timestepping rk3 --reconstruction plm`. The shortcut
+`--order 3` selects PPM along with RK3.
+
 ## Constrained transport (MHD)
 
 - `CONTACT`, the edge-EMF construction of [Gardiner & Stone
   (2005)](https://doi.org/10.1016/j.jcp.2004.11.016) (default)
 - `UCT`, the upwind constrained-transport method of [Mignone & Del Zanna
-  (2021)](https://doi.org/10.1016/j.jcp.2020.109748), which suppresses the checkerboard mode
+  (2021)](https://doi.org/10.1016/j.jcp.2020.109748)
 
-Both methods keep div B at machine precision. The test suite checks the discrete identity
-div(curl) = 0 symbolically and includes bug-injection tests for this property.
+Both methods preserve the initial discrete divergence to roundoff. Start with a divergence-free
+face field. The curl update preserves an initial divergence error, too.
 
-The relativistic magnetic blast uses the CT electric field for both induction
-and electromagnetic energy transport. At each stage, the solver combines
-the electric fields along the face edges with the magnetic field sampled
-by the Riemann solver. A first-order correction rebuilds the energy flux
-from the selected faces and edges. If recovery would freeze a cell, the
-driver restores the whole step and retries with a smaller timestep.
+On the CPU, the relativistic magnetic blast uses the CT electric field for both induction
+and electromagnetic energy transport. At each stage, the solver combines the electric fields
+along the face edges with the magnetic field sampled by the Riemann solver. A first-order
+correction rebuilds the energy flux from the selected faces and edges.
 
-SIMBI applies this rule automatically on a single unrefined, stationary
-Cartesian CPU grid in 2D or 3D, in double precision. It supports all three
-velocity and magnetic components, flat spacetime, an ideal gas with gamma
-4/3, HLLE or HLLD, PLM, RK2, and contact CT or UCT. The run must have
-undriven boundaries and no sources, diffusion or immersed bodies.
+SIMBI selects this [Poynting flux](foundations/constrained-transport.md#energy-transport-through-the-edge-field)
+for eligible RMHD runs with Euler, RK2, or RK3. The same selection applies on one CPU grid,
+host tiles, and launched CPU workers, including fixed refinement. It supports single and double
+precision. RK3 requires this flux in RMHD. Euler and RK2 use the Riemann energy flux outside
+the selection, including on GPUs.
 
-The checkpoint attribute `poynting_energy_flux` records whether this rule
-was used. Other configurations retain their Riemann energy flux. Restart
-refuses a change of energy method, including a move to a driver that uses
-a different method. A missing attribute identifies the original method.
+## Coupled RK3
+
+For a periodic RMHD problem, you can request a joint prediction of the gas, face fields, and
+edge work over a timestep. Set `timestepping="rk3"` and `coupled_rk3=True` in Python, or pass
+`--timestepping rk3 --coupled-rk3`. Selecting RK3 alone uses the ordinary stage driver.
+
+The [coupled predictor](foundations/constrained-transport.md#coupled-prediction) uses HLLE,
+PLM with `plm_theta=1.5`, and contact CT on a square 2D grid. It evolves all three components
+of velocity and magnetic field. Both CPU and GPU implementations use Poynting transport.
+For a partitioned problem, use [`simbi launch`](parallel.md#multi-process-runs).
+
+Check the `coupled_rk3` and `poynting_energy_flux` attributes in `metadata` before restarting.
+A restart must preserve both choices. A missing flag reads as false.
 
 ## A few extras
 

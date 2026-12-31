@@ -64,6 +64,25 @@ the face: upwind with respect to the contact. The sign is the soft switch
 $\sigma = f/(|f| + \epsilon)$ with $\epsilon = 32\,\epsilon_{\rm mach}\max|f|$. Newtonian MHD on Cartesian grids also
 sets $\sigma = 0$ when $|f|$ is within round-off, so a static field is not upwinded on noise.
 
+Relativistic MHD with HLLE on a flat 2D Cartesian grid replaces the switch with a continuous blend
+(`continuous_contact_emf` in `symbi-discretize/src/constrained_transport/contact.rs`). With
+$x = f/\max(|f|, w)$ the weight is the quintic
+
+$$\sigma = \tfrac18\,x\left(15 - 10x^2 + 3x^4\right),$$
+
+For $w > 0$ the weight reaches full upwinding at $|f| = w$ with zero slope and curvature.
+At zero width, nonzero flux gives full upwinding and zero flux gives a centered average.
+
+The two-wave speed factor is the geometric mean of the nonnegative leftward and rightward
+signal speeds. Multiply it by the Euclidean norm of two terms to get $w$:
+
+- half the mass-flux difference between opposite faces at the edge,
+- the gap $\tfrac12(a-b)$ times the fourth root of the product of the two adjacent lab-frame
+  mass densities.
+
+The gap keeps the blend continuous when all four mass fluxes vanish together. With Poynting
+transport, the curl and the energy flux use the same edge value.
+
 ### UCT (Mignone & Del Zanna 2021)
 
 Upwind constrained transport builds the edge field from the transverse field reconstructed to the
@@ -86,6 +105,7 @@ The edge-field family follows the gas solver (`edge_emf_kernel_name` in
 | Spacetime | `ct_method` | Solver | Regime | Edge field |
 |---|---|---|---|---|
 | flat | `contact` | any | NMHD, IMHD, Cartesian | `{nmhd,imhd}_edge_emf`, with the round-off band on $\sigma$ |
+| flat | `contact` | HLLE | RMHD, 2D Cartesian | `rmhd_edge_emf_continuous_2d_2`, the continuous blend |
 | flat | `contact` | any | otherwise | `rmhd_edge_emf`, the regime-generic contact form |
 | flat | `uct` | HLLD | NMHD | five-wave HLLD edge field (Mignone & Del Zanna, eqs. 44-46) |
 | flat | `uct` | HLLD | IMHD | four-wave isothermal HLLD edge field (their Appendix A): no contact mode, the central state from the HLL average |
@@ -119,31 +139,50 @@ The stage table has three CT phases after the Godunov update:
 flowchart LR
     flux["flux<br/>face fluxes and<br/>induction fluxes"] --> ef["efield<br/>edge field from<br/>faces and cells"]
     flux --> god["godunov_stage<br/>gas update"]
+    ef -.->|Poynting flux| god
     ef --> semf["stage_emf<br/>resistive part"]
     god --> semf
     semf --> aemf["axis_emf<br/>one value per<br/>axis edge"]
     aemf -->|"RingsReconciled"| curl["stage_curl<br/>faces, then<br/>cell field"]
 ```
 
-*The magnetic path through a stage. Faces are advanced only by the curl of a single, complete,
-reconciled edge field.*
+*The dashed edge applies when CT also supplies the electromagnetic energy flux. The curl
+advances the faces from one complete, reconciled edge field.*
 
-With RK2, the predictor saves its edge field $E^n$ and the step-entry faces $B^n$, and curls to $B^*$.
-The corrector averages $E = \tfrac12(E^n + E^*)$ and curls once from $B^n$. Forward Euler curls directly.
+### Stage weights
 
-Constrained transport supports forward Euler and SSP-RK2. The stage tag (`stage_tag` in
-`symbi-march/src/step.rs`) is 0 for Euler, 1 for the predictor, 2 for the corrector, and 3 for any
-stage between them. The anchor and averaging rules above are defined for tags 0, 1, and 2 only. An
-SSP-RK3 table would need the convex stage combination applied to the face fields as well, with $B^n$
-kept as the anchor across all three stages. An MHD run with RK3 stops at a runtime assertion
-before it can produce a field; a named refusal at admission is the intended behavior.
+The faces follow the same Shu-Osher rows as the gas. Every stage curls one accumulated edge field
+$W_i$ from the step-entry faces $B^n$:
+
+$$B_i = B^n - \Delta t\,\nabla\times W_i,\qquad W_i = a_{c,i}\left(E_i + W_{i-1}\right),\qquad W_0 = 0.$$
+
+Substituting $B_{i-1} = B^n - \Delta t\,\nabla\times W_{i-1}$ into the stage row
+$B_i = a_{0,i}B^n + a_{c,i}(B_{i-1} - \Delta t\,\nabla\times E_i)$ and using $a_{0,i} + a_{c,i} = 1$ gives
+this form exactly, because the discrete curl is linear. Each stage therefore adds one curl to $B^n$,
+and the divergence stays at its initial value at every stage. The final weights are the gas flux
+weights $w_i$ of [the discretization](discretization.md):
+
+| Scheme | Accepted edge field |
+|---|---|
+| Euler | $E_1$ |
+| RK2 | $\tfrac12 E_1 + \tfrac12 E_2$ |
+| RK3 | $\tfrac16 E_1 + \tfrac16 E_2 + \tfrac23 E_3$ |
+
+The stage completes its edge field, forms $W_i$ (`accumulate_emf`), saves the sum if another
+stage follows (`save_stage_emf`), and curls it from the step-entry faces (`curl_stage_emf`).
+A first-order correction recomputes the affected transfers. A retry starts from the restored
+step entry. Only the accepted interval contributes to the refinement registers. In 2.5D the
+cell-centered out-of-plane field takes its transverse induction with the same weights.
+
+The ordinary SSP-RK3 driver accepts CT on flat Cartesian CPU grids in 2D and 3D, including
+fixed refinement and decomposed grids. Relativistic MHD also requires the energy flux below.
+`Timestepping::validate_for` in `symbi-sim/src/state/workspace.rs` checks this combination.
 
 ## Energy transport through the edge field
 
-In RMHD the energy equation carries the electromagnetic energy flux. On a supported configuration
-SIMBI can take that flux from the same edge field that drives the induction, so the magnetic energy
-the curl moves and the energy the gas equation records agree. Each in-plane induction contribution
-to the face energy flux is replaced,
+The Riemann solver and CT can give different induction fluxes at the same face. In RMHD the
+Poynting rule replaces the in-plane induction contributions to the electromagnetic energy flux
+with those derived from the CT edges. The face flux becomes
 
 $$F_E \leftarrow F_E^{\rm fan} + \sum_t\left(\bar E_{\rm oriented} - F^{\rm fan}[B_t]\right)B_t^{\rm resolved},$$
 
@@ -152,10 +191,37 @@ the Riemann solver resolved at the face. The stage then uses `POYNTING_PIPELINE`
 solve is the last writer of the face flux. A first-order correction rebuilds the energy flux from
 the spliced faces and edges.
 
-The rule is applied automatically, and only, on a single unrefined, stationary Cartesian CPU grid in
-2D or 3D, double precision, flat spacetime, ideal gas with $\gamma = 4/3$, HLLE or HLLD, PLM, RK2, undriven
-boundaries, and no sources, perturbations, equilibrium target, diffusion, or bodies (`symbi-py/src/poynting.rs`). The checkpoint
-attribute `poynting_energy_flux` records whether it was used, and a restart refuses a change.
+The ordinary driver selects this flux in `symbi-py/src/poynting.rs` for Euler, RK2, and RK3
+under the following conditions:
+
+- Stationary, uniformly spaced Cartesian CPU grid in flat spacetime, in 2D or 3D.
+- RMHD with an ideal gas at $\gamma=4/3$, PCM or PLM, HLLE or HLLD, and contact CT or UCT.
+- Undriven boundaries and no configured sources, initial perturbation, equilibrium target,
+  viscosity, resistivity, alpha transport, or immersed bodies.
+
+The selection applies to both field precisions, including on refined grids, tiles, and workers.
+Other admission checks still apply to each combination. Outside this scope ordinary Euler and
+RK2 keep the Riemann flux. Ordinary RMHD with RK3 refuses the run. An edge-consistent energy
+flux still requires a check that the updated state has physical primitives.
+
+## Coupled prediction
+
+`coupled_rk3` requests a separate RK3 execution plan. It predicts the fluid state, staggered
+induction, and corner work over a common interval. The root clock advances after all levels
+and workers accept the interval. A one-sided fan or invalid predictor sample selects ordinary RK3 transfers.
+First-order correction takes precedence when a stage needs it. The
+[checkpoint counters](checkpoint-format.md#coupled-predictor-state) distinguish those outcomes
+from a retry.
+
+This method uses source-free ideal RMHD with $\gamma=4/3$ on a periodic Cartesian square
+with equal cell widths and at least four cells per side. It uses HLLE, contact CT, and PLM
+with `plm_theta=1.5`. Both the CPU and GPU paths use Poynting transport. Dye, tracers, registered
+reductions, conservation receipts, and the live monitor are outside this method's scope.
+
+Nested rectangles refine by a factor of two. On a resident grid, each patch needs three parent
+cells of clearance on each side for PPM prolongation. On a partitioned grid the launch plan
+checks the required stencil against each owner's halos. Launched runs support up to three
+levels including the root.
 
 ## Refinement
 
@@ -177,7 +243,8 @@ Balsara (2001). Refined MHD is Cartesian.
 | Contact EMF | `symbi-discretize/src/constrained_transport/emf.rs`, `symbi-discretize/src/gv/ct_emf/contact.rs` |
 | UCT | `symbi-discretize/src/gv/ct_emf/` (`uct_master_emf`, `uct_hll_coeffs`) |
 | Kernel selection | `symbi-substrate/src/regimes/mhd_substrate/edges.rs` |
-| RK2 predictor and corrector | `symbi-substrate/src/regimes/mhd_substrate/predictor.rs` |
+| Continuous contact blend | `symbi-discretize/src/constrained_transport/contact.rs` |
+| Stage accumulation of the edge field | `symbi-substrate/src/regimes/mhd_substrate/predictor.rs` |
 | Axis rings | `symbi-sim/src/axis_ring.rs` |
 | Resistivity | `symbi-discretize/src/gv/ct_emf/resistive.rs` |
 | EMF register | `symbi-refinement/src/refinement/emf_register.rs` |

@@ -4,7 +4,7 @@
 
 ```bash
 simbi run        # run simulations
-simbi launch     # run one simulation across CPU worker processes
+simbi launch     # run one simulation across CPU or GPU worker processes
 simbi plot       # visualize checkpoint data
 simbi afterglow  # radiation transport and observables
 simbi attach     # watch a headless (cluster/batch) run from your own terminal

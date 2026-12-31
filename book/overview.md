@@ -22,9 +22,9 @@ If you want to jump right in, [install SIMBI](installation.md) and pick a [probl
 - A live terminal dashboard with pause, single-step, on-demand checkpoints, and field heatmaps; `simbi attach` provides a read-only view of a headless run from another shell
 - A type-safe Python configuration system that generates its own CLI
 
-> CUDA and HIP use kernels generated from the same definitions. GPU domain
-> decomposition runs within one node. `simbi launch` uses CPU worker processes;
-> distributed GPU launch is unsupported.
+> CUDA and HIP use kernels generated from the same definitions. Use `simbi run --ngpus N`
+> for one process on a node, or [`simbi launch`](parallel.md#multi-process-runs) for CPU
+> or GPU workers on one or more hosts. The available methods depend on the driver.
 
 ---
 
