@@ -268,7 +268,7 @@ where
             // stencil over the coverage grown by the reach. the stencil carries the newtonian gas
             // primitives and the dye; a relativistic or magnetized level, a
             // curvilinear or mapped root and a curved spacetime keep the halo requirement
-            let reach = (ng.div_ceil(RATIO) + prolong_order.ghost_width()) as isize;
+            let reach = prolong_order.parent_reach(ng);
             let donated: [[bool; 2]; NDIM] = std::array::from_fn(|ax| {
                 let halo = parent.geom.interior.spaces[ax].lo - parent.geom.allocated.spaces[ax].lo;
                 let short = cut_faces == CutFaces::Donate && reach > halo;

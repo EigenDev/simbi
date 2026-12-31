@@ -109,7 +109,7 @@ pub fn prim_stencil_boxes<const D: usize>(
 ) -> Vec<Option<[symbi_sim::atlas::Span; D]>> {
     use symbi_sim::atlas::Span;
     let counts = partition.counts();
-    let reach = (fine_ng.div_ceil(RATIO) + order.ghost_width()) as isize;
+    let reach = order.parent_reach(fine_ng);
     let cells: [usize; D] = std::array::from_fn(|a| {
         (0..counts[a])
             .map(|ii| {

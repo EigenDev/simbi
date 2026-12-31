@@ -62,57 +62,119 @@ pub(super) fn validate_coverage<const D: usize>(
     real_on_cut: [[bool; 2]; D],
     parent_level: usize,
 ) -> Result<(), String> {
-    let reach = (fine_ng.div_ceil(RATIO) + order.ghost_width()) as isize;
+    let reach = order.parent_reach(fine_ng);
     for ax in 0..D {
-        let (clo, chi) = (coverage.spaces[ax].lo, coverage.spaces[ax].hi);
-        let int = &interior.spaces[ax];
-        let alloc = &allocated.spaces[ax];
-        if !(clo >= int.lo && chi <= int.hi && clo < chi) {
-            return Err(format!(
-                "coverage [{clo}, {chi}) outside parent interior [{}, {}) on axis {ax}",
-                int.lo, int.hi
-            ));
-        }
-        let ng = (int.lo - alloc.lo) as isize;
-        let clearance = reach - ng;
-        // the patch's real face on a cut: its fine ghosts are prolonged from the root halo
-        // alone, so the stencil has to fit inside it
-        if (real_on_cut[ax][0] || real_on_cut[ax][1]) && clearance > 0 {
-            return Err(if parent_level == 0 {
-                format!(
-                    "the refinement patch's real face on axis {ax} lies on a decomposition cut and its \
-                     prolongation stencil reaches {clearance} beyond the root halo; give the root {reach} \
-                     ghost cells or move the face off the cut"
-                )
-            } else {
-                format!(
-                    "the level-{} refinement patch's real face on axis {ax} lies on a cut of level \
-                     {parent_level} and its prolongation stencil reaches {clearance} beyond that level's \
-                     halo of {ng} cells; deepen the halo or move the face off the cut",
-                    parent_level + 1
-                )
-            });
-        }
-        if clo != int.lo && clo - reach < alloc.lo {
-            return Err(format!(
-                "the refinement patch's low face on axis {ax} sits {} parent cell(s) from the \
-                 parent's boundary, and its prolongation stencil reaches {clearance} beyond the \
-                 halo; move the patch face at least {clearance} parent cells from the boundary or \
-                 the decomposition cut, or onto it",
-                clo - int.lo
-            ));
-        }
-        if chi != int.hi && chi + reach > alloc.hi {
-            return Err(format!(
-                "the refinement patch's high face on axis {ax} sits {} parent cell(s) from the \
-                 parent's boundary, and its prolongation stencil reaches {clearance} beyond the \
-                 halo; move the patch face at least {clearance} parent cells from the boundary or \
-                 the decomposition cut, or onto it",
-                int.hi - chi
-            ));
-        }
+        validate_axis(
+            ax,
+            (coverage.spaces[ax].lo, coverage.spaces[ax].hi),
+            &interior.spaces[ax],
+            &allocated.spaces[ax],
+            reach,
+            real_on_cut[ax],
+            parent_level,
+        )?;
     }
     Ok(())
+}
+
+fn validate_axis(
+    ax: usize,
+    (clo, chi): (isize, isize),
+    int: &Space,
+    alloc: &Space,
+    reach: isize,
+    on_cut: [bool; 2],
+    parent_level: usize,
+) -> Result<(), String> {
+    if !(clo >= int.lo && chi <= int.hi && clo < chi) {
+        return Err(format!(
+            "coverage [{clo}, {chi}) outside parent interior [{}, {}) on axis {ax}",
+            int.lo, int.hi
+        ));
+    }
+    let ng = (int.lo - alloc.lo) as isize;
+    let clearance = reach - ng;
+    // the patch's real face on a cut: its fine ghosts are prolonged from the root halo
+    // alone, so the stencil has to fit inside it
+    if (on_cut[0] || on_cut[1]) && clearance > 0 {
+        return Err(if parent_level == 0 {
+            format!(
+                "the refinement patch's real face on axis {ax} lies on a decomposition cut and its \
+                 prolongation stencil reaches {clearance} beyond the root halo; give the root {reach} \
+                 ghost cells or move the face off the cut"
+            )
+        } else {
+            format!(
+                "the level-{} refinement patch's real face on axis {ax} lies on a cut of level \
+                 {parent_level} and its prolongation stencil reaches {clearance} beyond that level's \
+                 halo of {ng} cells; deepen the halo or move the face off the cut",
+                parent_level + 1
+            )
+        });
+    }
+    if clo != int.lo && clo - reach < alloc.lo {
+        return Err(format!(
+            "the refinement patch's low face on axis {ax} sits {} parent cell(s) from the \
+             parent's boundary, and its prolongation stencil reaches {clearance} beyond the \
+             halo; move the patch face at least {clearance} parent cells from the boundary or \
+             the decomposition cut, or onto it",
+            clo - int.lo
+        ));
+    }
+    if chi != int.hi && chi + reach > alloc.hi {
+        return Err(format!(
+            "the refinement patch's high face on axis {ax} sits {} parent cell(s) from the \
+             parent's boundary, and its prolongation stencil reaches {clearance} beyond the \
+             halo; move the patch face at least {clearance} parent cells from the boundary or \
+             the decomposition cut, or onto it",
+            int.hi - chi
+        ));
+    }
+    Ok(())
+}
+
+impl ProlongOrder {
+    /// the parent cells supplying the fine halo and the outer interpolation stencil.
+    pub(super) fn parent_reach(self, fine_ng: usize) -> isize {
+        (fine_ng.div_ceil(RATIO) + self.ghost_width()) as isize
+    }
+
+    /// check the parent stencil on every rank before a launched tile enters
+    /// rendezvous. each axis can be checked independently. patch bounds are
+    /// relative to the parent grid. the parent halo supplies the entire stencil.
+    pub fn check_partition_halos<const D: usize>(
+        self,
+        root: &symbi_sim::decomp::Partition<D>,
+        patches: &[[(usize, usize); D]],
+        root_ng: usize,
+    ) -> Result<(), String> {
+        let fine = super::launched::nested_partitions(root, patches)?;
+        let fine_ng = root_ng + 1;
+        let reach = self.parent_reach(fine_ng);
+        let mut parent = root;
+        for (ll, patch) in patches.iter().enumerate() {
+            let ng = (if ll == 0 { root_ng } else { fine_ng }) as isize;
+            for (ax, &(low, high)) in patch.iter().enumerate() {
+                let name = axis_name(ax);
+                for ii in 0..parent.counts()[ax] {
+                    let (start, length) = parent.tile_range(ax, ii);
+                    let stop = start + length;
+                    if start >= high || stop <= low {
+                        continue;
+                    }
+                    let (lo, hi) = (start as isize, stop as isize);
+                    let bounds = (start.max(low) as isize, stop.min(high) as isize);
+                    let cut = [start == low && ii > 0, stop == high && ii + 1 < parent.counts()[ax]];
+                    validate_axis(
+                        ax, bounds, &Space { name, lo, hi },
+                        &Space { name, lo: lo - ng, hi: hi + ng }, reach, cut, ll,
+                    )?;
+                }
+            }
+            parent = &fine[ll].partition;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -138,8 +200,31 @@ mod tests {
     }
 
     #[test]
+    fn every_owner_checks_both_sides_and_the_nested_cut_before_connecting() {
+        use symbi_sim::decomp::Partition;
+        let root = Partition::explicit([32, 32], [vec![], vec![16]]).unwrap();
+        let check = |low, high| {
+            ProlongOrder::Ppm.check_partition_halos(&root, &[[(4, 28), (low, high)]], 2)
+        };
+        // the low face reaches left and the high face reaches right.
+        // each needs two interior cells beyond the two halo cells.
+        for (low, high) in [(16, 28), (4, 16), (17, 28), (4, 15)] {
+            assert!(check(low, high).unwrap_err().contains("axis 1"));
+        }
+        for (low, high) in [(14, 28), (4, 18), (18, 28), (4, 14), (15, 28), (4, 17)] {
+            check(low, high).unwrap();
+        }
+        let patches = [[(4, 28), (4, 28)], [(8, 40), (24, 36)]];
+        let err = ProlongOrder::Ppm.check_partition_halos(&root, &patches, 2).unwrap_err();
+        assert!(err.contains("level-2 refinement patch's real face on axis 1"), "{err}");
+        let single = Partition::explicit([32, 32], [vec![], vec![]]).unwrap();
+        ProlongOrder::Ppm.check_partition_halos(&single, &patches, 2).unwrap();
+    }
+
+    #[test]
     fn the_stencil_reach_follows_the_fine_halo_and_the_prolongation_order() {
         assert_eq!(FINE_NG.div_ceil(RATIO) + ProlongOrder::Ppm.ghost_width(), 4);
+        assert_eq!(ProlongOrder::Ppm.parent_reach(FINE_NG), 4);
     }
 
     #[test]
