@@ -145,9 +145,9 @@ fn bind<Sc: BlockScalar, Mem: MemorySpace>(
     let rows = words.chunks_exact(WIDTH);
     let reference = rows.clone().max_by_key(|r| r[0]).unwrap();
     let depth = reference[0] as usize;
-    if !(2..=DEPTH).contains(&depth) {
+    if !(1..=DEPTH).contains(&depth) || rows.clone().any(|row| row[0] == 0) {
         return Err(refusal(
-            "requires complete tile ownership and at least one refined tile",
+            "requires complete tile ownership within the supported hierarchy depth",
         ));
     }
     let compatible = rows.clone().enumerate().all(|(id, r)| {

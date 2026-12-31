@@ -350,7 +350,7 @@ impl<Sc: BlockScalar, Mem: MemorySpace> Patch<'_, Sc, Mem> {
         team.all(clean)?.then_some(()).ok_or(Failure::Rejected)
     }
 
-    fn finish(
+    fn history(
         self,
         h: &mut [Tree<Sc, impl ExecutionSpace, Mem>],
         work: &mut [Workspace<Mem, Sc>],
@@ -358,7 +358,7 @@ impl<Sc: BlockScalar, Mem: MemorySpace> Patch<'_, Sc, Mem> {
         start: f64,
         stop: f64,
         team: &mut Team,
-    ) -> Result<History, Failure> {
+    ) -> Result<(History, Option<[Rim; 2]>), Failure> {
         let ll = self.base;
         let buf = &self.buffers[ll];
         let map = &buf.layout;
@@ -420,7 +420,29 @@ impl<Sc: BlockScalar, Mem: MemorySpace> Patch<'_, Sc, Mem> {
         if !team.all(history.is_some())? {
             return Err(Failure::Unavailable);
         }
-        let history = history.unwrap();
+        Ok((history.unwrap(), spans))
+    }
+
+    fn finish(
+        self,
+        h: &mut [Tree<Sc, impl ExecutionSpace, Mem>],
+        work: &mut [Workspace<Mem, Sc>],
+        seams: &[Interface],
+        start: f64,
+        stop: f64,
+        team: &mut Team,
+    ) -> Result<History, Failure> {
+        let ll = self.base;
+        let buf = &self.buffers[ll];
+        let map = &buf.layout;
+        // a subcycle projects the Euler nodes from the shared entry fluxes.
+        // a flat step samples the recovered Euler state in the next flux fold.
+        let flat = ll == 0 && work.len() == 1;
+        let mut transfers = if flat {
+            None
+        } else {
+            Some(self.history(h, work, seams, start, stop, team)?)
+        };
         for (ss, time) in [(1, 1.), (2, 0.5)] {
             self.fill(time, team)?;
             buf.exchange(h, team, &[])?;
@@ -434,8 +456,14 @@ impl<Sc: BlockScalar, Mem: MemorySpace> Patch<'_, Sc, Mem> {
                 })
                 .collect();
             if ss == 1 {
-                w.collect(args, map, h, team)?;
+                work[0].collect(args, map, h, team)?;
+                if flat {
+                    transfers = Some(self.history(h, work, seams, start, stop, team)?);
+                }
             } else {
+                let w = &mut work[0];
+                let (history, spans) = transfers.as_ref().expect("sampled Euler state");
+                let child = spans.as_ref().map(|r| Child::Halves(r.each_ref()));
                 let w_resolved = w.resolve(map, h, team, history.with_child(child))?;
                 team.all(w_resolved)?
                     .then_some(())
@@ -446,6 +474,7 @@ impl<Sc: BlockScalar, Mem: MemorySpace> Patch<'_, Sc, Mem> {
                     .try_for_each(|&ii| buf.publish(w, &h[ii].levels[ll].state, map.offset(ii)));
                 team.ready(published)?;
             }
+            let w = &mut work[0];
             let finished = map
                 .active
                 .iter()
@@ -469,7 +498,8 @@ impl<Sc: BlockScalar, Mem: MemorySpace> Patch<'_, Sc, Mem> {
                 return Err(Failure::Rejected);
             }
         }
-        if child.is_some() {
+        let (history, spans) = transfers.expect("completed interval");
+        if spans.is_some() {
             buf.restrict(h, team)?;
         }
         for &ii in &map.active {
@@ -477,7 +507,7 @@ impl<Sc: BlockScalar, Mem: MemorySpace> Patch<'_, Sc, Mem> {
             advance_state_clock(s, self.dt);
             s.time = stop;
         }
-        w.finish_substep();
+        work[0].finish_substep();
         Ok(history)
     }
 }
