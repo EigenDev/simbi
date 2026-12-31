@@ -7,7 +7,7 @@
 //  dispatch_and_run(cfg, prims, bfields)
 // =============================================================================
 
-mod coupled;
+pub(super) mod coupled;
 mod gas;
 mod isothermal;
 mod magnetic;
