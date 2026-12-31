@@ -4,15 +4,11 @@
 // apply configuration preflight checks shared by validation and execution.
 //
 // usage:
-//   use crate::validation::validate_config_preflight;
+//   use crate::validation::validate_config_checks;
 // =============================================================================
 
-use super::launch_checks::validate_tiled_balance;
 use super::mesh_checks::{validate_axis_boundaries, validate_spherical_origin};
 use super::poynting;
-use super::precision::validate_precision;
-use super::row_layout::{validate_declared_target, validate_row_layout, validate_row_scope};
-use super::run_checks::{validate_gpu_request, validate_run, validate_tiled_march};
 use crate::config::Config;
 use crate::sources::{
     lower_configured_censuses, lower_configured_sources, regime_spec_for, state_law_of,
@@ -82,42 +78,6 @@ mod alpha_key_tests {
         assert!(alpha_key_verdict("newtonian", false, 0.05).is_ok());
         assert!(alpha_key_verdict("newtonian", false, 0.0).is_ok());
     }
-}
-
-pub(super) fn validate_config_preflight(cfg: &Config) -> Result<(), String> {
-    if cfg.coupled_rk3 && (cfg.n_gpus > 1 || cfg.decompose.iter().any(|cuts| !cuts.is_empty())) {
-        return Err("coupled_rk3 uses simbi launch for distributed grids and multiple GPUs".into());
-    }
-    validate_gpu_request(cfg.n_gpus)?;
-    validate_config_checks(cfg)
-}
-
-/// every refusal the configuration by itself decides, in the order a run meets them: the device
-/// request and the checks ahead of the initial state, the scope of the run, the scope of
-/// the tiled march on several devices, and the field precision. with the width of the first
-/// primitive row the caller read, the layout that width selects, the scope of its velocity
-/// count and a declared target against that count are checked where a run checks its rows,
-/// after the scope of the run. the validation entry applies exactly this, so a
-/// configuration it accepts is refused by a run for one of three reasons alone: the rows of
-/// the materialized initial state (their width where the entry received none, a drained dye or
-/// tracer cohort), the contents of a restart checkpoint, or the kernel coverage the dispatch
-/// reads once the grid exists
-pub(super) fn validate_configuration(
-    cfg: &Config,
-    first_row_width: Option<usize>,
-) -> Result<(), String> {
-    validate_config_preflight(cfg)?;
-    validate_run(cfg)?;
-    if let Some(width) = first_row_width {
-        let dof = validate_row_layout(cfg, width)?;
-        validate_row_scope(cfg, dof)?;
-        validate_declared_target(cfg, dof)?;
-    }
-    if cfg.n_gpus > 1 {
-        validate_tiled_march(cfg)?;
-        validate_tiled_balance(cfg)?;
-    }
-    validate_precision(cfg)
 }
 
 fn validate_solver(cfg: &Config, spec: &symbi_hydro::RegimeSpec) -> Result<(), String> {

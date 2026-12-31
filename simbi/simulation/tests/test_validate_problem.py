@@ -26,6 +26,7 @@ def test_validate_problem_calls_rust_preflight(monkeypatch, capsys) -> None:
     from simbi.types.input import Eos, Reconstruction
 
     problem = SimpleNamespace(
+        checkpoint_file=None,
         passive_scalar=lambda: None,
         tracer_cohort=lambda: None,
         # the feature handshake reads the physics knobs every real SimbiProblem
@@ -47,7 +48,7 @@ def test_validate_problem_calls_rust_preflight(monkeypatch, capsys) -> None:
 
     runner.validate_problem(problem)
 
-    assert calls == [{"sim_info": {"name": "probe"}}]
+    assert calls == [{"sim_info": {"name": "probe"}, "first_row_width": 3}]
     assert "validation passed" in capsys.readouterr().out
 
 

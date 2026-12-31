@@ -4,7 +4,7 @@
 // check patch boundaries, band crossings, and unsupported launch combinations.
 //
 // usage:
-//   use crate::launch_checks::validate_launch_scope;
+//   use crate::launch_checks::launch_scope;
 // =============================================================================
 
 use crate::config::{BodyParams, Config, FieldPrecision};
@@ -17,7 +17,7 @@ use symbi_sim::state::CtMethod;
 use super::device_scope::{authorize_launch, grid_name, ungated_launch_combination};
 use super::mesh_checks::{baked_gr_mhd, launched_gr_hydro, launched_refined_gr};
 use super::precision::{
-    device_worker_precision_refusal, field_precision_of, single_precision_refusal,
+    device_worker_precision_refusal, single_precision_refusal,
     worker_precision_refusal,
 };
 
@@ -256,19 +256,7 @@ pub(super) fn axis_maps_any(cfg: &Config) -> bool {
     }
 }
 
-/// the launch scope of a configuration, announcing a combination that runs as experimental under
-/// the operator's opt-in
-pub(super) fn validate_launch_scope(cfg: &Config, workers: usize) -> Result<(), String> {
-    if let Some(property) = launch_scope(cfg, workers)? {
-        eprintln!("SIMBI launch: experimental combination without a distributed gate: {property}");
-    }
-    Ok(())
-}
-
-/// the launch scope of a configuration: a refusal by name, or the property of a combination
-/// admitted as experimental under the operator's opt-in. reads the configuration alone, so it
-/// holds before and after the initial state is seeded. both callers apply `validate_run` to the
-/// same configuration first, and that owns the mesh-motion, tracer and dye scope of every driver
+/// resolve placement constraints before evaluating a worker's generators.
 pub(super) fn launch_scope(cfg: &Config, workers: usize) -> Result<Option<String>, String> {
     if cfg.coupled_rk3 && workers < 2 {
         return Err("coupled_rk3 launch requires at least two workers".into());
@@ -276,7 +264,7 @@ pub(super) fn launch_scope(cfg: &Config, workers: usize) -> Result<Option<String
     let refused = |what: &str| Err(format!("{what} is outside the distributed first release"));
     // single-precision workers hold the grids the single-precision run holds, on a flat spacetime
     // or around a schwarzschild hole
-    if field_precision_of(cfg)? == FieldPrecision::Single {
+    if cfg.field_precision == FieldPrecision::Single {
         if let Some(refusal) = device_worker_precision_refusal(cfg!(feature = "gpu") && !cfg.coupled_rk3) {
             return Err(refusal.to_string());
         }
@@ -374,6 +362,11 @@ pub(super) fn launch_scope(cfg: &Config, workers: usize) -> Result<Option<String
     // gate has validated: refused by name, or run as experimental under an explicit opt-in.
     // successful construction is no evidence of validated support
     validate_tiled_balance(cfg)?;
+    device_scope(cfg, workers)
+}
+
+/// the set of fields held by a refined device worker affects its hardware coverage.
+pub(super) fn device_scope(cfg: &Config, workers: usize) -> Result<Option<String>, String> {
     authorize_launch(
         ungated_launch_combination(cfg, workers),
         launch_experimental_opt_in(),

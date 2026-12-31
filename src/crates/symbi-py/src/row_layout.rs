@@ -4,7 +4,7 @@
 // validate primitive row width and component semantics against the selected chart.
 //
 // usage:
-//   use crate::row_layout::validate_row_layout;
+//   use crate::row_layout::validate_row;
 // =============================================================================
 
 use super::bodies;
@@ -19,7 +19,7 @@ use symbi::prelude::Solver;
 /// azimuthal velocity (the (r, theta) plane takes either form, spinning kerr and the (R, z) plane
 /// require the lift), and on the flat newtonian (r, theta) and (R, z) planes, which take either
 /// form. any other width is refused by name
-pub(super) fn primitive_row_dof(cfg: &Config, width: usize) -> Result<usize, String> {
+fn primitive_row_dof(cfg: &Config, width: usize) -> Result<usize, String> {
     let d = cfg.dims;
     let flat = cfg.spacetime == "minkowski";
     let lifted_plane = d == 2
@@ -272,7 +272,7 @@ fn plane_operator_refusal(cfg: &Config, dof: usize, path: &str) -> Option<String
 /// kernels carry: a width the configuration accepts, and on the cylindrical (r, z) plane with
 /// rows of two velocities a feature set within the two-component kernels of that plane. the run
 /// reads this from its rows and the validation entry from the width it is handed
-pub(super) fn validate_row_layout(cfg: &Config, width: usize) -> Result<usize, String> {
+fn validate_row_layout(cfg: &Config, width: usize) -> Result<usize, String> {
     let dof = primitive_row_dof(cfg, width)?;
     match compact_axial_plane_refusal(cfg, dof) {
         Some(refusal) => Err(refusal),
@@ -280,10 +280,8 @@ pub(super) fn validate_row_layout(cfg: &Config, width: usize) -> Result<usize, S
     }
 }
 
-/// every primitive row has one width the configuration's layout accepts, a resumed run's
-/// checkpoint names a plane operator the run continues, and the run keeps to the scope of its
-/// velocity count (`validate_row_scope`)
-pub(super) fn validate_primitive_rows(cfg: &Config, prims: &[Vec<f64>]) -> Result<usize, String> {
+/// every primitive row in the materialized state must have the same width.
+pub(super) fn primitive_width(prims: &[Vec<f64>]) -> Result<usize, String> {
     let width = prims.first().map_or(0, |row| row.len());
     if let Some((ii, row)) = prims.iter().enumerate().find(|(_, row)| row.len() != width) {
         return Err(format!(
@@ -291,6 +289,11 @@ pub(super) fn validate_primitive_rows(cfg: &Config, prims: &[Vec<f64>]) -> Resul
             row.len()
         ));
     }
+    Ok(width)
+}
+
+/// resolve the velocity count and check the operators that use it.
+pub(super) fn validate_row(cfg: &Config, width: usize) -> Result<usize, String> {
     let dof = validate_row_layout(cfg, width)?;
     if let Some(refusal) = cfg
         .restart_path
@@ -300,6 +303,7 @@ pub(super) fn validate_primitive_rows(cfg: &Config, prims: &[Vec<f64>]) -> Resul
         return Err(refusal);
     }
     validate_row_scope(cfg, dof)?;
+    validate_declared_target(cfg, dof)?;
     Ok(dof)
 }
 
@@ -307,7 +311,7 @@ pub(super) fn validate_primitive_rows(cfg: &Config, prims: &[Vec<f64>]) -> Resul
 /// azimuthal shear acts on a third velocity, and a flat newtonian rotating plane keeps to the
 /// verified scope. the run applies this to the width of its rows and the validation entry to
 /// the width it is handed
-pub(super) fn validate_row_scope(cfg: &Config, dof: usize) -> Result<(), String> {
+fn validate_row_scope(cfg: &Config, dof: usize) -> Result<(), String> {
     if cfg.azimuthal_shear.is_some() && dof <= cfg.dims {
         return Err(format!(
             "the azimuthal shear on the {} with {dof} velocity components: the model acts on an azimuthal velocity, carried with velocity_components = 3",
@@ -331,7 +335,7 @@ pub(super) fn validate_row_scope(cfg: &Config, dof: usize) -> Result<(), String>
 /// a declared stationary target supplies density, one velocity per grid axis and the pressure;
 /// a swirl run (`dof` velocities on a grid of fewer axes) holds a state no declared target
 /// describes, so every driver refuses the pair before it builds anything
-pub(super) fn validate_declared_target(cfg: &Config, dof: usize) -> Result<(), String> {
+fn validate_declared_target(cfg: &Config, dof: usize) -> Result<(), String> {
     if cfg.equilibrium_json.is_some() && dof != cfg.dims {
         return Err(format!(
             "a declared stationary target on a swirl run ({dof} velocity components on the {}-dimensional {}) \

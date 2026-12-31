@@ -338,7 +338,7 @@ macro_rules! build_and_run_hydro_decomposed {
 /// expand the (geometry x dims) arms for one hydro regime. cartesian / spherical
 /// / cylindrical are all wired across 1/2/3d (each is a unit-struct `Metric`).
 macro_rules! hydro_dispatch {
-    ($cfg:expr, $prims:expr, $regime:expr, $regime_ty:ty) => {
+    ($cfg:expr, $prims:expr, $velocities:expr, $regime:expr, $regime_ty:ty) => {
         match ($cfg.dims, $cfg.coord_system.as_str()) {
             // fail-loud guard: a non-minkowski spacetime that is not one of the baked GR
             // combinations below would otherwise fall through to a flat `(dims, coords)` arm and run
@@ -389,7 +389,7 @@ macro_rules! hydro_dispatch {
                 KerrKSCartesian<f64>
             ),
             (2, "cartesian") => {
-                if primitive_row_dof($cfg, $prims.first().map_or(0, |row| row.len()))? == 3 {
+                if $velocities == 3 {
                     gas::build_and_run_hydro!($cfg, $prims, $regime, $regime_ty, 2, 3, Cartesian, Cartesian)
                 } else {
                     gas::build_and_run_hydro!($cfg, $prims, $regime, $regime_ty, 2, 2, Cartesian, Cartesian)
@@ -413,7 +413,7 @@ macro_rules! hydro_dispatch {
                 SchwarzschildKS { mass: $cfg.schwarzschild_mass }, SchwarzschildKS<f64>
             ),
             // spinning kerr (ingoing kerr-schild coords): the frame-dragging gamma_{r phi}
-            // needs the azimuthal momentum DOF, which `primitive_row_dof` requires of the rows
+            // needs the azimuthal momentum DOF, required during row admission
             (2, "spherical") if $cfg.spacetime == "kerr_ks" => {
                 gas::build_and_run_hydro!(
                     $cfg, $prims, $regime, $regime_ty, 2, 3,
@@ -421,7 +421,7 @@ macro_rules! hydro_dispatch {
                 )
             }
             (2, "spherical") if $cfg.spacetime == "schwarzschild_ks" => {
-                if primitive_row_dof($cfg, $prims.first().map_or(0, |row| row.len()))? == 3 {
+                if $velocities == 3 {
                     gas::build_and_run_hydro!(
                         $cfg, $prims, $regime, $regime_ty, 2, 3,
                         SchwarzschildKS { mass: $cfg.schwarzschild_mass }, SchwarzschildKS<f64>
@@ -437,7 +437,7 @@ macro_rules! hydro_dispatch {
                 gas::build_and_run_hydro!($cfg, $prims, $regime, $regime_ty, 1, 1, Spherical, Spherical)
             }
             (2, "spherical") => {
-                if primitive_row_dof($cfg, $prims.first().map_or(0, |row| row.len()))? == 3 {
+                if $velocities == 3 {
                     gas::build_and_run_hydro!($cfg, $prims, $regime, $regime_ty, 2, 3, Spherical, Spherical)
                 } else {
                     gas::build_and_run_hydro!($cfg, $prims, $regime, $regime_ty, 2, 2, Spherical, Spherical)
@@ -476,7 +476,7 @@ macro_rules! hydro_dispatch {
                 }
             },
             (2, "cylindrical") => {
-                if primitive_row_dof($cfg, $prims.first().map_or(0, |row| row.len()))? == 3 {
+                if $velocities == 3 {
                     gas::build_and_run_hydro!($cfg, $prims, $regime, $regime_ty, 2, 3, Cylindrical, Cylindrical)
                 } else {
                     gas::build_and_run_hydro!($cfg, $prims, $regime, $regime_ty, 2, 2, Cylindrical, Cylindrical)

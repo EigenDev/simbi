@@ -10,7 +10,7 @@
 pub(super) mod build;
 mod coupled;
 mod grid_session;
-mod placement;
+pub(super) mod placement;
 mod records;
 mod refined;
 mod refined_session;

@@ -352,7 +352,7 @@ macro_rules! build_and_run_iso {
 /// expand the (geometry x dims) arms for isothermal hydro. cartesian / spherical
 /// / cylindrical across 1/2/3d.
 macro_rules! iso_dispatch {
-    ($cfg:expr, $prims:expr) => {
+    ($cfg:expr, $prims:expr, $velocities:expr) => {
         match ($cfg.dims, $cfg.coord_system.as_str()) {
             // fail-loud guard: isothermal hydro has no baked GR kernels, so any non-minkowski
             // spacetime must fail loud; silently running it flat would drop the curvature.
@@ -363,7 +363,7 @@ macro_rules! iso_dispatch {
             )),
             (1, "cartesian") => isothermal::build_and_run_iso!($cfg, $prims, 1, 1, Cartesian, Cartesian),
             (2, "cartesian") => {
-                if primitive_row_dof($cfg, $prims.first().map_or(0, |row| row.len()))? == 3 {
+                if $velocities == 3 {
                     isothermal::build_and_run_iso!($cfg, $prims, 2, 3, Cartesian, Cartesian)
                 } else {
                     isothermal::build_and_run_iso!($cfg, $prims, 2, 2, Cartesian, Cartesian)
@@ -372,7 +372,7 @@ macro_rules! iso_dispatch {
             (3, "cartesian") => isothermal::build_and_run_iso!($cfg, $prims, 3, 3, Cartesian, Cartesian),
             (1, "spherical") => isothermal::build_and_run_iso!($cfg, $prims, 1, 1, Spherical, Spherical),
             (2, "spherical") => {
-                if primitive_row_dof($cfg, $prims.first().map_or(0, |row| row.len()))? == 3 {
+                if $velocities == 3 {
                     isothermal::build_and_run_iso!($cfg, $prims, 2, 3, Spherical, Spherical)
                 } else {
                     isothermal::build_and_run_iso!($cfg, $prims, 2, 2, Spherical, Spherical)
@@ -381,7 +381,7 @@ macro_rules! iso_dispatch {
             (3, "spherical") => isothermal::build_and_run_iso!($cfg, $prims, 3, 3, Spherical, Spherical),
             (1, "cylindrical") => isothermal::build_and_run_iso!($cfg, $prims, 1, 1, Cylindrical, Cylindrical),
             (2, "cylindrical") => {
-                if primitive_row_dof($cfg, $prims.first().map_or(0, |row| row.len()))? == 3 {
+                if $velocities == 3 {
                     isothermal::build_and_run_iso!($cfg, $prims, 2, 3, Cylindrical, Cylindrical)
                 } else {
                     isothermal::build_and_run_iso!($cfg, $prims, 2, 2, Cylindrical, Cylindrical)

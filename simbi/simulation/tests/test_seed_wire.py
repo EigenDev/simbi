@@ -318,8 +318,8 @@ def _recording_backend(monkeypatch) -> list[dict]:
     return calls
 
 
-@pytest.mark.parametrize(("outputs", "row"), [(4, ROW_OF_TWO), (5, ROW_OF_THREE)])
-def test_validation_hands_the_backend_the_first_row_width_of_a_perturbed_fresh_start(
+@pytest.mark.parametrize(("outputs", "row"), [(0, ROW_OF_TWO), (0, ROW_OF_THREE), (4, ROW_OF_TWO), (5, ROW_OF_THREE)])
+def test_validation_hands_the_backend_the_first_row_width_of_a_fresh_start(
     tmp_path: Path, monkeypatch, outputs: int, row: tuple[float, ...]
 ) -> None:
     plane, counts = _counting_plane(outputs, row)
@@ -339,18 +339,90 @@ def test_validation_hands_the_backend_the_first_row_width_of_a_perturbed_fresh_s
     assert not list(tmp_path.iterdir()), "validation wrote files"
 
 
-def test_validation_of_an_unperturbed_or_resumed_run_hands_the_backend_the_configuration_alone(tmp_path: Path, monkeypatch) -> None:
+def test_validation_resolves_the_checkpoint_before_planning_the_row(tmp_path: Path, monkeypatch) -> None:
+    from simbi.simulation import checkpoint
+
     calls = _recording_backend(monkeypatch)
-    unperturbed, _ = _counting_plane(0, ROW_OF_TWO)
-    problem = unperturbed(data_directory=str(tmp_path / "out"))
+    path = tmp_path / "earlier.h5"
+    path.touch()
+    restored, _ = _counting_plane(0, ROW_OF_THREE)
+    request, _ = _counting_plane(0, ROW_OF_TWO)
+    resumed = restored(data_directory=str(tmp_path / "out"), checkpoint_file=str(path))
+    monkeypatch.setattr(checkpoint, "merge_with_checkpoint", lambda problem, file: resumed)
+    runner.validate_problem(request(data_directory=str(tmp_path / "out"), checkpoint_file=str(path)))
+    assert calls == [{"sim_info": runner.to_execution_dict(resumed), "first_row_width": len(ROW_OF_THREE)}]
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.simulation
+@pytest.mark.parametrize(("precision", "solver", "reason"), [
+    ("f32", "hlle", "field_precision = f32 with a gas row of 5 primitive columns"),
+    ("f64", "hllc", "a solver other than hlle with three velocity components"),
+])
+def test_validation_matches_the_unperturbed_gas_layout_at_execution(tmp_path, precision, solver, reason):
+    plane, _ = _counting_plane(0, ROW_OF_THREE)
+    problem = plane(data_directory=str(tmp_path / "out"), field_precision=precision, solver=solver)
+    with pytest.raises(ValueError, match=reason) as validated:
+        runner.validate_problem(problem)
+    assert not list(tmp_path.iterdir())
+    with pytest.raises(RuntimeError, match=reason) as executed:
+        runner.run(problem, compute_mode="cpu", max_steps=1)
+    assert str(validated.value) == str(executed.value)
+    assert not list(tmp_path.rglob("*.h5"))
+
+
+@pytest.mark.simulation
+@pytest.mark.parametrize(("precision", "row"), [("f32", ROW_OF_TWO), ("f64", ROW_OF_THREE)])
+def test_the_admitted_velocity_layout_reaches_the_checkpoint(tmp_path, precision, row):
+    import h5py
+
+    plane, _ = _counting_plane(0, row)
+    problem = plane(data_directory=str(tmp_path / "out"), field_precision=precision, solver="hlle")
     runner.validate_problem(problem)
-    assert calls == [{"sim_info": runner.to_execution_dict(problem)}]
-    # a resumed run restores its state from the checkpoint and lays no perturbation
-    del calls[:]
-    perturbed, _ = _counting_plane(4, ROW_OF_TWO)
-    resumed = perturbed(data_directory=str(tmp_path / "out"), checkpoint_file=str(tmp_path / "earlier.h5"))
-    runner.validate_problem(resumed)
-    assert calls == [{"sim_info": runner.to_execution_dict(resumed)}]
+    assert not list(tmp_path.iterdir())
+    runner.run(problem, compute_mode="cpu", max_steps=1)
+    (final,) = (tmp_path / "out").glob("*final*.h5")
+    with h5py.File(final) as run:
+        assert run["level_0"].attrs["iteration"] == 1
+        assert run["metadata"].attrs["field_precision"] == precision
+        gas = run["level_0/partition_0/hydro/primitives"]
+        assert ("v3" in gas) == (len(row) == 5)
+        assert gas["v2"].dtype.itemsize == (4 if precision == "f32" else 8)
+
+
+@pytest.mark.simulation
+@pytest.mark.parametrize(("cuts", "reason"), [
+    ([[1], []], "tile 0 along axis 0 spans 1 cell(s), fewer than the 2-cell halo"),
+    ([[3, 5], []], "decompose yields 3 tiles for 2 gpus"),
+])
+def test_validation_and_execution_reject_the_same_tile_layout(tmp_path, monkeypatch, cuts, reason):
+    monkeypatch.setenv("SYMBI_GPU_OVERSUBSCRIBE", "1")
+    plane, _ = _counting_plane(0, ROW_OF_TWO)
+    problem = plane(data_directory=str(tmp_path / "out"), gpus=2, decompose=cuts)
+    with pytest.raises(RuntimeError) as executed:
+        runner.run(problem, compute_mode="cpu", max_steps=1)
+    assert reason in str(executed.value)
+    with pytest.raises(ValueError) as checked:
+        runner.validate_problem(problem)
+    assert str(checked.value) == str(executed.value)
+    assert not list(tmp_path.rglob("*.h5"))
+
+
+@pytest.mark.simulation
+def test_admitted_unequal_tiles_use_the_planned_cut(tmp_path, monkeypatch, capfd):
+    import h5py
+
+    monkeypatch.setenv("SYMBI_GPU_OVERSUBSCRIBE", "1")
+    monkeypatch.setenv("SIMBI_EXPLAIN_PLAN", "1")
+    plane, _ = _counting_plane(0, ROW_OF_TWO)
+    problem = plane(data_directory=str(tmp_path / "out"), gpus=2, decompose=[[3], []])
+    runner.validate_problem(problem)
+    assert not list(tmp_path.iterdir())
+    runner.run(problem, compute_mode="cpu", max_steps=1)
+    assert "driver=host-tiles tiles=2 cuts=[3; ]" in capfd.readouterr().err
+    (final,) = (tmp_path / "out").glob("*final*.h5")
+    with h5py.File(final) as run:
+        assert run["level_0"].attrs["iteration"] == 1
 
 
 @pytest.mark.parametrize("spacetime", ["minkowski", "schwarzschild_ks", "kerr_ks"])

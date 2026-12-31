@@ -36,7 +36,7 @@ mod tracers;
 mod validation;
 
 use crate::checkpoint::{metadata, restart};
-use crate::config::{Config, FieldPrecision};
+use crate::config::Config;
 use crate::parse::{parse_config, sample_scale_factor};
 #[cfg(feature = "gpu")]
 use crate::run::worker::host_name;
@@ -49,23 +49,19 @@ use initial_data::{
     seat_whole_pole_rows, seed_tile_dye,
 };
 use launch::launch_worker;
-use launch_checks::{
-    gated_nested_magnetized_bodies, launched_band_seams, validate_launch_scope,
-    validate_tiled_balance,
-};
+use launch_checks::{gated_nested_magnetized_bodies, launched_band_seams};
 use mesh_checks::{baked_gr_hydro, baked_gr_mhd};
-use precision::{field_precision_of, single_precision_row_refusal, validate_precision};
+use precision::single_precision_row_refusal;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use row_layout::{primitive_row_dof, validate_declared_target, validate_primitive_rows};
-use run_checks::{validate_run, validate_tiled_march};
+use run::plan::{Plan, Refusal};
 use run_stack::on_run_stack;
 use seed_agreement::{AgreedSeed, agreed_floors, initial_excision_scales};
 use seed_scope::whole_iterator_reason;
 use symbi::prelude::Solver;
 use symbi_launch::{LaunchFault, WorkerLaunch};
-use validation::{validate_config_preflight, validate_configuration};
+
 
 const BUILD_GIT_SHA: &str = env!("SIMBI_BUILD_GIT_SHA");
 
@@ -195,11 +191,7 @@ fn explain_run_plan(cfg: &Config, rows: usize) {
         return;
     }
     let (pool_threads, run_thread_in_pool) = symbi::symbi_exec::policy::pool_of_caller();
-    let precision = match field_precision_of(cfg) {
-        Ok(FieldPrecision::Single) => "f32",
-        Ok(_) => "f64",
-        Err(_) => "refused",
-    };
+    let precision = cfg.field_precision.name();
     let cuts: Vec<String> = cfg
         .decompose
         .iter()
@@ -275,9 +267,10 @@ fn run_simulation(
     cohort_field: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<NativeRunDiagnostics> {
     let mut cfg = parse_config(sim_info)?;
-    validate_config_preflight(&cfg).map_err(PyValueError::new_err)?;
+    let mut plan = Plan::local(&mut cfg).map_err(plan_error)?;
+    let cfg = plan.seed_config();
     report::opening_record(
-        &cfg,
+        cfg,
         &format!(
             "provenance: backend={} config={} config_sha256={}",
             build_source_id(),
@@ -286,15 +279,7 @@ fn run_simulation(
         ),
         false,
     );
-    // drain the passive-scalar generator (None = undyed). one flat cell-centered
-    // buffer; the per-arm seeding checks the count against the interior.
-    cfg.chi_ic = drain_dye(chi_field)?;
-    // a run resumed from a checkpoint that holds its tracer population seeds none: the cohort
-    // labels of a fresh population stay unread
-    cfg.population_restored = restart::checkpoint_holds_population(&cfg);
-    if !cfg.population_restored {
-        cfg.cohort_ic = drain_cohort(cohort_field)?;
-    }
+    read_seed_fields(cfg, chi_field, cohort_field)?;
     // a non-linear (log) radial axis is supported under decomposition: each tile carries the global
     // per-cell slope and an origin advanced multiplicatively to its first global cell
     // (`start * 10^(g * slope)`), so a tile's local index i lands exactly where the undecomposed grid
@@ -303,13 +288,13 @@ fn run_simulation(
     // evaluate the scale-factor callables at the start time (gil held). the rust
     // mesh-motion model integrates `a` from the constant rate `a_dot` (linear /
     // free homologous expansion, a_ddot = 0), so a single sample at t0 suffices.
-    sample_scale_factor(&mut cfg, Some(a), Some(adot))?;
+    sample_scale_factor(cfg, Some(a), Some(adot))?;
     // a resumed excised run continues under the scales its checkpoint records; a fresh one, and
     // one resumed from a file written before they were recorded, reduces them from its rows
-    let stored = metadata::resumed_excision_scales(&cfg).map_err(PyValueError::new_err)?;
+    let stored = metadata::resumed_excision_scales(cfg).map_err(PyValueError::new_err)?;
     // a resumed run whose checkpoint restores every field reads the iterator's first row, for
     // the row contract; it stands in every cell until the checkpoint is read
-    let (prims, rows_read) = if restart::resume_reads_one_row(&cfg, stored.is_some()) {
+    let (prims, rows_read) = if restart::resume_reads_one_row(cfg, stored.is_some()) {
         let row: Vec<f64> = match prim_gen.try_iter()?.next() {
             Some(row) => row?.extract()?,
             None => {
@@ -332,33 +317,62 @@ fn run_simulation(
         };
     }
     let mut bfields = drain_bfields(staggered_bfields)?;
-    seat_whole_pole_rows(&cfg, &mut bfields);
+    seat_whole_pole_rows(cfg, &mut bfields);
 
     // the solve is pure rust with no python access — release the gil so rayon
     // gets real parallelism (and python stays responsive).
     let diagnostics = py
         .detach(|| {
             on_run_stack(|| {
-                metadata::seed_conservation_ledger(&cfg);
-                explain_run_plan(&cfg, rows_read);
-                run::dispatch_and_run(&cfg, &prims, &bfields)
+                let execution = plan.bind(&prims)?;
+                metadata::seed_conservation_ledger(execution.cfg);
+                explain_run_plan(execution.cfg, rows_read);
+                run::dispatch_and_run(execution, &prims, &bfields)
             })
         })
         .map_err(PyRuntimeError::new_err)?;
     Ok(NativeRunDiagnostics { inner: diagnostics })
 }
 
-/// validate a configuration without building its grid. `first_row_width` is the number of
-/// entries in the first primitive row of the initial state, when the caller has read one: the
-/// layout refusals a run reads from its rows then apply here
+/// runs supply the full generators. validation supplies a single sample of each field.
+fn read_seed_fields(
+    cfg: &mut Config,
+    chi_field: Option<&Bound<'_, PyAny>>,
+    cohort_field: Option<&Bound<'_, PyAny>>,
+) -> PyResult<()> {
+    cfg.chi_ic = drain_dye(chi_field)?;
+    cfg.population_restored = restart::checkpoint_holds_population(cfg);
+    if !cfg.population_restored {
+        cfg.cohort_ic = drain_cohort(cohort_field)?;
+    }
+    Ok(())
+}
+
+/// resolve the run and its sampled initial data without allocating the grid.
+/// callers with configuration alone can omit the row width and scalar samples.
 #[pyfunction]
-#[pyo3(signature = (sim_info, first_row_width = None))]
+#[pyo3(signature = (sim_info, first_row_width=None, *, chi_field=None, cohort_field=None))]
 fn validate_simulation(
     sim_info: &Bound<'_, PyDict>,
     first_row_width: Option<usize>,
+    chi_field: Option<&Bound<'_, PyAny>>,
+    cohort_field: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<()> {
-    let cfg = parse_config(sim_info)?;
-    validate_configuration(&cfg, first_row_width).map_err(PyValueError::new_err)
+    let mut cfg = parse_config(sim_info)?;
+    let mut plan = Plan::local(&mut cfg).map_err(|err| PyValueError::new_err(err.message()))?;
+    read_seed_fields(plan.seed_config(), chi_field, cohort_field)?;
+    match first_row_width {
+        Some(width) => plan.check_sample(width).map(|_| ()),
+        None => plan.check_seed(),
+    }
+    .map_err(PyValueError::new_err)
+}
+
+fn plan_error(reason: Refusal) -> PyErr {
+    match reason {
+        Refusal::Configuration(message) => PyValueError::new_err(message),
+        Refusal::Run(message) | Refusal::Placement(message) => PyRuntimeError::new_err(message),
+    }
 }
 
 /// read-only live monitor: poll `<rundir>/.simbi-live/snapshot.bin` (written by a

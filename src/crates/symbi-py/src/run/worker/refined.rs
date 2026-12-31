@@ -235,7 +235,7 @@ pub(super) fn run_refined_worker_process(
     drained: std::time::Duration,
 ) -> Result<(), String> {
     use symbi::sim::decomp::unflatten;
-    if crate::field_precision_of(cfg)? == crate::config::FieldPrecision::Single {
+    if cfg.field_precision == crate::config::FieldPrecision::Single {
         use crate::run::assembly;
         use symbi_seed::magnetic::{cell_field, face_avg_cell_b};
         use symbi_seed::rows::{OwnedRows, tile_magnetic};

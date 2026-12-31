@@ -33,7 +33,7 @@ macro_rules! double {
         // single grid's dispatch chooses (spinning kerr always carries the swirl)
         macro_rules! kerr_schild_plane {
             (2, $regime:ident) => {{
-                let dof = primitive_row_dof(cfg, prims.first().map_or(0, |row| row.len()))?;
+                let dof = $worker.velocities;
                 match (cfg.spacetime.as_str(), dof) {
                     ("kerr_ks", _) => gas_tiles!($worker, $d, KerrKS { mass: cfg.schwarzschild_mass, spin: cfg.kerr_spin }, KerrKS<f64>, $regime, 3),
                     (_, 3) => gas_tiles!($worker, $d, SchwarzschildKS { mass: cfg.schwarzschild_mass }, SchwarzschildKS<f64>, $regime, 3),
@@ -107,7 +107,7 @@ macro_rules! double {
         // per axis or the azimuthal momentum's three, as the single grid's dispatch chooses
         macro_rules! flat_axisymmetric_plane {
             (2, $geom:expr, $geom_ty:ty, $regime:ident) => {{
-                match primitive_row_dof(cfg, prims.first().map_or(0, |row| row.len()))? {
+                match $worker.velocities {
                     3 => gas_tiles!($worker, $d, $geom, $geom_ty, $regime, 3),
                     _ => gas_tiles!($worker, $d, $geom, $geom_ty, $regime),
                 }
@@ -120,7 +120,7 @@ macro_rules! double {
         // declared rows choose one momentum per axis or three
         macro_rules! iso_plane {
             (2, $geom:expr, $geom_ty:ty) => {{
-                match primitive_row_dof(cfg, prims.first().map_or(0, |row| row.len()))? {
+                match $worker.velocities {
                     3 => iso_tiles!($worker, $d, $geom, $geom_ty, 3),
                     _ => iso_tiles!($worker, $d, $geom, $geom_ty),
                 }

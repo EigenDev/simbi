@@ -176,6 +176,21 @@ pub(super) fn parse_config(dict: &Bound<'_, PyDict>) -> PyResult<Config> {
         _ => Vec::new(),
     };
 
+    let restart_path = dict
+        .get_item("checkpoint_file")?
+        .and_then(|value| value.extract::<String>().ok())
+        .filter(|path| !path.is_empty());
+    let requested = dict
+        .get_item("field_precision")?
+        .map(|value| value.extract::<Option<String>>())
+        .transpose()?
+        .flatten()
+        .as_deref()
+        .map(FieldPrecision::parse)
+        .transpose()
+        .map_err(PyValueError::new_err)?;
+    let field_precision = crate::precision::resolve_precision(requested, restart_path.as_deref())
+        .map_err(PyValueError::new_err)?;
     let mut cfg = Config {
         // the problem class name (preserve case); blank if omitted.
         name: dict
@@ -333,16 +348,8 @@ pub(super) fn parse_config(dict: &Bound<'_, PyDict>) -> PyResult<Config> {
             .get_item("data_directory")?
             .ok_or_else(|| PyValueError::new_err("sim_info missing 'data_directory'"))?
             .extract()?,
-        restart_path: dict
-            .get_item("checkpoint_file")
-            .ok()
-            .flatten()
-            .and_then(|value| value.extract::<String>().ok())
-            .filter(|path| !path.is_empty()),
-        field_precision: match dict.get_item("field_precision").ok().flatten().and_then(|value| value.extract::<Option<String>>().ok()).flatten() {
-            Some(named) => Some(FieldPrecision::parse(&named).map_err(PyValueError::new_err)?),
-            None => None,
-        },
+        restart_path,
+        field_precision,
         time_unit: {
             let u = get_f64_or(dict, "time_unit", 1.0);
             if u > 0.0 { u } else { 1.0 }
@@ -404,7 +411,7 @@ pub(super) fn parse_config(dict: &Bound<'_, PyDict>) -> PyResult<Config> {
         gradient_bcs,
         custom_params,
     };
-    cfg.poynting_energy_flux = crate::poynting::enabled(&cfg).map_err(PyValueError::new_err)?;
+    cfg.poynting_energy_flux = crate::poynting::enabled(&cfg);
     if dict.contains("poynting_energy_flux")? {
         return Err(PyValueError::new_err("poynting_energy_flux is determined by the RMHD method"));
     }

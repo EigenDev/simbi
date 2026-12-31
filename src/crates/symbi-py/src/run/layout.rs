@@ -365,17 +365,21 @@ pub(super) fn launch_patch<const D: usize>(cfg: &Config) -> Result<[(usize, usiz
 /// root cells by `2^k`
 pub(super) fn nested_patches<const D: usize>(cfg: &Config) -> Result<Vec<[(usize, usize); D]>, String> {
     let regions = refinement_regions_nd::<D>(&cfg.refinement_regions)?;
-    let cell = |x: f64, ax: usize, level: usize| ((x - cfg.x_lo[ax]) / cfg.dx[ax] * (1usize << level) as f64).round() as usize;
-    Ok(regions
-        .iter()
-        .enumerate()
-        .map(|(k, r)| {
-            std::array::from_fn(|ax| {
-                let origin = if k == 0 { 0 } else { cell(regions[k - 1].x_lo[ax], ax, k) };
-                (cell(r.x_lo[ax], ax, k) - origin, cell(r.x_hi[ax], ax, k) - origin)
-            })
-        })
-        .collect())
+    let mut patches = Vec::with_capacity(regions.len());
+    for (level, region) in regions.iter().enumerate() {
+        let scale = 1usize.checked_shl(level as u32).ok_or("refinement depth exceeds the cell index range")?;
+        let mut patch = [(0, 0); D];
+        for (axis, extent) in patch.iter_mut().enumerate() {
+            let cell = |x: f64| ((x - cfg.x_lo[axis]) / cfg.dx[axis] * scale as f64).round() as usize;
+            let origin = if level == 0 { 0 } else { cell(regions[level - 1].x_lo[axis]) };
+            let offset = |x| cell(x).checked_sub(origin).ok_or_else(|| {
+                format!("refinement region {level} extends below its parent on axis {axis}")
+            });
+            *extent = (offset(region.x_lo[axis])?, offset(region.x_hi[axis])?);
+        }
+        patches.push(patch);
+    }
+    Ok(patches)
 }
 
 #[cfg(test)]

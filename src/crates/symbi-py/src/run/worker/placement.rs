@@ -27,9 +27,9 @@ pub(super) fn root_shape<const D: usize>(cfg: &Config, rows: Option<usize>) -> R
     Ok(cells)
 }
 
-pub(super) struct FlatLayout<const D: usize> {
+pub(crate) struct FlatLayout<const D: usize> {
     pub(super) whole: WholeGrid<D>,
-    pub(super) partition: Partition<D>,
+    pub(crate) partition: Partition<D>,
     pub(super) topology: Topology<D>,
     pub(super) placement: Placement,
     pub(super) me: WorkerId,
@@ -39,7 +39,7 @@ pub(super) struct FlatLayout<const D: usize> {
 }
 
 impl<const D: usize> FlatLayout<D> {
-    pub(super) fn new(cfg: &Config, launch: &WorkerLaunch, cells: [usize; D]) -> Result<Self, String> {
+    pub(crate) fn new(cfg: &Config, launch: &WorkerLaunch, cells: [usize; D]) -> Result<Self, String> {
         let partition = layout::tile_partition(cells, cfg)?;
         let (placement, me, mine) = launch.held_tiles(partition.n_tiles())?;
         let whole = layout::whole_grid::<D>(cfg);

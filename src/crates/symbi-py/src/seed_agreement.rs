@@ -10,10 +10,7 @@
 
 use super::initial_data::{PoleRing, evaluate_owned};
 use super::report_excision_scales;
-use crate::config::Config;
-use crate::run::layout::tile_partition;
 use pyo3::prelude::*;
-use symbi_launch::WorkerLaunch;
 use symbi_seed::rows::OwnedRows;
 use symbi_sim::substrate_seam::WithExcision;
 
@@ -249,30 +246,6 @@ pub(super) fn agreed_floors<S, K: WithExcision>(
     radius: f64,
 ) -> impl Fn(K, f64, f64) -> K + use<S, K> {
     move |kernels, rho, pre| kernels.with_excision(radius, rho, pre)
-}
-
-/// the tiles `launch.worker` holds on the grid of `cfg`, each as its whole-grid tile number,
-/// the global index of its first cell and its cells per axis
-pub(super) fn owned_tile_boxes(
-    cfg: &Config,
-    launch: &WorkerLaunch,
-) -> Result<Vec<(usize, Vec<usize>, Vec<usize>)>, String> {
-    fn boxes<const D: usize>(
-        cfg: &Config,
-        launch: &WorkerLaunch,
-    ) -> Result<Vec<(usize, Vec<usize>, Vec<usize>)>, String> {
-        let n: [usize; D] = std::array::from_fn(|ax| cfg.n_cells[ax]);
-        let partition = tile_partition(n, cfg)?;
-        launch.owned_tile_boxes(&partition)
-    }
-    match cfg.dims {
-        1 => boxes::<1>(cfg, launch),
-        2 => boxes::<2>(cfg, launch),
-        3 => boxes::<3>(cfg, launch),
-        other => Err(format!(
-            "a {other}-dimensional grid is outside the distributed first release"
-        )),
-    }
 }
 
 /// the three-dimensional cartesian kerr-schild box of a schwarzschild or a kerr hole

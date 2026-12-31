@@ -8,7 +8,7 @@
 // =============================================================================
 
 use crate::config::{Config, FieldPrecision};
-use crate::{field_precision_of, whole_iterator_reason};
+use crate::whole_iterator_reason;
 
 /// one pass of a tile's census restart from the checkpoint at `path`: the check reads and
 /// validates the sampling schedule and the accumulated rows with no write to the registrations,
@@ -63,7 +63,7 @@ pub(crate) fn checkpoint_holds_population(cfg: &Config) -> bool {
 /// (`scales_stored`). the checkpoint then restores every field the rows would seed
 pub(crate) fn resume_reads_one_row(cfg: &Config, scales_stored: bool) -> bool {
     let magnetized = matches!(cfg.regime.as_str(), "nmhd" | "imhd" | "rmhd");
-    let narrow = matches!(field_precision_of(cfg), Ok(FieldPrecision::Single));
+    let narrow = cfg.field_precision == FieldPrecision::Single;
     !cfg.locally_isothermal
         && cfg.equilibrium_json.is_none()
         && resumed_iterator_rows_stand(cfg.restart_path.is_some(), magnetized, whole_iterator_reason(cfg, true, true, false, narrow), cfg.excision_radius > 0.0 && !scales_stored)

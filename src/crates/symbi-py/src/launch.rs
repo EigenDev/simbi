@@ -12,14 +12,12 @@ use super::initial_data::{
     drain_bfields, drain_cohort, drain_dye, drain_prims, evaluate_owned, pole_ring,
     seat_whole_pole_rows,
 };
-use super::launch_checks::launch_scope;
-use super::precision::{field_precision_of, single_precision_row_refusal};
-use super::row_layout::{validate_declared_target, validate_primitive_rows};
-use super::run_checks::{validate_run, validate_tiled_march};
+use super::run::plan::{Plan, Refusal};
+use super::precision::single_precision_row_refusal;
+use super::row_layout::validate_row;
 use super::run_stack::on_run_stack;
-use super::seed_agreement::{AgreedSeed, InitialReport, initial_excision_scales, owned_tile_boxes};
+use super::seed_agreement::{AgreedSeed, InitialReport, initial_excision_scales};
 use super::seed_scope::whole_iterator_reason;
-use super::validation::validate_config_checks;
 use super::{build_source_id, digest, report_excision_scales, run};
 use crate::checkpoint::{checkpoint_writers, metadata, restart};
 use crate::config::{Config, FieldPrecision};
@@ -75,11 +73,34 @@ pub(super) fn launch_worker(
     };
     cfg.n_gpus = params.owner.len();
     cfg.decompose = cuts;
-    validate_config_checks(&cfg).map_err(PyValueError::new_err)?;
-    // a run outside the scope of the run, of the tiled march or of the launch is refused here,
-    // under the name those checks give it after the seed, with no row of the initial state
-    // asked of the config
-    validate_run(&cfg).map_err(PyRuntimeError::new_err)?;
+    let (mut plan, boxes) = match Plan::worker(&mut cfg, &params) {
+        Ok(plan) => plan,
+        Err(Refusal::Placement(refusal)) => {
+            // a refusal the row's width decides comes first, as it does after the seed. the one row
+            // read for it is the first cell of the grid, of a config that states its cells, or the
+            // first row of the whole grid's iterator; a config that reduces values over the grid
+            // has no row before its workers agree, and takes the scope's name
+            let first = || -> PyResult<Option<Vec<f64>>> {
+                if reductions.is_some_and(|stages| !stages.is_none()) {
+                    return Ok(None);
+                }
+                if let Some(cells) = prim_cells.filter(|cells| !cells.is_none()) {
+                    let (_, row): (usize, Vec<f64>) = cells
+                        .call1((vec![0usize; cfg.dims], vec![1usize; cfg.dims]))?
+                        .extract()?;
+                    return Ok(Some(row));
+                }
+                prim_gen
+                    .try_iter()?
+                    .next()
+                    .map(|row| row?.extract())
+                    .transpose()
+            };
+            let by_row = first().ok().flatten().and_then(|row| validate_row(&cfg, row.len()).err());
+            return Err(PyRuntimeError::new_err(by_row.unwrap_or(refusal)));
+        }
+        Err(reason) => return Err(crate::plan_error(reason)),
+    };
     if checkpoint_writers().map_err(PyRuntimeError::new_err)?
         == symbi_sim::distributed_checkpoint::CheckpointWriters::Owners
     {
@@ -93,41 +114,12 @@ pub(super) fn launch_worker(
             .as_bytes(),
         );
     }
-    if let Err(refusal) =
-        validate_tiled_march(&cfg).and_then(|()| launch_scope(&cfg, params.workers).map(|_| ()))
-    {
-        // a refusal the row's width decides comes first, as it does after the seed. the one row
-        // read for it is the first cell of the grid, of a config that states its cells, or the
-        // first row of the whole grid's iterator; a config that reduces values over the grid
-        // has no row before its workers agree, and takes the scope's name
-        let first = || -> PyResult<Option<Vec<f64>>> {
-            if reductions.is_some_and(|stages| !stages.is_none()) {
-                return Ok(None);
-            }
-            if let Some(cells) = prim_cells.filter(|cells| !cells.is_none()) {
-                let (_, row): (usize, Vec<f64>) = cells
-                    .call1((vec![0usize; cfg.dims], vec![1usize; cfg.dims]))?
-                    .extract()?;
-                return Ok(Some(row));
-            }
-            prim_gen
-                .try_iter()?
-                .next()
-                .map(|row| row?.extract())
-                .transpose()
-        };
-        let by_row = first().ok().flatten().and_then(|row| {
-            validate_primitive_rows(&cfg, &[row])
-                .and_then(|dof| validate_declared_target(&cfg, dof))
-                .err()
-        });
-        return Err(PyRuntimeError::new_err(by_row.unwrap_or(refusal)));
-    }
+    let cfg = plan.seed_config();
     // single-precision workers of a config that states its cells read the first cell of the
     // grid here, one row, and refuse a width their tiles cannot hold before any tile's cells
     // are evaluated. a resumed worker takes its layout from the checkpoint, and a config that
     // reduces values over the grid has no row before its workers agree
-    if matches!(field_precision_of(&cfg), Ok(FieldPrecision::Single))
+    if (cfg.field_precision == FieldPrecision::Single)
         && cfg.restart_path.is_none()
         && !reductions.is_some_and(|stages| !stages.is_none())
     {
@@ -136,7 +128,7 @@ pub(super) fn launch_worker(
                 .call1((vec![0usize; cfg.dims], vec![1usize; cfg.dims]))?
                 .extract()?;
             let width = row.len();
-            if let Some(refusal) = single_precision_row_refusal(&cfg, width) {
+            if let Some(refusal) = single_precision_row_refusal(cfg, width) {
                 return Err(PyRuntimeError::new_err(refusal));
             }
         }
@@ -161,17 +153,14 @@ pub(super) fn launch_worker(
     // the partition refuses takes the iterator, and the run reports the refusal as before
     let prim_cells = prim_cells.filter(|cells| !cells.is_none());
     let face_points = face_points.filter(|points| !points.is_none());
-    let boxes = owned_tile_boxes(&cfg, &params);
     // a run the grid, the regime or the config already holds to the whole-grid iterators pulls
     // its field iterators here, ahead of the dye and the cohort, the order a config whose
     // generators share one random stream is written against. the dye and the cohort, read
     // next, can still send a point-by-point config to the iterators
     let reductions = reductions.filter(|stages| !stages.is_none());
-    // the precision this worker's tiles hold: the run's, or the other one under the test fault
-    // that hands one worker the other precision. a precision the run refuses reads as double
-    // here and is refused by name where the tiles are built
-    let narrow = matches!(field_precision_of(&cfg), Ok(FieldPrecision::Single))
-        != LaunchFault::from_env(params.worker).is_ok_and(|fault| fault.other_precision);
+    // validation can inject a precision mismatch at a single worker.
+    let fault = LaunchFault::from_env(params.worker).map_err(PyRuntimeError::new_err)?;
+    let narrow = (cfg.field_precision == FieldPrecision::Single) ^ fault.other_precision;
     let source = |cfg: &Config| {
         whole_iterator_reason(
             cfg,
@@ -180,11 +169,8 @@ pub(super) fn launch_worker(
             reductions.is_some(),
             narrow,
         )
-        .or(boxes
-            .is_err()
-            .then_some("the layout's partition is refused"))
     };
-    let early = if magnetized && source(&cfg).is_some() {
+    let early = if magnetized && source(cfg).is_some() {
         Some(drain_bfields(staggered_bfields)?)
     } else {
         None
@@ -195,10 +181,10 @@ pub(super) fn launch_worker(
     // the whole grid's concentrations
     let chi_cells = chi_cells.filter(|cells| !cells.is_none());
     let mut dye_values = None;
-    match (chi_cells, &boxes) {
-        (Some(cells), Ok(boxes)) if source(&cfg).is_none() => {
+    match chi_cells {
+        Some(cells) if source(cfg).is_none() => {
             let mut evaluated = 0usize;
-            for (flat, lo, shape) in boxes {
+            for (flat, lo, shape) in &boxes {
                 let count: usize = shape.iter().product();
                 let values: Vec<f64> = if cfg.restart_path.is_some() {
                     vec![0.0; count]
@@ -233,16 +219,14 @@ pub(super) fn launch_worker(
     }
     // a resumed run whose checkpoint holds its tracer population seeds none: the cohort labels
     // of a fresh population stay unread
-    cfg.population_restored = restart::checkpoint_holds_population(&cfg);
+    cfg.population_restored = restart::checkpoint_holds_population(cfg);
     if !cfg.population_restored {
         cfg.cohort_ic = drain_cohort(cohort_field)?;
     }
-    sample_scale_factor(&mut cfg, a, adot)?;
-    let reason = source(&cfg);
+    sample_scale_factor(cfg, a, adot)?;
+    let reason = source(cfg);
     let global_cells: usize = cfg.n_cells[..cfg.dims.min(3)].iter().product();
-    let owned_shapes: Vec<Vec<usize>> = boxes.as_ref().map_or(Vec::new(), |boxes| {
-        boxes.iter().map(|(_, _, shape)| shape.clone()).collect()
-    });
+    let owned_shapes: Vec<_> = boxes.iter().map(|(_, _, shape)| shape.clone()).collect();
     let owned_cells: usize = owned_shapes
         .iter()
         .map(|shape| shape.iter().product::<usize>())
@@ -281,15 +265,15 @@ pub(super) fn launch_worker(
     let excised = cfg.excision_radius > 0.0;
     // the scales a resumed excised run's checkpoint records, read before any state is applied:
     // with them a resumed worker needs no initial row
-    let stored = metadata::resumed_excision_scales(&cfg).map_err(PyValueError::new_err)?;
+    let stored = metadata::resumed_excision_scales(cfg).map_err(PyValueError::new_err)?;
     let reduce_scales = excised && stored.is_none();
-    let (prims, owned, bufs) = match (reason, prim_cells, boxes) {
+    let (prims, owned, bufs) = match (reason, prim_cells) {
         // a run whose workers agree on values over the grid before they seed, the values a
         // config scales its state by or the scales of the excision floors: the tiles are built
         // over one standing row and a zero field, and seeded once the session has agreed. a
         // resumed run takes its fields from the checkpoint; without an excision it reduces
         // and evaluates nothing
-        (None, Some(cells), Ok(boxes)) if reductions.is_some() || reduce_scales => {
+        (None, Some(cells)) if reductions.is_some() || reduce_scales => {
             let (largest, stages) = match reductions {
                 Some(stages) => {
                     let item = |key: &str| stages.get_item(key);
@@ -322,13 +306,13 @@ pub(super) fn launch_worker(
                     report: report.clone(),
                     excised: reduce_scales,
                     resumed,
-                    poles: pole_ring(&cfg),
+                    poles: pole_ring(cfg),
                 });
             }
             let held = OwnedRows::standing(vec![1.0, 0.0, 0.0, 0.0, 1.0]);
             (Vec::new(), Some(held), Vec::new())
         }
-        (None, Some(cells), Ok(boxes)) => {
+        (None, Some(cells)) => {
             // a resumed worker asks for the first cell it owns, the row the contract is checked
             // on, and for no other value: the checkpoint restores every field of its tiles
             let held = match (cfg.restart_path.is_some(), boxes.first()) {
@@ -347,7 +331,7 @@ pub(super) fn launch_worker(
                     held
                 }
                 _ => {
-                    let (held, evaluated) = evaluate_owned(cells, points, &boxes, pole_ring(&cfg))?;
+                    let (held, evaluated) = evaluate_owned(cells, points, &boxes, pole_ring(cfg))?;
                     report.print(["owned-cells", "owned-points"], held.cells(), evaluated, "the config states its initial state cell by cell: each worker evaluates the cells of its own tiles");
                     held
                 }
@@ -357,11 +341,11 @@ pub(super) fn launch_worker(
         // a resumed worker of a config that states its gas as an iterator, where the checkpoint
         // restores every field of its tiles: the iterator's first row stands in every cell
         // until then, read for the row contract
-        (Some(_), None, Ok(_))
+        (Some(_), None)
             if restart::resumed_iterator_rows_stand(
                 cfg.restart_path.is_some(),
                 magnetized,
-                whole_iterator_reason(&cfg, true, true, reductions.is_some(), narrow),
+                whole_iterator_reason(cfg, true, true, reductions.is_some(), narrow),
                 reduce_scales,
             ) =>
         {
@@ -383,13 +367,13 @@ pub(super) fn launch_worker(
                 None if magnetized => drain_bfields(staggered_bfields)?,
                 None => Vec::new(),
             };
-            seat_whole_pole_rows(&cfg, &mut bufs);
+            seat_whole_pole_rows(cfg, &mut bufs);
             let prims = drain_prims(prim_gen)?;
             report.print(
                 ["whole-grid-iterator", "whole-grid-iterator"],
                 prims.len(),
                 bufs.iter().map(Vec::len).sum(),
-                reason.unwrap_or("the layout's partition is refused"),
+                reason.unwrap_or("the config supplies a whole-grid iterator"),
             );
             (prims, None, bufs)
         }
@@ -418,10 +402,9 @@ pub(super) fn launch_worker(
     let drained = drain_clock.elapsed();
     py.detach(|| {
         on_run_stack(|| {
-            // every worker continues the totals and the coverage the restart checkpoint carried
-            metadata::seed_conservation_ledger(&cfg);
             run::run_worker_process(
-                &cfg,
+                plan,
+                fault,
                 &prims,
                 owned.as_ref(),
                 agreed.as_ref(),

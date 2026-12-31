@@ -12,10 +12,11 @@
 use symbi_sim::state::CtGrid;
 
 use crate::config::{Config, FieldPrecision};
-use crate::{Solver, bodies, field_precision_of};
+use crate::{Solver, bodies};
+use symbi::sim::evolve::coupled_admission;
 
-pub(super) fn enabled(cfg: &Config) -> Result<bool, String> {
-    Ok(cfg.regime == "rmhd"
+pub(super) fn enabled(cfg: &Config) -> bool {
+    cfg.regime == "rmhd"
         && matches!(cfg.dims, 2 | 3)
         && cfg.coord_system == "cartesian"
         && cfg.spacetime == "minkowski"
@@ -34,10 +35,10 @@ pub(super) fn enabled(cfg: &Config) -> Result<bool, String> {
         && cfg.perturbation_json.is_none()
         && matches!(cfg.reconstruction_name.as_str(), "pcm" | "plm")
         // a checkpoint stores the EOS parameter in the field precision.
-        && match field_precision_of(cfg)? {
+        && match cfg.field_precision {
             FieldPrecision::Single => CtGrid::poynting_gamma::<f32>(cfg.gamma),
             FieldPrecision::Double => CtGrid::poynting_gamma::<f64>(cfg.gamma),
-        })
+        }
 }
 
 pub(super) fn check_restart(cfg: &Config) -> Result<(), String> {
@@ -75,7 +76,6 @@ pub(super) fn check_restart(cfg: &Config) -> Result<(), String> {
 pub(super) fn validate_predictor(cfg: &Config) -> Result<(), String> {
     use symbi::prelude::BoundaryType;
     use symbi_sim::state::Timestepping;
-    use symbi_sim::state::CtMethod;
 
     let requires = |scope: &str| Err(format!("coupled_rk3 requires {scope}"));
     if cfg.regime != "rmhd" || cfg.dims != 2 || cfg.timestepping != Timestepping::Rk3
@@ -83,13 +83,12 @@ pub(super) fn validate_predictor(cfg: &Config) -> Result<(), String> {
     {
         return requires("2D Cartesian RMHD with timestepping=rk3");
     }
-    if cfg.solver != Solver::Hlle || cfg.ct_method != CtMethod::Contact
-        || cfg.reconstruction_name != "plm" || cfg.plm_theta != 1.5
+    if cfg.reconstruction_name != "plm"
+        || !coupled_admission::supports_method(cfg.solver, cfg.plm_theta, cfg.ct_method)
     {
         return requires("HLLE, contact CT and PLM with plm_theta=1.5");
     }
-    if cfg.n_cells[0] < 4 || cfg.n_cells[0] != cfg.n_cells[1]
-        || cfg.dx[0] != cfg.dx[1] || !cfg.dx[0].is_finite() || cfg.dx[0] <= 0.0
+    if !coupled_admission::square([cfg.n_cells[0], cfg.n_cells[1]], [cfg.dx[0], cfg.dx[1]])
         || cfg.boundaries.iter().any(|b| *b != BoundaryType::Periodic)
     {
         return requires("a periodic square of at least four cells per side");

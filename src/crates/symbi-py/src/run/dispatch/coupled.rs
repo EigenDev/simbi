@@ -3,7 +3,7 @@
 //
 // select the resident periodic RMHD plan and publish accepted root clocks.
 // usage:
-//   coupled::run(cfg, prims, bfields, precision)
+//   coupled::run(cfg, prims, bfields)
 // =============================================================================
 
 use super::{
@@ -52,7 +52,6 @@ pub(super) fn run(
     cfg: &Config,
     prims: &[Vec<f64>],
     bfields: &[Vec<f64>],
-    precision: FieldPrecision,
 ) -> Result<RunDiagnostics, String> {
     let whole = layout::whole_grid::<2>(cfg);
     macro_rules! start {
@@ -84,7 +83,7 @@ pub(super) fn run(
             drive(&mut tree, cfg)
         }};
     }
-    match precision {
+    match cfg.field_precision {
         FieldPrecision::Single => start!(f32),
         FieldPrecision::Double => start!(f64),
     }

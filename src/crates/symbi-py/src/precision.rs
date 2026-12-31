@@ -4,7 +4,7 @@
 // resolve field precision and check the requested driver and device.
 //
 // usage:
-//   use crate::precision::field_precision_of;
+//   let precision = resolve_precision(requested, checkpoint)?;
 // =============================================================================
 
 use super::bodies;
@@ -15,8 +15,11 @@ use crate::config::{Config, FieldPrecision};
 /// run. a checkpoint's precision is the element type its field datasets are stored in, and a
 /// request for another is refused here, before the run builds or writes anything: a resume
 /// converts no field.
-pub(super) fn field_precision_of(cfg: &Config) -> Result<FieldPrecision, String> {
-    let held = match cfg.restart_path.as_deref() {
+pub(super) fn resolve_precision(
+    requested: Option<FieldPrecision>,
+    checkpoint: Option<&str>,
+) -> Result<FieldPrecision, String> {
+    let held = match checkpoint {
         Some(path) => {
             let stored = symbi_sim::checkpoint::checkpoint_field_precision(path)
                 .map_err(|e| format!("checkpoint '{path}': {e}"))?;
@@ -24,7 +27,7 @@ pub(super) fn field_precision_of(cfg: &Config) -> Result<FieldPrecision, String>
         }
         None => None,
     };
-    match (cfg.field_precision, held) {
+    match (requested, held) {
         (Some(asked), Some((path, held))) if asked != held => Err(format!(
             "field_precision = {} against the checkpoint '{path}', whose fields are stored as {} (level_0/conserved/den): \
              a resume continues in the checkpoint's precision and converts no field. leave field_precision unset to resume in {}",
@@ -38,15 +41,32 @@ pub(super) fn field_precision_of(cfg: &Config) -> Result<FieldPrecision, String>
     }
 }
 
+fn precision_error(what: &str) -> String {
+    format!(
+        "field_precision = f32 with {what}: single-precision fields run on a host grid of a magnetized ideal gas (including refined Cartesian planes and boxes) or of the flat plane of a newtonian, special-relativistic or isothermal gas or of the flat line or box or the spherical (r, theta) shell of a newtonian gas or of the cylindrical (r, z) plane of a newtonian, special-relativistic or isothermal gas, whole, cut into in-process tiles or held by launched workers, the flat newtonian plane with a passive scalar among them; this combination runs in f64"
+    )
+}
+
+pub(super) fn validate_dye_precision(cfg: &Config) -> Result<(), String> {
+    // the dye rides the flat cartesian plane of the newtonian gas
+    let dyed_plane = cfg.regime == "newtonian"
+        && cfg.dims == 2
+        && cfg.coord_system == "cartesian"
+        && cfg.spacetime == "minkowski";
+    if cfg.field_precision == FieldPrecision::Single && cfg.dyed() && !dyed_plane {
+        return Err(precision_error(&format!(
+            "a passive scalar on the {} chart in {} dimensions with the {} regime",
+            cfg.coord_system, cfg.dims, cfg.regime
+        )));
+    }
+    Ok(())
+}
+
 /// report the first constraint on a single-precision march. flat Cartesian
 /// ideal MHD supports refined host grids on one or more tiles and workers.
 /// other regimes and devices have their own chart and field requirements.
 pub(super) fn single_precision_refusal(cfg: &Config) -> Option<String> {
-    let named = |what: &str| {
-        Some(format!(
-            "field_precision = f32 with {what}: single-precision fields run on a host grid of a magnetized ideal gas (including refined Cartesian planes and boxes) or of the flat plane of a newtonian, special-relativistic or isothermal gas or of the flat line or box or the spherical (r, theta) shell of a newtonian gas or of the cylindrical (r, z) plane of a newtonian, special-relativistic or isothermal gas, whole, cut into in-process tiles or held by launched workers, the flat newtonian plane with a passive scalar among them; this combination runs in f64"
-        ))
-    };
+    let named = |what: &str| Some(precision_error(what));
     if cfg!(feature = "gpu") {
         let opted = std::env::var(SINGLE_PRECISION_DEVICE_SWITCH).is_ok_and(|v| v == "1");
         // each launched predictor process sees one device for all of its tiles.
@@ -133,15 +153,6 @@ pub(super) fn single_precision_refusal(cfg: &Config) -> Option<String> {
     }
     if cfg.n_tracers > 0 || !cfg.cohort_ic.is_empty() {
         return named("tracers");
-    }
-    // the dye rides the flat cartesian plane of the newtonian gas
-    let dyed_plane =
-        cfg.regime == "newtonian" && cfg.dims == 2 && cfg.coord_system == "cartesian" && flat;
-    if cfg.dyed() && !dyed_plane {
-        return named(&format!(
-            "a passive scalar on the {} chart in {} dimensions with the {} regime",
-            cfg.coord_system, cfg.dims, cfg.regime
-        ));
     }
     if cfg.mesh_motion || cfg.motion_json.is_some() {
         return named("a moving mesh");
@@ -241,7 +252,7 @@ pub(super) fn single_precision_row_refusal(cfg: &Config, width: usize) -> Option
 /// checkpoint's fields, read from the file's header. the run and the validation entry both
 /// apply this ahead of the single-precision march
 pub(super) fn validate_precision(cfg: &Config) -> Result<(), String> {
-    if field_precision_of(cfg)? == FieldPrecision::Single {
+    if cfg.field_precision == FieldPrecision::Single {
         if let Some(refusal) = single_precision_refusal(cfg) {
             return Err(refusal);
         }

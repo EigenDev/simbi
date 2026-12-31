@@ -14,7 +14,7 @@ use crate::checkpoint::{checkpoint_name, checkpoint_writers};
 use crate::config::{Config, FieldPrecision};
 use crate::run::dispatch::coupled::{Grid, configure, publication, snapshot};
 use crate::run::{assembly, layout, retry_guard_of, seed_run_state};
-use crate::{LaunchFault, WorkerLaunch, field_precision_of, kernels, magnetic_components};
+use crate::{LaunchFault, WorkerLaunch, kernels, magnetic_components};
 use symbi::prelude::{Cartesian, DefaultMemory, MhdPrim, Prim, Rmhd, SimSubstrate};
 use symbi::sim::evolve::CoupledLaunch;
 use symbi::sim::refinement::{Hierarchy, ProlongOrder};
@@ -34,19 +34,10 @@ pub(super) fn run(
     prims: &[Vec<f64>],
     owned: Option<&OwnedRows>,
     faces: &[Vec<f64>],
+    layout: &FlatLayout<2>,
+    patches: &[[(usize, usize); 2]],
 ) -> Result<(), String> {
-    let cells = root_shape::<2>(cfg, owned.is_none().then_some(prims.len()))?;
-    let layout = FlatLayout::new(cfg, launch, cells)?;
-    let patches = if cfg.refinement_enabled {
-        layout::nested_patches(cfg)?
-    } else {
-        Vec::new()
-    };
-    ProlongOrder::Ppm.check_partition_halos(
-        &layout.partition,
-        &patches,
-        kernels::ghost_width(cfg),
-    )?;
+    root_shape::<2>(cfg, owned.is_none().then_some(prims.len()))?;
     let regions = if cfg.refinement_enabled {
         layout::refinement_regions_nd::<2>(&cfg.refinement_regions)?
     } else {
@@ -98,10 +89,10 @@ pub(super) fn run(
                 }
                 tiles.push(tree);
             }
-            session(cfg, launch, fault, &layout, &patches, tiles)
+            session(cfg, launch, fault, layout, patches, tiles)
         }};
     }
-    if (field_precision_of(cfg)? == FieldPrecision::Single) ^ fault.other_precision {
+    if (cfg.field_precision == FieldPrecision::Single) ^ fault.other_precision {
         start!(f32)
     } else {
         start!(f64)

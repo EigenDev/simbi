@@ -8,23 +8,45 @@
 // =============================================================================
 
 use super::bodies;
-use super::mesh_checks::{
-    validate_axis_boundaries, validate_mesh_motion, validate_passive_scalar,
-    validate_spherical_origin,
-};
+use super::mesh_checks::{validate_mesh_motion, validate_passive_scalar};
 use super::validation::alpha_key_verdict;
 use crate::bodies::admission;
 use crate::config::{BodyParams, Config};
 use crate::run::layout::{refinement_regions_nd, tile_partition, whole_grid, wrap_capability};
 use symbi::prelude::BoundaryType;
 
+/// these checks depend on fields supplied by generators or a checkpoint.
+pub(super) fn validate_seed(cfg: &Config) -> Result<(), String> {
+    if cfg.coupled_rk3 && (cfg.dyed() || !cfg.cohort_ic.is_empty() || cfg.population_restored) {
+        return Err("coupled_rk3 requires a run without dye or tracer populations".into());
+    }
+    validate_passive_scalar(cfg)?;
+    if !cfg.cohort_ic.is_empty() && cfg.refinement_enabled {
+        return Err(
+            "tracer_cohort seeding on a refined hierarchy requires a composite-level \
+             cohort field and is not wired yet"
+                .to_string(),
+        );
+    }
+    if !cfg.cohort_ic.is_empty() && cfg.n_tracers == 0 {
+        return Err("tracer_cohort requires n_tracers > 0".to_string());
+    }
+    // the stationary target declares the gas alone; a passive scalar has no target concentration
+    // for its interface flux to difference against
+    if cfg.equilibrium_json.is_some() && cfg.dyed() {
+        return Err(
+            "the passive scalar carries no declared target concentration, so its interface flux \
+             has nothing to difference against; drop the passive scalar or the stationary target"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// the semantic admission every driver applies before it builds anything: a configured setting
 /// either reaches the kernels the run dispatches or is refused here by name. the single grid, the
 /// host tiles and the launched workers all call it, so a capability decision lives in one place
 pub(super) fn validate_run(cfg: &Config) -> Result<(), String> {
-    if cfg.coupled_rk3 && (cfg.dyed() || !cfg.cohort_ic.is_empty() || cfg.population_restored) {
-        return Err("coupled_rk3 requires a run without dye or tracer populations".into());
-    }
     admission::validate_porous_body_overlaps(&cfg.bodies)?;
     // the relativistic regimes carry no immersed-body operator: their kernel sets have no body
     // source, feedback or penalization fit for relativistic conserved variables, so a declared
@@ -94,8 +116,6 @@ pub(super) fn validate_run(cfg: &Config) -> Result<(), String> {
         cfg.wb_reconstruction,
         !cfg.bodies.is_empty(),
     )?;
-    validate_axis_boundaries(cfg)?;
-    validate_spherical_origin(cfg)?;
     admission::validate_magnetic_slip_bodies(
         &cfg.bodies,
         &cfg.regime,
@@ -180,12 +200,6 @@ pub(super) fn validate_run(cfg: &Config) -> Result<(), String> {
             ));
         }
     }
-    // the passive scalar: the chi kernels are baked cartesian, and every unwired combination
-    // fails loud, since a silently undyed or wrongly dyed run reads as valid science
-    validate_passive_scalar(cfg)?;
-    // mass-transport tracers consume the accepted finite-volume density flux.
-    // curvilinear decomposition and mesh motion still require explicit
-    // material-volume geometry in the decomposed driver.
     // non-ideal transport. the baked matrix is narrower than the config surface, so an
     // unsupported chart would otherwise surface mid-run as an unbaked-kernel panic rather than a
     // config-time refusal — a worse failure than the loud startup rejection every other capability
@@ -292,16 +306,6 @@ pub(super) fn validate_run(cfg: &Config) -> Result<(), String> {
                 cfg.n_tracers, cfg.coord_system, cfg.spacetime
             ));
         }
-        if !cfg.cohort_ic.is_empty() && cfg.refinement_enabled {
-            return Err(
-                "tracer_cohort seeding on a refined hierarchy requires a composite-level \
-                 cohort field and is not wired yet"
-                    .to_string(),
-            );
-        }
-    }
-    if !cfg.cohort_ic.is_empty() && cfg.n_tracers == 0 {
-        return Err("tracer_cohort requires n_tracers > 0".to_string());
     }
     // ppm evolution reconstruction: baked for the flat cartesian newtonian ideal-gas family
     if cfg.reconstruction_name == "ppm" {
@@ -334,15 +338,6 @@ pub(super) fn validate_run(cfg: &Config) -> Result<(), String> {
                 cfg.spacetime
             ));
         }
-    }
-    // the stationary target declares the gas alone; a passive scalar has no target concentration
-    // for its interface flux to difference against
-    if cfg.equilibrium_json.is_some() && cfg.dyed() {
-        return Err(
-            "the passive scalar carries no declared target concentration, so its interface flux \
-             has nothing to difference against; drop the passive scalar or the stationary target"
-                .to_string(),
-        );
     }
     // a neumann or robin wall maps to a skipped ghost fill on the magnetized substrates, which
     // register no gradient pass: the prescribed gradient would never be applied

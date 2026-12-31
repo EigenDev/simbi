@@ -4,7 +4,7 @@
 // select the in-process builder from the validated regime and field precision.
 //
 // usage:
-//  dispatch_and_run(cfg, prims, bfields)
+//  dispatch_and_run(execution, prims, bfields)
 // =============================================================================
 
 pub(super) mod coupled;
@@ -47,37 +47,28 @@ use super::tiled::{run_decomposed_loop, tiled_equilibrium_probe};
 
 use crate::{
     attach_configured_censuses, baked_gr_hydro, baked_gr_mhd, bodies, check_whole_grid_dye,
-    field_precision_of, gated_nested_magnetized_bodies, magnetic_components, primitive_row_dof,
-    seed_tile_dye, tracers, validate_declared_target, validate_precision, validate_primitive_rows,
-    validate_run, validate_tiled_balance, validate_tiled_march,
+    gated_nested_magnetized_bodies, magnetic_components, seed_tile_dye, tracers,
 };
+use super::plan::{Execution, Local};
 use crate::config::{Config, FieldPrecision};
 use crate::kernels;
 
 pub(crate) fn dispatch_and_run(
-    cfg: &Config,
+    execution: Execution<'_, Local>,
     prims: &[Vec<f64>],
     bfields: &[Vec<f64>],
 ) -> Result<symbi_sim::run_diagnostics::RunDiagnostics, String> {
-    validate_run(cfg)?;
-    validate_declared_target(cfg, validate_primitive_rows(cfg, prims)?)?;
-    if cfg.n_gpus > 1 {
-        validate_tiled_march(cfg)?;
-        validate_tiled_balance(cfg)?;
+    let cfg = execution.cfg;
+    match execution.driver {
+        Local::Coupled => return coupled::run(cfg, prims, bfields),
+        Local::SinglePrecision => return single_precision_run(cfg, prims, bfields),
+        Local::DoublePrecision => {}
     }
-    validate_precision(cfg)?;
-    // the run boundary: the compiled scalar variant is selected here, once
-    let precision = field_precision_of(cfg)?;
-    if cfg.coupled_rk3 {
-        return coupled::run(cfg, prims, bfields, precision);
-    }
-    if precision == FieldPrecision::Single {
-        return single_precision_run(cfg, prims, bfields);
-    }
+    let velocities = execution.velocities;
     match cfg.regime.as_str() {
-        "newtonian" => gas::hydro_dispatch!(cfg, prims, Newtonian, Newtonian),
-        "rhd" => gas::hydro_dispatch!(cfg, prims, Rhd, Rhd),
-        "isothermal" => isothermal::iso_dispatch!(cfg, prims),
+        "newtonian" => gas::hydro_dispatch!(cfg, prims, velocities, Newtonian, Newtonian),
+        "rhd" => gas::hydro_dispatch!(cfg, prims, velocities, Rhd, Rhd),
+        "isothermal" => isothermal::iso_dispatch!(cfg, prims, velocities),
         "rmhd" => magnetic::mhd_dispatch!(cfg, prims, bfields, Rmhd, Rmhd),
         "nmhd" => magnetic::mhd_dispatch!(cfg, prims, bfields, NewtonianMhd, NewtonianMhd),
         "imhd" => magnetic::imhd_dispatch!(cfg, prims, bfields),

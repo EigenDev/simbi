@@ -37,10 +37,9 @@ use super::session::worker_session;
 
 use crate::{
     AgreedSeed, LaunchFault, WorkerLaunch, agreed_floors, bodies,
-    field_precision_of, magnetic_components, primitive_row_dof, seed_tile_dye,
-    single_precision_row_refusal, tracers, validate_declared_target, validate_launch_scope,
-    validate_primitive_rows, validate_run, validate_tiled_march,
+    magnetic_components, seed_tile_dye, single_precision_row_refusal, tracers,
 };
+use crate::run::plan::{Plan, Worker};
 use crate::config::{Config, FieldPrecision};
 use crate::kernels;
 use crate::run::seed_run_state;
@@ -49,6 +48,7 @@ use self::tiles::{gas_tiles, iso_tiles, imhd_tiles, magnetized_gas_tiles};
 
 /// configuration and initial data borrowed until the worker enters its session.
 pub(super) struct FlatWorker<'a, const D: usize> {
+    pub(super) velocities: usize,
     pub(super) cfg: &'a Config,
     pub(super) launch: &'a WorkerLaunch,
     pub(super) fault: LaunchFault,
@@ -104,7 +104,8 @@ impl<const D: usize> FlatWorker<'_, D> {
 /// `bufs` holds the staggered face-field generators' output for a magnetized regime, one
 /// buffer per component, and is empty for hydro.
 pub(crate) fn run_worker_process(
-    cfg: &Config,
+    plan: Plan<'_, Worker>,
+    fault: LaunchFault,
     prims: &[Vec<f64>],
     owned: Option<&OwnedRows>,
     agreed: Option<&AgreedSeed>,
@@ -116,20 +117,19 @@ pub(crate) fn run_worker_process(
     // the scope where every worker's tiles keep exact wall sums, and the workers merge them
     symbi_sim::conservation_ledger::declare_absent("a launched run outside the flat tiles that keep exact wall sums; these receipts are booked on one unrefined grid and on its flat tiles");
 
-    validate_run(cfg)?;
     // rows held tile by tile are one width: one of them stands as the whole-grid rows for
     // every reader of a row's shape, and the tiles read their own rows
     let probe: Vec<Vec<f64>> = owned.map(|held| vec![held.any_row()]).unwrap_or_default();
     let prims: &[Vec<f64>] = if owned.is_some() { &probe } else { prims };
-    validate_declared_target(cfg, validate_primitive_rows(cfg, prims)?)?;
-    validate_tiled_march(cfg)?;
-    validate_launch_scope(cfg, launch.workers)?;
-    let fault = LaunchFault::from_env(launch.worker)?;
-    if cfg.coupled_rk3 {
-        return super::coupled::run(cfg, launch, &fault, prims, owned, bufs);
-    }
-    if cfg.refinement_enabled {
-        return run_refined_worker_process(cfg, prims, bufs, launch, fault, drained);
+    let execution = plan.bind(prims)?;
+    let cfg = execution.cfg;
+    crate::checkpoint::metadata::seed_conservation_ledger(cfg);
+    match execution.driver {
+        Worker::Coupled { layout, patches } => {
+            return super::coupled::run(cfg, launch, &fault, prims, owned, bufs, &layout, &patches);
+        }
+        Worker::Refined => return run_refined_worker_process(cfg, prims, bufs, launch, fault, drained),
+        Worker::Flat => {}
     }
     if cfg.population_restored {
         tracers::report_tracer_seed(launch, "checkpoint", 0, 0, 0, 0, 0);
@@ -139,8 +139,8 @@ pub(crate) fn run_worker_process(
             let cells = root_shape::<$d>(cfg, owned.is_none().then_some(prims.len()))?;
             let build_clock = std::time::Instant::now();
             let layout = FlatLayout::new(cfg, launch, cells)?;
-            let single = (field_precision_of(cfg)? == FieldPrecision::Single) ^ fault.other_precision;
-            let worker = FlatWorker { cfg, launch, fault, drained, build_clock, layout, prims, owned, agreed, bufs };
+            let single = (cfg.field_precision == FieldPrecision::Single) ^ fault.other_precision;
+            let worker = FlatWorker { velocities: execution.velocities, cfg, launch, fault, drained, build_clock, layout, prims, owned, agreed, bufs };
             if single {
                 single::dispatch!(worker, $d)
             } else {

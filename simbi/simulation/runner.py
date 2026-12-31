@@ -842,33 +842,27 @@ def _resolve_restart(problem: SimbiProblem) -> SimbiProblem:
 
 def validate_problem(problem: SimbiProblem, compute_mode: str = "cpu") -> None:
     """validate a complete run without allocating its grid or writing output."""
-    if getattr(problem, "checkpoint_file", None) and problem.regime == Regime.RMHD:
-        problem = _resolve_restart(problem)
+    problem = _resolve_restart(problem)
     errors = _validate_generator(problem)
     if errors:
         raise ValueError(f"generator validation failed: {errors}")
 
     exec_dict = to_execution_dict(problem)
     prim_iterator, bfield_iterators = _get_iterators(problem)
-    checked = _check_first_tuple(problem, prim_iterator)
-    row_layout: dict[str, int] = {}
+    # the checked iterator replays the row already read from the problem.
+    first_row = next(_check_first_tuple(problem, prim_iterator))
     if exec_dict.get("perturbation_expressions"):
-        # the checked iterator replays the row the check read: its first value comes
-        # from memory, and the serialized payload is the one the backend will receive
-        first_row = next(checked)
         _validate_perturbation_against_row(exec_dict, first_row)
-        if not exec_dict.get("checkpoint_file"):
-            # a fresh start lays the perturbation on the layout its rows store; the
-            # backend reads that layout, and its refusals, from the width of a row
-            row_layout["first_row_width"] = len(first_row)
     for name, iterator in zip(("Bx", "By", "Bz"), bfield_iterators):
         _check_first_scalar(type(problem).__name__, name, iterator)
+    # the backend consumes the same first values a full seed would carry.
+    samples = {}
     chi_field = problem.passive_scalar()
     if chi_field is not None:
-        _check_first_scalar(type(problem).__name__, "passive scalar", chi_field)
+        samples["chi_field"] = (_check_first_scalar(type(problem).__name__, "passive scalar", chi_field),)
     cohort_field = problem.tracer_cohort()
     if cohort_field is not None:
-        _check_first_scalar(type(problem).__name__, "tracer cohort", cohort_field)
+        samples["cohort_field"] = (_check_first_scalar(type(problem).__name__, "tracer cohort", cohort_field),)
 
     backend = _load_backend(compute_mode)
     if backend is None:
@@ -876,7 +870,7 @@ def validate_problem(problem: SimbiProblem, compute_mode: str = "cpu") -> None:
             f"{compute_mode} backend is required for production Rust validation"
         )
     _require_backend_features(problem, backend)
-    backend.validate_simulation(sim_info=exec_dict, **row_layout)
+    backend.validate_simulation(sim_info=exec_dict, first_row_width=len(first_row), **samples)
     # the registered binned reductions, reported alongside the validation because every number in
     # them is fixed at registration and each one decides a cost paid for the whole job. the report is
     # a courtesy: the backend has already returned its verdict, so a malformed payload surfaces here
@@ -890,8 +884,8 @@ def validate_problem(problem: SimbiProblem, compute_mode: str = "cpu") -> None:
     print(f"{type(problem).__name__}: validation passed")
 
 
-def _check_first_scalar(problem_name: str, field_name: str, iterator: Any) -> float:
-    """peek one scalar generator value and require it to be numeric and finite."""
+def _check_first_scalar(problem_name: str, field_name: str, iterator: Any) -> Any:
+    """check one finite sample and preserve its type for the backend."""
     import math
 
     try:
@@ -910,7 +904,7 @@ def _check_first_scalar(problem_name: str, field_name: str, iterator: Any) -> fl
         raise ValueError(
             f"{problem_name}.{field_name}: first value must be finite, got {value}"
         )
-    return value
+    return raw
 
 
 def run(

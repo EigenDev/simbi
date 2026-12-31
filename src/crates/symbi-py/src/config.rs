@@ -126,9 +126,8 @@ pub(super) struct Config {
     pub(super) checkpoint_interval: f64,
     pub(super) data_dir: String,
     pub(super) restart_path: Option<String>,
-    /// the field precision the run asks for; `None` where the configuration leaves it unsaid,
-    /// which a fresh run reads as double precision and a resumed run as its checkpoint's
-    pub(super) field_precision: Option<FieldPrecision>,
+    /// the resolved storage precision, inherited from the checkpoint on a resume.
+    pub(super) field_precision: FieldPrecision,
     // natural time unit for checkpoint names + display: reported time is
     // `time / time_unit`, labeled `time_unit_label` ("t" = code units).
     pub(super) time_unit: f64,

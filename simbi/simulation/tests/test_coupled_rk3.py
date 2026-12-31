@@ -149,6 +149,57 @@ def test_incompatible_requests_stop_before_output(tmp_path, change):
 
 
 @pytest.mark.simulation
+@pytest.mark.parametrize("field", ["passive_scalar", "tracer_cohort"])
+def test_predictor_checks_the_sampled_seed_before_building_a_grid(tmp_path, monkeypatch, field):
+    pulls = []
+
+    def samples(problem):
+        for ii in range(np.prod(problem.resolution)):
+            pulls.append(ii)
+            yield 0
+
+    monkeypatch.setattr(PeriodicFlow, field, samples)
+    problem = _line(tmp_path / "out")
+    reason = "coupled_rk3 requires a run without dye or tracer populations"
+    with pytest.raises(RuntimeError, match=reason) as launched:
+        runner.run(problem, compute_mode=BACKEND, max_steps=1)
+    assert len(pulls) == 16 * 16
+    assert not list(tmp_path.rglob("*.h5"))
+    pulls.clear()
+    with pytest.raises(ValueError, match=reason) as checked:
+        runner.validate_problem(problem, compute_mode=BACKEND)
+    assert checked.value.args == launched.value.args
+    assert pulls == [0]
+    assert not list(tmp_path.rglob("*.h5"))
+
+
+@pytest.mark.simulation
+@pytest.mark.parametrize("patch", [
+    [2 / 16, 12 / 16, 4 / 16, 12 / 16],
+    [4 / 16, 12 / 16, 4 / 16, 14 / 16],
+])
+def test_the_resident_predictor_checks_parent_clearance_before_allocation(tmp_path, patch):
+    problem = _line(tmp_path / "out", **(PATCH | {"refinement_regions": [patch]}))
+    with pytest.raises(ValueError, match="three parent cells of clearance") as validated:
+        runner.validate_problem(problem, compute_mode=BACKEND)
+    assert not (tmp_path / "out").exists()
+    with pytest.raises(ValueError) as ran:
+        runner.run(problem, compute_mode=BACKEND, max_steps=1)
+    assert str(validated.value) == str(ran.value)
+    assert not list(tmp_path.rglob("*.h5"))
+
+
+@pytest.mark.simulation
+def test_exactly_three_parent_cells_supply_the_resident_patch(tmp_path):
+    patch = [[3 / 16, 13 / 16, 3 / 16, 13 / 16]]
+    path = _run(tmp_path, cap=1, **(PATCH | {"refinement_regions": patch}))
+    with h5py.File(path) as step:
+        assert step["metadata"].attrs["coupled_predicted"] == 1
+        assert step["level_1"].attrs["iteration"] == 2
+        assert step["level_1"].attrs["time"] == step["level_0"].attrs["time"] == STEP
+
+
+@pytest.mark.simulation
 def test_a_missing_predictor_residual_stops_the_restart(tmp_path):
     first = _run(tmp_path / "first", cap=1)
     with h5py.File(first, "r+") as handle:
