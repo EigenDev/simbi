@@ -125,6 +125,9 @@ pub(crate) fn run_worker_process(
     validate_tiled_march(cfg)?;
     validate_launch_scope(cfg, launch.workers)?;
     let fault = LaunchFault::from_env(launch.worker)?;
+    if cfg.coupled_rk3 {
+        return super::coupled::run(cfg, launch, &fault, prims, owned, bufs);
+    }
     if cfg.refinement_enabled {
         return run_refined_worker_process(cfg, prims, bufs, launch, fault, drained);
     }

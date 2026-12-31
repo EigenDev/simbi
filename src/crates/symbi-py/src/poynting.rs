@@ -94,9 +94,6 @@ pub(super) fn validate_predictor(cfg: &Config) -> Result<(), String> {
     {
         return requires("a periodic square of at least four cells per side");
     }
-    if cfg.n_gpus > 1 || cfg.decompose.iter().any(|cuts| !cuts.is_empty()) {
-        return requires("one resident grid or hierarchy through Python");
-    }
     if !cfg.poynting_energy_flux || cfg.wb_reconstruction || cfg.azimuthal_shear.is_some()
         || cfg.excision_radius > 0.0 || !cfg.gradient_bcs.is_empty()
     {

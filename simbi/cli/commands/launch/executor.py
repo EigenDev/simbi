@@ -112,7 +112,10 @@ def launch_config(args: Namespace, argv: Optional[Sequence[str]] = None) -> None
         raise ConfigError("a layout is required.  usage: simbi launch <config> --layout <layout.toml>")
     try:
         layout = Layout.from_file(args.layout, problem.resolution)
-        layout.require_admitted_assignment(gpu=args.compute_mode == "gpu", refined=bool(getattr(problem, "refinement_enabled", False)))
+        if not getattr(problem, "coupled_rk3", False):
+            layout.require_admitted_assignment(
+                gpu=args.compute_mode == "gpu", refined=bool(getattr(problem, "refinement_enabled", False))
+            )
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
     explain = os.environ.get(EXPLAIN_PLAN) == "1"

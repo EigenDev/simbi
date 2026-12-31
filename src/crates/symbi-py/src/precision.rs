@@ -49,8 +49,10 @@ pub(super) fn single_precision_refusal(cfg: &Config) -> Option<String> {
     };
     if cfg!(feature = "gpu") {
         let opted = std::env::var(SINGLE_PRECISION_DEVICE_SWITCH).is_ok_and(|v| v == "1");
+        // each launched predictor process sees one device for all of its tiles.
+        let devices = if cfg.coupled_rk3 { 1 } else { cfg.n_gpus };
         if let Some(refusal) =
-            device_precision_refusal(&cfg.regime, cfg.dims, &cfg.spacetime, cfg.n_gpus, opted)
+            device_precision_refusal(&cfg.regime, cfg.dims, &cfg.spacetime, devices, opted)
         {
             return Some(refusal);
         }

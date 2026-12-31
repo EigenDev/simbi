@@ -8,6 +8,7 @@
 // =============================================================================
 
 pub(super) mod build;
+mod coupled;
 mod grid_session;
 mod placement;
 mod records;

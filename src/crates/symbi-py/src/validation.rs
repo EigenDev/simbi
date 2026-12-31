@@ -85,6 +85,9 @@ mod alpha_key_tests {
 }
 
 pub(super) fn validate_config_preflight(cfg: &Config) -> Result<(), String> {
+    if cfg.coupled_rk3 && (cfg.n_gpus > 1 || cfg.decompose.iter().any(|cuts| !cuts.is_empty())) {
+        return Err("coupled_rk3 uses simbi launch for distributed grids and multiple GPUs".into());
+    }
     validate_gpu_request(cfg.n_gpus)?;
     validate_config_checks(cfg)
 }
