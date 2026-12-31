@@ -212,6 +212,36 @@ fn verify_march<S: ExecutionSpace, Mem: MemorySpace, Sc: Scalar + OrderedNumeric
             }
         );
         let rows = values(actual.state());
+        // transfer the published bank to a fresh slot and march from the
+        // checkpoint words. the native CPU state is the independent layout.
+        let Single::Device(work) = &mut actual.work else {
+            panic!("device plan required")
+        };
+        let residual = work.carry::<Sc>();
+        if wind || ii == 6 {
+            assert!(residual.iter().all(|x| x.to_f64() == 0.));
+        } else {
+            assert!(residual.iter().any(|x| x.to_f64() != 0.));
+            if !Mem::IS_DEVICE_ACCESSIBLE {
+                let Single::Host(host) = &expected.work else {
+                    panic!("host reference required")
+                };
+                for (jj, row) in residual.chunks_exact(6).enumerate() {
+                    for kk in 0..6 {
+                        assert_eq!(
+                            row[kk].to_f64().to_bits(),
+                            host.carry[jj][kk].to_f64().to_bits()
+                        );
+                    }
+                }
+            }
+            if ii == 1 {
+                work.slot ^= 1;
+                work.warm = false;
+                work.restore_carry(&residual);
+                assert_eq!(work.carry::<Sc>(), residual);
+            }
+        }
         if !wind {
             assert_ne!(rows, initial);
         }

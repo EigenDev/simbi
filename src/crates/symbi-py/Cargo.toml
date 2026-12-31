@@ -13,7 +13,7 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = []
-gpu = ["symbi/gpu"]
+gpu = ["symbi/gpu", "symbi/coupled-device"]
 cuda = ["gpu", "symbi/cuda"]
 hip = ["gpu", "symbi/hip"]
 

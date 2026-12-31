@@ -19,7 +19,7 @@ import math
 import warnings
 from abc import abstractmethod
 from pathlib import Path
-from typing import Annotated, Any, Callable, ClassVar, Literal, Optional, Sequence, Union
+from typing import Annotated, Any, Callable, ClassVar, Literal, Optional, Sequence, Union, get_origin
 
 import numpy as np
 from numpy.typing import NDArray
@@ -609,6 +609,15 @@ class SimbiProblem(BaseModel):
     solver: Annotated[
         Solver,
         ProblemParam(Solver.HLLE, cli=True, description="numerical solver"),
+    ]
+    coupled_rk3: Annotated[
+        bool,
+        ProblemParam(
+            False,
+            cli=True,
+            description="enable the coupled RK3 predictor on a periodic 2D ideal RMHD square "
+            "(gamma 4/3, HLLE, PLM theta 1.5, contact CT). use timestepping=rk3",
+        ),
     ]
     ct_method: Annotated[
         CtMethod,
@@ -1413,7 +1422,9 @@ class SimbiProblem(BaseModel):
             data["boundary_conditions"], str
         ):
             bc_str = data["boundary_conditions"]
-            if "," in bc_str:
+            # a configuration can narrow the face declaration to a list.
+            field = cls.model_fields["boundary_conditions"]
+            if "," in bc_str or get_origin(field.annotation) is list:
                 data["boundary_conditions"] = [
                     _to_enum(BoundaryCondition, bc.strip(), "boundary_conditions")
                     for bc in bc_str.split(",")

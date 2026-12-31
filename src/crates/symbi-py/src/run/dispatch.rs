@@ -7,6 +7,7 @@
 //  dispatch_and_run(cfg, prims, bfields)
 // =============================================================================
 
+mod coupled;
 mod gas;
 mod isothermal;
 mod magnetic;
@@ -66,7 +67,11 @@ pub(crate) fn dispatch_and_run(
     }
     validate_precision(cfg)?;
     // the run boundary: the compiled scalar variant is selected here, once
-    if field_precision_of(cfg)? == FieldPrecision::Single {
+    let precision = field_precision_of(cfg)?;
+    if cfg.coupled_rk3 {
+        return coupled::run(cfg, prims, bfields, precision);
+    }
+    if precision == FieldPrecision::Single {
         return single_precision_run(cfg, prims, bfields);
     }
     match cfg.regime.as_str() {

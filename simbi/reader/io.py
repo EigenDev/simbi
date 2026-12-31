@@ -906,6 +906,7 @@ def read_metadata(meta_group: h5py.Group) -> Result[Metadata, str]:
                 equilibrium_target=decode_str(attrs.get("equilibrium_target", "")),
                 poynting_energy_flux=bool(attrs.get("poynting_energy_flux", False)),
                 ct_method=decode_str(attrs.get("ct_method", "")),
+                coupled_rk3=bool(attrs.get("coupled_rk3", False)),
                 ppm_flatten_onset=(
                     float(attrs["ppm_flatten_onset"]) if "ppm_flatten_onset" in attrs else None
                 ),

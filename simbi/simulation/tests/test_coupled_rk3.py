@@ -1,0 +1,229 @@
+# =============================================================================
+# test_coupled_rk3.py
+#
+# exercise the periodic predictor through the problem, runner and checkpoint.
+# usage: python -m pytest -m simulation simbi/simulation/tests/test_coupled_rk3.py
+# =============================================================================
+from math import cos, sin, tau
+
+import h5py
+import numpy as np
+import pytest
+
+from simbi.simulation import runner
+from simbi.simulation.tests.parity_harness import BACKEND
+from simbi.types import BoundaryCondition
+from simbi_configs.examples.srmhd.magnetic_blast import MagneticBomb
+
+STEP = 1 / 512
+PATCH = dict(
+    refinement_enabled=True,
+    refinement_max_levels=2,
+    refinement_regions=[[0.25, 0.75, 0.25, 0.75]],
+    refinement_ratios=[2],
+)
+CARRY = "coupled_rk3_carry_v1_0_0"
+
+
+class PeriodicFlow(MagneticBomb):
+    def initial_primitive_state(self):
+        nx, ny = self.resolution
+
+        def gas():
+            for jj in range(ny):
+                for ii in range(nx):
+                    x = tau * (ii + 0.5) / nx
+                    y = tau * (jj + 0.5) / ny
+                    yield (1.0, 0.003 + 0.015 * sin(y), -0.006 + 0.015 * cos(x), 0.0, 1.0)
+
+        def faces(axis):
+            for jj in range(ny + (axis == 1)):
+                for ii in range(nx + (axis == 0)):
+                    x = tau * (ii + 0.5) / nx
+                    y = tau * (jj + 0.5) / ny
+                    yield (0.3 * cos(y), 0.4 * sin(x + 0.3), 0.2 * (1 + 0.3 * sin(x) * cos(y)))[axis]
+
+        return gas, lambda: faces(0), lambda: faces(1), lambda: faces(2)
+
+
+def _line(directory, **changes):
+    settings = dict(
+        data_directory=directory, resolution=(16, 16), bounds=[(0.0, 1.0)] * 2,
+        boundary_conditions=[BoundaryCondition.PERIODIC], timestepping="rk3",
+        max_dt=STEP, end_time=3 * STEP, checkpoint_interval=1.0,
+    )
+    if "checkpoint_file" not in changes:
+        settings["coupled_rk3"] = True
+    return PeriodicFlow(**(settings | changes))
+
+
+def test_request_reaches_the_execution_dictionary(tmp_path):
+    for enabled in [True, False]:
+        problem = _line(tmp_path, coupled_rk3=enabled)
+        assert runner.to_execution_dict(problem)["coupled_rk3"] is enabled
+    assert not MagneticBomb().coupled_rk3
+
+
+def _run(directory, cap=5, **changes):
+    problem = _line(directory, **changes)
+    runner.validate_problem(problem, compute_mode=BACKEND)
+    runner.run(problem, compute_mode=BACKEND, max_steps=cap)
+    (result,) = directory.glob("*final*.h5")
+    return result
+
+
+def _arrays(checkpoint):
+    fields = {}
+
+    def collect(name, dataset):
+        if name.startswith("level_") and isinstance(dataset, h5py.Dataset):
+            fields[name] = dataset[...]
+
+    checkpoint.visititems(collect)
+    return fields
+
+
+@pytest.mark.simulation
+@pytest.mark.parametrize("refined", [False, True])
+@pytest.mark.parametrize("precision", ["f32", "f64"])
+def test_predictor_and_restart_preserve_compensated_fields(tmp_path, precision, refined):
+    settings = dict(field_precision=precision, **(PATCH if refined else {}))
+    uninterrupted = _run(tmp_path / "all", **settings)
+    segment = _run(tmp_path / "first", cap=1, **settings)
+    resumed = _run(tmp_path / "second", checkpoint_file=segment, **settings)
+    with h5py.File(segment) as first, h5py.File(uninterrupted) as full, h5py.File(resumed) as last:
+        assert first["level_0"].attrs["iteration"] == 1
+        for checkpoint, steps in ((full, 3), (last, 2)):
+            meta = checkpoint["metadata"].attrs
+            assert bool(meta["coupled_rk3"]) and bool(meta["poynting_energy_flux"])
+            assert meta["coupled_predicted"] == steps
+            assert meta["coupled_ordinary"] == meta["coupled_corrected"] == 0
+            assert meta["coupled_retries"] == 0
+            for ll in range(1 + refined):
+                level = checkpoint[f"level_{ll}"]
+                assert level.attrs["iteration"] == 3 * (2**ll)
+                assert level.attrs["time"] == 3 * STEP
+                (carry,) = (level[key] for key in level if key.startswith("coupled_rk3_carry_v1_"))
+                assert carry.dtype == np.dtype("float32" if precision == "f32" else "float64")
+                assert carry.shape == (16, 16, 6) and np.any(carry[...])
+                gas = level["partition_0/hydro/primitives"]
+                assert np.all(gas["pre"][...] > 0) and np.any(gas["v3"][...])
+                faces = level["partition_0/hydro/magnetic"]
+                normal_x = faces["B1/data"][...]
+                normal_y = faces["B2/data"][...]
+                assert normal_x.shape == (16, 17) and normal_y.shape == (17, 16)
+                # the transverse seed has zero net magnetic flux per cell.
+                # allow rounding in four face differences over six child steps.
+                net = np.diff(normal_x, axis=1) + np.diff(normal_y, axis=0)
+                scale = max(np.abs(normal_x).max(), np.abs(normal_y).max())
+                assert scale > 0
+                assert np.abs(net).max() <= 64 * np.finfo(normal_x.dtype).eps * scale
+        _assert_same_fields(full, last)
+
+
+def _assert_same_fields(full, last):
+    reference, actual = _arrays(full), _arrays(last)
+    assert reference and reference.keys() == actual.keys()
+    for name, values in reference.items():
+        assert np.all(np.isfinite(values)), name
+        assert actual[name].dtype == values.dtype and actual[name].shape == values.shape
+        assert actual[name].tobytes() == values.tobytes(), name
+
+
+@pytest.mark.simulation
+@pytest.mark.parametrize("change", [
+    dict(timestepping="rk2"), dict(plm_theta=1.2), dict(solver="hlld"),
+    dict(ct_method="uct"), dict(boundary_conditions=[BoundaryCondition.OUTFLOW]),
+    dict(adiabatic_index=1.5), dict(reconstruction="pcm"), dict(decompose=[[8], []]),
+    dict(resolution=(16, 20)),
+])
+def test_incompatible_requests_stop_before_output(tmp_path, change):
+    problem = _line(tmp_path, **change)
+    for call in (
+        lambda p: runner.validate_problem(p, compute_mode=BACKEND),
+        lambda p: runner.run(p, compute_mode=BACKEND, max_steps=5),
+    ):
+        with pytest.raises(ValueError, match="coupled_rk3"):
+            call(problem)
+    assert not list(tmp_path.rglob("*.h5"))
+
+
+@pytest.mark.simulation
+def test_a_missing_predictor_residual_stops_the_restart(tmp_path):
+    first = _run(tmp_path / "first", cap=1)
+    with h5py.File(first, "r+") as handle:
+        del handle["level_0"][CARRY]
+    with pytest.raises((ValueError, RuntimeError), match="RK3 carry"):
+        _run(tmp_path / "second", checkpoint_file=first)
+    assert not list((tmp_path / "second").rglob("*.h5"))
+
+
+@pytest.mark.simulation
+def test_default_rk3_still_uses_ordinary_transport(tmp_path):
+    if BACKEND == "gpu":
+        with pytest.raises(ValueError, match="RK3 requires"):
+            _run(tmp_path / "ordinary", coupled_rk3=False)
+        assert not list(tmp_path.rglob("*.h5"))
+        return
+    ordinary = _run(tmp_path / "ordinary", coupled_rk3=False)
+    coupled = _run(tmp_path / "coupled")
+    with h5py.File(ordinary) as old, h5py.File(coupled) as new:
+        assert not old["metadata"].attrs.get("coupled_rk3", False)
+        assert CARRY not in old["level_0"]
+        key = "level_0/partition_0/hydro/primitives/pre"
+        assert old["level_0"].attrs["time"] == new["level_0"].attrs["time"] == 3 * STEP
+        assert np.any(old[key][...] != new[key][...])
+
+
+@pytest.mark.simulation
+def test_restart_preserves_every_periodic_face_and_the_predictor(tmp_path):
+    from simbi.simulation.problem import ConfigError
+
+    segment = _run(tmp_path / "start", cap=1)
+    conditions = [BoundaryCondition.PERIODIC] * 3 + [BoundaryCondition.OUTFLOW]
+    for key, change in [
+        ("boundary_conditions", conditions),
+        ("coupled_rk3", False),
+    ]:
+        with pytest.raises(ConfigError, match=key):
+            _run(tmp_path / key, checkpoint_file=segment, **{key: change})
+        assert not list((tmp_path / key).rglob("*.h5"))
+
+
+@pytest.mark.simulation
+@pytest.mark.parametrize("damage", ["width", "precision", "nonfinite"])
+def test_corrupt_predictor_history_stops_before_publication(tmp_path, damage):
+    first = _run(tmp_path / "first", cap=1, **PATCH)
+    with h5py.File(first, "r+") as handle:
+        child = handle["level_1"]
+        (key,) = (key for key in child if key.startswith("coupled_rk3_carry_v1_"))
+        carry = child[key][...]
+        assert carry.dtype == np.float64 and np.any(carry)
+        if damage == "width":
+            carry = carry[:, :, :-1]
+        elif damage == "precision":
+            carry = carry.astype("float32")
+        else:
+            carry[-1, -1, -1] = np.nan
+        del child[key]
+        child[key] = carry
+    with pytest.raises((ValueError, RuntimeError), match="RK3 carry"):
+        _run(tmp_path / "second", checkpoint_file=first, **PATCH)
+    assert not list((tmp_path / "second").rglob("*.h5"))
+
+
+@pytest.mark.simulation
+def test_fine_padding_is_published_without_steering_the_march(tmp_path):
+    sparse = _run(tmp_path / "sparse", **PATCH)
+    frequent = _run(tmp_path / "frequent", checkpoint_interval=STEP, **PATCH)
+    clocks = set()
+    for path in frequent.parent.glob("*.h5"):
+        with h5py.File(path) as check:
+            for ll in range(2):
+                level = check[f"level_{ll}"]
+                assert level.attrs["time"] == check["level_0"].attrs["time"]
+                assert level.attrs["iteration"] == (2**ll) * check["level_0"].attrs["iteration"]
+            clocks.add(check["level_0"].attrs["time"])
+    assert clocks == {0.0, STEP, 2 * STEP, 3 * STEP}
+    with h5py.File(sparse) as left, h5py.File(frequent) as right:
+        _assert_same_fields(left, right)

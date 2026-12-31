@@ -24,6 +24,8 @@ use symbi_grid::Field;
 use symbi_ir::emit::Precision;
 use symbi_xpu::{MemoryBlock, MemorySpace, Result};
 
+const CELL_WORDS: usize = 118;
+
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct View {
@@ -166,7 +168,7 @@ impl<Mem: MemorySpace> Plan<Mem> {
             program,
             owner: ordinal(),
             side: s.geom.interior.shape()[0] as u32,
-            cells: MemoryBlock::for_elements::<[Sc; 118]>(area)?,
+            cells: MemoryBlock::for_elements::<[Sc; CELL_WORDS]>(area)?,
             spans: MemoryBlock::for_elements::<[u64; 2]>(6 * area)?,
             pool: MemoryBlock::for_elements::<f64>(area * minimum)?,
             status: MemoryBlock::for_elements::<u64>(2)?,
@@ -281,6 +283,45 @@ impl<Mem: MemorySpace> Plan<Mem> {
             self.side * self.side,
             Pass::Accumulate,
         )
+    }
+
+    // Cell in the forecast ABI ends with two six-component carry banks.
+    // callers synchronize the managed allocation before a checkpoint transfer.
+    fn carry_slot<Sc: Scalar>(&self, ii: usize) -> *mut Sc {
+        const BANK: usize = 6;
+        assert!(Mem::IS_HOST_ACCESSIBLE);
+        let area = self.side as usize * self.side as usize;
+        assert_eq!(self.cells.count::<Sc>(), area * CELL_WORDS);
+        let offset = (ii + 1) * CELL_WORDS - (2 - self.slot as usize) * BANK;
+        assert!(offset + BANK <= self.cells.count::<Sc>());
+        self.cells.raw().cast::<Sc>().wrapping_add(offset)
+    }
+
+    pub(super) fn carry<Sc: Scalar>(&self) -> Vec<Sc> {
+        let mut data = vec![Sc::ZERO; 6 * self.side as usize * self.side as usize];
+        if self.warm {
+            for (ii, row) in data.chunks_exact_mut(6).enumerate() {
+                // the last accepted launch initialized this bank. the destination
+                // belongs to an independent host vector.
+                unsafe {
+                    self.carry_slot::<Sc>(ii)
+                        .copy_to_nonoverlapping(row.as_mut_ptr(), 6)
+                };
+            }
+        }
+        data
+    }
+
+    pub(super) fn restore_carry<Sc: Scalar>(&mut self, data: &[Sc]) {
+        assert_eq!(data.len(), 6 * self.side as usize * self.side as usize);
+        for (ii, row) in data.chunks_exact(6).enumerate() {
+            // the validated checkpoint and new plan own disjoint allocations.
+            unsafe {
+                row.as_ptr()
+                    .copy_to_nonoverlapping(self.carry_slot::<Sc>(ii), 6)
+            };
+        }
+        self.warm = true;
     }
 
     pub(super) fn commit(&mut self) {

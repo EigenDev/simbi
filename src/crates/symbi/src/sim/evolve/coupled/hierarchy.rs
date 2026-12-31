@@ -8,6 +8,7 @@
 //   let mut plan = CoupledHierarchy::new(&mut hierarchy)?;
 //   plan.advance_to(stop)?;
 // =============================================================================
+pub(super) mod output;
 mod worker;
 use symbi_xpu::{CpuSpace, ExecutionSpace, HostMemory, MemorySpace};
 pub use worker::CoupledWorker;
@@ -74,6 +75,46 @@ struct Composite<Sc: BlockScalar, Mem: MemorySpace> {
     predicted: bool,
 }
 
+// every entry point checks the selected fan and material model before
+// it can hand the state to a forecast with fixed reconstruction parameters.
+fn validate_method<Sc: BlockScalar, Mem: MemorySpace>(
+    tree: &Tree<Sc, impl ExecutionSpace, Mem>,
+    ll: usize,
+) -> symbi_xpu::Result<()> {
+    let level = &tree.levels[ll];
+    let s = &level.state;
+    let k = &level.kernels;
+    if s.physics.eos.gamma != Sc::from_f64(EOS.gamma)
+        || !symbi_sim::state::CtGrid::poynting_gamma::<Sc>(k.eos_param.value())
+        || k.solver != Solver::Hlle
+        || k.ct_method != CtMethod::Contact
+        || k.theta != THETA
+    {
+        return Err(refusal(
+            "requires ideal gamma 4/3, PLM theta 1.5, HLLE and contact CT on every level",
+        ));
+    }
+    super::placement(s)?;
+    super::validate_gas(s)?;
+    if k.runtime_source.is_some()
+        || k.resistivity != 0.
+        || k.viscosity != 0.
+        || k.alpha != 0.
+        || k.excision_radius != 0.
+        || level.prim_eq.is_some()
+        || k.dual_energy.is_some()
+        || k.constraints.floor_temperature != 0.
+        || k.constraints.floor_density != 0.
+        || k.constraints.ceiling_magnetization != f64::INFINITY
+        || !s.censuses.is_empty()
+    {
+        return Err(refusal(
+            "requires ideal source-free levels with neutral constraints and empty census lists",
+        ));
+    }
+    Ok(())
+}
+
 fn validate<Sc: BlockScalar, Mem: MemorySpace>(
     tree: &Tree<Sc, impl ExecutionSpace, Mem>,
     schedule: Schedule,
@@ -122,34 +163,7 @@ fn validate<Sc: BlockScalar, Mem: MemorySpace>(
                 "requires synchronized RK3 levels with square Cartesian cells, a periodic root and interior refined boxes",
             ));
         }
-        if s.physics.eos.gamma != Sc::from_f64(EOS.gamma)
-            || !symbi_sim::state::CtGrid::poynting_gamma::<Sc>(k.eos_param.value())
-            || k.solver != Solver::Hlle
-            || k.ct_method != CtMethod::Contact
-            || k.theta != THETA
-        {
-            return Err(refusal(
-                "requires ideal gamma 4/3, PLM theta 1.5, HLLE and contact CT on every level",
-            ));
-        }
-        super::placement(s)?;
-        super::validate_gas(s)?;
-        if k.runtime_source.is_some()
-            || k.resistivity != 0.
-            || k.viscosity != 0.
-            || k.alpha != 0.
-            || k.excision_radius != 0.
-            || level.prim_eq.is_some()
-            || k.dual_energy.is_some()
-            || k.constraints.floor_temperature != 0.
-            || k.constraints.floor_density != 0.
-            || k.constraints.ceiling_magnetization != f64::INFINITY
-            || !s.censuses.is_empty()
-        {
-            return Err(refusal(
-                "requires ideal source-free levels with neutral constraints and empty census lists",
-            ));
-        }
+        validate_method(tree, ll)?;
         if !k.rollback_snapshot_is_complete(s) {
             return Err(refusal("requires full rollback storage on every level"));
         }
@@ -232,11 +246,15 @@ impl<'a, Sc: BlockScalar, S: ExecutionSpace, Mem: MemorySpace> CoupledHierarchy<
             ));
         }
         super::placement(&self.tree.levels[0].state)?;
-        let result = self.advance(stop);
+        let result = self.advance(stop, |_| false);
         symbi_exec::engine::device_sync::<Mem>();
         result
     }
-    fn advance(&mut self, stop: f64) -> symbi_xpu::Result<()> {
+    fn advance(
+        &mut self,
+        stop: f64,
+        mut stop_after: impl FnMut(&Self) -> bool,
+    ) -> symbi_xpu::Result<()> {
         while self.tree.levels[0].state.time < stop {
             let root = &self.tree.levels[0].state;
             let stages = &mut self.stages;
@@ -266,30 +284,33 @@ impl<'a, Sc: BlockScalar, S: ExecutionSpace, Mem: MemorySpace> CoupledHierarchy<
                     dt,
                     self.schedule == Schedule::SubcycledWithFallback,
                 )?;
-                continue;
+            } else {
+                use symbi_sim::step_transaction::IntervalDecision;
+                let report = Tree::try_resident_interval(
+                    std::slice::from_mut(self.tree),
+                    dt,
+                    |tiles, dt, _| {
+                        stages.attempt(&mut tiles[0], dt, true).map(|accepted| {
+                            if accepted {
+                                IntervalDecision::Complete
+                            } else {
+                                IntervalDecision::Reject
+                            }
+                        })
+                    },
+                )?;
+                stages.work[0].counts.retries += u64::from(report.rejected);
+                let accepted = report
+                    .into_result()
+                    .map_err(|halt| refusal(halt.detail()))?;
+                for (level, w) in self.tree.levels.iter_mut().zip(&mut stages.work) {
+                    w.predicted = stages.predicted;
+                    w.commit();
+                    advance_state_clock(&mut level.state, accepted);
+                }
             }
-            use symbi_sim::step_transaction::IntervalDecision;
-            let report = Tree::try_resident_interval(
-                std::slice::from_mut(self.tree),
-                dt,
-                |tiles, dt, _| {
-                    stages.attempt(&mut tiles[0], dt, true).map(|accepted| {
-                        if accepted {
-                            IntervalDecision::Complete
-                        } else {
-                            IntervalDecision::Reject
-                        }
-                    })
-                },
-            )?;
-            stages.work[0].counts.retries += u64::from(report.rejected);
-            let accepted = report
-                .into_result()
-                .map_err(|halt| refusal(halt.detail()))?;
-            for (level, w) in self.tree.levels.iter_mut().zip(&mut stages.work) {
-                w.predicted = stages.predicted;
-                w.commit();
-                advance_state_clock(&mut level.state, accepted);
+            if stop_after(self) {
+                break;
             }
         }
         Ok(())

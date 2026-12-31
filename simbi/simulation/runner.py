@@ -795,6 +795,8 @@ def _require_backend_features(problem: SimbiProblem, backend: ModuleType) -> Non
         required.append("ppm_flatten")
     if getattr(problem, "regime", None) == Regime.RMHD:
         required.append("ct_energy_transport")
+    if getattr(problem, "coupled_rk3", False):
+        required.append("coupled_rk3")
     features = getattr(backend, "FEATURES", [])
     missing = [knob for knob in required if knob not in features]
     if missing:

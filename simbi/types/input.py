@@ -423,6 +423,7 @@ class Metadata:
     # staggered field and on checkpoints written before the attribute existed.
     ct_method: str = ""
     poynting_energy_flux: bool = False
+    coupled_rk3: bool = False
 
     # amr fields
     level_dts: tuple[float, ...] = ()

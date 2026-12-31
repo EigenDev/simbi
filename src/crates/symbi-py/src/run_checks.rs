@@ -22,6 +22,9 @@ use symbi::prelude::BoundaryType;
 /// either reaches the kernels the run dispatches or is refused here by name. the single grid, the
 /// host tiles and the launched workers all call it, so a capability decision lives in one place
 pub(super) fn validate_run(cfg: &Config) -> Result<(), String> {
+    if cfg.coupled_rk3 && (cfg.dyed() || !cfg.cohort_ic.is_empty() || cfg.population_restored) {
+        return Err("coupled_rk3 requires a run without dye or tracer populations".into());
+    }
     admission::validate_porous_body_overlaps(&cfg.bodies)?;
     // the relativistic regimes carry no immersed-body operator: their kernel sets have no body
     // source, feedback or penalization fit for relativistic conserved variables, so a declared

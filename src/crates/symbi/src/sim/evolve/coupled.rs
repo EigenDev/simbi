@@ -35,6 +35,7 @@ use crate::regimes::substrate_rmhd::RmhdSubstrateKernelSet;
 use crate::sim::state::*;
 use geometry::{Pair, Primitive};
 pub use hierarchy::{CoupledHierarchy, CoupledTiles, CoupledWorker};
+pub use hierarchy::output::{CoupledSample, evolve_coupled};
 use symbi_algebra::OrderedNumeric;
 use symbi_carrier::Scalar;
 use symbi_geometry::Cartesian;
@@ -195,7 +196,7 @@ impl<'a, S: ExecutionSpace, Mem: MemorySpace, Sc: Scalar + OrderedNumeric>
             k,
             stop,
             u64::MAX,
-            |_| {},
+            |_, _, _| std::ops::ControlFlow::Continue(()),
             None::<Recording<'_, NoDepletion>>,
             &mut self.work,
         );

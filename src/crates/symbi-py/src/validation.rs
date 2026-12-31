@@ -163,14 +163,18 @@ fn validate_solver(cfg: &Config, spec: &symbi_hydro::RegimeSpec) -> Result<(), S
 pub(super) fn validate_config_checks(cfg: &Config) -> Result<(), String> {
     poynting::check_restart(cfg)?;
     let preflight_spec = regime_spec_for(&cfg.regime)?;
-    cfg.timestepping
-        .validate_for(preflight_spec, symbi_sim::state::CtGrid {
-            dimensions: cfg.dims,
-            flat_cartesian: cfg.coord_system == "cartesian" && cfg.spacetime == "minkowski",
-            device: cfg!(feature = "gpu"),
-            poynting_energy_flux: cfg.poynting_energy_flux,
-        })
-        .map_err(|err| err.to_string())?;
+    let grid = symbi_sim::state::CtGrid {
+        dimensions: cfg.dims,
+        flat_cartesian: cfg.coord_system == "cartesian" && cfg.spacetime == "minkowski",
+        device: cfg!(feature = "gpu"),
+        poynting_energy_flux: cfg.poynting_energy_flux,
+    };
+    if cfg.coupled_rk3 {
+        poynting::validate_predictor(cfg)?;
+        cfg.timestepping.validate_storage::<symbi::prelude::DefaultMemory>(preflight_spec, grid)
+    } else {
+        cfg.timestepping.validate_for(preflight_spec, grid)
+    }.map_err(|err| err.to_string())?;
     validate_solver(cfg, preflight_spec)?;
     // the cartesian constrained-transport curl reads one uniform width per axis; on a mapped axis
     // the staggered field would evolve on the uniform lattice while the gas moves on the mapped one

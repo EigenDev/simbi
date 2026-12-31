@@ -268,6 +268,7 @@ pub(super) fn parse_config(dict: &Bound<'_, PyDict>) -> PyResult<Config> {
         scale_adot: 0.0,
         solver: solver_from_str(&solver_name)?,
         solver_name,
+        coupled_rk3: dict.get_item("coupled_rk3")?.map(|value| value.extract::<bool>()).transpose()?.unwrap_or(false),
         poynting_energy_flux: false,
         ct_method,
         reconstruction_name: enum_str_or(dict, "reconstruction", "plm"),

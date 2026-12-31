@@ -67,7 +67,7 @@ impl Timestepping {
 
     // managed storage for the explicit coupled predictor has a stricter
     // solver and boundary check when the kernel set binds to the state.
-    pub(super) fn validate_storage<Mem: symbi_xpu::MemoryStorage>(
+    pub fn validate_storage<Mem: symbi_xpu::MemoryStorage>(
         self,
         regime: &symbi_hydro::RegimeSpec,
         grid: CtGrid,

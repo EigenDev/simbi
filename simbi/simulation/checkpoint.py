@@ -152,6 +152,7 @@ def metadata_to_config_dict(
 
     # the edge EMF of a magnetized run, recorded on checkpoints new enough to carry it; the
     # file's faces continue under the scheme that evolved them
+    config["coupled_rk3"] = bool(getattr(metadata, "coupled_rk3", False))
     recorded_ct = str(getattr(metadata, "ct_method", "") or "")
     if recorded_ct:
         config["ct_method"] = CtMethod(recorded_ct)
@@ -520,7 +521,15 @@ def merge_with_checkpoint(
                 # an explicit user demand for a different value on an immutable
                 # field cannot be honored — refuse loudly; silently running the
                 # checkpoint's setting under the user's flag would hide the conflict.
-                if field_name in explicit and not _values_agree(user_value, coerced):
+                # the checkpoint stores one condition per face. expand the
+                # run's shorthand with the same rule used to seed the grid.
+                compared = user_value
+                if field_name == "boundary_conditions":
+                    from .runner import _process_boundary_conditions
+
+                    compared = _process_boundary_conditions(user_value, max(len(checkpoint_value) // 2, 1))
+                agrees = _values_agree(compared, coerced)
+                if field_name in explicit and not agrees:
                     from .problem import ConfigError
 
                     raise ConfigError(
@@ -532,7 +541,7 @@ def merge_with_checkpoint(
                 # a sequence the user spells at its own length that names the checkpoint's value (a
                 # grid shape without the trailing unit axes of the three-axis form) keeps the user's
                 # spelling: the problem reads its rank from that length
-                same_value_own_spelling = isinstance(user_value, (list, tuple)) and _values_agree(user_value, coerced)
+                same_value_own_spelling = isinstance(user_value, (list, tuple)) and agrees
                 merged_data[field_name] = user_value if same_value_own_spelling else coerced
             else:
                 # user can override

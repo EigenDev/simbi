@@ -270,6 +270,9 @@ pub(super) fn validate_launch_scope(cfg: &Config, workers: usize) -> Result<(), 
 /// holds before and after the initial state is seeded. both callers apply `validate_run` to the
 /// same configuration first, and that owns the mesh-motion, tracer and dye scope of every driver
 pub(super) fn launch_scope(cfg: &Config, workers: usize) -> Result<Option<String>, String> {
+    if cfg.coupled_rk3 {
+        return Err("coupled_rk3 requires a resident grid or hierarchy through Python".into());
+    }
     let refused = |what: &str| Err(format!("{what} is outside the distributed first release"));
     // single-precision workers hold the grids the single-precision run holds, on a flat spacetime
     // or around a schwarzschild hole

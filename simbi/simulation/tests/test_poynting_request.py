@@ -40,3 +40,21 @@ def test_validation_resolves_the_saved_energy_choice_before_the_backend_check(tm
     monkeypatch.setattr(runner, "_load_backend", lambda mode: old)
     with pytest.raises(RuntimeError, match="ct_energy_transport"):
         runner.validate_problem(problem)
+
+
+def test_an_older_energy_backend_cannot_drop_the_coupled_predictor():
+    old = SimpleNamespace(FEATURES=["ct_energy_transport"])
+    runner._require_backend_features(MagneticBomb(), old)
+    problem = MagneticBomb.from_cli(["--timestepping", "rk3", "--coupled-rk3"])
+    assert runner.to_execution_dict(problem)["coupled_rk3"] is True
+    with pytest.raises(RuntimeError, match="coupled_rk3"):
+        runner._require_backend_features(problem, old)
+
+
+def test_periodic_shorthand_selects_all_faces_on_a_list_typed_plane():
+    problem = MagneticBomb.from_cli([
+        "--coupled-rk3", "--timestepping", "rk3", "--boundary-conditions", "periodic",
+    ])
+    request = runner.to_execution_dict(problem)
+    assert request["coupled_rk3"] is True
+    assert list(request["boundary_conditions"]) == ["periodic"] * 4

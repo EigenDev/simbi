@@ -517,6 +517,7 @@ fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
             "reconstruction",
             "ppm_flatten",
             "ct_energy_transport",
+            "coupled_rk3",
         ],
     )?;
     afterglow::register(m)?;

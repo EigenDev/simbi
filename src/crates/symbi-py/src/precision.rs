@@ -113,7 +113,7 @@ pub(super) fn single_precision_refusal(cfg: &Config) -> Option<String> {
         ));
     }
     if cfg.refinement_enabled
-        && (cfg!(feature = "gpu")
+        && ((cfg!(feature = "gpu") && !cfg.coupled_rk3)
             || !flat
             || !matches!(cfg.dims, 2 | 3)
             || !matches!(cfg.regime.as_str(), "nmhd" | "rmhd")

@@ -436,7 +436,11 @@ impl Layout {
     }
 }
 
-fn primitives<Sc: BlockScalar, Mem: MemorySpace>(s: &Store<Mem, Sc>) -> [&Field<Sc, 2, Mem>; 8] {
+pub(super) fn stencil(cells: &Domain<2>) -> Domain<2> {
+    cells.extend(0, -2, 2).extend(1, -2, 2)
+}
+
+pub(super) fn primitives<Sc: BlockScalar, Mem: MemorySpace>(s: &Store<Mem, Sc>) -> [&Field<Sc, 2, Mem>; 8] {
     let p = &s.fields.prim;
     let m = s.fields.mhd.as_ref().unwrap();
     [
@@ -559,7 +563,7 @@ impl<Sc: BlockScalar, Mem: MemorySpace> Buffer<Sc, Mem> {
         for &ii in &map.active {
             let s = &tiles[ii].levels[map.level].state;
             let cells = &s.geom.interior;
-            let padded = cells.extend(0, -2, 2).extend(1, -2, 2);
+            let padded = stencil(cells);
             let dst = primitives(s);
             for slab in cf_ghost_slabs(&padded, cells, &boundaries) {
                 for c in slab.iter() {

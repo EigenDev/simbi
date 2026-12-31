@@ -238,7 +238,7 @@ macro_rules! install_refined_closure {
 /// are seeded from the coarse level (conservative prolongation at reconstruction
 /// order + 1). `$make` rebuilds a fine level's kernel-set. the unified `run_loop`
 /// drives either uniformly.
-macro_rules! into_hierarchy {
+macro_rules! seeded_grid {
     ($sim:expr, $kernels:expr, $cfg:expr, $d:literal, $make:expr) => {{
         let mut sim = $sim;
         // the clock, the user dt clamp and the mesh motion, seeded on the coarse state before it
@@ -247,9 +247,21 @@ macro_rules! into_hierarchy {
         if $cfg.refinement_enabled {
             let regions = layout::refinement_regions_nd::<$d>(&$cfg.refinement_regions)?;
             let prolong = layout::prolong_order_for(&$cfg.reconstruction_name);
-            let mut h = Hierarchy::with_refinement(sim, $kernels, &regions, prolong, $make)
+            let h = Hierarchy::with_refinement(sim, $kernels, &regions, prolong, $make)
                 .map_err(|e| format!("refinement build: {e:?}"))?;
             h.seed_fine_from_coarse().map_err(|e| format!("fine-level seed: {e:?}"))?;
+            h
+        } else {
+            Hierarchy::single(sim, $kernels)
+        }
+    }};
+}
+
+/// attach each mass tracer to its leaf on a refined hierarchy.
+macro_rules! into_hierarchy {
+    ($sim:expr, $kernels:expr, $cfg:expr, $d:literal, $make:expr) => {{
+        let mut h = assembly::seeded_grid!($sim, $kernels, $cfg, $d, $make);
+        if $cfg.refinement_enabled {
             if $cfg.n_tracers > 0 {
                 h.attach_mass_tracers($cfg.n_tracers);
                 if let Some(order) = tracers::configured_ito_order($cfg)? {
@@ -258,10 +270,8 @@ macro_rules! into_hierarchy {
                     }
                 }
             }
-            h
-        } else {
-            Hierarchy::single(sim, $kernels)
         }
+        h
     }};
 }
 
@@ -419,7 +429,13 @@ macro_rules! magnetized_state {
     // `$owned` holds the rows and the magnetic points a worker evaluated for its own tiles, the
     // tile's under the whole-grid tile number `$flat`; without it the tile reads its part of
     // the whole grid's rows and buffers
-    ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty, $sc:ty, $whole:expr, $tile:expr, $owned:expr, $flat:expr) => {{
+    ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty, $sc:ty, $whole:expr, $tile:expr, $owned:expr, $flat:expr) => {
+        assembly::magnetized_state!(
+            $cfg, $prims, $bufs, $regime, $regime_ty, $d, $geom, $geom_ty, $sc, $whole, $tile, $owned, $flat,
+            EosSelect<$sc>, kernels::host_eos_in::<$sc>($cfg)
+        )
+    };
+    ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty, $sc:ty, $whole:expr, $tile:expr, $owned:expr, $flat:expr, $eos_ty:ty, $eos:expr) => {{
         let cfg: &Config = $cfg;
         let prims: &[Vec<f64>] = $prims;
         let bufs: &[Vec<f64>] = $bufs;
@@ -427,7 +443,7 @@ macro_rules! magnetized_state {
         let flat: usize = $flat;
         let whole: &symbi_sim::placement::WholeGrid<$d> = $whole;
         let tile: &symbi_sim::placement::PlacedTile<$d> = $tile;
-        type State = symbi::sim::state::SimStateGeneric<$regime_ty, $d, 3, $geom_ty, EosSelect<$sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, $sc>;
+        type State = symbi::sim::state::SimStateGeneric<$regime_ty, $d, 3, $geom_ty, $eos_ty, symbi::symbi_xpu::DefaultSpace, DefaultMemory, $sc>;
         let n: [usize; $d] = whole.cells;
         let total: usize = n.iter().product();
         if owned.is_none() && prims.len() != total {
@@ -448,7 +464,7 @@ macro_rules! magnetized_state {
         // share carries one global index, so both hold one value
         let magnetic = tile_magnetic::<$d>(owned, bufs, flat, n, m, tile_lo);
         let tile_faces: Vec<Vec<$sc>> = magnetic[0..$d].iter().map(|face| face.iter().map(|&value| value as $sc).collect()).collect();
-        State::build($regime, kernels::host_eos_in::<$sc>(cfg), $geom)
+        State::build($regime, $eos, $geom)
             .placed(whole, tile)
             .ghosts(kernels::ghost_width(cfg))
             .cfl(cfg.cfl)
@@ -615,5 +631,5 @@ macro_rules! isothermal_plane_tile {
 pub(super) use {
     attach_bodies_and_fragments, attach_bodies_and_shapes, declared_equilibrium, gas_tile,
     install_refined_closure, into_hierarchy, isothermal_plane_tile, lay_perturbation, lin_index,
-    magnetized_state, seed_local_cs2, seed_mhd_local_cs2, tiled_equilibrium, with_tile_dye,
+    magnetized_state, seeded_grid, seed_local_cs2, seed_mhd_local_cs2, tiled_equilibrium, with_tile_dye,
 };

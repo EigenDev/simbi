@@ -13,7 +13,7 @@
 // =============================================================================
 
 mod coupled;
-pub use coupled::{CoupledHierarchy, CoupledRk3, CoupledTiles, CoupledWorker, PredictionCounts};
+pub use coupled::{CoupledHierarchy, CoupledRk3, CoupledSample, CoupledTiles, CoupledWorker, PredictionCounts, evolve_coupled};
 
 mod attempt;
 use symbi_algebra::OrderedNumeric;
@@ -207,7 +207,7 @@ pub fn evolve_with_callback<R, const D: usize, const DOF: usize, M, E, S, Mem, S
     kernels: &impl KernelSet<D, DOF, Mem, Sc>,
     t_final: f64,
     interval: u64,
-    callback: impl FnMut(&SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>),
+    mut callback: impl FnMut(&SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>),
 ) -> symbi_xpu::Result<()>
 where
     Sc: Scalar + OrderedNumeric,
@@ -218,7 +218,10 @@ where
     Mem: MemoryStorage + Sync,
 {
     march(
-        sim, kernels, t_final, interval, callback,
+        sim, kernels, t_final, interval, |sim, _, _| {
+            callback(sim);
+            std::ops::ControlFlow::Continue(())
+        },
         None::<Recording<'_, NoDepletion>>, &mut Ordinary,
     )
 }
@@ -275,17 +278,17 @@ where
     }
     let _guards = symbi_sim::guard_ledger::open_scope();
     let recording = Recording { record, drains, policy, taken: 0, freezes: StageFreezes::default() };
-    march(sim, kernels, t_final, u64::MAX, |_| {}, Some(recording), &mut Ordinary)
+    march(sim, kernels, t_final, u64::MAX, |_, _, _| std::ops::ControlFlow::Continue(()), Some(recording), &mut Ordinary)
 }
 
-fn march<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc, P, K>(
+fn march<R, const D: usize, const DOF: usize, M, E, S, Mem, Sc, P, K, T>(
     sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>,
     kernels: &K,
     t_final: f64,
     interval: u64,
-    mut callback: impl FnMut(&SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>),
+    mut callback: impl FnMut(&SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>, &T, Publication) -> std::ops::ControlFlow<()>,
     mut recording: Option<Recording<'_, P>>,
-    stage: &mut impl Stages<D, DOF, Mem, K, Sc>,
+    stage: &mut T,
 ) -> symbi_xpu::Result<()>
 where
     Sc: Scalar + OrderedNumeric,
@@ -296,6 +299,7 @@ where
     Mem: MemoryStorage + Sync,
     P: DepletionSource<D, DOF, Mem, Sc>,
     K: KernelSet<D, DOF, Mem, Sc>,
+    T: Stages<D, DOF, Mem, K, Sc>,
 {
     kernels.prepare_standalone(sim)?;
     // mesh motion is supported for single-grid hydro: homologous expansion on any geometry
@@ -398,7 +402,10 @@ where
     // the projection ledger opens its scope on the backend's tile driver, not
     // this standalone single-grid driver; a run here books no ledger evidence.
     let limiting = matches!(recording.as_ref().map(|r| r.policy), Some(DepletionPolicy::Limit { .. }));
-    let advance = |sim: &mut SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>, remaining: f64| {
+    // the observer sees the committed integrator state at the same clock as
+    // the fields, including the compensation used by the next corrector.
+    let advance = |state: &mut (&mut SimStateGeneric<R, D, DOF, M, E, S, Mem, Sc>, &mut T), remaining: f64| {
+        let (sim, stage) = (&mut *state.0, &mut *state.1);
         // a recording march states the cfl limits with their labels and folds them as `cfl` does,
         // and evaluates the stage condition of each depleted reservoir beside them
         let (cfl, selected, limits) = match recording.as_ref() {
@@ -605,12 +612,12 @@ where
 
         Ok(())
     };
-    march_local(sim, t_final, interval, |sim| (sim.time, sim.iteration), advance, |sim, event| {
-        if event != Publication::Halt {
-            crate::regimes::substrate_gpu::device_sync::<Mem>();
-            callback(sim);
+    march_local(&mut (sim, stage), t_final, interval, |state| (state.0.time, state.0.iteration), advance, |state, event| {
+        if event == Publication::Halt {
+            return std::ops::ControlFlow::Continue(());
         }
-        std::ops::ControlFlow::Continue(())
+        crate::regimes::substrate_gpu::device_sync::<Mem>();
+        callback(state.0, state.1, event)
     })
 }
 
