@@ -45,7 +45,7 @@ use diagnostics::{
     NativeCellCount, NativeGuardDiagnostics, NativeProjectionDiagnostics, NativeRunDiagnostics,
 };
 use initial_data::{
-    check_whole_grid_dye, drain_bfields, drain_cohort, drain_dye, drain_prims, magnetic_components,
+    drain_bfields, drain_cohort, drain_dye, PrimitiveRows, magnetic_components,
     seat_whole_pole_rows, seed_tile_dye,
 };
 use launch::launch_worker;
@@ -295,28 +295,19 @@ fn run_simulation(
     // a resumed run whose checkpoint restores every field reads the iterator's first row, for
     // the row contract; it stands in every cell until the checkpoint is read
     let (prims, rows_read) = if restart::resume_reads_one_row(cfg, stored.is_some()) {
-        let row: Vec<f64> = match prim_gen.try_iter()?.next() {
-            Some(row) => row?.extract()?,
-            None => {
-                return Err(PyValueError::new_err(
-                    "the config's initial state iterator yields no row",
-                ));
-            }
-        };
-        let cells: usize = cfg.n_cells[..cfg.dims.min(3)].iter().product();
-        (vec![row; cells], 1)
+        (PrimitiveRows::resume(cfg, prim_gen)?, 1)
     } else {
-        let prims = drain_prims(prim_gen)?;
-        let rows = prims.len();
+        let prims = PrimitiveRows::read(cfg, prim_gen)?;
+        let rows = prims.values().len();
         (prims, rows)
     };
     if cfg.excision_radius > 0.0 {
         (cfg.excision_rho_scale, cfg.excision_pre_scale) = match stored {
             Some(scales) => scales,
-            None => initial_excision_scales(&prims).map_err(PyValueError::new_err)?,
+            None => initial_excision_scales(prims.values()).map_err(PyValueError::new_err)?,
         };
     }
-    let mut bfields = drain_bfields(staggered_bfields)?;
+    let mut bfields = drain_bfields(cfg, staggered_bfields)?;
     seat_whole_pole_rows(cfg, &mut bfields);
 
     // the solve is pure rust with no python access — release the gil so rayon
@@ -327,7 +318,7 @@ fn run_simulation(
                 let execution = plan.bind(&prims)?;
                 metadata::seed_conservation_ledger(execution.cfg);
                 explain_run_plan(execution.cfg, rows_read);
-                run::dispatch_and_run(execution, &prims, &bfields)
+                run::dispatch_and_run(execution, &bfields)
             })
         })
         .map_err(PyRuntimeError::new_err)?;
@@ -340,10 +331,10 @@ fn read_seed_fields(
     chi_field: Option<&Bound<'_, PyAny>>,
     cohort_field: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<()> {
-    cfg.chi_ic = drain_dye(chi_field)?;
+    cfg.chi_ic = drain_dye(cfg, chi_field)?;
     cfg.population_restored = restart::checkpoint_holds_population(cfg);
     if !cfg.population_restored {
-        cfg.cohort_ic = drain_cohort(cohort_field)?;
+        cfg.cohort_ic = drain_cohort(cfg, cohort_field)?;
     }
     Ok(())
 }
@@ -360,10 +351,11 @@ fn validate_simulation(
 ) -> PyResult<()> {
     let mut cfg = parse_config(sim_info)?;
     let mut plan = Plan::local(&mut cfg).map_err(|err| PyValueError::new_err(err.message()))?;
-    read_seed_fields(plan.seed_config(), chi_field, cohort_field)?;
+    let cfg = plan.seed_config();
+    read_seed_fields(cfg, chi_field, cohort_field)?;
     match first_row_width {
-        Some(width) => plan.check_sample(width).map(|_| ()),
-        None => plan.check_seed(),
+        Some(width) => run::plan::check_sample(cfg, width).map(|_| ()),
+        None => run::plan::check_seed(cfg),
     }
     .map_err(PyValueError::new_err)
 }

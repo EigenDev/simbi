@@ -445,19 +445,6 @@ macro_rules! magnetized_state {
         let tile: &symbi_sim::placement::PlacedTile<$d> = $tile;
         type State = symbi::sim::state::SimStateGeneric<$regime_ty, $d, 3, $geom_ty, $eos_ty, symbi::symbi_xpu::DefaultSpace, DefaultMemory, $sc>;
         let n: [usize; $d] = whole.cells;
-        let total: usize = n.iter().product();
-        if owned.is_none() && prims.len() != total {
-            return Err(format!(
-                "prim_gen yielded {} cells, expected {total}",
-                prims.len()
-            ));
-        }
-        if owned.is_none() && bufs.len() < 3 {
-            return Err(format!(
-                "mhd needs 3 staggered b-field generators, got {}",
-                bufs.len()
-            ));
-        }
         let (tile_lo, m) = (tile.offset, tile.cells);
         // the tile's own magnetic points, double precision as the config states them, and its
         // faces in the run's precision: each value narrows once, here, and a face two tiles
@@ -521,10 +508,6 @@ macro_rules! gas_tile {
         let tile: &symbi_sim::placement::PlacedTile<$d> = $tile;
         type State = symbi::sim::state::SimStateGeneric<$regime, $d, $d, $geom_ty, EosSelect<$sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, $sc>;
         let n: [usize; $d] = whole.cells;
-        let total: usize = n.iter().product();
-        if owned.is_none() && prims.len() != total {
-            return Err(format!("prim_gen yielded {} cells, expected {total}", prims.len()));
-        }
         let width = match owned {
             Some(held) => held.row::<$d>(flat, &[0; $d]).len(),
             None => prims.first().map_or(0, |row| row.len()),
@@ -547,7 +530,6 @@ macro_rules! gas_tile {
             })
             .build();
         // the dye of a dyed run, each cell's concentration read at its global index
-        $crate::check_whole_grid_dye(&cfg.chi_ic, total)?;
         let sim = assembly::with_tile_dye!(sim, cfg, tile_lo, n, flat);
         let settings = kernels::KernelSettings::of(cfg, <$regime as Regime<$sc, $d>>::SPEC);
         let kernels = kernels::gas_kernels(sim.substrate(), &settings, kernels::LevelRole::Root)?;
@@ -575,10 +557,6 @@ macro_rules! isothermal_plane_tile {
         let tile: &symbi_sim::placement::PlacedTile<2> = $tile;
         type State = symbi::sim::state::SimStateGeneric<IsoNewtonian, 2, 2, $geom_ty, Isothermal<$sc>, symbi::symbi_xpu::DefaultSpace, DefaultMemory, $sc>;
         let n: [usize; 2] = whole.cells;
-        let total: usize = n.iter().product();
-        if owned.is_none() && prims.len() != total {
-            return Err(format!("prim_gen yielded {} cells, expected {total}", prims.len()));
-        }
         let width = match owned {
             Some(held) => held.row::<2>(flat, &[0; 2]).len(),
             None => prims.first().map_or(0, |row| row.len()),

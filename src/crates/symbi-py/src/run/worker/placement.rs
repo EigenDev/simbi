@@ -18,17 +18,6 @@ use std::sync::Arc;
 use crate::config::Config;
 use crate::run::layout;
 
-/// whole-grid generators cover every root cell. held rows carry their own per-tile counts.
-pub(super) fn root_shape<const D: usize>(cfg: &Config, rows: Option<usize>) -> Result<[usize; D], String> {
-    let cells = std::array::from_fn(|axis| cfg.n_cells[axis]);
-    let total: usize = cells.iter().product();
-    if let Some(count) = rows.filter(|&count| count != total) {
-        return Err(format!("prim_gen yielded {count} cells, expected {total}"));
-    }
-    crate::check_whole_grid_dye(&cfg.chi_ic, total)?;
-    Ok(cells)
-}
-
 pub(crate) struct FlatLayout<const D: usize> {
     pub(super) whole: WholeGrid<D>,
     pub(crate) partition: Arc<Partition<D>>,

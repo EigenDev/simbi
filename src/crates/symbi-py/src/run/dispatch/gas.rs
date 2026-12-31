@@ -49,13 +49,6 @@ macro_rules! build_and_run_hydro {
         }
 
         let n: [usize; $d] = std::array::from_fn(|ax| cfg.n_cells[ax]);
-        let total: usize = n.iter().product();
-        if prims.len() != total {
-            return Err(format!(
-                "prim_gen yielded {} cells, expected {total}",
-                prims.len()
-            ));
-        }
         let origin: [f64; $d] = std::array::from_fn(|ax| cfg.x_lo[ax]);
         let spacing: [f64; $d] = std::array::from_fn(|ax| cfg.dx[ax]);
 
@@ -108,8 +101,6 @@ macro_rules! build_and_run_hydro {
             let interior = sim.geom.interior.clone();
             let lo: Vec<isize> = interior.spaces.iter().map(|s| s.lo).collect();
             let ns: Vec<usize> = interior.spaces.iter().map(|s| (s.hi - s.lo) as usize).collect();
-            let n_total: usize = ns.iter().product();
-            check_whole_grid_dye(&cfg.chi_ic, n_total)?;
             {
                 let cons_chi = sim.fields.cons.chi_field().expect("cons chi");
                 let prim_chi = sim.fields.prim.chi_field().expect("prim chi");
@@ -210,14 +201,6 @@ macro_rules! build_and_run_hydro_decomposed {
             );
         }
         let n: [usize; $d] = std::array::from_fn(|ax| cfg.n_cells[ax]);
-        let total: usize = n.iter().product();
-        if prims.len() != total {
-            return Err(format!("prim_gen yielded {} cells, expected {total}", prims.len()));
-        }
-        // the dye IC (when present) spans the whole global grid in the same axis-0-fastest order
-        // as the prims; each tile reads its own sub-box out of it below.
-        check_whole_grid_dye(&cfg.chi_ic, total)?;
-        // choose the tile grid (product == n_gpus), validate even divisibility.
         let partition = cfg.partition::<$d>()?;
         let counts = partition.counts();
         let ntiles: usize = counts.iter().product();

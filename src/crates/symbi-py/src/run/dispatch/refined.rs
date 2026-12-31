@@ -55,12 +55,6 @@ macro_rules! build_and_run_hydro_decomposed_refined {
         // cross-level multi-tile handling, so they are refused.
 
         let n: [usize; $d] = std::array::from_fn(|ax| cfg.n_cells[ax]);
-        let total: usize = n.iter().product();
-        if prims.len() != total {
-            return Err(format!("prim_gen yielded {} cells, expected {total}", prims.len()));
-        }
-        // the dye spans the root grid in the order of the rows; each tile reads its own cells
-        check_whole_grid_dye(&cfg.chi_ic, total)?;
         let partition = cfg.partition::<$d>()?;
         let counts = partition.counts();
         let dx: [f64; $d] = std::array::from_fn(|ax| cfg.dx[ax]);
@@ -336,13 +330,6 @@ macro_rules! build_and_run_magnetized_decomposed_refined {
         type Sim = SimDefaultGeneric<$regime_ty, $d, 3, $geom_ty, $eos_ty>;
 
         let n: [usize; $d] = std::array::from_fn(|ax| cfg.n_cells[ax]);
-        let total: usize = n.iter().product();
-        if prims.len() != total {
-            return Err(format!("prim_gen yielded {} cells, expected {total}", prims.len()));
-        }
-        if bufs.len() < 3 {
-            return Err(format!("mhd needs 3 staggered b-field generators, got {}", bufs.len()));
-        }
         let partition = cfg.partition::<$d>()?;
         let counts = partition.counts();
         let dx: [f64; $d] = std::array::from_fn(|ax| cfg.dx[ax]);

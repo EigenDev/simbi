@@ -31,7 +31,7 @@ use symbi_seed::magnetic::{cell_field, cell_magnetic, face_avg_cell_b, tile_face
 use symbi_seed::rows::{OwnedRows, tile_magnetic};
 
 use super::grid_session::grid_worker_session;
-use super::placement::{FlatLayout, root_shape};
+use super::placement::FlatLayout;
 use super::refined::run_refined_worker_process;
 use super::session::worker_session;
 
@@ -106,7 +106,7 @@ impl<const D: usize> FlatWorker<'_, D> {
 pub(crate) fn run_worker_process(
     plan: Plan<'_, Worker>,
     fault: LaunchFault,
-    prims: &[Vec<f64>],
+    rows: &crate::initial_data::PrimitiveRows,
     owned: Option<&OwnedRows>,
     agreed: Option<&AgreedSeed>,
     bufs: &[Vec<f64>],
@@ -117,11 +117,8 @@ pub(crate) fn run_worker_process(
     // the scope where every worker's tiles keep exact wall sums, and the workers merge them
     symbi_sim::conservation_ledger::declare_absent("a launched run outside the flat tiles that keep exact wall sums; these receipts are booked on one unrefined grid and on its flat tiles");
 
-    // rows held tile by tile are one width: one of them stands as the whole-grid rows for
-    // every reader of a row's shape, and the tiles read their own rows
-    let probe: Vec<Vec<f64>> = owned.map(|held| vec![held.any_row()]).unwrap_or_default();
-    let prims: &[Vec<f64>] = if owned.is_some() { &probe } else { prims };
-    let execution = plan.bind(prims)?;
+    let execution = plan.bind(rows)?;
+    let prims = execution.prims;
     let cfg = execution.cfg;
     crate::checkpoint::metadata::seed_conservation_ledger(cfg);
     let assigned = match execution.driver {
@@ -138,7 +135,6 @@ pub(crate) fn run_worker_process(
     }
     macro_rules! worker_of_dims {
         ($d:tt) => {{
-            root_shape::<$d>(cfg, owned.is_none().then_some(prims.len()))?;
             let build_clock = std::time::Instant::now();
             let layout = FlatLayout::<$d>::new(cfg, assigned)?;
             let single = (cfg.field_precision == FieldPrecision::Single) ^ fault.other_precision;

@@ -8,7 +8,7 @@
 //   coupled::run(cfg, launch, fault, prims, owned, faces)
 // =============================================================================
 
-use super::placement::{FlatLayout, root_shape};
+use super::placement::FlatLayout;
 use super::{DEADLINE, record_line, session_device_binding};
 use crate::checkpoint::{checkpoint_name, checkpoint_writers};
 use crate::config::{Config, FieldPrecision};
@@ -37,7 +37,6 @@ pub(super) fn run(
     layout: &FlatLayout<2>,
     patches: &[[(usize, usize); 2]],
 ) -> Result<(), String> {
-    root_shape::<2>(cfg, owned.is_none().then_some(prims.len()))?;
     let regions = if cfg.refinement_enabled {
         layout::refinement_regions_nd::<2>(&cfg.refinement_regions)?
     } else {

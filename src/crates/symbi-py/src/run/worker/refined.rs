@@ -54,13 +54,12 @@ pub(super) struct RefinedLayout<const D: usize> {
 fn refined_layout<const D: usize>(
     cfg: &Config,
     assigned: Assignment,
-    cells: usize,
 ) -> Result<RefinedLayout<D>, String>
 where
     Root: Select<D>,
 {
-    let n = super::placement::root_shape::<D>(cfg, Some(cells))?;
     let partition = cfg.partition::<D>()?.clone();
+    let n = partition.n_cells();
     let Assignment { placement, me, mine } = assigned;
     let patch = layout::launch_patch::<D>(cfg)?;
     Ok(RefinedLayout { n, partition, placement, me, mine, patch })
@@ -252,7 +251,7 @@ pub(super) fn run_refined_worker_process(
         let build_clock = std::time::Instant::now();
         macro_rules! held_mhd {
             ($regime:ident, $d:literal) => {{
-                let layout = refined_layout::<$d>(cfg, assigned, prims.len())?;
+                let layout = refined_layout::<$d>(cfg, assigned)?;
                 let whole = layout::whole_grid::<$d>(cfg);
                 let mut tiles = Vec::with_capacity(layout.mine.len());
                 for &flat in &layout.mine {
@@ -280,7 +279,7 @@ pub(super) fn run_refined_worker_process(
     macro_rules! refined_worker_of_dims {
         ($d:literal) => {{
     let build_clock = std::time::Instant::now();
-            let layout = refined_layout::<$d>(cfg, assigned, prims.len())?;
+            let layout = refined_layout::<$d>(cfg, assigned)?;
             let n = layout.n;
             let counts = layout.partition.counts();
             // each held tile's place on the whole grid
@@ -359,9 +358,6 @@ pub(super) fn run_refined_worker_process(
             macro_rules! refined_mhd {
                 ($regime:ident, $geom:expr, $geom_ty:ty) => {{
                     type Sim = SimDefaultGeneric<$regime, $d, 3, $geom_ty, EosSelect<f64>>;
-                    if bufs.len() < 3 {
-                        return Err(format!("mhd needs 3 staggered b-field generators, got {}", bufs.len()));
-                    }
                     // the numerics, sources, driven boundaries and gradient walls the single hierarchy
                     // installs, on every level a worker holds; the root alone carries the excision
                     let settings = kernels::KernelSettings::of(cfg, <$regime as Regime<f64, $d>>::SPEC);
@@ -513,9 +509,6 @@ pub(super) fn run_refined_worker_process(
                 }
                 "imhd" => {
                     type Sim = SimDefaultGeneric<IsothermalMhd, $d, 3, Cartesian, Isothermal<f64>>;
-                    if bufs.len() < 3 {
-                        return Err(format!("imhd needs 3 staggered b-field generators, got {}", bufs.len()));
-                    }
                     // the numerics, sources, driven boundaries and gradient walls the single hierarchy
                     // installs, on every level a worker holds; a launched refined run carries no
                     // excision, so its root is built as every other level

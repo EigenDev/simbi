@@ -4,7 +4,7 @@
 // drain Python iterators and place primitive rows, magnetic faces, and passive scalars.
 //
 // usage:
-//   use crate::initial_data::drain_prims;
+//   let rows = PrimitiveRows::read(cfg, prim_gen)?;
 // =============================================================================
 
 use crate::config::Config;
@@ -14,31 +14,8 @@ use symbi_seed::global_lin;
 use symbi_seed::magnetic::staggered_shape;
 use symbi_seed::rows::OwnedRows;
 
-/// the passive-scalar generator as one flat cell-centered buffer in the prim order (None or an
-/// empty generator: an undyed run)
-pub(super) fn drain_dye(chi_field: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<f64>> {
-    let mut vals = Vec::new();
-    if let Some(chi_field) = chi_field.filter(|f| !f.is_none()) {
-        for v in chi_field.try_iter()? {
-            vals.push(v?.extract::<f64>()?);
-        }
-    }
-    Ok(vals)
-}
-
-/// drain a python primitive-generator into a flat per-cell buffer. each yielded
-/// tuple is a hydro primitive row `(rho, v1, .., vD, pre)` of length `2 + D`,
-/// in axis-0-fastest order (x inner) — matching both the python generators and
-/// the checkpoint write convention. kept arity-generic (a `Vec<f64>` per cell)
-/// so one drain serves every dimension.
-pub(super) fn drain_prims(prim_gen: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<f64>>> {
-    let mut buf = Vec::new();
-    for item in prim_gen.try_iter()? {
-        let row: Vec<f64> = item?.extract()?;
-        buf.push(row);
-    }
-    Ok(buf)
-}
+mod generators;
+pub(crate) use generators::{PrimitiveRows, drain_bfields, drain_cohort, drain_dye, first_row};
 
 /// the physical component each of the three magnetic generators of a configuration holds, in
 /// generator order. the generator of grid axis `d` holds the component along that axis on the
@@ -257,22 +234,6 @@ mod seeded_pole_row_tests {
     }
 }
 
-/// drain the `staggered_bfields` list (one face-field generator per axis: bx, by,
-/// bz) into flat per-axis buffers. each generator yields face values in
-/// axis-0-fastest order over its staggered (ni+dx)x(nj+dy)x(nk+dz) extent.
-pub(super) fn drain_bfields(staggered: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<f64>>> {
-    let mut bufs = Vec::new();
-    for axis_gen in staggered.try_iter()? {
-        let axis_gen = axis_gen?;
-        let mut buf = Vec::new();
-        for v in axis_gen.try_iter()? {
-            buf.push(v?.extract::<f64>()?);
-        }
-        bufs.push(buf);
-    }
-    Ok(bufs)
-}
-
 /// the ring of azimuthal faces the seeded pole faces of a spherical run follow from
 #[derive(Clone, Copy)]
 pub(super) struct PoleRing {
@@ -368,7 +329,7 @@ pub(super) fn seat_whole_pole_rows(cfg: &Config, bufs: &mut [Vec<f64>]) {
 }
 
 /// the whole grid's dye holds one concentration for each interior cell of the root grid. every
-/// builder passes its dye through here ahead of its first read of a cell's concentration, so a
+/// run checks its dye before dispatch, so a
 /// generator of another length is refused with both counts. an empty buffer is the dye of an
 /// undyed run, and of a worker that holds the concentrations of its own tiles
 pub(super) fn check_whole_grid_dye(chi_ic: &[f64], root_cells: usize) -> Result<(), String> {
@@ -430,27 +391,4 @@ pub(super) fn seed_tile_dye<
         cons_chi.view_mut().set(c, rho * chi);
         prim_chi.view_mut().set(c, chi);
     }
-}
-
-/// drain the tracer-cohort generator (None = no cohort field): one label per interior cell in
-/// the gas state's traversal order, each in 0..=65534 (65535 marks injected material)
-pub(super) fn drain_cohort(cohort_field: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<u16>> {
-    let Some(cohort_field) = cohort_field.filter(|field| !field.is_none()) else {
-        return Ok(Vec::new());
-    };
-    let mut vals = Vec::new();
-    for value in cohort_field.try_iter()? {
-        let cohort = value?.extract::<i64>()?;
-        vals.push(u16::try_from(cohort).map_err(|_| {
-            PyValueError::new_err(format!(
-                "tracer cohort {cohort} is outside the supported range 0..=65534"
-            ))
-        })?);
-    }
-    if vals.iter().any(|&cohort| cohort == u16::MAX) {
-        return Err(PyValueError::new_err(
-            "tracer cohort 65535 is reserved for injected material",
-        ));
-    }
-    Ok(vals)
 }

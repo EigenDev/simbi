@@ -280,18 +280,6 @@ fn validate_row_layout(cfg: &Config, width: usize) -> Result<usize, String> {
     }
 }
 
-/// every primitive row in the materialized state must have the same width.
-pub(super) fn primitive_width(prims: &[Vec<f64>]) -> Result<usize, String> {
-    let width = prims.first().map_or(0, |row| row.len());
-    if let Some((ii, row)) = prims.iter().enumerate().find(|(_, row)| row.len() != width) {
-        return Err(format!(
-            "primitive row {ii} has {} entries where row 0 has {width}",
-            row.len()
-        ));
-    }
-    Ok(width)
-}
-
 /// resolve the velocity count and check the operators that use it.
 pub(super) fn validate_row(cfg: &Config, width: usize) -> Result<usize, String> {
     let dof = validate_row_layout(cfg, width)?;

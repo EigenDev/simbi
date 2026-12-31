@@ -9,7 +9,7 @@
 // =============================================================================
 
 use super::initial_data::{
-    drain_bfields, drain_cohort, drain_dye, drain_prims, evaluate_owned, pole_ring,
+    drain_bfields, drain_cohort, drain_dye, PrimitiveRows, evaluate_owned, first_row, pole_ring,
     seat_whole_pole_rows,
 };
 use super::run::plan::{Plan, Refusal};
@@ -171,7 +171,7 @@ pub(super) fn launch_worker(
         )
     };
     let early = if magnetized && source(cfg).is_some() {
-        Some(drain_bfields(staggered_bfields)?)
+        Some(drain_bfields(cfg, staggered_bfields)?)
     } else {
         None
     };
@@ -211,7 +211,7 @@ pub(super) fn launch_worker(
             ));
         }
         _ => {
-            cfg.chi_ic = drain_dye(chi_field)?;
+            cfg.chi_ic = drain_dye(cfg, chi_field)?;
             if !cfg.chi_ic.is_empty() {
                 dye_values = Some(("whole-grid-iterator", cfg.chi_ic.len()));
             }
@@ -221,7 +221,7 @@ pub(super) fn launch_worker(
     // of a fresh population stay unread
     cfg.population_restored = restart::checkpoint_holds_population(cfg);
     if !cfg.population_restored {
-        cfg.cohort_ic = drain_cohort(cohort_field)?;
+        cfg.cohort_ic = drain_cohort(cfg, cohort_field)?;
     }
     sample_scale_factor(cfg, a, adot)?;
     let reason = source(cfg);
@@ -310,7 +310,7 @@ pub(super) fn launch_worker(
                 });
             }
             let held = OwnedRows::standing(vec![1.0, 0.0, 0.0, 0.0, 1.0]);
-            (Vec::new(), Some(held), Vec::new())
+            (PrimitiveRows::representative(cfg, held.any_row())?, Some(held), Vec::new())
         }
         (None, Some(cells)) => {
             // a resumed worker asks for the first cell it owns, the row the contract is checked
@@ -336,7 +336,7 @@ pub(super) fn launch_worker(
                     held
                 }
             };
-            (Vec::new(), Some(held), Vec::new())
+            (PrimitiveRows::representative(cfg, held.any_row())?, Some(held), Vec::new())
         }
         // a resumed worker of a config that states its gas as an iterator, where the checkpoint
         // restores every field of its tiles: the iterator's first row stands in every cell
@@ -349,29 +349,22 @@ pub(super) fn launch_worker(
                 reduce_scales,
             ) =>
         {
-            let row: Vec<f64> = match prim_gen.try_iter()?.next() {
-                Some(row) => row?.extract()?,
-                None => {
-                    return Err(PyValueError::new_err(
-                        "the config's initial state iterator yields no row",
-                    ));
-                }
-            };
+            let row = first_row(&mut prim_gen.try_iter()?)?;
             let held = OwnedRows::standing(row);
             report.print(["checkpoint", "checkpoint"], 1, 0, "the checkpoint restores every field of the worker's tiles: the iterator's first row is read for the row contract");
-            (Vec::new(), Some(held), Vec::new())
+            (PrimitiveRows::representative(cfg, held.any_row())?, Some(held), Vec::new())
         }
         _ => {
             let mut bufs = match early {
                 Some(bufs) => bufs,
-                None if magnetized => drain_bfields(staggered_bfields)?,
+                None if magnetized => drain_bfields(cfg, staggered_bfields)?,
                 None => Vec::new(),
             };
             seat_whole_pole_rows(cfg, &mut bufs);
-            let prims = drain_prims(prim_gen)?;
+            let prims = PrimitiveRows::read(cfg, prim_gen)?;
             report.print(
                 ["whole-grid-iterator", "whole-grid-iterator"],
-                prims.len(),
+                prims.values().len(),
                 bufs.iter().map(Vec::len).sum(),
                 reason.unwrap_or("the config supplies a whole-grid iterator"),
             );
@@ -387,7 +380,7 @@ pub(super) fn launch_worker(
             Some(scales) => ("checkpoint", scales),
             None => (
                 "whole-grid-iterator",
-                initial_excision_scales(&prims).map_err(PyValueError::new_err)?,
+                initial_excision_scales(prims.values()).map_err(PyValueError::new_err)?,
             ),
         };
         (cfg.excision_rho_scale, cfg.excision_pre_scale) = scales;
@@ -396,7 +389,7 @@ pub(super) fn launch_worker(
             params.workers,
             source,
             scales,
-            if stored.is_some() { 0 } else { prims.len() },
+            if stored.is_some() { 0 } else { prims.values().len() },
         );
     }
     let drained = drain_clock.elapsed();

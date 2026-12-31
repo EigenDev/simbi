@@ -312,3 +312,34 @@ def test_reduced_worker_checks_the_real_rmhd_row_after_agreement(tmp_path):
         )
     assert observed == [[1.0], "cells"]
     assert not list(tmp_path.rglob("*.h5"))
+
+
+@pytest.mark.simulation
+@pytest.mark.parametrize(("axis", "length"), [(0, 272), (1, 272), (2, 256)])
+@pytest.mark.parametrize("extra", [-1, 1])
+def test_magnetic_generator_shape_is_checked_before_indexing(tmp_path, axis, length, extra):
+    problem = _line(tmp_path / "out")
+    gas, faces = runner._get_iterators(problem)
+    assert problem.resolution == (16, 16)
+    consumed = []
+
+    def incorrect_field():
+        for ii in range(length + extra):
+            consumed.append(ii)
+            yield 0.25
+        if extra > 0:
+            raise AssertionError("read beyond the first excess magnetic value")
+
+    faces[axis] = incorrect_field()
+    with pytest.raises(RuntimeError) as refused:
+        runner._load_backend("cpu").run_simulation(
+            prim_gen=gas,
+            staggered_bfields=faces,
+            sim_info=runner.to_execution_dict(problem),
+            a=lambda t: 1.0,
+            adot=lambda t: 0.0,
+        )
+    assert f"magnetic component {axis}" in str(refused.value)
+    assert f"expected {length}" in str(refused.value)
+    assert len(consumed) == length + extra
+    assert not list(tmp_path.rglob("*.h5"))

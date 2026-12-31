@@ -470,6 +470,66 @@ def test_worker_preflight_precedes_seed_and_rendezvous(tmp_path, changes, reason
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.simulation
+@pytest.mark.parametrize("worker", [False, True], ids=["local", "worker"])
+@pytest.mark.parametrize(("rows", "reason"), [
+    ([ROW_OF_TWO[:2]], "a primitive row of 2 entries"),
+    ([ROW_OF_TWO, ROW_OF_TWO[:2]], "primitive row 1 has 2 entries where row 0 has 4"),
+    ([ROW_OF_TWO] * 65, "expected 64"),
+    ([ROW_OF_TWO] * 63, "prim_gen yielded 63 cells, expected 64"),
+])
+def test_invalid_primitive_stream_stops_at_the_first_decisive_pull(tmp_path, worker, rows, reason):
+    plane, _ = _counting_plane(0, ROW_OF_TWO)
+    problem = plane(data_directory=str(tmp_path / "out"))
+    assert problem.resolution == (8, 8)
+    consumed = []
+
+    def gas():
+        for row in rows:
+            consumed.append(row)
+            yield row
+        if len(rows) != 63:
+            raise AssertionError("read beyond an invalid primitive row")
+
+    backend = runner._load_backend("cpu")
+    args = dict(prim_gen=gas(), staggered_bfields=[], sim_info=runner.to_execution_dict(problem))
+    with pytest.raises(RuntimeError) as refused:
+        if worker:
+            backend.launch_worker(**args, launch=_worker_request(tmp_path))
+        else:
+            backend.run_simulation(**args, a=lambda t: 1.0, adot=lambda t: 0.0)
+    assert reason in str(refused.value)
+    assert consumed == rows
+    assert not list(tmp_path.rglob("*.h5"))
+    assert not (tmp_path / "workers.addr").exists()
+
+
+@pytest.mark.simulation
+@pytest.mark.parametrize(("field", "name"), [
+    ("chi_field", "passive_scalar"),
+    ("cohort_field", "tracer_cohort"),
+])
+def test_scalar_read_stops_at_the_first_excess_cell(tmp_path, field, name):
+    plane, _ = _counting_plane(0, ROW_OF_TWO)
+    problem = plane(data_directory=str(tmp_path / "out"), coord_system="cartesian")
+    assert problem.resolution == (8, 8)
+
+    def values():
+        yield from [1] * 65
+        raise AssertionError("read beyond the first excess scalar")
+
+    with pytest.raises(RuntimeError, match=f"{name} yielded 65 values for 64 interior cells"):
+        runner._load_backend("cpu").run_simulation(
+            prim_gen=iter([ROW_OF_TWO] * 64),
+            staggered_bfields=[],
+            sim_info=runner.to_execution_dict(problem) | dict(n_tracers=3),
+            a=lambda t: 1.0,
+            adot=lambda t: 0.0,
+            **{field: values()},
+        )
+    assert not list(tmp_path.rglob("*.h5"))
+
+
 @pytest.mark.parametrize("spacetime", ["minkowski", "schwarzschild_ks", "kerr_ks"])
 def test_a_relativistic_plane_keeps_one_delta_per_grid_axis(spacetime: str) -> None:
     _validate_perturbation_payload(plane_payload(4, regime="rhd", spacetime=spacetime))

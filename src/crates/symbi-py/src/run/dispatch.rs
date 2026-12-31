@@ -4,7 +4,7 @@
 // select the in-process builder from the validated regime and field precision.
 //
 // usage:
-//  dispatch_and_run(execution, prims, bfields)
+//  dispatch_and_run(execution, bfields)
 // =============================================================================
 
 pub(super) mod coupled;
@@ -46,7 +46,7 @@ use super::refined::run_refined_decomposed_loop;
 use super::tiled::{run_decomposed_loop, tiled_equilibrium_probe};
 
 use crate::{
-    attach_configured_censuses, baked_gr_hydro, baked_gr_mhd, bodies, check_whole_grid_dye,
+    attach_configured_censuses, baked_gr_hydro, baked_gr_mhd, bodies,
     gated_nested_magnetized_bodies, magnetic_components, seed_tile_dye, tracers,
 };
 use super::plan::{Execution, Local};
@@ -55,10 +55,10 @@ use crate::kernels;
 
 pub(crate) fn dispatch_and_run(
     execution: Execution<'_, Local>,
-    prims: &[Vec<f64>],
     bfields: &[Vec<f64>],
 ) -> Result<symbi_sim::run_diagnostics::RunDiagnostics, String> {
     let cfg = execution.cfg;
+    let prims = execution.prims;
     match execution.driver {
         Local::Coupled => return coupled::run(cfg, prims, bfields),
         Local::SinglePrecision => return single_precision_run(cfg, prims, bfields),

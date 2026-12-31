@@ -77,18 +77,6 @@ macro_rules! build_and_run_imhd {
 
         let n: [usize; $d] = std::array::from_fn(|ax| cfg.n_cells[ax]);
         let total: usize = n.iter().product();
-        if prims.len() != total {
-            return Err(format!(
-                "prim_gen yielded {} cells, expected {total}",
-                prims.len()
-            ));
-        }
-        if bufs.len() < 3 {
-            return Err(format!(
-                "imhd needs 3 staggered b-field generators, got {}",
-                bufs.len()
-            ));
-        }
         let origin: [f64; $d] = std::array::from_fn(|ax| cfg.x_lo[ax]);
         let spacing: [f64; $d] = std::array::from_fn(|ax| cfg.dx[ax]);
 
@@ -189,19 +177,19 @@ macro_rules! build_and_run_imhd {
 /// domain splits into `cfg.n_gpus` tiles, each bound to a device, which evolve in lockstep under
 /// the staggered-CT halo exchange. a tile seeds its cells from the whole grid's rows and its
 /// staggered faces from its slice of the whole grid's generators, so a face two tiles share
-/// holds one value in both. `$eos` is the regime's closure, `$name` names the regime in the
-/// generator-count refusal, `$prim` builds a cell's primitive from its row and its magnetic
+/// holds one value in both. `$eos` is the regime's closure. `$prim` builds a cell's
+/// primitive from its row and its magnetic
 /// vector, the density clause gives the conserved density of the row at a container address,
 /// which apportions a tracer population, and the closure clause installs a tile's eos closure
 /// after its kernels
 macro_rules! build_and_run_magnetized_decomposed_flat {
-    ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty, $eos:expr, $eos_ty:ty, $name:literal, $prim:expr,
+    ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty, $eos:expr, $eos_ty:ty, $prim:expr,
      density = $density:expr) => {
         magnetic::build_and_run_magnetized_decomposed_flat!(
-            $cfg, $prims, $bufs, $regime, $regime_ty, $d, $geom, $geom_ty, $eos, $eos_ty, $name, $prim, density = $density, closure = |_sim, _tile_lo, _n, _whole| {}
+            $cfg, $prims, $bufs, $regime, $regime_ty, $d, $geom, $geom_ty, $eos, $eos_ty, $prim, density = $density, closure = |_sim, _tile_lo, _n, _whole| {}
         )
     };
-    ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty, $eos:expr, $eos_ty:ty, $name:literal, $prim:expr,
+    ($cfg:expr, $prims:expr, $bufs:expr, $regime:expr, $regime_ty:ty, $d:literal, $geom:expr, $geom_ty:ty, $eos:expr, $eos_ty:ty, $prim:expr,
      density = $density:expr,
      closure = |$closure_sim:ident, $closure_lo:ident, $closure_n:ident, $closure_whole:ident| $closure:expr) => {{
         use symbi::sim::decomp::unflatten;
@@ -211,13 +199,6 @@ macro_rules! build_and_run_magnetized_decomposed_flat {
         type Sim = SimDefaultGeneric<$regime_ty, $d, 3, $geom_ty, $eos_ty>;
 
         let n: [usize; $d] = std::array::from_fn(|ax| cfg.n_cells[ax]);
-        let total: usize = n.iter().product();
-        if prims.len() != total {
-            return Err(format!("prim_gen yielded {} cells, expected {total}", prims.len()));
-        }
-        if bufs.len() < 3 {
-            return Err(format!("{} needs 3 staggered b-field generators, got {}", $name, bufs.len()));
-        }
         let partition = cfg.partition::<$d>()?;
         let counts = partition.counts();
         let ntiles: usize = counts.iter().product();
@@ -320,7 +301,7 @@ macro_rules! build_and_run_mhd_decomposed {
         }
 
         magnetic::build_and_run_magnetized_decomposed_flat!(
-            cfg, prims, bufs, $regime, $regime_ty, $d, $geom, $geom_ty, kernels::host_eos(cfg), EosSelect<f64>, "mhd",
+            cfg, prims, bufs, $regime, $regime_ty, $d, $geom, $geom_ty, kernels::host_eos(cfg), EosSelect<f64>,
             |row: &Vec<f64>, mag: [f64; 3]| MhdPrim::new(
                 Prim::adiabatic(Density(row[0]), Tensor::new([row[1], row[2], row[3]]), Pressure(row[4])),
                 Tensor::new(mag),
@@ -368,7 +349,7 @@ macro_rules! build_and_run_imhd_decomposed {
         // the constant closure rides in the eos; a locally isothermal one is each tile's cs^2 read
         // from the whole grid's rows
         magnetic::build_and_run_magnetized_decomposed_flat!(
-            cfg, prims, bufs, IsothermalMhd, IsothermalMhd, $d, $geom, $geom_ty, Isothermal { cs: cfg.cs }, Isothermal<f64>, "imhd",
+            cfg, prims, bufs, IsothermalMhd, IsothermalMhd, $d, $geom, $geom_ty, Isothermal { cs: cfg.cs }, Isothermal<f64>,
             |row: &Vec<f64>, mag: [f64; 3]| MhdPrimG::<f64, 3, IsoModel>::new(
                 PrimG::isothermal(Density(row[0]), Tensor::new([row[1], row[2], row[3]])),
                 Tensor::new(mag),

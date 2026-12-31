@@ -40,11 +40,6 @@ macro_rules! build_and_run_iso_decomposed {
             );
         }
         let n: [usize; $d] = std::array::from_fn(|ax| cfg.n_cells[ax]);
-        let total: usize = n.iter().product();
-        if prims.len() != total {
-            return Err(format!("prim_gen yielded {} cells, expected {total}", prims.len()));
-        }
-        check_whole_grid_dye(&cfg.chi_ic, total)?;
         let partition = cfg.partition::<$d>()?;
         let counts = partition.counts();
         let ntiles: usize = counts.iter().product();
@@ -162,12 +157,6 @@ macro_rules! build_and_run_iso {
 
         let n: [usize; $d] = std::array::from_fn(|ax| cfg.n_cells[ax]);
         let total: usize = n.iter().product();
-        if prims.len() != total {
-            return Err(format!(
-                "prim_gen yielded {} cells, expected {total}",
-                prims.len()
-            ));
-        }
         // locally isothermal carries an extra per-cell pressure component.
         let want = if cfg.locally_isothermal {
             $dof + 2
@@ -223,7 +212,6 @@ macro_rules! build_and_run_iso {
         let sim = if !cfg.dyed() {
             sim
         } else {
-            check_whole_grid_dye(&cfg.chi_ic, total)?;
             let sim = sim
                 .with_passive_scalar()
                 .map_err(|e| format!("passive-scalar allocation: {e:?}"))?;

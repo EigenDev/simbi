@@ -14,10 +14,11 @@ use super::layout;
 use super::partition::Root;
 use super::worker::placement::FlatLayout;
 use crate::config::{Config, FieldPrecision};
+use crate::initial_data::PrimitiveRows;
 use crate::kernels;
 use crate::launch_checks::{launch_scope, validate_tiled_balance};
 use crate::precision::{single_precision_row_refusal, validate_precision};
-use crate::row_layout::{primitive_width, validate_row};
+use crate::row_layout::validate_row;
 use crate::run_checks::{validate_gpu_request, validate_run, validate_seed, validate_tiled_march};
 use crate::validation::validate_config_checks;
 use symbi::sim::evolve::coupled_admission;
@@ -61,11 +62,13 @@ pub(crate) struct Plan<'a, Driver> {
     launch: Option<(usize, Option<String>)>,
 }
 
-/// only a fully checked set of rows supplies the velocity count for dispatch.
+/// the seed supplies the velocity count for dispatch. a reduction checks its
+/// physical rows when the worker session supplies their shared values.
 pub(crate) struct Execution<'a, Driver> {
     pub(crate) cfg: &'a Config,
     pub(super) driver: Driver,
     pub(super) velocities: usize,
+    pub(super) prims: &'a [Vec<f64>],
 }
 
 fn admit(cfg: &Config) -> Result<(), Refusal> {
@@ -166,26 +169,15 @@ impl<'a, Driver> Plan<'a, Driver> {
         self.cfg
     }
 
-    pub(crate) fn check_seed(&self) -> Result<(), String> {
-        validate_seed(self.cfg)?;
-        crate::precision::validate_dye_precision(self.cfg)
-    }
-
-    pub(crate) fn check_sample(&self, width: usize) -> Result<usize, String> {
-        self.check_seed()?;
+    pub(crate) fn bind<'r>(self, rows: &'r PrimitiveRows) -> Result<Execution<'r, Driver>, String>
+    where
+        'a: 'r,
+    {
         let cfg = &*self.cfg;
-        let velocities = validate_row(cfg, width)?;
-        if cfg.field_precision == FieldPrecision::Single {
-            if let Some(reason) = single_precision_row_refusal(cfg, width) {
-                return Err(reason);
-            }
-        }
-        Ok(velocities)
-    }
-
-    pub(crate) fn bind(self, rows: &[Vec<f64>]) -> Result<Execution<'a, Driver>, String> {
-        let cfg = &*self.cfg;
-        let velocities = self.check_sample(primitive_width(rows)?)?;
+        crate::initial_data::check_whole_grid_dye(
+            &cfg.chi_ic,
+            cfg.n_cells[..cfg.dims].iter().product(),
+        )?;
         let experimental = match self.launch {
             Some((workers, _)) if cfg!(feature = "gpu") && cfg.refinement_enabled && cfg.dyed() => {
                 crate::launch_checks::device_scope(cfg, workers)?
@@ -201,7 +193,24 @@ impl<'a, Driver> Plan<'a, Driver> {
         Ok(Execution {
             cfg,
             driver: self.driver,
-            velocities,
+            velocities: rows.velocities(),
+            prims: rows.values(),
         })
     }
+}
+
+pub(crate) fn check_seed(cfg: &Config) -> Result<(), String> {
+    validate_seed(cfg)?;
+    crate::precision::validate_dye_precision(cfg)
+}
+
+pub(crate) fn check_sample(cfg: &Config, width: usize) -> Result<usize, String> {
+    check_seed(cfg)?;
+    let velocities = validate_row(cfg, width)?;
+    if cfg.field_precision == FieldPrecision::Single {
+        if let Some(reason) = single_precision_row_refusal(cfg, width) {
+            return Err(reason);
+        }
+    }
+    Ok(velocities)
 }
