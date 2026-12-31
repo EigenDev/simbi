@@ -84,3 +84,38 @@ fn refuses_shared_slots_and_malformed_peer_lists_before_open() {
     }
     assert_eq!(fabric.stats().halo_frames_sent, 0);
 }
+
+#[test]
+fn every_peer_must_release_its_fixed_buffers_before_switching() {
+    use symbi_fabric::TransferId;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let left = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let right = listener.accept().unwrap().0;
+    std::thread::scope(|scope| {
+        for (rank, stream) in [left, right].into_iter().enumerate() {
+            scope.spawn(move || {
+                let me = WorkerId(rank as u32);
+                let link = TcpLink::new(me, 2, 256);
+                link.attach(WorkerId(1 - me.0), stream).unwrap();
+                let mut fabric =
+                    Fabric::new(link, me, SessionId(83), 2, 2, &[1], vec![vec![0; 2]; 2]);
+                if rank == 1 {
+                    fabric
+                        .pack(TransferId(0), |values| values[0] = 1.0)
+                        .unwrap();
+                }
+                let error = fabric
+                    .finish_seed_exchanges(Duration::from_secs(5))
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains("completed seed transfers"),
+                    "{error}"
+                );
+                if rank == 1 {
+                    assert!(fabric.pack(TransferId(0), |_| {}).is_err());
+                }
+            });
+        }
+    });
+}

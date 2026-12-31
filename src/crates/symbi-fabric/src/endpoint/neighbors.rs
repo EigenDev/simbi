@@ -35,7 +35,40 @@ impl<L: Link> Fabric<L> {
         {
             return Err(self.local("neighbor exchange requires a dedicated fabric"));
         }
+        self.install_neighbors();
+        Ok(())
+    }
+
+    /// collectively retire the fixed seed schedule before exchanging
+    /// variable stencils. each side keeps its connection, collective
+    /// sequence, checkpoint credits and last consumed halo epoch.
+    pub fn finish_seed_exchanges(&mut self, deadline: Duration) -> Result<(), FabricError> {
+        let busy = self.phase.open
+            || self.neighbors
+            || self.axes == 0
+            || self.workers > (1 << 30)
+            || self
+                .slots
+                .iter()
+                .any(|slot| slot.send != SendState::Idle || slot.recv != RecvState::Idle)
+            || self.grants.assert_drained().is_err();
+        if self.collective(OpKind::Any, u64::from(busy), deadline)? != 0 {
+            return Err(
+                self.local("neighbor exchange requires completed seed transfers on every worker")
+            );
+        }
+        self.grants.assert_drained()?;
+        self.slots = Vec::new();
+        self.phase_counts = None;
+        self.phase_rules = None;
+        self.pass_counts.clear();
+        self.install_neighbors();
+        Ok(())
+    }
+
+    fn install_neighbors(&mut self) {
         for (ii, counts) in self.sends_per_peer_axis.iter_mut().enumerate() {
+            counts.fill(0);
             counts[0] = u32::from(ii != self.me.0 as usize);
         }
         self.slots
@@ -46,7 +79,6 @@ impl<L: Link> Fabric<L> {
                 peer: None,
             });
         self.neighbors = true;
-        Ok(())
     }
 
     /// call once per exchange on every worker, including idle participants.
