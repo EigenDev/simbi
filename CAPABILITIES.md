@@ -42,6 +42,33 @@ The table describes implemented paths. CUDA and HIP require separate hardware ch
 - The [CT integration tests](simbi/simulation/tests/test_ct_timestepping.py) and [energy tests](simbi/simulation/tests/test_poynting_energy_flux.py) cover ordinary stepping and restart.
 - The [resident predictor tests](simbi/simulation/tests/test_coupled_rk3.py) and [worker tests](simbi/simulation/tests/test_coupled_launch.py) exercise coupled prediction, refinement, and collective restart.
 
+### Checking a CPU candidate
+
+Start from a clean checkout with the [build prerequisites](book/installation.md#what-you-need).
+The full acceptance run also requires the project fixtures under `simbi_configs/science`.
+The runner reports a missing fixture as incomplete coverage.
+Set `LEGACY_RZ` to the path of an archived, evolved 16 by 16 two-component (R, z)
+checkpoint from before the `plane_operator` tag. The restart test uses a private copy
+to verify that the reader refuses the ambiguous layout.
+
+```bash
+set -euo pipefail
+: "${LEGACY_RZ:?set LEGACY_RZ to the archived checkpoint}"
+uv sync --locked --no-install-project
+(cd src && cargo check --release --locked --workspace --all-targets -j 2)
+.venv/bin/python dev.py install --jobs 2
+.venv/bin/python -m scripts.verify_cpu --out "workspace/cpu-$(git rev-parse HEAD)" --legacy "$LEGACY_RZ"
+```
+
+The command runs ordinary Python tests, repository checks, and every test selected
+by `-m simulation`. The report in `cpu.json` lists device-only skips separately.
+Keep the output directory to resume the simulation groups. A group is reusable
+when the inputs match and its saved logs and results pass their digest checks.
+The input record covers the archived checkpoint and Python modules in
+`simbi_configs/science/projects`, including files outside the checkout.
+Use `--jobs` to run more than one simulation group at a time on a host with
+enough memory.
+
 ### Checking coupled RK3 on CUDA
 
 On a host with two visible NVIDIA GPUs, start from a clean checkout with the [build prerequisites](book/installation.md#what-you-need). Run these commands from the repository root in Bash. The Python tests include seed checks that call the CPU extension directly, so build both extensions.
