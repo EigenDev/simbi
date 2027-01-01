@@ -10,28 +10,39 @@
 
 use crate::time_at_or_after;
 
-/// the number of scheduled checkpoint boundaries already at or before `resume_time`, i.e. the
-/// count a restart must skip so the next write lands on the first boundary strictly in the future.
-/// `boundary(fired)` is the (fired+1)-th scheduled checkpoint time and is monotonic increasing
-/// (log: anchor*10^((fired+1)*dlogt); linear: (fired+1)*interval). this skip keeps a restart from
-/// re-dumping the checkpoint it resumed from, which would duplicate a file and shift every later
-/// index by one, whenever the schedule is anchored at a fixed reference below the resume clock.
-/// a fresh run (`is_restart` false) skips nothing. the loop terminates: a finite monotonic
-/// cadence exceeds any finite `resume_time`, and a disabled cadence (`boundary` returns a
-/// non-finite sentinel) stops at once.
-fn checkpoints_at_or_before(
+/// the first boundary beyond the observed clock. a monotone schedule lets a restart
+/// or a large step skip arbitrarily many output times with at most 64 probes.
+/// the final index is reserved for clocks beyond the integer range of the schedule.
+pub(crate) fn next_output(time: f64, boundary: impl Fn(u64) -> f64) -> (u64, f64) {
+    let (mut low, mut high) = (0u64, u64::MAX);
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let instant = boundary(mid);
+        if instant.is_finite() && time_at_or_after(time, instant) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    let next = if low == u64::MAX {
+        // the cadence is finer than the clock. advance past the same-time tolerance.
+        let mut instant = time.next_up();
+        while instant.is_finite() && time_at_or_after(time, instant) {
+            instant = instant.next_up();
+        }
+        instant
+    } else {
+        boundary(low)
+    };
+    (low, next)
+}
+
+fn opening_boundary(
     is_restart: bool,
     resume_time: f64,
     boundary: impl Fn(u64) -> f64,
-) -> u64 {
-    if !is_restart {
-        return 0;
-    }
-    let mut fired = 0u64;
-    while boundary(fired).is_finite() && time_at_or_after(resume_time, boundary(fired)) {
-        fired += 1;
-    }
-    fired
+) -> (u64, f64) {
+    if is_restart { next_output(resume_time, boundary) } else { (0, boundary(0)) }
 }
 
 /// the checkpoint schedule every driver walks, single grid, host tiles and launched workers
@@ -75,9 +86,8 @@ impl CheckpointCadence {
             index: checkpoint_index + 1,
             idx_width: 0,
         };
-        cadence.fired =
-            checkpoints_at_or_before(checkpoint_index > 0, start_time, |k| cadence.boundary(k));
-        cadence.next = cadence.boundary(cadence.fired);
+        (cadence.fired, cadence.next) =
+            opening_boundary(checkpoint_index > 0, start_time, |kk| cadence.boundary(kk));
         // `ceil(log10(max_index + 1))` digits: robust at a power-of-ten boundary; an overshoot only
         // widens later names, every reader sorting numerically
         if log {
@@ -107,18 +117,31 @@ impl CheckpointCadence {
     /// boundary the step crossed, one write covering them all
     pub fn advance(&mut self, time: f64) {
         self.index += 1;
-        self.fired += 1;
-        self.next = self.boundary(self.fired);
-        while self.due(time) {
-            self.fired += 1;
+        self.fired = self.fired.saturating_add(1);
+        if self.fired < u64::MAX {
             self.next = self.boundary(self.fired);
+            if !self.due(time) {
+                return;
+            }
         }
+        (self.fired, self.next) = next_output(time, |kk| self.boundary(kk));
     }
 }
 
 #[cfg(test)]
 mod checkpoint_schedule_tests {
-    use super::{checkpoints_at_or_before, time_at_or_after};
+    use super::{opening_boundary, time_at_or_after};
+
+    #[test]
+    fn skipping_a_trillion_missed_boundaries_has_bounded_work() {
+        let evaluations = std::cell::Cell::new(0);
+        let boundary = |fired: u64| {
+            evaluations.set(evaluations.get() + 1);
+            assert!(evaluations.get() <= 130, "walked missed checkpoints individually");
+            (fired + 1) as f64
+        };
+        assert_eq!(opening_boundary(true, 1e12, boundary).0, 1_000_000_000_000);
+    }
 
     #[test]
     fn clock_boundary_comparison_tracks_time_units() {
@@ -143,7 +166,7 @@ mod checkpoint_schedule_tests {
 
         for k in 1..=8u64 {
             let resume_time = anchor * 10f64.powf(k as f64 * dlogt);
-            let skipped = checkpoints_at_or_before(true, resume_time, cp_at);
+            let skipped = opening_boundary(true, resume_time, cp_at).0;
             assert_eq!(skipped, k, "restart at index {k} must skip {k} boundaries");
             // the next scheduled write is strictly in the future and is the (k+1)-th boundary.
             assert!(
@@ -162,7 +185,7 @@ mod checkpoint_schedule_tests {
         let resume_time = 4.2_f64;
         let dlogt = 0.1_f64;
         let cp_at = |fired: u64| resume_time * 10f64.powf((fired + 1) as f64 * dlogt);
-        assert_eq!(checkpoints_at_or_before(true, resume_time, cp_at), 0);
+        assert_eq!(opening_boundary(true, resume_time, cp_at).0, 0);
     }
 
     // linear cadence: boundary (fired+1) at (fired+1)*interval. a restart at index k (clock at
@@ -172,7 +195,7 @@ mod checkpoint_schedule_tests {
         let interval = 0.2_f64;
         let cp_at = |fired: u64| (fired + 1) as f64 * interval;
         let resume_time = 5.0 * interval;
-        assert_eq!(checkpoints_at_or_before(true, resume_time, cp_at), 5);
+        assert_eq!(opening_boundary(true, resume_time, cp_at).0, 5);
         assert!((cp_at(5) - 6.0 * interval).abs() < 1e-12);
     }
 
@@ -180,7 +203,7 @@ mod checkpoint_schedule_tests {
     #[test]
     fn fresh_run_skips_nothing() {
         let cp_at = |fired: u64| (fired + 1) as f64 * 0.2;
-        assert_eq!(checkpoints_at_or_before(false, 1_000.0, cp_at), 0);
+        assert_eq!(opening_boundary(false, 1_000.0, cp_at).0, 0);
     }
 
     // a disabled cadence returns a non-finite sentinel; the skip loop must terminate at once
@@ -188,7 +211,7 @@ mod checkpoint_schedule_tests {
     #[test]
     fn disabled_cadence_terminates() {
         let cp_at = |_fired: u64| f64::INFINITY;
-        assert_eq!(checkpoints_at_or_before(true, 1_000.0, cp_at), 0);
+        assert_eq!(opening_boundary(true, 1_000.0, cp_at).0, 0);
     }
 }
 
