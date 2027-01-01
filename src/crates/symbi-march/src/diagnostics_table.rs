@@ -43,13 +43,50 @@ fn stamp(time: f64) -> String {
 /// the clock of the last sample a table records, or `None` when the file is absent or carries
 /// only its header. the time leads every row, so the final data line's first field is the tail
 /// sample's stamp; a sample spans one row per body, all under that stamp.
-fn last_sample_time(path: &str) -> Option<f64> {
-    let text = std::fs::read_to_string(path).ok()?;
-    text.lines()
-        .rev()
-        .find(|line| !line.trim_start().starts_with('#') && !line.trim().is_empty())
-        .and_then(|line| line.split_whitespace().next())
-        .and_then(|field| field.parse::<f64>().ok())
+fn last_sample(path: &str) -> Result<Option<(f64, usize)>, String> {
+    use std::io::{BufRead, BufReader, ErrorKind};
+
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("cannot open {path}: {err}")),
+    };
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut last = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).map_err(|err| format!("cannot read {path}: {err}"))? == 0 {
+            break;
+        }
+        if !line.ends_with('\n') {
+            return Err(format!("{path}: incomplete final diagnostics row"));
+        }
+        let text = line.trim_start();
+        if !text.is_empty() && !text.starts_with('#') {
+            std::mem::swap(&mut last, &mut line);
+        }
+    }
+    let mut fields = last.split_whitespace();
+    let Some(stamp) = fields.next() else {
+        return Ok(None);
+    };
+    let time = stamp.parse::<f64>().ok().filter(|t| t.is_finite())
+        .ok_or_else(|| format!("{path}: invalid final diagnostics time '{stamp}'"))?;
+    // body indices start at zero. a clean interruption between rows still leaves
+    // a short sample when the final index precedes the last body.
+    let bodies = fields.next().and_then(|index| index.parse::<usize>().ok())
+        .and_then(|index| index.checked_add(1))
+        .ok_or_else(|| format!("{path}: invalid final diagnostics body index"))?;
+    for _ in BodyRow::default() {
+        if !fields.next().is_some_and(|field| field.parse::<f64>().is_ok_and(f64::is_finite)) {
+            return Err(format!("{path}: incomplete or invalid final diagnostics row at {stamp}"));
+        }
+    }
+    if fields.next().is_some() {
+        return Err(format!("{path}: extra fields in final diagnostics row at {stamp}"));
+    }
+    Ok(Some((time, bodies)))
 }
 
 /// where a table's last sample stands against the clock a run starts from
@@ -85,17 +122,9 @@ fn tail_against(last: Option<f64>, start_time: f64) -> Tail {
     }
 }
 
-/// the first cadence multiple strictly beyond `time`. the direct estimate lands within one
-/// interval of the boundary; the corrections settle it in O(1) steps.
+/// the first cadence multiple strictly beyond the clock, anchored at time zero
 fn first_boundary_after(time: f64, interval: f64) -> f64 {
-    let mut next = ((time / interval).floor().max(0.0) + 1.0) * interval;
-    while time_at_or_after(time, next) {
-        next += interval;
-    }
-    while next > interval && !time_at_or_after(time, next - interval) {
-        next -= interval;
-    }
-    next
+    crate::checkpoint::next_output(time, |fired| (fired + 1) as f64 * interval).1
 }
 
 /// the table one run appends to: its file, its cadence, the next boundary a step has to reach,
@@ -106,6 +135,7 @@ pub struct DiagnosticsTable {
     interval: f64,
     next: f64,
     owes_start_sample: bool,
+    tail_bodies: Option<usize>,
 }
 
 impl DiagnosticsTable {
@@ -117,7 +147,8 @@ impl DiagnosticsTable {
     /// between them to be sampled. a tail beyond the starting clock is a later history: appending
     /// would interleave two timelines, and trimming the file is the caller's decision to state.
     pub fn open(path: String, interval: f64, start_time: f64) -> Result<Self, String> {
-        let owes_start_sample = match tail_against(last_sample_time(&path), start_time) {
+        let tail = last_sample(&path)?;
+        let owes_start_sample = match tail_against(tail.map(|(time, _)| time), start_time) {
             Tail::Absent | Tail::Earlier => true,
             Tail::AtStart => false,
             Tail::Later(last) => {
@@ -132,7 +163,18 @@ impl DiagnosticsTable {
             interval,
             next: first_boundary_after(start_time, interval),
             owes_start_sample,
+            tail_bodies: tail.map(|(_, count)| count),
         })
+    }
+
+    /// a table may resume only after a complete sample of the same body collection.
+    pub fn check_body_count(&self, expected: usize) -> Result<(), String> {
+        if let Some(held) = self.tail_bodies {
+            if held != expected {
+                return Err(format!("{}: final sample has {held} bodies, expected {expected}", self.path));
+            }
+        }
+        Ok(())
     }
 
     pub fn path(&self) -> &str {
@@ -148,22 +190,25 @@ impl DiagnosticsTable {
     /// sample is due. one call per step collapses a step that spans many intervals to a single
     /// sample stamped at `time`, so the table's sample times increase strictly.
     pub fn due(&mut self, time: f64) -> bool {
-        if !time_at_or_after(time, self.next) {
+        if !self.next.is_finite() || !time_at_or_after(time, self.next) {
             return false;
         }
-        while time_at_or_after(time, self.next) {
-            self.next += self.interval;
-        }
+        self.next = first_boundary_after(time, self.interval);
         true
     }
 
     /// append one sample at `time`: a row for every body, in body order, under the header a new
     /// file opens with
     pub fn append(&self, time: f64, bodies: &[BodyRow]) -> std::io::Result<()> {
+        self.write_sample(time, bodies).map_err(|err| {
+            std::io::Error::new(err.kind(), format!("cannot append to {}: {err}", self.path))
+        })
+    }
+
+    fn write_sample(&self, time: f64, bodies: &[BodyRow]) -> std::io::Result<()> {
         use std::io::Write;
-        let fresh = !std::path::Path::new(&self.path).exists();
         let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&self.path)?;
-        if fresh {
+        if file.metadata()?.len() == 0 {
             writeln!(file, "{HEADER}")?;
         }
         let clock = stamp(time);
@@ -195,6 +240,10 @@ mod tests {
         let path = dir.join("diagnostics.dat");
         let _ = std::fs::remove_file(&path);
         path.to_str().unwrap().to_string()
+    }
+
+    fn last_sample_time(path: &str) -> Result<Option<f64>, String> {
+        last_sample(path).map(|tail| tail.map(|(time, _)| time))
     }
 
     /// a body row whose every value is `value`
@@ -253,7 +302,7 @@ mod tests {
     fn a_header_alone_leaves_the_start_sample_to_the_run() {
         let path = table_path("header_alone");
         std::fs::write(&path, format!("{HEADER}\n")).unwrap();
-        assert_eq!(last_sample_time(&path), None, "a header holds no sample");
+        assert_eq!(last_sample_time(&path).unwrap(), None, "a header holds no sample");
         let table = DiagnosticsTable::open(path.clone(), 0.5, 2.0).unwrap();
         assert!(table.owes_start_sample());
         table.append(2.0, &[row(1.0)]).unwrap();
@@ -300,6 +349,16 @@ mod tests {
     // a single step spanning many intervals reports one due sample and moves the cursor past
     // every crossed boundary
     #[test]
+    fn a_sub_ulp_cadence_advances_once_per_observed_clock() {
+        let interval = 1e-22;
+        assert_eq!(1.0 + interval, 1.0);
+        let mut table = DiagnosticsTable::open(table_path("sub_ulp"), interval, 1.0).unwrap();
+        assert!(!table.due(1.0));
+        assert!(table.due(1.01));
+        assert!(!table.due(1.01));
+    }
+
+    #[test]
     fn a_large_step_yields_one_sample() {
         let mut table = DiagnosticsTable::open(table_path("large_step"), 0.1, 0.0).unwrap();
         let jump = 5.05; // spans about 50 intervals in one step
@@ -313,12 +372,12 @@ mod tests {
     #[test]
     fn the_last_sample_time_is_the_tail_the_writer_stamped() {
         let path = table_path("tail_reader");
-        assert_eq!(last_sample_time(&path), None, "an absent file has no tail");
+        assert_eq!(last_sample_time(&path).unwrap(), None, "an absent file has no tail");
         let table = DiagnosticsTable::open(path.clone(), 1.0, 0.0).unwrap();
         for time in [0.0, 0.5, 1.25, ROUNDED_UP] {
             table.append(time, &[row(1.0), row(2.0)]).unwrap();
         }
-        assert_eq!(last_sample_time(&path), Some(0.00141864267), "the tail is the last sample's stamp");
+        assert_eq!(last_sample_time(&path).unwrap(), Some(0.00141864267), "the tail is the last sample's stamp");
     }
 
     // the text of a table: the header once, then the stamp, the body index and fifteen values to
@@ -356,7 +415,7 @@ mod tests {
         let interval = 0.5_f64.powi(13);
         for (name, start) in [("rounded_up", ROUNDED_UP), ("rounded_down", ROUNDED_DOWN), ("exact", 0.5)] {
             let path = written(name, &[0.0, start]);
-            let tail = last_sample_time(&path).unwrap();
+            let tail = last_sample_time(&path).unwrap().unwrap();
             // premises: the reader returns the stamp, and the stamp departs from the clock in the
             // named direction by far more than the comparator's roundoff
             assert_eq!(tail, read_back(start), "{name}");
@@ -462,7 +521,7 @@ mod tests {
         let earlier = DiagnosticsTable::open(path.clone(), interval, start).unwrap();
         assert!(earlier.owes_start_sample());
         earlier.append(start, &[row(1.0)]).unwrap();
-        assert_eq!(last_sample_time(&path), Some(interval), "the tail is the stamp, on the boundary");
+        assert_eq!(last_sample_time(&path).unwrap(), Some(interval), "the tail is the stamp, on the boundary");
 
         let mut resumed = DiagnosticsTable::open(path.clone(), interval, start).unwrap();
         assert!(!resumed.owes_start_sample());
@@ -565,4 +624,43 @@ mod tests {
             assert_eq!(times.iter().filter(|time| **time == read_back(start)).count(), 1, "{name}: one sample at the restart clock");
         }
     }
+    #[test]
+    fn a_restart_requires_the_last_body_and_its_whole_row() {
+        let path = table_path("incomplete_row");
+        let table = DiagnosticsTable::open(path.clone(), 1.0, 0.0).unwrap();
+        table.append(0.0, &[row(1.0), row(2.0)]).unwrap();
+        let complete = std::fs::read_to_string(&path).unwrap();
+        let reopen = || DiagnosticsTable::open(path.clone(), 1.0, 0.0)?.check_body_count(2);
+        reopen().unwrap();
+        let preceding = complete.trim_end().rfind('\n').unwrap() + 1;
+        for tail in ["", "0 1 2\n", "0 1 2", "0 1 2 broken\n"] {
+            let cut = format!("{}{tail}", &complete[..preceding]);
+            std::fs::write(&path, &cut).unwrap();
+            assert!(reopen().unwrap_err().contains(&path));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), cut);
+        }
+    }
+
+    #[test]
+    fn invalid_sample_stamps_stop_append_without_changing_the_table() {
+        let path = table_path("unreadable_stamp");
+        for stamp in ["broken", "NaN", "-inf", "inf"] {
+            let original = format!("{HEADER}\n{stamp} 0 1\n");
+            std::fs::write(&path, &original).unwrap();
+            let failure = DiagnosticsTable::open(path.clone(), 1.0, 0.5).unwrap_err();
+            assert!(failure.contains(&path) && failure.contains(stamp));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn a_failed_append_names_its_output() {
+        let path = table_path("blocked_append");
+        let table = DiagnosticsTable::open(path.clone(), 1.0, 0.0).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let err = table.append(0.0, &[row(1.0)]).unwrap_err();
+        std::fs::remove_dir(&path).unwrap();
+        assert!(err.to_string().contains(&path));
+    }
+
 }
