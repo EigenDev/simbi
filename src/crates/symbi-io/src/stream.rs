@@ -174,7 +174,7 @@ impl Hdf5Stream {
         count: &[usize],
         data: &[T],
     ) -> Result<()> {
-        let volume: usize = count.iter().product();
+        let volume = slab_volume(dataset_path, start, count)?;
         if data.len() != volume {
             return Err(IoError::ShapeMismatch {
                 path: dataset_path.into(),
@@ -193,6 +193,7 @@ impl Hdf5Stream {
             self.written.insert(dataset_path.to_string(), opened);
         }
         let ds = &self.written[dataset_path];
+        check_extent(dataset_path, start, count, &ds.shape())?;
         let view = ndarray::ArrayViewD::from_shape(ndarray::IxDyn(count), data).map_err(|e| {
             IoError::Backend(format!("slab view for '{dataset_path}' over {count:?}: {e}"))
         })?;
@@ -301,7 +302,7 @@ impl OwnerWriter {
     /// run of bytes; each run is one positional write.
     pub fn write_slab<T: crate::tree::FieldElement>(&mut self, dataset_path: &str, start: &[usize], count: &[usize], data: &[T]) -> Result<()> {
         use std::os::unix::fs::FileExt;
-        let volume: usize = count.iter().product();
+        let volume = slab_volume(dataset_path, start, count)?;
         if data.len() != volume {
             return Err(IoError::ShapeMismatch { path: dataset_path.into(), expected: vec![volume], actual: vec![data.len()] });
         }
@@ -309,13 +310,7 @@ impl OwnerWriter {
             return Ok(());
         }
         let (address, shape) = self.extent::<T>(dataset_path)?;
-        if shape.len() != start.len() || start.iter().zip(count).zip(&shape).any(|((s, c), n)| s + c > *n) {
-            return Err(IoError::ShapeMismatch {
-                path: dataset_path.into(),
-                expected: shape.clone(),
-                actual: start.iter().zip(count).map(|(s, c)| s + c).collect(),
-            });
-        }
+        check_extent(dataset_path, start, count, &shape)?;
         let rank = shape.len();
         // the first axis of the run: the last axis, moved outward over each axis the box spans whole
         let mut run_axis = rank - 1;
@@ -368,6 +363,34 @@ impl Drop for Hdf5Stream {
             let _ = std::fs::remove_file(&self.temporary);
         }
     }
+}
+
+/// check rank and arithmetic before indexing a file extent or constructing an HDF5 selection.
+fn slab_volume(path: &str, start: &[usize], count: &[usize]) -> Result<usize> {
+    if count.is_empty() || start.len() != count.len() {
+        return Err(IoError::ShapeMismatch {
+            path: path.into(),
+            expected: vec![start.len()],
+            actual: vec![count.len()],
+        });
+    }
+    count.iter().try_fold(1usize, |volume, &extent| volume.checked_mul(extent))
+        .ok_or_else(|| IoError::Backend(format!("{path}: slab size overflows for {count:?}")))
+}
+
+fn check_extent(path: &str, start: &[usize], count: &[usize], shape: &[usize]) -> Result<()> {
+    if shape.len() != count.len()
+        || start.iter().zip(count).zip(shape).any(|((&first, &width), &size)| {
+            first.checked_add(width).is_none_or(|end| end > size)
+        })
+    {
+        return Err(IoError::ShapeMismatch {
+            path: path.into(),
+            expected: shape.to_vec(),
+            actual: start.iter().zip(count).map(|(&first, &width)| first.saturating_add(width)).collect(),
+        });
+    }
+    Ok(())
 }
 
 fn slab_selection(start: &[usize], count: &[usize]) -> Selection {
@@ -459,7 +482,7 @@ fn stored_dtype(ds: &hdf5_metno::Dataset, dataset_path: &str) -> Result<crate::t
 /// one stored in another type is refused by its path with both types, before any value is
 /// read, so a field is never converted between precisions in passing.
 pub fn read_slab<T: crate::tree::FieldElement>(path: &Path, dataset_path: &str, start: &[usize], count: &[usize]) -> Result<Vec<T>> {
-    let volume: usize = count.iter().product();
+    let volume = slab_volume(dataset_path, start, count)?;
     let file = hdf5_metno::File::open(path)
         .map_err(|e| IoError::Backend(format!("open file {path:?}: {e}")))?;
     let ds = file
@@ -472,16 +495,7 @@ pub fn read_slab<T: crate::tree::FieldElement>(path: &Path, dataset_path: &str, 
     if volume == 0 {
         return Ok(Vec::new());
     }
-    let shape = ds.shape();
-    for (ax, (&s, &c)) in start.iter().zip(count).enumerate() {
-        if s + c > shape[ax] {
-            return Err(IoError::ShapeMismatch {
-                path: dataset_path.into(),
-                expected: shape.clone(),
-                actual: start.iter().zip(count).map(|(s, c)| s + c).collect(),
-            });
-        }
-    }
+    check_extent(dataset_path, start, count, &ds.shape())?;
     let arr = ds
         .read_slice::<T, _, ndarray::IxDyn>(slab_selection(start, count))
         .map_err(|e| IoError::Backend(format!("read slab of '{dataset_path}' at {start:?} x {count:?}: {e}")))?;
@@ -720,6 +734,43 @@ mod tests {
         let target = scratch("missing").join("absent").join("run.h5");
         assert!(Hdf5Stream::create(&target).is_err());
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn a_restart_refuses_a_dataset_with_fewer_axes_than_the_requested_box() {
+        let target = scratch("short_rank").join("run.h5");
+        let stream = Hdf5Stream::create(&target).unwrap();
+        stream.declare_f64("g", "rho", &[2]).unwrap();
+        stream.publish().unwrap();
+        let error = read_slab::<f64>(&target, "g/rho", &[0, 0], &[1, 1]).unwrap_err();
+        assert!(matches!(error, IoError::ShapeMismatch { path, .. } if path == "g/rho"));
+    }
+
+    #[test]
+    fn a_distributed_writer_checks_every_axis_before_writing() {
+        let target = scratch("bad_owner_box").join("run.h5");
+        let stream = Hdf5Stream::create_shared(&target).unwrap();
+        stream.declare::<f64>("g", "rho", &[2, 2]).unwrap();
+        let sealed = stream.seal().unwrap();
+        let mut writer = OwnerWriter::open(&shared_temporary_name(&target).unwrap()).unwrap();
+        let error = writer.write_slab("g/rho", &[0, 0], &[1], &[2.0]).unwrap_err();
+        assert!(matches!(error, IoError::ShapeMismatch { path, .. } if path == "g/rho"));
+        assert_eq!(writer.bytes_written(), 0);
+        drop(writer);
+        drop(sealed);
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn overflowing_slab_extents_never_reach_the_backend() {
+        let target = scratch("overflow_box").join("run.h5");
+        let mut stream = Hdf5Stream::create(&target).unwrap();
+        stream.declare_f64("g", "rho", &[2, 2]).unwrap();
+        let count = [usize::MAX / 2 + 1, 2];
+        assert!(stream.write_slab::<f64>("g/rho", &[0, 0], &count, &[]).is_err());
+        stream.publish().unwrap();
+        assert!(read_slab::<f64>(&target, "g/rho", &[0, 0], &count).is_err());
+        assert!(read_slab::<f64>(&target, "g/rho", &[usize::MAX, 0], &[1, 1]).is_err());
     }
 
     #[test]
