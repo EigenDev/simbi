@@ -29,6 +29,11 @@ jobs:
         with:
           version: "0.12.23"
           enable-cache: false
+      - name: Install LaTeX for scientific figure tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            texlive-latex-extra texlive-fonts-recommended cm-super-minimal dvipng
       - name: Check public test discovery, Python, and Rust libraries
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
