@@ -42,27 +42,32 @@ pub(super) fn get_usize(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<usize> 
         .extract()
 }
 
-/// optional float with default (the dict almost always carries these, but a
-/// custom config may omit a checkpoint-only field).
-pub(super) fn get_f64_or(dict: &Bound<'_, PyDict>, key: &str, default: f64) -> f64 {
-    dict.get_item(key)
-        .ok()
-        .flatten()
-        .and_then(|v| v.extract::<f64>().ok())
-        .unwrap_or(default)
+/// absent and null keys take the caller's default. supplied values must match the declared type.
+pub(crate) fn optional<'py, T: pyo3::conversion::FromPyObjectOwned<'py>>(
+    dict: &Bound<'py, PyDict>,
+    key: &str,
+) -> PyResult<Option<T>> {
+    dict.get_item(key)?
+        .filter(|value| !value.is_none())
+        .map(|value| {
+            value.extract::<T>().map_err(|err| {
+                let error: PyErr = err.into();
+                PyValueError::new_err(format!("invalid '{key}': {error}"))
+            })
+        })
+        .transpose()
 }
 
-/// optional enum/string with default, read via `.value` then raw.
-pub(super) fn enum_str_or(dict: &Bound<'_, PyDict>, key: &str, default: &str) -> String {
-    let Ok(Some(obj)) = dict.get_item(key) else {
-        return default.to_string();
-    };
-    let s: Option<String> = match obj.getattr("value") {
-        Ok(v) => v.extract().ok(),
-        Err(_) => obj.extract().ok(),
-    };
-    s.map(|s| s.to_lowercase())
-        .unwrap_or_else(|| default.to_string())
+pub(super) fn get_f64_or(dict: &Bound<'_, PyDict>, key: &str, default: f64) -> PyResult<f64> {
+    Ok(optional(dict, key)?.unwrap_or(default))
+}
+
+/// python enums and strings share the same spelling on the execution wire.
+pub(super) fn enum_str_or(dict: &Bound<'_, PyDict>, key: &str, default: &str) -> PyResult<String> {
+    if dict.get_item(key)?.is_none_or(|value| value.is_none()) {
+        return Ok(default.to_owned());
+    }
+    enum_str(dict, key).map_err(|err| PyValueError::new_err(format!("invalid '{key}': {err}")))
 }
 
 /// read a user source-expression field (already in the rust `SourceConfig` wire
@@ -230,17 +235,17 @@ pub(super) fn extract_gradient_spec(obj: &Bound<'_, PyAny>, kind: &str, n_vel: u
 /// velocity components, the planes whose wall kernels are baked. those lifted planes carry no
 /// first-order flux correction, so the wall's flux reaches the update as written
 pub(super) fn parse_outward_only_walls(dict: &Bound<'_, PyDict>) -> PyResult<[[bool; 2]; 3]> {
-    let Some(flags) = dict.get_item("outward_only_walls").ok().flatten().and_then(|v| v.extract::<Option<Vec<bool>>>().ok()).flatten() else {
+    let Some(flags) = optional::<Vec<bool>>(dict, "outward_only_walls")? else {
         return Ok([[false; 2]; 3]);
     };
     if !flags.iter().any(|on| *on) {
         return Ok([[false; 2]; 3]);
     }
-    let regime = enum_str_or(dict, "regime", "");
-    let coords = enum_str_or(dict, "coord_system", "");
-    let locally_isothermal = dict.get_item("locally_isothermal").ok().flatten().and_then(|v| v.extract::<bool>().ok()).unwrap_or(false);
+    let regime = enum_str_or(dict, "regime", "")?;
+    let coords = enum_str_or(dict, "coord_system", "")?;
+    let locally_isothermal = optional::<bool>(dict, "locally_isothermal")?.unwrap_or(false);
     let dims = get_usize(dict, "dimensionality").unwrap_or(0);
-    let components = dict.get_item("velocity_components").ok().flatten().and_then(|v| v.extract::<Option<usize>>().ok()).flatten();
+    let components = optional::<usize>(dict, "velocity_components")?;
     if regime != "newtonian" || locally_isothermal || dims != 2 || !(coords == "spherical" || coords == "cylindrical") || components != Some(3) {
         return Err(PyValueError::new_err(format!(
             "outward_only_walls on the {regime} regime, {dims}D {coords}, velocity_components {components:?}: the wall is baked for \
@@ -259,18 +264,13 @@ pub(super) fn parse_outward_only_walls(dict: &Bound<'_, PyDict>) -> PyResult<[[b
 /// high). `None` without the setting
 pub(super) fn parse_azimuthal_shear(dict: &Bound<'_, PyDict>) -> PyResult<Option<symbi_hydro::viscous::AzimuthalShear>> {
     use symbi_hydro::viscous::{AzimuthalShear, DynamicViscosityLaw, ViscousFace};
-    let text = |key: &str| dict.get_item(key).ok().flatten().and_then(|v| v.extract::<Option<String>>().ok()).flatten();
-    match text("viscous_stress").as_deref() {
+    let text = |key: &str| optional::<String>(dict, key);
+    match text("viscous_stress")?.as_deref() {
         None | Some("full") => return Ok(None),
         Some("azimuthal_shear") => {}
         Some(other) => return Err(PyValueError::new_err(format!("viscous_stress '{other}': expected 'full' or 'azimuthal_shear'"))),
     }
-    let names: Vec<String> = dict
-        .get_item("viscous_boundaries")
-        .ok()
-        .flatten()
-        .and_then(|v| v.extract::<Option<Vec<String>>>().ok())
-        .flatten()
+    let names: Vec<String> = optional::<Vec<String>>(dict, "viscous_boundaries")?
         .unwrap_or_default();
     if names.len() != 4 {
         return Err(PyValueError::new_err(format!(
@@ -283,17 +283,17 @@ pub(super) fn parse_azimuthal_shear(dict: &Bound<'_, PyDict>) -> PyResult<Option
         "continued_shear" => Ok(ViscousFace::ContinuedShear),
         other => Err(PyValueError::new_err(format!("viscous_boundaries[{ii}] = '{other}': expected 'zero_torque' or 'continued_shear'"))),
     };
-    let scale = get_f64_or(dict, "viscosity", 0.0);
-    let radius = get_f64_or(dict, "viscosity_radius", 1.0);
-    let radius_power = get_f64_or(dict, "viscosity_radius_power", 0.0);
-    let density = get_f64_or(dict, "viscosity_density", 1.0);
-    let density_power = get_f64_or(dict, "viscosity_density_power", 0.0);
+    let scale = get_f64_or(dict, "viscosity", 0.0)?;
+    let radius = get_f64_or(dict, "viscosity_radius", 1.0)?;
+    let radius_power = get_f64_or(dict, "viscosity_radius_power", 0.0)?;
+    let density = get_f64_or(dict, "viscosity_density", 1.0)?;
+    let density_power = get_f64_or(dict, "viscosity_density_power", 0.0)?;
     if !(scale > 0.0 && radius > 0.0 && density > 0.0) {
         return Err(PyValueError::new_err(format!(
             "the azimuthal shear needs a positive viscosity ({scale}), viscosity_radius ({radius}) and viscosity_density ({density})"
         )));
     }
-    let law = match text("viscous_coefficient").as_deref() {
+    let law = match text("viscous_coefficient")?.as_deref() {
         None | Some("kinematic") => DynamicViscosityLaw::kinematic(scale, radius, radius_power, density, density_power),
         Some("dynamic") => DynamicViscosityLaw::dynamic(scale, radius, radius_power, density, density_power),
         Some(other) => return Err(PyValueError::new_err(format!("viscous_coefficient '{other}': expected 'kinematic' or 'dynamic'"))),

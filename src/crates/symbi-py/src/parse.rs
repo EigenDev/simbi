@@ -13,13 +13,13 @@ mod bodies;
 mod values;
 
 use assembly::parse_bonded_assembly;
-use bodies::{parse_binary, parse_bodies};
+use bodies::parse_bodies;
 use values::{
     boundary_from_str, ct_method_from_str, enum_str, enum_str_or, extract_gradient_spec,
     get_census_jsons, get_f64, get_f64_or, get_source_json, get_source_jsons, get_usize,
     parse_azimuthal_shear, parse_outward_only_walls, solver_from_str,
 };
-pub(super) use values::timestepping_from_str;
+pub(super) use values::{optional, timestepping_from_str};
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -122,9 +122,7 @@ pub(super) fn parse_config(dict: &Bound<'_, PyDict>) -> PyResult<Config> {
         }
     }
 
-    let gamma = dict
-        .get_item("adiabatic_index")?
-        .and_then(|v| v.extract::<f64>().ok())
+    let gamma = optional::<f64>(dict, "adiabatic_index")?
         .unwrap_or(5.0 / 3.0);
     // gamma = 1 on an energy regime is a degenerate EOS: the adiabatic sound
     // speed gamma(gamma-1)e is identically zero, the CFL wave speed vanishes
@@ -142,7 +140,7 @@ pub(super) fn parse_config(dict: &Bound<'_, PyDict>) -> PyResult<Config> {
 
     let solver_name = enum_str(dict, "solver")?;
     // constrained-transport edge-emf scheme; contact is the default method.
-    let ct_method = ct_method_from_str(&enum_str_or(dict, "ct_method", "contact"))?;
+    let ct_method = ct_method_from_str(&enum_str_or(dict, "ct_method", "contact")?)?;
 
     // canonicalize the coordinate system: the three cylindrical python variants
     // (cylindrical / axis_cylindrical / planar_cylindrical) all map to the one
@@ -176,9 +174,7 @@ pub(super) fn parse_config(dict: &Bound<'_, PyDict>) -> PyResult<Config> {
         _ => Vec::new(),
     };
 
-    let restart_path = dict
-        .get_item("checkpoint_file")?
-        .and_then(|value| value.extract::<String>().ok())
+    let restart_path = optional::<String>(dict, "checkpoint_file")?
         .filter(|path| !path.is_empty());
     let requested = dict
         .get_item("field_precision")?
@@ -191,43 +187,28 @@ pub(super) fn parse_config(dict: &Bound<'_, PyDict>) -> PyResult<Config> {
         .map_err(PyValueError::new_err)?;
     let field_precision = crate::precision::resolve_precision(requested, restart_path.as_deref())
         .map_err(PyValueError::new_err)?;
+    let (bodies, binary) = parse_bodies(dict)?;
     let mut cfg = Config {
         // the problem class name (preserve case); blank if omitted.
-        name: dict
-            .get_item("name")
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract::<String>().ok())
+        name: optional::<String>(dict, "name")?
             .unwrap_or_default(),
-        config_source: dict
-            .get_item("config_source")
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract::<String>().ok())
+        config_source: optional::<String>(dict, "config_source")?
             .unwrap_or_else(|| "<unknown>".to_string()),
-        config_sha256: dict
-            .get_item("config_sha256")
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract::<String>().ok())
+        config_sha256: optional::<String>(dict, "config_sha256")?
             .unwrap_or_else(|| "unavailable".to_string()),
         regime: enum_str(dict, "regime")?,
         coord_system,
         // the spacetime background; flat ("minkowski") unless the config opts into GR.
-        spacetime: dict
-            .get_item("spacetime")
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract::<String>().ok())
+        spacetime: optional::<String>(dict, "spacetime")?
             .map(|s| s.to_lowercase())
             .unwrap_or_else(|| "minkowski".to_string()),
-        schwarzschild_mass: get_f64_or(dict, "schwarzschild_mass", 0.0),
-        kerr_spin: get_f64_or(dict, "kerr_spin", 0.0),
-        max_dt: get_f64_or(dict, "max_dt", 0.0),
-        retry_max_rejections: get_f64_or(dict, "retry_max_rejections", symbi_sim::retry_guard::RetryGuard::default().max_rejections as f64) as u32,
-        closure_staging_mb: get_f64_or(dict, "closure_staging_mb", CLOSURE_STAGING_DEFAULT_MB as f64) as usize,
-        retry_severe_ratio: get_f64_or(dict, "retry_severe_ratio", symbi_sim::retry_guard::RetryGuard::default().severe_ratio),
-        retry_sustained_steps: get_f64_or(dict, "retry_sustained_steps", symbi_sim::retry_guard::RetryGuard::default().sustained_steps as f64) as u32,
+        schwarzschild_mass: get_f64_or(dict, "schwarzschild_mass", 0.0)?,
+        kerr_spin: get_f64_or(dict, "kerr_spin", 0.0)?,
+        max_dt: get_f64_or(dict, "max_dt", 0.0)?,
+        retry_max_rejections: get_f64_or(dict, "retry_max_rejections", symbi_sim::retry_guard::RetryGuard::default().max_rejections as f64)? as u32,
+        closure_staging_mb: get_f64_or(dict, "closure_staging_mb", CLOSURE_STAGING_DEFAULT_MB as f64)? as usize,
+        retry_severe_ratio: get_f64_or(dict, "retry_severe_ratio", symbi_sim::retry_guard::RetryGuard::default().severe_ratio)?,
+        retry_sustained_steps: get_f64_or(dict, "retry_sustained_steps", symbi_sim::retry_guard::RetryGuard::default().sustained_steps as f64)? as u32,
         cyl_plane,
         dims,
         n_cells,
@@ -239,44 +220,20 @@ pub(super) fn parse_config(dict: &Bound<'_, PyDict>) -> PyResult<Config> {
         // isothermal sound speed (imhd) — the canonical `ambient_sound_speed`
         // field; adiabatic regimes ignore it.
         cs: {
-            let s = get_f64_or(dict, "ambient_sound_speed", 1.0);
+            let s = get_f64_or(dict, "ambient_sound_speed", 1.0)?;
             if s > 0.0 { s } else { 1.0 }
         },
-        locally_isothermal: dict
-            .get_item("locally_isothermal")
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract::<bool>().ok())
+        locally_isothermal: optional::<bool>(dict, "locally_isothermal")?
             .unwrap_or(false),
-        live_monitor: dict
-            .get_item("live_monitor")
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract::<bool>().ok())
+        live_monitor: optional::<bool>(dict, "live_monitor")?
             .unwrap_or(false),
-        refinement_enabled: dict
-            .get_item("refinement_enabled")
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract::<bool>().ok())
+        refinement_enabled: optional::<bool>(dict, "refinement_enabled")?
             .unwrap_or(false),
-        refinement_regions: dict
-            .get_item("refinement_regions")
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract::<Vec<Vec<f64>>>().ok())
+        refinement_regions: optional::<Vec<Vec<f64>>>(dict, "refinement_regions")?
             .unwrap_or_default(),
-        mesh_motion: dict
-            .get_item("mesh_motion")
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract::<bool>().ok())
+        mesh_motion: optional::<bool>(dict, "mesh_motion")?
             .unwrap_or(false),
-        is_homologous: dict
-            .get_item("is_homologous")
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract::<bool>().ok())
+        is_homologous: optional::<bool>(dict, "is_homologous")?
             .unwrap_or(false),
         // placeholders; filled from the a/adot callables in run_simulation.
         scale_a0: 1.0,
@@ -286,62 +243,41 @@ pub(super) fn parse_config(dict: &Bound<'_, PyDict>) -> PyResult<Config> {
         coupled_rk3: dict.get_item("coupled_rk3")?.map(|value| value.extract::<bool>()).transpose()?.unwrap_or(false),
         poynting_energy_flux: false,
         ct_method,
-        reconstruction_name: enum_str_or(dict, "reconstruction", "plm"),
-        eos_name: enum_str_or(dict, "eos", "ideal"),
-        ppm_flatten_onset: get_f64_or(dict, "ppm_flatten_onset", 0.0),
-        ppm_flatten_full: get_f64_or(dict, "ppm_flatten_full", 0.0),
+        reconstruction_name: enum_str_or(dict, "reconstruction", "plm")?,
+        eos_name: enum_str_or(dict, "eos", "ideal")?,
+        ppm_flatten_onset: get_f64_or(dict, "ppm_flatten_onset", 0.0)?,
+        ppm_flatten_full: get_f64_or(dict, "ppm_flatten_full", 0.0)?,
         timestepping: timestepping_from_str(&enum_str(dict, "timestepping")?)?,
-        plm_theta: get_f64_or(dict, "plm_theta", 1.5),
-        wb_reconstruction: dict
-            .get_item("wb_reconstruction")
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract::<bool>().ok())
+        plm_theta: get_f64_or(dict, "plm_theta", 1.5)?,
+        wb_reconstruction: optional::<bool>(dict, "wb_reconstruction")?
             .unwrap_or(false),
-        dlogt: get_f64_or(dict, "dlogt", 0.0),
-        velocity_components: dict
-            .get_item("velocity_components")
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract::<Option<usize>>().ok())
-            .flatten(),
+        dlogt: get_f64_or(dict, "dlogt", 0.0)?,
+        velocity_components: optional::<usize>(dict, "velocity_components")?,
         azimuthal_shear: parse_azimuthal_shear(dict)?,
         outward_only_walls: parse_outward_only_walls(dict)?,
-        viscosity: get_f64_or(dict, "viscosity", 0.0),
-        alpha: get_f64_or(dict, "viscosity_alpha", 0.0),
-        bare_alpha_key: dict.get_item("alpha").ok().flatten().is_some(),
-        resistivity: get_f64_or(dict, "resistivity", 0.0),
-        excision_radius: get_f64_or(dict, "excision_radius", 0.0),
-        horizon_ledger: dict
-            .get_item("horizon_ledger")
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract::<bool>().ok())
+        viscosity: get_f64_or(dict, "viscosity", 0.0)?,
+        alpha: get_f64_or(dict, "viscosity_alpha", 0.0)?,
+        bare_alpha_key: dict.get_item("alpha")?.is_some(),
+        resistivity: get_f64_or(dict, "resistivity", 0.0)?,
+        excision_radius: get_f64_or(dict, "excision_radius", 0.0)?,
+        horizon_ledger: optional::<bool>(dict, "horizon_ledger")?
             .unwrap_or(false),
-        receipts: dict.get_item("conservation_receipts").ok().flatten().and_then(|v| v.extract::<bool>().ok()).unwrap_or(false),
+        receipts: optional::<bool>(dict, "conservation_receipts")?.unwrap_or(false),
         excision_rho_scale: 1.0,
         excision_pre_scale: 1.0,
         agreed_excision_scales: std::sync::OnceLock::new(),
-        x1_spacing: enum_str_or(dict, "x1_spacing", "linear"),
-        x1_spacing_ratio: get_f64_or(dict, "x1_spacing_ratio", 1.0),
-        x2_spacing: enum_str_or(dict, "x2_spacing", "linear"),
-        x2_spacing_ratio: get_f64_or(dict, "x2_spacing_ratio", 1.0),
-        x3_spacing: enum_str_or(dict, "x3_spacing", "linear"),
-        x3_spacing_ratio: get_f64_or(dict, "x3_spacing_ratio", 1.0),
-        start_time: get_f64_or(dict, "start_time", 0.0),
-        checkpoint_log_anchor: get_f64_or(dict, "checkpoint_log_anchor", 0.0),
-        checkpoint_index: dict
-            .get_item("checkpoint_index")
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract::<u64>().ok())
+        x1_spacing: enum_str_or(dict, "x1_spacing", "linear")?,
+        x1_spacing_ratio: get_f64_or(dict, "x1_spacing_ratio", 1.0)?,
+        x2_spacing: enum_str_or(dict, "x2_spacing", "linear")?,
+        x2_spacing_ratio: get_f64_or(dict, "x2_spacing_ratio", 1.0)?,
+        x3_spacing: enum_str_or(dict, "x3_spacing", "linear")?,
+        x3_spacing_ratio: get_f64_or(dict, "x3_spacing_ratio", 1.0)?,
+        start_time: get_f64_or(dict, "start_time", 0.0)?,
+        checkpoint_log_anchor: get_f64_or(dict, "checkpoint_log_anchor", 0.0)?,
+        checkpoint_index: optional::<u64>(dict, "checkpoint_index")?
             .unwrap_or(0),
         t_final: get_f64(dict, "end_time")?,
-        max_steps: dict
-            .get_item("max_steps")
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract::<u64>().ok())
+        max_steps: optional::<u64>(dict, "max_steps")?
             .unwrap_or(0),
         checkpoint_interval: get_f64(dict, "checkpoint_interval")?,
         data_dir: dict
@@ -351,49 +287,29 @@ pub(super) fn parse_config(dict: &Bound<'_, PyDict>) -> PyResult<Config> {
         restart_path,
         field_precision,
         time_unit: {
-            let u = get_f64_or(dict, "time_unit", 1.0);
+            let u = get_f64_or(dict, "time_unit", 1.0)?;
             if u > 0.0 { u } else { 1.0 }
         },
-        time_unit_label: dict
-            .get_item("time_unit_label")
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract::<String>().ok())
+        time_unit_label: optional::<String>(dict, "time_unit_label")?
             .unwrap_or_else(|| "t".to_string()),
-        bodies: parse_bodies(dict)?,
+        bodies,
         bonded_assembly: parse_bonded_assembly(dict)?,
-        n_tracers: dict
-            .get_item("n_tracers")
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract::<i64>().ok())
+        n_tracers: optional::<i64>(dict, "n_tracers")?
             .map(|v| v.max(0) as usize)
             .unwrap_or(0),
-        tracer_scheme: dict
-            .get_item("tracer_scheme")
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract::<String>().ok())
+        tracer_scheme: optional::<String>(dict, "tracer_scheme")?
             .unwrap_or_else(|| "discrete".to_string()),
         chi_ic: Vec::new(),
         chi_owned: std::collections::HashMap::new(),
         cohort_ic: Vec::new(),
         population_restored: false,
-        binary: parse_binary(dict)?,
-        diagnostic_interval: get_f64_or(dict, "diagnostic_interval", 0.0),
-        n_gpus: dict
-            .get_item("gpus")
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract::<usize>().ok())
+        binary,
+        diagnostic_interval: get_f64_or(dict, "diagnostic_interval", 0.0)?,
+        n_gpus: optional::<usize>(dict, "gpus")?
             .unwrap_or(1)
             .max(1),
         root: None,
-        decompose: dict
-            .get_item("decompose")
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract::<Vec<Vec<usize>>>().ok())
+        decompose: optional::<Vec<Vec<usize>>>(dict, "decompose")?
             .unwrap_or_default(),
         // ordered source configs use the sole public source-expression wire.
         source_jsons: get_source_jsons(dict)?,
@@ -401,11 +317,7 @@ pub(super) fn parse_config(dict: &Bound<'_, PyDict>) -> PyResult<Config> {
         census_jsons: get_census_jsons(dict)?,
         motion_json: get_source_json(dict, "scale_factor_expressions")?,
         equilibrium_json: get_source_json(dict, "equilibrium_expressions")?,
-        seed_from_equilibrium: dict
-            .get_item("seed_from_equilibrium")
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract::<bool>().ok())
+        seed_from_equilibrium: optional::<bool>(dict, "seed_from_equilibrium")?
             .unwrap_or(false),
         perturbation_json: get_source_json(dict, "perturbation_expressions")?,
         driven_exprs,

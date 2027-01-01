@@ -5,109 +5,73 @@
 // validate the shape and coupling data while their field paths are available.
 //
 // usage:
-//  let bodies = parse_bodies(dict)?;
+//  let (bodies, binary) = parse_bodies(dict)?;
 // =============================================================================
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use super::values::get_f64_or;
+use super::values::{get_f64_or, optional};
 use crate::config::{BinaryCfg, BodyParams, MagneticSlipParams};
 
 /// read the binary components first, followed by the configured immersed bodies.
-pub(super) fn parse_bodies(dict: &Bound<'_, PyDict>) -> PyResult<Vec<BodyParams>> {
-    let mut out: Vec<BodyParams> = Vec::new();
-    // the gravitational body-system branch (`body_system.binary_config`): the binary components are
-    // gravitating accretors whose initial positions/velocities come from the Keplerian orbit (the
-    // config leaves the component positions at the origin, delegating the ICs to the backend). the
-    // orbit itself is attached separately via `parse_binary` -> `with_binary_params`.
-    parse_binary_components(dict, &mut out)?;
-    let Ok(Some(obj)) = dict.get_item("immersed_bodies") else {
-        return Ok(out);
-    };
-    let Ok(list) = obj.extract::<Vec<Bound<'_, PyAny>>>() else {
-        return Ok(out);
-    };
+pub(super) fn parse_bodies(dict: &Bound<'_, PyDict>) -> PyResult<(Vec<BodyParams>, Option<BinaryCfg>)> {
+    let mut out = Vec::new();
+    let binary = parse_binary(dict, &mut out)?;
+    let list: Vec<Bound<'_, PyDict>> = optional(dict, "immersed_bodies")?.unwrap_or_default();
     out.reserve(list.len());
-    for (index, item) in list.iter().enumerate() {
-        let Ok(b) = item.cast::<PyDict>() else {
-            continue;
-        };
+    for (index, b) in list.iter().enumerate() {
         let path = format!("immersed_bodies[{index}]");
-        let f = |k: &str| -> f64 {
-            b.get_item(k)
-                .ok()
-                .flatten()
-                .and_then(|v| v.extract().ok())
-                .unwrap_or(0.0)
-        };
-        let v = |k: &str| -> Vec<f64> {
-            b.get_item(k)
-                .ok()
-                .flatten()
-                .and_then(|x| x.extract().ok())
-                .unwrap_or_default()
-        };
-        let capability: u64 = b
-            .get_item("capability")
-            .ok()
-            .flatten()
-            .and_then(|x| x.extract().ok())
-            .unwrap_or(1);
-        let two_way_coupling: bool = b
-            .get_item("two_way_coupling")
-            .ok()
-            .flatten()
-            .and_then(|x| x.extract().ok())
-            .unwrap_or(false);
-        let softening = sub_f64(b, "gravitational", "softening_length", 0.0);
+        let capability = optional(b, "capability")?.unwrap_or(1);
+        let two_way_coupling = optional(b, "two_way_coupling")?.unwrap_or(false);
+        let softening = nested(b, "gravitational", "softening_length")?.unwrap_or(0.0);
         // the family selector rides as a string so a config reads as physics, not a flag.
         // the vocabulary is validated on the python side (`GravitationalProperties`), which is
         // where a typo can be reported against the line that wrote it.
         let softening_kind =
-            if sub_str(b, "gravitational", "softening_kind", "plummer") == "compact" {
+            if nested::<String>(b, "gravitational", "softening_kind")?.as_deref().unwrap_or("plummer") == "compact" {
                 1.0
             } else {
                 0.0
             };
-        let accretion_radius = sub_f64(b, "accretion", "accretion_radius", 0.0);
-        let sink_rate = sub_f64(b, "accretion", "sink_rate", 0.0);
-        let porosity = sub_f64_opt(b, "accretion", "porosity");
-        let torque_free_xi = sub_f64_opt(b, "accretion", "torque_free_xi");
+        let accretion_radius = nested(b, "accretion", "accretion_radius")?.unwrap_or(0.0);
+        let sink_rate = nested(b, "accretion", "sink_rate")?.unwrap_or(0.0);
+        let porosity = nested(b, "accretion", "porosity")?;
+        let torque_free_xi = nested(b, "accretion", "torque_free_xi")?;
         // the rigid wall (capability rigid = 1<<4) is the drain-off porous surface; its
         // dials live in the `rigid` block (a rigid body has no `accretion` block). free
         // slip (apply_no_slip False) zeroes the tangential channel exactly.
         const RIGID_BIT: u64 = 1 << 4;
         let is_rigid = capability & RIGID_BIT != 0;
-        let inertia = sub_f64(b, "rigid", "inertia", 0.0);
-        let no_slip = sub_bool(b, "rigid", "apply_no_slip", true);
+        let inertia = nested(b, "rigid", "inertia")?.unwrap_or(0.0);
+        let no_slip = nested(b, "rigid", "apply_no_slip")?.unwrap_or(true);
         let shape_json = get_shape_json(b, &path)?;
-        let omega = sub_f64(b, "rigid", "omega", 0.0);
-        let spin_axis = sub_vec3(b, "rigid", "spin_axis", [0.0, 0.0, 1.0]);
+        let omega = nested(b, "rigid", "omega")?.unwrap_or(0.0);
+        let spin_axis = nested(b, "rigid", "spin_axis")?.unwrap_or([0.0, 0.0, 1.0]);
         // all-zero sentinel = unspecified (isotropic); a valid tensor has all moments > 0.
-        let inertia_principal = sub_vec3(b, "rigid", "inertia_principal", [0.0, 0.0, 0.0]);
+        let inertia_principal = nested(b, "rigid", "inertia_principal")?.unwrap_or([0.0, 0.0, 0.0]);
         let (k_eta_n, k_eta_t) = if is_rigid {
             (
-                sub_f64(b, "rigid", "k_eta_n", 1.0),
+                nested(b, "rigid", "k_eta_n")?.unwrap_or(1.0),
                 if no_slip {
-                    sub_f64(b, "rigid", "k_eta_t", 1.0)
+                    nested(b, "rigid", "k_eta_t")?.unwrap_or(1.0)
                 } else {
                     0.0
                 },
             )
         } else {
             (
-                sub_f64(b, "accretion", "k_eta_n", 0.0),
-                sub_f64(b, "accretion", "k_eta_t", 0.0),
+                nested(b, "accretion", "k_eta_n")?.unwrap_or(0.0),
+                nested(b, "accretion", "k_eta_t")?.unwrap_or(0.0),
             )
         };
         out.push(BodyParams {
             capability,
-            mass: f("mass"),
-            radius: f("radius"),
-            position: v("position"),
-            velocity: v("velocity"),
+            mass: get_f64_or(b, "mass", 0.0)?,
+            radius: get_f64_or(b, "radius", 0.0)?,
+            position: optional(b, "position")?.unwrap_or_default(),
+            velocity: optional(b, "velocity")?.unwrap_or_default(),
             softening,
             softening_kind,
             accretion_radius,
@@ -123,11 +87,11 @@ pub(super) fn parse_bodies(dict: &Bound<'_, PyDict>) -> PyResult<Vec<BodyParams>
             spin_axis,
             inertia_principal,
             two_way_coupling,
-            magnetic_resistivity: sub_f64_opt(b, "magnetic", "resistivity"),
+            magnetic_resistivity: nested(b, "magnetic", "resistivity")?,
             magnetic_slip: parse_magnetic_slip(b, &path)?,
         });
     }
-    Ok(out)
+    Ok((out, binary))
 }
 
 /// the `magnetic.slip` group, when the body declares the magnetic slip. a declared group with a
@@ -136,26 +100,14 @@ fn parse_magnetic_slip(
     body: &Bound<'_, PyDict>,
     path: &str,
 ) -> PyResult<Option<MagneticSlipParams>> {
-    let Some(slip) = body
-        .get_item("magnetic")
-        .ok()
-        .flatten()
-        .and_then(|g| g.cast::<PyDict>().ok().cloned())
-        .and_then(|gd| gd.get_item("slip").ok().flatten())
-        .and_then(|sl| sl.cast::<PyDict>().ok().cloned())
-    else {
+    let Some(slip) = nested::<Bound<'_, PyDict>>(body, "magnetic", "slip")? else {
         return Ok(None);
     };
     let f = |key: &str| -> PyResult<f64> {
-        slip.get_item(key)
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract().ok())
-            .ok_or_else(|| {
-                PyValueError::new_err(format!(
-                    "{path}.magnetic.slip.{key} is missing or not a number"
-                ))
-            })
+        let invalid = || PyValueError::new_err(format!(
+            "{path}.magnetic.slip.{key} is missing or not a number"
+        ));
+        optional(&slip, key).map_err(|_| invalid())?.ok_or_else(invalid)
     };
     Ok(Some(MagneticSlipParams {
         diffusivity_ratio: f("diffusivity_ratio")?,
@@ -164,14 +116,6 @@ fn parse_magnetic_slip(
         field_regularization: f("field_regularization")?,
         placement: f("placement")?,
     }))
-}
-
-/// the `body_system.binary_config` sub-dict, if the config carries a gravitational binary.
-fn binary_config_dict<'py>(dict: &Bound<'py, PyDict>) -> Option<Bound<'py, PyDict>> {
-    let bs = dict.get_item("body_system").ok().flatten()?;
-    let bs = bs.cast_into::<PyDict>().ok()?;
-    let bc = bs.get_item("binary_config").ok().flatten()?;
-    bc.cast_into::<PyDict>().ok()
 }
 
 /// the backend reference frame a body system names: inertial, corotating or stationary
@@ -235,118 +179,59 @@ fn binary_admission(
     Ok(())
 }
 
-/// the reference frame `body_system.reference_frame` names (inertial when absent)
-fn body_system_frame(dict: &Bound<'_, PyDict>) -> Result<symbi_ib::ReferenceFrame, String> {
-    let name = dict
-        .get_item("body_system")
-        .ok()
-        .flatten()
-        .and_then(|bs| bs.cast_into::<PyDict>().ok())
-        .and_then(|bs| bs.get_item("reference_frame").ok().flatten())
-        .and_then(|v| v.extract::<String>().ok())
-        .unwrap_or_else(|| "inertial".to_string());
-    parse_reference_frame(&name)
-}
-
-pub(super) fn parse_binary(dict: &Bound<'_, PyDict>) -> PyResult<Option<BinaryCfg>> {
-    let Some(bc) = binary_config_dict(dict) else {
+/// decode the orbit and its components together so admission and seeding use the same inputs.
+fn parse_binary(
+    dict: &Bound<'_, PyDict>,
+    out: &mut Vec<BodyParams>,
+) -> PyResult<Option<BinaryCfg>> {
+    const ACCRETION: u64 = 2;
+    let Some(system) = optional::<Bound<'_, PyDict>>(dict, "body_system")? else {
         return Ok(None);
     };
-    let frame = body_system_frame(dict).map_err(PyValueError::new_err)?;
-    let prescribed_motion = dict
-        .get_item("body_system")
-        .ok()
-        .flatten()
-        .and_then(|bs| bs.cast_into::<PyDict>().ok())
-        .and_then(|bs| bs.get_item("prescribed_motion").ok().flatten())
-        .and_then(|v| v.extract::<bool>().ok())
-        .unwrap_or(true);
-    let two_way: Vec<bool> = bc
-        .get_item("components")
-        .ok()
-        .flatten()
-        .and_then(|c| c.extract::<Vec<Bound<'_, PyAny>>>().ok())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|c| c.cast::<PyDict>().ok())
-        .map(|c| {
-            c.get_item("two_way_coupling")
-                .ok()
-                .flatten()
-                .and_then(|v| v.extract::<bool>().ok())
-                .unwrap_or(false)
-        })
-        .collect();
-    let eccentricity = get_f64_or(&bc, "eccentricity", 0.0);
-    binary_admission(frame, prescribed_motion, eccentricity, &two_way).map_err(PyValueError::new_err)?;
-    Ok(Some(BinaryCfg {
-        total_mass: get_f64_or(&bc, "total_mass", 1.0),
-        semi_major: get_f64_or(&bc, "semi_major", 1.0),
-        eccentricity,
-        mass_ratio: get_f64_or(&bc, "mass_ratio", 1.0),
-        frame,
-    }))
-}
-
-/// append the binary components as gravitating (and, if `is_an_accretor`, accreting) bodies, with
-/// their initial positions/velocities from the circular Keplerian orbit about the com (the config
-/// leaves the component positions at the origin and delegates the ICs to `keplerian_binary`).
-fn parse_binary_components(dict: &Bound<'_, PyDict>, out: &mut Vec<BodyParams>) -> PyResult<()> {
-    const ACCRETION: u64 = 2;
-    let Some(bc) = binary_config_dict(dict) else {
-        return Ok(());
+    let Some(bc) = optional::<Bound<'_, PyDict>>(&system, "binary_config")? else {
+        return Ok(None);
     };
-    let total_mass = get_f64_or(&bc, "total_mass", 1.0);
-    let semi_major = get_f64_or(&bc, "semi_major", 1.0);
-    let mass_ratio = get_f64_or(&bc, "mass_ratio", 1.0);
-    // the frame-relative initial state; an unknown frame name is refused by `parse_binary`
-    let frame = body_system_frame(dict).unwrap_or(symbi_ib::ReferenceFrame::Inertial);
-    let eccentricity = get_f64_or(&bc, "eccentricity", 0.0);
-    // `parse_binary` refuses an eccentricity outside a bound orbit and an eccentric orbit in any frame
-    // but the inertial one
-    let [(p1, v1, _), (p2, v2, _)] = if eccentricity != 0.0 && (0.0..1.0).contains(&eccentricity) {
+    let name = optional::<String>(&system, "reference_frame")?;
+    let frame = parse_reference_frame(name.as_deref().unwrap_or("inertial"))
+        .map_err(PyValueError::new_err)?;
+    let prescribed_motion = optional(&system, "prescribed_motion")?.unwrap_or(true);
+    let components: Vec<Bound<'_, PyDict>> = optional(&bc, "components")?.unwrap_or_default();
+    let two_way = components.iter()
+        .map(|component| Ok(optional(component, "two_way_coupling")?.unwrap_or(false)))
+        .collect::<PyResult<Vec<bool>>>()?;
+    let eccentricity = get_f64_or(&bc, "eccentricity", 0.0)?;
+    binary_admission(frame, prescribed_motion, eccentricity, &two_way).map_err(PyValueError::new_err)?;
+    let total_mass = get_f64_or(&bc, "total_mass", 1.0)?;
+    let semi_major = get_f64_or(&bc, "semi_major", 1.0)?;
+    let mass_ratio = get_f64_or(&bc, "mass_ratio", 1.0)?;
+    let [(p1, v1, _), (p2, v2, _)] = if eccentricity != 0.0 {
         symbi_ib::eccentric_binary_state::<f64>(total_mass, semi_major, eccentricity, mass_ratio)
     } else {
         symbi_ib::circular_binary_state::<f64>(total_mass, semi_major, mass_ratio, frame)
     };
     let ics = [(p1, v1), (p2, v2)];
-    let Ok(Some(comps)) = bc.get_item("components") else {
-        return Ok(());
-    };
-    let Ok(comps) = comps.extract::<Vec<Bound<'_, PyAny>>>() else {
-        return Ok(());
-    };
-    for (i, comp) in comps.iter().enumerate() {
-        let Ok(c) = comp.cast::<PyDict>() else {
-            continue;
-        };
-        let has_accretion = c.get_item("accretion").ok().flatten().is_some();
-        let (pos, vel) = ics.get(i).copied().unwrap_or((p1, v1));
-        let two_way = c
-            .get_item("two_way_coupling")
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract().ok())
-            .unwrap_or(false);
+    for (ii, (c, two_way)) in components.iter().zip(two_way).enumerate() {
+        let has_accretion = c.get_item("accretion")?.is_some();
+        let (pos, vel) = ics.get(ii).copied().unwrap_or((p1, v1));
         out.push(BodyParams {
             capability: if has_accretion { ACCRETION } else { 1 },
-            mass: get_f64_or(c, "mass", 0.0),
-            radius: get_f64_or(c, "radius", 0.0),
+            mass: get_f64_or(c, "mass", 0.0)?,
+            radius: get_f64_or(c, "radius", 0.0)?,
             position: vec![pos[0], pos[1]],
             velocity: vec![vel[0], vel[1]],
-            softening: sub_f64(c, "gravitational", "softening_length", 0.0),
-            softening_kind: if sub_str(c, "gravitational", "softening_kind", "plummer") == "compact"
+            softening: nested(c, "gravitational", "softening_length")?.unwrap_or(0.0),
+            softening_kind: if nested::<String>(c, "gravitational", "softening_kind")?.as_deref().unwrap_or("plummer") == "compact"
             {
                 1.0
             } else {
                 0.0
             },
-            accretion_radius: sub_f64(c, "accretion", "accretion_radius", 0.0),
-            sink_rate: sub_f64(c, "accretion", "sink_rate", 0.0),
-            porosity: sub_f64_opt(c, "accretion", "porosity"),
-            k_eta_n: sub_f64(c, "accretion", "k_eta_n", 0.0),
-            k_eta_t: sub_f64(c, "accretion", "k_eta_t", 0.0),
-            torque_free_xi: sub_f64_opt(c, "accretion", "torque_free_xi"),
+            accretion_radius: nested(c, "accretion", "accretion_radius")?.unwrap_or(0.0),
+            sink_rate: nested(c, "accretion", "sink_rate")?.unwrap_or(0.0),
+            porosity: nested(c, "accretion", "porosity")?,
+            k_eta_n: nested(c, "accretion", "k_eta_n")?.unwrap_or(0.0),
+            k_eta_t: nested(c, "accretion", "k_eta_t")?.unwrap_or(0.0),
+            torque_free_xi: nested(c, "accretion", "torque_free_xi")?,
             inertia: 0.0,
             no_slip: true,
             shape_json: None,
@@ -354,43 +239,26 @@ fn parse_binary_components(dict: &Bound<'_, PyDict>, out: &mut Vec<BodyParams>) 
             spin_axis: [0.0, 0.0, 1.0],
             inertia_principal: [0.0, 0.0, 0.0],
             two_way_coupling: two_way,
-            magnetic_resistivity: sub_f64_opt(c, "magnetic", "resistivity"),
+            magnetic_resistivity: nested(c, "magnetic", "resistivity")?,
             magnetic_slip: parse_magnetic_slip(
                 c,
-                &format!("body_system.binary_config.components[{i}]"),
+                &format!("body_system.binary_config.components[{ii}]"),
             )?,
         });
     }
-    Ok(())
+    Ok(Some(BinaryCfg { total_mass, semi_major, eccentricity, mass_ratio, frame }))
 }
 
-/// read `body[group][key]` as f64 (the nested ImmersedBodyConfig sub-dicts like
-/// `gravitational` / `accretion`), returning `default` when absent or null.
-fn sub_f64(body: &Bound<'_, PyDict>, group: &str, key: &str, default: f64) -> f64 {
-    sub_f64_opt(body, group, key).unwrap_or(default)
-}
-
-/// the string twin of `sub_f64`: a nested `body[group][key]` string, or `default` when the
-/// group or key is absent. used by selectors that name a physical model, not set a number.
-fn sub_str(body: &Bound<'_, PyDict>, group: &str, key: &str, default: &str) -> String {
-    body.get_item(group)
-        .ok()
-        .flatten()
-        .and_then(|g| g.cast::<PyDict>().ok().cloned())
-        .and_then(|gd| gd.get_item(key).ok().flatten())
-        .and_then(|val| val.extract::<String>().ok())
-        .unwrap_or_else(|| default.to_string())
-}
-
-/// like `sub_f64` but absent / null / non-numeric is `None` — for dials whose
-/// absence means a different code path (e.g. porosity: None = the pure drain).
-fn sub_f64_opt(body: &Bound<'_, PyDict>, group: &str, key: &str) -> Option<f64> {
-    body.get_item(group)
-        .ok()
-        .flatten()
-        .and_then(|g| g.cast::<PyDict>().ok().cloned())
-        .and_then(|gd| gd.get_item(key).ok().flatten())
-        .and_then(|val| val.extract().ok())
+/// each optional sub-dictionary preserves the distinction between absent and malformed data.
+fn nested<'py, T: pyo3::conversion::FromPyObjectOwned<'py>>(
+    body: &Bound<'py, PyDict>,
+    group: &str,
+    key: &str,
+) -> PyResult<Option<T>> {
+    let Some(fields) = optional::<Bound<'py, PyDict>>(body, group)? else {
+        return Ok(None);
+    };
+    optional(&fields, key).map_err(|err| PyValueError::new_err(format!("{group}.{key}: {err}")))
 }
 
 /// read the rigid-wall shape CSG (`body["rigid"]["shape"]["wire"]`) and return it as a json string
@@ -399,24 +267,13 @@ fn sub_f64_opt(body: &Bound<'_, PyDict>, group: &str, key: &str) -> Option<f64> 
 /// convention. a declared shape that has no wire, fails to serialize, or fails the shape parser
 /// raises `ValueError` naming `{path}.rigid.shape`.
 fn get_shape_json(body: &Bound<'_, PyDict>, path: &str) -> PyResult<Option<String>> {
-    // a key that is present with a value other than python None.
-    fn declared<'py>(dict: &Bound<'py, PyDict>, key: &str) -> Option<Bound<'py, PyAny>> {
-        dict.get_item(key).ok().flatten().filter(|v| !v.is_none())
-    }
-    let Some(rigid) = declared(body, "rigid").and_then(|r| r.cast_into::<PyDict>().ok()) else {
-        return Ok(None);
-    };
-    let Some(shape) = declared(&rigid, "shape") else {
+    let Some(shape) = nested::<Bound<'_, PyAny>>(body, "rigid", "shape")? else {
         return Ok(None);
     };
     let field = format!("{path}.rigid.shape");
-    let wire = shape
-        .cast::<PyDict>()
-        .ok()
-        .and_then(|s| declared(s, "wire"))
-        .ok_or_else(|| {
-            PyValueError::new_err(format!("{field}: the declared shape is missing its `wire` dict"))
-        })?;
+    let missing = || PyValueError::new_err(format!("{field}: the declared shape is missing its `wire` dict"));
+    let wire = shape.cast::<PyDict>().map_err(|_| missing())?
+        .get_item("wire")?.filter(|value| !value.is_none()).ok_or_else(missing)?;
     let json: String = wire
         .py()
         .import("json")?
@@ -426,33 +283,6 @@ fn get_shape_json(body: &Bound<'_, PyDict>, path: &str) -> PyResult<Option<Strin
     symbi_ib::sdf::SdfExpr::<f64, 3>::from_json(&json)
         .map_err(|e| PyValueError::new_err(format!("{field}: {e}")))?;
     Ok(Some(json))
-}
-
-/// read a 3-vector from a body sub-block (`body[group][key]` = `[x, y, z]`); absent / wrong-arity
-/// -> `default`.
-fn sub_vec3(body: &Bound<'_, PyDict>, group: &str, key: &str, default: [f64; 3]) -> [f64; 3] {
-    let v: Option<Vec<f64>> = body
-        .get_item(group)
-        .ok()
-        .flatten()
-        .and_then(|g| g.cast::<PyDict>().ok().cloned())
-        .and_then(|gd| gd.get_item(key).ok().flatten())
-        .and_then(|val| val.extract().ok());
-    match v {
-        Some(v) if v.len() == 3 => [v[0], v[1], v[2]],
-        _ => default,
-    }
-}
-
-/// read a bool from a body sub-block (`body[group][key]`); absent / non-bool -> `default`.
-fn sub_bool(body: &Bound<'_, PyDict>, group: &str, key: &str, default: bool) -> bool {
-    body.get_item(group)
-        .ok()
-        .flatten()
-        .and_then(|g| g.cast::<PyDict>().ok().cloned())
-        .and_then(|gd| gd.get_item(key).ok().flatten())
-        .and_then(|val| val.extract().ok())
-        .unwrap_or(default)
 }
 
 #[cfg(test)]

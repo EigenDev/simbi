@@ -338,3 +338,39 @@ def test_isothermal_raw_density_source_is_valid() -> None:
             "isothermal": True,
         }
     )
+
+
+@pytest.mark.simulation
+@pytest.mark.parametrize("key", [
+    "adiabatic_index", "checkpoint_file", "ct_method", "eos", "spacetime",
+    "plm_theta", "viscosity", "resistivity", "velocity_components", "gpus",
+    "max_steps", "checkpoint_index", "diagnostic_interval", "conservation_receipts",
+    "refinement_regions", "outward_only_walls", "viscous_stress", "decompose",
+    "body_system", "immersed_bodies",
+])
+def test_a_malformed_execution_value_cannot_select_a_default(key):
+    from simbi.libs import cpu_ext
+
+    wire = to_execution_dict(SodProblem())
+    cpu_ext.validate_simulation(sim_info=wire)
+    wire[key] = object()
+    with pytest.raises(ValueError, match=key):
+        cpu_ext.validate_simulation(sim_info=wire)
+
+
+@pytest.mark.simulation
+@pytest.mark.parametrize("body,field", [
+    (object(), "immersed_bodies"),
+    ({"mass": "bad"}, "mass"),
+    ({"position": "bad"}, "position"),
+    ({"magnetic": {"slip": "bad"}}, "slip"),
+    ({"rigid": {"spin_axis": [1.0, 2.0]}}, "spin_axis"),
+    ({"accretion": {"sink_rate": "bad"}}, "sink_rate"),
+])
+def test_malformed_body_fields_are_refused_by_name(body, field):
+    from simbi.libs import cpu_ext
+
+    wire = to_execution_dict(SodProblem())
+    wire["immersed_bodies"] = [body]
+    with pytest.raises(ValueError, match=field):
+        cpu_ext.validate_simulation(sim_info=wire)
