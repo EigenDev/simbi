@@ -774,7 +774,10 @@ def test_a_shared_face_mismatch_exits_every_worker_and_publishes_no_checkpoint(t
     run = _mhd_refused(out, 2, (2, 1), ["--max-steps", str(MHD_STEPS)], env={"SIMBI_FABRIC_INJECT": "face:1:3"})
     assert run.returncode != 0, f"the launch succeeded:\n{run.stdout}"
     assert sorted(run.exits) == [0, 1] and all(c != 0 for c in run.exits.values()), f"worker exit codes {run.exits}"
-    assert "shared-face mismatch on bface0" in run.stderr, run.stderr
+    # the terminal wraps a long checkpoint path and the audit message at the display width.
+    reason = " ".join(run.stderr.split())
+    assert "shared-face mismatch on bface0 across axis 0" in reason, run.stderr
+    assert "tile TileId(0) holds" in reason and "tile TileId(1) holds" in reason, run.stderr
     # the checkpoint of the primed state, written before the march, is the only file: no
     # checkpoint of a state after the perturbation, the final one included, was published
     published = sorted(out.glob("*.h5"))
