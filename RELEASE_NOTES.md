@@ -19,6 +19,9 @@ Development wheels report `0.10.0.dev0`.
 - Python and Rust expose a [coupled RK3 predictor](CAPABILITIES.md#coupled-prediction) for periodic 2.5D RMHD. Use `--timestepping rk3 --coupled-rk3` to request it. It supports fixed refinement, subcycling, collective retries, and restart across compatible partitions. The CPU and managed-memory GPU paths share the method.
 - Refined magnetic initialization exchanges shared face data before prolongation. This fixes an out-of-bounds read at a high-side tile cut.
 - Local runs and workers share Rust checks for the configuration, partition, and initial data. Malformed primitive rows, incomplete magnetic generators, and inconsistent copies of a padded transverse plane are refused before marching.
+- When a body diagnostics table needs the restart sample, SIMBI reads its force and torque from the checkpoint. A missing reaction on an evolved checkpoint or an incomplete final sample stops the restart. Preserve the original table when investigating an interrupted run.
+- A failed diagnostics or checkpoint write stops the run and reports the output path. On a worker launch, the coordinator passes the failure to its peers.
+- The native bindings reject malformed optional settings and damaged conservation records. The afterglow reader checks photon column lengths and requires a complete velocity vector when the catalog includes one.
 - The CLI returns a failure status if the requested backend is missing. Scripts can check the exit status before looking for a checkpoint.
 - The example library lives under [simbi_configs/examples](simbi_configs/examples). Run the [quick start](README.md#quick-start) from a checkout. A wheel installation can also run a configuration by path.
 
