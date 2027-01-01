@@ -141,8 +141,13 @@ def test_an_out_of_plane_value_after_the_seed_sample_is_transported(tmp_path, co
                     yield rho, vx, vy, 1e-8 if ii == 15 else vz, pre
 
             def field():
-                for ii, value in enumerate(bz()):
-                    yield 1e-8 if ii == 15 else value
+                # both faces of the padded axis describe the same transverse field.
+                cells = self.resolution[0] * self.resolution[1]
+                values = np.asarray(list(bz()))
+                assert values.size == 2 * cells
+                assert np.count_nonzero(values) == 0
+                values[[15, cells + 15]] = 1e-8
+                yield from values
 
             return (velocity if component == "v_z" else gas, bx, by, field if component == "B_z" else bz)
 
@@ -151,11 +156,31 @@ def test_an_out_of_plane_value_after_the_seed_sample_is_transported(tmp_path, co
     files = list(tmp_path.glob("*final*.h5"))
     assert len(files) == 1
     with h5py.File(files[0]) as checkpoint:
+        assert int(checkpoint["level_0"].attrs["iteration"]) == 1
         assert checkpoint["metadata"].attrs["poynting_energy_flux"]
         field = "v3" if component == "v_z" else "b3"
         values = np.asarray(checkpoint["level_0/partition_0/hydro/primitives"][field])
         assert np.isfinite(values).all()
         assert np.count_nonzero(values) > 1
+
+
+@pytest.mark.simulation
+@pytest.mark.parametrize("scheme", ["rk1", "rk2", "rk3"])
+def test_the_padded_field_cannot_conflict_with_its_first_plane(tmp_path, scheme):
+    class ConflictingBlast(MagneticBomb):
+        def initial_primitive_state(self):
+            gas, bx, by, bz = super().initial_primitive_state()
+
+            def field():
+                for ii, value in enumerate(bz()):
+                    yield 1e-8 if ii == 15 else value
+
+            return gas, bx, by, field
+
+    problem = ConflictingBlast(resolution=(32, 32), timestepping=scheme, data_directory=tmp_path)
+    with pytest.raises(RuntimeError, match="magnetic component 2 differs at transverse cell 15"):
+        runner.run(problem, compute_mode="cpu", max_steps=1)
+    assert not list(tmp_path.glob("*.h5"))
 
 
 @pytest.mark.simulation
