@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -76,13 +77,32 @@ def write_json(path, record):
 
 
 def run_pytest(command, attempt, timeout):
+    temporary = attempt / "tmp"
+    temporary.mkdir()
+    minimum = float(os.environ.get("SIMBI_PARITY_MIN_FREE_GB", "25")) * 2**30
+    volumes = {ROOT, temporary}
+
+    def check_space():
+        for directory in volumes:
+            if shutil.disk_usage(directory).free < minimum:
+                raise OSError(f"low disk space on {directory}")
+
+    check_space()
     with (attempt / "pytest.log").open("w") as log:
-        env = dict(os.environ, SIMBI_PARITY_RESULTS=str(attempt / "events.jsonl"))
+        env = dict(os.environ, SIMBI_PARITY_RESULTS=str(attempt / "events.jsonl"),
+                   TMPDIR=str(temporary), MPLCONFIGDIR=str(temporary / "mpl"))
         child = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
                                  env=env, start_new_session=True)
         try:
-            return child.wait(timeout)
-        except (KeyboardInterrupt, subprocess.TimeoutExpired):
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    return child.wait(min(20, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(command, timeout) from None
+                    check_space()
+        except (KeyboardInterrupt, OSError, subprocess.TimeoutExpired):
             # pytest's termination handler unwinds the harness and reaps its worker processes.
             os.killpg(child.pid, signal.SIGTERM)
             try:
@@ -96,6 +116,7 @@ def run_pytest(command, attempt, timeout):
 def evidence(attempt, identity):
     events = attempt / "events.jsonl"
     counts = Counter()
+    tests = set()
     sessions = []
     if events.exists():
         for line in events.read_text().splitlines():
@@ -103,12 +124,35 @@ def evidence(attempt, identity):
             if "session" in event:
                 sessions.append(event)
             if "test" in event:
+                tests.add(event["test"])
                 counts[event["outcome"]] += 1
+    complete = len(tests) == sum(counts.values()) and set(counts) <= {"passed", "skipped"}
     deselected = re.findall(r"\b(\d+) deselected\b", (attempt / "pytest.log").read_text(errors="replace"))
     counts["deselected"] = int(deselected[-1]) if deselected else 0
     matches = len(sessions) == 1 and not sessions[0]["stale"] and all(
         sessions[0].get(key) == value for key, value in identity.items())
-    return dict(counts), matches
+    return dict(counts), matches, complete
+
+
+def evidence_hashes(attempt):
+    return {name: file_digest(attempt / name) for name in ("pytest.log", "result.json", "events.jsonl")}
+
+
+def verified_attempt(directory, fingerprint):
+    """resume only from a complete attempt whose files match the saved measurements."""
+    try:
+        passed = json.loads((directory / "passed.json").read_text())
+        digests = passed.pop("sha256")
+        previous = directory / passed["attempt"]
+        if (previous.parent != directory or not previous.name.startswith("attempt-")
+                or passed["manifest_sha256"] != fingerprint or passed["status"] != "passed"
+                or evidence_hashes(previous) != digests):
+            return None
+        if json.loads((previous / "result.json").read_text()) == passed:
+            return passed
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return None
 
 
 def verify(out, groups, timeout, extra_inputs):
@@ -125,10 +169,8 @@ def verify(out, groups, timeout, extra_inputs):
         directory = out / f"group-{ii:03}"
         directory.mkdir(exist_ok=True)
         passed = directory / "passed.json"
-        record = json.loads(passed.read_text()) if passed.exists() else {}
-        previous = directory / record.get("attempt", "")
-        if (record.get("manifest_sha256") == fingerprint and record.get("status") == "passed"
-                and all((previous / name).is_file() for name in ("pytest.log", "result.json", "events.jsonl"))):
+        record = verified_attempt(directory, fingerprint)
+        if record:
             print(f"group {ii} resumed from {record['attempt']}", flush=True)
         else:
             attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=directory))
@@ -139,19 +181,22 @@ def verify(out, groups, timeout, extra_inputs):
             print(f"group {ii} running; {attempt / 'pytest.log'}", flush=True)
             try:
                 code = run_pytest(command, attempt, timeout)
-                counts, matches = evidence(attempt, candidate["identity"])
+                counts, matches, complete = evidence(attempt, candidate["identity"])
                 record.update(returncode=code, counts=counts)
                 if snapshot(extra_inputs) != candidate:
                     raise ValueError("candidate changed during verification")
-                if code or not matches or not counts.get("passed") or counts.get("failed"):
-                    raise ValueError(f"group {ii}: exit {code}, outcomes {counts}, identity match {matches}")
+                if code or not matches or not complete or not counts.get("passed"):
+                    raise ValueError(
+                        f"group {ii}: exit {code}, outcomes {counts}, identity match {matches}, "
+                        f"unique successful or skipped outcomes {complete}"
+                    )
             except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
                 record.update(status="incomplete", reason=str(error) or type(error).__name__, ended=time.time())
                 write_json(result, record)
                 raise
             record.update(status="passed", ended=time.time())
             write_json(result, record)
-            write_json(passed, record)
+            write_json(passed, dict(record, sha256=evidence_hashes(attempt)))
         totals.update(record["counts"])
     if snapshot(extra_inputs) != candidate:
         raise ValueError("candidate changed before completion")
