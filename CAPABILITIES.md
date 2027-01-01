@@ -44,30 +44,28 @@ The table describes implemented paths. CUDA and HIP require separate hardware ch
 
 ### Checking a CPU candidate
 
-Start from a clean checkout with the [build prerequisites](book/installation.md#what-you-need).
-The full acceptance run also requires the project fixtures under `simbi_configs/science`.
-The runner reports a missing fixture as incomplete coverage.
-Set `LEGACY_RZ` to the path of an archived, evolved 16 by 16 two-component (R, z)
-checkpoint from before the `plane_operator` tag. The restart test uses a private copy
-to verify that the reader refuses the ambiguous layout.
+Use a clean public checkout with the [build prerequisites](book/installation.md#what-you-need).
+The default run needs only the tracked tests and examples.
 
 ```bash
 set -euo pipefail
-: "${LEGACY_RZ:?set LEGACY_RZ to the archived checkpoint}"
-uv sync --locked --no-install-project
+uv sync --locked --no-install-project --python 3.13
 (cd src && cargo check --release --locked --workspace --all-targets -j 2)
 .venv/bin/python dev.py install --jobs 2
-.venv/bin/python -m scripts.verify_cpu --out "workspace/cpu-$(git rev-parse HEAD)" --legacy "$LEGACY_RZ"
+.venv/bin/python -m scripts.verify_cpu --out "workspace/cpu-$(git rev-parse HEAD)"
 ```
 
-The command runs ordinary Python tests, repository checks, and every test selected
-by `-m simulation`. The report in `cpu.json` lists device-only skips separately.
-Keep the output directory to resume the simulation groups. A group is reusable
-when the inputs match and its saved logs and results pass their digest checks.
-The input record covers the archived checkpoint and Python modules in
-`simbi_configs/science/projects`, including files outside the checkout.
-Use `--jobs` to run more than one simulation group at a time on a host with
-enough memory.
+The runner checks the installed extension against HEAD, runs the ordinary Python
+and repository tests, and accounts for every simulation test. The report in
+`cpu.json` lists device-only skips separately. Use `--jobs` to run independent
+groups in parallel. Rerunning with the same output path and options reuses groups
+whose inputs, logs, and results match their recorded digests.
+
+For the Rust regressions, package checks, and instructions to reproduce the
+historical restart test, see [Checking a release](RELEASING.md).
+Use `--legacy FILE` for that test and `--projects` for integration with a separate
+`simbi_configs/science/projects` checkout. Each option adds its own tests and
+input hashes. Use a separate output directory for each selection.
 
 ### Checking coupled RK3 on CUDA
 

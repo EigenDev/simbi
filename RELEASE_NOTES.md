@@ -1,6 +1,6 @@
 # Release notes
 
-## Unreleased
+## 0.10.0 (unreleased)
 
 Development wheels report `0.10.0.dev0`.
 
@@ -24,6 +24,11 @@ Development wheels report `0.10.0.dev0`.
 - The native bindings reject malformed optional settings and damaged conservation records. The afterglow reader checks photon column lengths and requires a complete velocity vector when the catalog includes one.
 - The CLI returns a failure status if the requested backend is missing. Scripts can check the exit status before looking for a checkpoint.
 - The example library lives under [simbi_configs/examples](simbi_configs/examples). Run the [quick start](README.md#quick-start) from a checkout. A wheel installation can also run a configuration by path.
+
+### Verification
+
+- [CPU acceptance](CAPABILITIES.md#checking-a-cpu-candidate) runs from a public checkout. The project integrations and archived checkpoint check have separate switches.
+- [Release checks](RELEASING.md) compare the source archive and CPU wheel to the checkout, install the wheel in a clean environment, and run a relativistic shock tube through the installed CLI.
 
 ### Upgrading
 

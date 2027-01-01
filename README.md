@@ -85,6 +85,7 @@ Where do you go from a shock tube? Try a [relativistic blast wave](book/examples
 | Pick a solver or a grid | [Regimes and coordinates](book/physics.md) · [Numerical methods](book/numerics.md) · [Mesh refinement](book/refinement.md) |
 | Run a bigger problem | [Multi-GPU and multi-process runs](book/parallel.md) · [Checkpoints and restarts](book/checkpoints.md) |
 | Look at the results | [Plots and movies](book/visualization.md) · [Profiles and tracers](book/diagnostics.md) · [Afterglows](book/afterglow.md) |
+| Check a build | [Supported configurations](CAPABILITIES.md) · [Reproducing a release](RELEASING.md) · [Release notes](RELEASE_NOTES.md) |
 | Dig into the code | [SYMBI and the Rust backend](book/symbi.md) · [Further reading](book/reading.md) |
 
 [Read the book on GitHub](book/SUMMARY.md) or serve it locally. You'll need [mdBook](https://rust-lang.github.io/mdBook/), `mdbook-katex`, and `mdbook-mermaid`. Then run `mdbook serve` from the repository root.
