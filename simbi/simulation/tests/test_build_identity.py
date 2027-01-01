@@ -168,3 +168,11 @@ def test_the_build_script_stamps_untracked_sources_and_a_failed_status_dirty(
     assert stamped_dirty(probe, root, path=f"{shim}{os.pathsep}{os.environ['PATH']}") == "1", "a failed git status was stamped clean"
     (root / "src/crates/kernel/src/module.rs").write_text("pub fn b() {}\n")
     assert stamped_dirty(probe, root) == "1", "an untracked compiled source was stamped clean"
+
+
+def test_a_missing_backend_names_the_required_extension(monkeypatch):
+    from simbi.simulation import runner
+
+    monkeypatch.setattr(runner, "_load_backend", lambda mode: None)
+    with pytest.raises(ValueError, match=f"{ph.BACKEND} extension is missing"):
+        ph.source_identity()

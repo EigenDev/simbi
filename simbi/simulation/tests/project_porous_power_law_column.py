@@ -1,5 +1,5 @@
 # =============================================================================
-# test_porous_power_law_column.py
+# project_porous_power_law_column.py
 #
 # the porous accretor's entropy-stratified power-law start. the branch exists so the
 # physics of the initial condition is settled before the run begins, which rests on
@@ -11,11 +11,7 @@
 # the velocity payload is a symmetry break: solenoidal, and the same tiny fraction of
 # the local sound speed at every radius.
 # =============================================================================
-import importlib.util
-import inspect
 import math
-import sys
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -23,13 +19,7 @@ import pytest
 
 import simbi.expression as expr
 
-_CONFIG = (
-    Path(__file__).resolve().parents[3]
-    / "simbi_configs"
-    / "science"
-    / "projects"
-    / "porous_turbulent_accretor.py"
-)
+from simbi_configs.science.projects import porous_turbulent_accretor
 
 # the tabulated members of the family at gamma = 5/3: s = 0 is the isentrope, s = 0.47 the
 # slope a self-similar convective accretion flow settles on.
@@ -38,23 +28,12 @@ SLOPE_INDEX_TABLE = [(0.0, 1.5), (1.0 / 6.0, 1.25), (1.0 / 3.0, 1.0), (0.47, 0.7
 
 @pytest.fixture(scope="module")
 def porous_module():
-    if not _CONFIG.exists():
-        pytest.skip("science config tree not present")
-    spec = importlib.util.spec_from_file_location("porous_power_law", _CONFIG)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["porous_power_law"] = module
-    spec.loader.exec_module(module)
-    return module
+    return porous_turbulent_accretor
 
 
 @pytest.fixture(scope="module")
 def porous_cls(porous_module):
-    (cls,) = [
-        c
-        for _, c in inspect.getmembers(porous_module, inspect.isclass)
-        if c.__module__ == "porous_power_law"
-    ]
-    return cls
+    return porous_module.PorousTurbulentAccretor
 
 
 def _problem(cls, **kwargs):

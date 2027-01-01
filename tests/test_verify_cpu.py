@@ -23,10 +23,10 @@ def test_changed_project_fixture_invalidates_a_saved_manifest(tmp_path, monkeypa
     monkeypatch.setattr(cpu.vg, "snapshot", lambda inputs: {str(p): cpu.vg.file_digest(p) for p in inputs})
     out = tmp_path / "saved"
     out.mkdir()
-    cpu.vg.verify(out, [], 10, cpu.inputs(legacy))
+    cpu.vg.verify(out, [], 10, cpu.inputs(legacy, projects=True))
     case.write_text("density = 2\n")
     with pytest.raises(ValueError, match="inputs differ"):
-        cpu.vg.verify(out, [], 10, cpu.inputs(legacy))
+        cpu.vg.verify(out, [], 10, cpu.inputs(legacy, projects=True))
 
 
 def test_every_simulation_is_assigned_once_without_splitting_file_fixtures():
@@ -82,3 +82,60 @@ def test_collected_count_keeps_the_inventory_from_silently_dropping_tests():
                  f"{node}\n1/4 tests collected (3 deselected)\n0 tests collected"]:
         with pytest.raises(ValueError):
             cpu.inventory(text)
+
+
+def test_public_run_has_no_implicit_project_or_archive_inputs(tmp_path, monkeypatch):
+    switches = tmp_path / "simbi_configs" / "science" / "projects"
+    switches.mkdir(parents=True)
+    (switches / "outside.py").write_text("raise AssertionError()")
+    monkeypatch.setattr(cpu.vg, "ROOT", tmp_path)
+    assert cpu.inputs(None, projects=False) == []
+    assert cpu.collection_options(projects=False, legacy=None) == []
+    archive = tmp_path / "legacy.h5"
+    archive.touch()
+    assert cpu.inputs(archive, projects=False) == [archive]
+    flags = cpu.collection_options(projects=False, legacy=archive)
+    assert "archive_*.py" in flags[-1] and "project_*.py" not in flags[-1]
+
+
+def test_requested_projects_are_required_and_included_in_collection(tmp_path, monkeypatch):
+    monkeypatch.setattr(cpu.vg, "ROOT", tmp_path)
+    with pytest.raises(ValueError, match="projects"):
+        cpu.inputs(None, projects=True)
+    flags = cpu.collection_options(projects=True, legacy=None)
+    assert "project_*.py" in flags[-1] and "test_*.py" in flags[-1]
+    assert "archive_*.py" not in flags[-1]
+
+
+@pytest.mark.parametrize("suite", ["project", "archive"])
+def test_requested_integration_must_reach_the_driver_inventory(suite):
+    public = "simbi/simulation/tests/test_disk.py::test_disk"
+    extra = f"simbi/simulation/tests/{suite}_disk.py::test_disk"
+    flags = dict(projects=suite == "project", archive=suite == "archive")
+    with pytest.raises(ValueError, match=suite):
+        cpu.inventory(f"{public}\n1 test collected", **flags)
+    assert cpu.inventory(f"{public}\n{extra}\n2 tests collected", **flags) == [public, extra]
+    with pytest.raises(ValueError, match=suite):
+        cpu.inventory(f"{public}\n{extra}\n2 tests collected")
+
+
+def test_missing_project_inputs_leave_the_completed_public_report_intact(tmp_path, monkeypatch):
+    monkeypatch.setattr(cpu.vg, "ROOT", tmp_path)
+    report = tmp_path / "cpu.json"
+    report.write_text('{"projects": false}')
+    with pytest.raises(ValueError, match="projects"):
+        cpu.run(tmp_path, None, 1, 60, projects=True)
+    assert report.read_text() == '{"projects": false}'
+
+
+def test_changing_the_scope_requires_a_separate_output_directory(tmp_path, monkeypatch):
+    previous = '{"candidate":{"inputs":{"old.h5":"digest"}}}'
+    report = tmp_path / "cpu.json"
+    report.write_text(previous)
+    monkeypatch.setattr(cpu.vg, "git", lambda *args: b"")
+    monkeypatch.setattr(cpu.vg, "snapshot", lambda inputs: {
+        "inputs": {}, "identity": {"backend": "cpu", "built": "abc", "head": "abc"}
+    })
+    with pytest.raises(ValueError, match="different inputs"):
+        cpu.run(tmp_path, None, 1, 60, projects=False)
+    assert report.read_text() == previous

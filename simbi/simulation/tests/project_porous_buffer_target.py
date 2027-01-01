@@ -1,5 +1,5 @@
 # =============================================================================
-# test_porous_buffer_target.py
+# project_porous_buffer_target.py
 #
 # the porous accretor's reservoir must relax to a static isentrope, at every porosity.
 #

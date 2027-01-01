@@ -1,5 +1,5 @@
 # =============================================================================
-# test_magnetic_sink_science_configs.py
+# project_magnetic_sink_configs_refine.py
 #
 # the magnetic-sink science configurations on a refined hierarchy: each accepts fixed mesh
 # refinement, derives its telescoping levels, sizes the sink and its slip shell on the finest
@@ -11,11 +11,9 @@ import math
 
 import pytest
 
-# the science suite lives outside the tracked tree; its absence skips these gates.
-pytest.importorskip("simbi_configs.science.projects.magnetic_sink_common")
-from simbi_configs.science.projects.magnetic_bhl import MagnetizedBHL  # noqa: E402
-from simbi_configs.science.projects.magnetic_binary_bondi import MagnetizedBinaryBondi  # noqa: E402
-from simbi_configs.science.projects.magnetic_bondi import MagnetizedBondi  # noqa: E402
+from simbi_configs.science.projects.magnetic_bhl import MagnetizedBHL
+from simbi_configs.science.projects.magnetic_binary_bondi import MagnetizedBinaryBondi
+from simbi_configs.science.projects.magnetic_bondi import MagnetizedBondi
 
 
 def _mask_support_widths() -> float:

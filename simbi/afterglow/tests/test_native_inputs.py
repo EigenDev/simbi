@@ -11,10 +11,10 @@ import h5py
 import numpy as np
 import pytest
 
-from simbi.libs import cpu_ext
-
 
 def _image(**changes):
+    from simbi.libs import cpu_ext
+
     conditions = dict(dt=1.0, current_time=1.0, adiabatic_index=4 / 3, p=2.5, eps_e=0.1, eps_b=0.01)
     scales = dict(time=1.0, pre=1.0, rho=1.0, velocity=1.0, length=1.0)
     fields = dict(rho=[1.0, 1.0], pre=[0.1, 0.1], gamma_beta=[1.0, 1.0])
@@ -60,6 +60,8 @@ def catalog(tmp_path: Path) -> str:
 
 
 def test_older_packet_catalog_without_optional_columns(catalog):
+    from simbi.libs import cpu_ext
+
     assert len(cpu_ext.read_photon_events(catalog)) == 2
     assert len(cpu_ext.read_photon_events_chunk(catalog, 1, 4)) == 1
     assert len(cpu_ext.read_photon_events_chunk(catalog, 2, 1)) == 0
@@ -72,6 +74,8 @@ def test_older_packet_catalog_without_optional_columns(catalog):
     ("absorbed", [0.0, 1.0]), ("beta_x", [0.1, 0.2]),
 ])
 def test_bad_packet_columns_raise_named_errors(catalog, chunk, column, values):
+    from simbi.libs import cpu_ext
+
     with h5py.File(catalog, "r+") as file:
         if column in file:
             del file[column]

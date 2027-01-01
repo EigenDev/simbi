@@ -1,5 +1,5 @@
 # =============================================================================
-# test_scale_invariant_seed.py
+# project_scale_invariant_seed.py
 #
 # the scale-invariant velocity seed's design property, measured on the mode table
 # the config emits.
@@ -23,21 +23,12 @@
 # scale-free is exactly the failure worth catching.
 # =============================================================================
 
-import importlib.util
 import math
-import sys
-from pathlib import Path
 
 import numpy as np
 import pytest
 
-_CONFIG = (
-    Path(__file__).resolve().parents[3]
-    / "simbi_configs"
-    / "science"
-    / "projects"
-    / "porous_turbulent_accretor.py"
-)
+from simbi_configs.science.projects.porous_turbulent_accretor import PorousTurbulentAccretor
 
 _EPSILON = 1.0 / 16.0
 # the science window is 5-35 r_acc; the invariance claim is broader than the window
@@ -47,13 +38,7 @@ _SAMPLES = 3000
 
 
 def _problem():
-    if not _CONFIG.is_file():
-        pytest.skip("the porous accretor config is not present in this checkout")
-    spec = importlib.util.spec_from_file_location("_pta_seed", _CONFIG)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["_pta_seed"] = module
-    spec.loader.exec_module(module)
-    return module.PorousTurbulentAccretor(
+    return PorousTurbulentAccretor(
         seed_epsilon=_EPSILON, initial_profile="hydrostatic"
     )
 

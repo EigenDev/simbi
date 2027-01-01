@@ -1,5 +1,5 @@
 # =============================================================================
-# test_porous_output_path.py
+# project_porous_output_path.py
 #
 # the porous accretor's checkpoint directory is the run's identity: two
 # parameter points sharing one path silently mix two experiments in a single
@@ -11,36 +11,15 @@
 # KM reconstruction without a fixed reference, the draining surface neither, for
 # every solver, and setup refuses any other representation rather than rewrite it.
 # =============================================================================
-import importlib.util
-import inspect
-import sys
-from pathlib import Path
 
 import pytest
 
-_CONFIG = (
-    Path(__file__).resolve().parents[3]
-    / "simbi_configs"
-    / "science"
-    / "projects"
-    / "porous_turbulent_accretor.py"
-)
+from simbi_configs.science.projects.porous_turbulent_accretor import PorousTurbulentAccretor
 
 
 @pytest.fixture(scope="module")
 def porous_cls():
-    if not _CONFIG.exists():
-        pytest.skip("science config tree not present")
-    spec = importlib.util.spec_from_file_location("porous_path_gate", _CONFIG)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["porous_path_gate"] = mod
-    spec.loader.exec_module(mod)
-    (cls,) = [
-        c
-        for _, c in inspect.getmembers(mod, inspect.isclass)
-        if c.__module__ == "porous_path_gate"
-    ]
-    return cls
+    return PorousTurbulentAccretor
 
 
 def _path(cls, tmp_path, monkeypatch, **kwargs):

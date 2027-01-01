@@ -45,10 +45,7 @@ def file_digest(path):
 def snapshot(extra_inputs):
     from simbi.simulation.tests import parity_harness as ph
 
-    try:
-        identity = ph.source_identity()
-    except AttributeError as error:
-        raise ValueError(f"could not identify the installed {ph.BACKEND} backend") from error
+    identity = ph.source_identity()
     if reason := ph.stale_binary(identity):
         raise ValueError(reason)
     dirty = hashlib.sha256(git("diff", "--binary", "--no-ext-diff", "HEAD"))

@@ -429,6 +429,8 @@ def source_identity() -> dict[str, str]:
     from simbi.simulation.runner import _load_backend
 
     module = _load_backend(BACKEND)
+    if module is None:
+        raise ValueError(f"the {BACKEND} extension is missing, build it before running simulation tests")
     built = str(getattr(module, "BUILD_SOURCE_ID", "unknown"))
     head = _git("rev-parse", "HEAD").stdout.strip()
     return {"backend": BACKEND, "placement": PLACEMENT, "nodes": str(NODES), "srun": str(SRUN), "built": built, "head": head,

@@ -1,5 +1,5 @@
 # =============================================================================
-# test_scale_invariant_seed_backend.py
+# project_scale_invariant_seed_backend.py
 #
 # the velocity seed's trip through the backend: the mode table crossing the
 # python/rust boundary and the per-level application on a real hierarchy. these
@@ -18,21 +18,15 @@
 # =============================================================================
 
 import contextlib
-import importlib.util
 import io
-import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-_CONFIG = (
-    Path(__file__).resolve().parents[3]
-    / "simbi_configs"
-    / "science"
-    / "projects"
-    / "porous_turbulent_accretor.py"
-)
+from simbi_configs.science.projects.porous_turbulent_accretor import PorousTurbulentAccretor
+
+pytestmark = pytest.mark.simulation
 
 _EPSILON = 1.0 / 16.0
 # the smallest grid whose ladder still builds several levels, which is what the
@@ -42,22 +36,12 @@ _ZONES_PER_BONDI = 48
 _BONDI_TIMES = 0.02
 
 
-def _problem_class():
-    if not _CONFIG.is_file():
-        pytest.skip("the porous accretor config is not present in this checkout")
-    spec = importlib.util.spec_from_file_location("_pta_backend", _CONFIG)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["_pta_backend"] = module
-    spec.loader.exec_module(module)
-    return module.PorousTurbulentAccretor
-
-
 def _tiny_run(tmp_path: Path, **overrides):
     """a one-step refined run, returning its first checkpoint."""
     from simbi.reader import read_checkpoint
     from simbi.simulation import runner
 
-    problem = _problem_class()(
+    problem = PorousTurbulentAccretor(
         **{"initial_profile": "hydrostatic", **overrides},
         base_resolution=_BASE_RESOLUTION,
         target_zones_per_bondi=_ZONES_PER_BONDI,

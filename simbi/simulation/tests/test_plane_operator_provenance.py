@@ -15,9 +15,7 @@
 #   one beside a plane it does not evolve is refused by name before any output,
 #   on one grid and on launched workers, and stays readable
 # - a state the (r, phi) kernels evolved, relabeled `cyl_plane = rz` as the
-#   files of earlier builds are, is refused; a file an earlier build wrote
-#   under those kernels is refused the same way where the archive holds one
-#   (SIMBI_LEGACY_RZ_CHECKPOINT names it)
+#   files of earlier builds are, is refused on a single grid and workers
 # - the (r, phi) disk writes no operator and resumes as it did; the known
 #   operator attached to a disk checkpoint is refused
 #
@@ -264,19 +262,3 @@ def test_the_operator_of_the_axial_plane_attached_to_a_disk_checkpoint_is_refuse
     mark = _files(disk)["scheduled"][0]
     tagged = _rewritten(mark, tmp_path / "tagged" / mark.name, plane_operator=OPERATOR)
     _refused(tmp_path, DISK, tagged, [f"records `plane_operator = {OPERATOR}`", "the tag contradicts the layout", "stays readable"], launch=False)
-
-
-def test_a_checkpoint_an_earlier_build_evolved_under_the_disk_kernels_is_refused() -> None:
-    legacy = os.environ.get("SIMBI_LEGACY_RZ_CHECKPOINT")
-    if not legacy:
-        pytest.skip("SIMBI_LEGACY_RZ_CHECKPOINT names no archived checkpoint of an earlier build")
-    path = Path(legacy)
-    assert _attr(path, "cyl_plane") == "rz" and _attr(path, "plane_operator") is None and _clock(path)[0] > 0, f"{path} is no evolved checkpoint of the untagged layout"
-    out = path.parent / "refused-resume"
-    assert not out.exists()
-    cmd = [sys.executable, "-m", "simbi.cli", "run", str(_attr(path, "config_source")), "--resolution", "16,16", "--data-directory", str(out), "--checkpoint", str(path)]
-    done = subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=ph.environment())
-    said = _said(done)
-    assert done.returncode != 0 and "records no `plane_operator`" in said and str(_attr(path, "build_git_sha")) in said, said[-2000:]
-    assert not out.exists() or not list(out.glob("*.h5"))
-    shutil.rmtree(out, ignore_errors=True)

@@ -1,5 +1,5 @@
 # =============================================================================
-# test_porous_seed_angular_momentum.py
+# project_porous_seed_angular_momentum.py
 #
 # the scale-invariant seed must break the symmetry without spinning the cloud.
 #

@@ -1,5 +1,5 @@
 # =============================================================================
-# test_kitp_driven_boundary.py
+# project_kitp_driven_boundary.py
 #
 # the kitp thin-disk config (Duffell+2024 comparison) runs with dynamic
 # (dirichlet-to-equilibrium) boundaries on all four faces plus the buffer
@@ -17,19 +17,18 @@
 # =============================================================================
 import glob
 import os
-import tempfile
 
 import h5py
 import numpy as np
 import pytest
 
 from simbi.simulation import runner
-# the science configs live in a checkout outside this repository
-BinaryThinDiskSimulation = pytest.importorskip("simbi_configs.science.projects.kitp_comp").BinaryThinDiskSimulation
+from simbi_configs.science.projects.kitp_comp import BinaryThinDiskSimulation
 
 
-def test_kitp_disk_steps_with_driven_boundaries() -> None:
-    d = tempfile.mkdtemp() + "/"
+@pytest.mark.simulation
+def test_kitp_disk_steps_with_driven_boundaries(tmp_path) -> None:
+    d = str(tmp_path) + "/"
     p = BinaryThinDiskSimulation(
         zones_per_separation=10,
         data_directory=d,
@@ -53,11 +52,13 @@ def test_kitp_disk_steps_with_driven_boundaries() -> None:
             pre = prim["pre"][:]
             assert np.isfinite(pre).all(), "non-finite pressure"
             assert float(pre.min()) > 0.0, "pressure non-positive"
-            # the local closure p = cs^2(x) rho with cs^2 = (H/r)^2 |Phi| is cold
-            # everywhere (cs^2 <= ~5e-3 at the cavity edge); a ghost carrying the
-            # constructor's uniform cs^2 = 1 shows up as p/rho ~ 1.
             cs2 = pre / rho
-            assert float(cs2.max()) < 0.05, (
-                f"p/rho max {cs2.max():.3e}: a ghost kept the uniform cs^2 = 1 "
-                f"instead of the clamped local temperature"
-            )
+        else:
+            cs2 = h["level_0/iso_cs2"][:]
+        assert cs2.shape == rho.shape
+        assert np.isfinite(cs2).all() and float(cs2.min()) > 0
+        # a ghost with the constructor's uniform temperature has cs^2 = 1.
+        assert float(cs2.max()) < 0.05, (
+            f"p/rho max {cs2.max():.3e}: a ghost kept the uniform cs^2 = 1 "
+            f"instead of the clamped local temperature"
+        )

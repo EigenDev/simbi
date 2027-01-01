@@ -1,5 +1,5 @@
 # =============================================================================
-# test_buffer_bondi_inflow.py
+# project_buffer_bondi_inflow.py
 #
 # what the damping shell supplies to the science window.
 #
@@ -25,20 +25,12 @@
 # seconds rather than cluster time.
 # =============================================================================
 
-import importlib.util
-import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-_CONFIG = (
-    Path(__file__).resolve().parents[3]
-    / "simbi_configs"
-    / "science"
-    / "projects"
-    / "porous_turbulent_accretor.py"
-)
+from simbi_configs.science.projects.porous_turbulent_accretor import PorousTurbulentAccretor
 
 pytestmark = pytest.mark.simulation
 
@@ -53,16 +45,6 @@ _MAX_STEPS = 2400
 _MIN_BONDI_TIMES = 2.4
 # two consecutive samples this close are on the plateau rather than still in the transient.
 _STEADY_TOL = 0.01
-
-
-def _problem_class():
-    if not _CONFIG.is_file():
-        pytest.skip("the porous accretor config is not present in this checkout")
-    spec = importlib.util.spec_from_file_location("_pta", _CONFIG)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["_pta"] = module
-    spec.loader.exec_module(module)
-    return module.PorousTurbulentAccretor
 
 
 def _radial_mass_flux(path: Path, radius: float) -> tuple[float, float]:
@@ -116,9 +98,8 @@ def _radial_mass_flux(path: Path, radius: float) -> tuple[float, float]:
 def _run(tmp_path: Path, bondi_inflow: bool):
     from simbi.simulation import runner
 
-    cls = _problem_class()
     data_dir = tmp_path / ("bondi" if bondi_inflow else "static")
-    problem = cls(
+    problem = PorousTurbulentAccretor(
         buffer_bondi_inflow=bondi_inflow,
         base_resolution=_BASE_RESOLUTION,
         refinement_enabled=False,

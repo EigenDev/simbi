@@ -83,12 +83,18 @@ def pytest_collection_modifyitems(config, items):
 
 
 def pytest_collection_finish(session):
+    # plain discovery reads test names. recording a receipt requires a real build.
+    if session.config.option.collectonly and not RESULTS:
+        return
     # a session running any simulation test runs it on a build of the checkout's compiled sources:
     # the identity check runs whether or not results are recorded
     simulates = any(item.get_closest_marker("simulation") for item in session.items)
     if not (simulates or RESULTS):
         return
-    _identity.update(ph.source_identity())
+    try:
+        _identity.update(ph.source_identity())
+    except ValueError as error:
+        pytest.exit(f"infrastructure failure: {error}", returncode=3)
     stale = ph.stale_binary(_identity)
     if RESULTS:
         _write({"session": time.time(), **_identity, "stale": stale})

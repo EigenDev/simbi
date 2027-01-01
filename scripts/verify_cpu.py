@@ -4,7 +4,7 @@
 # run ordinary tests and every collected CPU simulation against one local build.
 # each lane owns its logs and resumes only verified attempts.
 # usage:
-#   .venv/bin/python -m scripts.verify_cpu --out workspace/cpu --legacy old.h5
+#   .venv/bin/python -m scripts.verify_cpu --out workspace/cpu
 # =============================================================================
 import argparse
 from collections import Counter, defaultdict
@@ -22,12 +22,15 @@ from xml.etree import ElementTree
 from scripts import verify_groups as vg
 
 
-def inventory(output):
+def inventory(output, *, projects=False, archive=False):
     """require all node IDs counted in pytest's collection summary."""
     nodes = [line for line in output.splitlines() if line.startswith("simbi/") and "::" in line]
     counts = re.findall(r"^(\d+)(?:/\d+)? tests? collected\b", output, re.MULTILINE)
     if counts != [str(len(nodes))] or not nodes:
         raise ValueError("simulation inventory differs from pytest's collection count")
+    for suite, requested in (("project", projects), ("archive", archive)):
+        if any(node.startswith(f"simbi/simulation/tests/{suite}_") for node in nodes) != requested:
+            raise ValueError(f"{suite} simulation inventory differs from the requested scope")
     return nodes
 
 
@@ -87,22 +90,38 @@ def report(path, expected=None):
     return dict(passed=len(cases) - len(skipped), skipped=skipped)
 
 
-def inputs(legacy):
-    """include the project modules that integration tests import outside git."""
-    projects = vg.ROOT / "simbi_configs" / "science" / "projects"
-    return [legacy, *sorted(projects.glob("*.py"))]
+def inputs(legacy, *, projects):
+    """fingerprint the external inputs selected for this run."""
+    files = [legacy] if legacy is not None else []
+    if projects:
+        directory = vg.ROOT / "simbi_configs" / "science" / "projects"
+        modules = sorted(directory.glob("*.py"))
+        if not modules:
+            raise ValueError(f"--projects requires the project modules in {directory}")
+        files.extend(modules)
+    return files
 
 
-def run(out, legacy, jobs, timeout):
-    # the provenance test attempts a restart beside its input. isolate the archive from that write.
-    fixture = out / "fixture" / legacy.name
-    fixture.parent.mkdir(exist_ok=True)
-    if not fixture.exists():
-        shutil.copyfile(legacy, fixture)
-    if vg.file_digest(fixture) != vg.file_digest(legacy):
-        raise ValueError("the archived checkpoint differs from this run's fixture")
-    os.environ["SIMBI_LEGACY_RZ_CHECKPOINT"] = str(fixture)
-    fixtures = inputs(legacy)
+def collection_options(*, projects, legacy):
+    patterns = ["test_*.py", "*_test.py"]
+    if projects:
+        patterns.append("project_*.py")
+    if legacy is not None:
+        patterns.append("archive_*.py")
+    return ["-o", "python_files=" + " ".join(patterns)] if projects or legacy is not None else []
+
+
+def run(out, legacy, jobs, timeout, *, projects):
+    fixtures = inputs(legacy, projects=projects)
+    options = collection_options(projects=projects, legacy=legacy)
+    if legacy is not None:
+        fixture = out / "fixture" / legacy.name
+        fixture.parent.mkdir(exist_ok=True)
+        if not fixture.exists():
+            shutil.copyfile(legacy, fixture)
+        if vg.file_digest(fixture) != vg.file_digest(legacy):
+            raise ValueError("the archived checkpoint differs from this run's fixture")
+        os.environ["SIMBI_LEGACY_RZ_CHECKPOINT"] = str(fixture)
     candidate = vg.snapshot(fixtures)
     identity = candidate["identity"]
     if identity["backend"] != "cpu" or identity["built"] != identity["head"]:
@@ -110,13 +129,14 @@ def run(out, legacy, jobs, timeout):
     if vg.git("status", "--porcelain"):
         raise ValueError("CPU acceptance requires a clean checkout")
     summary = out / "cpu.json"
+    if summary.exists() and json.loads(summary.read_text())["candidate"] != candidate:
+        raise ValueError("the completed CPU report has different inputs, use a fresh output directory")
     summary.unlink(missing_ok=True)
-
     counts = {}
 
     def pytest(name, *args, expected=None):
         attempt = Path(tempfile.mkdtemp(prefix=name + "-", dir=out))
-        command = [str(vg.PYTHON), "-m", "pytest", "-q", "--color=no", *args]
+        command = [str(vg.PYTHON), "-m", "pytest", "-q", "--color=no", *options, *args]
         if name != "collect":
             command.append(f"--junitxml={attempt / 'results.xml'}")
         print(f"{name} log at {attempt / 'pytest.log'}", flush=True)
@@ -128,7 +148,8 @@ def run(out, legacy, jobs, timeout):
 
     pytest("ordinary", "--tb=short", "-rs")
     pytest("repository", "--tb=short", "tests")
-    nodes = inventory(pytest("collect", "--collect-only", "-m", "simulation"))
+    nodes = inventory(pytest("collect", "--collect-only", "-m", "simulation"),
+                      projects=projects, archive=legacy is not None)
     outside, groups = plan(nodes)
     if outside:
         pytest("supplemental", "-m", "simulation", "--tb=short", *outside, expected=len(outside))
@@ -152,32 +173,38 @@ def run(out, legacy, jobs, timeout):
     with ThreadPoolExecutor(jobs) as pool:
         results = list(pool.map(lane, range(min(jobs, len(groups)))))
     counts["driver"] = audit([case for group in groups for case in group], [row for result in results for row in result])
-    if vg.snapshot(inputs(legacy)) != candidate or vg.file_digest(fixture) != vg.file_digest(legacy):
+    if vg.snapshot(inputs(legacy, projects=projects)) != candidate:
         raise ValueError("candidate changed during CPU acceptance")
-    vg.write_json(summary, dict(candidate=candidate, counts=counts, supplemental=outside))
+    if legacy is not None and vg.file_digest(fixture) != vg.file_digest(legacy):
+        raise ValueError("archived checkpoint copy changed during CPU acceptance")
+    vg.write_json(summary, dict(candidate=candidate, counts=counts, supplemental=outside,
+                                projects=projects, archive=legacy is not None))
     print(f"CPU results at {summary}")
 
 
 def main():
     parser = argparse.ArgumentParser(description="Verify a clean CPU release candidate.")
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--legacy", type=Path, required=True, help="archived two-component (R,z) checkpoint")
+    parser.add_argument("--legacy", type=Path, help="also test a trusted pre-tag two-component (R,z) checkpoint")
+    parser.add_argument("--projects", action="store_true", help="also test simbi_configs/science/projects")
     parser.add_argument("--jobs", type=int, default=1, help="concurrent simulation groups")
     parser.add_argument("--timeout", type=int, default=3600, help="seconds per group")
     args = parser.parse_args()
-    if min(args.jobs, args.timeout) < 1 or not args.legacy.is_file():
-        parser.error("positive jobs and timeout and a readable legacy checkpoint are required")
+    if min(args.jobs, args.timeout) < 1:
+        parser.error("jobs and timeout must be positive")
+    if args.legacy is not None and not args.legacy.is_file():
+        parser.error("--legacy requires a readable checkpoint")
     if Path(sys.prefix).resolve() != vg.PYTHON.parents[1].resolve():
         parser.error("use the repository .venv/bin/python")
     out = args.out.resolve()
     if out.is_relative_to(vg.ROOT) and not out.is_relative_to(vg.ROOT / "workspace"):
         parser.error("use workspace/ or a directory outside the checkout for evidence")
-    legacy = args.legacy.resolve()
+    legacy = args.legacy.resolve() if args.legacy is not None else None
     os.environ["SIMBI_PARITY_BACKEND"] = "cpu"
     out.mkdir(exist_ok=True, parents=True)
     with (out / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        run(out, legacy, args.jobs, args.timeout)
+        run(out, legacy, args.jobs, args.timeout, projects=args.projects)
 
 
 if __name__ == "__main__":

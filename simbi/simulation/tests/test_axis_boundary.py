@@ -9,6 +9,7 @@
 # =============================================================================
 from pathlib import Path
 
+import h5py
 import pytest
 
 from simbi.simulation import runner
@@ -31,17 +32,20 @@ def test_axis_parses_from_the_cli():
     ]
 
 
-@pytest.mark.simulation
-def test_a_polar_axis_run_accepts_two_production_steps(tmp_path: Path) -> None:
-    # the science suite's rotating conductor grids the full sphere with the axis on both
-    # theta faces; two production steps through the backend prove the tag is admitted at the
-    # pole and refused nowhere along the way.
-    rotating = pytest.importorskip("simbi_configs.science.projects.rotating_conductor")
-    problem = rotating.rotatingConductor(zpd=8, data_directory=tmp_path / "axis")
+def check_polar_steps(problem, directory: Path) -> None:
     assert [b.value for b in problem.boundary_conditions][2:] == ["axis", "axis"]
     result = runner.run(problem, compute_mode="cpu", validate=True, max_steps=2)
     assert result.diagnostics.guards.troubled_cells.total == 0
-    assert len(list((tmp_path / "axis").glob("*final*.h5"))) == 1
+    final, = directory.glob("*final*.h5")
+    with h5py.File(final) as checkpoint:
+        assert checkpoint["level_0"].attrs["iteration"] == 2
+
+
+@pytest.mark.simulation
+def test_a_polar_axis_run_accepts_two_production_steps(tmp_path: Path) -> None:
+    from simbi_configs.examples.newtonian.nmhd_spherical_field import NewtonianSphericalField
+
+    check_polar_steps(NewtonianSphericalField(data_directory=tmp_path), tmp_path)
 
 
 @pytest.mark.simulation
