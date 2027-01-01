@@ -25,8 +25,8 @@ use symbi::sim::evolve::coupled_admission;
 use symbi::sim::refinement::ProlongOrder;
 use symbi_launch::{Assignment, TileBox, WorkerLaunch};
 
-/// configuration errors precede seed access. a worker with an unsupported
-/// placement gives a more specific first-row error precedence when available.
+/// configuration errors precede seed access. an unsupported placement gives
+/// a more specific first-row error precedence when a sample is available.
 pub(crate) enum Refusal {
     Configuration(String),
     Run(String),
@@ -34,9 +34,12 @@ pub(crate) enum Refusal {
 }
 
 impl Refusal {
-    pub(crate) fn message(self) -> String {
+    pub(crate) fn message(self, cfg: &Config, width: Option<usize>) -> String {
         match self {
-            Self::Configuration(reason) | Self::Run(reason) | Self::Placement(reason) => reason,
+            Self::Configuration(reason) | Self::Run(reason) => reason,
+            Self::Placement(reason) => width
+                .and_then(|width| validate_row(cfg, width).err())
+                .unwrap_or(reason),
         }
     }
 }
@@ -99,7 +102,7 @@ impl<'a> Plan<'a, Local> {
         }
         if cfg.n_gpus > 1 {
             validate_tiled_march(cfg).map_err(Refusal::Run)?;
-            validate_tiled_balance(cfg).map_err(Refusal::Run)?;
+            validate_tiled_balance(cfg).map_err(Refusal::Placement)?;
         }
         validate_precision(cfg).map_err(Refusal::Run)?;
         let driver = if cfg.coupled_rk3 {

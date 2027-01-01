@@ -267,7 +267,14 @@ fn run_simulation(
     cohort_field: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<NativeRunDiagnostics> {
     let mut cfg = parse_config(sim_info)?;
-    let mut plan = Plan::local(&mut cfg).map_err(plan_error)?;
+    let mut plan = match Plan::local(&mut cfg) {
+        Ok(plan) => plan,
+        Err(reason @ Refusal::Placement(_)) => {
+            let row = initial_data::first_row(&mut prim_gen.try_iter()?)?;
+            return Err(PyRuntimeError::new_err(reason.message(&cfg, Some(row.len()))));
+        }
+        Err(reason) => return Err(plan_error(reason)),
+    };
     let cfg = plan.seed_config();
     report::opening_record(
         cfg,
@@ -350,7 +357,10 @@ fn validate_simulation(
     cohort_field: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<()> {
     let mut cfg = parse_config(sim_info)?;
-    let mut plan = Plan::local(&mut cfg).map_err(|err| PyValueError::new_err(err.message()))?;
+    let mut plan = match Plan::local(&mut cfg) {
+        Ok(plan) => plan,
+        Err(reason) => return Err(PyValueError::new_err(reason.message(&cfg, first_row_width))),
+    };
     let cfg = plan.seed_config();
     read_seed_fields(cfg, chi_field, cohort_field)?;
     match first_row_width {

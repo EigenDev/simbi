@@ -482,6 +482,30 @@ PLANE_REFUSAL = "with rows of two velocity components (v_r, v_z) on the cylindri
 PLANE_KERNEL = "this operator has no verified two-component (r, z) kernel"
 
 
+@ph.local_only
+@pytest.mark.parametrize(
+    "cls, reasons",
+    [("CylindricalPlaneAtmosphere", (PLANE_REFUSAL, PLANE_KERNEL)), ("DiskAtmosphere", (DISK_REFUSAL,))],
+)
+def test_tiled_validation_reports_the_row_restriction_before_the_chart(
+    tmp_path: Path, fixture: Path, cls: str, reasons: tuple[str, ...]
+) -> None:
+    out = tmp_path / "validate"
+    snippet = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(fixture.parent)!r})\n"
+        "from simbi.simulation import runner\n"
+        f"from balanced_atmosphere import {cls}\n"
+        f"runner.validate_problem({cls}(gpus=2, data_directory=sys.argv[1]), compute_mode={ph.BACKEND!r})\n"
+    )
+    done = ph.python(ph.snippet_args(snippet, str(out)), f"validate {cls} on two tiles", devices=2, check=False)
+    said = " ".join(done.stderr.split())
+    assert done.returncode != 0 and "ValueError" in said, done.stderr
+    for reason in reasons:
+        assert reason in said, done.stderr
+    assert not list(out.glob("*.h5"))
+
+
 def _marched(path: Path) -> None:
     """the checkpoint holds a finite gas at the step cap"""
     with h5py.File(path, "r") as f:

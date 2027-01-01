@@ -14,7 +14,6 @@ use super::initial_data::{
 };
 use super::run::plan::{Plan, Refusal};
 use super::precision::single_precision_row_refusal;
-use super::row_layout::validate_row;
 use super::run_stack::on_run_stack;
 use super::seed_agreement::{AgreedSeed, InitialReport, initial_excision_scales};
 use super::seed_scope::whole_iterator_reason;
@@ -75,7 +74,7 @@ pub(super) fn launch_worker(
     cfg.decompose = cuts;
     let (mut plan, boxes) = match Plan::worker(&mut cfg, &params) {
         Ok(plan) => plan,
-        Err(Refusal::Placement(refusal)) => {
+        Err(reason @ Refusal::Placement(_)) => {
             // a refusal the row's width decides comes first, as it does after the seed. the one row
             // read for it is the first cell of the grid, of a config that states its cells, or the
             // first row of the whole grid's iterator; a config that reduces values over the grid
@@ -96,8 +95,8 @@ pub(super) fn launch_worker(
                     .map(|row| row?.extract())
                     .transpose()
             };
-            let by_row = first().ok().flatten().and_then(|row| validate_row(&cfg, row.len()).err());
-            return Err(PyRuntimeError::new_err(by_row.unwrap_or(refusal)));
+            let width = first()?.map(|row| row.len());
+            return Err(PyRuntimeError::new_err(reason.message(&cfg, width)));
         }
         Err(reason) => return Err(crate::plan_error(reason)),
     };
