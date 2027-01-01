@@ -106,12 +106,20 @@ def test_a_second_startup_child_of_one_worker_trips_the_guard(tmp_path: Path) ->
 
 
 def test_a_startup_child_lingering_past_the_window_trips_the_guard(tmp_path: Path) -> None:
-    uname = _uname(tmp_path)
+    # the executable follows a directory longer than the process report's line budget.
+    probe_dir = tmp_path / ("worker-" * 30)
+    probe_dir.mkdir()
+    uname = _uname(probe_dir)
+    assert len(uname) > 200
     with ProcessGuard(limit=3, startup=0.5) as guard:
         procs = _workers(3, [f"{uname} 30"], hold=3.0)
         _finish(procs)
     assert guard.tripped, f"probe children outliving the startup window were budgeted (peak {guard.peak})"
-    assert any("uname" in line and "budgeted" not in line for line in guard.report), "\n".join(guard.report)
+    assert all(len(line) <= 200 for line in guard.report)
+    assert any(
+        Path(line.split(maxsplit=3)[3].split()[0]).name == "uname" and "budgeted" not in line
+        for line in guard.report
+    ), "\n".join(guard.report)
 
 
 # a child that starts a sleeping grandchild, prints its pid, then sleeps itself (or exits at once)

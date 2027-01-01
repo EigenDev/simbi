@@ -88,6 +88,16 @@ def descendants(root: int) -> list[int]:
     return [row[0] for row in descendant_rows(root)]
 
 
+def _report_line(pid: int, ppid: int, stat: str, command: str, budgeted: bool) -> str:
+    """keep the executable name visible when a long path fills the report line."""
+    prefix = f"{pid} {ppid} {stat} " + ("(budgeted startup child) " if budgeted else "")
+    available = 200 - len(prefix)
+    if len(command) > available:
+        executable, separator, args = command.partition(" ")
+        command = os.path.basename(executable) + separator + args
+    return prefix + command[:available]
+
+
 class ProcessGuard:
     def __init__(self, limit: int, root: int | None = None, period: float = 0.1, startup: float = 0.0):
         self.limit = limit
@@ -116,7 +126,7 @@ class ProcessGuard:
                 # the census of the snapshot that crossed the bound, every counted process with its
                 # parent, before the kill below changes the table
                 self.report = [
-                    f"{pid} {ppid} {stat} {'(budgeted startup child) ' if pid in budgeted else ''}{command}"[:200]
+                    _report_line(pid, ppid, stat, command, pid in budgeted)
                     for pid, ppid, stat, command in rows
                 ]
                 found = [row[0] for row in rows]
