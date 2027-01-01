@@ -112,8 +112,7 @@ where
     if sh.iter().any(|store| store.immersed.as_ref().is_some_and(|im| !im.diagnostics.consolidate().is_empty())) {
         return Err("the stationary target's probe booked a body delta".to_string());
     }
-    // the probe's step, reported as the single hierarchy reports its level's
-    eprintln!("SIMBI equilibrium probe: level=0 dt_bits={:016x}", probe_dt.to_bits());
+    symbi::sim::refinement::equilibrium::report_probe(0, probe_dt)?;
     for (k, store) in sh.iter().enumerate() {
         let err = symbi_sim::hydro_ops::scan_c2p_errors(*store);
         if err.is_err() {

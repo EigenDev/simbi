@@ -55,7 +55,7 @@ where
     L: Link,
 {
     use super::super::equilibrium::{
-        imbalance_from_stage, restore_gas_state, save_gas_state, snapshot_flux,
+        imbalance_from_stage, report_probe, restore_gas_state, save_gas_state, snapshot_flux,
     };
     use symbi_sim::stage::{
         StageArgs, StageOutcome, fold_stage_from_correction, fold_stage_through_mark,
@@ -217,11 +217,7 @@ where
                 .collective(OpKind::Min, local.to_bits(), deadline)
                 .map_err(|e| fail(fabric, e.into()))?,
         );
-        // the probe's step per level, the timestep the single hierarchy's probe takes
-        eprintln!(
-            "SIMBI equilibrium probe: level={ll} dt_bits={:016x}",
-            dt.to_bits()
-        );
+        report_probe(ll, dt).map_err(|reason| fail(fabric, WorkerError::Refused(reason)))?;
         let args = StageArgs::equilibrium_probe(dt);
         let mut troubled = 0u64;
         for (r, &k) in ks.iter().enumerate() {

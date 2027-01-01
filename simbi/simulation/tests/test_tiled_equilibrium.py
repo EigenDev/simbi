@@ -31,6 +31,7 @@
 import os
 import re
 import subprocess
+from collections import Counter
 from pathlib import Path
 
 import h5py
@@ -217,11 +218,15 @@ def _launch_script(variants: Path, problem: str) -> Path:
     return script
 
 
+def _worker_count(cuts, shape) -> int:
+    return int(np.prod([len(c) + 1 for c in cuts])) if cuts is not None else int(np.prod(shape))
+
+
 def _launch(variants: Path, problem: str, out: Path, steps: int, cuts=None, shape=None, checkpoint: Path | None = None,
             resolution: bool = True, expect_ok: bool = True) -> ph.Launch:
     """`simbi launch` of `problem` on the session's backend and placement without the experimental
     opt-in, capped at the absolute root iteration `steps`"""
-    workers = int(np.prod([len(c) + 1 for c in cuts])) if cuts is not None else int(np.prod(shape))
+    workers = _worker_count(cuts, shape)
     args = ["--max-steps", str(steps), "--checkpoint-interval", "1e9"]
     if resolution:
         args += ["--resolution", str(CELLS)]
@@ -235,7 +240,11 @@ def _launch_probed(variants: Path, problem: str, out: Path, steps: int, cuts=Non
                    levels: bool = False) -> tuple[Path, set]:
     """the launch's final checkpoint and the probe timesteps its workers reported, by level when `levels`"""
     run = _launch(variants, problem, out, steps, cuts=cuts, shape=shape, checkpoint=checkpoint)
-    return run.final, set(LEVEL_PROBES.findall(run.stderr)) if levels else set(PROBE.findall(run.stderr))
+    records = LEVEL_PROBES.findall(run.stderr)
+    # each worker reports its agreed step once per level, including a level owned by a peer.
+    expected = {level: _worker_count(cuts, shape) for level in (("0", "1") if levels else ("0",))}
+    assert Counter(level for level, _ in records) == expected, run.stderr
+    return run.final, set(records) if levels else {bits for _, bits in records}
 
 
 @pytest.mark.parametrize("problem", ["Atmosphere", "IsothermalAtmosphere"])

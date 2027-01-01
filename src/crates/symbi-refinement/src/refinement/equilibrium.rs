@@ -52,6 +52,18 @@ use symbi_xpu::MemorySpace;
 
 use super::transfer::copy_field;
 
+/// emit the level's agreed probe step in one short write. workers share a pipe,
+/// so formatting directly on stderr can interleave level numbers and timestep bits.
+pub fn report_probe(level: usize, dt: f64) -> Result<(), String> {
+    write_probe(&mut std::io::stderr(), level, dt)
+        .map_err(|err| format!("writing equilibrium probe for level {level} to stderr: {err}"))
+}
+
+fn write_probe(sink: &mut impl std::io::Write, level: usize, dt: f64) -> std::io::Result<()> {
+    let line = format!("SIMBI equilibrium probe: level={level} dt_bits={:016x}\n", dt.to_bits());
+    sink.write_all(line.as_bytes())
+}
+
 /// the conserved flux of one level's stationary target, one entry per grid direction, over the
 /// level's allocated domain.
 pub type EquilibriumFlux<const NDIM: usize, const DOF: usize, Mem, Sc = f64> =
@@ -261,5 +273,35 @@ fn copy_prim<const NDIM: usize, const DOF: usize, Mem: MemorySpace, Sc: Scalar +
     }
     if let (Some(s), Some(d)) = (src.pre_field(), dst.pre_field()) {
         copy_field(s, d);
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::write_probe;
+    use std::io::{self, Write};
+
+    #[test]
+    fn a_shared_worker_pipe_receives_one_whole_probe_per_write() {
+        struct Pipe(Vec<Vec<u8>>);
+        impl Write for Pipe {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.push(bytes.to_vec());
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut pipe = Pipe(Vec::new());
+        write_probe(&mut pipe, 1, 0.5).unwrap();
+        assert_eq!(
+            pipe.0,
+            [b"SIMBI equilibrium probe: level=1 dt_bits=3fe0000000000000\n".to_vec()]
+        );
+        let err = write_probe(&mut &mut [0_u8; 0][..], 1, 0.5).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
     }
 }

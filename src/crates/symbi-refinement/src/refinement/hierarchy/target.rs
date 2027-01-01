@@ -10,7 +10,7 @@
 
 use super::super::equilibrium::{
     EquilibriumFlux, GasState, imbalance_from_stage, overwrite as equilibrium_overwrite,
-    restore_gas_state, save_gas_state, snapshot_flux,
+    report_probe, restore_gas_state, save_gas_state, snapshot_flux,
 };
 use super::super::transfer::restrict_cons;
 use super::{Hierarchy, fine_subgrid_of_level, level_topology};
@@ -23,6 +23,14 @@ use symbi_sim::stage::{HookPoint, StageArgs, fold_stage};
 use symbi_sim::state::{ConsFieldsGeneric, FieldStore};
 use symbi_sim::substrate_seam::KernelSet;
 use symbi_xpu::{ExecutionSpace, MemorySpace};
+
+fn target_error(detail: String) -> symbi_xpu::XpuError {
+    symbi_xpu::XpuError {
+        operation: "stationary target",
+        code: -1,
+        detail,
+    }
+}
 
 impl<R, const NDIM: usize, const DOF: usize, M, E, S, Mem, K, Sc>
     Hierarchy<R, NDIM, DOF, M, E, S, Mem, K, Sc>
@@ -222,11 +230,7 @@ where
             // state unphysical and the response stops being linear, a far smaller one loses the
             // difference `qt - advanced` to cancellation.
             let probe_dt = level.kernels.cfl(&level.state);
-            // the probe's step per level: the timestep a decomposed run's probe must reproduce
-            eprintln!(
-                "SIMBI equilibrium probe: level={ll} dt_bits={:016x}",
-                probe_dt.to_bits()
-            );
+            report_probe(ll, probe_dt).map_err(target_error)?;
             assert!(
                 probe_dt.is_finite() && probe_dt > 0.0,
                 "the stationary target has no finite cfl step ({probe_dt:.3e}), so it cannot be \
@@ -460,11 +464,6 @@ where
     T: HaloTransport<Sc> + HaloTransport,
     <R as Regime<Sc, DOF>>::Cons: symbi_hydro::state::SeedableCons<Sc, DOF>,
 {
-    let fail = |detail: String| symbi_xpu::XpuError {
-        operation: "stationary target",
-        code: -1,
-        detail,
-    };
     let depth = tiles.iter().map(|t| t.levels.len()).max().unwrap_or(1);
     let saved = tiles
         .iter()
@@ -478,7 +477,7 @@ where
     drain_devices::<Mem>(devices);
     for (k, tile) in tiles.iter().enumerate() {
         tile.seed_declared_target(&target)
-            .map_err(|e| fail(format!("tile {k} {e}")))?;
+            .map_err(|e| target_error(format!("tile {k} {e}")))?;
     }
     // the prime, coarsest first: each level primed, then its own cut halos exchanged before its
     // children prolong from them
@@ -510,7 +509,7 @@ where
             });
             let err = scan_c2p_errors(&tiles[i].levels[ll].state);
             if err.is_err() {
-                return Err(fail(format!(
+                return Err(target_error(format!(
                     "tile {i} level {ll}: the target's recovery failed ({err})"
                 )));
             }
@@ -550,13 +549,9 @@ where
                 }));
             }
         }
-        // the probe's step per level, the timestep the single hierarchy's probe takes
-        eprintln!(
-            "SIMBI equilibrium probe: level={ll} dt_bits={:016x}",
-            probe_dt.to_bits()
-        );
+        report_probe(ll, probe_dt).map_err(target_error)?;
         if !(probe_dt.is_finite() && probe_dt > 0.0) {
-            return Err(fail(format!(
+            return Err(target_error(format!(
                 "the stationary target has no finite cfl step ({probe_dt:.3e}) on level {ll}, so it cannot be advanced to read off its imbalance"
             )));
         }
@@ -585,7 +580,7 @@ where
                 probe_dt,
             )
             .map_err(|e| {
-                fail(format!(
+                target_error(format!(
                     "level {ll}: the stationary target is not a state the scheme can carry: {e}"
                 ))
             })?;
@@ -594,7 +589,7 @@ where
             let level = &tiles[i].levels[ll];
             let err = scan_c2p_errors(&level.state);
             if err.is_err() {
-                return Err(fail(format!(
+                return Err(target_error(format!(
                     "advancing the stationary target by one cfl step left an unrecoverable state on tile {i} level {ll} ({err})"
                 )));
             }

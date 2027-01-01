@@ -274,7 +274,7 @@ where
             if sh.iter().any(|store| store.immersed.as_ref().is_some_and(|im| !im.diagnostics.consolidate().is_empty())) {
                 return Err("the stationary target's probe booked a body delta".to_string());
             }
-            eprintln!("SIMBI equilibrium probe: level=0 dt_bits={:016x}", probe_dt.to_bits());
+            symbi::sim::refinement::equilibrium::report_probe(0, probe_dt)?;
             let residuals = sh
                 .iter()
                 .zip(&anchors)
