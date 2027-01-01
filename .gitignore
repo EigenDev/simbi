@@ -43,13 +43,14 @@ simbi/tools/extras/*
 assets/*.gif
 assets/*.mp4
 
-# editor, tool and environment state. a leading dot is the convention for "tooling, not
-# project content", so every dot-DIRECTORY is ignored wholesale. `.githooks/` is the one
-# exception: those hooks are shared, so they are re-included. anything else that needs
-# tracking later (a `.github/` workflow, say) needs its own negation or it stays invisible.
-# dot-FILES are not matched by `.*/` and are named individually.
+# share the hooks and CI workflow. other tool directories stay local.
 .*/
 !.githooks/
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/ci.yml
 .DS_Store
 .envrc
 .python-version

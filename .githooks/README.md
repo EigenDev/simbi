@@ -23,8 +23,9 @@ python -m unittest discover -s .githooks/tests -v
 
 ## Pre-push hook
 
-The hook runs two checks before a push: an authorship guard and a fast build
-check. It does not run the test suite; the full suite runs in CI.
+The hook checks authorship and compiles all workspace targets.
+[CI](../.github/workflows/ci.yml) runs selected tests on each pull request.
+[CPU acceptance](../RELEASING.md) runs separately on a release candidate.
 
 The authorship guard rejects any push whose tip can reach a commit carrying a
 machine co-author trailer. Authorship denotes accountability for the code,
@@ -63,10 +64,4 @@ Use `--no-verify` only when you have a specific reason to bypass the checks.
 4. allows push only if the workspace compiles
 
 This catches common build errors, such as a signature change that misses a call
-site or a stale example. Run the relevant tests locally as well; the complete
-suite also runs in CI:
-
-```bash
-cargo test --release --manifest-path src/Cargo.toml --workspace          # cpu
-cargo test --features cuda --manifest-path src/Cargo.toml                 # gpu host
-```
+site or a stale example. Run the relevant tests locally as well.

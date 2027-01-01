@@ -1,0 +1,72 @@
+name: CPU checks
+
+on:
+  pull_request:
+  push:
+    branches: [main, develop]
+  workflow_dispatch:
+    inputs:
+      acceptance:
+        description: Run full CPU acceptance on the configured release runner
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: "1.98.0"
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.23"
+          enable-cache: false
+      - name: Check public test discovery, Python, and Rust libraries
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          bash scripts/check_ci.sh
+      - name: Check the release runner selection
+        if: github.event_name == 'workflow_dispatch' && inputs.acceptance
+        env:
+          RUNNER_LABEL: ${{ vars.SIMBI_CPU_RUNNER }}
+        run: |
+          test -n "$RUNNER_LABEL" || { echo "Set SIMBI_CPU_RUNNER before requesting acceptance"; exit 1; }
+          case "$GITHUB_REF" in
+            refs/heads/main|refs/heads/develop) ;;
+            *) echo "Select main or develop for release verification"; exit 1 ;;
+          esac
+
+  acceptance:
+    needs: checks
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.acceptance &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
+    environment: cpu-acceptance
+    runs-on: ${{ vars.SIMBI_CPU_RUNNER }}
+    timeout-minutes: 720
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.23"
+          enable-cache: false
+      - name: Verify the CPU candidate and its distributions
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          bash scripts/check_release.sh
+      - name: Save test counts and package digests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cpu-${{ github.sha }}
+          path: workspace/release-${{ github.sha }}/summary.json
+          if-no-files-found: error
