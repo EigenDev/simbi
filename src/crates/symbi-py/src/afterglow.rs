@@ -24,6 +24,7 @@
 //  cpu_ext.write_photon_events(output_path, ev, sim_cond=.., qscales=..)
 // =============================================================================
 
+use crate::parse::optional;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -91,15 +92,6 @@ fn req_f64(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<f64> {
         .extract()
 }
 
-/// optional f64 with a default.
-fn opt_f64(dict: &Bound<'_, PyDict>, key: &str, default: f64) -> f64 {
-    dict.get_item(key)
-        .ok()
-        .flatten()
-        .and_then(|v| v.extract::<f64>().ok())
-        .unwrap_or(default)
-}
-
 /// required flat f64 array from the fields dict (gamma_beta / rho / pre).
 fn req_field<'a>(dict: &Bound<'a, PyDict>, key: &str) -> PyResult<Vec<f64>> {
     dict.get_item(key)?
@@ -123,23 +115,21 @@ fn quant_scales(dict: &Bound<'_, PyDict>) -> PyResult<QuantScales> {
 /// list (the monte-carlo path samples its own frequencies); `theta_obs` / `redshift`
 /// / `d_l` are carried for the observer reductions but unused by generation.
 fn sim_conditions(dict: &Bound<'_, PyDict>) -> PyResult<SimConditions> {
-    let nus: Vec<Frequency> = dict
-        .get_item("nus")?
-        .and_then(|v| v.extract::<Vec<f64>>().ok())
+    let nus: Vec<Frequency> = optional::<Vec<f64>>(dict, "nus")?
         .unwrap_or_default()
         .into_iter()
         .map(Frequency::new)
         .collect();
     Ok(SimConditions {
         dt: req_f64(dict, "dt")?,
-        theta_obs: opt_f64(dict, "theta_obs", 0.0),
+        theta_obs: optional::<f64>(dict, "theta_obs")?.unwrap_or(0.0),
         adiabatic_index: req_f64(dict, "adiabatic_index")?,
         current_time: req_f64(dict, "current_time")?,
         p: req_f64(dict, "p")?,
-        redshift: opt_f64(dict, "z", 0.0),
+        redshift: optional::<f64>(dict, "z")?.unwrap_or(0.0),
         eps_e: req_f64(dict, "eps_e")?,
         eps_b: req_f64(dict, "eps_b")?,
-        d_l: Length::new(opt_f64(dict, "d_L", 1.0e28)),
+        d_l: Length::new(optional::<f64>(dict, "d_L")?.unwrap_or(1.0e28)),
         nus,
     })
 }
@@ -158,18 +148,9 @@ fn mesh_data(dict: &Bound<'_, PyDict>) -> PyResult<MeshData> {
         .get_item("x1")?
         .ok_or_else(|| PyValueError::new_err("mesh missing 'x1'"))?
         .extract()?;
-    let x2: Vec<f64> = dict
-        .get_item("x2")?
-        .and_then(|v| v.extract::<Vec<f64>>().ok())
-        // a degenerate single-cell theta lets the cartesian generator run for 1d data.
-        .unwrap_or_else(|| vec![std::f64::consts::FRAC_PI_2]);
-    let x3: Option<Vec<f64>> = dict
-        .get_item("x3")?
-        .and_then(|v| v.extract::<Vec<f64>>().ok());
-    let data_dim = dict
-        .get_item("data_dim")?
-        .and_then(|v| v.extract::<i64>().ok())
-        .unwrap_or(1);
+    let x2 = optional(dict, "x2")?.unwrap_or_else(|| vec![std::f64::consts::FRAC_PI_2]);
+    let x3 = optional(dict, "x3")?;
+    let data_dim = optional(dict, "data_dim")?.unwrap_or(1);
     Ok(MeshData {
         x1,
         x2,
@@ -491,14 +472,14 @@ fn write_photon_events_py(
 
     // run metadata as root attributes (the `meta_t` reader contract).
     tree.push_attr("dt", req_f64(sim_cond, "dt")?);
-    tree.push_attr("theta_obs", opt_f64(sim_cond, "theta_obs", 0.0));
+    tree.push_attr("theta_obs", optional::<f64>(sim_cond, "theta_obs")?.unwrap_or(0.0));
     tree.push_attr("adiabatic_index", req_f64(sim_cond, "adiabatic_index")?);
     tree.push_attr("current_time", req_f64(sim_cond, "current_time")?);
     tree.push_attr("p", req_f64(sim_cond, "p")?);
-    tree.push_attr("z", opt_f64(sim_cond, "z", 0.0));
+    tree.push_attr("z", optional::<f64>(sim_cond, "z")?.unwrap_or(0.0));
     tree.push_attr("eps_e", req_f64(sim_cond, "eps_e")?);
     tree.push_attr("eps_b", req_f64(sim_cond, "eps_b")?);
-    tree.push_attr("d_L", opt_f64(sim_cond, "d_L", 1.0e28));
+    tree.push_attr("d_L", optional::<f64>(sim_cond, "d_L")?.unwrap_or(1.0e28));
     tree.push_attr("time_scale", req_f64(qscales, "time")?);
     tree.push_attr("pre_scale", req_f64(qscales, "pre")?);
     tree.push_attr("rho_scale", req_f64(qscales, "rho")?);
@@ -563,6 +544,20 @@ fn events_from_tree(tree: &TreeBuf) -> PyResult<PhotonEvents> {
 
     let t_emission = f64col("t_emission")?;
     let n = t_emission.len();
+    for column in &tree.datasets {
+        if column.shape != [n] {
+            return Err(PyValueError::new_err(format!(
+                "catalog column '{}' has shape {:?}, expected [{n}]", column.name, column.shape
+            )));
+        }
+    }
+    let optional_column = |name: &str, default: f64| {
+        if tree.find_dataset(name).is_some() {
+            f64col(name)
+        } else {
+            Ok(vec![default; n])
+        }
+    };
     let x = f64col("x")?;
     let y = f64col("y")?;
     let z = f64col("z")?;
@@ -576,28 +571,34 @@ fn events_from_tree(tree: &TreeBuf) -> PyResult<PhotonEvents> {
     let stokes_v = f64col("stokes_V")?;
     let doppler = f64col("doppler_factor")?;
     let optical_depth = f64col("optical_depth")?;
-    let frequencies = f64col("frequencies").unwrap_or_else(|_| vec![0.0; n]);
-
-    let cell_id: Vec<u64> = tree
-        .find_dataset("cell_id")
-        .and_then(|d| d.data.as_u64())
-        .map(|s| s.to_vec())
-        .unwrap_or_else(|| vec![0; n]);
-    let n_scatter: Vec<u64> = tree
-        .find_dataset("n_scatter")
-        .and_then(|d| d.data.as_u64())
-        .map(|s| s.to_vec())
-        .unwrap_or_else(|| vec![0; n]);
-    let absorbed: Vec<bool> = match tree.find_dataset("absorbed").map(|d| &d.data) {
-        Some(DataBuf::U8(v)) => v.iter().map(|&b| b != 0).collect(),
-        _ => vec![false; n],
+    let frequencies = optional_column("frequencies", 0.0)?;
+    let integers = |name: &str| -> PyResult<Vec<u32>> {
+        let Some(column) = tree.find_dataset(name) else {
+            return Ok(vec![0; n]);
+        };
+        let values = column.data.as_u64().ok_or_else(|| {
+            PyValueError::new_err(format!("catalog column '{name}' must be u64"))
+        })?;
+        values.iter().map(|&value| {
+            u32::try_from(value).map_err(|_| {
+                PyValueError::new_err(format!("catalog column '{name}' exceeds u32: {value}"))
+            })
+        }).collect()
+    };
+    let cell_id = integers("cell_id")?;
+    let n_scatter = integers("n_scatter")?;
+    let absorbed: Vec<bool> = match tree.find_dataset("absorbed").map(|column| &column.data) {
+        Some(DataBuf::U8(values)) => values.iter().map(|&flag| flag != 0).collect(),
+        None => vec![false; n],
+        Some(_) => return Err(PyValueError::new_err("catalog column 'absorbed' must be u8")),
     };
 
-    // beta_vec: prefer the stored vector; else reconstruct radially from position + lorentz.
-    let (beta_x, beta_y, beta_z) = match (f64col("beta_x"), f64col("beta_y"), f64col("beta_z")) {
-        (Ok(bx), Ok(by), Ok(bz)) => (bx, by, bz),
-        _ => {
-            let lorentz = f64col("lorentz_factor").unwrap_or_else(|_| vec![1.0; n]);
+    // older catalogs store the radial boost as a single lorentz factor
+    let components = ["beta_x", "beta_y", "beta_z"];
+    let (beta_x, beta_y, beta_z) = match components.map(|name| tree.find_dataset(name).is_some()) {
+        [true, true, true] => (f64col("beta_x")?, f64col("beta_y")?, f64col("beta_z")?),
+        [false, false, false] => {
+            let lorentz = optional_column("lorentz_factor", 1.0)?;
             let mut bx = vec![0.0; n];
             let mut by = vec![0.0; n];
             let mut bz = vec![0.0; n];
@@ -613,6 +614,7 @@ fn events_from_tree(tree: &TreeBuf) -> PyResult<PhotonEvents> {
             }
             (bx, by, bz)
         }
+        _ => return Err(PyValueError::new_err("catalog requires beta_x, beta_y and beta_z together")),
     };
 
     let mut events = Vec::with_capacity(n);
@@ -634,9 +636,9 @@ fn events_from_tree(tree: &TreeBuf) -> PyResult<PhotonEvents> {
             doppler_factor: doppler[ii],
             beta_vec: [beta_x[ii], beta_y[ii], beta_z[ii]],
             optical_depth: optical_depth[ii],
-            cell_id: cell_id[ii] as u32,
+            cell_id: cell_id[ii],
             absorbed: absorbed[ii],
-            n_scatter: n_scatter[ii] as u32,
+            n_scatter: n_scatter[ii],
         });
     }
     Ok(PhotonEvents { events })
@@ -736,16 +738,12 @@ fn skymap_deposit_py(
     let md = mesh_data(mesh)?;
 
     // optional three-velocity components for lateral spreading (v1 mandatory if any given).
-    let opt_field = |key: &str| -> Option<Vec<f64>> {
-        fields
-            .get_item(key)
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract::<Vec<f64>>().ok())
-    };
-    let v1 = opt_field("v1");
-    let v2 = opt_field("v2");
-    let v3 = opt_field("v3");
+    let v1 = optional::<Vec<f64>>(fields, "v1")?;
+    let v2 = optional::<Vec<f64>>(fields, "v2")?;
+    let v3 = optional::<Vec<f64>>(fields, "v3")?;
+    if v1.is_none() && (v2.is_some() || v3.is_some()) {
+        return Err(PyValueError::new_err("fields 'v2' and 'v3' require 'v1'"));
+    }
     for (name, v) in [("v1", &v1), ("v2", &v2), ("v3", &v3)] {
         if let Some(a) = v {
             if a.len() != rho.len() {
