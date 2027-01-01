@@ -546,7 +546,9 @@ where
         Ok(table) => table,
         Err(refusal) => return end_launch(cfg, &mut fabric, reporter, start_iteration, Err(refusal)),
     };
-    samples::record_start_sample(body_table.as_ref(), cfg.start_time, tiles[0].levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies));
+    if let Err(reason) = samples::record_start_sample(body_table.as_ref(), cfg, tiles[0].levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies)) {
+        return end_launch(cfg, &mut fabric, reporter, start_iteration, Err(reason));
+    }
     let guard = retry_guard_of(cfg);
     let exclusion = retry_exclusion_of(cfg);
     for tile in tiles.iter_mut() {
@@ -590,7 +592,8 @@ where
             }
             cadence.advance(time);
         }
-        samples::record_step_sample(body_table.as_mut(), time, tiles[0].levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies));
+        samples::record_step_sample(body_table.as_mut(), time, tiles[0].levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies))
+            .map_err(WorkerError::Checkpoint)?;
         Ok(std::ops::ControlFlow::Continue(()))
     });
     let result: Result<(u64, f64, Option<String>), String> = outcome.map_err(|e| e.to_string()).and_then(|report| {

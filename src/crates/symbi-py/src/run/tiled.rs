@@ -316,7 +316,7 @@ where
     // the starting clock's sample follows the table, independent of the checkpoint guard above:
     // a new file, or a tail before the starting clock, records it even on restart, while a tail
     // at the starting clock keeps the sample it holds.
-    samples::record_start_sample(body_table.as_ref(), cfg.start_time, tiles[0].0.immersed.as_ref().map(|im| &im.bodies));
+    samples::record_start_sample(body_table.as_ref(), cfg, tiles[0].0.immersed.as_ref().map(|im| &im.bodies))?;
 
     let cp_error: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
     // a run resumed at its step cap takes no step and ends through the same epilogue
@@ -424,7 +424,10 @@ where
                 }
                 // body diagnostics at their own cadence: any tile's bodies carry the global
                 // (cross-tile-summed) force/torque/accreted-mass after step_bodies_decomposed.
-                samples::record_step_sample(body_table.as_mut(), time, sh[0].immersed.as_ref().map(|im| &im.bodies));
+                if let Err(reason) = samples::record_step_sample(body_table.as_mut(), time, sh[0].immersed.as_ref().map(|im| &im.bodies)) {
+                    *cp_error.borrow_mut() = Some(reason);
+                    return std::ops::ControlFlow::Break(());
+                }
                 std::ops::ControlFlow::Continue(())
             },
         )
@@ -434,11 +437,11 @@ where
     if let (Some(path), Some(io)) = (opening.as_ref(), opened.take()) {
         reporter.checkpoint_written(cfg, path, cfg.start_time, io);
     }
+    symbi::sim::decomp::drain_devices::<Mem>(&devices);
     if let Some(msg) = cp_error.into_inner() {
         reporter.fail(&msg);
         return Err(msg);
     }
-    symbi::sim::decomp::drain_devices::<Mem>(&devices);
     let sh: Vec<_> = tiles.iter().map(|(s, _)| &**s).collect();
     // a march halted on a timestep it could not take publishes its last state as crashed and no
     // final snapshot, as the single grid does

@@ -220,20 +220,19 @@ where
                 cfg,
                 &checkpoint_tag(cfg, cp_idx_width, cp_width, t0, cfg.checkpoint_index),
             );
-            match write_hierarchy_checkpoint(
+            write_hierarchy_checkpoint(
                 &states,
                 &ic,
                 &metadata::checkpoint_metadata(cfg, cfg.checkpoint_index),
-            ) {
-                Ok(_) => table.post_success(&format!(
-                    "checkpoint {ic}  ({}, initial condition)",
-                    checkpoint::fmt_time_msg(cfg, t0),
-                )),
-                Err(e) => table.post_error(&format!("initial checkpoint failed: {e:?}")),
-            }
+            )
+            .map_err(|err| checkpoint::checkpoint_write_error(&ic, err))?;
+            table.post_success(&format!(
+                "checkpoint {ic}  ({}, initial condition)",
+                checkpoint::fmt_time_msg(cfg, t0),
+            ));
         }
         let bodies = hier.levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies);
-        if samples::record_start_sample(body_table.as_ref(), cfg.start_time, bodies) {
+        if samples::record_start_sample(body_table.as_ref(), cfg, bodies)? {
             table.post_diagnostic(&format!(
                 "diagnostics {body_table_path}  ({}, initial)",
                 checkpoint::fmt_time_msg(cfg, cfg.start_time)
@@ -251,7 +250,7 @@ where
     // conservation-diagnostic site.
     let mut ke_split_warned = false;
 
-    let callback = |h: &Hierarchy<R, D, DOF, M, E, S, Mem, K>| {
+    let mut observe = |h: &Hierarchy<R, D, DOF, M, E, S, Mem, K>| -> Result<_, String> {
         let st = &h.levels[0].state;
         let (iter, time, dt) = (st.iteration, st.time, st.dt);
         let mut dirty = false;
@@ -260,7 +259,7 @@ where
         // exits through the success epilogue, which writes the final checkpoint — a truncated
         // but otherwise ordinary run.
         if step_cap_reached(cfg, iter) {
-            return std::ops::ControlFlow::Break(());
+            return Ok(std::ops::ControlFlow::Break(()));
         }
 
         // live-dashboard input: the render thread owns the keys + sets
@@ -303,13 +302,11 @@ where
             let res =
                 write_hierarchy_checkpoint(&states, &path, &metadata::checkpoint_metadata(cfg, cadence.index));
             io_secs.set(io_secs.get() + t_io.elapsed().as_secs_f64());
-            match res {
-                Ok(_) => table.post_success(&format!(
-                    "checkpoint {path}  ({}, manual)",
-                    checkpoint::fmt_time_msg(cfg, time)
-                )),
-                Err(e) => table.post_error(&format!("manual checkpoint failed: {e:?}")),
-            }
+            res.map_err(|err| checkpoint::checkpoint_write_error(&path, err))?;
+            table.post_success(&format!(
+                "checkpoint {path}  ({}, manual)",
+                checkpoint::fmt_time_msg(cfg, time)
+            ));
             cadence.index += 1;
             dirty = true;
         }
@@ -323,8 +320,8 @@ where
             let states: Vec<&_> = h.levels.iter().map(|l| &l.state).collect();
             let restart =
                 checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Interrupted));
-            let _ =
-                write_hierarchy_checkpoint(&states, &restart, &metadata::checkpoint_metadata(cfg, cadence.index));
+            write_hierarchy_checkpoint(&states, &restart, &metadata::checkpoint_metadata(cfg, cadence.index))
+                .map_err(|err| checkpoint::checkpoint_write_error(&restart, err))?;
             let reason = if user_quit {
                 "quit".to_string()
             } else {
@@ -334,7 +331,7 @@ where
                 "interrupted ({reason}) at {}, step {iter} — restart checkpoint {restart}",
                 checkpoint::fmt_time_msg(cfg, time),
             ));
-            return std::ops::ControlFlow::Break(());
+            return Ok(std::ops::ControlFlow::Break(()));
         }
 
         // fatal crash (set by the evolve loop: a halted root step, restored to its entry; the cfl
@@ -345,13 +342,16 @@ where
             let states: Vec<&_> = h.levels.iter().map(|l| &l.state).collect();
             let crashed = checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Crashed));
             let meta = metadata::failure_checkpoint_metadata(cfg, cadence.index, Some(c.restartable()));
-            let _ = write_hierarchy_checkpoint(&states, &crashed, &meta);
+            write_hierarchy_checkpoint(&states, &crashed, &meta).map_err(|err| {
+                let cause = crash_cause(c.dt_cfl, c.panic.as_deref(), c.halt.as_ref());
+                format!("{cause}: {}", checkpoint::checkpoint_write_error(&crashed, err))
+            })?;
             table.post_error(&format!(
                 "crashed at {} (step {}) — state checkpoint {crashed}",
                 checkpoint::fmt_time_msg(cfg, c.time),
                 c.iter,
             ));
-            return std::ops::ControlFlow::Break(());
+            return Ok(std::ops::ControlFlow::Break(()));
         }
 
         // message board cadence: checkpoints fire on the time schedule. a single
@@ -372,12 +372,8 @@ where
                 write_hierarchy_checkpoint(&states, &path, &metadata::checkpoint_metadata(cfg, cadence.index))
             });
             io_secs.set(io_secs.get() + t_io.elapsed().as_secs_f64());
-            match res {
-                Ok(_) => {
-                    table.post_success(&format!("checkpoint {path}  ({})", checkpoint::fmt_time_msg(cfg, time)))
-                }
-                Err(e) => table.post_error(&format!("checkpoint {:04} failed: {e:?}", cadence.index)),
-            }
+            res.map_err(|err| checkpoint::checkpoint_write_error(&path, err))?;
+            table.post_success(&format!("checkpoint {path}  ({})", checkpoint::fmt_time_msg(cfg, time)));
             // advance past every boundary this step crossed (log or linear) so a
             // single large dt yields one write covering all of them.
             cadence.advance(time);
@@ -390,7 +386,7 @@ where
         // a dt that spans several intervals collapses to a single notice) and mark
         // the frame dirty so the write is visible the moment it happens.
         let bodies = h.levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies);
-        if samples::record_step_sample(body_table.as_mut(), time, bodies) {
+        if samples::record_step_sample(body_table.as_mut(), time, bodies)? {
             table.post_diagnostic(&format!("diagnostics {body_table_path}  ({})", checkpoint::fmt_time_msg(cfg, time)));
             dirty = true;
         }
@@ -586,7 +582,15 @@ where
         if dirty {
             report::publish_or_refresh(dash.as_ref(), &mut table);
         }
-        std::ops::ControlFlow::Continue(())
+        Ok(std::ops::ControlFlow::Continue(()))
+    };
+    // the driver callback returns only control flow. carry the failure through display shutdown.
+    let mut output_error = None;
+    let callback = |hierarchy: &Hierarchy<R, D, DOF, M, E, S, Mem, K>| {
+        observe(hierarchy).unwrap_or_else(|reason| {
+            output_error = Some(reason);
+            std::ops::ControlFlow::Break(())
+        })
     };
     // a run resumed at its step cap takes no step and ends through the same epilogue
     let diagnostics = if step_cap_reached(cfg, hier.levels[0].state.iteration) {
@@ -607,6 +611,14 @@ where
     // does not outlive the run. a still-attached client keeps its last frame.
     if cfg.live_monitor {
         let _ = symbi_display::snapshot::cleanup(std::path::Path::new(&cfg.data_dir));
+    }
+
+    if let Some(reason) = output_error {
+        screen.leave();
+        table.set_dynamic(false);
+        table.post_error(&reason);
+        table.exit_frame(ExitKind::Crash, &reason);
+        return Err(reason.into());
     }
 
     // interrupted (a caught signal or a user 'q'): the restart checkpoint is
@@ -660,7 +672,8 @@ where
     if !final_finite {
         let states: Vec<&_> = hier.levels.iter().map(|level| &level.state).collect();
         let crashed = checkpoint_name(cfg, checkpoint_status_tag(CheckpointOutcome::Crashed));
-        write_hierarchy_checkpoint(&states, &crashed, &metadata::failure_checkpoint_metadata(cfg, cadence.index, Some(false)))?;
+        write_hierarchy_checkpoint(&states, &crashed, &metadata::failure_checkpoint_metadata(cfg, cadence.index, Some(false)))
+            .map_err(|err| checkpoint::checkpoint_write_error(&crashed, err))?;
         screen.leave();
         table.set_dynamic(false);
         let summary = format!(
@@ -678,7 +691,7 @@ where
     let t_io = std::time::Instant::now();
     symbi_sim::driver::prof("checkpoint_io", || {
         write_hierarchy_checkpoint(&states, &final_path, &metadata::checkpoint_metadata(cfg, cadence.index))
-    })?;
+    }).map_err(|err| checkpoint::checkpoint_write_error(&final_path, err))?;
     io_secs.set(io_secs.get() + t_io.elapsed().as_secs_f64());
     let wall = start.elapsed().as_secs_f64();
     // the sustained integration rate excludes checkpoint i/o: what the solver

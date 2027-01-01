@@ -71,29 +71,82 @@ pub(super) fn body_rows<const D: usize>(bodies: &BodyCollection<f64, D>) -> Vec<
         .collect()
 }
 
-/// the sample of the clock a run starts from, written where the table leaves it to this run: a
-/// new table, or one that ends before that clock. reports whether the sample was written.
-pub(crate) fn record_start_sample<const D: usize>(table: Option<&DiagnosticsTable>, time: f64, bodies: Option<&BodyCollection<f64, D>>) -> bool {
-    match (table, bodies) {
-        (Some(table), Some(bodies)) if table.owes_start_sample() => {
-            let _ = table.append(time, &body_rows(bodies));
-            true
+/// the reaction at the restart clock belongs to the step that produced the checkpoint.
+/// read just its last sample into the output rows, keeping the next step's accumulators fresh.
+fn restart_reactions<const D: usize>(path: &str, time: f64, rows: &mut [BodyRow]) -> Result<(), String> {
+    use symbi_io::{dataset_shape, has_link, read_slab};
+    use symbi_march::time_at_or_after;
+
+    let file = std::path::Path::new(path);
+    let error = |err: symbi_io::IoError| format!("reading body diagnostics from {path}: {err}");
+    if !has_link(file, "body_diagnostics").map_err(error)? {
+        // only the initial state has a known zero reaction without stored history.
+        let level = symbi_io::read_attrs(file, "level_0").map_err(error)?;
+        if level.iter().any(|(key, value)| key == "iteration" && matches!(value, symbi_io::Attr::U64(0) | symbi_io::Attr::I64(0))) {
+            return Ok(());
         }
-        _ => false,
+        return Err(format!("{path}: missing body_diagnostics for the restart sample"));
     }
+    let clocks = "body_diagnostics/time";
+    let shape = dataset_shape(file, clocks).map_err(error)?;
+    let &[count] = shape.as_slice() else {
+        return Err(format!("{path}: expected {clocks} to be a vector, got {shape:?}"));
+    };
+    let last = count.checked_sub(1).ok_or_else(|| format!("{path}: empty {clocks}"))?;
+    let stamp = read_slab::<f64>(file, clocks, &[last], &[1]).map_err(error)?[0];
+    if !stamp.is_finite() || !time_at_or_after(stamp, time) || !time_at_or_after(time, stamp) {
+        return Err(format!("{path}: {clocks} ends at {stamp:e}, restart clock is {time:e}"));
+    }
+    for (name, width, offset) in [("body_diagnostics/force", D, 6), ("body_diagnostics/torque", 3, 9)] {
+        let shape = dataset_shape(file, name).map_err(error)?;
+        let expected = [count, rows.len(), width];
+        if shape != expected {
+            return Err(format!("{path}: expected {name} shape {expected:?}, got {shape:?}"));
+        }
+        let values = read_slab::<f64>(file, name, &[last, 0, 0], &[1, rows.len(), width]).map_err(error)?;
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err(format!("{path}: nonfinite value in {name} at the restart clock"));
+        }
+        for (row, components) in rows.iter_mut().zip(values.chunks_exact(width)) {
+            row[offset..offset + width].copy_from_slice(components);
+        }
+    }
+    Ok(())
 }
 
-/// the sample of a step that reached the table's cadence. every driver samples through this
-/// cursor, so their cadences agree. reports whether the step reached the cadence.
-pub(crate) fn record_step_sample<const D: usize>(table: Option<&mut DiagnosticsTable>, time: f64, bodies: Option<&BodyCollection<f64, D>>) -> bool {
-    let Some(table) = table else {
-        return false;
+/// write the opening sample only when the existing table ends before the run.
+pub(crate) fn record_start_sample<const D: usize>(
+    table: Option<&DiagnosticsTable>,
+    cfg: &Config,
+    bodies: Option<&BodyCollection<f64, D>>,
+) -> Result<bool, String> {
+    let (Some(table), Some(bodies)) = (table, bodies) else {
+        return Ok(false);
+    };
+    table.check_body_count(bodies.len())?;
+    if !table.owes_start_sample() {
+        return Ok(false);
+    }
+    let mut rows = body_rows(bodies);
+    if let Some(path) = &cfg.restart_path {
+        restart_reactions::<D>(path, cfg.start_time, &mut rows)?;
+    }
+    table.append(cfg.start_time, &rows).map_err(|err| err.to_string())?;
+    Ok(true)
+}
+
+/// report a sample only after every body row has been written.
+pub(crate) fn record_step_sample<const D: usize>(
+    table: Option<&mut DiagnosticsTable>,
+    time: f64,
+    bodies: Option<&BodyCollection<f64, D>>,
+) -> Result<bool, String> {
+    let (Some(table), Some(bodies)) = (table, bodies) else {
+        return Ok(false);
     };
     if !table.due(time) {
-        return false;
+        return Ok(false);
     }
-    if let Some(bodies) = bodies {
-        let _ = table.append(time, &body_rows(bodies));
-    }
-    true
+    table.append(time, &body_rows(bodies)).map_err(|err| err.to_string())?;
+    Ok(true)
 }

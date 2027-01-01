@@ -465,7 +465,7 @@ where
             Ok(())
         };
         // the starting clock's body diagnostics sample, on a new file or after a tail before that clock
-        samples::record_start_sample(body_table.as_ref(), cfg.start_time, stores[0].immersed.as_ref().map(|im| &im.bodies));
+        samples::record_start_sample(body_table.as_ref(), cfg, stores[0].immersed.as_ref().map(|im| &im.bodies))?;
         let worker_cfg = worker_config(cfg, RegimeKind::of::<f64, D, R>(), fault.injection);
         let guard = retry_guard_of(cfg);
         let exclusion = retry_exclusion_of(cfg);
@@ -550,7 +550,8 @@ where
                     }
                     cadence.advance(time);
                 }
-                samples::record_step_sample(body_table.as_mut(), time, sh[0].immersed.as_ref().map(|im| &im.bodies));
+                samples::record_step_sample(body_table.as_mut(), time, sh[0].immersed.as_ref().map(|im| &im.bodies))
+                    .map_err(WorkerError::Checkpoint)?;
                 Ok(std::ops::ControlFlow::Continue(()))
             },
         )

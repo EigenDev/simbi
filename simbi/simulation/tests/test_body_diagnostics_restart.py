@@ -310,12 +310,44 @@ def test_a_run_resumed_past_its_table_writes_the_restart_sample_once(tmp_path: P
     else:
         # a fresh table opens at the restart clock: the uninterrupted run's samples from that step on
         assert got == want[step * d.bodies:], f"{driver}: the fresh table's samples {got} depart from the uninterrupted run's {want[step * d.bodies:]}"
-    # the rows of the steps the resumed run took are the uninterrupted run's, byte for byte. the
-    # restart clock's own rows are the restored bodies' and are held to their stamp and body alone
-    later = 2 * d.bodies
-    assert after.splitlines()[-later:] == (tmp_path / "whole" / TABLE).read_bytes().splitlines()[-later:], (
-        f"{driver}: the rows after the restart clock depart from the uninterrupted run's"
-    )
+    # include the step that supplied the checkpoint's force and torque
+    whole = (tmp_path / "whole" / TABLE).read_bytes().splitlines()[1:]
+    resumed = after.splitlines()[1:]
+    assert len(whole) == (step + 3) * d.bodies
+    if not d.refined:
+        fields = whole[step * d.bodies].split()
+        assert float(fields[8]) != 0 and float(fields[13]) != 0
+    start = 0 if table == "one-step-earlier" else step * d.bodies
+    assert resumed == whole[start:], f"{driver}: restart changed the body reactions"
+
+
+@pytest.mark.parametrize("driver", list(DRIVERS))
+def test_unreadable_diagnostics_stops_every_participant(tmp_path: Path, variants: Path, driver: str) -> None:
+    d = DRIVERS[driver]
+    out = tmp_path / "blocked"
+    path = out / TABLE
+    path.mkdir(parents=True)
+    run = _march(variants, d, out, 3, expect_ok=False)
+    assert run.returncode != 0, run.text[-2000:]
+    compact = "".join(run.text.split())
+    assert "RuntimeError" in compact and str(path) in compact
+    assert "PanicException" not in compact and "panickedat" not in compact
+    assert path.is_dir() and not list(out.glob("*.h5"))
+    if d.launched:
+        assert sorted(run.exits) == [0, 1] and all(code > 0 for code in run.exits.values())
+        assert str(path) in compact.split("WorkerId(0)aborted", 1)[1]
+
+
+@pytest.mark.parametrize("stamp", ["000_000", "000_001"])
+def test_checkpoint_failure_stops_the_march(tmp_path: Path, variants: Path, stamp: str) -> None:
+    out = tmp_path / "blocked"
+    path = out / f"32x32.chkpt.{stamp}.h5"
+    path.mkdir(parents=True)
+    run = _march(variants, DRIVERS["one-grid"], out, 3, expect_ok=False)
+    assert run.returncode != 0, run.text[-2000:]
+    assert "RuntimeError" in run.text and str(path) in "".join(run.text.split())
+    assert "PanicException" not in run.text and path.is_dir()
+    assert not list(out.glob("*final*.h5"))
 
 
 @pytest.mark.parametrize("driver", list(DRIVERS))
@@ -385,3 +417,69 @@ def test_a_run_that_keeps_no_table_leaves_a_file_of_its_name_alone(tmp_path: Pat
     _march(variants, d, out, 3, checkpoint)
     assert _clock(_final(out))[0] == 3, f"{driver}: the resumed run ended at step {_clock(_final(out))[0]}"
     assert (out / TABLE).read_bytes() == FOREIGN, f"{driver}: a run with {without} changed the table"
+
+
+@pytest.mark.parametrize("damage", ["force", "time"])
+def test_restart_rejects_a_damaged_reaction(tmp_path: Path, variants: Path, damage: str) -> None:
+    d = DRIVERS["one-grid"]
+    _march(variants, d, tmp_path / "first", 2)
+    checkpoint = _final(tmp_path / "first")
+    with h5py.File(checkpoint, "r+") as saved:
+        history = saved["body_diagnostics"]
+        assert history["time"][-1] == saved["level_0"].attrs["time"]
+        assert history["force"][-1, 0, 0] != 0
+        if damage == "time":
+            history["time"][-1] = history["time"][0]
+        else:
+            history["force"][-1, 0, 0] = float("nan")
+    out = tmp_path / "resumed"
+    run = _march(variants, d, out, 4, checkpoint, expect_ok=False)
+    assert run.returncode != 0 and "RuntimeError" in run.text
+    assert f"body_diagnostics/{damage}" in "".join(run.text.split())
+    assert not (out / TABLE).exists() and not list(out.glob("*.h5"))
+
+
+@pytest.mark.parametrize("damage", ["row", "body", "history"])
+def test_incomplete_restart_sample_stops_before_append(tmp_path, variants, damage):
+    driver = DRIVERS["one-grid"]
+    assert driver.bodies == 2
+    _march(variants, driver, tmp_path / "seed", 2)
+    checkpoint = _final(tmp_path / "seed")
+    out = tmp_path / "resume"
+    out.mkdir()
+    old = None
+    if damage == "history":
+        with h5py.File(checkpoint, "r+") as saved:
+            assert saved["level_0"].attrs["iteration"] == 2
+            assert saved["body_diagnostics/force"][-1, 0, 0] != 0
+            del saved["body_diagnostics"]
+        expected = "body_diagnostics"
+    else:
+        rows = (tmp_path / "seed" / TABLE).read_bytes().splitlines(keepends=True)
+        assert rows[-1].split()[1] == b"1" and len(rows[-1].split()) == 17
+        old = b"".join(rows[:-1])
+        if damage == "row":
+            old += rows[-1][:-5]
+        (out / TABLE).write_bytes(old)
+        expected = TABLE
+    run = _march(variants, driver, out, 4, checkpoint, expect_ok=False)
+    assert run.returncode != 0 and "RuntimeError" in run.text, run.text[-1000:]
+    assert expected in "".join(run.text.split())
+    assert not list(out.glob("*.h5"))
+    if old is None:
+        assert not (out / TABLE).exists()
+    else:
+        assert (out / TABLE).read_bytes() == old
+
+
+def test_initial_checkpoint_precedes_the_first_reaction(tmp_path: Path, variants: Path) -> None:
+    driver = DRIVERS["one-grid"]
+    seed = tmp_path / "seed"
+    _march(variants, driver, seed, 2)
+    checkpoint, _ = _scheduled(seed, 0)
+    with h5py.File(checkpoint) as file:
+        assert "bodies" in file and "body_diagnostics" not in file
+    out = tmp_path / "resume"
+    _march(variants, driver, out, 2, checkpoint)
+    assert _clock(_final(out))[0] == 2
+    assert (out / TABLE).read_bytes() == (seed / TABLE).read_bytes()

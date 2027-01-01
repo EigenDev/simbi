@@ -366,7 +366,7 @@ where
         }
     }
 
-    samples::record_start_sample(body_table.as_ref(), cfg.start_time, tiles[0].levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies));
+    samples::record_start_sample(body_table.as_ref(), cfg, tiles[0].levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies))?;
 
     let cp_error: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
     let guard = retry_guard_of(cfg);
@@ -418,17 +418,20 @@ where
                 }
                 cadence.advance(time);
             }
-            samples::record_step_sample(body_table.as_mut(), time, tiles[0].levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies));
+            if let Err(reason) = samples::record_step_sample(body_table.as_mut(), time, tiles[0].levels.last().and_then(|l| l.state.immersed.as_ref()).map(|im| &im.bodies)) {
+                *cp_error.borrow_mut() = Some(reason);
+                return std::ops::ControlFlow::Break(());
+            }
             std::ops::ControlFlow::Continue(())
         },
     )
     };
 
+    symbi::sim::decomp::drain_devices::<Mem>(&devices);
     if let Some(msg) = cp_error.into_inner() {
         reporter.fail(&msg);
         return Err(msg);
     }
-    symbi::sim::decomp::drain_devices::<Mem>(&devices);
     // a tile that halted on a timestep it could not take, a halted root step or a caught step
     // panic records the crash: the run publishes its state as crashed and no final snapshot, as
     // the single grid does, and a halted step or a panic ends with a failing exit
