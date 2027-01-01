@@ -144,44 +144,67 @@ pub(crate) fn resumed_excision_scales(cfg: &Config) -> Result<Option<(f64, f64)>
     }
 }
 
-/// the conservation receipts a restart continues: the accepted totals its checkpoint carried and
-/// the steps they cover, set on the run's thread for the driver's scope to open from
-pub(crate) fn seed_conservation_ledger(cfg: &Config) {
-    use symbi_sim::conservation_ledger::{self as ledger, Coverage};
-    // the run's own choice, stated before its drivers decide what they book; a run that asks
-    // for no receipts continues none
-    ledger::request(cfg.receipts);
-    if !cfg.receipts {
-        return;
+/// one count per whole-grid cell, stored as `i,j,k,n`.
+fn correction_counts(text: &str) -> Result<Vec<([isize; 3], u64)>, String> {
+    let mut counts = Vec::new();
+    for entry in text.split_whitespace() {
+        let mut fields = entry.split(',');
+        let invalid = || format!("expected i,j,k,n, got {entry:?}");
+        let mut index = || fields.next().and_then(|v| v.parse::<isize>().ok()).ok_or_else(invalid);
+        let cell = [index()?, index()?, index()?];
+        let count = fields.next().and_then(|v| v.parse::<u64>().ok()).ok_or_else(invalid)?;
+        if fields.next().is_some() {
+            return Err(invalid());
+        }
+        counts.push((cell, count));
     }
-    let Some(path) = cfg.restart_path.as_deref() else {
-        return;
+    counts.sort_unstable_by_key(|&(cell, _)| cell);
+    if let Some(duplicate) = counts.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        return Err(format!("duplicate cell {:?}", duplicate[0].0));
+    }
+    Ok(counts)
+}
+
+/// decode a complete checkpoint before publishing the receipt seed to the march thread.
+pub(crate) fn seed_conservation_ledger(cfg: &Config) -> Result<(), String> {
+    use symbi_sim::conservation_ledger::{self as ledger, Coverage};
+    ledger::request(cfg.receipts);
+    let Some(path) = cfg.restart_path.as_deref().filter(|_| cfg.receipts) else {
+        return Ok(());
     };
-    let Ok(attrs) = symbi_io::read_attrs(std::path::Path::new(path), "metadata") else {
-        return;
+    let invalid = |key: &str, reason: String| format!("restart from '{path}': {key}: {reason}");
+    let read = |group: &str| symbi_io::read_attrs(std::path::Path::new(path), group)
+        .map_err(|err| invalid(group, err.to_string()));
+    let attrs = read("metadata")?;
+    let text = |key: &str| match attrs.iter().find(|(name, _)| name == key) {
+        Some((_, symbi_io::Attr::Str(text))) => Ok(Some(text.as_str())),
+        Some((_, other)) => Err(invalid(key, format!("expected text, got {}", other.type_name()))),
+        None => Ok(None),
     };
-    let text = |key: &str| match attrs.iter().find(|(k, _)| k == key) {
-        Some((_, symbi_io::Attr::Str(text))) => Some(text.as_str()),
-        _ => None,
-    };
-    let totals = text("conservation_ledger").map(|words| {
-        let values: Vec<f64> = words.split_whitespace().map(|w| f64::from_bits(u64::from_str_radix(w, 16).expect("a ledger word"))).collect();
-        ledger::from_values(&values)
-    });
-    let iteration = symbi_io::read_attrs(std::path::Path::new(path), "level_0")
-        .ok()
-        .and_then(|level| {
-            level.into_iter().find(|(k, _)| k == "iteration").map(|(_, value)| match value {
-                symbi_io::Attr::U64(n) => n,
-                symbi_io::Attr::I64(n) => n as u64,
-                other => panic!("the checkpoint's root iteration is a {}", other.type_name()),
-            })
+    let totals = text("conservation_ledger")?.map(|words| {
+        let values = words.split_whitespace().map(|word| {
+            u64::from_str_radix(word, 16).map(f64::from_bits)
+                .map_err(|_| format!("invalid hexadecimal word {word:?}"))
+        }).collect::<Result<Vec<_>, _>>()?;
+        ledger::try_from_values(&values)
+    }).transpose().map_err(|err| invalid("conservation_ledger", err))?;
+    let iteration = read("level_0")?.into_iter()
+        .find(|(name, _)| name == "iteration")
+        .and_then(|(_, value)| match value {
+            symbi_io::Attr::U64(n) => Some(n),
+            symbi_io::Attr::I64(n) => n.try_into().ok(),
+            _ => None,
         })
-        .expect("a restart checkpoint holds its root iteration");
-    let recorded = text("conservation_receipts_from").map(|text| Coverage::parse(text).unwrap_or_else(|detail| panic!("restart from '{path}': {detail}")));
-    // the stages per step of the integrator the file was written under, where it names one
-    let stages_per_step = text("timestepping").and_then(|name| timestepping_from_str(name).ok()).map(|ts| ts.stages().len() as u64);
-    let verified = text("conservation_receipts_verified") == Some(ledger::COVERAGE_VERIFIED);
+        .ok_or_else(|| invalid("level_0.iteration", "expected a nonnegative integer".into()))?;
+    let recorded = text("conservation_receipts_from")?.map(Coverage::parse)
+        .transpose().map_err(|err| invalid("conservation_receipts_from", err))?;
+    let stages_per_step = text("timestepping")?.map(|name| {
+        timestepping_from_str(name).map(|ts| ts.stages().len() as u64)
+            .map_err(|_| invalid("timestepping", format!("unknown scheme {name:?}")))
+    }).transpose()?;
+    let counts = correction_counts(text("conservation_corrections")?.unwrap_or_default())
+        .map_err(|err| invalid("conservation_corrections", err))?;
+    let verified = text("conservation_receipts_verified")? == Some(ledger::COVERAGE_VERIFIED);
     let coverage = Coverage::of_restart(totals.as_ref().map(|l| l.stages), recorded, verified, iteration, stages_per_step);
     if coverage == Coverage::Unknown && recorded != Some(Coverage::Unknown) {
         eprintln!(
@@ -198,18 +221,8 @@ pub(crate) fn seed_conservation_ledger(cfg: &Config) {
     if let Some(totals) = totals {
         ledger::set_restart_seed(totals);
     }
-    // the per-cell correction counts as `i,j,k,n` entries separated by spaces
-    let counts = match attrs.iter().find(|(k, _)| k == "conservation_corrections") {
-        Some((_, symbi_io::Attr::Str(text))) => text
-            .split_whitespace()
-            .map(|entry| {
-                let v: Vec<i64> = entry.split(',').map(|x| x.parse().expect("a correction entry")).collect();
-                ([v[0] as isize, v[1] as isize, v[2] as isize], v[3] as u64)
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    symbi_sim::conservation_ledger::set_corrections_seed(counts);
+    ledger::set_corrections_seed(counts);
+    Ok(())
 }
 
 /// the conservation receipts beside a checkpoint: the accepted totals, bit-exact, for a restart

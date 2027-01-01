@@ -317,7 +317,7 @@ fn run_simulation(
             on_run_stack(|| {
                 explain_run_plan(plan.seed_config(), rows_read);
                 let execution = plan.bind(&prims)?;
-                metadata::seed_conservation_ledger(execution.cfg);
+                metadata::seed_conservation_ledger(execution.cfg)?;
                 run::dispatch_and_run(execution, &bfields)
             })
         })

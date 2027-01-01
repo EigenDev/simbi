@@ -368,3 +368,22 @@ fn the_window_holds_the_accepted_minima_since_it_was_last_taken() {
     assert_eq!((density.value, specific.value, specific.cell), (3.0, 0.75, [4, 0, 0]));
     assert_eq!(scope.accepted().lowest_specific_internal.value, 0.5, "the cumulative minimum");
 }
+
+#[test]
+fn checkpoint_receipts_preserve_minima_and_require_exact_integer_slots() {
+    let mut values = to_values(&ConservationLedger::default());
+    values[30] = -2.0;
+    for length in [VALUES, VALUES - 2] {
+        let restored = try_from_values(&values[..length]).unwrap();
+        assert_eq!(restored.lowest_density.cell[0], -2);
+        assert_eq!(restored.lowest_specific_internal.value, f64::INFINITY);
+    }
+    assert!(try_from_values(&values[..VALUES - 1]).is_err());
+    for ii in [30, 31, 32, 34, 35, 36, 37, 38, 39, 40] {
+        let mut damaged = values.clone();
+        for invalid in [f64::NAN, f64::INFINITY, 0.5, u64::MAX as f64] {
+            damaged[ii] = invalid;
+            assert!(try_from_values(&damaged).is_err(), "slot {ii} = {invalid}");
+        }
+    }
+}

@@ -964,3 +964,49 @@ def test_the_torus_workers_evaluate_their_own_cells_and_publish_the_single_grids
         assert np.array_equal(initial[name], placed[name]), f"the initial {name} of four workers differs from the single grid's"
     for name in names[1:]:
         _assert_same_receipts_and_state(four / name, one / name, "four workers evaluating their own cells against one grid")
+
+
+@pytest.mark.parametrize("key,bad", [
+    ("conservation_ledger", "zz"),
+    ("conservation_ledger", "0000000000000000"),
+    ("conservation_ledger", 123),
+    ("conservation_ledger", "negative steps"),
+    ("conservation_ledger", "fractional coordinate"),
+    ("conservation_corrections", "0,0,0,1 0,0,0,2"),
+    ("conservation_corrections", "0,0,0"),
+    ("conservation_corrections", "0,0,0,-1"),
+    ("conservation_receipts_from", "damaged"),
+])
+def test_malformed_receipts_stop_restart_before_publication(tmp_path, key, bad):
+    import h5py
+
+    out = tmp_path / "resumed"
+    snippet = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(REPO / 'simbi_configs/examples/newtonian')!r})\n"
+        "from spb_torus import SpbTorus\n"
+        "from simbi.simulation import runner\n"
+        "restart = dict(checkpoint_file=sys.argv[2]) if len(sys.argv) == 3 else {}\n"
+        f"problem = SpbTorus(data_directory=sys.argv[1], {GRID.format(run='D', orbits=0.008)}, conservation_receipts=True, **restart)\n"
+        f"runner.run(problem, compute_mode={ph.BACKEND!r}, max_steps=3 if restart else 2)\n"
+    )
+    initial = tmp_path / "initial"
+    ph.python(ph.snippet_args(snippet, str(initial)), "receipt seed", timeout=60)
+    checkpoint, = initial.glob("*.final.h5")
+    with h5py.File(checkpoint, "r+") as file:
+        attrs = file["metadata"].attrs
+        assert len(_text(attrs["conservation_ledger"]).split()) > 1
+        if bad in ("negative steps", "fractional coordinate"):
+            words = _text(attrs[key]).split()
+            if bad == "negative steps":
+                words[37] = "bff0000000000000"
+            else:
+                words[30] = "3fe0000000000000"
+            bad = " ".join(words)
+        attrs[key] = bad
+    run = ph.python(ph.snippet_args(snippet, str(out), str(checkpoint)), "damaged receipts", check=False, timeout=60)
+    text = run.stdout + run.stderr
+    assert run.returncode != 0, text[-1500:]
+    assert "PanicException" not in text and "panicked at" not in text
+    assert key in text and checkpoint.name in text
+    assert not list(out.glob("*.h5"))

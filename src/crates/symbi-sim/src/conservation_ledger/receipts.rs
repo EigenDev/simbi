@@ -144,10 +144,28 @@ pub fn to_values(l: &ConservationLedger) -> Vec<f64> {
     out
 }
 
-/// the inverse of [`to_values`]
+/// decode the trusted values produced by `to_values`.
 pub fn from_values(v: &[f64]) -> ConservationLedger {
-    // a ledger written before the correction counts holds the 39 values that precede them
-    assert!(v.len() == VALUES || v.len() == VALUES - 2, "a conservation ledger holds {VALUES} values; {} given", v.len());
+    try_from_values(v).expect("conservation ledger values")
+}
+
+/// validate the integer slots before converting checkpoint words. diagnostic minima
+/// retain their native bit patterns, including positive infinity for an empty window.
+pub fn try_from_values(v: &[f64]) -> Result<ConservationLedger, String> {
+    // the older format ends after the stage and viscosity counts.
+    if v.len() != VALUES && v.len() != VALUES - 2 {
+        return Err(format!("expected {VALUES} values or {} legacy values, got {}", VALUES - 2, v.len()));
+    }
+    for &coordinate in v[30..33].iter().chain(&v[34..37]) {
+        if coordinate.fract() != 0.0 || !(isize::MIN as f64..-(isize::MIN as f64)).contains(&coordinate) {
+            return Err(format!("invalid extremum cell coordinate {coordinate}"));
+        }
+    }
+    for &count in &v[37..] {
+        if count.fract() != 0.0 || !(0.0..u64::MAX as f64).contains(&count) {
+            return Err(format!("invalid conservation count {count}"));
+        }
+    }
     let mut l = ConservationLedger::default();
     for (k, t) in l.outflow.iter_mut().flatten().enumerate() {
         *t = Transport { mass: v[4 * k], angular_momentum: v[4 * k + 1], energy: v[4 * k + 2], mass_in: v[4 * k + 3] };
@@ -167,7 +185,7 @@ pub fn from_values(v: &[f64]) -> ConservationLedger {
         l.corrected_cell_stages = rest[15] as u64;
         l.max_corrected_in_stage = rest[16] as u64;
     }
-    l
+    Ok(l)
 }
 
 /// the length of [`to_values`]

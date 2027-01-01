@@ -69,7 +69,7 @@ mod receipts;
 pub use receipts::{
     record_correction, corrections_report, set_corrections_seed, record_extremes,
     record_viscous, step_commit, step_discard, ledger_report, ledger_adopt, to_values,
-    from_values, VALUES,
+    from_values, try_from_values, VALUES,
 };
 
 use std::cell::{Cell, RefCell};

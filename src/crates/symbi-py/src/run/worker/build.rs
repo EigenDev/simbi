@@ -120,7 +120,7 @@ pub(crate) fn run_worker_process(
     let execution = plan.bind(rows)?;
     let prims = execution.prims;
     let cfg = execution.cfg;
-    crate::checkpoint::metadata::seed_conservation_ledger(cfg);
+    crate::checkpoint::metadata::seed_conservation_ledger(cfg)?;
     let assigned = match execution.driver {
         Worker::Coupled { layout, patches } => {
             return super::coupled::run(cfg, launch, &fault, prims, owned, bufs, &layout, &patches);
