@@ -55,15 +55,28 @@ PY
 
 (
     cd src
+    cargo tree --locked -p symbi-substrate --edges normal,build --prefix none > "$out/substrate.tree"
+    if grep -E '^(symbi-io|hdf5[^ ]*) ' "$out/substrate.tree"; then
+        echo "The standalone substrate must build independently of checkpoint I/O." >&2
+        exit 1
+    fi
+    cargo check --release --locked -p symbi-sim --no-default-features --all-targets -j 2
     cargo check --release --locked --workspace --all-targets -j 2
+    # compile the device test entry points on the CPU runner. the CUDA runner
+    # owns linking, kernel compilation and execution on hardware.
+    cargo check --release --locked --tests -j 2 -p symbi -p symbi-substrate -p symbi-xpu \
+        --features symbi/cuda,symbi/coupled-device
     args=(--locked --profile sci -j 2 --no-fail-fast)
     cargo test "${args[@]}" --lib -p symbi-admission -p symbi-march -p symbi-io \
-        -p symbi-hydro -p symbi-sim -p symbi-fabric -p symbi-refinement -p symbi-py
+        -p symbi-hydro -p symbi-sim -p symbi-fabric -p symbi-refinement -p symbi-py -p symbi-xpu
+    cargo test "${args[@]}" -p symbi --lib coupled::
     cargo test "${args[@]}" -p symbi \
         --test timestep_agreement --test guard_ledger_transaction --test stage_pipeline_law \
         --test retry_guard --test gas_fallback_admissibility --test mhd_fallback_admissibility \
         --test rmhd_fallback_admissibility --test nmhd_periodic_conservation \
         --test refinement_conservation --test reflux_captured_operands \
+        --test balanced_hlle_flux --test sealed_column_balanced --test refinement_entropy_floor \
+        --test wb_cost_gpu --test body_gravity_evolve \
         --test rmhd_poynting_transfer --test coupled_field_precision --test rmhd_coupled_rk3 \
         --test rollback_restores_the_step_entry --test grmhd_step_rollback \
         --test refinement_retry_transaction --test refinement_balanced_rollback \
