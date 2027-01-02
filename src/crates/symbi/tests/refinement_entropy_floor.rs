@@ -433,140 +433,11 @@ fn build_gravity_wb(
     hier
 }
 
-/// the root column in the mechanical balanced scheme's own discrete class (Kaeppeli &
-/// Mishra, A&A 587, A94, 2016): densities are the isentropic profile at the root cell
-/// centers, pressures follow the piecewise-constant-density segment sums of `-rho dphi`
-/// on the root center/face ladder, marched inward from the outer wall where the
-/// pressure only grows. this column is the discrete fixed point the balanced
-/// reconstruction holds exactly; the analytic isentrope sits O(h^2) off it and rings.
-fn class_root_column(ncells: usize) -> Vec<(f64, f64)> {
-    let h = 1.0 / ncells as f64;
-    let phi = |x: f64| -GM / (x + G_OFFSET);
-    let center = |k: usize| (k as f64 + 0.5) * h;
-    let face = |k: usize| k as f64 * h;
-    let mut col = vec![(0.0_f64, 0.0_f64); ncells];
-    let rho_out = hydrostatic([center(ncells - 1)]).rho();
-    col[ncells - 1] = (rho_out, K0 * rho_out.powf(GAMMA));
-    for k in (0..ncells - 1).rev() {
-        let ra = hydrostatic([center(k)]).rho();
-        let rb = hydrostatic([center(k + 1)]).rho();
-        let pre = col[k + 1].1
-            + rb * (phi(center(k + 1)) - phi(face(k + 1)))
-            + ra * (phi(face(k + 1)) - phi(center(k)));
-        col[k] = (ra, pre);
-    }
-    assert!(
-        col.iter().all(|&(r, p)| r > 0.0 && p > 0.0),
-        "the class column left the physical regime; the fixed point is vacuous"
-    );
-    col
-}
-
-/// the class seed at global coordinate `x`. root cells take the class column; fine
-/// cells take their parent segment's own continuation — density copied from the parent,
-/// pressure on the parent's linear-in-phi segment — which lies in the fine lattice's
-/// own discrete class because the density switches at a face the two lattices share,
-/// so the whole two-level hierarchy is seeded on one consistent mechanical equilibrium.
-fn class_seed(col: &[(f64, f64)], ncells: usize, x: f64, fine: bool) -> Prim<f64, 1> {
-    let h = 1.0 / ncells as f64;
-    let phi = |x: f64| -GM / (x + G_OFFSET);
-    let j = ((x / h) as usize).min(ncells - 1);
-    let (rho, pre_parent) = col[j];
-    let pre = if fine {
-        let xc = (j as f64 + 0.5) * h;
-        pre_parent + rho * (phi(xc) - phi(x))
-    } else {
-        pre_parent
-    };
-    Prim::adiabatic(
-        Density(rho),
-        symbi_algebra::Tensor::new([0.0]),
-        Pressure(pre),
-    )
-}
-
-/// the 2-level hydrostatic seam seeded on the class column — the balanced gate's
-/// builder. wall, body and kernel wiring match `build_gravity_wb`.
-fn build_gravity_wb_class(
-    regions: &[RefinementRegion<1>],
-    ncells: usize,
-    balanced: bool,
-) -> Hierarchy<Newtonian, 1, 1, Cartesian, IdealGas<f64>, CpuSpace, HostMemory, Kset> {
-    let col = class_root_column(ncells);
-    let coarse = Sim::build(Newtonian, IdealGas { gamma: GAMMA }, Cartesian)
-        .cells([ncells])
-        .spacing([1.0 / ncells as f64])
-        .boundaries(Boundaries::uniform(BoundaryType::Reflect))
-        .cfl(CFL)
-        .allocate()
-        .expect("sim construction failed")
-        .set_initial({
-            let col = col.clone();
-            move |x: [f64; 1]| class_seed(&col, ncells, x[0], false)
-        })
-        .build();
-    let make: fn(&Sim) -> Kset = if balanced { kset_balanced } else { kset };
-    let ck = make(&coarse);
-    let hier = Hierarchy::with_refinement(coarse, ck, regions, ProlongOrder::Ppm, make)
-        .unwrap()
-        .with_bodies(
-            symbi_ib::BodyCollection::new().add(symbi_ib::Body::gravitational(
-                0,
-                symbi_algebra::Tensor::new([-G_OFFSET]),
-                symbi_algebra::Tensor::zeros(),
-                GM,
-                1.0e-3,
-                0.0,
-            )),
-        );
-    for lvl in 1..hier.levels.len() {
-        let col = col.clone();
-        hier.levels[lvl]
-            .state
-            .seed_cells(move |x: [f64; 1]| class_seed(&col, ncells, x[0], true));
-    }
-    hier
-}
-
-/// the worst per-cell `K(x, t) / K(x, 0)` against the class seed, over every level. the
-/// class column carries a per-cell adiabat, so the floor is each cell against its own
-/// seed; anything below one is entropy the scheme destroyed.
-fn worst_entropy_ratio_vs_class(
-    hier: &Hierarchy<Newtonian, 1, 1, Cartesian, IdealGas<f64>, CpuSpace, HostMemory, Kset>,
-    col: &[(f64, f64)],
-    ncells: usize,
-) -> (f64, usize, f64) {
-    let mut worst = f64::INFINITY;
-    let mut worst_level = 0;
-    let mut worst_x = f64::NAN;
-    for (lvl, level) in hier.levels.iter().enumerate() {
-        let st = &level.state;
-        let rho = st.fields.prim.rho.view();
-        let pre = st
-            .fields
-            .prim
-            .pre
-            .as_ref()
-            .expect("adiabatic carries pressure")
-            .view();
-        for c in st.geom.interior.iter() {
-            let r = *rho.at(c);
-            if r <= 0.0 {
-                continue;
-            }
-            let x = st.geom.centroid([c[0] as isize])[0];
-            let seed = class_seed(col, ncells, x, lvl > 0);
-            let k_seed = seed.pre() / seed.rho().powf(GAMMA);
-            let k = *pre.at(c) / r.powf(GAMMA) / k_seed;
-            if k < worst {
-                worst = k;
-                worst_level = lvl;
-                worst_x = x;
-            }
-        }
-    }
-    (worst, worst_level, worst_x)
-}
+type Hier = Hierarchy<Newtonian, 1, 1, Cartesian, IdealGas<f64>, CpuSpace, HostMemory, Kset>;
+type Mem = HostMemory;
+#[path = "support/balanced_column.rs"]
+mod balanced_column;
+use balanced_column::{build_gravity_wb_class, class_root_column, worst_entropy_ratio_vs_class};
 
 /// the K/K0 span and floor over the root-level window straddling the patch's upper
 /// edge (the first uncovered coarse cells are where the dipole lives), plus the
@@ -954,7 +825,7 @@ const FIXED_POINT_BOUND: f64 = 1.0e-10;
 
 #[test]
 fn the_balanced_seam_transfer_holds_the_entropy_floor() {
-    // the theorem under gate: a balanced two-level hierarchy holds a discretely
+    // HLLC on a balanced two-level hierarchy holds a discretely
     // balanced column as a fixed point across its coarse-fine seam. three
     // operators share the seam and each is built on the mechanical equilibrium
     // (Kaeppeli & Mishra, A&A 587, A94, 2016), the piecewise-constant-density
@@ -1019,6 +890,7 @@ fn the_balanced_seam_transfer_holds_the_entropy_floor() {
     // seam and the quiet balanced arms below would be quiet about nothing.
     let mut plain = build_gravity_wb_class(&[region()], N, false);
     plain.evolve(T_GATE).unwrap();
+    assert_eq!(plain.levels[0].state.time, T_GATE);
     let (floor_plain, _, x_plain) = worst_entropy_ratio_vs_class(&plain, &col, N);
     println!("plain floor at x = {x_plain:.4}");
     assert!(
@@ -1035,6 +907,7 @@ fn the_balanced_seam_transfer_holds_the_entropy_floor() {
     // 8th decimal depends on the sequence of targets; the recorded value belongs to
     // this test's (t = 2, t = 8) schedule on the class-seeded column.
     plain.evolve(8.0).unwrap();
+    assert_eq!(plain.levels[0].state.time, 8.0);
     let (floor_plain8, _, _) = worst_entropy_ratio_vs_class(&plain, &col, N);
     println!("plain 2-level column at t = 8: floor {floor_plain8:.12}");
     assert!(
@@ -1049,6 +922,7 @@ fn the_balanced_seam_transfer_holds_the_entropy_floor() {
     // column faster than the interior can hold the floor.
     let mut off = build_gravity_wb_class(&[region()], N, true).balance_aware_transfer(false);
     off.evolve(T_GATE).unwrap();
+    assert_eq!(off.levels[0].state.time, T_GATE);
     let (floor_off, _, x_off) = worst_entropy_ratio_vs_class(&off, &col, N);
     println!("transfer-off floor at x = {x_off:.4}");
     assert!(
@@ -1063,6 +937,7 @@ fn the_balanced_seam_transfer_holds_the_entropy_floor() {
     // bound the transfer-off arm must exceed.
     let mut on = build_gravity_wb_class(&[region()], N, true);
     on.evolve(T_GATE).unwrap();
+    assert_eq!(on.levels[0].state.time, T_GATE);
     let (floor_on, lvl, x_on) = worst_entropy_ratio_vs_class(&on, &col, N);
     println!("transfer-on floor at x = {x_on:.4}");
     println!(
@@ -1081,6 +956,7 @@ fn the_balanced_seam_transfer_holds_the_entropy_floor() {
     // the longer clock: a fixed point stays put, where the restriction layer alone
     // deposited per step and grew linearly.
     on.evolve(8.0).unwrap();
+    assert_eq!(on.levels[0].state.time, 8.0);
     let (floor_on8, _, x_on8) = worst_entropy_ratio_vs_class(&on, &col, N);
     println!(
         "balanced 2-level column at t = 8: deficit {:.2e} at x = {x_on8:.4}",
