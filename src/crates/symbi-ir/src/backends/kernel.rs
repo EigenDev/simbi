@@ -123,19 +123,19 @@ impl CRenderer {
     }
 }
 
+// field kernels and reductions share the by-value layout packed by
+// KernelArgs::push_device_view on the host.
+fn field_preamble(target: Target, precision: Precision) -> String {
+    format!(
+        "{}struct __symbi_View {{ {}* __restrict__ data; int lo[4]; int strides[4]; int extent[4]; }};\n",
+        emit::header(target),
+        precision.c_type(),
+    )
+}
+
 impl KernelRenderer for CRenderer {
     fn preamble(&self, device_preamble: &[String]) -> String {
-        // every CUDA kernel takes its buffers as `__symbi_View<T>`
-        // structs — one struct per buffer carrying
-        // ptr + lo + pre-multiplied strides. emit the struct typedef once in the
-        // preamble so the kernel signature can spell `__symbi_View field0`.
-        // the host side packs a matching pod into the kernel arg buffer (see
-        // `substrate_gpu::DeviceView`).
-        let mut s = String::from(emit::header(self.target.target));
-        s.push_str(&format!(
-            "struct __symbi_View {{ {ty}* __restrict__ data; int lo[4]; int strides[4]; int extent[4]; }};\n",
-            ty = self.ty(),
-        ));
+        let mut s = field_preamble(self.target.target, self.target.precision);
         for dev_fn in device_preamble {
             s.push_str(dev_fn);
             if !dev_fn.ends_with('\n') {

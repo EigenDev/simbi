@@ -51,14 +51,9 @@ fn emit_term(out: &mut String, precision: Precision, flat: &str) {
 pub fn render_field_exact_sum(kernel_name: &str, ndim: usize, precision: Precision) -> KernelDescriptor {
     assert!((1..=3).contains(&ndim), "render_field_exact_sum: ndim must be 1..=3 (got {ndim})");
     assert!(REDUCTION_BLOCK_SIZE as usize > EXACT_SUM_WORDS, "a block writes its words with one thread each");
-    let ty = precision.c_type();
     let words = EXACT_SUM_WORDS;
     let digits = EXACT_SUM_DIGITS;
-    let mut out = String::new();
-    out.push_str(emit::header(Target::Cuda));
-    out.push_str(&format!(
-        "struct __symbi_View {{ {ty}* __restrict__ data; int lo[4]; int strides[4]; int extent[4]; }};\n",
-    ));
+    let mut out = super::field_preamble(Target::Cuda, precision);
     let mut params: Vec<String> = vec!["    __symbi_View field0".to_string(), "    unsigned int total_cells".to_string()];
     for aa in 0..ndim {
         params.push(format!("    unsigned int grid_size_{aa}"));

@@ -4,7 +4,7 @@
 // kernel argument builder. type-safe construction of the void** arg array
 // that cuLaunchKernel / hipModuleLaunchKernel expect.
 //
-// implementation: a single flat byte arena (`storage: Vec<u8>`) holding every pushed
+// implementation: a single flat byte arena holding every pushed
 // arg. push appends the value's bytes (properly aligned for `T`) and
 // records the byte offset; `as_mut_slice` rebuilds the void* pointer table by
 // offsetting the arena's base pointer. on reuse (`clear`) the arena retains
@@ -26,12 +26,54 @@
 //   args.clear();   // ready for the next launch — capacity retained
 // =============================================================================
 
+use std::mem::MaybeUninit;
+
+// field argument passed by value to the generated CUDA and HIP kernels.
+// the offsets match the renderer's __symbi_View declaration on both targets.
+#[cfg(any(test, feature = "gpu"))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DeviceView {
+    data: *const std::ffi::c_void,
+    lo: [i32; 4],
+    strides: [i32; 4],
+    extent: [i32; 4],
+}
+
+#[cfg(any(test, feature = "gpu"))]
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(
+        size_of::<DeviceView>() == 56,
+        "DeviceView size drifted from 56 bytes"
+    );
+    assert!(
+        offset_of!(DeviceView, data) == 0,
+        "DeviceView.data offset drifted"
+    );
+    assert!(
+        offset_of!(DeviceView, lo) == 8,
+        "DeviceView.lo offset drifted"
+    );
+    assert!(
+        offset_of!(DeviceView, strides) == 24,
+        "DeviceView.strides offset drifted"
+    );
+    assert!(
+        offset_of!(DeviceView, extent) == 40,
+        "DeviceView.extent offset drifted"
+    );
+};
+
 /// type-safe kernel argument builder. one byte arena, one offset table.
 pub struct KernelArgs {
     /// concatenated arg bytes, each properly aligned for its `T`.
-    storage: Vec<u8>,
+    storage: Vec<MaybeUninit<u8>>,
+    /// logical offset zero in the allocation after aligning the argument table.
+    start: usize,
+    alignment: usize,
     /// byte offset (into `storage`) for each pushed arg.
-    offsets: Vec<u32>,
+    offsets: Vec<usize>,
     /// pointer table built by `as_mut_slice`. cuLaunchKernel takes `void**`.
     ptrs: Vec<*mut std::ffi::c_void>,
 }
@@ -39,6 +81,8 @@ pub struct KernelArgs {
 impl KernelArgs {
     pub fn new() -> Self {
         KernelArgs {
+            start: 0,
+            alignment: 1,
             storage: Vec::new(),
             offsets: Vec::new(),
             ptrs: Vec::new(),
@@ -50,6 +94,8 @@ impl KernelArgs {
     /// the entire `push` sequence allocation-free.
     pub fn with_capacity_bytes(bytes: usize, n_args: usize) -> Self {
         KernelArgs {
+            start: 0,
+            alignment: 1,
             storage: Vec::with_capacity(bytes),
             offsets: Vec::with_capacity(n_args),
             ptrs: Vec::with_capacity(n_args),
@@ -59,29 +105,66 @@ impl KernelArgs {
     /// reset for a fresh launch. drops no buffers; retains all capacity.
     pub fn clear(&mut self) {
         self.storage.clear();
+        self.start = 0;
+        self.alignment = 1;
         self.offsets.clear();
         self.ptrs.clear();
     }
 
-    /// push a value of any `Copy` type as a kernel argument. the value's bytes
-    /// are appended to the arena at an offset properly aligned for `T`.
+    /// copy a value's representation, including any uninitialized padding.
+    /// offsets are relative to the aligned start fixed at launch.
     pub fn push<T: Copy>(&mut self, val: &T) {
-        let size = std::mem::size_of::<T>();
-        let align = std::mem::align_of::<T>();
-        // pad the cursor up to the next multiple of `align`. align is always a
-        // power of 2 for Rust types; this is the standard mask trick written
-        // out longhand for clarity.
-        let cur = self.storage.len();
-        let pad = (align - cur % align) % align;
-        if pad > 0 {
-            self.storage.resize(cur + pad, 0);
-        }
-        let offset = self.storage.len();
-        // safety: `T: Copy` so it has no destructor; the byte view is sound
-        // for any `Copy` plain-data type. `size_of::<T>` bytes are valid.
-        let bytes = unsafe { std::slice::from_raw_parts(val as *const T as *const u8, size) };
+        let align = align_of::<T>();
+        self.alignment = self.alignment.max(align);
+        let offset = (self.storage.len() - self.start).next_multiple_of(align);
+        self.storage
+            .resize(self.start + offset, MaybeUninit::uninit());
+        // safety: val spans size_of::<T>() bytes for this copy. MaybeUninit
+        // preserves the initialization state of padding and pointer provenance.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                std::ptr::from_ref(val).cast::<MaybeUninit<u8>>(),
+                size_of::<T>(),
+            )
+        };
         self.storage.extend_from_slice(bytes);
-        self.offsets.push(offset as u32);
+        self.offsets.push(offset);
+    }
+
+    /// pack one field argument. the caller owns the allocation through device completion.
+    #[cfg(any(test, feature = "gpu"))]
+    pub fn push_device_view(
+        &mut self,
+        data: *const u8,
+        lo: [i32; 4],
+        strides: [i32; 4],
+        extent: [i32; 4],
+    ) {
+        self.push(&DeviceView {
+            data: data.cast(),
+            lo,
+            strides,
+            extent,
+        });
+    }
+
+    // growth may relocate the arena. realign once before publishing pointers
+    // so the fast path for a naturally aligned allocation only checks the base.
+    fn align_start(&mut self) {
+        let base = self.storage.as_ptr();
+        if base.wrapping_add(self.start).align_offset(self.alignment) == 0 {
+            return;
+        }
+        let len = self.storage.len() - self.start;
+        self.storage.reserve(self.alignment - 1);
+        let start = self.storage.as_ptr().align_offset(self.alignment);
+        if start > self.start {
+            self.storage.resize(start + len, MaybeUninit::uninit());
+        }
+        self.storage
+            .copy_within(self.start..self.start + len, start);
+        self.storage.truncate(start + len);
+        self.start = start;
     }
 
     /// build the void** array for cuLaunchKernel. valid until the next `push`
@@ -90,12 +173,10 @@ impl KernelArgs {
     /// arena); re-call `as_mut_slice` before the next launch if more args follow.
     pub fn as_mut_slice(&mut self) -> &mut [*mut std::ffi::c_void] {
         self.ptrs.clear();
-        let base = self.storage.as_mut_ptr();
-        for &off in &self.offsets {
-            // safety: `off` came from `storage.len()` at push time and the
-            // arena has only grown since; the offset is in-bounds.
-            let p = unsafe { base.add(off as usize) };
-            self.ptrs.push(p as *mut std::ffi::c_void);
+        self.align_start();
+        let base = self.storage.as_mut_ptr().wrapping_add(self.start);
+        for &offset in &self.offsets {
+            self.ptrs.push(base.wrapping_add(offset).cast());
         }
         &mut self.ptrs
     }
@@ -124,7 +205,7 @@ impl Default for KernelArgs {
 // pool one arena per worker, no shared state, no lock.
 //
 // initial sizing covers the widest substrate kernel comfortably: rmhd face_flux
-// is ~30 buffers \times 40-byte DeviceView + ~15 i32/f64 scalars \approx 1.3 KB, rounded
+// is ~30 buffers \times 56-byte DeviceView + ~15 i32/f64 scalars \approx 1.3 KB, rounded
 // up to 4 KB so the first launch already sits at steady-state capacity.
 
 thread_local! {
@@ -194,5 +275,68 @@ mod tests {
             a.push(&0u64);
         }
         assert_eq!(a.storage.capacity(), cap_before);
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    #[repr(C, align(4096))]
+    struct Aligned {
+        tag: u8,
+        value: u64,
+    }
+
+    #[test]
+    fn padded_arguments_stay_aligned_through_growth_and_reuse() {
+        let mut args = KernelArgs::new();
+        for ii in 1..=5 {
+            args.push(&(ii as u32));
+            let arg = Aligned {
+                tag: ii,
+                value: 0xabcdef,
+            };
+            args.push(&arg);
+            for _ in 0..2 {
+                let pointers = args.as_mut_slice();
+                for (jj, pair) in pointers.chunks_exact(2).enumerate() {
+                    assert_eq!(pair[0].align_offset(align_of::<u32>()), 0);
+                    assert_eq!(pair[1].align_offset(align_of::<Aligned>()), 0);
+                    // safety: each pair holds the pushed u32 and Aligned with the
+                    // checked alignment, and the arena stays live through these reads.
+                    unsafe {
+                        assert_eq!(*pair[0].cast::<u32>(), jj as u32 + 1);
+                        let entry = &*pair[1].cast::<Aligned>();
+                        assert_eq!(entry.tag, jj as u8 + 1);
+                        assert_eq!(entry.value, 0xabcdef);
+                    }
+                }
+            }
+        }
+        args.clear();
+        args.push(&3.25f64);
+        let ptr = args.as_mut_slice()[0];
+        assert_eq!(ptr.align_offset(align_of::<f64>()), 0);
+        // safety: the rebuilt table points to one live, aligned f64.
+        assert_eq!(unsafe { *ptr.cast::<f64>() }, 3.25);
+    }
+
+    #[test]
+    fn field_arguments_use_the_generated_view_layout() {
+        let mut args = KernelArgs::new();
+        let cell = 42u8;
+        args.push(&7u32);
+        args.push_device_view(&cell, [-1, 2, 3, 4], [1, 5, 6, 7], [8, 9, 10, 11]);
+        let pointer = args.as_mut_slice()[1];
+        assert_eq!(pointer.align_offset(align_of::<DeviceView>()), 0);
+        // safety: the second entry is an aligned copy of DeviceView and
+        // the arena stays unchanged through the checks.
+        let view = unsafe { &*pointer.cast::<DeviceView>() };
+        assert_eq!(view.data, std::ptr::from_ref(&cell).cast());
+        assert_eq!(view.lo, [-1, 2, 3, 4]);
+        assert_eq!(view.strides, [1, 5, 6, 7]);
+        assert_eq!(view.extent, [8, 9, 10, 11]);
     }
 }

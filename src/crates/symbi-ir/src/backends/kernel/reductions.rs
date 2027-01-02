@@ -170,11 +170,7 @@ pub fn render_field_segmented_reduction(
     let n_slots = n_segments * n_values;
     let seg_buf = n_values;
 
-    let mut out = String::new();
-    out.push_str(emit::header(Target::Cuda));
-    out.push_str(&format!(
-        "struct __symbi_View {{ {ty}* __restrict__ data; int lo[4]; int strides[4]; int extent[4]; }};\n",
-    ));
+    let mut out = super::field_preamble(Target::Cuda, precision);
     // the segment view carries the same host-packed layout as a value view; the element
     // type is the one difference, and the index formulas read lo/strides alone.
     out.push_str("");
@@ -323,12 +319,7 @@ pub fn render_field_reduction(
     );
     let ty = precision.c_type();
     let identity = reduction_identity(op, precision);
-    let mut out = String::new();
-    out.push_str(emit::header(Target::Cuda));
-    // single View struct definition — same shape as the kernel emitters use.
-    out.push_str(&format!(
-        "struct __symbi_View {{ {ty}* __restrict__ data; int lo[4]; int strides[4]; int extent[4]; }};\n",
-    ));
+    let mut out = super::field_preamble(Target::Cuda, precision);
 
     // ---- signature ----
     // reduce kernel also takes its input buffer as a `__symbi_View`

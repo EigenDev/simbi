@@ -515,3 +515,26 @@ fn single_precision_exact_sums_read_native_bits_in_every_dimension() {
         assert!(!kernel.source.contains("double"), "{}", kernel.source);
     }
 }
+
+#[test]
+fn field_reductions_accept_the_same_view_as_a_point_kernel() {
+    for precision in [Precision::F32, Precision::F64] {
+        let preamble = |target| {
+            CRenderer {
+                target: TargetConfig { target, precision },
+            }
+            .preamble(&[])
+        };
+        let view = preamble(Target::Cuda);
+        assert!(view.contains(&format!("{}* __restrict__ data", precision.c_type())));
+        assert_eq!(view, preamble(Target::Hip));
+        for kernel in [
+            render_field_reduction("field", 3, precision, ReductionOp::Max),
+            render_field_segmented_reduction("seg", 3, precision, ReductionOp::Add, 2, 3),
+            render_field_exact_sum("sum", 3, precision),
+        ] {
+            assert!(kernel.source.starts_with(&view));
+            assert_eq!(kernel.source.matches("struct __symbi_View ").count(), 1);
+        }
+    }
+}

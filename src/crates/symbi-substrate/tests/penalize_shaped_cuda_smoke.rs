@@ -38,14 +38,14 @@ fn nvrtc_ok(name: &str, ndim: u8, program: &KernelProgram) {
             precision: Precision::F64,
         },
         coalesce_layout: false,
-        field_inputs: &k.field_inputs,
-        scalar_params: &k.scalar_params,
+        field_inputs: k.field_inputs(),
+        scalar_params: k.scalar_params(),
         field_writes: writes,
-        coord_components: &k.coord_components,
+        coord_components: k.coord_components(),
         device_preamble: &[],
         tile_spec: None,
     };
-    let desc = emit_kernel_from_lowering(&k.graph, &inputs);
+    let desc = emit_kernel_from_lowering(k.graph(), &inputs);
     let ptx = compile_ptx(&desc.source, &desc.kernel_name);
     assert!(
         ptx.is_ok(),

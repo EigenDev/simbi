@@ -46,53 +46,6 @@ use symbi_ir::emit::ReductionOp;
 
 use symbi_xpu::{MemorySpace, MemoryStorage};
 
-/// host-side pod that matches the CUDA `__symbi_View` struct emitted by
-/// `crate::backends::kernel::CRenderer::preamble` — 8-byte ptr + 16 bytes lo +
-/// 16 bytes strides + 16 bytes extent = 56 bytes, naturally 8-byte aligned. one
-/// of these is passed by value per buffer to every GPU kernel. cfg-gated to
-/// the `cuda` feature, so builds with it enabled are the ones that construct one.
-#[cfg(feature = "gpu")]
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct DeviceView {
-    data: *const std::ffi::c_void,
-    lo: [i32; 4],
-    strides: [i32; 4],
-    extent: [i32; 4],
-}
-
-// static ABI assertions: the CUDA `__symbi_View` struct emitted by the kernel
-// preamble assumes this exact layout (8-byte ptr at offset 0, 16 bytes of
-// `lo` at offset 8, 16 bytes of `strides` at offset 24, 16 bytes of `extent` at
-// offset 40 — total 56 bytes). a drift here (an added field, a reorder, an
-// alignment change from a new `#[derive]`) would silently mis-bind every kernel
-// arg. catch it at compile time, before it can silently garble physics at runtime. `offset_of!` is
-// stable since 1.77.
-#[cfg(feature = "gpu")]
-const _: () = {
-    use std::mem::{offset_of, size_of};
-    assert!(
-        size_of::<DeviceView>() == 56,
-        "DeviceView size drifted from 56 bytes"
-    );
-    assert!(
-        offset_of!(DeviceView, data) == 0,
-        "DeviceView.data offset drifted"
-    );
-    assert!(
-        offset_of!(DeviceView, lo) == 8,
-        "DeviceView.lo offset drifted"
-    );
-    assert!(
-        offset_of!(DeviceView, strides) == 24,
-        "DeviceView.strides offset drifted"
-    );
-    assert!(
-        offset_of!(DeviceView, extent) == 40,
-        "DeviceView.extent offset drifted"
-    );
-};
-
 // =============================================================================
 // GpuBackend — the device-backend abstraction.
 //
@@ -145,13 +98,7 @@ impl GpuBackend for DefaultGpuBackend {
 
     #[inline]
     fn push_field(args: &mut symbi_xpu::KernelArgs, ptr: *const u8, lo: &[i32], extent: &[u32]) {
-        let view = DeviceView {
-            data: ptr as *const std::ffi::c_void,
-            lo: copy_lo(lo),
-            strides: compute_strides(extent),
-            extent: copy_extent(extent),
-        };
-        args.push(&view);
+        args.push_device_view(ptr, copy_lo(lo), compute_strides(extent), copy_extent(extent));
     }
 }
 
