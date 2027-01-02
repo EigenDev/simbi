@@ -33,7 +33,8 @@ mod validation;
 
 pub use census::{check_census_state, restore_census_state};
 pub use level_restore::{check_checkpoint_level, load_checkpoint_level};
-pub use metadata::{read_checkpoint_meta, spacetime_name};
+pub use crate::state::spacetime_name;
+pub use metadata::read_checkpoint_meta;
 pub use partitioned_restore::{
     check_partitioned_level, checkpoint_field_precision, load_partitioned_level,
     partitioned_fields_pass, partitioned_level_pass, restore_partitioned_fields,

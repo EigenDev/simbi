@@ -26,7 +26,7 @@ symbi-discretize = { path = "../symbi-discretize" }
 symbi-jit = { path = "../symbi-jit" }
 symbi-xpu = { path = "../symbi-xpu" }
 symbi-exec = { path = "../symbi-exec" }
-symbi-sim = { path = "../symbi-sim" }
+symbi-sim = { path = "../symbi-sim", default-features = false }
 rayon = "1"
 smallvec = "1"
 

@@ -396,3 +396,12 @@ mod tests {
         assert!(approx(ctr[0], cc[0]) && approx(ctr[1], cc[1]) && approx(ctr[2], cc[2]));
     }
 }
+
+/// the name a configuration and a checkpoint give the spacetime
+pub fn spacetime_name(s: symbi_geometry::Spacetime) -> &'static str {
+    match s {
+        symbi_geometry::Spacetime::Minkowski => "minkowski",
+        symbi_geometry::Spacetime::SchwarzschildKS => "schwarzschild_ks",
+        symbi_geometry::Spacetime::KerrKS => "kerr_ks",
+    }
+}

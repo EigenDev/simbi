@@ -12,8 +12,14 @@ each other. The enums that classify a run also live here.
 
 ## Dependencies
 
-Uses algebra, geometry, grid, hydro, IO, IR, and the execution abstraction. It
-doesn't depend on a concrete kernel set or executor.
+The default `checkpoint` feature enables the HDF5 reader, writer and distributed
+restart. An application that owns its I/O can select `default-features = false`.
+The substrate uses that configuration. Geometry and cell and face ownership live
+in [partition.rs](src/partition.rs) and work in either configuration.
+
+Run `cargo test -p symbi-sim --no-default-features --lib` from `src` to test
+the engine without HDF5. Cargo combines features across packages, so a workspace
+build also includes the checkpoint support requested by the refinement driver.
 
 ## Start here
 

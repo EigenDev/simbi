@@ -5,7 +5,8 @@ edition = "2024"
 
 [features]
 coupled-device = []
-default = []
+default = ["checkpoint"]
+checkpoint = ["dep:symbi-io"]
 gpu = ["symbi-xpu/gpu", "symbi-grid/gpu"]
 cuda = ["gpu", "symbi-xpu/cuda", "symbi-grid/cuda"]
 hip = ["gpu", "symbi-xpu/hip", "symbi-grid/hip"]
@@ -21,7 +22,7 @@ symbi-carrier = { path = "../symbi-carrier" }
 symbi-ir = { path = "../symbi-ir" }
 symbi-ib = { path = "../symbi-ib" }
 symbi-xpu = { path = "../symbi-xpu" }
-symbi-io = { path = "../symbi-io" }
+symbi-io = { path = "../symbi-io", optional = true }
 symbi-fabric = { path = "../symbi-fabric" }
 symbi-exec = { path = "../symbi-exec" }
 

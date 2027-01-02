@@ -279,7 +279,7 @@ pub(crate) fn dispatch_flux_on<const D: usize, const DOF: usize, Mem, Sc>(
     if sim.geom.spacetime != symbi_geometry::Spacetime::Minkowski && !rusanov {
         if let Some(refusal) = spec
             .solver
-            .curved_gas_refusal(symbi_sim::checkpoint::spacetime_name(sim.geom.spacetime))
+            .curved_gas_refusal(symbi_sim::state::spacetime_name(sim.geom.spacetime))
         {
             panic!("{refusal}");
         }

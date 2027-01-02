@@ -44,7 +44,7 @@ pub use gas::{
 };
 pub use geometry::{
     CylPlane, Loc, PartitionGeometry, axis_name, cyl_plane_axes, default_grid_axes,
-    magnetic_source_components,
+    magnetic_source_components, spacetime_name,
 };
 pub use isothermal::{closure_image, extend_closure_into_ghosts};
 pub use magnetic::{

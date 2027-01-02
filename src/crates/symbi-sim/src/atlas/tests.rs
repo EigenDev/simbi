@@ -9,7 +9,7 @@
 
 use super::*;
 
-use crate::checkpoint::{
+use crate::partition::{
     GlobalGrid, owned_cell_region, owned_face_region, touches_domain_edges,
 };
 

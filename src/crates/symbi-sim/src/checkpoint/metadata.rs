@@ -12,7 +12,7 @@ use super::{
     Attr, CheckpointMeta, FIELD_PRECISION_ATTR, FieldScalar, GlobalGrid, IoError, MeshFacts,
     Metadata, PLANE_OPERATOR_ATTR, PhysicsIdentity, Result,
 };
-use crate::state::{FieldStore, Timestepping};
+use crate::state::{FieldStore, Timestepping, spacetime_name};
 use std::path::Path;
 use symbi_hydro::regime::Regime;
 use symbi_io::{DataRef, Dataset, Hdf5Backend, IoBackend, Tree, TreeBuf};
@@ -83,15 +83,6 @@ pub(super) fn coord_name(g: symbi_geometry::Geometry) -> &'static str {
         symbi_geometry::Geometry::Cartesian => "cartesian",
         symbi_geometry::Geometry::Spherical => "spherical",
         symbi_geometry::Geometry::Cylindrical => "cylindrical",
-    }
-}
-
-/// the name a configuration and a checkpoint give the spacetime
-pub fn spacetime_name(s: symbi_geometry::Spacetime) -> &'static str {
-    match s {
-        symbi_geometry::Spacetime::Minkowski => "minkowski",
-        symbi_geometry::Spacetime::SchwarzschildKS => "schwarzschild_ks",
-        symbi_geometry::Spacetime::KerrKS => "kerr_ks",
     }
 }
 

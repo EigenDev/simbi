@@ -120,7 +120,7 @@ where
     /// flat background, where the flat suffix selects the flux.
     pub(super) fn curved_solver_tag(&self, sim: &FieldStore<D, 3, Mem, Sc>) -> &'static str {
         if !spacetime_slug(sim.geom.spacetime).is_empty() {
-            if let Some(refusal) = self.solver.curved_magnetized_refusal(symbi_sim::checkpoint::spacetime_name(sim.geom.spacetime)) {
+            if let Some(refusal) = self.solver.curved_magnetized_refusal(symbi_sim::state::spacetime_name(sim.geom.spacetime)) {
                 panic!("{refusal}");
             }
         }
