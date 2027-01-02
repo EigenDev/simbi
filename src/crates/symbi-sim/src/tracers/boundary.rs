@@ -24,6 +24,8 @@ pub fn apply_continuous_boundaries_host<const D: usize, Mem: symbi_xpu::MemorySp
             return Err(format!("invalid tracer bounds [{lo}, {hi}] on axis {dd}"));
         }
     }
+    // safety: the boundary pass owns the host position and crossing columns and visits each
+    // initialized particle once.
     unsafe {
         for ii in 0..tracers.len {
             if *tracers.escaped.as_ptr::<u8>().add(ii) != 0

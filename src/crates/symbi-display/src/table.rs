@@ -739,8 +739,13 @@ pub fn timestamp() -> String {
             _tm_zone: *const u8,
         }
 
+        // safety: the platform declarations use the libc C ABI and the target time and calendar
+        // layouts.
         unsafe extern "C" {
+            // safety: the argument is null or points to writable time storage for this call.
             unsafe fn time(t: *mut i64) -> i64;
+            // safety: both arguments point to valid platform records and the output calendar
+            // record is exclusively writable.
             unsafe fn localtime_r(t: *const i64, result: *mut Tm) -> *mut Tm;
         }
 

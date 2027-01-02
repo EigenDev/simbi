@@ -148,6 +148,8 @@ fn continuous_storage_preserves_seed_state_and_allocates_ssp_snapshot() {
     assert_eq!(continuous.len, 3);
     assert_eq!(continuous.capacity, 3);
     assert_eq!(continuous.weight, 0.25);
+    // safety: the continuous host population keeps each initialized coordinate array live for its
+    // active length.
     unsafe {
         let x0 = std::slice::from_raw_parts(continuous.x[0].as_ptr::<f64>(), 3);
         let x1 = std::slice::from_raw_parts(continuous.x[1].as_ptr::<f64>(), 3);
@@ -182,6 +184,7 @@ fn continuous_relocation_grows_storage_and_preserves_complete_records() {
     let mut target =
         ContinuousTracerSet::<2, HostMemory>::allocate(0, crate::mass_transport::ItoOrder::Three)
             .unwrap();
+    // safety: the source owns at least one initialized host counter before the transfer.
     unsafe {
         *source.random_counter.as_mut_ptr::<u64>().add(0) = 17;
         *source.crossed_sink.as_mut_ptr::<u8>().add(0) = 1;

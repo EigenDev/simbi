@@ -34,3 +34,6 @@ symbi-afterglow = { path = "../symbi-afterglow" }
 symbi-ib = { path = "../symbi-ib" }
 symbi-display = { path = "../symbi-display" }
 pyo3 = { version = "0.29", features = ["extension-module"] }
+
+[lints]
+workspace = true

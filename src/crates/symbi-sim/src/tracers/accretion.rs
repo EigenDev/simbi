@@ -180,6 +180,8 @@ where
     let Some(mut tracers) = sim.continuous_tracers.take() else {
         return Ok(());
     };
+    // safety: the accretion pass owns the host population. the common active count bounds the flag
+    // and per-axis particle arrays.
     unsafe {
         for ii in 0..tracers.len {
             if *tracers.escaped.as_ptr::<u8>().add(ii) != 0

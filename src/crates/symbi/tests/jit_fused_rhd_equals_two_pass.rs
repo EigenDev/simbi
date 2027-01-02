@@ -39,11 +39,14 @@ fn assert_cons_bit_identical<const D: usize>(
     }
 }
 
+#[path = "support/test_env.rs"]
+mod test_env;
+
 #[test]
 fn rhd_raw_source_fused_equals_two_pass_rk2() {
-    // the two-pass source application is the default policy; opt the fused kernel
-    // in before the policy OnceLock latches so this test exercises the fused path.
-    unsafe { std::env::set_var("SYMBI_FUSE", "1") };
+    if test_env::rerun("rhd_raw_source_fused_equals_two_pass_rk2", "SYMBI_FUSE") {
+        return;
+    }
     type Sim = SimCpu<Rhd, 2, Cartesian, IdealGas<f64>>;
     const GAMMA: f64 = 4.0 / 3.0;
     let n = 24usize;

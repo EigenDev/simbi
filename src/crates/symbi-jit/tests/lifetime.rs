@@ -24,7 +24,11 @@ static ALLOCATOR: Pages = Pages;
 // safety: each operation forwards the original size, alignment and address
 // to the system allocator. counting uses a fixed atomic in static storage.
 unsafe impl GlobalAlloc for Pages {
+    // safety: the allocator caller supplies a valid nonzero layout, which is forwarded unchanged
+    // to System.
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // safety: the allocator caller supplies a valid nonzero layout, which is forwarded
+        // unchanged to System.
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() && layout.align() >= 4096 {
             LIVE.fetch_add(1, SeqCst);
@@ -32,10 +36,13 @@ unsafe impl GlobalAlloc for Pages {
         ptr
     }
 
+    // safety: the caller transfers a live System allocation and its original layout exactly once.
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if layout.align() >= 4096 {
             LIVE.fetch_sub(1, SeqCst);
         }
+        // safety: the caller transfers a live System allocation and its original layout exactly
+        // once.
         unsafe { System.dealloc(ptr, layout) }
     }
 }

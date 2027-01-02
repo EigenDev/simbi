@@ -37,11 +37,14 @@ fn kset(s: &Sim) -> Kset {
     Kset::new(GAMMA, CFL, &s.geom.allocated)
 }
 
+#[path = "support/test_env.rs"]
+mod test_env;
+
 #[test]
 fn the_dispatch_profiler_reports_numbers_when_enabled() {
-    // the profiler latches SYMBI_DISPATCH_PROF once per process; set it before any
-    // dispatch. sound here because this binary runs only this law.
-    unsafe { std::env::set_var("SYMBI_DISPATCH_PROF", "1") };
+    if test_env::rerun("the_dispatch_profiler_reports_numbers_when_enabled", "SYMBI_DISPATCH_PROF") {
+        return;
+    }
 
     let dx = 1.0 / N as f64;
     // a sod jump so the refined patch carries real gradients: a uniform state would still

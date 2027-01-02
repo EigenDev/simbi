@@ -109,6 +109,8 @@ fn continuous_device_update_matches_host_oracle() {
             0.05,
         )
         .unwrap();
+        // safety: the host-accessible test population has 256 initialized entries per column and
+        // the preceding device work is complete.
         unsafe {
             for ii in 0..256 {
                 assert_eq!(
@@ -244,6 +246,8 @@ fn continuous_device_mapped_cic_matches_host_oracle() {
         0.02,
     )
     .unwrap();
+    // safety: the host-accessible test population has 64 initialized entries per column and the
+    // preceding device work is complete.
     unsafe {
         for ii in 0..64 {
             for dd in 0..2 {

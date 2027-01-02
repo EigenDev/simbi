@@ -44,6 +44,9 @@ edition = "2024"
 [workspace.lints.rust]
 warnings = "deny"
 
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
 # thin lto + single codegen unit lets the compiler inline across the
 # kernel-dispatch hot path (substrate_kernels -> substrate_gpu -> symbi-xpu)
 # that otherwise crosses crate boundaries on every launch. measured wins on

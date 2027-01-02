@@ -206,9 +206,13 @@ pub(super) fn migrate_level_continuous<R, const NDIM: usize, const DOF: usize, M
         {
             let tracers = tiles[source].levels[level].state.continuous_tracers.as_ref().unwrap();
             for kk in 0..len {
+                // safety: the host migration pass iterates the common initialized prefix of the
+                // tracer flag arrays after the last device use.
                 let inactive = unsafe {
                     *tracers.escaped.as_ptr::<u8>().add(kk) != 0 || *tracers.crossed_sink.as_ptr::<u8>().add(kk) != 0
                 };
+                // safety: the migration pass owns the host positions and updates only this
+                // particle within the active prefix.
                 let position: [f64; NDIM] = unsafe { std::array::from_fn(|dd| *tracers.x[dd].as_ptr::<f64>().add(kk)) };
                 targets.push(if inactive { None } else { level_cell_holder(tiles, level, position).map(|(i, _)| i) });
             }
@@ -355,9 +359,13 @@ pub(super) fn migrate_continuous_to_finest_decomposed<R, const NDIM: usize, cons
             {
                 let tracers = tiles[source].levels[source_level].state.continuous_tracers.as_ref().unwrap();
                 for kk in 0..len {
+                    // safety: the host migration pass iterates the common initialized prefix of
+                    // the tracer flag arrays after the last device use.
                     let inactive = unsafe {
                         *tracers.escaped.as_ptr::<u8>().add(kk) != 0 || *tracers.crossed_sink.as_ptr::<u8>().add(kk) != 0
                     };
+                    // safety: the migration pass owns the host positions and updates only this
+                    // particle within the active prefix.
                     let position: [f64; NDIM] = unsafe { std::array::from_fn(|dd| *tracers.x[dd].as_ptr::<f64>().add(kk)) };
                     plans.push(if inactive { None } else { locate(tiles, position) });
                 }
@@ -366,6 +374,8 @@ pub(super) fn migrate_continuous_to_finest_decomposed<R, const NDIM: usize, cons
             for kk in (0..len).rev() {
                 let Some((target, target_level, owner)) = plans[kk] else { continue };
                 if (target, target_level) == (source, source_level) {
+                    // safety: the host migration pass owns the owner array. the selected index
+                    // belongs to its initialized prefix of ContainerId entries.
                     unsafe { *tracers.owner.as_mut_ptr::<symbi_sim::mass_transport::ContainerId>().add(kk) = owner };
                 } else {
                     let mut record = tracers.swap_remove_host(kk).unwrap_or_else(|detail| panic!("continuous tracer refinement transfer: {detail}"));

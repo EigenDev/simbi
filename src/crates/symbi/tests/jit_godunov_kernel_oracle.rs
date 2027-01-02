@@ -196,6 +196,8 @@ fn jit_fused_godunov_matches_interp_bitwise() {
             })
             .collect();
         let out_bases: Vec<*mut f64> = alias_bufs.iter_mut().map(|b| b.as_mut_ptr()).collect();
+        // safety: the owned fixture arrays span the declared layout. all output arrays are
+        // distinct and remain exclusive until the parallel call returns.
         unsafe {
             kernel.run_parallel_raw(
                 &[nx as u32, ny as u32],

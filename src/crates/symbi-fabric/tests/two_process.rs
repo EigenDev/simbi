@@ -38,15 +38,24 @@ static ALLOCS: AtomicU64 = AtomicU64::new(0);
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static HIGH: AtomicUsize = AtomicUsize::new(0);
 
+// safety: System owns every allocation and receives each pointer and layout unchanged. the
+// counters use allocation-free operations.
 unsafe impl GlobalAlloc for Counting {
+    // safety: the allocator caller supplies a valid nonzero layout, which is forwarded unchanged
+    // to System.
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCS.fetch_add(1, Ordering::Relaxed);
         let live = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
         HIGH.fetch_max(live, Ordering::Relaxed);
+        // safety: the allocator caller supplies a valid nonzero layout, which is forwarded
+        // unchanged to System.
         unsafe { System.alloc(layout) }
     }
+    // safety: the caller transfers a live System allocation and its original layout exactly once.
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        // safety: the caller transfers a live System allocation and its original layout exactly
+        // once.
         unsafe { System.dealloc(ptr, layout) }
     }
 }

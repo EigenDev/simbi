@@ -149,8 +149,18 @@ mod libc {
 
     pub const STDOUT_FILENO: c_int = 1;
 
+    // safety: the terminal calls use the Unix C ABI with the platform request type and descriptor
+    // width.
     unsafe extern "C" {
+        ///
+        /// # Safety
+        /// the request determines the variadic argument type. the window query requires writable
+        /// winsize storage.
         pub unsafe fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+        ///
+        /// # Safety
+        /// the descriptor is passed by value and libc reports unavailable terminals through its
+        /// return code.
         pub unsafe fn isatty(fd: c_int) -> c_int;
     }
 }

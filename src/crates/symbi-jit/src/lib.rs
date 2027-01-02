@@ -178,6 +178,8 @@ pub struct CompiledFn<Sc: FieldFloat = f64> {
 // safety: see the field comment — the only thing shared is an immutable code pointer.
 unsafe impl<Sc: FieldFloat> Send for CompiledFn<Sc> {}
 
+// safety: the finalized function body and constants are immutable. each call supplies its own
+// argument and result storage.
 unsafe impl<Sc: FieldFloat> Sync for CompiledFn<Sc> {}
 
 impl<Sc: FieldFloat> CompiledFn<Sc> {

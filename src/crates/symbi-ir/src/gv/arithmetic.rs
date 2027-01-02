@@ -15,6 +15,7 @@ use super::{
 /// a graph value: either a traced node stamped with its trace generation, or
 /// a literal awaiting materialization.
 #[derive(Clone, Copy, Debug)]
+#[repr(u8)]
 pub(super) enum GvVal {
     Node(NodeId, u64),
     Lit(f64),
@@ -174,8 +175,8 @@ impl<'t> std::fmt::Display for Gv<'t> {
     }
 }
 
-// Gv is a Copy fixed-size handle whose lifetime is the build-time trace; it lives in the
-// trace alone, so the `Field<Gv>` buffer-layout contract holds vacuously.
+// safety: discriminant zero selects Node with zero integer payloads. the lifetime
+// marker occupies zero bytes. trace ownership is checked when the node is used.
 unsafe impl<'t> FieldElement for Gv<'t> {
     type Scalar = Gv<'t>;
 }

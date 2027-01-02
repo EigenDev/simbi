@@ -65,12 +65,16 @@ impl HostStats {
 /// the compute host's name (`gethostname`), or "?" on failure.
 pub fn hostname() -> String {
     let mut buf = [0u8; 256];
+    // safety: the writable hostname array lives through the call and the supplied bound equals its
+    // length in bytes.
     let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
     if rc != 0 {
         return "?".into();
     }
     // guarantee a nul terminator even if the name was truncated to fill the buffer.
     buf[255] = 0;
+    // safety: the last byte is explicitly zero and the source remains alive through the owned
+    // string conversion.
     unsafe { CStr::from_ptr(buf.as_ptr() as *const libc::c_char) }
         .to_string_lossy()
         .into_owned()
@@ -104,6 +108,7 @@ pub fn total_ram() -> u64 {
     let mut val: u64 = 0;
     let mut len = std::mem::size_of::<u64>();
     let name = b"hw.memsize\0";
+    // safety: the query passes live local output storage and its byte capacity to the system call.
     let rc = unsafe {
         libc::sysctlbyname(
             name.as_ptr() as *const libc::c_char,
@@ -144,8 +149,12 @@ pub fn total_ram() -> u64 {
 #[cfg(target_os = "macos")]
 pub fn process_rss() -> u64 {
     // proc_pidinfo(PROC_PIDTASKINFO) -> proc_taskinfo.pti_resident_size.
+    // safety: the task information record consists of integer counters whose zero bit patterns are
+    // valid.
     let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    // safety: the destination has the layout and size of proc_taskinfo and is read only after
+    // checking the returned size.
     let n = unsafe {
         libc::proc_pidinfo(
             std::process::id() as libc::c_int,
@@ -168,6 +177,7 @@ pub fn process_rss() -> u64 {
         .nth(1)
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
+    // safety: the page size selector is a libc constant and the query takes no pointers.
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if page > 0 { rss_pages * page as u64 } else { 0 }
 }

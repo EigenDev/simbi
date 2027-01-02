@@ -66,6 +66,8 @@ pub fn advance_continuous_tracers_affine_mesh_host<const D: usize, Mem: symbi_xp
     {
         return Err("continuous tracer mesh map must be finite with positive scales".to_string());
     }
+    // safety: the host pass owns the live tracer prefix. each column has its declared scalar
+    // layout and the writable columns use separate allocations.
     unsafe {
         let ids = std::slice::from_raw_parts(tracers.id.as_ptr::<u64>(), tracers.len);
         let escaped = std::slice::from_raw_parts(tracers.escaped.as_ptr::<u8>(), tracers.len);

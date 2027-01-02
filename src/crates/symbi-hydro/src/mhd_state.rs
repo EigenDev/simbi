@@ -330,28 +330,44 @@ where
 
 // ---- FieldElement impls (both energy models, both precisions) ----
 
+// safety: the concrete state stores fixed-size floating-point components and model slots with
+// valid zero representations.
 unsafe impl<const D: usize> FieldElement for MhdConsG<f64, D, Adiabatic> {
     type Scalar = f64;
 }
+// safety: the concrete state stores fixed-size floating-point components and model slots with
+// valid zero representations.
 unsafe impl<const D: usize> FieldElement for MhdConsG<f32, D, Adiabatic> {
     type Scalar = f32;
 }
+// safety: the concrete state stores fixed-size floating-point components and model slots with
+// valid zero representations.
 unsafe impl<const D: usize> FieldElement for MhdPrimG<f64, D, Adiabatic> {
     type Scalar = f64;
 }
+// safety: the concrete state stores fixed-size floating-point components and model slots with
+// valid zero representations.
 unsafe impl<const D: usize> FieldElement for MhdPrimG<f32, D, Adiabatic> {
     type Scalar = f32;
 }
 
+// safety: the concrete state stores fixed-size floating-point components and model slots with
+// valid zero representations.
 unsafe impl<const D: usize> FieldElement for MhdConsG<f64, D, IsoModel> {
     type Scalar = f64;
 }
+// safety: the concrete state stores fixed-size floating-point components and model slots with
+// valid zero representations.
 unsafe impl<const D: usize> FieldElement for MhdConsG<f32, D, IsoModel> {
     type Scalar = f32;
 }
+// safety: the concrete state stores fixed-size floating-point components and model slots with
+// valid zero representations.
 unsafe impl<const D: usize> FieldElement for MhdPrimG<f64, D, IsoModel> {
     type Scalar = f64;
 }
+// safety: the concrete state stores fixed-size floating-point components and model slots with
+// valid zero representations.
 unsafe impl<const D: usize> FieldElement for MhdPrimG<f32, D, IsoModel> {
     type Scalar = f32;
 }

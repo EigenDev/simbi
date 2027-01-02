@@ -146,6 +146,8 @@ impl<S: Scalar> std::fmt::Display for Dual<S> {
 }
 
 // FieldElement is a marker (Copy + 'static) carrying the element's scalar type.
+// safety: the value and tangent are fixed-width scalar fields, each with the zero representation
+// required by FieldElement.
 unsafe impl<S: Scalar> FieldElement for Dual<S> {
     type Scalar = Dual<S>;
 }

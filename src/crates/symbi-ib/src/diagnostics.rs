@@ -105,10 +105,6 @@ impl<const D: usize> DiagnosticAccumulator<f64, D> {
     }
 }
 
-// send + sync: the mutex handles interior synchronization.
-unsafe impl<S: Scalar, const D: usize> Send for DiagnosticAccumulator<S, D> {}
-unsafe impl<S: Scalar, const D: usize> Sync for DiagnosticAccumulator<S, D> {}
-
 #[cfg(test)]
 mod tests {
     use super::*;

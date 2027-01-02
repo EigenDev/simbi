@@ -91,6 +91,7 @@ fn continuous_injection_preserves_mass_ids_and_subcell_positions() {
     assert_eq!(tracers.len, 3);
     assert_eq!(tracers.next_id, 13);
     assert!((tracers.injection_remainder - 0.05).abs() < 1.0e-15);
+    // safety: the host fixture owns the initialized ID prefix for the duration of the read.
     unsafe {
         let ids = std::slice::from_raw_parts(tracers.id.as_ptr::<u64>(), 3);
         let cohorts = std::slice::from_raw_parts(tracers.cohort.as_ptr::<u16>(), 3);

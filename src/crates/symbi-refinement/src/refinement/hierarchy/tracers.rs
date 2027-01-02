@@ -195,6 +195,8 @@ where
             };
             let mut ii = 0;
             while ii < tracers.len {
+                // safety: the host migration pass iterates the common initialized prefix of the
+                // tracer flag arrays after the last device use.
                 let inactive = unsafe {
                     *tracers.escaped.as_ptr::<u8>().add(ii) != 0
                         || *tracers.crossed_sink.as_ptr::<u8>().add(ii) != 0
@@ -204,12 +206,16 @@ where
                     continue;
                 }
                 let position: [f64; NDIM] =
+                    // safety: the migration pass owns the host positions and updates only this
+                    // particle within the active prefix.
                     unsafe { std::array::from_fn(|dd| *tracers.x[dd].as_ptr::<f64>().add(ii)) };
                 let Some((target_level, owner)) = locate(position) else {
                     ii += 1;
                     continue;
                 };
                 if target_level == source_level {
+                    // safety: the host migration pass owns the owner array. the selected index
+                    // belongs to its initialized prefix of ContainerId entries.
                     unsafe {
                         *tracers
                             .owner

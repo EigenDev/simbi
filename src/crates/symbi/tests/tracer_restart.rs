@@ -58,6 +58,8 @@ fn make() -> (Sim, Kern) {
 fn continuous_records(
     tracers: &ContinuousTracerSet<1, HostMemory>,
 ) -> Vec<ContinuousTracerRecord<1>> {
+    // safety: the host snapshot reads the initialized prefix of each tracer array while migration
+    // and stepping are idle.
     unsafe {
         (0..tracers.len)
             .map(|ii| ContinuousTracerRecord {

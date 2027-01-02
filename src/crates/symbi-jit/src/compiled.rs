@@ -37,8 +37,12 @@ pub struct CompiledKernel {
     pub(super) n_scalar: usize,
 }
 
+// safety: the compiled module moves with its entry pointer and owns the executable allocation
+// through the final call.
 unsafe impl Send for CompiledKernel {}
 
+// safety: the compiled code is immutable after finalization. each concurrent invocation supplies
+// its own buffers.
 unsafe impl Sync for CompiledKernel {}
 
 /// raw input/output buffer bases shared across rayon threads in [`CompiledKernel::run_parallel`].
@@ -49,8 +53,11 @@ struct SharedBufs {
     out_ptrs: Vec<*mut f64>,
 }
 
+// safety: the caller retains all pointed-to allocations across the joined worker tasks.
 unsafe impl Send for SharedBufs {}
 
+// safety: workers share immutable inputs and the dispatch partition assigns disjoint writable
+// cells.
 unsafe impl Sync for SharedBufs {}
 
 impl CompiledKernel {
@@ -180,7 +187,8 @@ impl CompiledKernel {
     /// distinct cells write distinct indices on distinct threads. this mirrors how the AOT
     /// `dispatch_named` binds in-place `cons.*` once and lets the kernel read+write one pointer.
     ///
-    /// safety (caller contract): every base must point to a buffer at least as large as the
+    /// # Safety
+    /// every base must point to a buffer at least as large as the
     /// `(lo, extent)` layout addresses; `in_bases.len() == n_in`, `out_bases.len() == n_out`,
     /// `scalars.len() == n_scalar`; output buffers (modulo intentional in-place aliasing with their
     /// own input) must not alias each other or any read-only input.

@@ -113,6 +113,7 @@ fn continuous_host_step_advects_live_particles_and_consumes_one_counter() {
     )
     .unwrap();
     tracers.run_seed = 17;
+    // safety: the host fixture owns the flag arrays and includes slot one before advection.
     unsafe {
         *tracers.escaped.as_mut_ptr::<u8>().add(1) = 1;
     }
@@ -125,6 +126,8 @@ fn continuous_host_step_advects_live_particles_and_consumes_one_counter() {
 
     advance_continuous_tracers_host(&mut tracers, &coefficients, &sim.geom, 0.25).unwrap();
 
+    // safety: the completed advection leaves initialized positions for every particle in the host
+    // slice.
     unsafe {
         let position = std::slice::from_raw_parts(tracers.x[0].as_ptr::<f64>(), 2);
         let counters = std::slice::from_raw_parts(tracers.random_counter.as_ptr::<u64>(), 2);
@@ -185,6 +188,8 @@ fn continuous_affine_mesh_step_maps_physical_position_once() {
     )
     .unwrap();
 
+    // safety: the host fixture contains a live first particle whose step coordinates have been
+    // initialized.
     unsafe {
         assert_eq!(*tracers.step_x[0].as_ptr::<f64>(), 2.0);
         assert_eq!(*tracers.x[0].as_ptr::<f64>(), 3.5);

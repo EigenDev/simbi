@@ -83,11 +83,14 @@ fn two_level(fused: bool) -> Hier {
     hier
 }
 
+#[path = "support/test_env.rs"]
+mod test_env;
+
 #[test]
 fn fused_fine_level_equals_two_pass() {
-    // the two-pass is the default; this test pins the fused kernel as live, so
-    // opt in before the policy OnceLock latches.
-    unsafe { std::env::set_var("SYMBI_FUSE", "1") };
+    if test_env::rerun("fused_fine_level_equals_two_pass", "SYMBI_FUSE") {
+        return;
+    }
     let t_final = 0.02;
     let mut h_two = two_level(false);
     let mut h_fused = two_level(true);

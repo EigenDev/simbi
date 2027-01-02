@@ -80,10 +80,14 @@ fn traffic() -> BTreeMap<(i32, i32), (u64, u64)> {
     report_halo_traffic().into_iter().collect()
 }
 
+#[path = "support/test_env.rs"]
+mod test_env;
+
 #[test]
 fn the_profile_books_each_strip_on_its_device_pair() {
-    // sound here because this binary runs only this test
-    unsafe { std::env::set_var("SYMBI_PROFILE", "1") };
+    if test_env::rerun("the_profile_books_each_strip_on_its_device_pair", "SYMBI_PROFILE") {
+        return;
+    }
     let partition = Partition::explicit(CELLS, [vec![CUTS[0]], vec![CUTS[1]]]).unwrap();
     let (sims, _): (Vec<Sim>, Vec<Kern>) = (0..partition.n_tiles()).map(|f| tile(&partition, f)).unzip();
     let ng = sims[0].geom.ng as u64;

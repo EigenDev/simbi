@@ -33,23 +33,40 @@ static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
 // system allocator wrapped with call/byte counters; the law reads the deltas.
 struct CountingAllocator;
 
+// safety: System owns every allocation and receives each pointer and layout unchanged. the
+// counters use allocation-free operations.
 unsafe impl GlobalAlloc for CountingAllocator {
+    // safety: the allocator caller supplies a valid nonzero layout, which is forwarded unchanged
+    // to System.
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
         ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+        // safety: the allocator caller supplies a valid nonzero layout, which is forwarded
+        // unchanged to System.
         unsafe { System.alloc(layout) }
     }
+    // safety: the allocator caller supplies a valid nonzero layout, which is forwarded unchanged
+    // to System.
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
         ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+        // safety: the allocator caller supplies a valid nonzero layout, which is forwarded
+        // unchanged to System.
         unsafe { System.alloc_zeroed(layout) }
     }
+    // safety: the pointer is a live System allocation matching layout and the requested size
+    // satisfies the allocator contract.
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
         ALLOC_BYTES.fetch_add(new_size as u64, Ordering::Relaxed);
+        // safety: the pointer is a live System allocation matching layout and the requested size
+        // satisfies the allocator contract.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
+    // safety: the caller transfers a live System allocation and its original layout exactly once.
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // safety: the caller transfers a live System allocation and its original layout exactly
+        // once.
         unsafe { System.dealloc(ptr, layout) }
     }
 }

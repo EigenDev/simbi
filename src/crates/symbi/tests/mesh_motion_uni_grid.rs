@@ -336,6 +336,8 @@ fn translated_contact_is_preserved_exactly_on_the_comoving_grid() {
     );
     let continuous =
         ContinuousTracerSet::<3, HostMemory>::from_discrete(&seed, ItoOrder::Two).unwrap();
+    // safety: the host tracer arrays have one initialized f64 per active particle. the snapshot
+    // copies them while the driver is idle.
     let continuous_initial: [Vec<f64>; 3] = std::array::from_fn(|dd| unsafe {
         std::slice::from_raw_parts(continuous.x[dd].as_ptr::<f64>(), continuous.len).to_vec()
     });
@@ -373,6 +375,8 @@ fn translated_contact_is_preserved_exactly_on_the_comoving_grid() {
     let continuous = sim.continuous_tracers.as_ref().unwrap();
     for dd in 0..3 {
         let accepted =
+            // safety: the host tracer arrays have one initialized f64 per active particle. the
+            // snapshot copies them while the driver is idle.
             unsafe { std::slice::from_raw_parts(continuous.x[dd].as_ptr::<f64>(), continuous.len) };
         let shift = if dd == 0 { vtrans * sim.time } else { 0.0 };
         let residuals: Vec<_> = accepted

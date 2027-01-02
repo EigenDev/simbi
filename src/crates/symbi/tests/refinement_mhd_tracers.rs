@@ -281,6 +281,8 @@ fn continuous_tracer_record_moves_to_finest_active_level_without_state_loss() {
         .unwrap();
     assert_eq!(coarse.len, 1);
     assert_eq!(fine.len, 1);
+    // safety: the coarse host population contains the seeded particle at slot zero. the completed
+    // transfer has released the ID array.
     unsafe {
         assert_eq!(*coarse.id.as_ptr::<u64>(), 42);
         assert_eq!(*coarse.random_counter.as_ptr::<u64>(), 20);

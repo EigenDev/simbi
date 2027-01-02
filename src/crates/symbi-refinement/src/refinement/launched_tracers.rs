@@ -506,6 +506,8 @@ where
         let mut words = Vec::new();
         if let Some(tracers) = tiles[k].levels[level].state.continuous_tracers.as_mut() {
             for kk in (0..tracers.len).rev() {
+                // safety: the host migration pass reads flags and one position per axis at the
+                // same live index, before changing ownership.
                 let (inactive, position) = unsafe {
                     (
                         *tracers.escaped.as_ptr::<u8>().add(kk) != 0 || *tracers.crossed_sink.as_ptr::<u8>().add(kk) != 0,
@@ -697,6 +699,8 @@ where
             let Some(len) = tiles[k].levels[source_level].state.continuous_tracers.as_ref().map(|t| t.len) else { continue };
             for kk in (0..len).rev() {
                 let tracers = tiles[k].levels[source_level].state.continuous_tracers.as_mut().unwrap();
+                // safety: the host migration pass reads flags and one position per axis at the
+                // same live index, before changing ownership.
                 let (inactive, position) = unsafe {
                     (
                         *tracers.escaped.as_ptr::<u8>().add(kk) != 0 || *tracers.crossed_sink.as_ptr::<u8>().add(kk) != 0,
@@ -709,6 +713,8 @@ where
                 let Some((level, id, owner)) = locate(position) else { continue };
                 let here = level_id(held, level, k).is_some_and(|t| t.0 as usize == id);
                 if here && level == source_level {
+                    // safety: the host migration pass owns the owner array. the selected index
+                    // belongs to its initialized prefix of ContainerId entries.
                     unsafe { *tracers.owner.as_mut_ptr::<ContainerId>().add(kk) = owner };
                     continue;
                 }

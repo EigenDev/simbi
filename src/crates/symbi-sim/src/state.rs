@@ -284,6 +284,8 @@ impl<const D: usize, const DOF: usize, Mem: MemoryStorage, Sc: Scalar + OrderedN
     pub fn host(&self) -> Option<&FieldStore<D, DOF, Mem::HostAccess, Sc>> {
         if symbi_xpu::host_alias_is_identity::<Mem>() {
             // the host alias is this very type, so the cast is an identity
+            // safety: host_alias_is_identity checks exact memory type identity, preserving the
+            // concrete layout and the original borrow lifetime.
             Some(unsafe {
                 &*(self as *const Self as *const FieldStore<D, DOF, Mem::HostAccess, Sc>)
             })
@@ -305,6 +307,8 @@ impl<const D: usize, const DOF: usize, Mem: MemoryStorage, Sc: Scalar + OrderedN
     /// the mutable twin of [`Self::host`]
     pub fn host_mut(&mut self) -> Option<&mut FieldStore<D, DOF, Mem::HostAccess, Sc>> {
         if symbi_xpu::host_alias_is_identity::<Mem>() {
+            // safety: host_alias_is_identity checks exact memory type identity, preserving the
+            // concrete layout and the original borrow lifetime.
             Some(unsafe {
                 &mut *(self as *mut Self as *mut FieldStore<D, DOF, Mem::HostAccess, Sc>)
             })
@@ -349,6 +353,8 @@ where
     pub fn host(&self) -> Option<&SimStateGeneric<R, NDIM, DOF, M, E, S, Mem::HostAccess, Sc>> {
         if symbi_xpu::host_alias_is_identity::<Mem>() {
             // the host alias is this very type, so the cast is an identity
+            // safety: host_alias_is_identity checks exact memory type identity, preserving the
+            // concrete layout and the original borrow lifetime.
             Some(unsafe {
                 &*(self as *const Self
                     as *const SimStateGeneric<R, NDIM, DOF, M, E, S, Mem::HostAccess, Sc>)
@@ -363,6 +369,8 @@ where
         &mut self,
     ) -> Option<&mut SimStateGeneric<R, NDIM, DOF, M, E, S, Mem::HostAccess, Sc>> {
         if symbi_xpu::host_alias_is_identity::<Mem>() {
+            // safety: host_alias_is_identity checks exact memory type identity, preserving the
+            // concrete layout and the original borrow lifetime.
             Some(unsafe {
                 &mut *(self as *mut Self
                     as *mut SimStateGeneric<R, NDIM, DOF, M, E, S, Mem::HostAccess, Sc>)

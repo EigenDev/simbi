@@ -28,11 +28,14 @@ const GAMMA: f64 = 1.4;
 const N: usize = 64;
 const L: f64 = 1.0;
 
+#[path = "support/test_env.rs"]
+mod test_env;
+
 #[test]
 fn e1_every_step_phase_is_named() {
-    // the profiler latches SYMBI_PROFILE once per process; set it before any
-    // prof call. sound here because this binary runs only this test.
-    unsafe { std::env::set_var("SYMBI_PROFILE", "1") };
+    if test_env::rerun("e1_every_step_phase_is_named", "SYMBI_PROFILE") {
+        return;
+    }
 
     type Sim = SimState<Newtonian, 2, Cartesian, IdealGas<f64>, CpuSpace, HostMemory>;
     let dx = 2.0 * L / N as f64;

@@ -25,6 +25,8 @@ fn continuous_boundaries_wrap_reflect_and_freeze_at_outflow_faces() {
             crate::mass_transport::ItoOrder::Two,
         )
         .unwrap();
+        // safety: the single-particle fixture owns the initialized coordinate arrays, including
+        // slot zero.
         unsafe {
             *tracers.step_x[0].as_mut_ptr::<f64>() = start;
             *tracers.x[0].as_mut_ptr::<f64>() = end;

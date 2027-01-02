@@ -51,11 +51,14 @@ fn assert_cons_bit_identical<const D: usize>(
     }
 }
 
+#[path = "support/test_env.rs"]
+mod test_env;
+
 #[test]
 fn adiabatic_runtime_force_fused_equals_two_pass_rk2() {
-    // the two-pass is the default; this test pins the fused kernel as live, so
-    // opt in before the policy OnceLock latches.
-    unsafe { std::env::set_var("SYMBI_FUSE", "1") };
+    if test_env::rerun("adiabatic_runtime_force_fused_equals_two_pass_rk2", "SYMBI_FUSE") {
+        return;
+    }
     type Sim = SimCpu<Newtonian, 2, Cartesian, IdealGas<f64>>;
     const GAMMA: f64 = 1.4;
     let n = 24usize;
@@ -146,9 +149,9 @@ fn adiabatic_runtime_force_fused_equals_two_pass_rk2() {
 
 #[test]
 fn iso_runtime_force_fused_equals_two_pass_rk2() {
-    // the two-pass is the default; this test pins the fused kernel as live, so
-    // opt in before the policy OnceLock latches.
-    unsafe { std::env::set_var("SYMBI_FUSE", "1") };
+    if test_env::rerun("iso_runtime_force_fused_equals_two_pass_rk2", "SYMBI_FUSE") {
+        return;
+    }
     // the iso analogue: no energy law, so the fused kernel writes only den + mom_k (no nrg).
     // proves the has_energy=false fused path matches the iso two-pass bit-for-bit.
     type Sim = SimCpu<IsoNewtonian, 2, Cartesian, Isothermal<f64>>;
@@ -218,9 +221,9 @@ fn iso_runtime_force_fused_equals_two_pass_rk2() {
 
 #[test]
 fn adiabatic_fused_equals_two_pass_on_the_cache_tiled_cover() {
-    // the two-pass is the default; this test pins the fused kernel as live, so
-    // opt in before the policy OnceLock latches.
-    unsafe { std::env::set_var("SYMBI_FUSE", "1") };
+    if test_env::rerun("adiabatic_fused_equals_two_pass_on_the_cache_tiled_cover", "SYMBI_FUSE") {
+        return;
+    }
     // the other force tests run 24^2 = 576 interior cells, below `WHOLE_BELOW_CELLS` — so their
     // fused dispatch takes `ExecPolicy::Whole` (the flat driver) and the cache-tiled cover is never
     // exercised. this runs a domain large enough that `policy_for` returns `Cover`, so the fused

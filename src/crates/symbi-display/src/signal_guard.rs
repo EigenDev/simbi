@@ -71,7 +71,11 @@ static mut SAVED_TERMIOS: std::mem::MaybeUninit<libc::termios> = std::mem::Maybe
 
 /// disable echo + canonical input on stdin (fd 0), preserving the prior
 /// discipline for restore. no-op when stdin is not a tty.
+// safety: the terminal owner serializes installation and publishes the saved settings before
+// enabling restoration.
 unsafe fn disable_input_echo() {
+    // safety: the installing owner writes the static termios slot before publishing RAW_ACTIVE.
+    // the descriptor remains valid through the call.
     unsafe {
         let saved = std::ptr::addr_of_mut!(SAVED_TERMIOS) as *mut libc::termios;
         if libc::tcgetattr(0, saved) != 0 {
@@ -88,7 +92,11 @@ unsafe fn disable_input_echo() {
 /// restore the saved line discipline. idempotent (gated on `RAW_ACTIVE`) and
 /// async-signal-safe (a `tcsetattr` from a static buffer), so the signal handler
 /// can call it on a hard-kill.
+// safety: the terminal owner keeps the saved settings live while a handler may restore the
+// terminal.
 unsafe fn restore_input_echo() {
+    // safety: the successful active-to-inactive transition selects a single restorer of the
+    // initialized termios record.
     unsafe {
         if RAW_ACTIVE.swap(false, Ordering::SeqCst) {
             let saved = std::ptr::addr_of!(SAVED_TERMIOS) as *const libc::termios;
@@ -127,6 +135,8 @@ pub fn stop_requested() -> bool {
 /// allocates, never touches the rust runtime, and never re-raises (the loop
 /// observes `STOP` and exits gracefully; a second signal hits SIG_DFL).
 unsafe extern "C" fn handler(signum: i32) {
+    // safety: the handler uses fixed, process-lifetime escape bytes and the saved terminal state
+    // published at installation.
     unsafe {
         // restore the terminal: leave the alternate screen if it was entered
         // (the sequence also shows the cursor), else just show the cursor. this

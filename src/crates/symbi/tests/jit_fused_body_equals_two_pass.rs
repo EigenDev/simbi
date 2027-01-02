@@ -1,7 +1,7 @@
 // =============================================================================
 // jit_fused_body_equals_two_pass.rs
 //
-// with the fused runtime-source path on by default, a Newtonian run carrying both a
+// with runtime-source fusion enabled, a Newtonian run carrying both a
 // user source and an immersed body must produce a bit-for-bit identical trajectory whether the update
 // is fused (one Cranelift-JIT'd godunov that folds the user source and the body wrap) or run as the
 // two-pass (plain AOT godunov -> `apply_runtime_source` -> `body_source`, three separate cons sweeps).
@@ -56,11 +56,14 @@ fn central_black_hole() -> BodyCollection<f64, 2> {
     ))
 }
 
+#[path = "support/test_env.rs"]
+mod test_env;
+
 #[test]
 fn adiabatic_source_and_body_fused_equals_two_pass_rk2() {
-    // the two-pass is the default; this test pins the fused kernel as live, so
-    // opt in before the policy OnceLock latches.
-    unsafe { std::env::set_var("SYMBI_FUSE", "1") };
+    if test_env::rerun("adiabatic_source_and_body_fused_equals_two_pass_rk2", "SYMBI_FUSE") {
+        return;
+    }
     type Sim = SimCpu<Newtonian, 2, Cartesian, IdealGas<f64>>;
     const GAMMA: f64 = 1.4;
     let n = 24usize;
@@ -159,9 +162,9 @@ fn adiabatic_source_and_body_fused_equals_two_pass_rk2() {
 
 #[test]
 fn adiabatic_body_only_fused_equals_two_pass_rk2() {
-    // the two-pass is the default; this test pins the fused kernel as live, so
-    // opt in before the policy OnceLock latches.
-    unsafe { std::env::set_var("SYMBI_FUSE", "1") };
+    if test_env::rerun("adiabatic_body_only_fused_equals_two_pass_rk2", "SYMBI_FUSE") {
+        return;
+    }
     // the body-without-a-user-source path: a pure gravity/accretion run. `with_source_fusion()` folds
     // the immersed body into godunov (one launch, no user source to carry it) and must match the
     // standalone `body_source` pass bit-for-bit. proves the fused path is not gated on a runtime source.

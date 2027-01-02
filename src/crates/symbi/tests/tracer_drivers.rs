@@ -145,6 +145,8 @@ fn continuous_tracer_concentration_tracks_gas_mass() {
 
         let mut observed = vec![0usize; BINS * BINS];
         let tracers = sim.continuous_tracers.as_ref().unwrap();
+        // safety: the host snapshot reads the initialized prefix of each tracer array while
+        // migration and stepping are idle.
         unsafe {
             for ii in 0..tracers.len {
                 assert_eq!(*tracers.escaped.as_ptr::<u8>().add(ii), 0);
