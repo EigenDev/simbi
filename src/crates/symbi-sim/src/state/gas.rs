@@ -107,18 +107,6 @@ pub type ConsFields<const D: usize, M = DefaultMemory, Sc = f64> = ConsFieldsGen
 impl<const NDIM: usize, const DOF: usize, M: MemoryStorage, Sc: Scalar + OrderedNumeric>
     ConsFieldsGeneric<NDIM, DOF, M, Sc>
 {
-    /// fill a u64 pointer array with `[den, mom[0], ..., mom[DOF-1], nrg]`.
-    /// the array requires `DOF + 2` entries. isothermal gas takes a null energy pointer.
-    pub fn fill_ptr_array(&self, arr: *mut u64) {
-        unsafe {
-            *arr.add(0) = self.den.as_ptr() as u64;
-            for dd in 0..DOF {
-                *arr.add(1 + dd) = self.mom[dd].as_ptr() as u64;
-            }
-            *arr.add(DOF + 1) = self.nrg.as_ref().map_or(0u64, |f| f.as_ptr() as u64);
-        }
-    }
-
     /// pack all field pointers into kernel args (den, mom[0..DOF], nrg).
     /// for isothermal regimes (nrg = None), pushes a null pointer.
     /// the GPU kernel must check for null and skip energy operations.
@@ -283,18 +271,6 @@ pub type PrimFields<const D: usize, M = DefaultMemory, Sc = f64> = PrimFieldsGen
 impl<const NDIM: usize, const DOF: usize, M: MemoryStorage, Sc: Scalar + OrderedNumeric>
     PrimFieldsGeneric<NDIM, DOF, M, Sc>
 {
-    /// fill a u64 pointer array with `[rho, vel[0], ..., vel[DOF-1], pre]`.
-    /// the array requires `DOF + 2` entries. isothermal gas takes a null pressure pointer.
-    pub fn fill_ptr_array(&self, arr: *mut u64) {
-        unsafe {
-            *arr.add(0) = self.rho.as_ptr() as u64;
-            for dd in 0..DOF {
-                *arr.add(1 + dd) = self.vel[dd].as_ptr() as u64;
-            }
-            *arr.add(DOF + 1) = self.pre.as_ref().map_or(0u64, |f| f.as_ptr() as u64);
-        }
-    }
-
     /// pack all field pointers into kernel args (rho, vel[0..DOF], pre).
     /// for isothermal regimes (pre = None), pushes a null pointer.
     pub fn push_ptrs_to(&self, args: &mut symbi_xpu::KernelArgs) {

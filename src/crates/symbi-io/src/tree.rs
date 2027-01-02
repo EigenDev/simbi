@@ -50,10 +50,20 @@ impl DType {
     }
 }
 
+// the positional writer views fields as bytes. these two native layouts have
+// initialized bytes throughout and match their declared HDF5 precision.
+mod native {
+    pub trait Precision {}
+    impl Precision for f32 {}
+    impl Precision for f64 {}
+}
+
 /// the element of a field dataset: a run's field precision, single or double. a field is
 /// written, read and compared in this type; a dataset stored in the other is another
 /// precision's state and is refused by name.
-pub trait FieldElement: hdf5_metno::H5Type + Copy + PartialEq + std::fmt::Debug + Send + Sync + 'static {
+pub trait FieldElement:
+    native::Precision + hdf5_metno::H5Type + Copy + PartialEq + std::fmt::Debug + Send + Sync + 'static
+{
     const DTYPE: DType;
     /// the borrowed write payload over a slice of this element
     fn data_ref(data: &[Self]) -> DataRef<'_>;

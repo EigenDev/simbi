@@ -359,7 +359,7 @@ fn restore_field<const D: usize, Mem: MemorySpace, Sc: super::FieldScalar>(
     if !pass.writes() {
         return Ok(());
     }
-    let view = field.view_mut();
+    let mut view = field.view_mut();
     // same axis-0-fastest walk as `extract_field` — written-then-loaded is the identity by
     // construction. a `(0..D).rev()` walk would transpose every D>=2 restart.
     let mut ii = 0usize;

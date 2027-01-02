@@ -82,7 +82,7 @@ impl<const D: usize, const DOF: usize, Mem: MemoryStorage, Sc: Scalar + OrderedN
     {
         let interior = &self.geom.interior;
         for (f, values) in self.halo_conserved_fields().into_iter().zip(saved) {
-            let view = f.view_mut();
+            let mut view = f.view_mut();
             for (c, v) in self
                 .geom
                 .allocated

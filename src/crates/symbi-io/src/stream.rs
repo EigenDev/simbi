@@ -321,6 +321,8 @@ impl OwnerWriter {
         let stride: Vec<usize> = (0..rank).map(|ax| shape[ax + 1..].iter().product()).collect();
         let size = std::mem::size_of::<T>();
         // the native bytes of the box's values
+        // safety: the supported dataset elements are initialized f32 or f64 values with no
+        // padding. the byte view borrows exactly the slice storage through the write.
         let raw = unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), std::mem::size_of_val(data)) };
         let mut index = vec![0usize; run_axis];
         for chunk in raw.chunks_exact(run * size) {

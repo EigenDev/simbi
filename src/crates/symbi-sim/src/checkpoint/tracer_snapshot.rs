@@ -124,6 +124,8 @@ pub(super) fn continuous_tracer_snap<const D: usize, Mem: MemorySpace>(
         "continuous tracer checkpointing requires host-accessible storage"
     );
     let n = tracers.len;
+    // safety: the host checkpoint reads each column at its allocated type over the same
+    // initialized tracer prefix with all updates complete.
     unsafe {
         ContinuousTracerSnap {
             n,

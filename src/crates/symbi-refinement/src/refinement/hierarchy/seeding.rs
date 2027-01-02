@@ -336,7 +336,7 @@ fn restore_conserved_ghosts<
 ) {
     let interior = &store.geom.interior;
     for (f, values) in conserved_fields(store).into_iter().zip(saved) {
-        let view = f.view_mut();
+        let mut view = f.view_mut();
         for (c, v) in store
             .geom
             .allocated

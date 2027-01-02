@@ -33,6 +33,12 @@ struct Job {
 }
 const _: () = assert!(size_of::<Job>() == 112);
 
+// safety: the job contains fourteen contiguous machine words. zero is a valid
+// integer in each slot and packing supplies the addresses before dispatch.
+unsafe impl symbi_algebra::FieldElement for Job {
+    type Scalar = usize;
+}
+
 fn address<Sc: BlockScalar, Mem: MemorySpace>(field: &Field<Sc, 2, Mem>, c: Cell) -> usize {
     let domain = field.domain();
     assert!(domain.contains(c));
@@ -129,6 +135,8 @@ impl<Sc: BlockScalar, Mem: MemorySpace> Seam<Sc, Mem> {
                 weight,
                 jobs: self.jobs.as_mut_ptr().cast(),
                 values: self.values.as_mut_ptr().cast(),
+                // safety: the remaining C descriptor members are numeric slots and raw pointers.
+                // zero represents an unused binding.
                 ..unsafe { std::mem::zeroed() }
             };
             let result = self.program.run(frame, count as u32, pass);
@@ -167,6 +175,8 @@ impl<Sc: BlockScalar, Mem: MemorySpace> Seam<Sc, Mem> {
                 };
                 for (jj, node) in path.into_iter().enumerate() {
                     // the point addresses are bounds checked by Rows::pointer.
+                    // safety: the node address selects an allocated record. raw field addresses
+                    // preserve its layout without reading device memory.
                     unsafe {
                         primitive.input[jj] = (&raw const (*node).q) as usize;
                         faces.input[jj] = (&raw const (*node).b) as usize;

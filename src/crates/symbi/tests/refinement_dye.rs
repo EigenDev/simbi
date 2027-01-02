@@ -197,8 +197,8 @@ fn corrected_balance(scheme: Timestepping, level: usize) {
     hier.seed_fine_from_coarse().unwrap();
     for grid in &hier.levels {
         let state = &grid.state;
-        let dye = state.fields.cons.chi_field().unwrap().view_mut();
-        let concentration = state.fields.prim.chi_field().unwrap().view_mut();
+        let mut dye = state.fields.cons.chi_field().unwrap().view_mut();
+        let mut concentration = state.fields.prim.chi_field().unwrap().view_mut();
         for cell in state.geom.allocated.iter() {
             dye.set(cell, 0.25 * state.fields.cons.den.at(cell));
             concentration.set(cell, 0.25);

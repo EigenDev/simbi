@@ -48,6 +48,12 @@ pub(super) struct Point<Sc = f64> {
     pub(super) b: Pair<Sc>,
     pub(super) w: [Pair<Sc>; 2],
 }
+
+// safety: the C layout concatenates scalar arrays. every component accepts zero.
+unsafe impl<Sc: Scalar> symbi_algebra::FieldElement for Point<Sc> {
+    type Scalar = Sc;
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Stencil {
     q: [Primitive; 4],

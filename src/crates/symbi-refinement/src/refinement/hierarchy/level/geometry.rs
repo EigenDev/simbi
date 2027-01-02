@@ -88,7 +88,7 @@ where
     let face_field = |d: usize, f: &dyn Fn(Sc) -> Sc| {
         let field = Field::zeros(&domains[d]).expect("face metric field");
         {
-            let v = field.view_mut();
+            let mut v = field.view_mut();
             for c in domains[d].iter() {
                 let g = metric.sqrt_det_gamma(symbi_algebra::Tensor::new(state.geom.face_coord(c, d).map(Sc::from_f64)));
                 v.set(c, f(g));

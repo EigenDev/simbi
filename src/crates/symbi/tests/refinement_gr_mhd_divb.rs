@@ -111,7 +111,7 @@ fn restricted_divergence(mass: f64) -> f64 {
     let cov = h.levels[0].coverage.clone().expect("the root carries the patch coverage");
     let mhd = h.levels[0].state.fields.mhd.as_ref().unwrap();
     for aa in 0..3 {
-        let v = mhd.bface[aa].view_mut();
+        let mut v = mhd.bface[aa].view_mut();
         for f in cov.extend(aa, 0, 1).iter() {
             v.set(f, SENTINEL);
         }

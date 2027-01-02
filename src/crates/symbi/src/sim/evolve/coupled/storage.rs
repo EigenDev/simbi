@@ -74,7 +74,7 @@ impl Sites {
         let n = local.keys.len();
         offset / n * self.stride + local.keys[offset % n]
     }
-    pub fn allocate<T: Default + Copy + 'static, Mem: MemorySpace>(
+    pub fn allocate<T: Default + symbi_algebra::FieldElement + 'static, Mem: MemorySpace>(
         &self,
         planes: usize,
     ) -> Result<Rows<T, Mem>> {
@@ -99,7 +99,7 @@ pub(super) struct Rows<T, Mem: MemorySpace = HostMemory> {
     data: Field<T, 1, Mem>,
 }
 
-impl<T: Copy + Default + 'static, Mem: MemorySpace> Rows<T, Mem> {
+impl<T: symbi_algebra::FieldElement + Default + 'static, Mem: MemorySpace> Rows<T, Mem> {
     pub fn set(&mut self, key: usize, value: T) {
         self.data.set([self.sites.offset(key) as isize], value);
     }

@@ -81,14 +81,14 @@ pub fn tile(offset: [isize; 2], cells: [usize; 2]) -> Sim {
     ];
     let global = |c: [isize; 2]| [c[0] - int_lo[0] + offset[0], c[1] - int_lo[1] + offset[1]];
     for (tag, (_, field)) in unique_cell_fields(&sim).into_iter().enumerate() {
-        let view = field.view_mut();
+        let mut view = field.view_mut();
         for c in field.domain().iter() {
             view.set(c, value(tag, global(c)));
         }
     }
     let mhd = sim.fields.mhd.as_ref().unwrap();
     for d in 0..2 {
-        let view = mhd.bface[d].view_mut();
+        let mut view = mhd.bface[d].view_mut();
         for c in mhd.bface[d].domain().iter() {
             view.set(c, value(100 + d, global(c)));
         }

@@ -50,7 +50,7 @@ impl<const D: usize, Mem: symbi_xpu::MemorySpace> ItoCoefficientFields<D, Mem> {
         geometry: &crate::state::PartitionGeometry<D>,
         position: [f64; D],
     ) -> Result<[crate::mass_transport::JumpMomentRates; D], String> {
-        let stencil = cic_stencil(geometry, &self.drift[0].domain, position)?;
+        let stencil = cic_stencil(geometry, self.drift[0].domain(), position)?;
         Ok(std::array::from_fn(|dd| {
             crate::mass_transport::JumpMomentRates {
                 drift: stencil.interpolate(&self.drift[dd]),

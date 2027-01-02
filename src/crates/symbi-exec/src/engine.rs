@@ -211,7 +211,7 @@ pub fn field_reduce<Sc: Scalar + OrderedNumeric, Mem: MemoryStorage, const D: us
 /// storage directly; device-resident storage reduces on the device.
 fn resident_view<Sc: Scalar + OrderedNumeric, Mem: MemoryStorage, const D: usize>(
     field: &symbi_grid::Field<Sc, D, Mem>,
-) -> symbi_grid::View<Sc, D> {
+) -> symbi_grid::View<'_, Sc, D> {
     assert!(
         Mem::IS_HOST_RESIDENT && !Mem::IS_DEVICE_ACCESSIBLE,
         "the CPU executor reads host-resident storage; device storage reduces on the device"

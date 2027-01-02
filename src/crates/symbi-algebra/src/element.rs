@@ -22,44 +22,65 @@ pub unsafe trait FieldElement: Copy {
     type Scalar: Copy + Send + Sync;
 }
 
+// safety: the floating-point representation has fixed width and all zero bits encode positive
+// zero.
 unsafe impl FieldElement for f64 {
     type Scalar = f64;
 }
+// safety: the floating-point representation has fixed width and all zero bits encode positive
+// zero.
 unsafe impl FieldElement for f32 {
     type Scalar = f32;
 }
+// safety: a byte has fixed width and every bit pattern is valid.
 unsafe impl FieldElement for u8 {
     type Scalar = f64;
 } // for ErrorCode (repr(u8)) in c2p fields
-unsafe impl<const N: usize> FieldElement for [f64; N] {
-    type Scalar = f64;
+
+// safety: u32 has a fixed width and zero initializes a clear device status word.
+unsafe impl FieldElement for u32 {
+    type Scalar = u32;
 }
-unsafe impl<const N: usize> FieldElement for [f32; N] {
-    type Scalar = f32;
+
+// safety: arrays repeat the same contiguous, zero-valid element at every index.
+unsafe impl<T: FieldElement, const N: usize> FieldElement for [T; N] {
+    type Scalar = T::Scalar;
 }
 
 // tensor<S, N> has #[repr(transparent)] over [S; N] — same layout.
+// safety: the fixed-size storage contains contiguous floating-point entries and accepts zero in
+// every slot.
 unsafe impl<const N: usize> FieldElement for crate::Tensor<f64, N> {
     type Scalar = f64;
 }
+// safety: the fixed-size storage contains contiguous floating-point entries and accepts zero in
+// every slot.
 unsafe impl<const N: usize> FieldElement for crate::Tensor<f32, N> {
     type Scalar = f32;
 }
 
 // matrix<S, N> wraps [[S; N]; N] — contiguous, fixed-size, zero-valid.
+// safety: the fixed-size storage contains contiguous floating-point entries and accepts zero in
+// every slot.
 unsafe impl<const N: usize> FieldElement for crate::matrix::Matrix<f64, N> {
     type Scalar = f64;
 }
+// safety: the fixed-size storage contains contiguous floating-point entries and accepts zero in
+// every slot.
 unsafe impl<const N: usize> FieldElement for crate::matrix::Matrix<f32, N> {
     type Scalar = f32;
 }
 
 // indexed<V, S, D> has #[repr(transparent)] over Tensor<S, D> — same layout.
+// safety: the transparent wrapper has the fixed tensor layout. the index marker occupies zero
+// bytes and all entries admit zero.
 unsafe impl<V: Copy + 'static, const D: usize> FieldElement
     for crate::variance::Indexed<V, f64, D>
 {
     type Scalar = f64;
 }
+// safety: the transparent wrapper has the fixed tensor layout. the index marker occupies zero
+// bytes and all entries admit zero.
 unsafe impl<V: Copy + 'static, const D: usize> FieldElement
     for crate::variance::Indexed<V, f32, D>
 {

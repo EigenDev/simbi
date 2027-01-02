@@ -20,21 +20,26 @@ use symbi_algebra::Domain;
 ///
 /// Copy — views are lightweight handles.
 #[derive(Clone, Copy)]
-pub struct View<T, const D: usize> {
+pub struct View<'a, T, const D: usize> {
+    borrow: std::marker::PhantomData<&'a T>,
     ptr: *const T,
     start: [isize; D],
     strides: [usize; D],
     len: usize,
 }
 
-unsafe impl<T: Send, const D: usize> Send for View<T, D> {}
-unsafe impl<T: Sync, const D: usize> Sync for View<T, D> {}
+// safety: the view borrows initialized elements for its lifetime. transferring the shared borrow
+// requires T: Sync.
+unsafe impl<T: Sync, const D: usize> Send for View<'_, T, D> {}
+// safety: all accesses through this view are shared reads of T: Sync.
+unsafe impl<T: Sync, const D: usize> Sync for View<'_, T, D> {}
 
-impl<T, const D: usize> View<T, D> {
+impl<T, const D: usize> View<'_, T, D> {
     /// create a view from raw parts.
     ///
     /// # safety
-    /// `ptr` must point to a valid allocation of at least `len` elements.
+    /// `ptr` must point to at least `len` initialized, aligned host elements.
+    /// the allocation must stay live and shared for the full view lifetime.
     /// the strides must be correct for the domain's shape.
     pub unsafe fn from_raw(
         ptr: *const T,
@@ -43,6 +48,7 @@ impl<T, const D: usize> View<T, D> {
         len: usize,
     ) -> Self {
         View {
+            borrow: std::marker::PhantomData,
             ptr,
             start,
             strides,
@@ -70,6 +76,7 @@ impl<T, const D: usize> View<T, D> {
         let start = std::array::from_fn(|ax| domain.spaces[ax].lo);
         let len = domain.volume();
         View {
+            borrow: std::marker::PhantomData,
             ptr,
             start,
             strides,
@@ -82,6 +89,7 @@ impl<T, const D: usize> View<T, D> {
     pub fn at(&self, coord: [isize; D]) -> &T {
         let idx = self.flat_index(coord);
         assert!(idx < self.len, "view: coordinate {coord:?} lies outside the view (index {idx}, len {})", self.len);
+        // safety: the checked offset selects a live initialized element of the borrowed host span.
         unsafe { &*self.ptr.add(idx) }
     }
 
@@ -114,19 +122,22 @@ impl<T, const D: usize> View<T, D> {
     }
 }
 
-/// mutable view — same layout, but allows writes.
-#[derive(Clone, Copy)]
-pub struct ViewMut<T, const D: usize> {
+/// a mutable view owns the borrow used for writes.
+pub struct ViewMut<'a, T, const D: usize> {
+    borrow: std::marker::PhantomData<&'a mut T>,
     ptr: *mut T,
     start: [isize; D],
     strides: [usize; D],
     len: usize,
 }
 
-unsafe impl<T: Send, const D: usize> Send for ViewMut<T, D> {}
-unsafe impl<T: Sync, const D: usize> Sync for ViewMut<T, D> {}
+// safety: the writer transfers its borrowed storage with T: Send and retains the original
+// allocation lifetime.
+unsafe impl<T: Send, const D: usize> Send for ViewMut<'_, T, D> {}
+// safety: shared references to the view grant read access only to T: Sync.
+unsafe impl<T: Sync, const D: usize> Sync for ViewMut<'_, T, D> {}
 
-impl<T, const D: usize> ViewMut<T, D> {
+impl<T, const D: usize> ViewMut<'_, T, D> {
     /// the mutable twin of [`View::from_domain`]:
     ///
     /// ```compile_fail,E0133
@@ -137,14 +148,14 @@ impl<T, const D: usize> ViewMut<T, D> {
     ///
     /// # safety
     /// `ptr` points to `domain.volume()` initialized elements in host memory, valid for reads and
-    /// writes for as long as the view or a copy of it is used, and no reference obtained through
-    /// another path to an element is live while the view writes it.
+    /// writes throughout the borrow. each write requires exclusive access to that element.
     pub unsafe fn from_domain(ptr: *mut T, domain: &Domain<D>) -> Self {
         let shape = domain.shape();
         let strides = View::<T, D>::row_major_strides(&shape);
         let start = std::array::from_fn(|ax| domain.spaces[ax].lo);
         let len = domain.volume();
         ViewMut {
+            borrow: std::marker::PhantomData,
             ptr,
             start,
             strides,
@@ -156,6 +167,8 @@ impl<T, const D: usize> ViewMut<T, D> {
     pub fn at(&self, coord: [isize; D]) -> &T {
         let idx = self.flat_index(coord);
         assert!(idx < self.len, "view: coordinate {coord:?} lies outside the view (index {idx}, len {})", self.len);
+        // safety: the view borrows the initialized host span and the offset check bounds this
+        // read.
         unsafe { &*self.ptr.add(idx) }
     }
 
@@ -163,13 +176,17 @@ impl<T, const D: usize> ViewMut<T, D> {
     pub fn at_mut(&mut self, coord: [isize; D]) -> &mut T {
         let idx = self.flat_index(coord);
         assert!(idx < self.len, "view: coordinate {coord:?} lies outside the view (index {idx}, len {})", self.len);
+        // safety: the checked index selects one initialized element and the mutable borrow
+        // excludes other accesses through this view.
         unsafe { &mut *self.ptr.add(idx) }
     }
 
     #[inline]
-    pub fn set(&self, coord: [isize; D], val: T) {
+    pub fn set(&mut self, coord: [isize; D], val: T) {
         let idx = self.flat_index(coord);
         assert!(idx < self.len, "view: coordinate {coord:?} lies outside the view (index {idx}, len {})", self.len);
+        // safety: the offset is bounded by the allocation length and the writer owns this cell
+        // through the store.
         unsafe {
             *self.ptr.add(idx) = val;
         }
@@ -180,8 +197,9 @@ impl<T, const D: usize> ViewMut<T, D> {
         symbi_algebra::flat_offset(coord, self.start, self.strides)
     }
 
-    pub fn as_view(&self) -> View<T, D> {
+    pub fn as_view(&self) -> View<'_, T, D> {
         View {
+            borrow: std::marker::PhantomData,
             ptr: self.ptr as *const T,
             start: self.start,
             strides: self.strides,
@@ -270,7 +288,7 @@ mod tests {
             hi: 10,
         }]);
         // safety: `data` holds the domain's elements and outlives the view
-        let view = unsafe { ViewMut::from_domain(data.as_mut_ptr(), &dom) };
+        let mut view = unsafe { ViewMut::from_domain(data.as_mut_ptr(), &dom) };
         for ii in 0..10 {
             view.set([ii as isize], ii as f64 * ii as f64);
         }

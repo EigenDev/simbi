@@ -40,7 +40,7 @@ fn read_region<const D: usize, Mem: MemorySpace, Sc: FieldScalar>(
     file_of: &dyn Fn(usize, isize) -> usize,
     budget: usize,
 ) -> Result<()> {
-    let view = field.view_mut();
+    let mut view = field.view_mut();
     for chunk in chunk_region(region, budget) {
         let (start, count) = slab_start_and_count(&chunk, file_of);
         let data = read_slab::<Sc>(path, dataset_path, &start, &count)?;

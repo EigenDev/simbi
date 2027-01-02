@@ -63,6 +63,7 @@ impl<const D: usize, Mem: symbi_xpu::MemorySpace> ContinuousTracerSet<D, Mem> {
             return Err("continuous tracer retry snapshots require host-accessible memory".into());
         }
         let mut records = Vec::with_capacity(self.len);
+        // safety: the active count bounds every initialized host column during the retry snapshot.
         unsafe {
             for index in 0..self.len {
                 records.push(ContinuousTracerRecord {
@@ -149,6 +150,8 @@ impl<const D: usize, Mem: symbi_xpu::MemorySpace> ContinuousTracerSet<D, Mem> {
         set.run_seed = seed.run_seed;
         set.next_id = seed.next_id;
         set.injection_remainder = seed.injection_remainder;
+        // safety: both populations have matching live prefixes and the new continuous columns are
+        // exclusive during conversion.
         unsafe {
             for dd in 0..D {
                 let position =
@@ -195,12 +198,17 @@ impl<const D: usize, Mem: symbi_xpu::MemorySpace> ContinuousTracerSet<D, Mem> {
         ) -> Result<(), String> {
             let mut replacement = symbi_xpu::MemoryBlock::<Mem>::for_elements::<T>(capacity)
                 .map_err(|err| err.to_string())?;
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    block.as_ptr::<T>(),
-                    replacement.as_mut_ptr::<T>(),
-                    len,
-                );
+            if len > 0 {
+                assert!(len <= capacity && len <= block.count::<T>());
+                // safety: the old initialized prefix fits the new capacity. the two aligned
+                // allocations are distinct and the old block stays live through the copy.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        block.as_ptr::<T>(),
+                        replacement.as_mut_ptr::<T>(),
+                        len,
+                    );
+                }
             }
             *block = replacement;
             Ok(())
@@ -231,6 +239,8 @@ impl<const D: usize, Mem: symbi_xpu::MemorySpace> ContinuousTracerSet<D, Mem> {
             ));
         }
         let last = self.len - 1;
+        // safety: the checked slot and last live slot belong to every host column. exclusive
+        // ownership covers the swap and length update.
         unsafe {
             let record = ContinuousTracerRecord {
                 x: std::array::from_fn(|dd| *self.x[dd].as_ptr::<f64>().add(index)),
@@ -288,6 +298,8 @@ impl<const D: usize, Mem: symbi_xpu::MemorySpace> ContinuousTracerSet<D, Mem> {
                 self.len
             ));
         }
+        // safety: the checked index belongs to the initialized host prefix of every column, read
+        // under a shared borrow.
         unsafe {
             Ok(ContinuousTracerRecord {
                 x: std::array::from_fn(|dd| *self.x[dd].as_ptr::<f64>().add(index)),
@@ -315,6 +327,8 @@ impl<const D: usize, Mem: symbi_xpu::MemorySpace> ContinuousTracerSet<D, Mem> {
             ));
         }
         for dd in 0..D {
+            // safety: the host and index checks select a live coordinate slot under exclusive
+            // access.
             unsafe { *self.x[dd].as_mut_ptr::<f64>().add(index) = position[dd] };
         }
         Ok(())
@@ -332,6 +346,8 @@ impl<const D: usize, Mem: symbi_xpu::MemorySpace> ContinuousTracerSet<D, Mem> {
                 self.len
             ));
         }
+        // safety: the checked host slot holds a ContainerId and the mutable population borrow
+        // excludes competing writes.
         unsafe {
             *self
                 .owner
@@ -344,6 +360,8 @@ impl<const D: usize, Mem: symbi_xpu::MemorySpace> ContinuousTracerSet<D, Mem> {
     pub fn push_host(&mut self, record: ContinuousTracerRecord<D>) -> Result<(), String> {
         self.reserve_host(self.len + 1)?;
         let index = self.len;
+        // safety: reserve_host ensures every host column has a free slot at len. the new record is
+        // initialized before the length grows.
         unsafe {
             for dd in 0..D {
                 *self.x[dd].as_mut_ptr::<f64>().add(index) = record.x[dd];
