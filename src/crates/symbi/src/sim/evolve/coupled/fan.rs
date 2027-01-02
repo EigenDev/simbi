@@ -7,7 +7,7 @@ use super::geometry::{Pair, Primitive};
 use super::panels::{interpolate, quadratic, roots, sector_cuts, sorted};
 #[cfg(test)]
 use super::{EOS, valid};
-use super::{THETA, packets::Lane};
+use super::{packets::Lane, temporal};
 use symbi_algebra::OrderedNumeric;
 #[cfg(test)]
 use symbi_algebra::Tensor;
@@ -68,18 +68,6 @@ pub(super) fn read<Sc: Scalar + OrderedNumeric>(
         w: [1, 2].map(|ii| cells[ii].w[dd].map(Scalar::to_f64)),
     }
 }
-fn active([a, b]: Pair) -> usize {
-    let c = (a + b).abs() * 0.5;
-    if a * b <= 0. {
-        0
-    } else if THETA * a.abs() <= c.min(THETA * b.abs()) {
-        1
-    } else if c <= THETA * b.abs() {
-        2
-    } else {
-        3
-    }
-}
 impl Stencil {
     fn jumps(self, side: usize, field: usize) -> Pair {
         let [l, c, r] = [side, side + 1, side + 2].map(|ii| self.q[ii][field]);
@@ -87,9 +75,14 @@ impl Stencil {
     }
     fn branches(self) -> [usize; 18] {
         std::array::from_fn(|ii| match ii {
-            16 => usize::from(self.w[0][0] > self.w[1][0]),
-            17 => usize::from(self.w[0][1] < self.w[1][1]),
-            _ => active(self.jumps(ii / 8, ii % 8)),
+            16 | 17 => {
+                let side = ii - 16;
+                temporal::donor(self.w[0][side], self.w[1][side], side as f64) as usize
+            }
+            _ => {
+                let [left, right] = self.jumps(ii / 8, ii % 8);
+                temporal::sector(left, right) as usize
+            }
         })
     }
 
@@ -103,13 +96,7 @@ impl Stencil {
         for q in &mut states {
             q[5 + dd] = self.normal;
         }
-        (
-            states,
-            [
-                self.w[0][0].min(self.w[1][0]),
-                self.w[0][1].max(self.w[1][1]),
-            ],
-        )
+        (states, temporal::envelope(self.w))
     }
 }
 #[cfg(test)]
@@ -189,7 +176,7 @@ impl Path<'_> {
         let mut cuts = knots.clone();
         let mut l = 0.;
         for r in knots.into_iter().chain([1.]) {
-            let segment = self.samples([l, 0.5 * (l + r), r], dd, lane);
+            let segment = self.samples([l, temporal::mean(l, r), r], dd, lane);
             let segment = Path([segment[0], segment[1], segment[2]], [None; 4]);
             cuts.extend(
                 segment
@@ -240,7 +227,7 @@ impl Path<'_> {
         let times = std::iter::once(0.)
             .chain(cuts.iter().copied())
             .zip(cuts.iter().copied().chain([1.]))
-            .map(|(l, r)| (l + r) * 0.5);
+            .map(|(l, r)| temporal::mean(l, r));
         let segments = self.samples(times, dd, lane);
         let mut switches = Vec::new();
         let mut inputs = Vec::new();
@@ -281,8 +268,8 @@ impl Path<'_> {
             if ii < 16 {
                 let kk = ii % 8;
                 let [l, c, r] = delta.map(|row| row[kk]);
-                let slope = [0., THETA * (c - l), 0.5 * (r - l), THETA * (r - c)];
-                dq[ii / 8][kk] += [0.5, -0.5][ii / 8] * (slope[old] - slope[next]);
+                let slope = temporal::slopes(l, c, r);
+                dq[ii / 8][kk] += temporal::slope_jump((ii / 8) as f64, slope[old], slope[next]);
             } else {
                 donors.push(ii - 16);
                 for jj in [old, next] {
@@ -299,7 +286,8 @@ impl Path<'_> {
         lane.speeds(&mut speeds);
         let mut ds = [0.; 2];
         for (side, data) in donors.into_iter().zip(speeds.chunks_exact(4)) {
-            let effect = |jj: usize| (data[jj].w[dd][side] - data[jj + 1].w[dd][side]) * 0.5;
+            let effect =
+                |jj: usize| temporal::response(data[jj].w[dd][side], data[jj + 1].w[dd][side]);
             ds[side] += effect(0) - effect(2);
         }
         Some(Some(Correction { dq, ds }))

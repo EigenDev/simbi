@@ -29,8 +29,7 @@ pub(super) struct Samples<'a, Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedN
 }
 
 fn checked((states, bounds): ([Primitive; 2], Pair)) -> Option<[f64; 18]> {
-    (bounds[0] < 0.
-        && bounds[1] > 0.
+    (super::super::temporal::two_sided(bounds[0], bounds[1]) == 1.
         && bounds.iter().all(|x| x.is_finite())
         && states.iter().all(valid))
     .then(|| face_row(states, bounds))
@@ -113,7 +112,9 @@ impl<Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric> Samples<'_, Mem, 
                 let mut trace = Trace::from_samples(&cuts, Rule::Closed, &mut samples)?;
                 if adjust {
                     let (plus, minus) = (samples.next()?, samples.next()?);
-                    trace.add = std::array::from_fn(|kk| 0.5 * (plus[kk] - minus[kk]));
+                    trace.add = std::array::from_fn(|kk| {
+                        super::super::temporal::response(plus[kk], minus[kk])
+                    });
                 }
                 result[slot] = Some(trace);
             }

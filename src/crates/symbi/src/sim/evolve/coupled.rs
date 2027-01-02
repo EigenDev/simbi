@@ -27,6 +27,7 @@ mod panels;
 mod projection;
 mod routes;
 mod storage;
+mod temporal;
 mod tiles;
 mod transfer;
 
@@ -35,8 +36,8 @@ use crate::prelude::Solver;
 use crate::regimes::substrate_rmhd::RmhdSubstrateKernelSet;
 use crate::sim::state::*;
 use geometry::{Pair, Primitive};
-pub use hierarchy::{CoupledHierarchy, CoupledLaunch, CoupledTiles, CoupledWorker};
 pub use hierarchy::output::{CoupledSample, evolve_coupled};
+pub use hierarchy::{CoupledHierarchy, CoupledLaunch, CoupledTiles, CoupledWorker};
 use symbi_algebra::OrderedNumeric;
 use symbi_carrier::Scalar;
 use symbi_geometry::Cartesian;
@@ -67,10 +68,7 @@ const EOS: IdealGas<f64> = IdealGas { gamma: 4. / 3. };
 use admission::THETA;
 
 fn valid(q: &Primitive) -> bool {
-    q.iter().all(|x| x.is_finite())
-        && q[0] > 0.
-        && q[1] > 0.
-        && q[2] * q[2] + q[3] * q[3] + q[4] * q[4] < 1.
+    q.iter().all(|x| x.is_finite()) && temporal::physical(q[0], q[1], q[2], q[3], q[4]) == 1.
 }
 
 fn refusal(detail: &str) -> XpuError {

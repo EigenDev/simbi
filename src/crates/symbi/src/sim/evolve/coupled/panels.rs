@@ -3,43 +3,21 @@
 // exact prefixes of piecewise quadratic fan data and their time averages.
 // usage: reconstruct values on the incident faces at a common corner time.
 // =============================================================================
-use super::Pair;
+use super::{Pair, temporal};
+pub(super) use temporal::quadratic;
 type Triple = [f64; 3];
 
-fn coefficients([a, m, b]: Triple) -> Triple {
-    let c = 2. * ((b - m) - (m - a));
-    [a, (b - a) - c, c]
-}
-pub(super) fn quadratic(v: Triple, z: f64) -> f64 {
-    let [a, b, c] = coefficients(v);
-    a + z * (b + z * c)
-}
-pub(super) fn roots(v: Triple, cuts: &mut Vec<f64>) {
-    let [a, b, c] = coefficients(v);
-    let mut put = |t: f64| {
-        if t > 0. && t < 1. {
-            cuts.push(t)
-        }
-    };
-    if c == 0. {
-        if b != 0. {
-            put(-a / b);
-        }
-        return;
-    }
-    let disc = b * b - 4. * a * c;
-    if disc <= 0. {
-        return;
-    }
-    let q = -0.5 * (b + disc.sqrt().copysign(b));
-    put(q / c);
-    put(a / q);
+pub(super) fn roots(samples: Triple, cuts: &mut Vec<f64>) {
+    cuts.extend(
+        temporal::crossings(samples)
+            .into_iter()
+            .filter(|&time| time > 0. && time < 1.),
+    );
 }
 pub(super) fn sector_cuts(samples: [Pair; 3], cuts: &mut Vec<f64>) {
-    let [a, b] = [0, 1].map(|ii| samples.map(|v| v[ii]));
-    let edge = |x: Triple, y: Triple| std::array::from_fn(|ii| 2. * x[ii] - y[ii]);
-    for line in [a, b, edge(a, b), edge(b, a)] {
-        roots(line, cuts);
+    let boundaries = samples.map(|[left, right]| temporal::boundaries(left, right));
+    for ii in 0..4 {
+        roots(boundaries.map(|row| row[ii]), cuts);
     }
 }
 pub(super) fn sorted(cuts: &mut Vec<f64>) {
@@ -47,16 +25,7 @@ pub(super) fn sorted(cuts: &mut Vec<f64>) {
     cuts.dedup();
 }
 pub(super) fn interpolate<const W: usize>(v: [[f64; W]; 3], t: f64) -> [f64; W] {
-    if t == 0. {
-        return v[0];
-    }
-    if t == 1. {
-        return v[2];
-    }
-    if t == 0.5 {
-        return v[1];
-    }
-    std::array::from_fn(|ii| quadratic(v.map(|s| s[ii]), t))
+    std::array::from_fn(|ii| temporal::interpolate(v.map(|s| s[ii]), t))
 }
 // each polynomial stores the two antiderivatives at its left boundary.
 // the second integral measures the mean state up to a limiter switch.
@@ -74,9 +43,13 @@ impl<const W: usize> Piece<W> {
         let mut u = self.start;
         let mut v = self.first;
         for ii in 0..W {
-            let [a, b, c] = coefficients(self.samples.map(|x| x[ii]));
-            u[ii] += w * (a + z * (b / 2. + z * c / 3.));
-            v[ii] += w * (self.start[ii] + w * (a / 2. + z * (b / 6. + z * c / 12.)));
+            [u[ii], v[ii]] = temporal::prefix(
+                self.samples.map(|x| x[ii]),
+                w,
+                z,
+                self.start[ii],
+                self.first[ii],
+            );
         }
         (u, v)
     }
@@ -92,12 +65,11 @@ impl Rule {
     pub fn times(self, cuts: &[f64]) -> impl Iterator<Item = f64> + '_ {
         let mut left = 0.;
         std::iter::once(0.).chain(cuts.iter().copied().chain([1.]).flat_map(move |right| {
-            let mid = (left + right) * 0.5;
-            let offset = (right - left) * 0.5 * 0.6f64.sqrt();
+            let [lo, mid, hi] = temporal::times(left, right);
             left = right;
             match self {
                 Self::Closed => [Some(mid), Some(right), None],
-                Self::Open => [Some(mid - offset), Some(mid), Some(mid + offset)],
+                Self::Open => [Some(lo), Some(mid), Some(hi)],
             }
             .into_iter()
             .flatten()
@@ -142,17 +114,13 @@ impl<const W: usize> Trace<W> {
         for r in cuts.iter().copied().chain([1.]) {
             assert!(r > l && r <= 1.);
             let samples = if matches!(rule, Rule::Open) {
-                // the three interior Gauss samples preserve the integral and first moment.
-                let c = 0.6f64.sqrt();
-                let [a, b, d] = [delta()?, delta()?, delta()?];
-                let edge = |sign: f64| {
-                    std::array::from_fn(|kk| {
-                        b[kk]
-                            + ((a[kk] - b[kk]) + (d[kk] - b[kk])) / (2. * c * c)
-                            + sign * (d[kk] - a[kk]) / (2. * c)
-                    })
-                };
-                [edge(-1.), b, edge(1.)]
+                let [left, mid, right] = [delta()?, delta()?, delta()?];
+                let mut samples = [left, mid, right];
+                for ii in 0..W {
+                    [samples[0][ii], samples[2][ii]] =
+                        temporal::endpoints(left[ii], mid[ii], right[ii]);
+                }
+                samples
             } else {
                 [left, delta()?, delta()?]
             };
@@ -178,8 +146,11 @@ impl<const W: usize> Trace<W> {
         add: [f64; W],
     ) -> Self {
         // match both the final integral and the mean of the cumulative path.
-        let a = std::array::from_fn(|ii| 6. * first[ii] - 2. * start[ii]);
-        let b = std::array::from_fn(|ii| 3. * start[ii] - 6. * first[ii]);
+        let mut a = [0.; W];
+        let mut b = [0.; W];
+        for ii in 0..W {
+            [a[ii], b[ii]] = temporal::projection(start[ii], first[ii]);
+        }
         Self {
             parts,
             base,
@@ -252,14 +223,12 @@ impl<const W: usize> Trace<W> {
         match time {
             Time::Full => std::array::from_fn(|ii| self.mean[ii] + self.add[ii]),
             Time::Mid => std::array::from_fn(|ii| {
-                0.5 * (self.base[ii] + self.a[ii] + self.add[ii]) + 0.25 * self.b[ii]
+                temporal::midpoint(self.base[ii], self.a[ii], self.b[ii], self.add[ii])
             }),
             Time::Error(t) => {
                 let p = &self.parts[self.parts.partition_point(|p| p.r < t)];
                 let (_, moment) = p.prefix(t);
-                std::array::from_fn(|ii| {
-                    moment[ii] - t * t * (self.a[ii] * 0.5 + t * self.b[ii] / 3.)
-                })
+                std::array::from_fn(|ii| temporal::defect(moment[ii], t, self.a[ii], self.b[ii]))
             }
         }
     }

@@ -4,24 +4,6 @@
 // temporal integrals of a fan or a corner, with one record per switch.
 // usage: reserve a trace, integrate in time order, then query its moments.
 // =============================================================================
-struct Polynomial {
-    double base, linear, square;
-    __device__ Polynomial(double lo, double mid, double hi) {
-        base = lo;
-        square = 2. * ((hi - mid) - (mid - lo));
-        linear = (hi - lo) - square;
-    }
-    __device__ double at(double time) const {
-        return base + time * (linear + time * square);
-    }
-};
-__device__ double interpolate(double lo, double mid, double hi, double time) {
-    if (time == 0.) return lo;
-    if (time == .5) return mid;
-    if (time == 1.) return hi;
-    return Polynomial(lo, mid, hi).at(time);
-}
-
 enum Moment { Mid, Full, Defect };
 
 template<int Width> struct Trace {
@@ -29,10 +11,10 @@ template<int Width> struct Trace {
     struct Piece {
         double end, start[Width], moment[Width], sample[3][Width];
         __device__ double prefix(int kk, double span, double z, double& integral) const {
-            Polynomial poly(sample[0][kk], sample[1][kk], sample[2][kk]);
-            integral = start[kk] + span*(poly.base + z*(poly.linear/2. + z*poly.square/3.));
-            return moment[kk] + span*(start[kk] + span*(poly.base/2.
-                + z*(poly.linear/6. + z*poly.square/12.)));
+            double next;
+            rk_prefix(sample[0][kk], sample[1][kk], sample[2][kk],
+                      span, z, start[kk], moment[kk], integral, next);
+            return next;
         }
     };
     Head* head;
@@ -61,17 +43,17 @@ template<int Width> struct Trace {
     __device__ double get(int kk, Moment which, double time) const {
         if (which == Full) return head->mean[kk] + head->add[kk];
         if (which == Mid)
-            return .5*(head->base[kk] + head->first[kk] + head->add[kk]) + .25*head->second[kk];
+            return rk_midpoint(head->base[kk],head->first[kk],head->second[kk],head->add[kk]);
         int ii = find(time);
         double span = time - left(ii), integral;
         double moment = parts[ii].prefix(kk, span, span/(parts[ii].end-left(ii)), integral);
-        return moment - time*time*(head->first[kk]*.5 + time*head->second[kk]/3.);
+        return rk_defect(moment, time, head->first[kk], head->second[kk]);
     }
     __device__ double at(int kk, double time) const {
         int ii = find(time);
         const Piece& piece = parts[ii];
         double z = (time - left(ii))/(piece.end - left(ii));
-        return head->base[kk] + interpolate(piece.sample[0][kk], piece.sample[1][kk],
+        return head->base[kk] + rk_interpolate(piece.sample[0][kk], piece.sample[1][kk],
             piece.sample[2][kk], z) + head->add[kk];
     }
     template<class Sampler> __device__ bool integrate(Sampler& sampler, bool open) {
@@ -79,19 +61,18 @@ template<int Width> struct Trace {
         if (!sampler.eval(0., head->base)) return false;
         for (int ii = 0; ii < count; ++ii) {
             Piece& part = parts[ii];
-            double lo = left(ii), hi = part.end, mid = .5*(lo+hi);
-            double gauss = sqrt(.6), delta = (hi-lo)*.5*gauss;
+            double lo = left(ii), hi = part.end, times[3];
+            rk_times(lo, hi, times[0], times[1], times[2]);
+            if (!open) times[2] = hi;
             for (int jj = open ? 0 : 1; jj < 3; ++jj) {
-                double time = open ? mid + (jj-1)*delta : (jj == 1 ? mid : hi);
+                double time = times[jj];
                 if (!sampler.eval(time, part.sample[jj])) return false;
                 for (int kk = 0; kk < Width; ++kk) part.sample[jj][kk] -= head->base[kk];
             }
             for (int kk = 0; kk < Width; ++kk) {
                 if (open) {
                     double a = part.sample[0][kk], b = part.sample[1][kk], c = part.sample[2][kk];
-                    double center = b + ((a-b)+(c-b))/(2.*gauss*gauss);
-                    part.sample[0][kk] = center - (c-a)/(2.*gauss);
-                    part.sample[2][kk] = center + (c-a)/(2.*gauss);
+                    rk_endpoints(a, b, c, part.sample[0][kk], part.sample[2][kk]);
                 } else {
                     part.sample[0][kk] = ii ? parts[ii-1].sample[2][kk] : 0.;
                 }
@@ -101,8 +82,7 @@ template<int Width> struct Trace {
             }
         }
         for (int kk = 0; kk < Width; ++kk) {
-            head->first[kk] = 6.*first[kk] - 2.*total[kk];
-            head->second[kk] = 3.*total[kk] - 6.*first[kk];
+            rk_projection(total[kk], first[kk], head->first[kk], head->second[kk]);
             head->mean[kk] = head->base[kk] + total[kk];
             head->add[kk] = 0.;
         }
@@ -125,12 +105,12 @@ struct History {
         Trace<10> face;
         face.bind(grid, base + dd*grid.area() + ii);
         for (int kk = 0; kk < 6; ++kk) row[kk] = face.get(kk, moment, time);
-        row[1] += .5 * (corner(ii).get(1+2*dd, moment, time)
-            + corner(grid.shift(ii, 1-dd, 1)).get(2+2*dd, moment, time));
+        row[1] += rk_mean(corner(ii).get(1+2*dd, moment, time),
+            corner(grid.shift(ii, 1-dd, 1)).get(2+2*dd, moment, time));
     }
     __device__ double magnetic(int ii, int dd) const {
         double lo = emf(ii), hi = emf(grid.shift(ii, 1-dd, 1));
-        return grid.scale * (dd == 0 ? lo - hi : hi - lo);
+        return rk_increment(grid.scale, dd ? hi : lo, dd ? lo : hi);
     }
     __device__ bool residual(int ii, Real* delta) const {
         double increment[6] = {};
@@ -141,8 +121,8 @@ struct History {
             double lo[6], hi[6];
             flux(ii, dd, lo);
             flux(above, dd, hi);
-            for (int kk = 0; kk < 6; ++kk) increment[kk] += grid.scale * (lo[kk] - hi[kk]);
-            input[14+dd] = .5*(magnetic(ii,dd) + magnetic(above,dd));
+            for (int kk = 0; kk < 6; ++kk) increment[kk] += rk_increment(grid.scale, lo[kk], hi[kk]);
+            input[14+dd] = rk_mean(magnetic(ii,dd), magnetic(above,dd));
         }
         for (int kk = 0; kk < 6; ++kk) input[8+kk] = increment[kk];
         rmhd_sample_tangent(input, delta);

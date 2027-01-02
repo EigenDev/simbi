@@ -49,7 +49,7 @@ pub(super) fn corner(q: [Primitive; 4], fans: [Fan; 4], shared: Option<f64>) -> 
     .filter(|v| v.iter().all(|x| x.is_finite()))
 }
 fn complete(mut f: Fan, l: Edge, r: Edge, dd: usize) -> Conserved {
-    f[1] += 0.5 * (l[1 + 2 * dd] + r[2 + 2 * dd]);
+    f[1] += super::temporal::mean(l[1 + 2 * dd], r[2 + 2 * dd]);
     std::array::from_fn(|kk| f[kk])
 }
 fn curl(dd: usize, l: f64, r: f64) -> f64 {
@@ -124,7 +124,10 @@ impl View<'_> {
         }
         let error = self.at(Time::Error(t));
         let db = [0, 1].map(|dd| {
-            0.5 * (error.magnetic(ii, dd, scale) + error.magnetic(mesh.above(ii, dd), dd, scale))
+            super::temporal::mean(
+                error.magnetic(ii, dd, scale),
+                error.magnetic(mesh.above(ii, dd), dd, scale),
+            )
         });
         Some(symbi_discretize::gv::sampled::tangent_row(
             q,
@@ -178,7 +181,7 @@ pub(super) trait Transfers: Copy {
             let lo = self.flux(dd * mesh.size + ii);
             let hi = self.flux(dd * mesh.size + mesh.above(ii, dd));
             for kk in 0..6 {
-                du[kk] += scale * (lo[kk] - hi[kk]);
+                du[kk] += super::temporal::increment(scale, lo[kk], hi[kk]);
             }
         }
         du
@@ -265,8 +268,8 @@ fn points<Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric>(
         mesh.size,
         |ii| {
             let row = &next[ii];
-            let field =
-                [0, 1].map(|dd| Sc::HALF * (row[6 + dd] + next[mesh.above(ii, dd)][6 + dd]));
+            let field = [0, 1]
+                .map(|dd| super::temporal::mean(row[6 + dd], next[mesh.above(ii, dd)][6 + dd]));
             (std::array::from_fn(|kk| row[kk]), field)
         },
         |ii, q| {
@@ -385,11 +388,13 @@ pub(super) fn trial<Mem: symbi_xpu::MemorySpace, Sc: Scalar + OrderedNumeric>(
     for ii in nodes.keys() {
         let a = &nodes[ii];
         let b = &euler[ii];
-        let pair = |x: Pair<Sc>, y: Pair<Sc>| std::array::from_fn(|kk| Sc::HALF * (x[kk] + y[kk]));
+        let pair = |x: Pair<Sc>, y: Pair<Sc>| {
+            std::array::from_fn(|kk| super::temporal::mean(x[kk], y[kk]))
+        };
         mid.set(
             ii,
             Point {
-                q: std::array::from_fn(|kk| Sc::HALF * (a.q[kk] + b.q[kk])),
+                q: std::array::from_fn(|kk| super::temporal::mean(a.q[kk], b.q[kk])),
                 b: pair(a.b, b.b),
                 w: std::array::from_fn(|dd| pair(a.w[dd], b.w[dd])),
             },

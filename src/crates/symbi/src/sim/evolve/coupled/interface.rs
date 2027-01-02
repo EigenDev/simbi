@@ -193,7 +193,9 @@ impl Interface {
                     hi[1 - dd] += 1;
                     let a = flux(s, dd, lo);
                     let b = flux(s, dd, hi);
-                    Some(std::array::from_fn(|kk| Sc::HALF * (a[kk] + b[kk])))
+                    Some(std::array::from_fn(|kk| {
+                        super::temporal::mean(a[kk], b[kk])
+                    }))
                 },
             )?;
             for (ii, mean) in normal {

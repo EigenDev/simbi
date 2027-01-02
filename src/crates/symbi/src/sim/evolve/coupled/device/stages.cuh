@@ -91,7 +91,7 @@ template<int Index> __device__ void recover_node(const Frame& grid, int ii) {
     for (int kk = 0; kk < 5; ++kk) u[kk] = cell.next[kk];
     for (int dd = 0; dd < 2; ++dd) {
         node.normal[dd] = cell.next[6+dd];
-        u[5+dd] = Real(.5)*(cell.next[6+dd]+grid.cells[grid.shift(ii,dd,1)].next[6+dd]);
+        u[5+dd] = rk_field_mean(cell.next[6+dd], grid.cells[grid.shift(ii,dd,1)].next[6+dd]);
     }
     u[7] = cell.next[5];
     rmhd_c2p_2d(u,out);

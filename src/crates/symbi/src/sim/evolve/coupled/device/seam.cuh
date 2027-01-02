@@ -17,7 +17,7 @@ static_assert(sizeof(SeamJob) == 112, "seam job layout");
 __device__ void sample_window(const Frame& grid, int ii) {
     const SeamJob& job = static_cast<const SeamJob*>(grid.jobs)[ii];
     for (int kk = 0; kk < int(job.kind); ++kk)
-        *job.output[kk] = Real(interpolate(job.input[0][kk], job.input[1][kk],
+        *job.output[kk] = Real(rk_interpolate(job.input[0][kk], job.input[1][kk],
                                            job.input[2][kk], grid.weight));
 }
 
@@ -28,7 +28,7 @@ __device__ void gather_seam(const Frame& grid, int ii) {
     if (job.kind == 0) {
         *value = *job.input[0];
     } else if (job.kind == 1) {
-        *value = Real(0.5) * (*job.input[0] + *job.input[1]);
+        *value = rk_field_mean(*job.input[0], *job.input[1]);
     } else {
         Real row[5];
         for (int jj = 0; jj < 5; ++jj) row[jj] = *job.input[jj];

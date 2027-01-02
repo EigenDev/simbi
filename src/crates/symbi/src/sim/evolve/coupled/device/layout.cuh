@@ -55,8 +55,7 @@ template<class T> __device__ bool finite_row(const T* row, int len) {
     return true;
 }
 template<class T> __device__ bool physical(const T* q) {
-    double vx = q[2], vy = q[3], vz = q[4];
-    return finite_row(q, 8) && q[0] > 0 && q[1] > 0 && vx*vx + vy*vy + vz*vz < 1.;
+    return finite_row(q, 8) && rk_physical(q[0], q[1], q[2], q[3], q[4]);
 }
 __device__ void reset_pool(const Frame& grid, int ii) {
     if (ii == 0) grid.status[0] = grid.status[1] = 0;
@@ -97,11 +96,11 @@ __device__ void chord(const Frame& grid, int ii) {
     Node& mid = cell.path[1];
     const Node &lo = cell.path[0], &hi = cell.path[2];
     for (int kk = 0; kk < 8; ++kk)
-        mid.primitive[kk] = Real(.5) * (lo.primitive[kk] + hi.primitive[kk]);
+        mid.primitive[kk] = rk_field_mean(lo.primitive[kk], hi.primitive[kk]);
     for (int dd = 0; dd < 2; ++dd)
-        mid.normal[dd] = Real(.5) * (lo.normal[dd] + hi.normal[dd]);
+        mid.normal[dd] = rk_field_mean(lo.normal[dd], hi.normal[dd]);
     for (int kk = 0; kk < 4; ++kk)
-        mid.waves[kk] = Real(.5) * (lo.waves[kk] + hi.waves[kk]);
+        mid.waves[kk] = rk_field_mean(lo.waves[kk], hi.waves[kk]);
     Real row[25];
     faces_of(grid, ii, false, row);
     row[24] = grid.scale;

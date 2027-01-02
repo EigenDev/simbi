@@ -60,12 +60,6 @@ const CALLS: [&str; 21] = [
 
 pub(super) fn source(target: TargetConfig) -> String {
     let mut code = operators(target);
-    writeln!(
-        code,
-        "constexpr double theta_plm = {};",
-        super::super::THETA
-    )
-    .unwrap();
     code.push_str(include_str!("layout.cuh"));
     code.push_str(include_str!("history.cuh"));
     code.push_str(include_str!("seam.cuh"));
