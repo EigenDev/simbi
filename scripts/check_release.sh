@@ -76,6 +76,7 @@ PY
         --test rmhd_fallback_admissibility --test nmhd_periodic_conservation \
         --test refinement_conservation --test reflux_captured_operands \
         --test balanced_hlle_flux --test sealed_column_balanced --test refinement_entropy_floor \
+        --test decomp_refine_balanced_nested \
         --test exact_device_sum --test mhd_slip_tiles --test worker_device_scope \
         --test wb_cost_gpu --test body_gravity_evolve \
         --test rmhd_poynting_transfer --test coupled_field_precision --test rmhd_coupled_rk3 \

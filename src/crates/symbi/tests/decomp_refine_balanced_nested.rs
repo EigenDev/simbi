@@ -129,6 +129,50 @@ fn tiles(partition: &Partition<2>) -> Vec<Hier> {
     tiles.into_iter().map(|h| { let mut h = h.with_bodies(bodies()); h.prime(); h }).collect()
 }
 
+/// a cut through a patch gets the neighbor's fine pressure, including the
+/// corners where the cut meets a coarse-fine face.
+#[test]
+fn nested_prolongation_leaves_cut_halos_to_their_fine_neighbors() {
+    for axis in 0..2 {
+        let mut cuts = [vec![], vec![]];
+        cuts[axis].push(N / 2);
+        let partition = Partition::explicit([N, N], cuts).unwrap();
+        let neighbors = tiles(&partition);
+        assert_eq!(neighbors.len(), 2);
+        for (ii, tile) in neighbors.iter().enumerate() {
+            let fine = &tile.levels[2];
+            assert!(fine.cut_sides[axis][1 - ii]);
+            let gas = &fine.state;
+            let pressure = gas.fields.prim.pre_field().unwrap();
+            let interior = &gas.geom.interior;
+            let edge = &interior.spaces[axis];
+            let sentinel = -7.0;
+            let ghosts = || gas.geom.allocated.iter().filter(|&cell| !interior.contains(cell));
+            for cell in ghosts() {
+                pressure.set(cell, sentinel);
+            }
+            tile.prolong_cf(2, 1.0);
+            let mut corners = 0;
+            let mut decoded = 0;
+            for cell in ghosts() {
+                let across = if ii == 0 { cell[axis] >= edge.hi } else { cell[axis] < edge.lo };
+                let value = *pressure.at(cell);
+                if across {
+                    assert_eq!(value, sentinel, "cut halo {cell:?} on tile {ii}");
+                    let transverse = &interior.spaces[1 - axis];
+                    if !(transverse.lo..transverse.hi).contains(&cell[1 - axis]) {
+                        corners += 1;
+                    }
+                } else {
+                    assert!(value.is_finite() && value > 0.0, "coarse-fine ghost {cell:?}");
+                    decoded += 1;
+                }
+            }
+            assert!(corners > 0 && decoded > 0);
+        }
+    }
+}
+
 /// (level, centroid on that level's lattice) -> interior density bits, over every tile
 fn densities(tiles: &[Hier]) -> HashMap<(usize, [i64; 2]), u64> {
     let mut out = HashMap::new();

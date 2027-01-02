@@ -74,10 +74,9 @@ where
     }
 
     /// a continuing patch exchanges its own fine halos. a patch ending
-    /// on a cut needs the adjacent parent cell's two normal faces for the
-    /// cross slope. a local prime leaves that row and its corners to the
-    /// collective. stencil planning includes it so the gather reaches it.
-    pub(super) fn prolonged_face_boundaries(
+    /// on a cut prolongs from the parent. magnetic face initialization can
+    /// defer that row and its corners until the parent faces are available.
+    pub(super) fn prolonged_boundaries(
         fine: &LevelData<R, NDIM, DOF, M, E, S, Mem, K, Sc>,
         deferred: [[bool; 2]; NDIM],
     ) -> Boundaries<NDIM> {
@@ -134,7 +133,7 @@ where
         let fine = &self.levels[level];
         face_stencil_boxes(
             &fine.state.geom.interior,
-            &Self::prolonged_face_boundaries(fine, [[false; 2]; NDIM]),
+            &Self::prolonged_boundaries(fine, [[false; 2]; NDIM]),
         )
     }
 

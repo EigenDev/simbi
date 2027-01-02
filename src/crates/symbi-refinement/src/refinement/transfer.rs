@@ -153,12 +153,9 @@ pub fn prolong_tag(order: ProlongOrder) -> ProlongTag {
     }
 }
 
-/// the coarse-fine ghost slabs of a fine level, in absolute fine indices: one
-/// slab per CoarseFine face. transverse extents include the allocated ghosts
-/// on sides that are themselves CoarseFine (prolongation owns those corners)
-/// and clip to the interior on physical sides (the physical ghost fill owns
-/// those). cf-cf corners appear in both axis slabs — the double write is the
-/// same value.
+/// disjoint coarse-fine ghost slabs in absolute fine indices. transverse
+/// extents include ghosts on coarse-fine sides and clip to the interior on
+/// sides owned by physical boundary fills or same-level exchange.
 pub fn cf_ghost_slabs<const D: usize>(
     allocated: &Domain<D>,
     interior: &Domain<D>,

@@ -107,14 +107,14 @@ where
             }
             None => (prim_old, &parent.state.fields.prim, prim_lerp, &parent.state.geom.allocated),
         };
-        // a slab is clipped to the fine cells the parent can actually feed: a patch that
-        // runs out to the edge of a decomposed tile has ghost cells whose prolongation
-        // stencil reaches past the parent's own cells, and the fine halo exchange carries
-        // those from the neighbor tile's fine interior.
+        // the fine exchange owns a continuing patch's cut halos and corners,
+        // even where the parent has enough ghosts to prolong them. this keeps
+        // every interior pressure anchor outside the balanced decode's writes.
+        let prolonged = Self::prolonged_boundaries(fine, [[false; 2]; NDIM]);
         let slabs: Vec<_> = cf_ghost_slabs(
             &fine.state.geom.allocated,
             &fine.state.geom.interior,
-            &fine.state.boundaries,
+            &prolonged,
         )
         .iter()
         .filter_map(|slab| clip_to_prolongable(slab, feeds, self.prolong_order))
@@ -219,7 +219,7 @@ where
                 Some(_) => panic!("the parent face stencil is read before the root stages gathered it"),
                 None => (&bface_old[..], &pmhd.bface.b[..]),
             };
-            let prolonged = Self::prolonged_face_boundaries(fine, self.deferred_faces(level));
+            let prolonged = Self::prolonged_boundaries(fine, self.deferred_faces(level));
             // the densitized prolongation stages the parent flux over the faces it reads: the parent's
             // own face lattice, or a gathered stencil's boxes past a tile's lattice with their own metric
             let parent_metric = if fine.face_stencil.is_some() { self.stencil_face_metric(level) } else { self.face_metric(level - 1) };
