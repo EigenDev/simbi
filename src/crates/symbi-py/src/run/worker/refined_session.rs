@@ -71,9 +71,8 @@ where
     use symbi_sim::substrate_seam::RegimeKind;
     use symbi_sim::worker::WorkerError;
 
-    // the hierarchies compute on device memory under the gpu build; a tracer population, a horizon
-    // body and a magnetic-slip body have no device path there, so each is refused before any
-    // session is built, alike on every worker
+    // every worker checks the distributed device scope before opening a refined session.
+    // magnetic slip requires halo exchanges between implicit solver passes.
     if <DefaultMemory as symbi::symbi_xpu::MemoryStorage>::IS_DEVICE_ACCESSIBLE {
         let refusal = (cfg.n_tracers > 0).then_some("a tracer population on device memory").or_else(|| {
             tiles.iter().flat_map(|h| h.levels.iter()).find_map(|l| symbi_sim::worker::device_scope_refusal(&l.state))

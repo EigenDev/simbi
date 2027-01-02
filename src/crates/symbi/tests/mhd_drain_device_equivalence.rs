@@ -116,6 +116,7 @@ fn snapshot<S: ExecutionSpace, Mem: MemorySpace>(
 
 fn assert_close(label: &str, host: &[f64], dev: &[f64]) {
     assert_eq!(host.len(), dev.len(), "{label}: length mismatch");
+    assert!(host.iter().chain(dev).all(|value| value.is_finite()), "{label}: nonfinite entry");
     let scale = host.iter().fold(0.0_f64, |m, x| m.max(x.abs())).max(1.0);
     let worst = host.iter().zip(dev).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
     assert!(worst <= TOL * scale, "{label}: host and device disagree by {worst:.3e} (scale {scale:.3e})");

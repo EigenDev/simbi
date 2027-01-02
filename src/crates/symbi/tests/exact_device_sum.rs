@@ -25,7 +25,7 @@
 // =============================================================================
 use symbi_algebra::exact_sum::ExactSum;
 use symbi_algebra::{Domain, Space};
-use symbi_exec::engine::{field_reduce, field_sum_exact};
+use symbi_exec::engine::{field_reduce, field_sum_exact, field_sums_exact};
 use symbi_grid::Field;
 use symbi_ir::emit::ReductionOp;
 use symbi_xpu::{DefaultMemory, MemoryStorage};
@@ -176,6 +176,21 @@ fn a_single_precision_field_sums_its_widened_terms_exactly() {
     let got = field_sum_exact(&f, &domain([0, 0, 0], [1, 1, 1000]));
     let want = host_sum(terms.iter().take(1000).map(|&x| (x as f32) as f64));
     assert_eq!(got.to_words(), want.to_words());
+    // a batch carries each window's unrounded digits across the same device barrier.
+    let windows = [
+        domain([0, 0, 0], [1, 1, 237]),
+        domain([0, 0, 237], [1, 1, 873]),
+        domain([0, 0, 873], [1, 1, 1000]),
+    ];
+    let partials = field_sums_exact(&windows.each_ref().map(|window| (&f, window)));
+    assert_eq!(partials.len(), windows.len());
+    let mut merged = ExactSum::new();
+    for (window, partial) in windows.iter().zip(partials) {
+        let reference = host_sum(window.iter().map(|cell| (terms[cell[2] as usize] as f32) as f64));
+        assert_eq!(partial.to_words(), reference.to_words());
+        merged.merge(&partial);
+    }
+    assert_eq!(merged.to_words(), want.to_words());
     // single-precision non-finite and signed-zero terms widen to their f64 values
     let cases: [(&str, Vec<f32>); 4] = [
         ("a nan", vec![1.0, f32::NAN, 2.0]),

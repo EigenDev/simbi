@@ -251,7 +251,7 @@ where
         gamma,
         if mixed { 0.5 * dt } else { 0.0 },
         &passes,
-        true,
+        false,
         halo,
     );
     each(&|sim| ct_curl::<D, DOF, Mem, Sc>(sim, 0.5 * dt)); // bface <- B*

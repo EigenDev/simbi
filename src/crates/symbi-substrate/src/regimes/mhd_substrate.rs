@@ -370,7 +370,7 @@ pub struct SlipPass<'a, const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNu
 }
 
 // =============================================================================
-// the implicit magnetic-slip midpoint solve (transactional, host, 3D cartesian periodic).
+// the transactional magnetic-slip midpoint solve on cartesian 2.5D and 3D grids.
 // =============================================================================
 
 /// the accepted receipt of a converged implicit magnetic-slip midpoint solve. an accepted receipt is

@@ -310,8 +310,8 @@ pub fn refuse<const D: usize, const DOF: usize, M: MemorySpace, Sc: WorkerScalar
 
 /// the feature of `store` a launched worker on device memory refuses, if any. on device memory the
 /// worker drains before every host read of its fields at the exchange, audit, body, checkpoint
-/// and restart sites; tracers, a horizon body's shell ledger and the magnetic-slip solve read or
-/// write fields on the host outside those sites
+/// and restart sites. tracers and horizon ledgers require additional host access.
+/// magnetic slip requires coordinated device halo exchanges between solver passes.
 pub fn device_scope_refusal<const D: usize, const DOF: usize, M: symbi_xpu::MemoryStorage, Sc: WorkerScalar>(
     store: &FieldStore<D, DOF, M, Sc>,
 ) -> Option<&'static str> {

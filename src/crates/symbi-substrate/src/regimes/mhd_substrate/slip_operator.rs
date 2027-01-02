@@ -8,7 +8,7 @@
 // =============================================================================
 
 use super::face_algebra::{
-    face_copy_all, face_dot, face_lincomb, field_copy_over, field_lincomb_over, restore_bface,
+    face_copy_all, face_lincomb, field_copy_over, field_lincomb_over, restore_bface,
     zero_efield,
 };
 use super::{
@@ -19,7 +19,7 @@ use crate::regimes::substrate_kernels::{
 };
 use symbi_algebra::OrderedNumeric;
 use symbi_carrier::Scalar;
-use symbi_exec::engine::field_sum_exact_on_host;
+use symbi_exec::engine::field_sums_exact;
 use symbi_exec::exact_sum::ExactSum;
 use symbi_grid::Field;
 use symbi_ir::{CtCellCt, CtFaceCt, CtScratch, FieldBind, KernelId, ScalarRef};
@@ -144,6 +144,12 @@ pub(super) fn mixed_copy_interior<const D: usize, const DOF: usize, Mem, Sc>(
     }
 }
 
+impl<'a, const D: usize, Mem: MemorySpace, Sc: Scalar + OrderedNumeric> Mixed<'a, D, Mem, Sc> {
+    fn components(self) -> impl Iterator<Item = &'a Field<Sc, D, Mem>> {
+        self.faces.b.iter().chain(self.z)
+    }
+}
+
 /// the mixed inner product: each interior face of each orientation once (one entry per unique
 /// face on a periodic domain) plus each interior cell once, all under the one uniform cell volume.
 /// the products add exactly and the total rounds once.
@@ -173,26 +179,29 @@ where
     Mem: MemorySpace + Sync,
     Sc: Scalar + OrderedNumeric,
 {
-    let mut s = ExactSum::new();
-    for (k, sim) in stores.iter().enumerate() {
-        s.merge(&face_dot(*sim, a[k].faces, b[k].faces, product[k].faces));
-        if let (Some(az), Some(bz), Some(pz)) = (a[k].z, b[k].z, product[k].z) {
+    let mut total = ExactSum::new();
+    let kernel = KernelId::FieldProduct { ndim: D as u8 }.name();
+    for (kk, sim) in stores.iter().enumerate() {
+        let interior = &sim.geom.interior;
+        let inputs = a[kk].components().zip(b[kk].components());
+        // the face-only projection uses two slots on a plane. the mixed and 3D
+        // solves use all three, with a distinct product field in each slot.
+        let mut windows = [(&product[kk].faces.b[0], interior); 3];
+        let mut count = 0;
+        for ((left, right), output) in inputs.zip(product[kk].components()) {
             dispatch_fields_each::<Sc, Mem, D>(
-                KernelId::FieldProduct { ndim: D as u8 }.name(),
-                &sim.geom.interior,
-                &[az, bz],
-                &[pz],
-                &[],
-                &[],
+                kernel, interior, &[left, right], &[output], &[], &[],
             );
-            s.merge(&field_sum_exact_on_host(
-                pz,
-                &sim.geom.interior,
-                "magnetic-slip solve",
-            ));
+            windows[count] = (output, interior);
+            count += 1;
+        }
+        // all component products precede one device barrier per tile. the
+        // integer partials retain cancellation across components and workers.
+        for partial in field_sums_exact(&windows[..count]) {
+            total.merge(&partial);
         }
     }
-    halo.sum(s).value()
+    halo.sum(total).value()
 }
 
 /// the mixed inner product of two solve vectors through the workspace scratch: `a` and `b` are

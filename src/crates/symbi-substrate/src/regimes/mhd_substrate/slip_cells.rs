@@ -4,7 +4,7 @@
 // evaluate magnetic slip in cells and interpolate to edges.
 //
 // usage:
-//   slip_cells_3d(sim, gamma, heat);
+//   slip_cells_3d(sim, gamma, heat, receipts);
 // =============================================================================
 
 use super::face_algebra::{field_copy_over, field_fill_over, field_lincomb_over};
@@ -16,7 +16,7 @@ use crate::regimes::substrate_kernels::{
 };
 use symbi_algebra::OrderedNumeric;
 use symbi_carrier::Scalar;
-use symbi_exec::engine::field_sum_exact_on_host;
+use symbi_exec::engine::field_sum_exact;
 use symbi_exec::exact_sum::ExactSum;
 use symbi_grid::Field;
 use symbi_ir::{CtCellCt, CtEdgeCt, CtFaceCt, CtScratch, FieldBind, ScalarRef};
@@ -49,21 +49,50 @@ where
     })
 }
 
+/// accumulate each body's local heating before the next body reuses the
+/// scratch. a receipt also needs the unrounded sum over the owned cells.
+fn deposit_heat<const D: usize, const DOF: usize, Mem, Sc>(
+    sim: &FieldStore<D, DOF, Mem, Sc>,
+    workspace: &symbi_sim::state::MagneticSlipWorkspace<D, DOF, Mem, Sc>,
+    body: usize,
+    heat: SlipHeat<'_, D, Mem, Sc>,
+    receipts: Option<&mut [(usize, ExactSum)]>,
+) where
+    Mem: MemorySpace + Sync,
+    Sc: Scalar + OrderedNumeric,
+{
+    let kernel = match D {
+        2 => "slip_dissipation_2d",
+        3 => "slip_dissipation_3d",
+        _ => unreachable!("magnetic slip requires a 2.5D or 3D grid"),
+    };
+    let rate = &workspace.dissipation_body;
+    slip_cell_pass(sim, kernel, heat.dt, heat.bface_source, heat.bz_source, rate);
+    let interior = &sim.geom.interior;
+    field_lincomb_over(interior, 1.0, &workspace.dissipation, 1.0, rate);
+    if let Some(receipts) = receipts {
+        let (_, total) = receipts
+            .iter_mut()
+            .find(|(index, _)| *index == body)
+            .expect("the level carries the store's slip bodies");
+        total.merge(&field_sum_exact(rate, interior));
+    }
+}
+
 /// the cell pass of the 3D slip operator: every slip body's F_q = A_b(B_q) R J summed into the
 /// slip-quadrature scratch over the interior, and with a heat request each body's dissipation rate
-/// staged and summed into the workspace total. returns per slip body the exact sum over the interior
-/// of its rate, `None` on a store without a slip body
+/// staged and summed into the workspace total. receipts accumulate across stores.
 pub(super) fn slip_cells_3d<const D: usize, const DOF: usize, Mem, Sc>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
     gamma: f64,
     heat: Option<SlipHeat<'_, D, Mem, Sc>>,
-) -> Option<Vec<(usize, ExactSum)>>
+    mut receipts: Option<&mut [(usize, ExactSum)]>,
+) -> Option<()>
 where
     Mem: MemorySpace + Sync,
     Sc: Scalar + OrderedNumeric,
 {
     use symbi_ir::{FieldRef, ScalarBind, StateComp, StateSlot};
-    let mut sums = Vec::new();
     let Some(im) = sim.immersed.as_ref() else {
         return None;
     };
@@ -175,24 +204,8 @@ where
             &[],
             &cell_scalars,
         );
-        if let Some(h) = heat.as_ref() {
-            slip_cell_pass(
-                sim,
-                "slip_dissipation_3d",
-                h.dt,
-                h.bface_source,
-                h.bz_source,
-                &ws.dissipation_body,
-            );
-            field_lincomb_over(interior, 1.0, &ws.dissipation, 1.0, &ws.dissipation_body);
-            sums.push((
-                b,
-                field_sum_exact_on_host(
-                    &ws.dissipation_body,
-                    interior,
-                    "magnetic-slip dissipation",
-                ),
-            ));
+        if let Some(heat) = heat {
+            deposit_heat(sim, ws, b, heat, receipts.as_deref_mut());
         }
         for c in 0..3 {
             field_lincomb_over(interior, 1.0, &ws.quadrature.b[c], 1.0, &slip_q[c]);
@@ -204,7 +217,7 @@ where
     for c in 0..3 {
         field_copy_over(interior, &ws.quadrature.b[c], &slip_q[c]);
     }
-    Some(sums)
+    Some(())
 }
 
 /// the edge pass of the 3D slip operator: `efield[dir] += (R^* F)_dir` from the slip-quadrature
@@ -252,21 +265,20 @@ pub(super) fn slip_edges_3d<const D: usize, const DOF: usize, Mem, Sc>(
 /// the cell pass of the 2.5D slip operator: every slip body's F_q = A_b(B_q) R B, the current from
 /// the production faces and `bz_operand`, summed into the slip-quadrature scratch over the
 /// interior, with a heat request each body's dissipation rate staged and summed into the workspace
-/// total. returns per slip body the exact sum over the interior of its rate, `None` on a store
-/// without a slip body
+/// total. receipts accumulate across stores.
 pub(super) fn slip_cells_2p5d<const D: usize, const DOF: usize, Mem, Sc>(
     sim: &FieldStore<D, DOF, Mem, Sc>,
     gamma: f64,
     dt: f64,
     bz_operand: &Field<Sc, D, Mem>,
     heat: Option<SlipHeat<'_, D, Mem, Sc>>,
-) -> Option<Vec<(usize, ExactSum)>>
+    mut receipts: Option<&mut [(usize, ExactSum)]>,
+) -> Option<()>
 where
     Mem: MemorySpace + Sync,
     Sc: Scalar + OrderedNumeric,
 {
     use symbi_ir::{FieldRef, ScalarBind, StateComp, StateSlot};
-    let mut sums = Vec::new();
     let Some(im) = sim.immersed.as_ref() else {
         return None;
     };
@@ -384,24 +396,8 @@ where
             &[],
             &cell_scalars,
         );
-        if let Some(h) = heat.as_ref() {
-            slip_cell_pass(
-                sim,
-                "slip_dissipation_2d",
-                h.dt,
-                h.bface_source,
-                h.bz_source,
-                &ws.dissipation_body,
-            );
-            field_lincomb_over(interior, 1.0, &ws.dissipation, 1.0, &ws.dissipation_body);
-            sums.push((
-                b,
-                field_sum_exact_on_host(
-                    &ws.dissipation_body,
-                    interior,
-                    "magnetic-slip dissipation",
-                ),
-            ));
+        if let Some(heat) = heat {
+            deposit_heat(sim, ws, b, heat, receipts.as_deref_mut());
         }
         for c in 0..3 {
             field_lincomb_over(interior, 1.0, &ws.quadrature.b[c], 1.0, &slip_q[c]);
@@ -413,7 +409,7 @@ where
     for c in 0..3 {
         field_copy_over(interior, &ws.quadrature.b[c], &slip_q[c]);
     }
-    Some(sums)
+    Some(())
 }
 
 /// the edge and out-of-plane passes of the 2.5D slip operator from the slip-quadrature scratch, its

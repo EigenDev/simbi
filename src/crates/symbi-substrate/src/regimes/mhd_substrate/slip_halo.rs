@@ -121,16 +121,16 @@ pub fn store_has_magnetic_slip<
 }
 
 /// the slip operator over the tiles of one level: every store's cell pass, the quadrature halo, then
-/// every store's edge pass. with `heat`, returns per slip body the exact sum over the whole level of
-/// its dissipation rate, every worker's share merged; `heat` is the caller's, so a worker holding no
-/// tile of the level sums as the others do. empty on a run without a slip body
+/// every store's edge pass. each heat request writes the cell dissipation.
+/// `receipts` asks every worker, including one with zero tiles, to participate
+/// in the exact per-body sums used for the level's heat ledger.
 pub fn slip_emf_tiles<const D: usize, const DOF: usize, Mem, Sc>(
     stores: &[&FieldStore<D, DOF, Mem, Sc>],
     shape: &SlipShape,
     gamma: f64,
     dt: f64,
     passes: &[SlipPass<'_, D, Mem, Sc>],
-    heat: bool,
+    receipts: bool,
     halo: &dyn SlipHalo<D, DOF, Mem, Sc>,
 ) -> Vec<(usize, ExactSum)>
 where
@@ -140,31 +140,26 @@ where
     if shape.bodies.is_empty() {
         return Vec::new();
     }
+    assert_eq!(stores.len(), passes.len(), "one slip pass per store");
+    let local_heat = passes.first().is_some_and(|pass| pass.heat.is_some());
     assert!(
-        passes.iter().all(|p| p.heat.is_some() == heat),
-        "every store's pass requests the heat the level sums"
+        passes.iter().all(|pass| pass.heat.is_some() == local_heat),
+        "the stores agree on the cell heat request"
     );
-    let mut totals: Vec<(usize, ExactSum)> =
-        shape.bodies.iter().map(|&b| (b, ExactSum::new())).collect();
+    assert!(!receipts || local_heat || stores.is_empty(), "heat receipts require cell heating");
+    let mut totals: Vec<_> = shape.bodies.iter().map(|&body| (body, ExactSum::new())).collect();
     for (sim, pass) in stores.iter().zip(passes) {
-        let sums = match pass.bz {
-            Some((operand, _)) => slip_cells_2p5d(*sim, gamma, dt, operand, pass.heat),
-            None => slip_cells_3d(*sim, gamma, pass.heat),
+        let ledger = receipts.then_some(totals.as_mut_slice());
+        match pass.bz {
+            Some((operand, _)) => slip_cells_2p5d(*sim, gamma, dt, operand, pass.heat, ledger),
+            None => slip_cells_3d(*sim, gamma, pass.heat, ledger),
         }
         .expect("a store of the slip level carries the run's slip bodies");
-        for (b, part) in sums {
-            let (_, total) = totals
-                .iter_mut()
-                .find(|(bb, _)| *bb == b)
-                .expect("the run's slip bodies name every store's");
-            total.merge(&part);
-        }
     }
-    if heat {
-        totals = totals
-            .into_iter()
-            .map(|(b, sum)| (b, halo.sum(sum)))
-            .collect();
+    if receipts {
+        for (_, sum) in &mut totals {
+            *sum = halo.sum(std::mem::take(sum));
+        }
     }
     for c in 0..3 {
         let quadrature: Vec<&Field<Sc, D, Mem>> = stores

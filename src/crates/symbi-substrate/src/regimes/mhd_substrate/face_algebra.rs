@@ -14,8 +14,7 @@ use crate::regimes::substrate_kernels::dispatch_fields_each;
 use symbi_algebra::{Domain, OrderedNumeric};
 use symbi_aot::{Buf, KernelInvocation};
 use symbi_carrier::Scalar;
-use symbi_exec::engine::{field_sum_exact_on_host, resolve_baked};
-use symbi_exec::exact_sum::ExactSum;
+use symbi_exec::engine::resolve_baked;
 use symbi_grid::Field;
 use symbi_grid::ghost::BcType;
 use symbi_ir::KernelId;
@@ -94,39 +93,6 @@ pub(super) fn field_lincomb_over<const D: usize, Mem, Sc>(
         &[],
         &[Sc::from_f64(a), Sc::from_f64(b)],
     );
-}
-
-/// the face inner product over the interior faces (one entry per unique face per orientation on
-/// a periodic domain): the pointwise product into the workspace scratch, every component's
-/// products added into one exact sum, the same for every partition of the faces.
-pub(super) fn face_dot<const D: usize, const DOF: usize, Mem, Sc>(
-    sim: &FieldStore<D, DOF, Mem, Sc>,
-    a: &Face<D, Mem, Sc>,
-    b: &Face<D, Mem, Sc>,
-    product: &Face<D, Mem, Sc>,
-) -> ExactSum
-where
-    Mem: MemorySpace,
-    Sc: Scalar + OrderedNumeric,
-{
-    let interior = &sim.geom.interior;
-    let mut s = ExactSum::new();
-    for d in 0..D {
-        dispatch_fields_each::<Sc, Mem, D>(
-            KernelId::FieldProduct { ndim: D as u8 }.name(),
-            interior,
-            &[&a.b[d], &b.b[d]],
-            &[&product.b[d]],
-            &[],
-            &[],
-        );
-        s.merge(&field_sum_exact_on_host(
-            &product.b[d],
-            interior,
-            "magnetic-slip solve",
-        ));
-    }
-    s
 }
 
 /// dst = a * dst + b * src over the interior faces of every component.

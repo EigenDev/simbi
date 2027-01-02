@@ -109,6 +109,7 @@ fn snapshot<S: ExecutionSpace, Mem: MemorySpace>(
 
 fn assert_close(label: &str, host: &[f64], dev: &[f64]) {
     assert_eq!(host.len(), dev.len(), "{label}: length mismatch");
+    assert!(host.iter().chain(dev).all(|value| value.is_finite()), "{label}: nonfinite entry");
     let scale = host.iter().fold(0.0_f64, |m, x| m.max(x.abs())).max(1.0);
     let worst = host
         .iter()
@@ -140,6 +141,11 @@ fn the_solve_and_commit_on_device_match_the_host() {
         magnetic_slip_commit::<3, 3, DeviceMemory, f64>(&dev, DT, GAMMA);
         let (fh, eh, bh) = snapshot(&host);
         let (fd, ed, bd) = snapshot(&dev);
+        let host_heat = host.immersed.as_ref().unwrap().diagnostics.consolidate()[0].slip_heat_delta;
+        let device_heat = dev.immersed.as_ref().unwrap().diagnostics.consolidate()[0].slip_heat_delta;
+        assert!(host_heat.is_finite() && host_heat > 0.0);
+        assert!(device_heat.is_finite() && device_heat > 0.0);
+        assert!((host_heat - device_heat).abs() <= TOL * host_heat, "{boundary:?}: slip heat {host_heat} vs {device_heat}");
         assert_close(&format!("{boundary:?} bface"), &fh, &fd);
         assert_close(&format!("{boundary:?} energy"), &eh, &ed);
         assert_close(&format!("{boundary:?} bcell"), &bh, &bd);

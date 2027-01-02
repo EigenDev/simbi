@@ -26,9 +26,10 @@ use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::state::Prim;
 use symbi_ib::{Body, BodyCollection, MagneticSpec, SurfaceSpec};
 use symbi_substrate::regimes::mhd_substrate::{
-    CutHalo, SlipHalo, SlipShape, magnetic_slip_commit, magnetic_slip_commit_tiles, magnetic_slip_solve, magnetic_slip_solve_tiles,
+    magnetic_slip_mixed_dot, CutHalo, SlipHalo, SlipShape, magnetic_slip_commit, magnetic_slip_commit_tiles, magnetic_slip_solve, magnetic_slip_solve_tiles,
 };
-use symbi_xpu::{CpuSpace, HostMemory};
+use symbi_exec::engine::device_sync;
+use symbi_xpu::{CpuSpace, DefaultMemory, DefaultSpace, ExecutionSpace, HostMemory, MemorySpace};
 
 type Sim = SimStateGeneric<NewtonianMhd, 2, 3, Cartesian, IdealGas<f64>, CpuSpace, HostMemory, f64>;
 type Store<const D: usize> = FieldStore<D, 3, HostMemory, f64>;
@@ -49,10 +50,18 @@ fn slip_spec() -> MagneticSpec {
 // the grid, or the tile of it whose first cell sits at `offset`, placed as production places a
 // tile: the whole grid's origin and an index offset
 fn build(cells: [usize; 2], offset: [usize; 2], boundaries: Boundaries<2>) -> Sim {
+    build_in::<CpuSpace, HostMemory>(cells, offset, boundaries)
+}
+
+fn build_in<Space: ExecutionSpace, Mem: MemorySpace>(
+    cells: [usize; 2],
+    offset: [usize; 2],
+    boundaries: Boundaries<2>,
+) -> SimStateGeneric<NewtonianMhd, 2, 3, Cartesian, IdealGas<f64>, Space, Mem, f64> {
     let dx = 1.0 / N as f64;
     let k = 2.0 * std::f64::consts::PI;
     let (a0, b0) = (0.3, 0.2);
-    let sim = Sim::build(NewtonianMhd, IdealGas { gamma: GAMMA }, Cartesian)
+    let sim = SimStateGeneric::<NewtonianMhd, 2, 3, Cartesian, IdealGas<f64>, Space, Mem, f64>::build(NewtonianMhd, IdealGas { gamma: GAMMA }, Cartesian)
         .cells(cells)
         .origin([0.0, 0.0])
         .spacing([dx, dx])
@@ -260,7 +269,14 @@ fn a_worker_holding_no_tile_of_the_level_performs_the_same_exchanges_and_sums() 
     let full = Recording { inner: &own, log: Default::default(), sums: Default::default() };
     let receipt = magnetic_slip_solve_tiles(&stores, &shape, DT, GAMMA, 1e-10, 500, &full);
     assert!(receipt.converged && receipt.iterations > 2, "the solve took {} iterations; the gate is weak", receipt.iterations);
+    // the predictor deposits heat in cells. only the commit books one sum per slip body.
+    let norms_and_products = 2 + 2 * receipt.iterations;
+    assert_eq!(full.sums.borrow().len(), norms_and_products, "predictor reduced an unused heat receipt");
+    assert_eq!(shape.bodies.len(), 1);
     magnetic_slip_commit_tiles(&stores, &shape, DT, GAMMA, &full, true);
+    assert_eq!(full.sums.borrow().len(), norms_and_products + shape.bodies.len());
+    let booked = f64::from_bits(heat(&whole.store)[shape.bodies[0]]);
+    assert!(booked.is_finite() && booked > 0.0, "booked heat {booked}");
     let empty = Replay { log: Default::default(), sums: std::cell::RefCell::new(full.sums.borrow().clone().into()) };
     let replayed = magnetic_slip_solve_tiles::<2, 3, HostMemory, f64>(&[], &shape, DT, GAMMA, 1e-10, 500, &empty);
     magnetic_slip_commit_tiles::<2, 3, HostMemory, f64>(&[], &shape, DT, GAMMA, &empty, true);
@@ -271,3 +287,73 @@ fn a_worker_holding_no_tile_of_the_level_performs_the_same_exchanges_and_sums() 
     assert!(log.matches('S').count() >= 2 * receipt.iterations && log.contains('F') && log.contains('C'), "{log}");
 }
 
+
+
+#[test]
+fn the_mixed_dot_rounds_once_across_faces_and_cells_on_the_selected_backend() {
+    let sim = build_in::<DefaultSpace, DefaultMemory>(
+        [N; 2], [0; 2], Boundaries::uniform(BoundaryType::Periodic),
+    );
+    device_sync::<DefaultMemory>();
+    let workspace = sim.fields.mhd.as_ref().unwrap().magnetic_slip.as_ref().unwrap();
+    let axial = workspace.z.as_ref().unwrap();
+    // a rounded first face sum loses the unit term. every halo and closing face carries a sentinel.
+    let large = 2.0_f64.powi(60);
+    for (left, right) in workspace.iterate.b.iter().zip(&workspace.rhs.b)
+        .chain([(&axial.iterate, &axial.rhs)])
+    {
+        for cell in left.domain().iter() {
+            left.set(cell, 1.0);
+            right.set(cell, f64::NAN);
+        }
+        for cell in sim.geom.interior.iter() {
+            right.set(cell, 0.0);
+        }
+    }
+    let mut cells = sim.geom.interior.iter();
+    let first = cells.next().unwrap();
+    let second = cells.next().unwrap();
+    workspace.rhs.b[0].set(first, large);
+    workspace.rhs.b[0].set(second, 1.0);
+    workspace.rhs.b[1].set(first, -large);
+    axial.rhs.set(first, 3.0);
+    let dot = |with_cells: bool| magnetic_slip_mixed_dot(
+        &sim.store, &workspace.iterate, with_cells.then_some(&axial.iterate),
+        &workspace.rhs, with_cells.then_some(&axial.rhs),
+    );
+    assert_eq!(dot(true), 4.0);
+    assert_eq!(dot(false), 1.0);
+}
+
+#[test]
+fn the_selected_backend_restores_a_failed_mixed_solve_and_books_only_the_commit() {
+    let sim = build_in::<DefaultSpace, DefaultMemory>(
+        [N; 2], [0; 2], Boundaries::uniform(BoundaryType::Periodic),
+    );
+    let snapshot = || {
+        device_sync::<DefaultMemory>();
+        let magnetic = sim.fields.mhd.as_ref().unwrap();
+        let mut values = Vec::new();
+        for face in &magnetic.bface.b {
+            values.extend(face.domain().iter().map(|cell| face.at(cell).to_bits()));
+        }
+        for field in [&magnetic.bcell[2], sim.fields.cons.nrg_field().unwrap()] {
+            values.extend(sim.geom.interior.iter().map(|cell| field.at(cell).to_bits()));
+        }
+        values
+    };
+    let heat = || sim.immersed.as_ref().unwrap().diagnostics.consolidate()[0].slip_heat_delta;
+    let before = snapshot();
+    let failed = magnetic_slip_solve(&sim.store, DT, GAMMA, 1e-10, 1);
+    assert!(!failed.converged && failed.iterations == 1);
+    assert!(snapshot() == before, "failed solve changed faces, axial field or energy");
+    assert_eq!(heat(), 0.0);
+    let solved = magnetic_slip_solve(&sim.store, DT, GAMMA, 1e-10, 500);
+    assert!(solved.converged && solved.iterations > 1);
+    assert!(snapshot() == before, "candidate published before commit");
+    assert_eq!(heat(), 0.0);
+    magnetic_slip_commit(&sim.store, DT, GAMMA);
+    assert!(snapshot() != before, "commit left the input unchanged");
+    let booked = heat();
+    assert!(booked.is_finite() && booked > 0.0, "booked heat {booked}");
+}

@@ -309,9 +309,8 @@ pub fn field_reduces<Sc: Scalar + OrderedNumeric, Mem: MemoryStorage, const D: u
     items.iter().map(|(field, domain)| field_reduce(*field, domain, op)).collect()
 }
 
-/// the exact sum of a field held on host memory, for an operator whose device form awaits its
-/// gates (the magnetic-slip solve): on device memory it stops with `operator` named, the
-/// behavior the operator had before the exact device sum existed
+/// require host storage for a host-only operator's exact sum. the operator
+/// name identifies the caller when a device field reaches this boundary.
 pub fn field_sum_exact_on_host<Sc: Scalar + OrderedNumeric, Mem: MemoryStorage, const D: usize>(
     field: &symbi_grid::Field<Sc, D, Mem>,
     domain: &symbi_algebra::Domain<D>,
