@@ -181,7 +181,8 @@ pub fn {name}<S: Scalar + OrderedNumeric + Send + Sync>(
 One function serves `f32` and `f64`. Index arithmetic is `i32` with one conversion at the slice.
 Constants render as `S::from_f64(...)`. Two variants are written: a parallel one that tiles the
 domain internally over rayon, and a `_serial` one, a plain nested loop that the cache-blocked cover
-executor calls per block. Loads are bounds-checked unless the build sets `SYMBI_UNCHECKED_LOADS=1`.
+executor calls per block. Both use bounds-checked field access. A tile writes only its own cells.
+An in-place stencil can read its own cell or a donor outside the full launch's write window.
 
 ### CUDA and HIP
 

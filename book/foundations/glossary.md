@@ -217,8 +217,9 @@ with `simbi/` (the Python package) or `book/`.
   of position.
 
 **well-balanced, `wb_reconstruction`**
-: Reconstruction of each cell's departure from its local hydrostatic equilibrium, so a static
-  stratified atmosphere holds to machine precision.
+: Reconstruction of each cell's departure from its local hydrostatic equilibrium. The pressure
+  force balances gravity in discrete equilibrium. Holding a stationary density jump also
+  requires a contact-resolving flux such as HLLC.
 
 **dual energy**
 : Replacing the thermal energy from total energy minus kinetic energy with a value derived from

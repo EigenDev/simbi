@@ -82,19 +82,19 @@ uv sync --locked --no-install-project
         --lib hardware_ -- --nocapture --test-threads=1
 )
 .venv/bin/python dev.py install --cuda --with-cpu --jobs 2
-.venv/bin/python - "$(git rev-parse HEAD)" <<'CHECK'
-import sys
-from simbi.libs import cpu_ext, gpu_ext
-
-for backend in (cpu_ext, gpu_ext):
-    print(backend.__file__, backend.BUILD_SOURCE_ID, backend.BUILD_GIT_DIRTY)
-    assert backend.BUILD_SOURCE_ID == sys.argv[1] and not backend.BUILD_GIT_DIRTY
-CHECK
-export SIMBI_PARITY_BACKEND=gpu SIMBI_F32_DEVICE=1 SIMBI_PARITY_EXPERIMENTAL=1
-export SIMBI_PARITY_PLACEMENT=local SIMBI_PARITY_SRUN=0 SIMBI_PARITY_NODES=1
-.venv/bin/python -m pytest -q -rs -m simulation \
-    simbi/simulation/tests/test_coupled_rk3.py \
-    simbi/simulation/tests/test_coupled_launch.py
+.venv/bin/python -m scripts.verify_gpu --out "workspace/cuda-workers-$(git rev-parse HEAD)" --workers
 ```
 
-Check that `hardware_single`, `hardware_double`, and `hardware_subcycled_workers` all ran. The Python suite includes both successful advances and expected refusals. Confirm the local workers used distinct GPUs. A multi-node run requires its own [scheduler check](book/parallel.md#scheduler-execution-across-hosts).
+Check that `hardware_single`, `hardware_double`, and `hardware_subcycled_workers` all ran.
+The Python runner checks both installed extensions against HEAD, runs the resident and
+worker tests, and writes `gpu.json` after checking the receipts. The worker tests check
+distinct device assignments. Every invocation gets a fresh log directory.
+
+On a single GPU, run the Python resident checks after the same dual installation.
+
+```bash
+.venv/bin/python -m scripts.verify_gpu --out "workspace/cuda-resident-$(git rev-parse HEAD)"
+```
+
+These runs cover local coupled RK3 in both precisions, including refinement and restart.
+A multi-node run requires its own [scheduler check](book/parallel.md#scheduler-execution-across-hosts).

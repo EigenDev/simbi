@@ -35,10 +35,13 @@
 With `wb_reconstruction=True`, the scheme reconstructs each cell's departure from its local
 hydrostatic equilibrium ([Käppeli & Mishra 2016](https://doi.org/10.1051/0004-6361/201527815)),
 including equilibria with arbitrary entropy stratification,
-and writes the gravity source as an equilibrium-pressure difference at the cell faces. A sealed
-stratified column then holds its discrete equilibrium to machine precision (velocity residual
-around 1e-15 and entropy deficit around 1e-16). The same representation is used for reconstruction,
-source terms, reflecting-wall ghosts, first-order flux correction, and coarse-fine transfer.
+and writes the gravity source as an equilibrium-pressure difference at the cell faces.
+
+Use `HLLC` to hold a stratified column initialized in this discrete equilibrium. It resolves
+the stationary contact between equal-pressure states of different densities. `HLLE` can move
+mass across that face even when the pressure force balances gravity. In a sealed column this
+redistributes mass and can lower the local entropy. First-order flux correction uses balanced
+`HLLE` on the faces it recomputes, including in an `HLLC` or `HLLC_PLUS` run.
 
 This is available for Newtonian gamma-law hydrodynamics on Cartesian, cylindrical, and spherical
 grids with `HLLE`, `HLLC`, or `HLLC_PLUS`. It requires an immersed gravitating body. On curvilinear

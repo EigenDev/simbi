@@ -27,6 +27,7 @@ Development wheels report `0.10.0.dev0`.
 
 ### Verification
 
+- [Local GPU verification](CAPABILITIES.md#checking-coupled-rk3-on-cuda) checks the coupled predictor and restart in both precisions. Add `--workers` on a host with two GPUs to check a change of partition on restart.
 - [CPU acceptance](CAPABILITIES.md#checking-a-cpu-candidate) runs from a public checkout. The project integrations and archived checkpoint check have separate switches.
 - [Release checks](RELEASING.md) compare the source archive and CPU wheel to the checkout, install the wheel in a clean environment, and run a relativistic shock tube through the installed CLI.
 
@@ -35,3 +36,11 @@ Development wheels report `0.10.0.dev0`.
 Check `poynting_energy_flux` and `coupled_rk3` in an RMHD checkpoint before resuming. Missing flags read as false. SIMBI refuses a change of either method. Coupled restarts also require the [predictor residuals](book/foundations/checkpoint-format.md#coupled-predictor-state) on every saved level.
 
 Rebuild the native extension for the checkout and Python interpreter you run. Verify the selected backend on the target machine. The [CUDA checks](CAPABILITIES.md#checking-coupled-rk3-on-cuda) exercise the runtime compiler, device execution, and worker launches.
+
+#### Rust API changes
+
+- Read a field's layout with `field.domain()`. Views borrow their field. Bind a writable view with `let mut view = field.view_mut()`. Shallow clones share storage. The caller must keep writes disjoint and exclude reads of a cell during its update.
+- Zeroed fields require `symbi_algebra::FieldElement`, and the checkpoint writer accepts `f32` and `f64`.
+- Construct CPU outputs with `CpuFieldMut::from_layout`. In-place kernels may read their own cell and donors outside the write window. Use `push_ptrs_to` to pack gas fields into kernel arguments.
+- Custom storage backends must uphold the safety contracts of `MemoryStorage` and `MemorySpace`. Releasing raw allocations and copying between raw peer addresses require an unsafe block.
+- Remove `debug-emit-knobs` from Cargo features. The CPU generator always checks array bounds and emits both parallel and serial kernels.

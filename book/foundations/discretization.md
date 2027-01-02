@@ -136,14 +136,23 @@ $$p_{\rm eq}(x) = p_i - \int_{x_i}^{x}\rho\,d\phi,$$
 
 with the density piecewise constant. The departures $p_k - p_{\rm eq}(x_k)$ are reconstructed by the
 ordinary PLM or PPM operator, and $p_{\rm eq}$ at the face is added back. With a uniform potential the
-result is bit-identical to plain reconstruction. A sealed stratified column then holds its discrete
-equilibrium to machine precision.
+result is bit-identical to plain reconstruction.
+
+At rest the two reconstructed face pressures agree in discrete equilibrium. The densities can
+still differ. HLLC resolves this stationary contact with zero mass flux. For wave speeds
+$s_L < 0 < s_R$, HLLE gives a mass flux of
+
+$$F_\rho = \frac{s_L s_R}{s_R-s_L}(\rho_R-\rho_L).$$
+
+The flux points from high to low density. Even with reflecting walls and conserved total mass,
+a cell that gains density at fixed pressure has a smaller $p/\rho^\gamma$. The same diffusion
+can occur on faces recomputed with balanced HLLE during first-order correction.
 
 The reconstruction fades back to the plain one where the equilibrium is not meaningful. The weight
 is 1 while $\rho\,\Delta\phi/p \le 1$ across the stencil and falls to 0 at 2, so a near-vacuum column
 uses plain reconstruction. Near a body surface the weight also hands over smoothly. The same
 segment sums define the gravity source, the reflecting-wall ghosts, the first-order correction, and
-the coarse-fine transfer, so all of them preserve the same discrete equilibrium.
+the coarse-fine transfer.
 
 ## Riemann solvers
 
