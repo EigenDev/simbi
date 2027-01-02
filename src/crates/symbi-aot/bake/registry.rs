@@ -41,22 +41,6 @@ fn write_kernel(out_dir: &str, file: &str, desc: &symbi_ir::emit::KernelDescript
 // the CPU file name derives from kernel_name (`{kernel_name}_generated.rs`), which
 // is unique per (regime, ndim, dir), so the same regime can be instantiated at
 // multiple ndims without colliding on a fixed filename (D-generic ports).
-// serial-twin generation is on by default (the universal cover executor's per-block
-// kernel). opt out with SYMBI_GEN_SERIAL=0/off/false/no for a ~1.5x-leaner build.
-fn serial_twins_enabled() -> bool {
-    // debug-emit-knobs gates the SYMBI_GEN_SERIAL read (build scripts read CARGO_FEATURE_* env vars; cfg! ignores feature flags inside a build script); feature off (default) = canonical env-unset shape (true, serial twins on).
-    if std::env::var_os("CARGO_FEATURE_DEBUG_EMIT_KNOBS").is_none() {
-        return true;
-    }
-    match std::env::var("SYMBI_GEN_SERIAL") {
-        Ok(s) => !matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        ),
-        Err(_) => true,
-    }
-}
-
 // the artifact-producing emit: CPU source + the serialized neutral IR blob.
 // `output_support` is the GvKernel's declared output support,
 // stamped onto the Prepared after prepare — no renderer reads it, so
@@ -91,34 +75,28 @@ pub(super) fn write_both_with_support(
         .unwrap()
         .push((cpu_file, inputs.kernel_name.to_string()));
 
-    // emit a `{name}_serial` twin (no internal rayon) so the cover executor can
-    // dispatch a disjoint block cover in one fork-join — the universal scheduling
-    // path. on by default (the +13% auto-block win is the standard behavior); opt
-    // out with SYMBI_GEN_SERIAL=0/off/false for a leaner/faster build (the executor
-    // then falls back to the parallel kernel — same results, no auto-blocking).
-    if serial_twins_enabled() {
-        let serial_name = format!("{}_serial", inputs.kernel_name);
-        let serial_inputs = KernelEmitInputs {
-            kernel_name: &serial_name,
-            ndim: inputs.ndim,
-            target: inputs.target.clone(),
-            // the serial twin is the same kernel, parallel-stripped — same buffer topology.
-            coalesce_layout: inputs.coalesce_layout,
-            field_inputs: inputs.field_inputs,
-            scalar_params: inputs.scalar_params,
-            field_writes: inputs.field_writes,
-            coord_components: inputs.coord_components,
-            device_preamble: inputs.device_preamble,
-            tile_spec: inputs.tile_spec,
-        };
-        let serial_file = format!("{serial_name}_generated.rs");
-        write_kernel(
-            out_dir,
-            &serial_file,
-            &emit_kernel_cpu_serial(graph, &serial_inputs),
-        );
-        REGISTRY.lock().unwrap().push((serial_file, serial_name));
-    }
+    // a serial twin runs each block of a disjoint cover on the calling thread.
+    let serial_name = format!("{}_serial", inputs.kernel_name);
+    let serial_inputs = KernelEmitInputs {
+        kernel_name: &serial_name,
+        ndim: inputs.ndim,
+        target: inputs.target.clone(),
+        // the serial twin is the same kernel, parallel-stripped — same buffer topology.
+        coalesce_layout: inputs.coalesce_layout,
+        field_inputs: inputs.field_inputs,
+        scalar_params: inputs.scalar_params,
+        field_writes: inputs.field_writes,
+        coord_components: inputs.coord_components,
+        device_preamble: inputs.device_preamble,
+        tile_spec: inputs.tile_spec,
+    };
+    let serial_file = format!("{serial_name}_generated.rs");
+    write_kernel(
+        out_dir,
+        &serial_file,
+        &emit_kernel_cpu_serial(graph, &serial_inputs),
+    );
+    REGISTRY.lock().unwrap().push((serial_file, serial_name));
 }
 
 // the serial and parallel CPU entry points share one prepared graph.

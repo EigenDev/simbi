@@ -372,15 +372,6 @@ fn main() {
     println!("cargo:rerun-if-changed=bake");
     // GPU smem tiling opt-in. same A/B-honesty reason.
     println!("cargo:rerun-if-env-changed=SYMBI_GPU_SMEM");
-    // part-1 loop-lowering: bounds-check-free field access (the ~8x spike win).
-    println!("cargo:rerun-if-env-changed=SYMBI_UNCHECKED_LOADS");
-    // debug-emit-knobs gates the three a/b env knobs; only track them for rebuild when the feature is on. off (default) = the build reads none of these envs, so no need to invalidate on change.
-    if std::env::var_os("CARGO_FEATURE_DEBUG_EMIT_KNOBS").is_some() {
-        println!("cargo:rerun-if-env-changed=SYMBI_TILE_CPU");
-        println!("cargo:rerun-if-env-changed=SYMBI_VEC_LOOP");
-        println!("cargo:rerun-if-env-changed=SYMBI_GEN_SERIAL");
-        println!("cargo:rerun-if-env-changed=SYMBI_MASK_FORM");
-    }
     for dep_src in [
         "../symbi-ir/src",
         "../symbi-discretize/src",

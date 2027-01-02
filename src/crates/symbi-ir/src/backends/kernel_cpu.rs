@@ -4,7 +4,7 @@
 // emit scalarized stencils as generic Rust functions for the CPU bake.
 // the renderer borrows inputs as `CpuField<S>` and outputs as `CpuFieldMut<S>`.
 // each view supplies its origin and strides. an in-place field uses
-// one mutable view, with the cell's reads evaluated before the store.
+// a cell view with a checked write window shared across disjoint tiles.
 // the scalar type selects the field precision at instantiation.
 //
 // indices are integers. coord index params are `I32` in the IR, so coord and
@@ -21,69 +21,9 @@
 //   let kernel = emit_kernel_cpu(&graph, &inputs);
 // =============================================================================
 
-/// the default CPU cache-tile edge. the emitter parallelizes over `N^ndim` cache
-/// blocks with serial nested loops inside each block, keeping a block's stencil
-/// neighborhood + multi-field working set resident. measured ~1.4-2.1x full-step
-/// over the flat emit, growing with grid size, and grid-size-independent
-/// throughput. 8 and 16 both measured ~optimal; 8 is the
-/// conservative default (fits closer to L1/L2).
+/// cells per tile along each tiled axis. a line is split into chunks.
+/// in higher dimensions each tile spans full rows along the contiguous axis.
 const CPU_TILE: usize = 8;
-
-/// cache-tile edge length for the CPU emit. default = `CPU_TILE` (tiled).
-/// `SYMBI_TILE_CPU=0` forces the flat parallel-over-all-cells emit (debug / A/B);
-/// `SYMBI_TILE_CPU=N` overrides the tile edge. read at emit time and tracked by
-/// `symbi-aot/build.rs` (`rerun-if-env-changed`), so toggling regenerates kernels.
-fn cpu_tile_size() -> usize {
-    // debug-emit-knobs gates the SYMBI_TILE_CPU a/b knob; feature off (default) = canonical env-unset shape (CPU_TILE, tiled).
-    #[cfg(feature = "debug-emit-knobs")]
-    {
-        match std::env::var("SYMBI_TILE_CPU")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-        {
-            Some(0) | Some(1) => 0, // explicit flat override
-            Some(t) => t,           // explicit tile edge
-            None => CPU_TILE,       // default: tiled
-        }
-    }
-    #[cfg(not(feature = "debug-emit-knobs"))]
-    {
-        CPU_TILE
-    }
-}
-
-/// SYMBI_UNCHECKED_LOADS=1: emit field loads/stores through `get_unchecked`; the
-/// default spelling is the bounds-checked `data[idx]`. the per-cell index is computed
-/// from the cell coord + strides + stencil offset, always within the buffer's allocated
-/// domain (the kernel's correctness contract, validated by the carrier oracle), so the
-/// bounds check is dead weight — and an opaque-index check defeats vectorization. read at
-/// emit time (build.rs tracks the env); default off (safe checked indexing).
-/// dropping the checks is worth ~8x on the scalar loop, and puts the whole memory-safety
-/// burden on the index contract.
-fn unchecked_loads() -> bool {
-    // vec mode needs the bounds-check branches gone to vectorize, so it implies unchecked.
-    std::env::var("SYMBI_UNCHECKED_LOADS")
-        .map(|v| v == "1")
-        .unwrap_or(false)
-        || vec_loop()
-}
-
-/// with the debug emission knobs, `SYMBI_VEC_LOOP=1` parallelizes rows
-/// and iterates along the unit-stride `CONTIGUOUS_AXIS` (axis 0).
-/// the flat and tiled loops handle 1D and incompatible layouts.
-fn vec_loop() -> bool {
-    // debug-emit-knobs gates the SYMBI_VEC_LOOP a/b knob; feature off (default) = canonical env-unset shape (false).
-    #[cfg(feature = "debug-emit-knobs")]
-    {
-        std::env::var("SYMBI_VEC_LOOP")
-            .map(|v| v == "1")
-            .unwrap_or(false)
-    }
-    #[cfg(not(feature = "debug-emit-knobs"))]
-    {
-        false
-    }
-}
 
 mod index;
 use index::{rust_flat_index, render_index_expr};
@@ -123,7 +63,7 @@ pub fn emit_kernel_cpu(graph: &Graph, inputs: &KernelEmitInputs) -> KernelDescri
 
 /// serial variant of `emit_kernel_cpu`: the `__raw` body is a plain nested loop on
 /// the caller's thread. build.rs generates a `{name}_serial`
-/// alongside the parallel kernel (gated by `SYMBI_GEN_SERIAL`); the cover executor
+/// alongside the parallel kernel; the cover executor
 /// fans a disjoint block cover out over rayon and calls this once per block — one
 /// fork-join total. soundness = the cover is a partition (disjoint writes).
 pub fn emit_kernel_cpu_serial(graph: &Graph, inputs: &KernelEmitInputs) -> KernelDescriptor {

@@ -59,8 +59,6 @@ recovery-fusion = []
 snapshot-fusion = []
 recovery-fusion-bench = ["recovery-fusion"]
 fusion-bench = ["recovery-fusion-bench"]
-# debug-emit-knobs: forwards to symbi-ir; also gates the SYMBI_GEN_SERIAL read in build.rs. off by default = canonical env-unset shape.
-debug-emit-knobs = ["symbi-ir/debug-emit-knobs"]
 
 # cpu kernel throughput bench. custom main(), so harness = false.
 [[bench]]

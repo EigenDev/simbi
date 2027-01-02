@@ -43,6 +43,8 @@ fn passthrough_1d_emits_rust_fn_with_integer_indices() {
             tile_spec: None,
         },
     );
+    assert!(!desc.source.contains("from_raw_parts_mut"), "a tile borrows the entire output");
+    assert!(!desc.source.contains("get_unchecked"), "a field access bypassed the slice bounds");
     assert_eq!(desc.field_bindings.len(), 2);
     assert!(!desc.field_bindings[0].is_output);
     assert!(desc.field_bindings[1].is_output);
@@ -84,7 +86,7 @@ fn passthrough_1d_emits_rust_fn_with_integer_indices() {
     );
     assert!(
         desc.source
-            .contains("field1.data[(__idx_cell_buf1 + ((ii) - ii)) as usize] = cons_den;")
+            .contains("field1.store((__idx_cell_buf1 + ((ii) - ii)) as usize, cons_den);")
     );
     // indices stay in integer space.
     assert!(
@@ -133,7 +135,7 @@ fn arithmetic_1d_renders_the_generic_body_expression() {
     // the f64-built ConstValue(2.0) renders scalar-parametric via Scalar::from_f64.
     assert!(
         desc.source
-            .contains("] = ((cons_den * S::from_f64(2.0)) + cons_nrg);"),
+            .contains("field2.store((__idx_cell_buf2 + ((ii) - ii)) as usize, ((cons_den * S::from_f64(2.0)) + cons_nrg));"),
         "src:\n{}",
         desc.source,
     );
@@ -189,7 +191,7 @@ fn cpu_kernels_are_generic_over_the_scalar() {
     );
     assert!(
         desc.source
-            .contains("] = ((cons_den * S::from_f64(2.0)) + cons_nrg);"),
+            .contains("field2.store((__idx_cell_buf2 + ((ii) - ii)) as usize, ((cons_den * S::from_f64(2.0)) + cons_nrg));"),
         "src:\n{}",
         desc.source
     );
@@ -221,7 +223,7 @@ fn cpu_kernels_are_generic_over_the_scalar() {
 }
 
 #[test]
-fn in_place_buffer_is_a_single_mut_slice() {
+fn in_place_buffer_reads_and_writes_one_checked_cell() {
     let mut g = Graph::new();
     let rho = scalar_param(&mut g, "rho");
     let desc = emit_kernel_cpu(
@@ -246,7 +248,10 @@ fn in_place_buffer_is_a_single_mut_slice() {
     );
     assert!(desc.field_bindings[0].is_output);
     assert!(
-        desc.source.contains("buf0: &mut [S]"),
+        desc.source.contains("field0: &mut CpuFieldMut<S>")
+            && desc.source.contains("let rho: S = field0.read((__idx_cell_buf0 + ((ii) - ii)) as usize);")
+            && desc.source.contains("field0.store((__idx_cell_buf0 + ((ii) - ii)) as usize, rho);")
+            && !desc.source.contains("from_raw_parts_mut"),
         "src:\n{}",
         desc.source
     );

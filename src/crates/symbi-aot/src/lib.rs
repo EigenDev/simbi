@@ -17,22 +17,9 @@
 // has no runtime dependency on the substrate (only the build does).
 // =============================================================================
 
-// the CPU field descriptor the generated kernels take. carries the buffer
-// pointer plus its precomputed axis-0-fastest strides, so a kernel's per-cell index
-// arithmetic reads `lo` / `strides` off a single descriptor and indexes `data`
-// directly. the strides are computed once at construction (host-side, per kernel
-// launch) from `symbi_algebra::strides_from_extent`, the single definition of the
-// stride formula.
-//
-// `lo` and `strides` are fixed `[i32; 4]` (no slice indirection, no bounds
-// checks) — supports rank <= 4 (more than the project's 3D ceiling). the unused
-// tail holds `0` and stays unread.
-//
-// `extent` is intentionally absent: no emitted kernel reads it (the strides
-// already encode the only layout fact the index math needs). carrying it
-// would waste 16 bytes per buffer x ~20 buffers = ~320 bytes of stack per
-// kernel call for a field nobody reads.
-//
+mod output;
+pub use output::CpuFieldMut;
+
 // the name-keyed host/test invocation built on the registry + manifest — the
 // sanctioned way to call an emitted kernel from host code (binds by field name,
 // fails loud + named on drift). see named_call.rs.
@@ -48,12 +35,6 @@ pub use named_call::NamedKernel;
 #[derive(Clone, Copy)]
 pub struct CpuField<'a, T = f64> {
     pub data: &'a [T],
-    pub lo: [i32; 4],
-    pub strides: [i32; 4],
-}
-
-pub struct CpuFieldMut<'a, T = f64> {
-    pub data: &'a mut [T],
     pub lo: [i32; 4],
     pub strides: [i32; 4],
 }
@@ -118,14 +99,10 @@ impl<'a, T> CpuField<'a, T> {
     }
 }
 
-impl<'a, T> CpuFieldMut<'a, T> {
+impl<T: Copy> CpuField<'_, T> {
     #[inline]
-    pub fn from_layout(data: &'a mut [T], lo: &[i32], extent: &[u32]) -> Self {
-        Self {
-            data,
-            lo: copy_lo(lo),
-            strides: compute_strides(extent),
-        }
+    fn gather(&self, index: usize, _center: usize) -> T {
+        self.data[index]
     }
 }
 

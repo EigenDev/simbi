@@ -637,7 +637,7 @@ mod manifest_binding_tests {
         );
         let dom = line();
         let (a, b) = (field(&dom), field(&dom));
-        let expect_alias_panic = |inputs: &[&HostField], outputs: &[&HostField]| {
+        let expect_alias_panic = |inputs: &[&HostField], outputs: &[&HostField], reason: &str| {
             let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 dispatch_fields_cover::<f64, HostMemory, 1>(
                     NAME,
@@ -653,12 +653,12 @@ mod manifest_binding_tests {
             .expect("the cover path must reject an aliased output");
             let msg = panic_message(err);
             assert!(
-                msg.contains("dispatch_fields_cover('iso_snapshot_1d'): an output aliases"),
+                msg.starts_with(&format!("disjoint_host_buffers('iso_snapshot_1d'): {reason}")),
                 "got: {msg}"
             );
         };
-        expect_alias_panic(&[&a, &b], &[&a, &b]);
-        expect_alias_panic(&[], &[&a, &a]);
+        expect_alias_panic(&[&a, &b], &[&a, &b], "a binding is both an input and an output");
+        expect_alias_panic(&[], &[&a, &a], "two OUTPUT bindings resolve to the same allocation");
     }
 }
 

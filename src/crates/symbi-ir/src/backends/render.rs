@@ -74,10 +74,7 @@ pub trait KernelRenderer {
     /// branch-free `cmp_*` / `S::select` spelling ahead of emission (see
     /// `passes::mask_form`) — a straight-line body LLVM's slp vectorizer can
     /// fuse. the serialized `Prepared` artifact is untouched (the rewrite runs
-    /// on the render-time copy). default = `false`; the Rust CPU renderer
-    /// exposes it behind the SYMBI_MASK_FORM a/b knob — `select` computes both
-    /// arms, which measured slower than the branch-predicted bool/if form on
-    /// the flux body.
+    /// on the render-time copy). the Rust renderer enables the cost-gated pass.
     fn mask_form(&self) -> bool {
         false
     }
@@ -612,11 +609,14 @@ fn render_source<R: KernelRenderer>(
     // all backends — `r.index_lang()` picks the syntax (Rust vs CUDA vs ...).
     let lang = r.index_lang();
     for b in 0..n_buffers {
+        // CPU stores use the same strides as their checked write window.
+        let own_layout = matches!(lang, crate::emit::IndexLang::Rust)
+            && p.bindings.iter().any(|binding| binding.buffer_index == b && binding.is_output);
         out.push_str(&crate::emit::emit_cell_index_base(
             lang,
             p.ndim,
             b,
-            p.coalesce_layout,
+            p.coalesce_layout && !own_layout,
         ));
         out.push('\n');
     }

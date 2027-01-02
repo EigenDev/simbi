@@ -240,8 +240,12 @@ where
     if len == 0 {
         BufHandle::Host(&[])
     } else if Mem::IS_HOST_RESIDENT {
+        // safety: the field owns len initialized host elements. the caller excludes writes through
+        // the input lifetime.
         BufHandle::Host(unsafe { std::slice::from_raw_parts(f.as_ptr(), len) })
     } else {
+        // safety: the field keeps this device address valid for len elements through the read-only
+        // launch.
         BufHandle::Device(unsafe { symbi_aot::DeviceBuf::from_raw(f.as_ptr(), len) })
     }
 }
@@ -261,28 +265,19 @@ where
     if len == 0 {
         BufHandle::HostMut(&mut [])
     } else if Mem::IS_HOST_RESIDENT {
+        // safety: the field spans len initialized host elements and the caller grants exclusive
+        // access for the binding lifetime.
         BufHandle::HostMut(unsafe { std::slice::from_raw_parts_mut(f.as_mut_ptr(), len) })
     } else {
+        // safety: the caller reserves the live device allocation for this output until device work
+        // completes.
         BufHandle::DeviceMut(unsafe { symbi_aot::DeviceBufMut::from_raw(f.as_mut_ptr(), len) })
     }
 }
 
-/// the executor inversion (cpu). dispatch `name` over a disjoint cover of the exec
-/// window in a single rayon fork-join: the parallelism moves from inside the kernel
-/// (which runs serially per block) into the executor, which fans the cover out. this
-/// is what makes a block decomposition pay off — N blocks share a single launch.
-///
-/// soundness rests entirely on `cover` being a partition of the exec window (the
-/// proven `BlockGrid` / `guillotine_difference` law): the blocks write disjoint
-/// output cells, so the per-task raw-`&mut` reconstruction (the same pattern the
-/// parallel kernel uses internally, lifted to block granularity) touches only its
-/// own cells on every live write. inputs are read-only and shared. the axiom is
-/// load-bearing here.
-///
-/// returns `true` only when the `{name}_serial` twin exists (`SYMBI_GEN_SERIAL` on)
-/// and the memory space is host-resident — the executor is a host scheduler; the gpu
-/// owns its own parallelism. otherwise the caller falls back to its own whole-window
-/// dispatch.
+/// bind each allocation once and fan out a disjoint cover on the host.
+/// each block uses the serial kernel. the full write window separates
+/// read-only stencil donors from cells owned by another block.
 #[must_use]
 pub fn dispatch_fields_cover<Sc: Scalar + OrderedNumeric, Mem: MemoryStorage, const D: usize>(
     name: &str,
@@ -306,102 +301,33 @@ pub fn dispatch_fields_cover<Sc: Scalar + OrderedNumeric, Mem: MemoryStorage, co
     let Some(serial) = symbi_aot::cpu_kernel_by_name::<Sc>(&serial_name) else {
         return false;
     };
-    // safety keystone (hard, release-active). this executor slices each whole buffer
-    // into per-block `&mut` via `from_raw_parts_mut`, trusting that every output is a
-    // distinct allocation from every other binding: inter-block disjointness is the
-    // proven partition law, but inter-field disjointness is the caller's contract. a
-    // duplicate output (or an output bound as an input) would alias live `&mut`s
-    // across every block -> ub that silently garbles physics on release. duplicate
-    // inputs are sound (shared `&[T]` reads alias nothing) and intentional — the
-    // prolong binds the same coarse buffer as src_old/src_new. the whole-window paths
-    // assert this in debug; the cover path is the production CPU parallelism, so it
-    // asserts in every build.
-    assert!(
-        {
-            let mut out_ptrs = std::collections::HashSet::new();
-            let in_ptrs: std::collections::HashSet<usize> =
-                inputs.iter().map(|f| f.as_ptr() as usize).collect();
-            outputs.iter().all(|f| {
-                let p = f.as_ptr() as usize;
-                out_ptrs.insert(p) && !in_ptrs.contains(&p)
-            })
-        },
-        "dispatch_fields_cover('{name}'): an output aliases another output or an input \
-         — the per-block &mut reconstruction would alias and be UB. either the kernel's \
-         IR manifest has a duplicate output path, or the caller bound an output twice."
-    );
-    // per-field allocation layouts — coarse inputs and fine outputs may live in
-    // different allocated domains (the prolong case), so each buffer carries its
-    // own (lo, extent, vol). the block restricts only the exec window. computed
-    // once; stack-resident up to 16 buffers.
-    let layouts: smallvec::SmallVec<[([i32; D], [u32; D], usize); 16]> = inputs
+    let layouts: smallvec::SmallVec<[_; 16]> = inputs
         .iter()
-        .chain(outputs.iter())
-        .map(|f| alloc_layout(f.domain()))
+        .chain(outputs)
+        .map(|field| alloc_layout(field.domain()))
         .collect();
-    let n_in = inputs.len();
-
-    // raw buffer pointers, shared across the rayon tasks. inputs are read-only;
-    // outputs are written to disjoint cells per block (the partition law), so the
-    // newtype's Send/Sync is sound for this access pattern.
-    struct CoverPtrs<T>(Vec<*const T>, Vec<*mut T>);
-    unsafe impl<T> Send for CoverPtrs<T> {}
-    unsafe impl<T> Sync for CoverPtrs<T> {}
-    impl<T> CoverPtrs<T> {
-        // accessed through methods so the closure captures the whole (Send+Sync)
-        // wrapper; Rust 2021 disjoint capture would otherwise grab the inner
-        // `*const T`/`*mut T` Vecs directly, bypassing the wrapper's manual Send/Sync
-        // impls that raw-pointer collections need.
-        fn ins(&self) -> &[*const T] {
-            &self.0
-        }
-        fn outs(&self) -> &[*mut T] {
-            &self.1
-        }
-    }
-    let ptrs = CoverPtrs(
-        inputs.iter().map(|f| f.as_ptr()).collect::<Vec<_>>(),
-        outputs.iter().map(|f| f.as_mut_ptr()).collect::<Vec<_>>(),
-    );
-
-    // lazy cover: iterate block indices and derive each window by arithmetic
-    // (`BlockGrid::window`), so the cover exists purely as index math. an 8-edge
-    // tile makes 32k blocks of a 256^3 grid; materializing them per dispatch was
-    // the large-grid crumble. one fork-join over all blocks.
-    let bg = BlockGrid::new(exec.clone(), block);
-    (0..bg.len()).into_par_iter().for_each(|bi| {
-        let (lo, size) = bg.window(bi);
-        let grid: [u32; D] = std::array::from_fn(|a| size[a] as u32);
-        let dlo: [i32; D] = std::array::from_fn(|a| lo[a] as i32);
-        let mut buffers: Vec<Buf<Sc>> = Vec::with_capacity(layouts.len());
-        for (i, &p) in ptrs.ins().iter().enumerate() {
-            let (l, ext, vol) = &layouts[i];
-            // safety: `p` spans the whole allocated field (`vol`); the block only
-            // restricts the output window — stencil reads stay in-bounds.
-            buffers.push(Buf {
-                handle: BufHandle::Host(unsafe { std::slice::from_raw_parts(p, *vol) }),
-                lo: l,
-                extent: ext,
-            });
-        }
-        for (j, &p) in ptrs.outs().iter().enumerate() {
-            let (l, ext, vol) = &layouts[n_in + j];
-            // safety: blocks partition the exec window (proven) -> this block's
-            // written cells are disjoint from every other task's.
-            buffers.push(Buf {
-                handle: BufHandle::HostMut(unsafe { std::slice::from_raw_parts_mut(p, *vol) }),
-                lo: l,
-                extent: ext,
-            });
-        }
-        let inv = KernelInvocation {
-            buffers,
-            grid: &grid,
-            dom_lo: &dlo,
-            ints,
-            scalars,
-        };
-        inv.run_cpu(serial);
+    let (grid, origin) = exec_layout(exec);
+    let invocation = KernelInvocation {
+        buffers: disjoint_host_buffers(name, inputs, outputs, &layouts),
+        grid: &grid,
+        dom_lo: &origin,
+        ints,
+        scalars,
+    };
+    let cover = BlockGrid::new(exec.clone(), block);
+    invocation.run_cpu(|reads, writes, grid, origin, ints, scalars| {
+        (0..cover.len()).into_par_iter().for_each(|ii| {
+            let (lo, size) = cover.window(ii);
+            let size = size.map(|width| u32::try_from(width).expect("CPU block size"));
+            let lo = lo.map(|start| i32::try_from(start).expect("CPU block origin"));
+            let mut fields: smallvec::SmallVec<[_; 16]> = writes.iter().map(|output| {
+                // safety: BlockGrid partitions the launch into disjoint windows.
+                // each worker calls the serial kernel only on its own block.
+                // every donor check sees the same full launch until rayon joins.
+                unsafe { output.for_block(origin, grid) }
+            }).collect();
+            serial(reads, &mut fields, &size, &lo, ints, scalars);
+        });
     });
     true
 }
