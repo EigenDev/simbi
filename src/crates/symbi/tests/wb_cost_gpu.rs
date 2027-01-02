@@ -1,21 +1,15 @@
 // =============================================================================
 // wb_cost_gpu.rs
 //
-// measurement instrument, not a gate: the device wall-clock cost of the balanced
-// (hydrostatic-departure) reconstruction relative to plain, on the same sealed
-// plummer column the cpu probe times (sealed_column_balanced::wb_cost_probe).
-// the balanced arm pays one isentrope exponentiation per stencil offset per face
-// side; how that prices out on device is a measurement, never an op count -- the
-// cpu numbers (1.55-1.72x flux-stage at n = 65536, noise at n = 128) do not
-// transfer, since the gpu amortizes transcendental latency differently, carries
-// its own register-pressure penalty for them, and the kernel may be
-// bandwidth-bound. one correctness assertion rides along: the balanced arm must
-// hold the column stagnant on device exactly as it does on host.
+// the HLLC+ equilibrium test uses a discrete pressure ladder on the host
+// and CUDA. the timing probe uses the analytic isentrope for both arms.
 //
-// run on a cuda host (nvrtc, no nvcc needed):
+// usage:
+//   cargo test -p symbi --features cuda --test wb_cost_gpu
 //   cargo test -p symbi --release --features cuda --test wb_cost_gpu -- --ignored --nocapture
 // =============================================================================
-#![cfg(feature = "cuda")]
+#[path = "support/mechanical_column.rs"]
+mod mechanical_column;
 
 use symbi::prelude::Solver;
 use symbi::regimes::substrate_newton::AdiabaticSubstrateKernelSet;
@@ -26,7 +20,10 @@ use symbi_hydro::eos::IdealGas;
 use symbi_hydro::newtonian::Newtonian;
 use symbi_hydro::quantity::{Density, Pressure};
 use symbi_hydro::state::Prim;
-use symbi_xpu::cuda::{CudaSpace, UnifiedMemory};
+#[cfg(feature = "cuda")]
+use symbi_xpu::cuda::{CudaSpace as Space, UnifiedMemory as Memory};
+#[cfg(not(feature = "cuda"))]
+use symbi_xpu::{CpuSpace as Space, HostMemory as Memory};
 
 const GAMMA: f64 = 5.0 / 3.0;
 const CFL: f64 = 0.4;
@@ -42,7 +39,9 @@ const SOFT: f64 = 1.0e-3;
 /// wide enough that the face-flux kernels dominate the step on device; the
 /// per-step launch overhead that buries the cpu ratio at small n is fixed-cost
 /// on gpu too.
+#[cfg(feature = "cuda")]
 const PROBE_N: usize = 1 << 20;
+#[cfg(feature = "cuda")]
 const PROBE_STEPS: u64 = 200;
 
 fn phi(x: f64) -> f64 {
@@ -63,11 +62,15 @@ fn hydrostatic(x: [f64; 1]) -> Prim<f64, 1> {
     )
 }
 
-type Sim = SimState<Newtonian, 1, Cartesian, IdealGas<f64>, CudaSpace, UnifiedMemory>;
-type Kset = AdiabaticSubstrateKernelSet<UnifiedMemory, f64, 1>;
-type Hier = Hierarchy<Newtonian, 1, 1, Cartesian, IdealGas<f64>, CudaSpace, UnifiedMemory, Kset>;
+type Sim = SimState<Newtonian, 1, Cartesian, IdealGas<f64>, Space, Memory>;
+type Kset = AdiabaticSubstrateKernelSet<Memory, f64, 1>;
+type Hier = Hierarchy<Newtonian, 1, 1, Cartesian, IdealGas<f64>, Space, Memory, Kset>;
 
-fn build(balanced: bool, n: usize) -> Hier {
+fn build(
+    balanced: bool,
+    n: usize,
+    seed: impl Fn([f64; 1]) -> Prim<f64, 1> + Send + Sync + 'static,
+) -> Hier {
     let sim = Sim::build(Newtonian, IdealGas { gamma: GAMMA }, Cartesian)
         .cells([n])
         .spacing([1.0 / n as f64])
@@ -75,7 +78,7 @@ fn build(balanced: bool, n: usize) -> Hier {
         .cfl(CFL)
         .allocate()
         .expect("sim construction failed")
-        .set_initial(hydrostatic)
+        .set_initial(seed)
         .build();
     let kernels = Kset::new(GAMMA, CFL, &sim.geom.allocated)
         .with_solver(Solver::HllcPlus)
@@ -93,15 +96,16 @@ fn build(balanced: bool, n: usize) -> Hier {
     ))
 }
 
+#[cfg(feature = "cuda")]
 #[test]
 #[ignore = "measurement instrument: device wall-clock of balanced vs plain reconstruction"]
 fn wb_cost_probe_gpu() {
     let time = |balanced: bool| {
         // one warm-up build absorbs nvrtc render + alloc costs outside the timed
         // window; the short warm evolve settles the device clocks.
-        let mut hier = build(balanced, PROBE_N);
+        let mut hier = build(balanced, PROBE_N, hydrostatic);
         hier.evolve_steps(8).unwrap();
-        let mut hier = build(balanced, PROBE_N);
+        let mut hier = build(balanced, PROBE_N, hydrostatic);
         let t0 = std::time::Instant::now();
         hier.evolve_steps(PROBE_STEPS).unwrap();
         t0.elapsed().as_secs_f64()
@@ -112,19 +116,40 @@ fn wb_cost_probe_gpu() {
          balanced {t_wb:.3}s, ratio {:.3}",
         t_wb / t_plain
     );
+}
 
-    // the correctness rider: the balanced arm holds the device column stagnant.
-    let mut hier = build(true, 4096);
+#[test]
+fn the_balanced_column_holds_still_at_every_interior_cell() {
+    const CELLS: usize = 4096;
+    let column = mechanical_column::mechanical_column(
+        CELLS,
+        |x| hydrostatic([x]).rho(),
+        phi,
+        |rho| K0 * rho.powf(GAMMA),
+    );
+    let mut hier = build(true, CELLS, move |[x]| {
+        let ii = ((x * CELLS as f64) as usize).min(CELLS - 1);
+        let (rho, pressure) = column[ii];
+        Prim::adiabatic(
+            Density(rho),
+            symbi_algebra::Tensor::zeros(),
+            Pressure(pressure),
+        )
+    });
     hier.evolve_steps(400).unwrap();
     let st = &hier.levels[0].state;
+    #[cfg(feature = "cuda")]
+    symbi::regimes::substrate_gpu::device_sync::<Memory>();
+    assert_eq!(st.iteration, 400);
     let vel = st.fields.prim.vel[0].view();
     let mut vmax = 0.0_f64;
     for ii in st.geom.interior.spaces[0].lo..st.geom.interior.spaces[0].hi {
-        vmax = vmax.max(vel.at([ii]).abs());
+        let speed = vel.at([ii]).abs();
+        assert!(speed.is_finite());
+        vmax = vmax.max(speed);
     }
     assert!(
         vmax < 1.0e-11,
-        "the balanced column drifts on device: max |v| = {vmax:.3e} after 400 steps \
-         (host holds 3.5e-15)"
+        "the balanced column drifts: max |v| = {vmax:.3e} after 400 steps"
     );
 }

@@ -80,32 +80,11 @@ fn stratified_rho(x: f64) -> f64 {
     (a * (c - phi(x))).powf(1.0 / (GAMMA - 1.0)) * (1.0 + 0.25 * (9.0 * x).sin())
 }
 
-/// the column in the scheme's own discrete class, on the kernel's own lattice: pressures
-/// follow the piecewise-constant-density segment sums of the mechanical equilibrium
-/// (Kaeppeli & Mishra, A&A 587, A94, 2016) over the cell centers and faces the balanced
-/// reconstruction anchors on. the march runs inward from the outer edge, where pressure
-/// only grows, so any positive stratification stays physical. class membership is what
-/// makes the column a discrete fixed point at machine precision, whatever the entropy
-/// profile — the property the isentropic predecessor reserved for one thermal family.
+#[path = "support/mechanical_column.rs"]
+mod mechanical_column;
+
 fn class_column(n: usize) -> Vec<(f64, f64)> {
-    let dx = 1.0 / n as f64;
-    let center = |i: usize| (i as f64 + 0.5) * dx;
-    let face = |i: usize| i as f64 * dx;
-    let mut col = vec![(0.0_f64, 0.0_f64); n];
-    let rho_out = stratified_rho(center(n - 1));
-    col[n - 1] = (rho_out, K0 * rho_out.powf(GAMMA));
-    for k in (0..n - 1).rev() {
-        let (ra, rb) = (stratified_rho(center(k)), stratified_rho(center(k + 1)));
-        let pre = col[k + 1].1
-            + rb * (phi(center(k + 1)) - phi(face(k + 1)))
-            + ra * (phi(face(k + 1)) - phi(center(k)));
-        col[k] = (ra, pre);
-    }
-    assert!(
-        col.iter().all(|&(r, p)| r > 0.0 && p > 0.0),
-        "the class column left the physical regime; the fixed point is vacuous"
-    );
-    col
+    mechanical_column::mechanical_column(n, stratified_rho, phi, |rho| K0 * rho.powf(GAMMA))
 }
 
 type Sim = SimState<Newtonian, 1, Cartesian, IdealGas<f64>, CpuSpace, HostMemory>;
