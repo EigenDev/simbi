@@ -15,7 +15,8 @@ uv sync --locked --no-install-project --python 3.13
 uv pip check --python .venv/bin/python
 .venv/bin/python -m unittest discover -s .githooks/tests -v
 .venv/bin/python -m pytest --collect-only -q -m "" | tail -30
-.venv/bin/python -m pytest -q --tb=short tests simbi/cli/tests simbi/expression/tests simbi/reader/tests simbi/viz/tests
+.venv/bin/python -m pytest -q --tb=short tests simbi/cli/tests simbi/expression/tests simbi/reader/tests simbi/viz/tests \
+    simbi/simulation/tests/test_launch_resources.py simbi/simulation/tests/test_launch_device_binding.py
 cd src
 cargo test --locked -j 2 --profile sci --lib \
     -p symbi-admission -p symbi-march -p symbi-seed -p symbi-ir \

@@ -309,17 +309,28 @@ def retire_rendezvous(rendezvous: Path, keep: bool) -> None:
 GPU_MASKS = ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")
 
 
+def device_masks(environ: Mapping[str, str]) -> dict[str, tuple[str, ...]]:
+    """preserve device order independently for CUDA and the active ROCm mask."""
+    masks = {}
+    for name in GPU_MASKS:
+        if name == "HIP_VISIBLE_DEVICES" and "ROCR_VISIBLE_DEVICES" in masks:
+            continue
+        if environ.get(name):
+            masks[name] = tuple(entry.strip() for entry in environ[name].split(",") if entry.strip())
+    return masks
+
+
 def worker_device_env(environ: Mapping[str, str], worker: int, workers: int) -> dict[str, str]:
     """the visible-device mask of local gpu worker `worker`: one device each. under a mask the
     parent already set, the worker takes that mask's `worker`-th entry; with none, device
     `worker` of the host. more workers than masked devices is refused, since the extra workers
     would share a device."""
-    for name in GPU_MASKS:
-        if environ.get(name):
-            entries = [e.strip() for e in environ[name].split(",") if e.strip()]
-            if workers > len(entries):
-                raise ValueError(f"{workers} gpu workers but {name}={environ[name]} makes {len(entries)} devices visible")
-            return {name: entries[worker]}
+    masks = device_masks(environ)
+    if masks:
+        name = min(masks, key=lambda key: len(masks[key]))
+        if workers > len(masks[name]):
+            raise ValueError(f"{workers} gpu workers but {name}={environ[name]} makes {len(masks[name])} devices visible")
+        return {name: entries[worker] for name, entries in masks.items()}
     return {"HIP_VISIBLE_DEVICES": str(worker), "CUDA_VISIBLE_DEVICES": str(worker)}
 
 

@@ -64,3 +64,16 @@ def test_the_worker_role_runs_in_the_launch_mode(monkeypatch) -> None:
     args = Namespace(max_steps=4, compute_mode="gpu")
     executor._run_worker_role(args, object(), 1, 2, [0, 1], [[8]], "r", 7, "127.0.0.1", "127.0.0.1", 64)
     assert seen["compute_mode"] == "gpu", f"the worker ran in {seen.get('compute_mode')!r}"
+
+
+def test_each_worker_inherits_one_entry_from_each_backend_mask() -> None:
+    parent = {"HIP_VISIBLE_DEVICES": "2, 4", "CUDA_VISIBLE_DEVICES": "GPU-B,GPU-A"}
+    for ii, (hip, cuda) in enumerate([("2", "GPU-B"), ("4", "GPU-A")]):
+        child = parent | worker_device_env(parent, ii, 2)
+        assert child == {"HIP_VISIBLE_DEVICES": hip, "CUDA_VISIBLE_DEVICES": cuda}
+
+
+def test_shorter_cuda_mask_refuses_the_launch_before_worker_zero() -> None:
+    parent = {"HIP_VISIBLE_DEVICES": "2,4", "CUDA_VISIBLE_DEVICES": "GPU-A"}
+    with pytest.raises(ValueError, match="2 gpu workers but CUDA_VISIBLE_DEVICES=GPU-A makes 1 devices visible"):
+        worker_device_env(parent, 0, 2)

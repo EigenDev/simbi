@@ -5,7 +5,7 @@
 # environment, affinity set and host cpu count:
 # - the task count and rank come from the first scheduler variable set
 # - the cpu count is the affinity set, then the host count, then one cpu
-# - the devices are the entries of the first nonempty mask
+# - the shortest active backend mask bounds the worker count
 # - a thread-pool size the caller set stands
 # - a malformed task count, rank, mask, thread count or affinity set is
 #   refused by name
@@ -222,3 +222,11 @@ def test_the_thread_variable_is_reported_as_the_caller_set_it_and_passed_on_unch
     assert resources.explanation(2, launcher_sets_threads=True).endswith(f"RAYON_NUM_THREADS={said}")
     assert worker_thread_env(environ, 2, 4) == {}
 
+
+
+def test_device_budget_tracks_the_shorter_of_both_runtime_masks() -> None:
+    parent = {"HIP_VISIBLE_DEVICES": "2,4", "CUDA_VISIBLE_DEVICES": "GPU-A"}
+    resources = resolve_resources(parent, affinity=None, host_cpus=8)
+    assert (resources.devices_source, resources.devices) == ("CUDA_VISIBLE_DEVICES", ("GPU-A",))
+    with pytest.raises(ValueError, match="CUDA_VISIBLE_DEVICES=GPU-A"):
+        resources.require_devices(2)

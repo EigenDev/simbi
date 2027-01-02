@@ -29,7 +29,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Collection, Mapping
 
-from .launcher import GPU_MASKS, POOL_THREADS, SCHEDULER_RANK, SCHEDULER_SIZE
+from .launcher import POOL_THREADS, SCHEDULER_RANK, SCHEDULER_SIZE, device_masks
 
 
 @dataclass(frozen=True)
@@ -120,7 +120,7 @@ def resolve_resources(environ: Mapping[str, str], affinity: Collection[int] | No
     """the resources of the process whose environment is `environ`, whose cpu affinity set is
     `affinity` (None where the platform reports none) and whose host has `host_cpus` cpus (None
     where the count is unknown). the task count and rank come from the first scheduler variable
-    set, the devices from the first nonempty mask in the order the gpu runtime applies them,
+    set, the device count from the shortest active backend mask,
     the cpus from the affinity set, then the host count, then one assumed cpu."""
     ranks_source, raw = _first_set(environ, SCHEDULER_SIZE)
     ranks = _integer(ranks_source, raw, 1, "a positive task count") if ranks_source else None
@@ -139,15 +139,13 @@ def resolve_resources(environ: Mapping[str, str], affinity: Collection[int] | No
         cpus, cpus_source = 1, "assumed"
 
     devices, devices_source = None, None
-    for name in GPU_MASKS:
-        if environ.get(name):
-            entries = tuple(entry.strip() for entry in environ[name].split(",") if entry.strip())
-            if not entries:
-                raise ValueError(f"{name}={environ[name]!r} names no device")
-            repeated = [entry for ii, entry in enumerate(entries) if entry in entries[:ii]]
-            if repeated:
-                raise ValueError(f"{name}={environ[name]!r} names device {repeated[0]} twice")
+    for name, entries in device_masks(environ).items():
+        if not entries:
+            raise ValueError(f"{name}={environ[name]!r} names no device")
+        repeated = [entry for ii, entry in enumerate(entries) if entry in entries[:ii]]
+        if repeated:
+            raise ValueError(f"{name}={environ[name]!r} names device {repeated[0]} twice")
+        if devices is None or len(entries) < len(devices):
             devices, devices_source = entries, name
-            break
 
     return Resources(ranks, ranks_source, rank, rank_source, cpus, cpus_source, devices, devices_source, environ.get(POOL_THREADS) or None)
