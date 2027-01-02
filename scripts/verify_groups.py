@@ -202,6 +202,42 @@ def verify(out, groups, timeout, extra_inputs):
     return 0
 
 
+def inventory(output, *, projects=False, archive=False):
+    """require all node IDs counted in pytest's collection summary."""
+    nodes = [line for line in output.splitlines() if line.startswith("simbi/") and "::" in line]
+    counts = re.findall(r"^(\d+)(?:/\d+)? tests? collected\b", output, re.MULTILINE)
+    if counts != [str(len(nodes))] or not nodes:
+        raise ValueError("simulation inventory differs from pytest's collection count")
+    for suite, requested in (("project", projects), ("archive", archive)):
+        if any(node.startswith(f"simbi/simulation/tests/{suite}_") for node in nodes) != requested:
+            raise ValueError(f"{suite} simulation inventory differs from the requested scope")
+    return nodes
+
+
+def completed_events(directory, count):
+    """load only the event files covered by each verified group receipt."""
+    fingerprint = file_digest(directory / "manifest.json")
+    events = []
+    for ii in range(1, count + 1):
+        group = directory / f"group-{ii:03d}"
+        receipt = verified_attempt(group, fingerprint)
+        if receipt is None:
+            raise ValueError(f"incomplete evidence in {group}")
+        lines = (group / receipt["attempt"] / "events.jsonl").read_text().splitlines()
+        events.extend(row for row in map(json.loads, lines) if "test" in row)
+    return events
+
+
+def output_directory(parser, requested):
+    if Path(sys.prefix).resolve() != PYTHON.parents[1].resolve():
+        parser.error("use the repository .venv/bin/python")
+    out = requested.resolve()
+    if out.is_relative_to(ROOT) and not out.is_relative_to(ROOT / "workspace"):
+        parser.error("use workspace/ or a directory outside the checkout for evidence")
+    out.mkdir(exist_ok=True, parents=True)
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run and resume bounded simulation test groups.")
     parser.add_argument("--out", required=True, type=Path, help="private evidence directory")
@@ -212,18 +248,13 @@ def main():
     args = parser.parse_args()
     if min(args.group_size, args.timeout) < 1:
         parser.error("group size and timeout must be positive")
-    if Path(sys.prefix).resolve() != PYTHON.parents[1].resolve():
-        parser.error("use the repository .venv/bin/python")
     selectors = list(dict.fromkeys(args.selectors))
     for selector in selectors:
         path = Path(selector.partition("::")[0])
         if path.is_absolute() or ".." in path.parts or not path.is_relative_to("simbi/simulation/tests") or not (ROOT / path).is_file():
             parser.error(f"expected a test under simbi/simulation/tests: {selector}")
     groups = [selectors[ii:ii + args.group_size] for ii in range(0, len(selectors), args.group_size)]
-    out = args.out.resolve()
-    if out.is_relative_to(ROOT) and not out.is_relative_to(ROOT / "workspace"):
-        parser.error("use workspace/ or a directory outside the checkout for evidence")
-    out.mkdir(exist_ok=True, parents=True)
+    out = output_directory(parser, args.out)
     with (out / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return verify(out, groups, args.timeout, [p.resolve() for p in args.input])

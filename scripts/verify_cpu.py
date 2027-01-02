@@ -12,26 +12,13 @@ from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
 import os
-import re
 from pathlib import Path
 import shutil
-import sys
 import tempfile
 from xml.etree import ElementTree
 
 from scripts import verify_groups as vg
-
-
-def inventory(output, *, projects=False, archive=False):
-    """require all node IDs counted in pytest's collection summary."""
-    nodes = [line for line in output.splitlines() if line.startswith("simbi/") and "::" in line]
-    counts = re.findall(r"^(\d+)(?:/\d+)? tests? collected\b", output, re.MULTILINE)
-    if counts != [str(len(nodes))] or not nodes:
-        raise ValueError("simulation inventory differs from pytest's collection count")
-    for suite, requested in (("project", projects), ("archive", archive)):
-        if any(node.startswith(f"simbi/simulation/tests/{suite}_") for node in nodes) != requested:
-            raise ValueError(f"{suite} simulation inventory differs from the requested scope")
-    return nodes
+from scripts.verify_groups import inventory
 
 
 def plan(nodes, limit=70):
@@ -159,16 +146,7 @@ def run(out, legacy, jobs, timeout, *, projects):
         directory.mkdir(exist_ok=True)
         assigned = groups[index::jobs]
         vg.verify(directory, assigned, timeout, fixtures)
-        fingerprint = vg.file_digest(directory / "manifest.json")
-        events = []
-        for ii in range(1, len(assigned) + 1):
-            group = directory / f"group-{ii:03d}"
-            receipt = vg.verified_attempt(group, fingerprint)
-            if receipt is None:
-                raise ValueError(f"incomplete evidence in {group}")
-            lines = (group / receipt["attempt"] / "events.jsonl").read_text().splitlines()
-            events.extend(row for row in map(json.loads, lines) if "test" in row)
-        return events
+        return vg.completed_events(directory, len(assigned))
 
     with ThreadPoolExecutor(jobs) as pool:
         results = list(pool.map(lane, range(min(jobs, len(groups)))))
@@ -194,14 +172,9 @@ def main():
         parser.error("jobs and timeout must be positive")
     if args.legacy is not None and not args.legacy.is_file():
         parser.error("--legacy requires a readable checkpoint")
-    if Path(sys.prefix).resolve() != vg.PYTHON.parents[1].resolve():
-        parser.error("use the repository .venv/bin/python")
-    out = args.out.resolve()
-    if out.is_relative_to(vg.ROOT) and not out.is_relative_to(vg.ROOT / "workspace"):
-        parser.error("use workspace/ or a directory outside the checkout for evidence")
+    out = vg.output_directory(parser, args.out)
     legacy = args.legacy.resolve() if args.legacy is not None else None
     os.environ["SIMBI_PARITY_BACKEND"] = "cpu"
-    out.mkdir(exist_ok=True, parents=True)
     with (out / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         run(out, legacy, args.jobs, args.timeout, projects=args.projects)

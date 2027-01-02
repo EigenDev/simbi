@@ -67,7 +67,12 @@ def test_request_reaches_the_execution_dictionary(tmp_path):
 def _run(directory, cap=5, **changes):
     problem = _line(directory, **changes)
     runner.validate_problem(problem, compute_mode=BACKEND)
+    if BACKEND == "gpu":
+        device = runner._load_backend(BACKEND)
+        launches = device.device_launch_count()
     runner.run(problem, compute_mode=BACKEND, max_steps=cap)
+    if BACKEND == "gpu":
+        assert device.device_launch_count() > launches, f"no device launch in {directory}"
     (result,) = directory.glob("*final*.h5")
     return result
 
