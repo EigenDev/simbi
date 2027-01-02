@@ -708,7 +708,7 @@ impl<Mem: MemorySpace + Sync, Sc: Scalar + OrderedNumeric, const D: usize, const
         )
     }
 
-    fn snapshot_stage(&self, sim: &FieldStore<D, DOF, Mem, Sc>) {
+    fn copy_stage_input(&self, sim: &FieldStore<D, DOF, Mem, Sc>) {
         // u_stage = cons (pure copy via the snapshot kernel, no nrg): the stage-input state
         // the additive source pass reads, over the interior (where source_apply iterates).
         // the manifest's `u_n` destination slot is resolved onto u_stage.

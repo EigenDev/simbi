@@ -559,7 +559,7 @@ impl<Mem: MemoryStorage + Sync, Sc: Scalar + OrderedNumeric, const D: usize, con
         )
     }
 
-    fn snapshot_stage(&self, sim: &FieldStore<D, DOF, Mem, Sc>) {
+    fn copy_stage_input(&self, sim: &FieldStore<D, DOF, Mem, Sc>) {
         // u_stage = cons (pure copy of den, mom_0.., nrg) over the interior the source pass
         // iterates. the snapshot kernel's manifest names `u_n` as its destination; the
         // resolver binds that slot onto u_stage.

@@ -217,13 +217,7 @@ where
             ph.name,
         );
         match ph.kind {
-            PhaseKind::SnapshotStage => prof("snapshot_stage", || {
-                // marked before the copy: the snapshot resolves its own destination buffer
-                // through `stage_input()`, so the flag has to hold by the time it runs. this
-                // phase is the statement that this stage's input is captured.
-                sim.mark_stage_input_captured();
-                kernels.snapshot_stage(sim);
-            }),
+            PhaseKind::SnapshotStage => prof("snapshot_stage", || kernels.snapshot_stage(sim)),
             PhaseKind::WaveSpeeds => {
                 if !matches!(supplied, Some(Supplied::Edges)) {
                     kernels.wave_speeds(sim);

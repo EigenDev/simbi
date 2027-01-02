@@ -455,10 +455,17 @@ where
         false
     }
 
-    /// snapshot the stage-input cons into `u_stage`, before the godunov stage overwrites it.
-    /// the additive `source_apply` then evaluates `S` at this state — the same state the fused
-    /// stage uses — making `plain + additive == fused` bit-for-bit. default: no-op.
-    fn snapshot_stage(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>) {}
+    /// capture the conserved state for additive sources and first-order corrections.
+    /// an explicit snapshot supersedes any alias of the step-entry buffer.
+    fn snapshot_stage(&self, store: &FieldStore<NDIM, DOF, Mem, Sc>) {
+        self.copy_stage_input(store);
+        store.workspace.stage_input_is_un.store(false, std::sync::atomic::Ordering::Relaxed);
+        store.mark_stage_input_captured();
+    }
+
+    /// copy the current fields to the stage bank on the execution stream.
+    /// kernel sets with a snapshot phase supply the copy.
+    fn copy_stage_input(&self, _store: &FieldStore<NDIM, DOF, Mem, Sc>) {}
 
     /// the additive source pass: `cons += weight * S(u_stage)`, applied per RK stage after
     /// godunov, with the SSP stage weight `weight = ac*dt`. the general (non-fused) source

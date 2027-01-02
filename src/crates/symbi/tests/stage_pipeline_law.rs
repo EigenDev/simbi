@@ -194,7 +194,7 @@ impl KernelSet<2, 2, HostMemory, f64> for Recorder {
     fn has_additive_source(&self) -> bool {
         self.additive
     }
-    fn snapshot_stage(&self, _s: &Store) {
+    fn copy_stage_input(&self, _s: &Store) {
         self.push("snapshot_stage");
     }
     fn source_apply(&self, _s: &Store, _w: f64) {

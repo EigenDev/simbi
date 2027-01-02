@@ -309,9 +309,9 @@ impl KernelSet<1, 1, HostMemory, f64> for Accumulate {
     fn has_additive_source(&self) -> bool {
         true
     }
-    fn snapshot_stage(&self, store: &FieldStore<1, 1, HostMemory>) {
+    fn copy_stage_input(&self, store: &FieldStore<1, 1, HostMemory>) {
         for cell in store.geom.allocated.iter() {
-            store.stage_input().den.view_mut().set(cell, *store.fields.cons.den.view().at(cell));
+            store.workspace.u_stage.den.view_mut().set(cell, *store.fields.cons.den.view().at(cell));
         }
     }
     fn snapshot_retry(&self, store: &FieldStore<1, 1, HostMemory>) {

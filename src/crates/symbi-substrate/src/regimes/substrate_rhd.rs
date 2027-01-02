@@ -647,7 +647,7 @@ impl<Mem: MemorySpace + Sync, Sc: Scalar + OrderedNumeric, const D: usize, const
         );
     }
 
-    fn snapshot_stage(&self, sim: &FieldStore<D, DOF, Mem, Sc>) {
+    fn copy_stage_input(&self, sim: &FieldStore<D, DOF, Mem, Sc>) {
         // u_stage = cons (den, mom_0.., nrg), the pre-godunov state FOFC restores to reconstruct
         // the first-order redo from. the snapshot manifest's `u_n` destination slot is
         // resolved onto u_stage.

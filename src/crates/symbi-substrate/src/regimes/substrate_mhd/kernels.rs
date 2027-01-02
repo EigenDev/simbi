@@ -684,7 +684,7 @@ where
         self.runtime_source.is_some()
     }
 
-    fn snapshot_stage(&self, sim: &FieldStore<D, 3, Mem, Sc>) {
+    fn copy_stage_input(&self, sim: &FieldStore<D, 3, Mem, Sc>) {
         // capture the stage-input gas cons into u_stage so source_apply reads the
         // pre-godunov state. without this, u_stage is zero and the
         // force lift S_mom = rho*a reads rho=0 -> NaN.

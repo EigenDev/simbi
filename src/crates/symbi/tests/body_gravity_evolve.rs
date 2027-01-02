@@ -491,54 +491,108 @@ fn central_gravity_pulls_fluid_inward_through_evolve() {
 // -----------------------------------------------------------------------------
 // GPU<->CPU parity of the body_gravity_source kernel.
 // -----------------------------------------------------------------------------
+fn accreting_column<S: symbi_xpu::ExecutionSpace, Mem: symbi_xpu::MemorySpace>()
+-> SimState<Newtonian, 2, Cartesian, IdealGas<f64>, S, Mem> {
+    let dx = 2.0 * L / N as f64;
+    SimState::<Newtonian, 2, Cartesian, IdealGas<f64>, S, Mem>::build(
+        Newtonian,
+        IdealGas { gamma: GAMMA },
+        Cartesian,
+    )
+    .cells([N, N])
+    .origin([-L, -L])
+    .spacing([dx, dx])
+    .boundaries(Boundaries::uniform(BoundaryType::Outflow))
+    .allocate()
+    .expect("sim construction failed")
+    // a non-trivial state so the diff is meaningful (varying rho + nonzero mom). conserved
+    // den=1+0.5g, mom=(0.1y,-0.1x), nrg=2+g inverted to prim:
+    //   vel[k]=mom[k]/rho, pre=(gamma-1)*(nrg-0.5*rho*|v|^2).
+    .set_initial(|[x, y]| {
+        let g = (-(x * x + y * y) / 0.3).exp();
+        let rho = 1.0 + 0.5 * g;
+        let (mx, my) = (0.1 * y, -0.1 * x);
+        let nrg = 2.0 + g;
+        let (vx, vy) = (mx / rho, my / rho);
+        let pre = (GAMMA - 1.0) * (nrg - 0.5 * rho * (vx * vx + vy * vy));
+        Prim::adiabatic(Density(rho), Tensor::new([vx, vy]), Pressure(pre))
+    })
+    .build()
+    .with_bodies(BodyCollection::new().add(Body::black_hole(
+        0,
+        Tensor::new([0.0, 0.0]),
+        Tensor::zeros(),
+        MASS,
+        0.1,
+        SOFT,
+        8.0,
+        0.3,
+        0.5, // sink_rate, sink_delta, accretion_radius
+    )))
+}
+
+#[test]
+fn snapshot_exposes_the_seeded_density_to_a_direct_stage_consumer() {
+    let host = accreting_column::<CpuSpace, HostMemory>();
+    let kernels =
+        AdiabaticSubstrateKernelSet::<HostMemory, f64, 2>::new(GAMMA, 0.4, &host.geom.allocated);
+    assert!(!host.has_stage_input());
+    // exercise a direct snapshot after a driver has selected the step-entry bank.
+    host.workspace
+        .stage_input_is_un
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    kernels.snapshot_stage(&host);
+    assert!(host.has_stage_input());
+    for cell in host.geom.interior.iter() {
+        let density = *host.fields.cons.den.view().at(cell);
+        assert!(density > 0.0);
+        assert_eq!(*host.stage_input().den.view().at(cell), density);
+    }
+}
+
+#[test]
+fn accreting_feedback_records_the_mass_removed_from_the_gas() {
+    let host = accreting_column::<CpuSpace, HostMemory>();
+    let kernels =
+        AdiabaticSubstrateKernelSet::<HostMemory, f64, 2>::new(GAMMA, 0.4, &host.geom.allocated);
+    let density = || {
+        host.geom
+            .interior
+            .iter()
+            .map(|cell| *host.fields.cons.den.view().at(cell))
+            .collect::<Vec<_>>()
+    };
+    let before = density();
+    kernels.penalize(&host, 0.01);
+    let captured = host.immersed.as_ref().unwrap().diagnostics.consolidate()[0].mass_delta;
+    assert!(captured > 0.0);
+    kernels.c2p(&host);
+    kernels.ghost_fill(&host);
+    kernels.body_feedback(&host, 0.01);
+    let totals = host.immersed.as_ref().unwrap().diagnostics.consolidate();
+    let area = (2.0 * L / N as f64).powi(2);
+    let drained = before
+        .iter()
+        .zip(density())
+        .map(|(entry, exit)| (entry - exit) * area)
+        .sum::<f64>();
+    assert!(totals[0].mass_delta > 0.0, "black hole accreted nothing");
+    assert!(drained > 0.0);
+    assert_eq!(totals[0].mass_delta, captured);
+    assert!(
+        (totals[0].mass_delta - drained).abs() < 1e-12,
+        "recorded {}, drained {drained}",
+        totals[0].mass_delta
+    );
+}
+
 #[cfg(feature = "gpu")]
 #[test]
 fn body_gravity_gpu_matches_cpu() {
     use symbi_algebra::Domain;
     use symbi_grid::Field;
+    use symbi_xpu::MemorySpace;
     use symbi_xpu::{DeviceMemory, DeviceSpace};
-    use symbi_xpu::{ExecutionSpace, MemorySpace};
-
-    fn build<S: ExecutionSpace, Mem: MemorySpace>()
-    -> SimState<Newtonian, 2, Cartesian, IdealGas<f64>, S, Mem> {
-        let dx = 2.0 * L / N as f64;
-        SimState::<Newtonian, 2, Cartesian, IdealGas<f64>, S, Mem>::build(
-            Newtonian,
-            IdealGas { gamma: GAMMA },
-            Cartesian,
-        )
-        .cells([N, N])
-        .origin([-L, -L])
-        .spacing([dx, dx])
-        .boundaries(Boundaries::uniform(BoundaryType::Outflow))
-        .allocate()
-        .expect("sim construction failed")
-        // a non-trivial state so the diff is meaningful (varying rho + nonzero mom). conserved
-        // den=1+0.5g, mom=(0.1y,-0.1x), nrg=2+g inverted to prim:
-        //   vel[k]=mom[k]/rho, pre=(gamma-1)*(nrg-0.5*rho*|v|^2).
-        .set_initial(|[x, y]| {
-            let g = (-(x * x + y * y) / 0.3).exp();
-            let rho = 1.0 + 0.5 * g;
-            let (mx, my) = (0.1 * y, -0.1 * x);
-            let nrg = 2.0 + g;
-            let (vx, vy) = (mx / rho, my / rho);
-            let pre = (GAMMA - 1.0) * (nrg - 0.5 * rho * (vx * vx + vy * vy));
-            Prim::adiabatic(Density(rho), Tensor::new([vx, vy]), Pressure(pre))
-        })
-        .build()
-        // a black hole (gravity + Bondi-Hoyle accretion) so the GPU diff covers both effects.
-        .with_bodies(BodyCollection::new().add(Body::black_hole(
-            0,
-            Tensor::new([0.0, 0.0]),
-            Tensor::zeros(),
-            MASS,
-            0.1,
-            SOFT,
-            8.0,
-            0.3,
-            0.5, // sink_rate, sink_delta, accretion_radius
-        )))
-    }
 
     fn cmp<MH: MemorySpace, MD: MemorySpace>(
         dom: &Domain<2>,
@@ -557,13 +611,15 @@ fn body_gravity_gpu_matches_cpu() {
         }
     }
 
-    let host = build::<CpuSpace, HostMemory>();
-    let dev = build::<DeviceSpace, DeviceMemory>();
+    let host = accreting_column::<CpuSpace, HostMemory>();
+    let dev = accreting_column::<DeviceSpace, DeviceMemory>();
     let hset =
         AdiabaticSubstrateKernelSet::<HostMemory, f64, 2>::new(GAMMA, 0.4, &host.geom.allocated);
     let dset =
         AdiabaticSubstrateKernelSet::<DeviceMemory, f64, 2>::new(GAMMA, 0.4, &dev.geom.allocated);
 
+    hset.snapshot_stage(&host);
+    dset.snapshot_stage(&dev);
     hset.body_source(&host, 0.01);
     dset.body_source(&dev, 0.01);
     // launches are asynchronous: drain the device queue before the host reads
@@ -689,53 +745,21 @@ fn black_hole_records_accretion_without_changing_mass() {
 #[test]
 fn body_feedback_gpu_matches_cpu() {
     use symbi_xpu::{DeviceMemory, DeviceSpace};
-    use symbi_xpu::{ExecutionSpace, MemorySpace};
 
-    fn build<S: ExecutionSpace, Mem: MemorySpace>()
-    -> SimState<Newtonian, 2, Cartesian, IdealGas<f64>, S, Mem> {
-        let dx = 2.0 * L / N as f64;
-        // same non-trivial conserved state as body_gravity_gpu_matches_cpu, inverted to prim.
-        SimState::<Newtonian, 2, Cartesian, IdealGas<f64>, S, Mem>::build(
-            Newtonian,
-            IdealGas { gamma: GAMMA },
-            Cartesian,
-        )
-        .cells([N, N])
-        .origin([-L, -L])
-        .spacing([dx, dx])
-        .boundaries(Boundaries::uniform(BoundaryType::Outflow))
-        .allocate()
-        .expect("sim construction failed")
-        .set_initial(|[x, y]| {
-            let g = (-(x * x + y * y) / 0.3).exp();
-            let rho = 1.0 + 0.5 * g;
-            let (mx, my) = (0.1 * y, -0.1 * x);
-            let nrg = 2.0 + g;
-            let (vx, vy) = (mx / rho, my / rho);
-            let pre = (GAMMA - 1.0) * (nrg - 0.5 * rho * (vx * vx + vy * vy));
-            Prim::adiabatic(Density(rho), Tensor::new([vx, vy]), Pressure(pre))
-        })
-        .build()
-        .with_bodies(BodyCollection::new().add(Body::black_hole(
-            0,
-            Tensor::new([0.0, 0.0]),
-            Tensor::zeros(),
-            MASS,
-            0.1,
-            SOFT,
-            8.0,
-            0.3,
-            0.5,
-        )))
-    }
-
-    let host = build::<CpuSpace, HostMemory>();
-    let dev = build::<DeviceSpace, DeviceMemory>();
+    let host = accreting_column::<CpuSpace, HostMemory>();
+    let dev = accreting_column::<DeviceSpace, DeviceMemory>();
     let hset =
         AdiabaticSubstrateKernelSet::<HostMemory, f64, 2>::new(GAMMA, 0.4, &host.geom.allocated);
     let dset =
         AdiabaticSubstrateKernelSet::<DeviceMemory, f64, 2>::new(GAMMA, 0.4, &dev.geom.allocated);
 
+    // the accepted step books the drain before reducing the reaction to gravity.
+    hset.penalize(&host, 0.01);
+    dset.penalize(&dev, 0.01);
+    hset.c2p(&host);
+    dset.c2p(&dev);
+    hset.ghost_fill(&host);
+    dset.ghost_fill(&dev);
     hset.body_feedback(&host, 0.01);
     dset.body_feedback(&dev, 0.01);
 
@@ -768,7 +792,8 @@ fn body_feedback_gpu_matches_cpu() {
             d.mass_delta
         );
     }
-    // body 0 (the BH) actually accreted + felt a force.
+    // each backend must exercise accretion.
+    assert!(dd[0].mass_delta > 0.0);
     assert!(
         hd[0].mass_delta > 0.0,
         "BH accreted nothing: {}",
@@ -816,7 +841,6 @@ fn curvilinear_central_gravity_is_radial() {
     // the body source evaluates its contribution at the stage input, so capture it first —
     // this is the order the stage pipeline runs, minus the hydro kernels this law does not need.
     sub.snapshot_stage(&sim);
-    sim.mark_stage_input_captured();
     sub.body_source(&sim, 0.01);
 
     let mut checked = 0usize;
@@ -899,6 +923,8 @@ fn curvilinear_body_source_gpu_matches_cpu() {
         AdiabaticSubstrateKernelSet::<HostMemory, f64, 2>::new(GAMMA, 0.4, &host.geom.allocated);
     let dset =
         AdiabaticSubstrateKernelSet::<DeviceMemory, f64, 2>::new(GAMMA, 0.4, &dev.geom.allocated);
+    hset.snapshot_stage(&host);
+    dset.snapshot_stage(&dev);
     hset.body_source(&host, 0.01);
     dset.body_source(&dev, 0.01);
     // launches are asynchronous: drain the device queue before the host reads
@@ -968,7 +994,6 @@ fn spherical_central_gravity_is_radial() {
     // the body source evaluates its contribution at the stage input, so capture it first —
     // this is the order the stage pipeline runs, minus the hydro kernels this law does not need.
     sub.snapshot_stage(&sim);
-    sim.mark_stage_input_captured();
     sub.body_source(&sim, 0.01);
 
     let mut checked = 0usize;
@@ -1045,6 +1070,8 @@ fn spherical_3d_body_gpu_matches_cpu() {
         AdiabaticSubstrateKernelSet::<DeviceMemory, f64, 3>::new(GAMMA, 0.4, &dev.geom.allocated);
 
     // forward source diff.
+    hset.snapshot_stage(&host);
+    dset.snapshot_stage(&dev);
     hset.body_source(&host, 0.01);
     dset.body_source(&dev, 0.01);
     // launches are asynchronous: drain the device queue before the host reads
@@ -1070,6 +1097,13 @@ fn spherical_3d_body_gpu_matches_cpu() {
         assert!(rel(h, d) < 1e-9, "den at {c:?}: cpu {h} gpu {d}");
     }
     // backward 3D-torque feedback diff.
+    // the accepted step books the drain before reducing the reaction to gravity.
+    hset.penalize(&host, 0.01);
+    dset.penalize(&dev, 0.01);
+    hset.c2p(&host);
+    dset.c2p(&dev);
+    hset.ghost_fill(&host);
+    dset.ghost_fill(&dev);
     hset.body_feedback(&host, 0.01);
     dset.body_feedback(&dev, 0.01);
     let hd = host.immersed.as_ref().unwrap().diagnostics.consolidate();
@@ -1096,6 +1130,7 @@ fn spherical_3d_body_gpu_matches_cpu() {
             d.mass_delta
         );
     }
+    assert!(hd[0].mass_delta > 0.0 && dd[0].mass_delta > 0.0);
     // a 3D torque component (tx or ty) is actually non-trivial for the off-axis body.
     assert!(
         hd[0].torque_delta[0].abs() + hd[0].torque_delta[1].abs() > 0.0,
