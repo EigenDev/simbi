@@ -159,13 +159,19 @@ pub(super) fn migrate_continuous_tracers<const D: usize, const DOF: usize, M: Me
         };
         let mut ii = 0;
         while ii < tracers.len {
+            // safety: the host migration pass iterates the common initialized prefix of the tracer
+            // flag arrays after the last device use.
             let escaped = unsafe { *tracers.escaped.as_ptr::<u8>().add(ii) != 0 };
+            // safety: the host migration pass iterates the common initialized prefix of the tracer
+            // flag arrays after the last device use.
             let crossed_sink = unsafe { *tracers.crossed_sink.as_ptr::<u8>().add(ii) != 0 };
             if escaped || crossed_sink {
                 ii += 1;
                 continue;
             }
             let raw: [f64; D] =
+                // safety: the migration pass owns the host positions and updates only this
+                // particle within the active prefix.
                 unsafe { std::array::from_fn(|dd| *tracers.x[dd].as_ptr::<f64>().add(ii)) };
             // a wrapping axis re-enters the tracer at the far side; an open one leaves it
             // outside, where it is left where it sits rather than placed in a tile.
@@ -176,6 +182,8 @@ pub(super) fn migrate_continuous_tracers<const D: usize, const DOF: usize, M: Me
             }
             if position != raw {
                 for dd in 0..D {
+                    // safety: the migration pass owns the host positions and updates only this
+                    // particle within the active prefix.
                     unsafe { *tracers.x[dd].as_mut_ptr::<f64>().add(ii) = position[dd] };
                 }
             }
@@ -189,6 +197,8 @@ pub(super) fn migrate_continuous_tracers<const D: usize, const DOF: usize, M: Me
                 0,
             );
             if target == source {
+                // safety: the host migration pass owns the owner array. the selected index belongs
+                // to its initialized prefix of ContainerId entries.
                 unsafe {
                     *tracers
                         .owner

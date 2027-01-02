@@ -161,6 +161,8 @@ fn scalar_ghost_fill_over<const D: usize, const DOF: usize, Mem, Sc>(
             let (ints, scalars) = scalar_ghost_params::<D, Sc>(&name, p, 1.0);
             let inv = KernelInvocation {
                 buffers: vec![Buf {
+                    // safety: the ghost flag is a distinct writable allocation retained by the
+                    // stage through dispatch.
                     handle: unsafe { symbi_exec::policy::bind_output(flag) },
                     lo: &flo,
                     extent: &fext,
@@ -363,6 +365,8 @@ pub(crate) fn ghost_fill<const D: usize, const DOF: usize, Mem, Sc>(
                 );
                 let inv = KernelInvocation {
                     buffers: vec![Buf {
+                        // safety: the sweep owns the selected staggered component as one in-place
+                        // output. the other bindings use distinct allocations.
                         handle: unsafe { symbi_exec::policy::bind_output(&mhd.bface[dir]) },
                         lo: &flo,
                         extent: &fext,

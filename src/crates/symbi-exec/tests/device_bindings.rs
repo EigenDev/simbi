@@ -23,7 +23,8 @@ use symbi_xpu::{HostMemory, HostOpaque, MemoryStorage, NoHostAccess};
 /// host memory declaring itself device-resident and cpu-executed
 struct DeviceResidentProbe;
 
-impl MemoryStorage for DeviceResidentProbe {
+// safety: the probe delegates allocation to host memory and restricts access to simulated device operations.
+unsafe impl MemoryStorage for DeviceResidentProbe {
     type HostAccess = NoHostAccess;
     const IS_HOST_ACCESSIBLE: bool = false;
     const IS_HOST_RESIDENT: bool = false;
@@ -35,15 +36,25 @@ impl MemoryStorage for DeviceResidentProbe {
         HostMemory::allocate(bytes)
     }
 
-    fn deallocate(ptr: *mut u8, bytes: usize) {
-        HostMemory::deallocate(ptr, bytes)
+    // safety: the owner returns the original pointer and layout once after the final use.
+    unsafe fn deallocate(ptr: *mut u8, bytes: usize) {
+        // safety: allocation delegated to the host with this same size.
+        unsafe { HostMemory::deallocate(ptr, bytes) }
     }
 
+    // safety: the caller supplies disjoint ranges valid for the byte count, with initialized
+    // source bytes, exclusive destination access and completed prior writes.
     unsafe fn copy_to_host(dst: *mut u8, src: *const u8, bytes: usize) -> symbi_xpu::Result<()> {
+        // safety: the copy contract supplies disjoint live ranges of the requested length and
+        // exclusive access to the destination.
         unsafe { HostMemory::copy_to_host(dst, src, bytes) }
     }
 
+    // safety: the caller supplies disjoint ranges valid for the byte count, with initialized
+    // source bytes, exclusive destination access and completed prior writes.
     unsafe fn copy_from_host(dst: *mut u8, src: *const u8, bytes: usize) -> symbi_xpu::Result<()> {
+        // safety: the copy contract supplies disjoint live ranges of the requested length and
+        // exclusive access to the destination.
         unsafe { HostMemory::copy_from_host(dst, src, bytes) }
     }
 }
@@ -59,6 +70,7 @@ fn field<Mem: MemoryStorage>() -> Field<f64, 1, Mem> {
 #[test]
 fn host_resident_storage_binds_as_host_slices() {
     let (host, opaque) = (field::<HostMemory>(), field::<HostOpaque>());
+    // safety: the bounded probe uses separate live fields for the host input and opaque output.
     let (h_in, o_out) = unsafe { (bind_input(&host), bind_output(&opaque)) };
     assert!(matches!(h_in, BufHandle::Host(d) if d.len() == 8 && d.as_ptr() == host.as_ptr()));
     assert!(matches!(o_out, BufHandle::HostMut(ref d) if d.len() == 8 && d.as_ptr() == opaque.as_ptr()));
@@ -67,6 +79,8 @@ fn host_resident_storage_binds_as_host_slices() {
 #[test]
 fn device_resident_storage_binds_as_address_and_length_in_its_declared_role() {
     let (read, written) = (field::<DeviceResidentProbe>(), field::<DeviceResidentProbe>());
+    // safety: the read and write probes have distinct allocations that remain live through the
+    // handle checks.
     let (input, output) = unsafe { (bind_input(&read), bind_output(&written)) };
     assert!(matches!(input, BufHandle::Device(_)), "a device input bound as a host slice");
     assert!(matches!(output, BufHandle::DeviceMut(_)), "a device output bound as a host slice");
@@ -77,6 +91,7 @@ fn device_resident_storage_binds_as_address_and_length_in_its_declared_role() {
 #[test]
 fn an_empty_allocation_binds_as_an_empty_slice() {
     let empty = Field::<f64, 1, DeviceResidentProbe>::zeros(&Domain::new([Space { name: "x", lo: 0, hi: 0 }])).unwrap();
+    // safety: the empty field lives through the call and binds an empty slice.
     assert!(matches!(unsafe { bind_input(&empty) }, BufHandle::Host(d) if d.is_empty()));
 }
 

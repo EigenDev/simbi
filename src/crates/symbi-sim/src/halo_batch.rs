@@ -126,6 +126,9 @@ impl<Sc: Scalar + 'static> BatchedCopy<Sc> {
                     // every offset indexes its destination field's own allocation, recorded from
                     // that field's domain when the strip was packed; the landing's handle keeps
                     // the allocation alive
+                    // safety: the landing retains the destination field until unpacking. each
+                    // offset belongs to the received strip and this pass owns the destination
+                    // cells.
                     unsafe { *landing.base.add(lane.offsets[ii] as usize) = lane.received[ii] };
                 }
             }

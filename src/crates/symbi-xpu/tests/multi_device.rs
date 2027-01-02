@@ -38,6 +38,8 @@ fn fill_on_current_device(val: f64) -> f64 {
     args.push(&val);
     args.push(&n_u32);
     let config = LaunchConfig::for_1d(n_u32, 64);
+    // safety: the packed arguments match the compiled entry point in order, width and alignment.
+    // the owning buffers remain live until the stream completes.
     unsafe {
         current_dispatcher()
             .runtime()
@@ -45,6 +47,8 @@ fn fill_on_current_device(val: f64) -> f64 {
             .expect("fill launch");
     }
     ctx_sync();
+    // safety: the synchronized launch initialized the sampled range in managed memory and its
+    // owner remains live during readback.
     unsafe { *buf.as_ptr::<f64>() }
 }
 

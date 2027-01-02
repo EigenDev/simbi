@@ -108,6 +108,8 @@ fn continuous_migration_preserves_identity_and_counter_across_a_cut() {
         crate::mass_transport::ItoOrder::Three,
     )
     .unwrap();
+    // safety: the host fixture contains a live particle at slot zero and owns its counter before
+    // migration.
     unsafe {
         *particles.random_counter.as_mut_ptr::<u64>() = 23;
     }
@@ -171,6 +173,8 @@ fn continuous_migration_across_a_cut_of_offset_placed_tiles() {
         crate::mass_transport::ItoOrder::Three,
     )
     .unwrap();
+    // safety: the host fixture contains a live particle at slot zero and owns its counter before
+    // migration.
     unsafe {
         *particles.random_counter.as_mut_ptr::<u64>() = 23;
     }

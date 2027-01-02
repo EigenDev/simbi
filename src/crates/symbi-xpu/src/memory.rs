@@ -31,7 +31,13 @@ use std::marker::PhantomData;
 
 /// where data lives and how its bytes reach the host. implemented by every space; all methods
 /// are static, the space itself is stateless.
-pub trait MemoryStorage: 'static + Send + Sync + Sized {
+///
+/// # Safety
+/// a successful nonempty allocation owns a distinct zeroed range with at least
+/// `PREFERRED_ALIGNMENT` alignment, valid until release. allocation ownership
+/// may move across threads. the access flags must describe the actual address
+/// space and the copy methods must finish before returning.
+pub unsafe trait MemoryStorage: 'static + Send + Sync + Sized {
     /// the space host code reaches this storage as: the space itself where host code may
     /// dereference it (host and managed memory), `NoHostAccess` where it may not. a container in
     /// this space is re-typed to its host alias only when the two are the same type, so the
@@ -55,7 +61,11 @@ pub trait MemoryStorage: 'static + Send + Sync + Sized {
     fn allocate(bytes: usize) -> error::Result<*mut u8>;
 
     /// free a previous allocation.
-    fn deallocate(ptr: *mut u8, bytes: usize);
+    ///
+    /// # Safety
+    /// the pointer and size must match an outstanding allocation from this
+    /// space. all users must finish before its unique owner releases it.
+    unsafe fn deallocate(ptr: *mut u8, bytes: usize);
 
     /// copy `bytes` from storage `src` in this space to host memory `dst`, after every queued
     /// kernel that writes the source has finished; on return the host copy is complete.
@@ -73,7 +83,10 @@ pub trait MemoryStorage: 'static + Send + Sync + Sized {
 /// a space host code may dereference directly: host memory and managed (unified) memory. the
 /// field layer's views and coordinate access require it, so storage outside it (device-local
 /// memory) cannot be read or written by host code at compile time.
-pub trait MemorySpace: MemoryStorage {}
+///
+/// # Safety
+/// live allocations must support direct aligned host access after synchronization.
+pub unsafe trait MemorySpace: MemoryStorage {}
 
 /// whether storage in space `M` is host-dereferenceable as itself: its host alias is the same
 /// type. the one test every host re-typing of a container passes before casting.
@@ -85,7 +98,8 @@ pub fn host_alias_is_identity<M: MemoryStorage>() -> bool {
 /// never re-typed to it, because it differs from the storage it stands for.
 pub struct NoHostAccess;
 
-impl MemoryStorage for NoHostAccess {
+// safety: all allocation requests fail, so the marker exposes no live address.
+unsafe impl MemoryStorage for NoHostAccess {
     type HostAccess = NoHostAccess;
     const IS_HOST_ACCESSIBLE: bool = false;
     const IS_HOST_RESIDENT: bool = false;
@@ -101,18 +115,24 @@ impl MemoryStorage for NoHostAccess {
         })
     }
 
-    fn deallocate(_ptr: *mut u8, _bytes: usize) {}
+    // safety: the owner returns the original pointer and layout once after the final use.
+    unsafe fn deallocate(_ptr: *mut u8, _bytes: usize) {}
 
+    // safety: this marker has no accessible storage. callers must select an allocated memory
+    // backend before copying.
     unsafe fn copy_to_host(_dst: *mut u8, _src: *const u8, _bytes: usize) -> error::Result<()> {
         unreachable!("NoHostAccess holds no storage")
     }
 
+    // safety: this marker has no accessible storage. callers must select an allocated memory
+    // backend before copying.
     unsafe fn copy_from_host(_dst: *mut u8, _src: *const u8, _bytes: usize) -> error::Result<()> {
         unreachable!("NoHostAccess holds no storage")
     }
 }
 
-impl MemorySpace for NoHostAccess {}
+// safety: all allocation requests fail, so the marker exposes no live address.
+unsafe impl MemorySpace for NoHostAccess {}
 
 // =============================================================================
 // memory block
@@ -126,7 +146,11 @@ pub struct MemoryBlock<M: MemoryStorage> {
     _space: PhantomData<M>,
 }
 
+// safety: the move transfers the entire allocation and its sole release obligation to the
+// receiving thread.
 unsafe impl<M: MemoryStorage> Send for MemoryBlock<M> {}
+// safety: shared access exposes only the address and length. dereferencing the address requires a
+// separately synchronized borrow.
 unsafe impl<M: MemoryStorage> Sync for MemoryBlock<M> {}
 
 impl<M: MemoryStorage> MemoryBlock<M> {
@@ -149,7 +173,19 @@ impl<M: MemoryStorage> MemoryBlock<M> {
 
     /// allocate storage for `count` elements of type T.
     pub fn for_elements<T>(count: usize) -> error::Result<Self> {
-        Self::new(count * std::mem::size_of::<T>())
+        if std::mem::size_of::<T>() == 0 || std::mem::align_of::<T>() > M::PREFERRED_ALIGNMENT {
+            return Err(error::XpuError {
+                operation: "for_elements",
+                code: -1,
+                detail: "unsupported element size or alignment".into(),
+            });
+        }
+        let bytes = count.checked_mul(std::mem::size_of::<T>()).ok_or_else(|| error::XpuError {
+            operation: "for_elements",
+            code: -1,
+            detail: "element count overflows the byte length".into(),
+        })?;
+        Self::new(bytes)
     }
 
     /// raw pointer, reinterpreted as *const T.
@@ -186,7 +222,8 @@ impl<M: MemoryStorage> MemoryBlock<M> {
 impl<M: MemoryStorage> Drop for MemoryBlock<M> {
     fn drop(&mut self) {
         if !self.ptr.is_null() && self.bytes > 0 {
-            M::deallocate(self.ptr, self.bytes);
+            // safety: this block uniquely owns the live allocation from M with this exact size.
+            unsafe { M::deallocate(self.ptr, self.bytes) };
             self.ptr = std::ptr::null_mut();
         }
     }
@@ -204,11 +241,16 @@ pub struct HostMemory;
 const HOST_ALIGNMENT: usize = 64; // cache line
 
 fn host_alloc_zeroed(bytes: usize) -> error::Result<*mut u8> {
+    if bytes == 0 {
+        return Err(error::XpuError::new("empty host allocation", -1));
+    }
     let layout = std::alloc::Layout::from_size_align(bytes, HOST_ALIGNMENT).map_err(|_| error::XpuError {
         operation: "host_alloc",
         code: -1,
         detail: "invalid layout".into(),
     })?;
+    // safety: the layout has validated size and alignment and the allocation path requests a
+    // nonzero byte count.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
     if ptr.is_null() {
         return Err(error::XpuError {
@@ -222,12 +264,15 @@ fn host_alloc_zeroed(bytes: usize) -> error::Result<*mut u8> {
 
 fn host_dealloc(ptr: *mut u8, bytes: usize) {
     let layout = std::alloc::Layout::from_size_align(bytes, HOST_ALIGNMENT).expect("invalid layout");
+    // safety: the live pointer was allocated with this byte length and host alignment. the owner
+    // releases it exactly once.
     unsafe {
         std::alloc::dealloc(ptr, layout);
     }
 }
 
-impl MemoryStorage for HostMemory {
+// safety: the host allocator provides aligned, zeroed storage that stays host-accessible until release.
+unsafe impl MemoryStorage for HostMemory {
     type HostAccess = HostMemory;
     const IS_HOST_ACCESSIBLE: bool = true;
     const IS_HOST_RESIDENT: bool = true;
@@ -239,22 +284,32 @@ impl MemoryStorage for HostMemory {
         host_alloc_zeroed(bytes)
     }
 
-    fn deallocate(ptr: *mut u8, bytes: usize) {
+    // safety: the owner returns the original pointer and layout once after the final use.
+    unsafe fn deallocate(ptr: *mut u8, bytes: usize) {
         host_dealloc(ptr, bytes)
     }
 
+    // safety: the caller supplies disjoint ranges valid for the byte count, with initialized
+    // source bytes, exclusive destination access and completed prior writes.
     unsafe fn copy_to_host(dst: *mut u8, src: *const u8, bytes: usize) -> error::Result<()> {
+        // safety: the copy contract supplies disjoint live ranges of the requested length and
+        // exclusive access to the destination.
         unsafe { std::ptr::copy_nonoverlapping(src, dst, bytes) };
         Ok(())
     }
 
+    // safety: the caller supplies disjoint ranges valid for the byte count, with initialized
+    // source bytes, exclusive destination access and completed prior writes.
     unsafe fn copy_from_host(dst: *mut u8, src: *const u8, bytes: usize) -> error::Result<()> {
+        // safety: the copy contract supplies disjoint live ranges of the requested length and
+        // exclusive access to the destination.
         unsafe { std::ptr::copy_nonoverlapping(src, dst, bytes) };
         Ok(())
     }
 }
 
-impl MemorySpace for HostMemory {}
+// safety: the host allocator provides aligned, zeroed storage that stays host-accessible until release.
+unsafe impl MemorySpace for HostMemory {}
 
 // =============================================================================
 // opaque host storage
@@ -266,7 +321,8 @@ impl MemorySpace for HostMemory {}
 /// and the compiler rejects any field view, coordinate read or write on it.
 pub struct HostOpaque;
 
-impl MemoryStorage for HostOpaque {
+// safety: the underlying host allocation has the host layout and only the executor can form a host view.
+unsafe impl MemoryStorage for HostOpaque {
     type HostAccess = NoHostAccess;
     const IS_HOST_ACCESSIBLE: bool = false;
     const IS_HOST_RESIDENT: bool = true;
@@ -278,16 +334,25 @@ impl MemoryStorage for HostOpaque {
         host_alloc_zeroed(bytes)
     }
 
-    fn deallocate(ptr: *mut u8, bytes: usize) {
+    // safety: the owner returns the original pointer and layout once after the final use.
+    unsafe fn deallocate(ptr: *mut u8, bytes: usize) {
         host_dealloc(ptr, bytes)
     }
 
+    // safety: the caller supplies disjoint ranges valid for the byte count, with initialized
+    // source bytes, exclusive destination access and completed prior writes.
     unsafe fn copy_to_host(dst: *mut u8, src: *const u8, bytes: usize) -> error::Result<()> {
+        // safety: the copy contract supplies disjoint live ranges of the requested length and
+        // exclusive access to the destination.
         unsafe { std::ptr::copy_nonoverlapping(src, dst, bytes) };
         Ok(())
     }
 
+    // safety: the caller supplies disjoint ranges valid for the byte count, with initialized
+    // source bytes, exclusive destination access and completed prior writes.
     unsafe fn copy_from_host(dst: *mut u8, src: *const u8, bytes: usize) -> error::Result<()> {
+        // safety: the copy contract supplies disjoint live ranges of the requested length and
+        // exclusive access to the destination.
         unsafe { std::ptr::copy_nonoverlapping(src, dst, bytes) };
         Ok(())
     }
@@ -319,6 +384,8 @@ mod tests {
     fn host_block_write_read() {
         let mut block = MemoryBlock::<HostMemory>::for_elements::<f64>(10).unwrap();
         let ptr = block.as_mut_ptr::<f64>();
+        // safety: the host allocation holds ten aligned test entries and remains exclusively owned
+        // throughout initialization and readback.
         unsafe {
             for ii in 0..10 {
                 *ptr.add(ii) = ii as f64;
@@ -333,5 +400,20 @@ mod tests {
     fn empty_block() {
         let block = MemoryBlock::<HostMemory>::new(0).unwrap();
         assert!(block.is_empty());
+    }
+
+    #[test]
+    fn the_host_allocator_rejects_invalid_element_layouts() {
+        #[repr(align(128))]
+        struct Overaligned { _value: u8 }
+        assert!(HostMemory::allocate(0).is_err());
+        assert!(MemoryBlock::<HostMemory>::for_elements::<()>(1).is_err());
+        assert!(MemoryBlock::<HostMemory>::for_elements::<Overaligned>(1).is_err());
+    }
+
+    #[test]
+    fn an_overflowing_element_count_fails_before_allocation() {
+        let wraps_to_zero = usize::MAX / std::mem::size_of::<u64>() + 1;
+        assert!(MemoryBlock::<HostMemory>::for_elements::<u64>(wraps_to_zero).is_err());
     }
 }

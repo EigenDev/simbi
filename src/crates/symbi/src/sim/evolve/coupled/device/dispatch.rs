@@ -156,6 +156,8 @@ pub(super) mod gpu {
             let mut args = [(&raw mut frame).cast(), (&raw mut lanes).cast()];
             // the driver copies the two by-value arguments during launch.
             // the plan and borrowed stage store own all referenced blocks.
+            // safety: the packed arguments match the compiled entry point in order, width and
+            // alignment. the owning buffers remain live until the stream completes.
             unsafe {
                 runtime.launch(kernel, LaunchConfig::for_1d(lanes, 64), &mut args)?;
             }

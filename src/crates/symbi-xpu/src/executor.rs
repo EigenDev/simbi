@@ -35,6 +35,8 @@ impl<S: ExecutionSpace> Executor<S> {
         config: LaunchConfig,
         args: &mut KernelArgs,
     ) -> Result<Token<S>> {
+        // safety: the packed arguments match the compiled entry point in order, width and
+        // alignment. the owning buffers remain live until the stream completes.
         unsafe {
             S::launch(&self.stream, kernel, config, args.as_mut_slice())?;
         }

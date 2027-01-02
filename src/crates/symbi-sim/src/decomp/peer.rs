@@ -219,7 +219,7 @@ impl<Sc: Scalar + 'static> HaloTransport<Sc> for PeerCopy {
         }
 
         let n = src_region.volume();
-        debug_assert_eq!(n, dst_region.volume(), "src/dst strip shapes differ");
+        assert_eq!(n, dst_region.volume(), "src/dst strip shapes differ");
         if n == 0 {
             return;
         }
@@ -273,7 +273,9 @@ impl<Sc: Scalar + 'static> HaloTransport<Sc> for PeerCopy {
 
             // stage 2: move the contiguous buffer across the link (synchronous).
             crate::driver::prof("halo_peer_move", || {
-                memcpy_peer(dst_buf_ptr, dst_dev, src_buf_ptr, src_dev, n * width)
+                // safety: the pool reserves separate strips of n elements on each device.
+                // the gather has synchronized and the scatter starts after this call.
+                unsafe { memcpy_peer(dst_buf_ptr, dst_dev, src_buf_ptr, src_dev, n * width) }
                     .expect("device peer copy failed")
             });
 

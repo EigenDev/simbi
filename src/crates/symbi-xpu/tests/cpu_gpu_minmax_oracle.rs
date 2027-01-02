@@ -67,6 +67,8 @@ fn launch_source(cuda: &str, name: &str, params: &[Vec<f64>], n_out: usize) -> V
     for (i, data) in params.iter().enumerate() {
         let p = blocks[i].as_mut_ptr::<f64>();
         for (j, &v) in data.iter().enumerate() {
+            // safety: the host owns the full aligned managed array while initializing the fixture,
+            // before the first device launch.
             unsafe {
                 *p.add(j) = v;
             }
@@ -80,6 +82,8 @@ fn launch_source(cuda: &str, name: &str, params: &[Vec<f64>], n_out: usize) -> V
         args.push(p);
     }
     args.push(&grid);
+    // safety: the packed arguments match the compiled entry point in order, width and alignment.
+    // the owning buffers remain live until the stream completes.
     unsafe {
         exec.launch(&kernel, LaunchConfig::for_1d(grid, 64), &mut args)
             .unwrap();
@@ -89,6 +93,8 @@ fn launch_source(cuda: &str, name: &str, params: &[Vec<f64>], n_out: usize) -> V
     (n_in..nbuf)
         .map(|i| {
             let p = blocks[i].as_ptr::<f64>();
+            // safety: the synchronized launch initialized the sampled range in managed memory and
+            // its owner remains live during readback.
             (0..n).map(|j| unsafe { *p.add(j) }).collect()
         })
         .collect()

@@ -315,7 +315,8 @@ struct CountedHost;
 
 static LIVE_ALLOCATIONS: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
-impl MemoryStorage for CountedHost {
+// safety: allocation accounting forwards the original host layout and synchronization contract.
+unsafe impl MemoryStorage for CountedHost {
     type HostAccess = CountedHost;
     const IS_HOST_ACCESSIBLE: bool = HostMemory::IS_HOST_ACCESSIBLE;
     const IS_HOST_RESIDENT: bool = HostMemory::IS_HOST_RESIDENT;
@@ -328,21 +329,32 @@ impl MemoryStorage for CountedHost {
         HostMemory::allocate(bytes)
     }
 
-    fn deallocate(ptr: *mut u8, bytes: usize) {
+    // safety: the owner returns the original pointer and layout once after the final use.
+    unsafe fn deallocate(ptr: *mut u8, bytes: usize) {
         LIVE_ALLOCATIONS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        HostMemory::deallocate(ptr, bytes)
+        // safety: allocation delegated to the host with this same size.
+        unsafe { HostMemory::deallocate(ptr, bytes) }
     }
 
+    // safety: the caller supplies disjoint ranges valid for the byte count, with initialized
+    // source bytes, exclusive destination access and completed prior writes.
     unsafe fn copy_to_host(dst: *mut u8, src: *const u8, bytes: usize) -> symbi_xpu::Result<()> {
+        // safety: the copy contract supplies disjoint live ranges of the requested length and
+        // exclusive access to the destination.
         unsafe { HostMemory::copy_to_host(dst, src, bytes) }
     }
 
+    // safety: the caller supplies disjoint ranges valid for the byte count, with initialized
+    // source bytes, exclusive destination access and completed prior writes.
     unsafe fn copy_from_host(dst: *mut u8, src: *const u8, bytes: usize) -> symbi_xpu::Result<()> {
+        // safety: the copy contract supplies disjoint live ranges of the requested length and
+        // exclusive access to the destination.
         unsafe { HostMemory::copy_from_host(dst, src, bytes) }
     }
 }
 
-impl MemorySpace for CountedHost {}
+// safety: allocation accounting forwards the original host layout and synchronization contract.
+unsafe impl MemorySpace for CountedHost {}
 
 /// the destination field's last handle is dropped between the strip's packing and the
 /// completion: the queue keeps the allocation until the strip has landed, then releases it.

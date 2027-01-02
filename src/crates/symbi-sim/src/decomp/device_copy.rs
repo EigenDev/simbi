@@ -95,6 +95,8 @@ impl<Sc: Scalar + 'static> HaloTransport<Sc> for DeviceCopy {
                 .zip(strip_offsets("destination", ddom, dst_region))
                 .enumerate()
             {
+                // safety: the host owns the source and destination index tables during
+                // initialization. both reserve one entry per transfer.
                 unsafe {
                     *sp.add(i) = from;
                     *dp.add(i) = to;
@@ -112,6 +114,8 @@ impl<Sc: Scalar + 'static> HaloTransport<Sc> for DeviceCopy {
             args.push(&n_u32);
 
             let config = LaunchConfig::for_1d(n_u32, 64);
+            // safety: the index tables and source fields remain live through packing. the argument
+            // widths match the selected strip kernel.
             unsafe {
                 current_dispatcher()
                     .runtime()
@@ -156,6 +160,8 @@ fn launch_strip_kernel(
     args.push(&b);
     args.push(&idx_ptr);
     args.push(&n_u32);
+    // safety: the packed bytes and destination table remain live through scatter. the table uses
+    // offsets in the destination field.
     unsafe {
         current_dispatcher()
             .runtime()
@@ -203,6 +209,8 @@ pub(super) fn write_region_offsets<const D: usize>(
     idx: *mut u32,
 ) {
     for (i, cell) in region.iter().enumerate() {
+        // safety: the index buffer has one writable slot per enumerated cell and the host
+        // initializes it before launch.
         unsafe { *idx.add(i) = domain.flat_index(cell) as u32 };
     }
 }

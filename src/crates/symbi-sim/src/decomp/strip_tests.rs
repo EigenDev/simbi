@@ -65,6 +65,8 @@ fn strip_offsets_address_the_cells_a_view_addresses_in_either_width() {
                 for (cell, offset) in region.iter().zip(&offsets) {
                     assert!((*offset as usize) < domain.volume(), "offset {offset} of {cell:?} lies past the field's {} elements", domain.volume());
                     // the element at the offset is the element the view holds for the cell
+                    // safety: the test offsets are drawn from the live host field domain and reads
+                    // precede the transfer.
                     let stored = unsafe { *field.as_ptr().add(*offset as usize) };
                     assert_eq!(stored, *field.view().at(cell), "offset {offset} of {cell:?}");
                 }
@@ -78,6 +80,8 @@ fn strip_offsets_address_the_cells_a_view_addresses_in_either_width() {
             let to: Vec<u32> = super::strip_offsets("destination", &domain, &ghost).collect();
             let base = field.as_ptr() as *mut $s;
             for (from, to) in from.iter().zip(&to) {
+                // safety: each pair indexes the host fixture's allocation and the serial loop owns
+                // all writes.
                 unsafe { *base.add(*to as usize) = *base.add(*from as usize) };
             }
             for (source, target) in interior.iter().zip(ghost.iter()) {

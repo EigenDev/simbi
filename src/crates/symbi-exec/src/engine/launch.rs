@@ -330,6 +330,8 @@ fn run_gpu<B: GpuBackend, Sc: Scalar + OrderedNumeric>(
                 fi += 1;
             }
         }
+        // safety: the packed arguments match the compiled entry point in order, width and
+        // alignment. the owning buffers remain live until the stream completes.
         unsafe {
             B::dispatcher()
                 .runtime()

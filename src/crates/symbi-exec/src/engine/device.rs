@@ -77,6 +77,8 @@ fn with_cached_segmented_result<Sc: Scalar + OrderedNumeric, R>(
     let bytes_needed = dropped_offset + std::mem::size_of::<u64>();
     with_device_slot(slots, bytes_needed, |b| b.next_power_of_two().max(256), "unified alloc for segmented reduction result", |base| {
         let acc = base.cast::<Sc>();
+        // safety: the scratch allocation reserves an aligned counter after the reduction bins,
+        // including its full u64 width.
         let dropped = unsafe { base.add(dropped_offset).cast::<u64>() };
         f(acc, dropped)
     })
@@ -158,6 +160,8 @@ fn launch_field_reduce<B: GpuBackend, Sc: Scalar + OrderedNumeric, Mem: MemorySt
             args.push(d);
         }
         args.push(&partials_arg);
+        // safety: the packed arguments match the compiled entry point in order, width and
+        // alignment. the owning buffers remain live until the stream completes.
         unsafe {
             B::dispatcher()
                 .runtime()
@@ -188,6 +192,8 @@ pub(super) fn field_reduce_batch_device<B: GpuBackend, Sc: Scalar + OrderedNumer
     let total: usize = blocks.iter().sum();
     with_cached_partials::<Sc, Vec<f64>>(total * std::mem::size_of::<Sc>(), |partials_ptr| {
         for (k, (field, domain)) in items.iter().enumerate() {
+            // safety: the prefix offsets reserve one disjoint partial per reduction block inside
+            // the live scratch allocation.
             launch_field_reduce::<B, Sc, Mem, D>(field, domain, op, unsafe { partials_ptr.add(offsets[k]) });
         }
         ctx_sync();
@@ -195,6 +201,8 @@ pub(super) fn field_reduce_batch_device<B: GpuBackend, Sc: Scalar + OrderedNumer
         // combined each block; this combines the blocks
         let (identity, combine) = host_identity_combine(op);
         (0..items.len())
+            // safety: the completed reduction initialized exactly the block span beginning at this
+            // offset in host-visible scratch.
             .map(|k| (0..blocks[k]).fold(identity, |acc, b| combine(acc, unsafe { (*partials_ptr.add(offsets[k] + b)).to_f64() })))
             .collect()
     })
@@ -263,6 +271,8 @@ fn launch_field_sum_exact<B: GpuBackend, Sc: Scalar + OrderedNumeric, Mem: Memor
     let buf_lo: Vec<i32> = (0..D).map(|a| alloc.spaces[a].lo as i32).collect();
     let num_blocks = total_cells.div_ceil(REDUCTION_BLOCK_SIZE);
     let total_ptr = base;
+    // safety: the workspace includes the total words followed by a disjoint exact-sum partial
+    // region.
     let partials_ptr = unsafe { base.add(EXACT_SUM_WORDS) };
     let kernel = B::dispatcher().jit_kernel_keyed(&desc.source, &format!("{name}#{}", if is_f64 { "f64" } else { "f32" }), &name);
     let fold_kernel = B::dispatcher().jit_kernel_keyed(&fold.source, fold_name, fold_name);
@@ -278,6 +288,8 @@ fn launch_field_sum_exact<B: GpuBackend, Sc: Scalar + OrderedNumeric, Mem: Memor
             args.push(d);
         }
         args.push(&partials_arg);
+        // safety: the packed arguments match the compiled entry point in order, width and
+        // alignment. the owning buffers remain live until the stream completes.
         unsafe {
             B::dispatcher()
                 .runtime()
@@ -289,6 +301,8 @@ fn launch_field_sum_exact<B: GpuBackend, Sc: Scalar + OrderedNumeric, Mem: Memor
         args.push(&partials_arg);
         args.push(&num_blocks);
         args.push(&total_arg);
+        // safety: the packed arguments match the compiled entry point in order, width and
+        // alignment. the owning buffers remain live until the stream completes.
         unsafe {
             B::dispatcher()
                 .runtime()
@@ -304,8 +318,12 @@ fn read_exact_sum(total_ptr: *const u64) -> crate::exact_sum::ExactSum {
     use crate::exact_sum::{DIGITS, ExactSum};
     let mut digits = [0i64; DIGITS];
     for (k, digit) in digits.iter_mut().enumerate() {
+        // safety: the synchronized total contains one initialized word for each digit in the fixed
+        // accumulator.
         *digit = unsafe { *total_ptr.add(k) } as i64;
     }
+    // safety: the total reserves the word after the final digit for flags, initialized by the
+    // completed reduction.
     let flags = unsafe { *total_ptr.add(DIGITS) };
     ExactSum::from_uncarried(&digits, flags).unwrap_or_else(|e| panic!("the device exact sum's words: {e}"))
 }
@@ -330,11 +348,15 @@ pub(super) fn field_sums_exact_device<B: GpuBackend, Sc: Scalar + OrderedNumeric
     with_cached_exact_words(words, |base| {
         for (k, (field, domain)) in items.iter().enumerate() {
             if spans[k] > 0 {
+                // safety: each nonempty field has a separate span containing its total and all
+                // block partials.
                 launch_field_sum_exact::<B, Sc, Mem, D>(field, domain, unsafe { base.add(offsets[k]) });
             }
         }
         ctx_sync();
         (0..items.len())
+            // safety: the nonempty span starts with the complete synchronized total in
+            // host-visible scratch.
             .map(|k| if spans[k] == 0 { ExactSum::new() } else { read_exact_sum(unsafe { base.add(offsets[k]) }) })
             .collect()
     })
@@ -424,8 +446,12 @@ pub(super) fn field_segmented_reduce_device<
         // seed the accumulators with the op's identity. `Add` wants zero, but `Min`/`Max` want
         // their sentinel, so the seed is written explicitly rather than left as zeroed memory.
         for i in 0..n_slots {
+            // safety: the host owns all accumulator slots through initialization and the index is
+            // below the bin count.
             unsafe { *acc_ptr.add(i) = Sc::from_f64(identity) };
         }
+        // safety: the aligned counter follows the bins inside this host-visible allocation and the
+        // device has yet to launch.
         unsafe { *dropped_ptr = 0 };
         let acc_arg = acc_ptr as *const u8;
         let dropped_arg = dropped_ptr as *const u8;
@@ -449,6 +475,8 @@ pub(super) fn field_segmented_reduce_device<
             }
             args.push(&acc_arg);
             args.push(&dropped_arg);
+            // safety: the packed arguments match the compiled entry point in order, width and
+            // alignment. the owning buffers remain live until the stream completes.
             unsafe {
                 B::dispatcher()
                     .runtime()
@@ -461,8 +489,11 @@ pub(super) fn field_segmented_reduce_device<
         ctx_sync();
 
         let out = (0..n_slots)
+            // safety: the synchronized result has one initialized scalar per bin and the iterator
+            // stays within that count.
             .map(|i| unsafe { (*acc_ptr.add(i)).to_f64() })
             .collect();
+        // safety: the aligned counter remains live through the synchronized host read.
         let dropped = unsafe { *dropped_ptr };
         SegmentedReduction {
             values: out,

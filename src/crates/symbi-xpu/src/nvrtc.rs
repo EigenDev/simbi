@@ -25,6 +25,7 @@ type nvrtcProgram = *mut c_void;
 
 const NVRTC_SUCCESS: nvrtcResult = 0;
 
+// safety: the bindings use the NVRTC C ABI for program handles, sizes and option arrays.
 unsafe extern "C" {
     fn nvrtcCreateProgram(
         prog: *mut nvrtcProgram,
@@ -76,6 +77,8 @@ pub fn compile_ptx(source: &str, kernel_name: &str) -> error::Result<Vec<u8>> {
 
     let mut prog: nvrtcProgram = std::ptr::null_mut();
     check(
+        // safety: the source and program name are live C strings. the compiler receives a writable
+        // program handle and zero headers.
         unsafe {
             nvrtcCreateProgram(
                 &mut prog,
@@ -90,9 +93,12 @@ pub fn compile_ptx(source: &str, kernel_name: &str) -> error::Result<Vec<u8>> {
     )?;
 
     let opts: [*const c_char; 1] = [arch.as_ptr()];
+    // safety: the option count matches the array of live C string pointers for this program.
     let res = unsafe { nvrtcCompileProgram(prog, opts.len() as c_int, opts.as_ptr()) };
     if res != NVRTC_SUCCESS {
         let log = program_log(prog);
+        // safety: the failed program remains owned here and is destroyed once after reading its
+        // log.
         unsafe {
             let _ = nvrtcDestroyProgram(&mut prog);
         }
@@ -105,14 +111,18 @@ pub fn compile_ptx(source: &str, kernel_name: &str) -> error::Result<Vec<u8>> {
 
     let mut size: usize = 0;
     check(
+        // safety: the successfully compiled program remains live and the byte count output is
+        // writable.
         unsafe { nvrtcGetPTXSize(prog, &mut size) },
         "nvrtcGetPTXSize",
     )?;
     let mut ptx = vec![0u8; size];
     check(
+        // safety: the output buffer holds the byte count reported by this same compiled program.
         unsafe { nvrtcGetPTX(prog, ptx.as_mut_ptr() as *mut c_char) },
         "nvrtcGetPTX",
     )?;
+    // safety: the image has been copied and this caller still owns the live program handle.
     unsafe {
         let _ = nvrtcDestroyProgram(&mut prog);
     }
@@ -122,10 +132,12 @@ pub fn compile_ptx(source: &str, kernel_name: &str) -> error::Result<Vec<u8>> {
 /// read the NVRTC program log (compiler diagnostics) for a failed compile.
 fn program_log(prog: nvrtcProgram) -> String {
     let mut size: usize = 0;
+    // safety: the log size output is a writable size_t slot and the program is still live.
     if unsafe { nvrtcGetProgramLogSize(prog, &mut size) } != NVRTC_SUCCESS || size <= 1 {
         return String::new();
     }
     let mut buf = vec![0u8; size];
+    // safety: the writable buffer has the exact log capacity just reported for this program.
     if unsafe { nvrtcGetProgramLog(prog, buf.as_mut_ptr() as *mut c_char) } != NVRTC_SUCCESS {
         return String::new();
     }

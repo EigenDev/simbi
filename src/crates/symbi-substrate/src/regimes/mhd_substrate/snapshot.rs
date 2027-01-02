@@ -30,11 +30,15 @@ pub(crate) fn snapshot<'s, const D: usize, const DOF: usize, Mem, Sc>(
     let (grid, dlo) = exec_layout(&sim.geom.allocated);
 
     let inb = |f: &'s Field<Sc, D, Mem>| Buf {
+        // safety: the stage retains this read-only field for the launch and writes a separate
+        // bank.
         handle: unsafe { symbi_exec::policy::bind_input(f) },
         lo: &alo,
         extent: &aext,
     };
     let outb = |f: &'s Field<Sc, D, Mem>| Buf {
+        // safety: the destination bank is distinct from each input and this stage owns its writes
+        // until completion.
         handle: unsafe { symbi_exec::policy::bind_output(f) },
         lo: &alo,
         extent: &aext,
@@ -178,11 +182,15 @@ pub(crate) fn snapshot_stage<'s, const D: usize, const DOF: usize, Mem, Sc>(
     let (alo, aext, _) = alloc_layout(&sim.geom.allocated);
     let (grid, dlo) = exec_layout(&sim.geom.allocated);
     let inb = |f: &'s Field<Sc, D, Mem>| Buf {
+        // safety: the stage retains this read-only field for the launch and writes a separate
+        // bank.
         handle: unsafe { symbi_exec::policy::bind_input(f) },
         lo: &alo,
         extent: &aext,
     };
     let outb = |f: &'s Field<Sc, D, Mem>| Buf {
+        // safety: the destination bank is distinct from each input and this stage owns its writes
+        // until completion.
         handle: unsafe { symbi_exec::policy::bind_output(f) },
         lo: &alo,
         extent: &aext,
@@ -248,11 +256,15 @@ pub(crate) fn fofc_copy_fields<const D: usize, Sc, Mem>(
             let inv = KernelInvocation {
                 buffers: vec![
                     Buf {
+                        // safety: the stage retains this read-only field for the launch and writes
+                        // a separate bank.
                         handle: unsafe { symbi_exec::policy::bind_input(*src) },
                         lo: &l,
                         extent: &ext,
                     },
                     Buf {
+                        // safety: the destination bank is distinct from each input and this stage
+                        // owns its writes until completion.
                         handle: unsafe { symbi_exec::policy::bind_output(*dst) },
                         lo: &l,
                         extent: &ext,

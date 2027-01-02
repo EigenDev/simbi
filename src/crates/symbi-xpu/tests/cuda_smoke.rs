@@ -28,11 +28,14 @@ fn memory_block_unified() {
 
     let ptr = block.as_mut_ptr::<f64>();
     for ii in 0..100 {
+        // safety: the host owns the full aligned managed array while initializing the fixture,
+        // before the first device launch.
         unsafe {
             *ptr.add(ii) = ii as f64;
         }
     }
     for ii in 0..100 {
+        // safety: the host reads the same initialized entries of the live managed allocation.
         assert_eq!(unsafe { *ptr.add(ii) }, ii as f64);
     }
 }
@@ -58,6 +61,8 @@ extern \"C\" __global__ void double_it(const double* src, double* dst, unsigned 
 
     let sp = src.as_mut_ptr::<f64>();
     for ii in 0..nn {
+        // safety: the host owns the full aligned managed array while initializing the fixture,
+        // before the first device launch.
         unsafe {
             *sp.add(ii) = ii as f64;
         }
@@ -71,6 +76,8 @@ extern \"C\" __global__ void double_it(const double* src, double* dst, unsigned 
     args.push(&dst_ptr);
     args.push(&nu);
 
+    // safety: the packed arguments match the compiled entry point in order, width and alignment.
+    // the owning buffers remain live until the stream completes.
     unsafe {
         exec.launch(&kernel, LaunchConfig::for_1d(nu, 256), &mut args)
             .unwrap();
@@ -80,6 +87,8 @@ extern \"C\" __global__ void double_it(const double* src, double* dst, unsigned 
     let dp = dst.as_ptr::<f64>();
     for ii in 0..nn {
         let expected = ii as f64 * 2.0;
+        // safety: the synchronized launch initialized the sampled range in managed memory and its
+        // owner remains live during readback.
         let got = unsafe { *dp.add(ii) };
         assert!(
             (got - expected).abs() < 1e-12,
@@ -108,6 +117,8 @@ extern \"C\" __global__ void noop_kernel(unsigned int n) {
     let mut args = KernelArgs::new();
     args.push(&nu);
 
+    // safety: the packed arguments match the compiled entry point in order, width and alignment.
+    // the owning buffers remain live until the stream completes.
     let token = unsafe {
         exec1
             .launch(&kernel, LaunchConfig::for_1d(1, 1), &mut args)

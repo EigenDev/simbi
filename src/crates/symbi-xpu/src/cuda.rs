@@ -48,6 +48,8 @@ const CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED: CUresult = 704;
 // raw CUDA driver API bindings
 // =============================================================================
 
+// safety: the declarations use the CUDA driver C ABI, including versioned symbols and opaque
+// handle widths.
 unsafe extern "C" {
     fn cuInit(flags: c_uint) -> CUresult;
     fn cuDeviceGet(device: *mut CUdevice, ordinal: c_int) -> CUresult;
@@ -115,10 +117,12 @@ const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 pub fn device_compute_capability() -> error::Result<(i32, i32)> {
     ensure_init()?;
     let mut dev: CUdevice = 0;
+    // safety: the initialized driver writes a device handle into a local slot for ordinal zero.
     unsafe {
         check(cuDeviceGet(&mut dev, 0), "cuDeviceGet")?;
     }
     let (mut major, mut minor): (c_int, c_int) = (0, 0);
+    // safety: the device lookup succeeded and both attribute outputs are live c_int slots.
     unsafe {
         check(
             cuDeviceGetAttribute(
@@ -155,14 +159,17 @@ pub struct DeviceInfo {
 pub fn device_info() -> error::Result<DeviceInfo> {
     ensure_init()?;
     let mut count: c_int = 0;
+    // safety: the initialized driver writes the device count to a local c_int slot.
     unsafe {
         check(cuDeviceGetCount(&mut count), "cuDeviceGetCount")?;
     }
     let mut dev: CUdevice = 0;
+    // safety: the initialized driver receives a writable device slot for ordinal zero.
     unsafe {
         check(cuDeviceGet(&mut dev, 0), "cuDeviceGet")?;
     }
     let mut name_buf = [0_i8; 256];
+    // safety: the device name buffer stays writable for its exact byte capacity through the call.
     unsafe {
         check(
             cuDeviceGetName(name_buf.as_mut_ptr(), name_buf.len() as c_int, dev),
@@ -176,6 +183,7 @@ pub fn device_info() -> error::Result<DeviceInfo> {
         .collect();
     let name = String::from_utf8_lossy(&name_bytes).into_owned();
     let mut total_bytes: usize = 0;
+    // safety: the runtime writes the selected device memory size to a local size_t slot.
     unsafe {
         check(
             cuDeviceTotalMem_v2(&mut total_bytes, dev),
@@ -194,6 +202,7 @@ pub fn device_info() -> error::Result<DeviceInfo> {
 /// block until all outstanding work on the current CUDA context finishes.
 /// panics on driver error, the only recovery available to dispatch code at this point.
 pub fn ctx_sync() {
+    // safety: the calling thread has selected the context whose outstanding work is being joined.
     let res = unsafe { cuCtxSynchronize() };
     if res != CUDA_SUCCESS {
         panic!("cuCtxSynchronize failed: error {}", res);
@@ -212,13 +221,18 @@ fn check(res: CUresult, op: &'static str) -> error::Result<()> {
 // CUDA initialization: a per-device context registry
 // =============================================================================
 
+// safety: the context functions use the CUDA driver ABI and pointer-sized context handles.
 unsafe extern "C" {
     fn cuCtxSetCurrent(ctx: CUcontext) -> CUresult;
 }
 
 #[derive(Clone, Copy)]
 struct SyncCtx(CUcontext);
+// safety: the retained primary context remains valid across threads and each user binds it to its
+// thread.
 unsafe impl Send for SyncCtx {}
+// safety: the shared primary handle is immutable and the driver maintains current-context state
+// per thread.
 unsafe impl Sync for SyncCtx {}
 
 pub use crate::device_scope::{MAX_GPUS, current_device, with_device};
@@ -236,6 +250,8 @@ pub fn pci_bus_id() -> error::Result<String> {
     let count = device_count()?;
     let mut dev: CUdevice = 0;
     let mut buf = [0 as c_char; 64];
+    // safety: the device query receives an initialized ordinal and the actual capacity of the
+    // writable PCI text buffer.
     unsafe {
         check(cuDeviceGet(&mut dev, physical_device(current_device(), count)), "cuDeviceGet")?;
         check(cuDeviceGetPCIBusId(buf.as_mut_ptr(), buf.len() as c_int, dev), "cuDeviceGetPCIBusId")?;
@@ -252,6 +268,8 @@ fn c_text(buf: &[c_char]) -> String {
 /// number of cuda devices visible to the process.
 pub fn device_count() -> error::Result<i32> {
     let mut count: c_int = 0;
+    // safety: the driver initialization takes zero flags and the count query receives a writable
+    // integer.
     unsafe {
         check(cuInit(0), "cuInit")?;
         check(cuDeviceGetCount(&mut count), "cuDeviceGetCount")?;
@@ -270,6 +288,8 @@ fn device_ctx(ord: i32) -> CUcontext {
     );
     CUDA_CTX[ord as usize]
         .get_or_init(|| {
+            // safety: the checked ordinal indexes one context slot. OnceLock serializes
+            // primary-context retention for that slot.
             unsafe {
                 // these panics are acceptable — init happens once per device at startup.
                 check(cuInit(0), "cuInit").expect("cuInit failed");
@@ -302,6 +322,7 @@ fn device_ctx(ord: i32) -> CUcontext {
 /// ensure device `ord`'s context exists and is current on this thread; returns it.
 fn ensure_init_device(ord: i32) -> error::Result<CUcontext> {
     let ctx = device_ctx(ord);
+    // safety: the selected primary context is retained for the process lifetime.
     unsafe { check(cuCtxSetCurrent(ctx), "cuCtxSetCurrent")? };
     Ok(ctx)
 }
@@ -329,6 +350,8 @@ pub(crate) fn select_device(ord: i32) -> Result<(), String> {
 /// ordinals map onto physical devices the same way contexts do (modulo the device count).
 pub fn can_access_peer(ord: i32, peer: i32) -> error::Result<bool> {
     let mut count: c_int = 0;
+    // safety: initialization uses reserved flags set to zero and the device count output is a
+    // local integer.
     unsafe {
         check(cuInit(0), "cuInit")?;
         check(cuDeviceGetCount(&mut count), "cuDeviceGetCount")?;
@@ -338,6 +361,8 @@ pub fn can_access_peer(ord: i32, peer: i32) -> error::Result<bool> {
     }
     let (mut a, mut b): (CUdevice, CUdevice) = (0, 0);
     let mut flag: c_int = 0;
+    // safety: the device handles come from checked driver lookups and the access flag is a
+    // writable integer.
     unsafe {
         check(cuDeviceGet(&mut a, physical_device(ord, count)), "cuDeviceGet")?;
         check(cuDeviceGet(&mut b, physical_device(peer, count)), "cuDeviceGet")?;
@@ -355,6 +380,8 @@ pub fn can_access_peer(ord: i32, peer: i32) -> error::Result<bool> {
 pub fn enable_peer_access(ord: i32, peer: i32) -> error::Result<()> {
     let peer_ctx = device_ctx(peer);
     with_device(ord, || {
+        // safety: the peer primary context remains retained and the current context owns the
+        // access grant.
         let res = unsafe { cuCtxEnablePeerAccess(peer_ctx, 0) };
         if res == CUDA_SUCCESS || res == CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED {
             Ok(())
@@ -368,7 +395,11 @@ pub fn enable_peer_access(ord: i32, peer: i32) -> error::Result<()> {
 /// synchronously, over the peer link. takes the two device contexts, so it honors the same
 /// logical->physical mapping as every other binding. this is the one new primitive in the
 /// multi-gpu transport -- the gather/scatter halves are already proven by `StagedCopy`.
-pub fn memcpy_peer(
+///
+/// # Safety
+/// each address must span `bytes` on its named device until the call returns.
+/// the caller completes source writes first and owns the disjoint destination.
+pub unsafe fn memcpy_peer(
     dst: u64,
     dst_ord: i32,
     src: u64,
@@ -377,6 +408,8 @@ pub fn memcpy_peer(
 ) -> error::Result<()> {
     let dst_ctx = device_ctx(dst_ord);
     let src_ctx = device_ctx(src_ord);
+    // safety: the caller must supply live destination and source spans of the stated length on the
+    // specified devices, ordered after prior writes.
     unsafe {
         check(
             cuMemcpyPeer(
@@ -397,6 +430,8 @@ pub fn memcpy_peer(
 
 /// CUDA stream handle.
 pub struct CudaStream(CUstream);
+// safety: the move transfers ownership of the opaque stream. operations run with its owning device
+// selected.
 unsafe impl Send for CudaStream {}
 
 impl CudaStream {
@@ -409,17 +444,23 @@ impl CudaStream {
 
 /// CUDA event handle.
 pub struct CudaEvent(CUevent);
+// safety: the move transfers the opaque event handle and its single destruction obligation.
 unsafe impl Send for CudaEvent {}
 
 /// CUDA module handle.
 pub struct CudaModule(CUmodule);
+// safety: the compiled module handle is context-owned and its lifetime covers every function
+// lookup.
 unsafe impl Send for CudaModule {}
+// safety: the runtime permits concurrent lookups on the immutable loaded module.
 unsafe impl Sync for CudaModule {}
 
 /// CUDA kernel handle. Copy because it's just a function pointer.
 #[derive(Clone, Copy, Debug)]
 pub struct CudaKernel(CUfunction);
+// safety: the function handle refers to code retained by its owning module in the device context.
 unsafe impl Send for CudaKernel {}
+// safety: concurrent submissions use immutable code and supply independent launch arguments.
 unsafe impl Sync for CudaKernel {}
 
 // =============================================================================
@@ -441,6 +482,8 @@ impl ExecutionSpace for CudaSpace {
     fn create_stream(_device_id: i64) -> error::Result<CudaStream> {
         ensure_init()?;
         let mut stream: CUstream = std::ptr::null_mut();
+        // safety: the initialized runtime writes a stream handle into local storage for the
+        // selected device.
         unsafe {
             check(
                 cuStreamCreate(&mut stream, CU_STREAM_NON_BLOCKING),
@@ -452,6 +495,8 @@ impl ExecutionSpace for CudaSpace {
 
     fn destroy_stream(stream: &mut CudaStream) {
         if !stream.0.is_null() {
+            // safety: the stream owner releases its live handle exactly once after the final
+            // submission.
             unsafe {
                 let _ = cuStreamDestroy_v2(stream.0);
             }
@@ -460,10 +505,14 @@ impl ExecutionSpace for CudaSpace {
     }
 
     fn sync_stream(stream: &CudaStream) -> error::Result<()> {
+        // safety: the stream borrow keeps the handle live through synchronization on its owning
+        // device.
         unsafe { check(cuStreamSynchronize(stream.0), "cuStreamSynchronize") }
     }
 
     fn stream_ready(stream: &CudaStream) -> error::Result<bool> {
+        // safety: the stream remains live in the selected context through the nonblocking status
+        // query.
         let res = unsafe { cuStreamQuery(stream.0) };
         if res == CUDA_SUCCESS {
             Ok(true)
@@ -478,6 +527,7 @@ impl ExecutionSpace for CudaSpace {
 
     fn create_event() -> error::Result<CudaEvent> {
         let mut event: CUevent = std::ptr::null_mut();
+        // safety: the runtime writes the newly created event handle into a local output slot.
         unsafe {
             check(
                 cuEventCreate(&mut event, CU_EVENT_DISABLE_TIMING),
@@ -489,6 +539,7 @@ impl ExecutionSpace for CudaSpace {
 
     fn destroy_event(event: CudaEvent) {
         if !event.0.is_null() {
+            // safety: the event owner releases the handle once after the final use.
             unsafe {
                 let _ = cuEventDestroy_v2(event.0);
             }
@@ -496,10 +547,13 @@ impl ExecutionSpace for CudaSpace {
     }
 
     fn record_event(event: &CudaEvent, stream: &CudaStream) -> error::Result<()> {
+        // safety: the event and stream handles remain live during submission on their assigned
+        // device.
         unsafe { check(cuEventRecord(event.0, stream.0), "cuEventRecord") }
     }
 
     fn event_ready(event: &CudaEvent) -> error::Result<bool> {
+        // safety: the event borrow keeps the handle live through the status query.
         let res = unsafe { cuEventQuery(event.0) };
         if res == CUDA_SUCCESS {
             Ok(true)
@@ -513,10 +567,12 @@ impl ExecutionSpace for CudaSpace {
     }
 
     fn sync_event(event: &CudaEvent) -> error::Result<()> {
+        // safety: the recorded event remains live through the blocking wait.
         unsafe { check(cuEventSynchronize(event.0), "cuEventSynchronize") }
     }
 
     fn stream_wait_event(stream: &CudaStream, event: &CudaEvent) -> error::Result<()> {
+        // safety: both the waiting stream and the recorded event are live for this submission.
         unsafe { check(cuStreamWaitEvent(stream.0, event.0, 0), "cuStreamWaitEvent") }
     }
 
@@ -530,6 +586,8 @@ impl ExecutionSpace for CudaSpace {
             v.push(0);
             v
         };
+        // safety: the compiled image remains live through module loading and the runtime writes
+        // the handle into local storage.
         unsafe {
             check(
                 cuModuleLoadData(&mut handle, ptx.as_ptr() as *const c_void),
@@ -546,6 +604,8 @@ impl ExecutionSpace for CudaSpace {
             detail: "invalid kernel name".into(),
         })?;
         let mut handle: CUfunction = std::ptr::null_mut();
+        // safety: the loaded module outlives the returned function handle and the entry name is a
+        // live NUL-terminated string.
         unsafe {
             check(
                 cuModuleGetFunction(&mut handle, module.0, name_c.as_ptr()),
@@ -555,12 +615,16 @@ impl ExecutionSpace for CudaSpace {
         Ok(CudaKernel(handle))
     }
 
+    // safety: the caller must bind the kernel's complete ABI, select its device and retain every
+    // referenced allocation through completion.
     unsafe fn launch(
         stream: &CudaStream,
         kernel: &CudaKernel,
         config: LaunchConfig,
         args: &mut [*mut c_void],
     ) -> error::Result<()> {
+        // safety: the caller supplies the kernel's argument slots and launch dimensions. the
+        // driver reads the argument array synchronously and retains the bound device addresses.
         let res = unsafe {
             cuLaunchKernel(
                 kernel.0,
@@ -587,7 +651,8 @@ impl ExecutionSpace for CudaSpace {
 /// CUDA unified (managed) memory. accessible from both host and device.
 pub struct UnifiedMemory;
 
-impl MemoryStorage for UnifiedMemory {
+// safety: CUDA managed allocations are zeroed on creation and support host reads after synchronization.
+unsafe impl MemoryStorage for UnifiedMemory {
     type HostAccess = UnifiedMemory;
     const IS_HOST_ACCESSIBLE: bool = true;
     const IS_HOST_RESIDENT: bool = true;
@@ -598,6 +663,8 @@ impl MemoryStorage for UnifiedMemory {
     fn allocate(bytes: usize) -> error::Result<*mut u8> {
         ensure_init()?;
         let mut dptr: CUdeviceptr = 0;
+        // safety: the allocator writes the requested managed allocation address into a local
+        // output slot.
         unsafe {
             check(
                 cuMemAllocManaged(&mut dptr, bytes, CU_MEM_ATTACH_GLOBAL),
@@ -608,24 +675,36 @@ impl MemoryStorage for UnifiedMemory {
         Ok(dptr as *mut u8)
     }
 
-    fn deallocate(ptr: *mut u8, _bytes: usize) {
+    // safety: the owner returns the original pointer and layout once after the final use.
+    unsafe fn deallocate(ptr: *mut u8, _bytes: usize) {
+        // safety: the allocation owner returns this managed pointer once after the final device
+        // and host use.
         unsafe {
             let _ = cuMemFree_v2(ptr as CUdeviceptr);
         }
     }
 
     // managed memory: drain the context, then the host reads or writes the pages directly
+    // safety: the caller supplies disjoint ranges valid for the byte count, with initialized
+    // source bytes, exclusive destination access and completed prior writes.
     unsafe fn copy_to_host(dst: *mut u8, src: *const u8, bytes: usize) -> error::Result<()> {
         ctx_sync();
+        // safety: the copy contract supplies disjoint live ranges of the requested length and
+        // exclusive access to the destination.
         unsafe { std::ptr::copy_nonoverlapping(src, dst, bytes) };
         Ok(())
     }
 
+    // safety: the caller supplies disjoint ranges valid for the byte count, with initialized
+    // source bytes, exclusive destination access and completed prior writes.
     unsafe fn copy_from_host(dst: *mut u8, src: *const u8, bytes: usize) -> error::Result<()> {
         ctx_sync();
+        // safety: the copy contract supplies disjoint live ranges of the requested length and
+        // exclusive access to the destination.
         unsafe { std::ptr::copy_nonoverlapping(src, dst, bytes) };
         Ok(())
     }
 }
 
-impl MemorySpace for UnifiedMemory {}
+// safety: CUDA managed allocations are zeroed on creation and support host reads after synchronization.
+unsafe impl MemorySpace for UnifiedMemory {}

@@ -25,6 +25,7 @@ type hiprtcProgram = *mut c_void;
 
 const HIPRTC_SUCCESS: hiprtcResult = 0;
 
+// safety: the bindings use the HIPRTC C ABI for program handles, sizes and option arrays.
 unsafe extern "C" {
     fn hiprtcCreateProgram(
         prog: *mut hiprtcProgram,
@@ -74,6 +75,8 @@ pub fn compile_code(source: &str, kernel_name: &str) -> error::Result<Vec<u8>> {
 
     let mut prog: hiprtcProgram = std::ptr::null_mut();
     check(
+        // safety: the source and program name are live C strings. the compiler receives a writable
+        // program handle and zero headers.
         unsafe {
             hiprtcCreateProgram(
                 &mut prog,
@@ -88,6 +91,7 @@ pub fn compile_code(source: &str, kernel_name: &str) -> error::Result<Vec<u8>> {
     )?;
 
     let opts: Vec<*const c_char> = arch_opt.iter().map(|c| c.as_ptr()).collect();
+    // safety: the option count matches the array of live C string pointers for this program.
     let res = unsafe {
         hiprtcCompileProgram(
             prog,
@@ -101,6 +105,8 @@ pub fn compile_code(source: &str, kernel_name: &str) -> error::Result<Vec<u8>> {
     };
     if res != HIPRTC_SUCCESS {
         let log = program_log(prog);
+        // safety: the failed program remains owned here and is destroyed once after reading its
+        // log.
         unsafe {
             let _ = hiprtcDestroyProgram(&mut prog);
         }
@@ -113,14 +119,18 @@ pub fn compile_code(source: &str, kernel_name: &str) -> error::Result<Vec<u8>> {
 
     let mut size: usize = 0;
     check(
+        // safety: the successfully compiled program remains live and the byte count output is
+        // writable.
         unsafe { hiprtcGetCodeSize(prog, &mut size) },
         "hiprtcGetCodeSize",
     )?;
     let mut code = vec![0u8; size];
     check(
+        // safety: the output buffer holds the byte count reported by this same compiled program.
         unsafe { hiprtcGetCode(prog, code.as_mut_ptr() as *mut c_char) },
         "hiprtcGetCode",
     )?;
+    // safety: the image has been copied and this caller still owns the live program handle.
     unsafe {
         let _ = hiprtcDestroyProgram(&mut prog);
     }
@@ -147,10 +157,12 @@ fn dump_kernel(kernel_name: &str, source: &str, code: &[u8]) {
 /// read the hipRTC program log (compiler diagnostics) for a failed compile.
 fn program_log(prog: hiprtcProgram) -> String {
     let mut size: usize = 0;
+    // safety: the log size output is a writable size_t slot and the program is still live.
     if unsafe { hiprtcGetProgramLogSize(prog, &mut size) } != HIPRTC_SUCCESS || size <= 1 {
         return String::new();
     }
     let mut buf = vec![0u8; size];
+    // safety: the writable buffer has the exact log capacity just reported for this program.
     if unsafe { hiprtcGetProgramLog(prog, buf.as_mut_ptr() as *mut c_char) } != HIPRTC_SUCCESS {
         return String::new();
     }

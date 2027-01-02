@@ -177,6 +177,8 @@ mod device {
             DeviceSpace::get_function(module, name)
         }
 
+        // safety: the caller must match the device kernel ABI and keep pointed-to storage live on
+        // the selected device through completion.
         unsafe fn launch(
             &self,
             kernel: &Self::Kernel,
@@ -184,6 +186,8 @@ mod device {
             args: &mut [*mut std::ffi::c_void],
         ) -> crate::Result<()> {
             // the runtime owns the default stream for the selected device.
+            // safety: the runtime forwards the caller's validated arguments unchanged on the
+            // selected device's default stream.
             unsafe { DeviceSpace::launch(&DeviceStream::null(), kernel, config, args) }
         }
     }

@@ -185,6 +185,8 @@ pub(super) fn extend_bface_periodic<const D: usize, const DOF: usize, Mem, Sc>(
                 let (ints, scalars) = scalar_ghost_params::<D, Sc>(&name, p, 1.0);
                 let inv = KernelInvocation {
                     buffers: vec![Buf {
+                        // safety: the face update owns this destination allocation through
+                        // dispatch and its source fields are distinct.
                         handle: unsafe { symbi_exec::policy::bind_output(field) },
                         lo: &flo,
                         extent: &fext,

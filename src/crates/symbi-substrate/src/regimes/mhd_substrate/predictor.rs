@@ -52,11 +52,15 @@ pub(crate) fn save_stage_emf<const D: usize, const DOF: usize, Mem, Sc>(
             let inv = KernelInvocation {
                 buffers: vec![
                     Buf {
+                        // safety: the stage retains this read-only field for the launch and writes
+                        // a separate bank.
                         handle: unsafe { symbi_exec::policy::bind_input(&mhd.efield[e.slot]) },
                         lo: &l,
                         extent: &ext,
                     },
                     Buf {
+                        // safety: the destination bank is distinct from each input and this stage
+                        // owns its writes until completion.
                         handle: unsafe { symbi_exec::policy::bind_output(&mhd.efield_n[e.slot]) },
                         lo: &l,
                         extent: &ext,
@@ -103,11 +107,15 @@ pub(crate) fn accumulate_emf<const D: usize, const DOF: usize, Mem, Sc>(
             let inv = KernelInvocation {
                 buffers: vec![
                     Buf {
+                        // safety: the stage retains this read-only field for the launch and writes
+                        // a separate bank.
                         handle: unsafe { symbi_exec::policy::bind_input(&mhd.efield_n[e.slot]) },
                         lo: &l,
                         extent: &ext,
                     },
                     Buf {
+                        // safety: the destination bank is distinct from each input and this stage
+                        // owns its writes until completion.
                         handle: unsafe { symbi_exec::policy::bind_output(&mhd.efield[e.slot]) },
                         lo: &l,
                         extent: &ext,

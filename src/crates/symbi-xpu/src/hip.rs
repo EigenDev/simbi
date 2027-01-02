@@ -50,6 +50,7 @@ const HIP_STREAM_NON_BLOCKING: c_uint = 1;
 // raw HIP driver API bindings
 // =============================================================================
 
+// safety: the declarations follow the HIP C ABI with opaque handles and C-compatible sizes.
 unsafe extern "C" {
     fn hipInit(flags: c_uint) -> hipError_t;
     fn hipGetDeviceCount(count: *mut c_int) -> hipError_t;
@@ -124,6 +125,7 @@ static HIP_INIT: OnceLock<()> = OnceLock::new();
 static DEVICE_COUNT: OnceLock<i32> = OnceLock::new();
 
 fn ensure_hip_init() {
+    // safety: OnceLock serializes the runtime initialization with its reserved flags set to zero.
     HIP_INIT.get_or_init(|| unsafe {
         check(hipInit(0), "hipInit").expect("hipInit failed");
     });
@@ -133,6 +135,7 @@ fn cached_device_count() -> i32 {
     *DEVICE_COUNT.get_or_init(|| {
         ensure_hip_init();
         let mut count: c_int = 0;
+        // safety: the device-count output points to a live c_int initialized before the call.
         unsafe {
             let _ = hipGetDeviceCount(&mut count);
         }
@@ -155,6 +158,8 @@ fn physical(ord: i32) -> i32 {
 pub fn pci_bus_id() -> error::Result<String> {
     ensure_init()?;
     let mut buf = [0 as c_char; 64];
+    // safety: the device query receives an initialized ordinal and the actual capacity of the
+    // writable PCI text buffer.
     unsafe {
         check(
             hipDeviceGetPCIBusId(buf.as_mut_ptr(), buf.len() as c_int, physical(current_device())),
@@ -173,6 +178,7 @@ fn c_text(buf: &[c_char]) -> String {
 /// number of hip devices visible to the process.
 pub fn device_count() -> error::Result<i32> {
     let mut count: c_int = 0;
+    // safety: the HIP initialization flags are zero and output storage is local to the query.
     unsafe {
         check(hipInit(0), "hipInit")?;
         check(hipGetDeviceCount(&mut count), "hipGetDeviceCount")?;
@@ -187,6 +193,7 @@ fn ensure_init_device(ord: i32) -> error::Result<()> {
         "device ordinal {ord} exceeds MAX_GPUS"
     );
     ensure_hip_init();
+    // safety: the runtime resolves the selected ordinal on the calling thread.
     unsafe { check(hipSetDevice(physical(ord)), "hipSetDevice") }
 }
 
@@ -203,6 +210,7 @@ pub(crate) fn select_device(ord: i32) -> Result<(), String> {
 /// block until all outstanding work on the current device finishes. panics on driver error,
 /// the only recovery available to dispatch code at this point.
 pub fn ctx_sync() {
+    // safety: the selected device remains active through synchronization.
     let res = unsafe { hipDeviceSynchronize() };
     if res != HIP_SUCCESS {
         panic!("hipDeviceSynchronize failed: error {res}");
@@ -218,6 +226,7 @@ pub fn ctx_sync() {
 pub fn can_access_peer(ord: i32, peer: i32) -> error::Result<bool> {
     ensure_hip_init();
     let mut flag: c_int = 0;
+    // safety: the peer query writes a local c_int and receives mapped device ordinals.
     unsafe {
         check(
             hipDeviceCanAccessPeer(&mut flag, physical(ord), physical(peer)),
@@ -232,6 +241,7 @@ pub fn can_access_peer(ord: i32, peer: i32) -> error::Result<bool> {
 /// `ord` first.
 pub fn enable_peer_access(ord: i32, peer: i32) -> error::Result<()> {
     with_device(ord, || {
+        // safety: the selected device requests peer access with the reserved flags set to zero.
         let res = unsafe { hipDeviceEnablePeerAccess(physical(peer), 0) };
         if res == HIP_SUCCESS || res == HIP_ERROR_PEER_ACCESS_ALREADY_ENABLED {
             Ok(())
@@ -244,7 +254,11 @@ pub fn enable_peer_access(ord: i32, peer: i32) -> error::Result<()> {
 /// copy `bytes` from `src` (resident on `src_ord`) to `dst` (resident on `dst_ord`),
 /// synchronously, over the peer link. the one new primitive in the multi-gpu transport; the
 /// gather/scatter halves are shared with `StagedCopy`.
-pub fn memcpy_peer(
+///
+/// # Safety
+/// each address must span `bytes` on its named device until the call returns.
+/// the caller completes source writes first and owns the disjoint destination.
+pub unsafe fn memcpy_peer(
     dst: u64,
     dst_ord: i32,
     src: u64,
@@ -252,6 +266,8 @@ pub fn memcpy_peer(
     bytes: usize,
 ) -> error::Result<()> {
     ensure_hip_init();
+    // safety: the caller must supply live destination and source spans of the stated length on the
+    // specified devices, ordered after prior writes.
     unsafe {
         check(
             hipMemcpyPeer(
@@ -283,6 +299,7 @@ pub fn device_info() -> error::Result<DeviceInfo> {
     ensure_init()?;
     let count = device_count()?;
     let mut name_buf = [0_i8; 256];
+    // safety: the device name buffer stays writable for its exact byte capacity through the call.
     unsafe {
         check(
             hipDeviceGetName(
@@ -300,6 +317,7 @@ pub fn device_info() -> error::Result<DeviceInfo> {
         .collect();
     let name = String::from_utf8_lossy(&name_bytes).into_owned();
     let mut total_bytes: usize = 0;
+    // safety: the runtime writes the selected device memory size to a local size_t slot.
     unsafe {
         check(
             hipDeviceTotalMem(&mut total_bytes, physical(current_device())),
@@ -322,6 +340,8 @@ pub fn device_info() -> error::Result<DeviceInfo> {
 
 /// HIP stream handle.
 pub struct HipStream(hipStream_t);
+// safety: the move transfers ownership of the opaque stream. operations run with its owning device
+// selected.
 unsafe impl Send for HipStream {}
 
 impl HipStream {
@@ -333,17 +353,23 @@ impl HipStream {
 
 /// HIP event handle.
 pub struct HipEvent(hipEvent_t);
+// safety: the move transfers the opaque event handle and its single destruction obligation.
 unsafe impl Send for HipEvent {}
 
 /// HIP module handle.
 pub struct HipModule(hipModule_t);
+// safety: the compiled module handle is context-owned and its lifetime covers every function
+// lookup.
 unsafe impl Send for HipModule {}
+// safety: the runtime permits concurrent lookups on the immutable loaded module.
 unsafe impl Sync for HipModule {}
 
 /// HIP kernel handle. Copy because it's just a function pointer.
 #[derive(Clone, Copy, Debug)]
 pub struct HipKernel(hipFunction_t);
+// safety: the function handle refers to code retained by its owning module in the device context.
 unsafe impl Send for HipKernel {}
+// safety: concurrent submissions use immutable code and supply independent launch arguments.
 unsafe impl Sync for HipKernel {}
 
 // =============================================================================
@@ -365,6 +391,8 @@ impl ExecutionSpace for HipSpace {
     fn create_stream(_device_id: i64) -> error::Result<HipStream> {
         ensure_init()?;
         let mut stream: hipStream_t = std::ptr::null_mut();
+        // safety: the initialized runtime writes a stream handle into local storage for the
+        // selected device.
         unsafe {
             check(
                 hipStreamCreateWithFlags(&mut stream, HIP_STREAM_NON_BLOCKING),
@@ -376,6 +404,8 @@ impl ExecutionSpace for HipSpace {
 
     fn destroy_stream(stream: &mut HipStream) {
         if !stream.0.is_null() {
+            // safety: the stream owner releases its live handle exactly once after the final
+            // submission.
             unsafe {
                 let _ = hipStreamDestroy(stream.0);
             }
@@ -384,10 +414,14 @@ impl ExecutionSpace for HipSpace {
     }
 
     fn sync_stream(stream: &HipStream) -> error::Result<()> {
+        // safety: the stream borrow keeps the handle live through synchronization on its owning
+        // device.
         unsafe { check(hipStreamSynchronize(stream.0), "hipStreamSynchronize") }
     }
 
     fn stream_ready(stream: &HipStream) -> error::Result<bool> {
+        // safety: the stream remains live in the selected context through the nonblocking status
+        // query.
         let res = unsafe { hipStreamQuery(stream.0) };
         if res == HIP_SUCCESS {
             Ok(true)
@@ -400,6 +434,7 @@ impl ExecutionSpace for HipSpace {
 
     fn create_event() -> error::Result<HipEvent> {
         let mut event: hipEvent_t = std::ptr::null_mut();
+        // safety: the runtime writes the newly created event handle into a local output slot.
         unsafe {
             check(
                 hipEventCreateWithFlags(&mut event, HIP_EVENT_DISABLE_TIMING),
@@ -411,6 +446,7 @@ impl ExecutionSpace for HipSpace {
 
     fn destroy_event(event: HipEvent) {
         if !event.0.is_null() {
+            // safety: the event owner releases the handle once after the final use.
             unsafe {
                 let _ = hipEventDestroy(event.0);
             }
@@ -418,10 +454,13 @@ impl ExecutionSpace for HipSpace {
     }
 
     fn record_event(event: &HipEvent, stream: &HipStream) -> error::Result<()> {
+        // safety: the event and stream handles remain live during submission on their assigned
+        // device.
         unsafe { check(hipEventRecord(event.0, stream.0), "hipEventRecord") }
     }
 
     fn event_ready(event: &HipEvent) -> error::Result<bool> {
+        // safety: the event borrow keeps the handle live through the status query.
         let res = unsafe { hipEventQuery(event.0) };
         if res == HIP_SUCCESS {
             Ok(true)
@@ -433,10 +472,12 @@ impl ExecutionSpace for HipSpace {
     }
 
     fn sync_event(event: &HipEvent) -> error::Result<()> {
+        // safety: the recorded event remains live through the blocking wait.
         unsafe { check(hipEventSynchronize(event.0), "hipEventSynchronize") }
     }
 
     fn stream_wait_event(stream: &HipStream, event: &HipEvent) -> error::Result<()> {
+        // safety: both the waiting stream and the recorded event are live for this submission.
         unsafe {
             check(
                 hipStreamWaitEvent(stream.0, event.0, 0),
@@ -450,6 +491,8 @@ impl ExecutionSpace for HipSpace {
         let mut handle: hipModule_t = std::ptr::null_mut();
         // the hiprtc output is a raw binary code object; load the bytes as-is -- no nul
         // terminator required.
+        // safety: the compiled image remains live through module loading and the runtime writes
+        // the handle into local storage.
         unsafe {
             check(
                 hipModuleLoadData(&mut handle, bytes.as_ptr() as *const c_void),
@@ -466,6 +509,8 @@ impl ExecutionSpace for HipSpace {
             detail: "invalid kernel name".into(),
         })?;
         let mut handle: hipFunction_t = std::ptr::null_mut();
+        // safety: the loaded module outlives the returned function handle and the entry name is a
+        // live NUL-terminated string.
         unsafe {
             check(
                 hipModuleGetFunction(&mut handle, module.0, name_c.as_ptr()),
@@ -475,12 +520,16 @@ impl ExecutionSpace for HipSpace {
         Ok(HipKernel(handle))
     }
 
+    // safety: the caller must bind the kernel's complete ABI, select its device and retain every
+    // referenced allocation through completion.
     unsafe fn launch(
         stream: &HipStream,
         kernel: &HipKernel,
         config: LaunchConfig,
         args: &mut [*mut c_void],
     ) -> error::Result<()> {
+        // safety: the caller supplies the kernel's argument slots and launch dimensions. the
+        // driver reads the argument array synchronously and retains the bound device addresses.
         let res = unsafe {
             hipModuleLaunchKernel(
                 kernel.0,
@@ -509,7 +558,8 @@ impl ExecutionSpace for HipSpace {
 /// on the device alone.
 pub struct HipManaged;
 
-impl MemoryStorage for HipManaged {
+// safety: HIP managed allocations are zeroed on creation and support host reads after synchronization.
+unsafe impl MemoryStorage for HipManaged {
     type HostAccess = HipManaged;
     const IS_HOST_ACCESSIBLE: bool = true;
     const IS_HOST_RESIDENT: bool = true;
@@ -520,6 +570,8 @@ impl MemoryStorage for HipManaged {
     fn allocate(bytes: usize) -> error::Result<*mut u8> {
         ensure_init()?;
         let mut ptr: *mut c_void = std::ptr::null_mut();
+        // safety: the allocator writes the requested managed allocation address into a local
+        // output slot.
         unsafe {
             check(
                 hipMallocManaged(&mut ptr, bytes, HIP_MEM_ATTACH_GLOBAL),
@@ -530,27 +582,39 @@ impl MemoryStorage for HipManaged {
         Ok(ptr as *mut u8)
     }
 
-    fn deallocate(ptr: *mut u8, _bytes: usize) {
+    // safety: the owner returns the original pointer and layout once after the final use.
+    unsafe fn deallocate(ptr: *mut u8, _bytes: usize) {
+        // safety: the allocation owner returns this managed pointer once after the final device
+        // and host use.
         unsafe {
             let _ = hipFree(ptr as *mut c_void);
         }
     }
 
     // managed memory: drain the device, then the host reads or writes the pages directly
+    // safety: the caller supplies disjoint ranges valid for the byte count, with initialized
+    // source bytes, exclusive destination access and completed prior writes.
     unsafe fn copy_to_host(dst: *mut u8, src: *const u8, bytes: usize) -> error::Result<()> {
         ctx_sync();
+        // safety: the copy contract supplies disjoint live ranges of the requested length and
+        // exclusive access to the destination.
         unsafe { std::ptr::copy_nonoverlapping(src, dst, bytes) };
         Ok(())
     }
 
+    // safety: the caller supplies disjoint ranges valid for the byte count, with initialized
+    // source bytes, exclusive destination access and completed prior writes.
     unsafe fn copy_from_host(dst: *mut u8, src: *const u8, bytes: usize) -> error::Result<()> {
         ctx_sync();
+        // safety: the copy contract supplies disjoint live ranges of the requested length and
+        // exclusive access to the destination.
         unsafe { std::ptr::copy_nonoverlapping(src, dst, bytes) };
         Ok(())
     }
 }
 
-impl MemorySpace for HipManaged {}
+// safety: HIP managed allocations are zeroed on creation and support host reads after synchronization.
+unsafe impl MemorySpace for HipManaged {}
 
 // =============================================================================
 // HipDeviceLocal: device-local storage
@@ -565,7 +629,8 @@ pub struct HipDeviceLocal;
 const HIP_MEMCPY_HOST_TO_DEVICE: c_int = 1;
 const HIP_MEMCPY_DEVICE_TO_HOST: c_int = 2;
 
-impl MemoryStorage for HipDeviceLocal {
+// safety: HIP allocates and clears device storage. synchronized copies are the only host access.
+unsafe impl MemoryStorage for HipDeviceLocal {
     type HostAccess = crate::memory::NoHostAccess;
     const IS_HOST_ACCESSIBLE: bool = false;
     const IS_HOST_RESIDENT: bool = false;
@@ -576,6 +641,8 @@ impl MemoryStorage for HipDeviceLocal {
     fn allocate(bytes: usize) -> error::Result<*mut u8> {
         ensure_init()?;
         let mut ptr: *mut c_void = std::ptr::null_mut();
+        // safety: the backend receives a writable pointer slot for a device allocation of the
+        // requested byte count.
         unsafe {
             check(hipMalloc(&mut ptr, bytes), "hipMalloc")?;
             check(hipMemsetD8(ptr, 0, bytes), "hipMemsetD8")?;
@@ -586,7 +653,10 @@ impl MemoryStorage for HipDeviceLocal {
 
     // a kernel launched before the last handle dropped may still read or write the allocation;
     // the queue drains before the free, so the storage outlives every launch that bound it
-    fn deallocate(ptr: *mut u8, _bytes: usize) {
+    // safety: the owner returns the original pointer and layout once after the final use.
+    unsafe fn deallocate(ptr: *mut u8, _bytes: usize) {
+        // safety: the owner waits for device work before returning this live allocation to its
+        // allocator exactly once.
         unsafe {
             let _ = hipDeviceSynchronize();
             let _ = hipFree(ptr as *mut c_void);
@@ -595,7 +665,11 @@ impl MemoryStorage for HipDeviceLocal {
 
     // the queue drains first, so the copy reads what every launched kernel wrote; hipMemcpy to
     // pageable host memory returns once the bytes have landed
+    // safety: the caller supplies disjoint ranges valid for the byte count, with initialized
+    // source bytes, exclusive destination access and completed prior writes.
     unsafe fn copy_to_host(dst: *mut u8, src: *const u8, bytes: usize) -> error::Result<()> {
+        // safety: the caller supplies disjoint live spans. synchronization completes device writes
+        // before copying to host storage.
         unsafe {
             check(hipDeviceSynchronize(), "hipDeviceSynchronize")?;
             check(
@@ -605,7 +679,11 @@ impl MemoryStorage for HipDeviceLocal {
         }
     }
 
+    // safety: the caller supplies disjoint ranges valid for the byte count, with initialized
+    // source bytes, exclusive destination access and completed prior writes.
     unsafe fn copy_from_host(dst: *mut u8, src: *const u8, bytes: usize) -> error::Result<()> {
+        // safety: the caller supplies disjoint live spans. synchronization finishes previous uses
+        // before overwriting device storage.
         unsafe {
             check(hipDeviceSynchronize(), "hipDeviceSynchronize")?;
             check(

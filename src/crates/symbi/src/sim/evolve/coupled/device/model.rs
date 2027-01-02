@@ -109,6 +109,8 @@ extern "C" void run(unsigned pass, Frame* grid, unsigned count) {
             String::from_utf8_lossy(&result.stderr)
         );
         // this library is the freshly compiled test module in a private directory.
+        // safety: the library is built from the local generated kernel and test wrapper. its
+        // static initialization runs with those dependencies loaded.
         let module = Self(unsafe { Library::new(&output).unwrap() });
         fs::remove_file(input).unwrap();
         fs::remove_file(output).unwrap();
@@ -119,6 +121,8 @@ extern "C" void run(unsigned pass, Frame* grid, unsigned count) {
     pub(super) fn run(&self, mut frame: Frame, lanes: u32, pass: Pass) {
         type Launch = unsafe extern "C" fn(u32, *mut Frame, u32);
         // the wrapper takes the exact C layout of the frame for this launch.
+        // safety: the wrapper exports run with the C ABI of Launch. the library and the frame
+        // allocations outlive this synchronous call.
         unsafe { self.0.get::<Launch>(b"run").unwrap()(pass as u32, &mut frame, lanes) }
     }
 }

@@ -155,7 +155,7 @@ fn strip_recv<const D: usize, M: MemorySpace>(
             len,
             buf,
         } => {
-            debug_assert_eq!(len, n, "strip length differs from the receiving region");
+            assert_eq!(len, n, "strip length differs from the receiving region");
             let field_ptr = field.as_mut_ptr() as u64;
             let domain = field.domain();
             // a strip from another device is moved into a buffer of this device's own before the
@@ -165,13 +165,18 @@ fn strip_recv<const D: usize, M: MemorySpace>(
                 None
             } else {
                 let (local_cap, mut local_buf) = take_strip_buf(device, n);
-                memcpy_peer(
-                    local_buf.as_mut_ptr::<f64>() as u64,
-                    device,
-                    buf.as_ptr::<f64>() as u64,
-                    src_dev,
-                    n * std::mem::size_of::<f64>(),
-                )
+                // safety: the posted strip holds n completed values on src_dev.
+                // the local lease owns a separate buffer of at least n values on device.
+                // both leases last through the synchronous copy.
+                unsafe {
+                    memcpy_peer(
+                        local_buf.as_mut_ptr::<f64>() as u64,
+                        device,
+                        buf.as_ptr::<f64>() as u64,
+                        src_dev,
+                        n * std::mem::size_of::<f64>(),
+                    )
+                }
                 .expect("strip peer copy failed");
                 Some((local_cap, local_buf))
             };

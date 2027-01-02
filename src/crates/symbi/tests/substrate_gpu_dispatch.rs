@@ -75,6 +75,8 @@ fn iso_c2p_gpu_matches_cpu<S: Scalar + OrderedNumeric>(tol: f64) {
     let ptrs: Vec<*mut S> = blocks.iter_mut().map(|b| b.as_mut_ptr::<S>()).collect();
     for (i, data) in [&den, &mom, &cs2].iter().enumerate() {
         for (j, &x) in data.iter().enumerate() {
+            // safety: each test allocation holds the full input row. the host initializes it
+            // before dispatch.
             unsafe {
                 *ptrs[i].add(j) = x;
             }
@@ -89,36 +91,50 @@ fn iso_c2p_gpu_matches_cpu<S: Scalar + OrderedNumeric>(tol: f64) {
     let inv = KernelInvocation::<S> {
         buffers: vec![
             Buf {
+                // safety: the input allocation holds the full scalar row and stays read-only
+                // through the reference call.
                 handle: BufHandle::Host(unsafe { std::slice::from_raw_parts(ptrs[0], n) }),
                 lo: &lo,
                 extent: &ext,
             },
             Buf {
+                // safety: the input allocation holds the full scalar row and stays read-only
+                // through the reference call.
                 handle: BufHandle::Host(unsafe { std::slice::from_raw_parts(ptrs[1], n) }),
                 lo: &lo,
                 extent: &ext,
             },
             Buf {
+                // safety: the input allocation holds the full scalar row and stays read-only
+                // through the reference call.
                 handle: BufHandle::Host(unsafe { std::slice::from_raw_parts(ptrs[2], n) }),
                 lo: &lo,
                 extent: &ext,
             },
             Buf {
+                // safety: this output slot owns a separate host-visible allocation of the
+                // requested length through dispatch.
                 handle: BufHandle::HostMut(unsafe { std::slice::from_raw_parts_mut(ptrs[3], n) }),
                 lo: &lo,
                 extent: &ext,
             },
             Buf {
+                // safety: this output slot owns a separate host-visible allocation of the
+                // requested length through dispatch.
                 handle: BufHandle::HostMut(unsafe { std::slice::from_raw_parts_mut(ptrs[4], n) }),
                 lo: &lo,
                 extent: &ext,
             },
             Buf {
+                // safety: this output slot owns a separate host-visible allocation of the
+                // requested length through dispatch.
                 handle: BufHandle::HostMut(unsafe { std::slice::from_raw_parts_mut(ptrs[5], n) }),
                 lo: &lo,
                 extent: &ext,
             },
             Buf {
+                // safety: this output slot owns a separate host-visible allocation of the
+                // requested length through dispatch.
                 handle: BufHandle::HostMut(unsafe { std::slice::from_raw_parts_mut(ptrs[6], n) }),
                 lo: &lo,
                 extent: &ext,
@@ -139,6 +155,8 @@ fn iso_c2p_gpu_matches_cpu<S: Scalar + OrderedNumeric>(tol: f64) {
 
     let read = |p: *mut S| {
         (0..n)
+            // safety: the launch has completed and the host-visible output contains the full
+            // sampled range.
             .map(|j| unsafe { (*p.add(j)).to_f64() })
             .collect::<Vec<f64>>()
     };

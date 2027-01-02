@@ -154,6 +154,8 @@ impl ExecutionSpace for CpuSpace {
         Ok(())
     }
 
+    // safety: the execution trait requires valid argument slots for the selected kernel. the host
+    // implementation consumes no device arguments.
     unsafe fn launch(
         _stream: &(),
         _kernel: &(),

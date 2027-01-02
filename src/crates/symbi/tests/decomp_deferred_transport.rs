@@ -87,6 +87,8 @@ impl Strip {
     fn land(self) {
         for (offset, value) in self.offsets.into_iter().zip(self.values) {
             // the offsets index the destination field's own allocation, which outlives the march
+            // safety: the deferred transfer retains the backing field through completion. the
+            // destination offset belongs to its allocated halo.
             unsafe { *self.base.add(offset) = value };
         }
     }

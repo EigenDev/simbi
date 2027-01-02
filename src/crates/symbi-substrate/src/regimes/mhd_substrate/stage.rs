@@ -40,11 +40,17 @@ pub(super) fn fused_save_buffers<const D: usize, Sc, Mem>(
     );
     for (src, dst) in pairs {
         let n = src.domain().volume();
-        debug_assert_eq!(
+        assert_eq!(
             n,
             dst.domain().volume(),
             "fused_save_buffers: length mismatch"
         );
+        if n == 0 {
+            continue;
+        }
+        assert_ne!(src.as_ptr(), dst.as_ptr());
+        // safety: the host stage copies between distinct, equally sized live and saved fields with
+        // exclusive destination access.
         unsafe {
             let s = std::slice::from_raw_parts(src.as_ptr(), n);
             let d = std::slice::from_raw_parts_mut(dst.as_mut_ptr(), n);
@@ -64,11 +70,17 @@ pub(super) fn fused_avg_buffers<const D: usize, Sc, Mem>(
     assert!(Mem::IS_HOST_RESIDENT && !Mem::IS_DEVICE_ACCESSIBLE);
     for (e_field, en_field) in pairs {
         let n = e_field.view().len();
-        debug_assert_eq!(
+        assert_eq!(
             n,
             en_field.view().len(),
             "fused_avg_buffers: length mismatch"
         );
+        if n == 0 {
+            continue;
+        }
+        assert_ne!(e_field.as_ptr(), en_field.as_ptr());
+        // safety: the host stage reads the saved field while exclusively updating its equal-length
+        // live counterpart.
         unsafe {
             let e = std::slice::from_raw_parts_mut(e_field.as_mut_ptr(), n);
             let en = std::slice::from_raw_parts(en_field.as_ptr(), n);

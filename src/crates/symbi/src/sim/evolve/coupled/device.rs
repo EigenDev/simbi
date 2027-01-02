@@ -214,6 +214,8 @@ impl<Mem: MemorySpace> Plan<Mem> {
         device_sync::<Mem>();
         let mut words = [0_u64; 2];
         // the status block holds two counters. the producer stream has completed.
+        // safety: the status allocation holds the complete word array. the backend copies after
+        // the producer, into a separate host array.
         unsafe {
             Mem::copy_to_host(
                 words.as_mut_ptr().cast(),
@@ -303,6 +305,8 @@ impl<Mem: MemorySpace> Plan<Mem> {
             for (ii, row) in data.chunks_exact_mut(6).enumerate() {
                 // the last accepted launch initialized this bank. the destination
                 // belongs to an independent host vector.
+                // safety: a warm bank holds six initialized values of this plan's precision per
+                // cell. the completed bank and host vector are disjoint.
                 unsafe {
                     self.carry_slot::<Sc>(ii)
                         .copy_to_nonoverlapping(row.as_mut_ptr(), 6)
@@ -316,6 +320,8 @@ impl<Mem: MemorySpace> Plan<Mem> {
         assert_eq!(data.len(), 6 * self.side as usize * self.side as usize);
         for (ii, row) in data.chunks_exact(6).enumerate() {
             // the validated checkpoint and new plan own disjoint allocations.
+            // safety: the length check supplies exactly six values per slot. the plan exclusively
+            // owns the destination bank for this restore.
             unsafe {
                 row.as_ptr()
                     .copy_to_nonoverlapping(self.carry_slot::<Sc>(ii), 6)

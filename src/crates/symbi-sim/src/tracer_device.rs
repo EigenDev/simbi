@@ -340,6 +340,8 @@ pub(crate) fn advance_device<const D: usize, Mem: MemorySpace>(
     {
         args.push(&value);
     }
+    // safety: the packed arguments match the compiled entry point in order, width and alignment.
+    // the owning buffers remain live until the stream completes.
     unsafe {
         current_dispatcher()
             .runtime()

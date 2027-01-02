@@ -72,6 +72,8 @@ pub fn launch_source_kernel<Sc: symbi_ir::emit::FieldFloat>(
                 .expect("unified alloc for source-kernel input");
             let ptr = block.as_mut_ptr::<Sc>();
             for (j, &v) in data.iter().enumerate() {
+                // safety: the host initializes each live staging slot at the selected field
+                // precision before launching the source.
                 unsafe {
                     *ptr.add(j) = v;
                 }
@@ -117,6 +119,8 @@ pub fn launch_source_kernel<Sc: symbi_ir::emit::FieldFloat>(
     args.push(&n_cells_u32);
 
     let config = LaunchConfig::for_1d(n_cells_u32, BLOCK_SIZE);
+    // safety: the source ABI matches the packed views and scalar arguments. the launch retains all
+    // buffers through synchronization.
     unsafe {
         current_dispatcher()
             .runtime()
@@ -131,6 +135,8 @@ pub fn launch_source_kernel<Sc: symbi_ir::emit::FieldFloat>(
         .map(|block| {
             let ptr = block.as_ptr::<Sc>();
             (0..n_cells)
+                // safety: the completed launch initialized the output range in host-visible memory
+                // and the allocation remains live through the copy.
                 .map(|i| unsafe { *ptr.add(i) })
                 .collect::<Vec<Sc>>()
         })
